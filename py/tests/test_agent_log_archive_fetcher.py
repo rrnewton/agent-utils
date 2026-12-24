@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import array
 import csv
 import fcntl
 import json
 import os
+import re
+import select
 import shutil
+import signal
 import socket
 import stat
 import subprocess
+import sys
+import termios
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -1349,3 +1355,1212 @@ def test_list_prints_the_default_excludes(tmp_path: Path) -> None:
     assert "DEFAULT EXCLUDES" in listed.stdout
     assert "*\t*.sqlite\t" in listed.stdout
     assert ".claude\t/daemon/\t" in listed.stdout
+
+
+def _cli_archive(tmp_path: Path, *, present: bool = True) -> tuple[Path, str]:
+    home = tmp_path / "home"
+    if present:
+        (home / "logs").mkdir(parents=True)
+        (home / "logs" / "event.jsonl").write_text("{}\n", encoding="utf-8")
+    else:
+        home.mkdir()
+    short_name, machine_row = _local_machine_row(home)
+    return _install_archive(tmp_path, machine_row, "*\tlogs\tlogs\trequired\n"), short_name
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("--help", "--bogus"),
+        ("--bogus", "--help"),
+        ("--history", "--min-free-bytes", "0"),
+        ("--history", "--backfill-history"),
+        ("--list", "--dry-run"),
+        ("--list", "--min-free-bytes", "0"),
+        ("--check-sources", "--min-free-bytes", "0"),
+        ("--dry-run", "--check-sources"),
+        ("--list", "--list"),
+        ("--json", "--json", "--list"),
+        ("-h", "--help"),
+        ("--min-free-bytes", "1", "--min-free-bytes", "2"),
+        ("--min-free-bytes", "1_0"),
+        ("--min-free-bytes", "+5"),
+        ("--min-free-bytes", " 5"),
+        ("--min-free-bytes", "-1"),
+        ("--min-free-bytes", ""),
+        ("--machine", ""),
+        ("--machine",),
+        ("positional",),
+        ("--", "--list"),
+        ("--machine=host",),
+    ],
+)
+def test_a_bad_line_does_no_work(tmp_path: Path, arguments: tuple[str, ...]) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    completed = _run(archive, *arguments)
+    assert completed.returncode == 2, completed.stdout + completed.stderr
+    if "--json" in arguments:
+        assert json.loads(completed.stdout)["schema"] == "log-archive-error/v1"
+    else:
+        assert completed.stdout == ""
+    assert completed.stderr.startswith("error: ")
+    assert not (archive / "_fetch_runs").exists()
+    assert not (archive / "_fetch_state").exists()
+
+
+def test_duplicate_selectors_refuse(tmp_path: Path) -> None:
+    archive, short_name = _cli_archive(tmp_path)
+    for arguments in (
+        ("--list", "--machine", short_name, "--machine", short_name),
+        ("--list", "--root", "logs", "--root", "logs"),
+    ):
+        completed = _run(archive, *arguments)
+        assert completed.returncode == 2
+        assert "may be selected only once" in completed.stderr
+
+
+def test_help_survives_a_valid_line_and_names_the_exits(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    completed = _run(archive, "--list", "--help")
+    assert completed.returncode == 0
+    assert completed.stdout.startswith("Usage: fetch_agent_logs.py [--json]")
+    assert "Exit 1" in completed.stdout and "130" in completed.stdout
+    assert not (archive / "_fetch_runs").exists()
+
+    documented = _run(archive, "--json", "--help")
+    assert documented.returncode == 0
+    document = json.loads(documented.stdout)
+    assert document["schema"] == "log-archive/v1"
+    assert document["command"] == "help"
+    assert document["usage"] == completed.stdout
+
+
+def test_json_refusals_carry_the_stderr_words(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    completed = _run(archive, "--json", "--bogus")
+    assert completed.returncode == 2
+    document = json.loads(completed.stdout)
+    assert document == {
+        "schema": "log-archive-error/v1",
+        "kind": "usage",
+        "error": "unknown option: --bogus",
+        "exit_code": 2,
+    }
+    assert completed.stderr == "error: unknown option: --bogus\n"
+
+    unknown = _run(archive, "--json", "--list", "--machine", "nope")
+    assert unknown.returncode == 2
+    assert json.loads(unknown.stdout)["kind"] == "config"
+    assert not (archive / "_fetch_runs").exists()
+
+
+def test_json_as_a_selector_value_is_not_the_flag(tmp_path: Path) -> None:
+    archive = _install_archive(
+        tmp_path,
+        "--json\tunused.invalid\t/tmp/unused\n",
+        "*\tlogs\tlogs\toptional\n",
+    )
+    completed = _run(archive, "--list", "--machine", "--json")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert completed.stdout.startswith("MACHINES\n")
+
+
+def test_list_json_names_the_matrix_and_transports(tmp_path: Path) -> None:
+    archive, short_name = _cli_archive(tmp_path)
+    completed = _run(archive, "--json", "--list")
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stderr == ""
+    document = json.loads(completed.stdout)
+    assert document["schema"] == "log-archive/v1"
+    assert document["command"] == "list"
+    assert document["machines"][0]["short_name"] == short_name
+    assert document["machines"][0]["transport"] == "ssh"
+    (operation,) = document["operations"]
+    assert operation["machine"] == short_name
+    assert operation["transport"] == "local"
+    assert operation["local"] is True
+    assert operation["destination"] == str(archive / short_name / "logs")
+    assert any(rule["pattern"] == "*.sqlite" for rule in document["default_excludes"])
+    assert not (archive / "_fetch_runs").exists()
+
+
+def test_list_judges_the_archive_and_destinations(tmp_path: Path) -> None:
+    """The inspection step shouldn't approve what the run then refuses."""
+    archive, short_name = _cli_archive(tmp_path)
+    archive.chmod(0o755)
+    listed = _run(archive, "--list")
+    assert listed.returncode == 2
+    assert "must be private" in listed.stderr
+    assert listed.stdout == ""
+    archive.chmod(0o700)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (archive / short_name).symlink_to(outside, target_is_directory=True)
+    listed = _run(archive, "--json", "--list")
+    assert listed.returncode == 2
+    assert json.loads(listed.stdout)["kind"] == "safety"
+    assert "contains a symlink" in listed.stderr
+    assert list(outside.iterdir()) == []
+    assert not (archive / "_fetch_runs").exists()
+
+
+def test_history_json_keeps_tsv_spellings(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    missing = _run(archive, "--json", "--history")
+    assert missing.returncode == 0
+    document = json.loads(missing.stdout)
+    assert document["present"] is False
+    assert document["legacy"] is False
+    assert document["rows"] == []
+    assert document["columns"][0] == "run_id"
+
+    assert _run(archive, "--check-sources").returncode == 0
+    viewed = _run(archive, "--json", "--history")
+    document = json.loads(viewed.stdout)
+    assert document["present"] is True
+    (row,) = document["rows"]
+    assert row["mode"] == "check_sources"
+    assert row["exit_code"] == "0"
+    assert isinstance(row["duration_seconds"], str)
+
+    backfilled = _run(archive, "--json", "--backfill-history")
+    assert backfilled.returncode == 0, backfilled.stderr
+    document = json.loads(backfilled.stdout)
+    assert document["command"] == "backfill-history"
+    assert document["added"] == 0
+    assert document["migrated"] is False
+    assert "added 0 missing run(s)" in backfilled.stderr
+
+
+def test_history_that_is_not_utf8_refuses_by_name(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    runs = archive / "_fetch_runs"
+    runs.mkdir(mode=0o700)
+    (runs / "history.tsv").write_bytes(b"run_id\t\xff\n")
+    completed = _run(archive, "--json", "--history")
+    assert completed.returncode == 2
+    assert "Traceback" not in completed.stderr
+    assert json.loads(completed.stdout)["kind"] == "safety"
+
+    (runs / "history.tsv").unlink()
+    outside = tmp_path / "outside-history.tsv"
+    outside.write_text("run_id\n", encoding="utf-8")
+    (runs / "history.tsv").symlink_to(outside)
+    completed = _run(archive, "--history")
+    assert completed.returncode == 2
+    assert "safe owned regular file" in completed.stderr
+
+
+def test_a_json_run_keeps_stdout_for_the_document(tmp_path: Path) -> None:
+    archive, short_name = _cli_archive(tmp_path)
+    completed = _run(archive, "--json", "--check-sources")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    document = json.loads(completed.stdout)
+    assert document["schema"] == "log-archive/v1"
+    assert document["command"] == "check_sources"
+    assert document["summary"]["exit_code"] == 0
+    assert document["summary"]["successful_operations"] == 1
+    (result,) = document["results"]
+    assert result["machine"] == short_name
+    assert result["status"] == "present"
+    assert document["progress_error"] is None
+    receipt = Path(document["receipt"])
+    assert (receipt / "run.tsv").is_file()
+    assert "Mode: check_sources" in completed.stderr
+    assert "Mode: check_sources" in (receipt / "fetch.log").read_text(encoding="utf-8")
+
+
+def test_a_failed_json_run_is_still_one_document(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path, present=False)
+    completed = _run(archive, "--json", "--check-sources")
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    document = json.loads(completed.stdout)
+    assert document["summary"]["status"] == "failed"
+    assert document["summary"]["failed_operations"] == 1
+    assert Path(document["receipt"]).is_dir()
+
+
+def test_a_held_lock_answers_json_without_a_receipt(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    state = archive / "_fetch_state"
+    state.mkdir(mode=0o700)
+    lock = (state / "fetch.lock").open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        completed = _run(archive, "--json", "--check-sources")
+    finally:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
+    assert completed.returncode == 2
+    assert json.loads(completed.stdout)["kind"] == "lock_busy"
+
+
+def test_output_that_cannot_land_is_exit_two(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    with Path("/dev/full").open("wb") as full:
+        completed = subprocess.run(
+            [str(archive / "fetch_agent_logs.sh"), "--list"],
+            cwd=archive,
+            stdout=full,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    assert completed.returncode == 2
+    assert "cannot write output" in completed.stderr
+    assert "Traceback" not in completed.stderr
+
+    process = subprocess.Popen(
+        [str(archive / "fetch_agent_logs.sh"), "--list"],
+        cwd=archive,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdout is not None and process.stderr is not None
+    process.stdout.close()
+    assert process.wait() == 2
+    assert "Broken pipe" in process.stderr.read()
+
+
+def test_broken_progress_does_not_kill_a_run(tmp_path: Path) -> None:
+    """The log file is the record, so the receipt still seals."""
+    archive, _ = _cli_archive(tmp_path)
+    process = subprocess.Popen(
+        [str(archive / "fetch_agent_logs.sh"), "--check-sources"],
+        cwd=archive,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={key: value for key, value in os.environ.items() if key != "SSH_AUTH_SOCK"},
+    )
+    assert process.stdout is not None and process.stderr is not None
+    process.stdout.close()
+    assert process.wait() == 0
+    stderr = process.stderr.read()
+    assert "Traceback" not in stderr
+    receipt = _latest_receipt(archive)
+    assert "Mode: check_sources" in (receipt / "fetch.log").read_text(encoding="utf-8")
+    assert stat.S_IMODE(receipt.stat().st_mode) == 0o500
+
+
+def test_a_refusal_does_not_echo_controls_or_pages(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    completed = _run(archive, "--json", "--bogus\nforged" + "x" * 500)
+    assert completed.returncode == 2
+    assert "\nforged" not in completed.stderr
+    assert len(completed.stderr) < 300
+    assert json.loads(completed.stdout)["kind"] == "usage"
+
+
+# --- a blocked stream, a broken archive, and strange filenames ----------------
+#
+# The pipe cases here aren't timing races. Each one waits on something
+# it can observe -- a pipe that's exactly full, a receipt whose
+# run.tsv is complete, a log line -- and the fetcher sits in a state
+# that outlasts the wait either way, so a hot machine only changes
+# which of two equivalent moments the signal lands in. The generous
+# bounds distinguish "wedged" from "slow"; none of them measures a
+# duration.
+
+
+def _unread_bytes(descriptor: int) -> int:
+    count = array.array("i", [0])
+    fcntl.ioctl(descriptor, termios.FIONREAD, count, True)
+    return int(count[0])
+
+
+def _pipe_is_full(write_end: int) -> bool:
+    poller = select.poll()
+    poller.register(write_end, select.POLLOUT)
+    return not poller.poll(0)
+
+
+def _wait_until(predicate: Callable[[], bool], description: str) -> None:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"60s without {description}")
+
+
+def _stream_environment(fake_bin: Path) -> dict[str, str]:
+    fake_bin.mkdir(exist_ok=True)
+    if not (fake_bin / "tmux").exists():
+        (fake_bin / "tmux").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (fake_bin / "tmux").chmod(0o755)
+    environment = dict(os.environ)
+    environment.pop("SSH_AUTH_SOCK", None)
+    environment["PATH"] = f"{fake_bin}{os.pathsep}{environment['PATH']}"
+    return environment
+
+
+def _only_receipt(archive: Path) -> Path | None:
+    runs = archive / "_fetch_runs"
+    if not runs.is_dir():
+        return None
+    receipts = [
+        path
+        for path in runs.iterdir()
+        if path.is_dir() and not path.is_symlink()
+    ]
+    return receipts[0] if len(receipts) == 1 else None
+
+
+def _receipt_is_open(archive: Path) -> bool:
+    receipt = _only_receipt(archive)
+    if receipt is None or not (receipt / "run.tsv").exists():
+        return False
+    return "min_free_bytes" in (receipt / "run.tsv").read_text(
+        encoding="utf-8", errors="replace"
+    )
+
+
+def _assert_sealed_interrupted(archive: Path) -> Path:
+    receipt = _latest_receipt(archive)
+    assert stat.S_IMODE(receipt.stat().st_mode) == 0o500
+    rows = _read_tsv(receipt / "results.tsv")
+    assert rows and all(row["status"] == "interrupted" for row in rows)
+    history = _read_tsv(archive / "_fetch_runs" / "history.tsv")
+    assert len(history) == 1 and history[0]["run_id"] == receipt.name
+    log = (receipt / "fetch.log").read_text(encoding="utf-8")
+    assert "interrupted" in log.lower()
+    assert f"Metadata: {receipt}" in log
+    return receipt
+
+
+def test_a_full_pipe_at_the_run_header_still_seals_the_receipt(
+    tmp_path: Path,
+) -> None:
+    """The header belongs inside the region that guarantees finalization.
+
+    It used to sit before it, so a reader that stopped, plus a signal,
+    left an unsealed receipt at 130 with an empty log. The fake tmux
+    sleeps so the run is still a run even on a machine slow enough
+    that the progress bound expires before the test gets its signal
+    in; either moment has to end the same way.
+    """
+    archive, _ = _cli_archive(tmp_path)
+    fake_bin = tmp_path / "stream-bin"
+    fake_bin.mkdir()
+    (fake_bin / "tmux").write_text("#!/bin/sh\nsleep 120\n", encoding="utf-8")
+    (fake_bin / "tmux").chmod(0o755)
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)
+    try:
+        while True:
+            os.write(write_end, b"x" * 65536)
+    except BlockingIOError:
+        pass
+    os.set_blocking(write_end, True)
+    assert _unread_bytes(read_end) == fcntl.fcntl(read_end, fcntl.F_GETPIPE_SZ)
+    errors = (tmp_path / "stderr.txt").open("wb")
+    process = subprocess.Popen(
+        [str(archive / "fetch_agent_logs.sh"), "--check-sources"],
+        cwd=archive,
+        stdout=write_end,
+        stderr=errors,
+        env=_stream_environment(fake_bin),
+    )
+    os.close(write_end)
+    try:
+        _wait_until(lambda: _receipt_is_open(archive), "an open receipt")
+        process.send_signal(signal.SIGINT)
+        # Nobody drains the pipe. Exiting at all is the proof.
+        assert process.wait(timeout=60) == 1
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        errors.close()
+        os.close(read_end)
+    receipt = _assert_sealed_interrupted(archive)
+    assert "Run: " in (receipt / "fetch.log").read_text(encoding="utf-8")
+    assert "Traceback" not in (tmp_path / "stderr.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_a_full_pipe_during_the_run_cannot_wedge_finalization(
+    tmp_path: Path, signum: int
+) -> None:
+    """Finalization ignores signals, so it mustn't wait for a reader.
+
+    A fetch blocked on rsync's progress, interrupted, used to try the
+    same full stdout again under ``SIG_IGN`` and stay there, with
+    SIGKILL as the only exit. The fake rsync emits far more than a
+    pipe holds and then sleeps, so the run is either stalled on
+    progress or waiting on rsync when the signal lands.
+    """
+    archive, _ = _cli_archive(tmp_path)
+    fake_bin = tmp_path / "stream-bin"
+    fake_bin.mkdir()
+    rsync = fake_bin / "rsync"
+    rsync.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys, time\n"
+        "sys.stdout.write('r' * (2 * 1024 * 1024))\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(120)\n",
+        encoding="utf-8",
+    )
+    rsync.chmod(0o755)
+    read_end, write_end = os.pipe()
+    errors = (tmp_path / "stderr.txt").open("wb")
+    process = subprocess.Popen(
+        [str(archive / "fetch_agent_logs.sh")],
+        cwd=archive,
+        stdout=write_end,
+        stderr=errors,
+        env=_stream_environment(fake_bin),
+    )
+    try:
+        # Small header lines fragment a pipe's buffers, so "no longer
+        # writable" is the observable fact rather than a byte count
+        # that may never reach the nominal capacity.
+        _wait_until(lambda: _pipe_is_full(write_end), "a pipe filled by progress")
+        process.send_signal(signum)
+        # No second signal and nobody draining: finalization ignores
+        # termination, so exiting here is what proves it didn't try
+        # to wait for this reader. Racing more signals against a
+        # finalization that may already have finished would only test
+        # the scheduler.
+        assert process.wait(timeout=60) == 1
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        errors.close()
+        os.close(write_end)
+        os.close(read_end)
+    _assert_sealed_interrupted(archive)
+    stderr = (tmp_path / "stderr.txt").read_text(encoding="utf-8")
+    assert "progress to stdout stopped" in stderr
+    assert "Traceback" not in stderr
+
+
+@pytest.mark.parametrize(
+    ("signum", "expected"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)]
+)
+def test_a_signal_during_the_final_document_adds_no_second_one(
+    tmp_path: Path, signum: int, expected: int
+) -> None:
+    """Half a document plus an exit parses as an interruption, and
+    that's more than half a document with an error glued to it does."""
+    archive, _ = _cli_archive(tmp_path)
+    module = _fetcher_module()
+    columns = module.HISTORY_COLUMNS  # type: ignore[attr-defined]
+    runs = archive / "_fetch_runs"
+    runs.mkdir(mode=0o700)
+    rows = "".join(
+        "\t".join([f"run-{index:05d}-" + "y" * 200] + [""] * (len(columns) - 1))
+        + "\n"
+        for index in range(3000)
+    )
+    (runs / "history.tsv").write_text("\t".join(columns) + "\n" + rows, encoding="utf-8")
+    read_end, write_end = os.pipe()
+    errors = (tmp_path / "stderr.txt").open("wb")
+    process = subprocess.Popen(
+        [str(archive / "fetch_agent_logs.sh"), "--json", "--history"],
+        cwd=archive,
+        stdout=write_end,
+        stderr=errors,
+        env=_stream_environment(tmp_path / "stream-bin"),
+    )
+    os.close(write_end)
+    capacity = fcntl.fcntl(read_end, fcntl.F_GETPIPE_SZ)
+    try:
+        _wait_until(
+            lambda: _unread_bytes(read_end) == capacity,
+            "the final document filling the pipe",
+        )
+        process.send_signal(signum)
+        # Still nobody draining: a refusal that tried to write its own
+        # document here would block until somebody did.
+        assert process.wait(timeout=60) == expected
+        data = b""
+        while True:
+            chunk = os.read(read_end, 65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        errors.close()
+        os.close(read_end)
+    assert data.startswith(b"{")
+    assert b"log-archive-error" not in data
+    assert "interrupted" in (tmp_path / "stderr.txt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("signum", "expected"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)]
+)
+@pytest.mark.parametrize("refusal", ["usage", "safety"])
+def test_a_signal_during_the_error_document_is_not_a_traceback(
+    tmp_path: Path, refusal: str, signum: int, expected: int
+) -> None:
+    """An error document is a final document too.
+
+    It's written from an ``except`` handler, so nothing above the
+    refusal caught what a signal raised while it blocked on a full
+    pipe: SIGINT killed the process with a traceback and SIGTERM
+    exited 1, where the documented exits are 130 and 143. The pipe
+    starts full, and the stderr note is the observable state -- once
+    it has landed, the refusal is either building its document or
+    blocked writing it, and either moment has to end the same way.
+    """
+    archive, _ = _cli_archive(tmp_path)
+    if refusal == "safety":
+        (archive / "_fetch_runs").write_text("x", encoding="utf-8")
+        arguments = ["--json", "--list"]
+    else:
+        arguments = ["--json", "--bogus"]
+    read_end, write_end = os.pipe()
+    os.set_blocking(write_end, False)
+    try:
+        while True:
+            os.write(write_end, b"x" * 65536)
+    except BlockingIOError:
+        pass
+    os.set_blocking(write_end, True)
+    capacity = fcntl.fcntl(read_end, fcntl.F_GETPIPE_SZ)
+    assert _unread_bytes(read_end) == capacity
+    errors_path = tmp_path / "stderr.txt"
+    errors = errors_path.open("wb")
+    process = subprocess.Popen(
+        [str(archive / "fetch_agent_logs.sh"), *arguments],
+        cwd=archive,
+        stdout=write_end,
+        stderr=errors,
+        env=_stream_environment(tmp_path / "stream-bin"),
+    )
+    os.close(write_end)
+    try:
+        _wait_until(
+            lambda: errors_path.read_bytes().endswith(b"\n"),
+            "the refusal's stderr note",
+        )
+        process.send_signal(signum)
+        # Nobody drains the pipe. Exiting at the documented code,
+        # rather than tracing back, is the whole proof.
+        assert process.wait(timeout=60) == expected
+        data = b""
+        while True:
+            chunk = os.read(read_end, 65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        errors.close()
+        os.close(read_end)
+    # No byte of the document landed, and no second attempt followed.
+    assert data == b"x" * capacity
+    stderr = errors_path.read_text(encoding="utf-8")
+    assert "Traceback" not in stderr
+    assert "run interrupted by" in stderr
+    assert stderr.startswith("error: ")
+    assert len(stderr.splitlines()) == 2
+
+
+def test_a_fifo_history_or_config_refuses_instead_of_hanging(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path / "history-case")
+    (archive / "_fetch_runs").mkdir(mode=0o700)
+    os.mkfifo(archive / "_fetch_runs" / "history.tsv", 0o600)
+    completed = subprocess.run(
+        [str(archive / "fetch_agent_logs.sh"), "--json", "--history"],
+        cwd=archive,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env=_stream_environment(tmp_path / "stream-bin"),
+    )
+    assert completed.returncode == 2
+    assert json.loads(completed.stdout)["kind"] == "safety"
+
+    archive, _ = _cli_archive(tmp_path / "config-case")
+    (archive / "machines.tsv").unlink()
+    os.mkfifo(archive / "machines.tsv", 0o600)
+    completed = subprocess.run(
+        [str(archive / "fetch_agent_logs.sh"), "--list"],
+        cwd=archive,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env=_stream_environment(tmp_path / "stream-bin"),
+    )
+    assert completed.returncode == 2
+    assert "owned regular file" in completed.stderr
+
+
+def _history_columns() -> tuple[str, ...]:
+    module = _fetcher_module()
+    columns: tuple[str, ...] = module.HISTORY_COLUMNS  # type: ignore[attr-defined]
+    return columns
+
+
+def _archive_snapshot(archive: Path) -> dict[str, tuple[int, str]]:
+    snapshot: dict[str, tuple[int, str]] = {}
+    for path in sorted(archive.rglob("*")):
+        metadata = path.lstat()
+        detail = (
+            os.readlink(path) if stat.S_ISLNK(metadata.st_mode) else str(metadata.st_size)
+        )
+        snapshot[str(path.relative_to(archive))] = (metadata.st_mode, detail)
+    snapshot["."] = (archive.lstat().st_mode, "")
+    return snapshot
+
+
+def _restore_modes(archive: Path) -> None:
+    for root, directories, files in os.walk(archive):
+        os.chmod(root, 0o700)
+        for name in files:
+            path = Path(root) / name
+            if not path.is_symlink():
+                path.chmod(0o600)
+        del directories
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("runs-symlink", "symlink"),
+        ("state-file", "not a directory"),
+        ("lock-symlink", "fetch lock is not a regular file"),
+        ("lock-fifo", "fetch lock is not a regular file"),
+        ("latest-file", "non-symlink latest"),
+        ("malformed-history", "unsupported history schema"),
+        ("duplicate-history", "duplicate or empty run_id"),
+        ("history-readonly", "appendable (permissions)"),
+        ("archive-readonly", "archive cannot hold"),
+        ("destination-missing-readonly", "archive cannot hold"),
+        ("partials-symlink", "symlink"),
+        ("partials-readonly-intermediate", "archive cannot hold"),
+    ],
+)
+def test_list_judges_the_archive_state_a_run_would_meet(
+    tmp_path: Path, case: str, expected: str
+) -> None:
+    """Each of these listed cleanly once and refused the next run.
+
+    The snapshot around the list is the other half: judging the state
+    is read-only work, so no directory appears and no mode moves.
+    """
+    archive, short_name = _cli_archive(tmp_path)
+    runs = archive / "_fetch_runs"
+    state = archive / "_fetch_state"
+    columns = _history_columns()
+    if case == "runs-symlink":
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        runs.symlink_to(outside, target_is_directory=True)
+    elif case == "state-file":
+        state.write_text("x", encoding="utf-8")
+    elif case == "lock-symlink":
+        state.mkdir(mode=0o700)
+        (state / "fetch.lock").symlink_to(tmp_path / "nope")
+    elif case == "lock-fifo":
+        state.mkdir(mode=0o700)
+        os.mkfifo(state / "fetch.lock", 0o600)
+    elif case == "latest-file":
+        runs.mkdir(mode=0o700)
+        (runs / "latest").write_text("x", encoding="utf-8")
+    elif case == "malformed-history":
+        runs.mkdir(mode=0o700)
+        (runs / "history.tsv").write_text("bogus\n", encoding="utf-8")
+    elif case == "duplicate-history":
+        runs.mkdir(mode=0o700)
+        row = "\t".join(["x"] + [""] * (len(columns) - 1)) + "\n"
+        (runs / "history.tsv").write_text(
+            "\t".join(columns) + "\n" + row + row, encoding="utf-8"
+        )
+    elif case == "history-readonly":
+        runs.mkdir(mode=0o700)
+        (runs / "history.tsv").write_text("\t".join(columns) + "\n", encoding="utf-8")
+        (runs / "history.tsv").chmod(0o400)
+    elif case == "archive-readonly":
+        archive.chmod(0o500)
+    elif case == "destination-missing-readonly":
+        runs.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        archive.chmod(0o500)
+    elif case == "partials-symlink":
+        (state / "partials").mkdir(parents=True, mode=0o700)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (state / "partials" / short_name).symlink_to(outside, target_is_directory=True)
+    else:
+        (state / "partials").mkdir(parents=True, mode=0o700)
+        (state / "partials").chmod(0o500)
+    try:
+        before = _archive_snapshot(archive)
+        listed = _run(archive, "--json", "--list")
+        assert listed.returncode == 2, listed.stdout + listed.stderr
+        assert json.loads(listed.stdout)["kind"] == "safety"
+        assert expected in listed.stderr
+        assert _archive_snapshot(archive) == before
+    finally:
+        _restore_modes(archive)
+
+
+def test_list_does_not_refuse_what_a_run_simply_repairs(tmp_path: Path) -> None:
+    """A runs or machine directory at 0500 gets reset by the run, and
+    refusing it in the list would be its own kind of lying."""
+    archive, short_name = _cli_archive(tmp_path)
+    for path in (
+        archive / "_fetch_runs",
+        archive / "_fetch_state",
+        archive / short_name,
+    ):
+        path.mkdir(mode=0o700)
+        path.chmod(0o500)
+    try:
+        before = _archive_snapshot(archive)
+        listed = _run(archive, "--json", "--list")
+        assert listed.returncode == 0, listed.stdout + listed.stderr
+        assert _archive_snapshot(archive) == before
+    finally:
+        _restore_modes(archive)
+
+
+def test_latest_and_partials_refuse_before_a_receipt_exists(tmp_path: Path) -> None:
+    archive, short_name = _cli_archive(tmp_path / "latest-case")
+    runs = archive / "_fetch_runs"
+    runs.mkdir(mode=0o700)
+    (runs / "latest").write_text("x", encoding="utf-8")
+    completed = _run(archive, "--json", "--check-sources")
+    assert completed.returncode == 2
+    assert json.loads(completed.stdout)["kind"] == "safety"
+    assert [path.name for path in runs.iterdir()] == ["latest"]
+
+    archive, short_name = _cli_archive(tmp_path / "partials-case")
+    partials = archive / "_fetch_state" / "partials"
+    partials.mkdir(parents=True, mode=0o700)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (partials / short_name).symlink_to(outside, target_is_directory=True)
+    completed = _run(archive, "--json")
+    assert completed.returncode == 2, completed.stdout + completed.stderr
+    assert json.loads(completed.stdout)["kind"] == "safety"
+    assert "internal_error" not in completed.stdout
+    assert not (archive / "_fetch_runs").exists()
+    assert list(outside.iterdir()) == []
+
+
+def test_a_non_utf8_archive_path_has_one_spelling_everywhere(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / "logs").mkdir(parents=True)
+    (home / "logs" / "event.jsonl").write_text("{}\n", encoding="utf-8")
+    _, machine_row = _local_machine_row(home)
+    parent = tmp_path / os.fsdecode(b"strange-\xff")
+    parent.mkdir()
+    archive = _install_archive(parent, machine_row, "*\tlogs\tlogs\trequired\n")
+    # The test interpreter directly, because this case is about the
+    # fetcher's spelling and a launcher shim on some hosts won't even
+    # accept a non-UTF-8 argv.
+    completed = subprocess.run(
+        [sys.executable, str(archive / "fetch_agent_logs.py"), "--json", "--check-sources"],
+        cwd=archive,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_stream_environment(tmp_path / "stream-bin"),
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    document = json.loads(completed.stdout)
+    assert r"\udcff" in document["receipt"]
+    receipt = _latest_receipt(archive)
+    assert r"strange-\udcff" in (receipt / "run.tsv").read_text(encoding="utf-8")
+    assert r"strange-\udcff" in (receipt / "fetch.log").read_text(encoding="utf-8")
+
+
+def test_retained_and_source_names_that_are_not_utf8_stay_readable(
+    tmp_path: Path,
+) -> None:
+    """Log archives are exactly where strange filenames accumulate,
+    so the warning, the manifest and the log all need the escape --
+    and a lone surrogate escape in JSONL isn't one a strict reader
+    takes back."""
+    archive, short_name = _cli_archive(tmp_path)
+    source = tmp_path / "home" / "logs"
+    (source / os.fsdecode(b"new-\xff.txt")).write_bytes(b"new\n")
+    destination = archive / short_name / "logs"
+    destination.mkdir(parents=True, mode=0o700)
+    (destination / os.fsdecode(b"bad-\xff.db")).write_bytes(b"x")
+    completed = _run(archive, "--json")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert json.loads(completed.stdout)["results"][0]["status"] == "fetched"
+    receipt = _latest_receipt(archive)
+    for name in ("warnings.jsonl", f"manifests/{short_name}/logs.jsonl"):
+        raw = (receipt / name).read_bytes()
+        assert not re.search(rb"(?<!\\)\\udcff", raw), name
+    warnings = [
+        json.loads(line)
+        for line in (receipt / "warnings.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(warning["path"] == r"bad-\udcff.db" for warning in warnings)
+    manifest = [
+        json.loads(line)
+        for line in (receipt / "manifests" / short_name / "logs.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert any(entry["path"] == r"new-\udcff.txt" for entry in manifest)
+    assert r"bad-\udcff.db" in (receipt / "fetch.log").read_text(encoding="utf-8")
+
+
+def test_leading_zeros_are_not_digits_of_the_reserve(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    completed = _run(archive, "--dry-run", "--min-free-bytes", "0" * 5000)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    completed = _run(archive, "--dry-run", "--min-free-bytes", "1" + "0" * 5000)
+    assert completed.returncode == 2
+    assert "too many digits" in completed.stderr
+
+
+def test_a_config_field_cannot_forge_a_log_line(tmp_path: Path) -> None:
+    archive = _install_archive(
+        tmp_path,
+        '"bad\nforged' + "x" * 400 + '"\thost.example.com\t/home/x\n',
+        "*\tlogs\tlogs\toptional\n",
+    )
+    completed = _run(archive, "--json", "--list")
+    assert completed.returncode == 2
+    assert completed.stderr.count("\n") == 1
+    assert len(completed.stderr) < 300
+    assert len(json.loads(completed.stdout)["error"]) < 300
+
+
+def test_both_pipes_closed_is_still_exit_two(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    out_read, out_write = os.pipe()
+    err_read, err_write = os.pipe()
+    os.close(out_read)
+    os.close(err_read)
+    process = subprocess.Popen(
+        [str(archive / "fetch_agent_logs.sh"), "--list"],
+        cwd=archive,
+        stdout=out_write,
+        stderr=err_write,
+        env=_stream_environment(tmp_path / "stream-bin"),
+    )
+    os.close(out_write)
+    os.close(err_write)
+    assert process.wait(timeout=60) == 2
+
+
+def test_history_display_shows_damage_that_a_run_refuses(tmp_path: Path) -> None:
+    """Showing a damaged history is how somebody diagnoses it. The
+    words just don't claim the archive was judged, and a quoted field
+    comes back as the parser read it rather than as its exact bytes."""
+    archive, _ = _cli_archive(tmp_path)
+    columns = _history_columns()
+    runs = archive / "_fetch_runs"
+    runs.mkdir(mode=0o700)
+    def row(run_id: str) -> str:
+        return "\t".join([run_id] + [""] * (len(columns) - 1)) + "\n"
+
+    history = runs / "history.tsv"
+    history.write_text(
+        "\t".join(columns) + "\n" + row("x") + row("x") + row("") + row('"x""y"'),
+        encoding="utf-8",
+    )
+    viewed = _run(archive, "--json", "--history")
+    assert viewed.returncode == 0, viewed.stderr
+    assert [item["run_id"] for item in json.loads(viewed.stdout)["rows"]] == [
+        "x",
+        "x",
+        "",
+        'x"y',
+    ]
+    history.chmod(0)
+    try:
+        completed = _run(archive, "--json", "--history")
+        assert completed.returncode == 2
+        assert "permissions" in completed.stderr
+        assert "owned" not in completed.stderr
+    finally:
+        history.chmod(0o600)
+
+
+def test_the_backfill_count_and_rows_are_one_observation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    module = _fetcher_module()
+    original = module._read_history  # type: ignore[attr-defined]
+    lock_was_held: list[bool] = []
+
+    def read_history(archive_dir: Path) -> object:
+        with (archive_dir / "_fetch_state" / "fetch.lock").open("a+") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_was_held.append(True)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                lock_was_held.append(False)
+        return original(archive_dir)
+
+    monkeypatch.setattr(module, "_read_history", read_history)
+    monkeypatch.setattr(module, "__file__", str(archive / "fetch_agent_logs.py"))
+    assert module._main(("--json", "--backfill-history")) == 0  # type: ignore[attr-defined]
+    capfd.readouterr()
+    assert lock_was_held == [True]
+
+
+def test_the_help_scopes_the_list_and_exit_two_honestly(tmp_path: Path) -> None:
+    archive, _ = _cli_archive(tmp_path)
+    completed = _run(archive, "--help")
+    usage = " ".join(completed.stdout.split())
+    assert "doesn't require rsync, du, ssh or agentcloudctl" in usage
+    assert "that the lock is free" in usage
+    assert "damaged receipt" in usage
+    assert "a final answer that can't be written" in usage
+    assert "Lost progress doesn't change a run's exit" in usage
+    assert "an error document included" in usage
+    assert "that a destination's contents can be read" in usage
+    assert "even when every operation had already been recorded" in usage
+
+
+@pytest.mark.parametrize(
+    "case", ["runs", "state", "machine", "partials-intermediate"]
+)
+def test_an_unsearchable_directory_is_named_instead_of_its_child(
+    tmp_path: Path, case: str
+) -> None:
+    """A directory nobody can look inside makes every name below it
+    answer Permission denied, so naming the child would send the
+    reader after a history file or a lock that may not exist."""
+    archive, short_name = _cli_archive(tmp_path)
+    if case == "runs":
+        directory = archive / "_fetch_runs"
+        child = directory / "history.tsv"
+    elif case == "state":
+        directory = archive / "_fetch_state"
+        child = directory / "fetch.lock"
+    elif case == "machine":
+        directory = archive / short_name
+        child = directory / "logs"
+    else:
+        directory = archive / "_fetch_state" / "partials"
+        child = directory / short_name
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o400)
+    try:
+        # A presence check isn't held to partials only a transfer
+        # creates, so that case speaks for the list and a dry run.
+        actions = [("--json", "--list"), ("--json", "--dry-run")]
+        if case != "partials-intermediate":
+            actions.append(("--json", "--check-sources"))
+        for arguments in actions:
+            completed = _run(archive, *arguments)
+            assert completed.returncode == 2, completed.stdout + completed.stderr
+            assert json.loads(completed.stdout)["kind"] == "safety"
+            assert "isn't searchable" in completed.stderr
+            assert str(directory) in completed.stderr
+            assert str(child) not in completed.stderr
+        if case == "runs":
+            viewed = _run(archive, "--json", "--history")
+            assert viewed.returncode == 2
+            assert str(directory) in viewed.stderr
+            assert str(child) not in viewed.stderr
+    finally:
+        directory.chmod(0o700)
+
+
+def test_an_unsearchable_leaf_a_run_resets_still_lists(tmp_path: Path) -> None:
+    """The other half of the line: the run repairs an existing
+    destination before it scans one and resets the partials leaf
+    before rsync uses it, so 0400 there isn't a refusal the list
+    gets to invent."""
+    archive, short_name = _cli_archive(tmp_path)
+    destination = archive / short_name / "logs"
+    partials_leaf = archive / "_fetch_state" / "partials" / short_name / "logs"
+    for path in (destination, partials_leaf):
+        path.mkdir(parents=True, mode=0o700)
+        (path / "old.jsonl").write_text("{}\n", encoding="utf-8")
+        path.chmod(0o400)
+    try:
+        listed = _run(archive, "--json", "--list")
+        assert listed.returncode == 0, listed.stdout + listed.stderr
+        # The list is read-only, so approving the leaves didn't repair
+        # them on the run's behalf.
+        for path in (destination, partials_leaf):
+            assert stat.S_IMODE(path.lstat().st_mode) == 0o400
+    finally:
+        for path in (destination, partials_leaf):
+            path.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    ("mode", "contents"),
+    [(0o400, True), (0o000, False), (0o100, False), (0o500, True)],
+)
+def test_an_existing_destination_is_repaired_before_it_is_scanned(
+    tmp_path: Path, mode: int, contents: bool
+) -> None:
+    """Capacity is judged by expected growth, so the destination scan
+    comes long before the transfer would have reset the leaf. A
+    nonempty destination at 0400 listed cleanly and then failed the
+    dry run as an internal error, because reading its names takes
+    ``r`` while statting its children takes ``x``; empty leaves at
+    0000 and 0100 failed at the scan itself."""
+    archive, short_name = _cli_archive(tmp_path)
+    destination = archive / short_name / "logs"
+    destination.mkdir(parents=True, mode=0o700)
+    if contents:
+        (destination / "old.jsonl").write_text("{}\n", encoding="utf-8")
+    destination.chmod(mode)
+    try:
+        assert _run(archive, "--json", "--list").returncode == 0
+        completed = _run(archive, "--json", "--dry-run")
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        document = json.loads(completed.stdout)
+        assert document["summary"]["status"] in {"complete", "complete_with_warnings"}
+        assert [result["status"] for result in document["results"]] == [
+            "dry_run_complete"
+        ]
+        assert stat.S_IMODE(destination.lstat().st_mode) == 0o700
+    finally:
+        destination.chmod(0o700)
+
+
+def test_a_partials_leaf_nobody_can_read_still_runs(tmp_path: Path) -> None:
+    """The half of the leaf judgement that already held: nothing reads
+    the partials leaf before ``ensure_safe_directory`` resets it, and
+    repairing the destination earlier mustn't move that."""
+    archive, short_name = _cli_archive(tmp_path)
+    leaf = archive / "_fetch_state" / "partials" / short_name / "logs"
+    leaf.mkdir(parents=True, mode=0o700)
+    (leaf / "old.jsonl").write_text("{}\n", encoding="utf-8")
+    leaf.chmod(0o000)
+    try:
+        completed = _run(archive, "--json", "--dry-run")
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert stat.S_IMODE(leaf.lstat().st_mode) == 0o700
+    finally:
+        leaf.chmod(0o700)
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_a_breached_reserve_neither_repairs_nor_creates_a_destination(
+    tmp_path: Path, present: bool
+) -> None:
+    """Repairing a destination belongs to the scan that needs it. A
+    reserve that's already breached refuses on the disk alone, so it
+    shouldn't chmod a leaf that's there or create directories for a
+    run it's about to refuse."""
+    archive, short_name = _cli_archive(tmp_path)
+    destination = archive / short_name / "logs"
+    if present:
+        destination.mkdir(parents=True, mode=0o700)
+        (destination / "old.jsonl").write_text("{}\n", encoding="utf-8")
+        destination.chmod(0o400)
+    try:
+        completed = _run(
+            archive, "--json", "--dry-run", "--min-free-bytes", "1000000000000000000"
+        )
+        assert completed.returncode == 1, completed.stdout + completed.stderr
+        document = json.loads(completed.stdout)
+        assert [result["status"] for result in document["results"]] == [
+            "capacity_blocked"
+        ]
+        if present:
+            assert stat.S_IMODE(destination.lstat().st_mode) == 0o400
+        else:
+            assert not (archive / short_name).exists()
+            assert not (archive / "_fetch_state" / "partials").exists()
+    finally:
+        if present:
+            destination.chmod(0o700)
+
+
+@pytest.mark.parametrize("ending", ["sigint", "sigterm", "internal"])
+def test_a_run_stopped_after_its_last_result_still_fails(
+    tmp_path: Path,
+    ending: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """The summary used to derive everything from the results, so an
+    interrupted run earned its exit 1 only from the incomplete
+    results finalization invents for work that hadn't run yet. Once
+    every operation is recorded there are none left to invent, and
+    the window isn't small: ``record`` appends the result before it
+    writes the ``Result:`` line, and that line polls a full pipe for
+    ten seconds. A real signal there sealed a "complete" receipt at
+    exit 0 while the log said the user had interrupted it.
+
+    The fault lands in that line rather than through a pipe tuned to
+    fill under it, because a committed case shouldn't depend on the
+    test getting scheduled inside the product's ten-second silence
+    bound on a hot machine. The real full-pipe cases above already
+    prove that signals reach this handler.
+    """
+    archive, _ = _cli_archive(tmp_path)
+    module = _fetcher_module()
+    logger_type = module.RunLogger  # type: ignore[attr-defined]
+    original_line = logger_type.line
+    stopped: list[str] = []
+
+    def line(self: object, message: str = "", *, error: bool = False) -> None:
+        original_line(self, message, error=error)
+        if message.startswith("Result:") and not stopped:
+            stopped.append(message)
+            if ending == "sigint":
+                raise KeyboardInterrupt
+            if ending == "sigterm":
+                raise module.RunInterrupted("run interrupted by SIGTERM")  # type: ignore[attr-defined]
+            raise RuntimeError("the run stopped after its last result")
+
+    monkeypatch.setattr(logger_type, "line", line)
+    monkeypatch.setattr(module, "__file__", str(archive / "fetch_agent_logs.py"))
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    environment = _stream_environment(tmp_path / "stream-bin")
+    monkeypatch.setenv("PATH", environment["PATH"])
+    assert module._main(("--json", "--check-sources")) == 1  # type: ignore[attr-defined]
+    document = json.loads(capfd.readouterr().out)
+    assert stopped, "the fault never landed in the last progress line"
+    assert document["summary"]["status"] == "failed"
+    assert document["summary"]["exit_code"] == 1
+    # The counts stay the results' own: the run failed, and no
+    # operation did.
+    assert document["summary"]["successful_operations"] == 1
+    assert document["summary"]["failed_operations"] == 0
+    assert [result["status"] for result in document["results"]] == ["present"]
+    history = _read_tsv(archive / "_fetch_runs" / "history.tsv")
+    assert [(row["status"], row["exit_code"]) for row in history] == [("failed", "1")]
+    receipt = _latest_receipt(archive)
+    assert stat.S_IMODE(receipt.stat().st_mode) == 0o500
+    log = (receipt / "fetch.log").read_text(encoding="utf-8")
+    assert "interrupted" in log.lower() or "failed unexpectedly" in log
+
+
+def test_an_empty_history_shows_as_present_with_no_rows(tmp_path: Path) -> None:
+    """A run accepts an empty history and writes the header, and the
+    list approves it. Calling the same file an unsupported schema in
+    the display was the two disagreeing for no reason."""
+    archive, _ = _cli_archive(tmp_path)
+    runs = archive / "_fetch_runs"
+    runs.mkdir(mode=0o700)
+    (runs / "history.tsv").write_text("", encoding="utf-8")
+    viewed = _run(archive, "--json", "--history")
+    assert viewed.returncode == 0, viewed.stderr
+    document = json.loads(viewed.stdout)
+    assert document["present"] is True
+    assert document["legacy"] is False
+    assert document["rows"] == []
+    assert document["columns"] == list(_history_columns())
+    assert _run(archive, "--history").stdout == "\t".join(_history_columns()) + "\n"
+    assert _run(archive, "--list").returncode == 0

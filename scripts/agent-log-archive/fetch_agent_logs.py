@@ -18,6 +18,7 @@ import io
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -28,7 +29,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import FrameType
 from typing import TextIO
@@ -63,6 +64,18 @@ AGENTCLOUD_EXEC = ("agentcloudctl", "node", "exec")
 PROBE_TIMEOUT_S = 240.0
 MANIFEST_TIMEOUT_S = 900.0
 AGENT_PROBE_TIMEOUT_S = 10.0
+#: How long progress may go without a reader accepting one byte.
+#:
+#: Progress is best-effort, because the run log is the record, but a
+#: stream that errors isn't the only failure: a pipe whose reader has
+#: stopped accepts nothing and raises nothing, and an ordinary blocking
+#: write there would hold a fetch -- and, worse, its finalization under
+#: ignored signals -- for as long as that reader stays away. The bound
+#: is on silence rather than on the write as a whole, so a slow reader
+#: that keeps draining never trips it however much rsync says; once it
+#: trips, the logger gives up on that stream for the rest of the run.
+#: Finalization doesn't wait at all, and notes on stderr don't either.
+PROGRESS_STALL_S = 10.0
 #: Exit status for a child this tool killed on its ceiling. 124 is timeout(1)'s convention, so a
 #: reader who greps for it finds the convention rather than a number invented here.
 TIMED_OUT = 124
@@ -192,7 +205,7 @@ def apply_excludes(scan: ManifestScan, rules: Sequence[ExcludeRule]) -> Manifest
     )
 
 
-USAGE = """Usage: fetch_agent_logs.py [OPTIONS]
+USAGE = """Usage: fetch_agent_logs.py [--json] [OPTIONS]
 
 Fetch every configured log root from every configured machine. The current
 machine is copied locally; other machines are read over SSH. Source files are
@@ -211,7 +224,45 @@ Options:
                            default exclude list, then exit.
   --history                Print the append-only run history and exit.
   --backfill-history       Idempotently migrate/backfill history, print, and exit.
-  -h, --help               Show this help.
+  --json                   Print one log-archive/v1 document on stdout, and
+                           nothing else there. Progress and warnings go to
+                           stderr, and the run log keeps both either way.
+                           History rows stay strings, blanks included.
+  -h, --help               Show this help. The whole line is judged first,
+                           so help never hides a bad option beside it.
+
+One action per line. --list takes only the selectors, --history and
+--backfill-history take no fetch option at all, and --min-free-bytes
+belongs to a fetch or a dry run, since a presence check transfers
+nothing for a reserve to judge. No flag or selector may repeat, and
+--min-free-bytes is plain decimal digits, with leading zeros fine.
+
+--list judges the archive state it can see, in read-only form: the
+privacy, every selected destination and partials chain, the runs and
+state directories where they exist, the lock and latest types, the
+history schema, and whether the archive can hold directories it
+doesn't have yet. It doesn't require rsync, du, ssh or agentcloudctl,
+because inspecting a configuration shouldn't need the tools that
+would move it, and it can't promise the rest of a run either -- that
+the lock is free, that sources will answer, that capacity will hold,
+that a backfill won't find a damaged receipt, that a destination's
+contents can be read, or that nothing changes after it looks.
+--check-sources catches a
+missing ssh or agentcloudctl, and a dry run adds du and rsync.
+
+Exit 0 means the action finished, or every operation succeeded and
+the run wasn't interrupted or stopped by an internal error. Exit 1
+means a run finished with failed operations, or it was interrupted
+or stopped after its receipt opened, even when every operation had
+already been recorded. Exit 2 is a bad line, an unsafe or malformed
+archive, a held lock, or a final answer that can't be written. Lost
+progress doesn't change a run's exit, since the run log is the record:
+a stream that breaks, or a reader that accepts nothing for ten
+seconds, stops taking progress while the receipt still seals, and
+finalization never waits for a reader at all. A signal while a
+receipt is open seals it at exit 1; an interrupt anywhere else --
+before a receipt, or during the final document, an error document
+included -- is 130, and SIGTERM there is 143.
 
 Examples:
   ./fetch_agent_logs.sh --check-sources
@@ -227,6 +278,10 @@ class FetchError(Exception):
 
 class ConfigError(FetchError):
     """The inventory is malformed or internally inconsistent."""
+
+
+class UsageError(ConfigError):
+    """The command line itself isn't one this tool can run."""
 
 
 class SafetyError(FetchError):
@@ -290,6 +345,8 @@ class Options:
     history_only: bool
     backfill_history: bool
     min_free_bytes: int
+    json_output: bool = False
+    help_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -518,83 +575,321 @@ def _raise_run_interrupted(signum: int, frame: FrameType | None) -> None:
     raise RunInterrupted(f"run interrupted by {signal_name}")
 
 
-def parse_options(argv: Sequence[str]) -> Options | None:
-    mode = Mode.FETCH
-    machines: list[str] = []
-    roots: list[str] = []
-    list_only = False
-    history_only = False
-    backfill_history = False
-    min_free_bytes = 0
-    mode_was_set = False
+_ESCAPE_SHAPED = re.compile(r"\\u(?:005c|d[89a-f][0-9a-f]{2})")
+
+
+def _shown(text: str) -> str:
+    """`text` with each lone surrogate in literal ``\\udcXX`` spelling.
+
+    An argument or a path that isn't UTF-8 arrives surrogateescaped, and
+    no strict JSON caller can read that back. Text that already spells
+    one of these escapes gets its backslash escaped in turn, so a raw
+    byte and the characters naming it never publish as one value.
+    """
+    plain = not any(0xD800 <= ord(char) <= 0xDFFF for char in text)
+    if plain and not _ESCAPE_SHAPED.search(text):
+        return text
+    shown: list[str] = []
+    for index, char in enumerate(text):
+        if 0xD800 <= ord(char) <= 0xDFFF:
+            shown.append(f"\\u{ord(char):04x}")
+        elif char == "\\" and _ESCAPE_SHAPED.match(text, index):
+            shown.append("\\u005c")
+        else:
+            shown.append(char)
+    return "".join(shown)
+
+
+def _echoed(text: str) -> str:
+    """A short, printable spelling of a word a refusal has to name.
+
+    Ordinary words pass through, because callers already read messages
+    like ``unknown option: --bogus``. A word carrying controls or
+    running for pages is quoted and cut instead, so one bad argument
+    can't forge log lines or size the refusal.
+    """
+    if len(text) <= 80 and all(char.isprintable() for char in text):
+        return text
+    return ascii(text[:80]) + ("..." if len(text) > 80 else "")
+
+
+def _json_ready(value: object) -> object:
+    if isinstance(value, str):
+        return _shown(value)
+    if isinstance(value, dict):
+        return {
+            _shown(key) if isinstance(key, str) else key: _json_ready(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(item) for item in value]
+    return value
+
+
+def _stdout_problem() -> str | None:
+    """Why stdout certainly can't take the answer, where that's knowable.
+
+    A closed descriptor or one open for reading refuses before any
+    work, so a caller who can't receive the verdict doesn't get the
+    transfer. A broken pipe and a full disk can't be known here, and
+    the write itself reports those.
+    """
+    try:
+        metadata = os.fstat(1)
+    except OSError as error:
+        return f"stdout is not open: {error.strerror or error}"
+    del metadata
+    try:
+        flags = fcntl.fcntl(1, fcntl.F_GETFL)
+    except OSError as error:
+        return f"stdout cannot be inspected: {error.strerror or error}"
+    if flags & os.O_ACCMODE == os.O_RDONLY:
+        return "stdout is open for reading only"
+    return None
+
+
+def _write_best_effort(descriptor: int, data: bytes, *, stall_s: float) -> str | None:
+    """Write what a reader accepts, and say why the rest didn't land.
+
+    The descriptor goes non-blocking for the attempt and back to its
+    old flags after, because ``poll`` saying a socket or a terminal is
+    writable doesn't promise that a blocking write of the whole chunk
+    won't stall partway. ``stall_s`` bounds silence, not the write:
+    every accepted byte restarts it, and zero means whatever fits
+    right now is all that gets written. A signal still raises out of
+    here, since the caller has to know its stream was interrupted
+    rather than merely slow.
+    """
+    try:
+        original = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+    except OSError as error:
+        return error.strerror or str(error)
+    deadline = time.monotonic() + stall_s
+    try:
+        if not original & os.O_NONBLOCK:
+            fcntl.fcntl(descriptor, fcntl.F_SETFL, original | os.O_NONBLOCK)
+        while data:
+            try:
+                written = os.write(descriptor, data)
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return (
+                        f"no reader accepted output for {stall_s:g} seconds"
+                        if stall_s
+                        else "the reader wasn't accepting output"
+                    )
+                poller = select.poll()
+                poller.register(descriptor, select.POLLOUT)
+                if not poller.poll(remaining * 1000):
+                    return f"no reader accepted output for {stall_s:g} seconds"
+                continue
+            except OSError as error:
+                return error.strerror or str(error)
+            if not written:
+                return "the stream accepted no output"
+            data = data[written:]
+            deadline = time.monotonic() + stall_s
+        return None
+    finally:
+        try:
+            fcntl.fcntl(descriptor, fcntl.F_SETFL, original)
+        except OSError:
+            pass
+
+
+def _note(message: str) -> None:
+    """A note on stderr, if stderr is taking one right now.
+
+    Notes never wait. One that lands after a receipt has sealed, or
+    beside a refusal, shouldn't be able to hold the process on a
+    reader that stopped, and a note that loses its race with a full
+    pipe costs a sentence rather than the exit.
+    """
+    _write_best_effort(2, (_shown(message) + "\n").encode("utf-8"), stall_s=0.0)
+
+
+#: Whether a final answer may already have reached stdout.
+#:
+#: A signal during a large document leaves half of it in the pipe, and
+#: once the first answer byte may have landed a refusal can't owe
+#: stdout another document: the result would parse as neither one nor
+#: two. ``_emit`` sets this before its first write, since a write that
+#: raised may still have put bytes in the pipe, and ``_refuse`` reads
+#: it. ``_main`` clears it, so calling ``main`` twice in one process
+#: doesn't inherit the first call's answer.
+_answer_started = False
+
+
+def _emit(text: str) -> bool:
+    """Write the whole answer to stdout, or say on stderr why it didn't land.
+
+    The final answer blocks for its reader, unlike progress, because
+    it's the one thing the caller asked for and half of it isn't an
+    answer. Interrupt it and the exit says so; nothing appends a
+    second document to the partial one.
+    """
+    global _answer_started
+    _answer_started = True
+    data = text.encode("utf-8", "backslashreplace")
+    try:
+        while data:
+            data = data[os.write(1, data) :]
+    except OSError as error:
+        _note(f"error: cannot write output: {error.strerror or error}")
+        return False
+    return True
+
+
+def _emit_document(document: dict[str, object]) -> bool:
+    text = json.dumps(_json_ready(document), indent=2, sort_keys=True, ensure_ascii=True)
+    return _emit(text + "\n")
+
+
+def _error_kind(error: FetchError) -> str:
+    for kind, kind_type in (
+        ("usage", UsageError),
+        ("lock_busy", LockBusy),
+        ("interrupted", RunInterrupted),
+        ("safety", SafetyError),
+        ("config", ConfigError),
+        ("manifest", ManifestError),
+    ):
+        if isinstance(error, kind_type):
+            return kind
+    return "fetch"
+
+def _json_requested(argv: Sequence[str]) -> bool:
+    """Whether an exact ``--json`` stands as a flag, not as somebody's value.
+
+    A refusal owes its document only to a caller who asked for one, and
+    ``--machine --json`` selects a machine rather than asking. Unknown
+    words don't consume a value here, because the parser refuses them
+    without knowing what they would have taken.
+    """
     index = 0
     while index < len(argv):
         argument = argv[index]
+        if argument in {"--machine", "--root", "--min-free-bytes"}:
+            index += 2
+            continue
+        if argument == "--json":
+            return True
+        index += 1
+    return False
+
+
+def parse_options(argv: Sequence[str]) -> Options:
+    """Judge the whole line before anything reads an archive or writes one.
+
+    Help rides in the result instead of short-circuiting the parse, so
+    ``--help --bogus`` refuses the same way ``--bogus --help`` does.
+    Every scalar flag and every selector may appear once, because a
+    second reserve that silently wins is a cron line nobody can trust.
+    """
+    mode = Mode.FETCH
+    machines: list[str] = []
+    roots: list[str] = []
+    seen: set[str] = set()
+    min_free_bytes = 0
+    min_free_seen = False
+    index = 0
+
+    def once(argument: str) -> None:
+        if argument in seen:
+            raise UsageError(f"{argument} may appear only once")
+        seen.add(argument)
+
+    while index < len(argv):
+        argument = argv[index]
         if argument in {"-h", "--help"}:
-            print(USAGE, end="")
-            return None
+            if "help" in seen:
+                raise UsageError("help may appear only once")
+            seen.add("help")
+            index += 1
+            continue
+        if argument == "--json":
+            once(argument)
+            index += 1
+            continue
         if argument in {"--dry-run", "--check-sources"}:
-            if mode_was_set:
-                raise ConfigError("choose only one execution mode")
+            once(argument)
+            if seen & {"--dry-run", "--check-sources"} - {argument}:
+                raise UsageError("choose only one execution mode")
             mode = Mode.DRY_RUN if argument == "--dry-run" else Mode.CHECK_SOURCES
-            mode_was_set = True
             index += 1
             continue
-        if argument == "--list":
-            list_only = True
-            index += 1
-            continue
-        if argument == "--history":
-            history_only = True
-            index += 1
-            continue
-        if argument == "--backfill-history":
-            backfill_history = True
-            history_only = True
+        if argument in {"--list", "--history", "--backfill-history"}:
+            once(argument)
             index += 1
             continue
         if argument in {"--machine", "--root", "--min-free-bytes"}:
             if index + 1 >= len(argv):
-                raise ConfigError(f"{argument} needs a value")
+                raise UsageError(f"{argument} needs a value")
             value = argv[index + 1]
-            if argument == "--machine":
-                machines.append(value)
-            elif argument == "--root":
-                roots.append(value)
-            else:
+            if argument == "--min-free-bytes":
+                once(argument)
+                min_free_seen = True
+                if re.fullmatch(r"-[0-9]+", value):
+                    raise UsageError("--min-free-bytes may not be negative")
+                if re.fullmatch(r"[0-9]+", value) is None:
+                    raise UsageError(
+                        "--min-free-bytes must be plain decimal digits"
+                    )
                 try:
-                    min_free_bytes = int(value)
+                    # Leading zeros aren't digits of the value, so five
+                    # thousand of them are zero rather than a refusal.
+                    # A genuinely huge value keeps its refusal below.
+                    min_free_bytes = int(value.lstrip("0") or "0")
                 except ValueError as error:
-                    raise ConfigError("--min-free-bytes must be an integer") from error
-                if min_free_bytes < 0:
-                    raise ConfigError("--min-free-bytes may not be negative")
+                    raise UsageError("--min-free-bytes has too many digits") from error
+            else:
+                if not value:
+                    raise UsageError(f"{argument} needs a name, not an empty value")
+                selected = machines if argument == "--machine" else roots
+                if value in selected:
+                    raise UsageError(
+                        f"{argument} {_echoed(value)} may be selected only once"
+                    )
+                selected.append(value)
             index += 2
             continue
-        raise ConfigError(f"unknown option: {argument}")
-    if history_only and (
-        mode_was_set
-        or list_only
-        or machines
-        or roots
-        or min_free_bytes
+        raise UsageError(f"unknown option: {_echoed(argument)}")
+
+    mode_was_set = bool(seen & {"--dry-run", "--check-sources"})
+    if "--history" in seen and "--backfill-history" in seen:
+        raise UsageError("choose only one of --history and --backfill-history")
+    if seen & {"--history", "--backfill-history"} and (
+        mode_was_set or "--list" in seen or machines or roots or min_free_seen
     ):
-        raise ConfigError(
+        raise UsageError(
             "--history/--backfill-history may not be combined with fetch options"
+        )
+    if "--list" in seen and (mode_was_set or min_free_seen):
+        raise UsageError(
+            "--list takes only --machine and --root; a mode and a reserve "
+            "belong to a run"
+        )
+    if mode is Mode.CHECK_SOURCES and min_free_seen:
+        raise UsageError(
+            "--min-free-bytes belongs to a fetch or a dry run, since "
+            "--check-sources transfers nothing"
         )
     return Options(
         mode=mode,
         machines=tuple(machines),
         roots=tuple(roots),
-        list_only=list_only,
-        history_only=history_only,
-        backfill_history=backfill_history,
+        list_only="--list" in seen,
+        history_only=bool(seen & {"--history", "--backfill-history"}),
+        backfill_history="--backfill-history" in seen,
         min_free_bytes=min_free_bytes,
+        json_output="--json" in seen,
+        help_only="help" in seen,
     )
-
 
 def _validate_component(label: str, value: str) -> None:
     if SAFE_COMPONENT.fullmatch(value) is None or value in {".", ".."}:
-        raise ConfigError(f"{label} must be one safe path component: {value}")
+        raise ConfigError(f"{label} must be one safe path component: {_echoed(value)}")
 
 
 def _validate_absolute_home(value: str, path: Path, line: int) -> PurePosixPath:
@@ -614,7 +909,7 @@ def _validate_absolute_home(value: str, path: Path, line: int) -> PurePosixPath:
 
 def _validate_relative_source(value: str, path: Path, line: int) -> PurePosixPath:
     if SAFE_RELATIVE_SOURCE.fullmatch(value) is None:
-        raise ConfigError(f"{path}:{line}: unsafe source path: {value}")
+        raise ConfigError(f"{path}:{line}: unsafe source path: {_echoed(value)}")
     source = PurePosixPath(value)
     if (
         source.is_absolute()
@@ -629,7 +924,10 @@ def _validate_relative_source(value: str, path: Path, line: int) -> PurePosixPat
 
 
 def _read_config_file(path: Path) -> tuple[bytes, str]:
-    flags = os.O_RDONLY
+    # O_NONBLOCK lets the fstat below judge a FIFO at once. Opening one
+    # for reading would otherwise wait for a writer that isn't coming,
+    # and it changes nothing for a regular file.
+    flags = os.O_RDONLY | os.O_NONBLOCK
     if hasattr(os, "O_CLOEXEC"):
         flags |= os.O_CLOEXEC
     if hasattr(os, "O_NOFOLLOW"):
@@ -697,25 +995,25 @@ def load_configuration(
         transport = row[3] if len(row) > 3 else "ssh"
         if transport not in TRANSPORTS:
             raise ConfigError(
-                f"{machines_file}:{line}: unknown transport {transport!r}; "
+                f"{machines_file}:{line}: unknown transport {_echoed(transport)}; "
                 f"expected one of {', '.join(TRANSPORTS)}"
             )
         _validate_component("machine short name", short_name)
         if short_name in RESERVED_MACHINE_NAMES:
             raise ConfigError(
-                f"{machines_file}:{line}: reserved machine short name: {short_name}"
+                f"{machines_file}:{line}: reserved machine short name: {_echoed(short_name)}"
             )
         if SAFE_HOST.fullmatch(host) is None:
-            raise ConfigError(f"{machines_file}:{line}: unsafe host: {host}")
+            raise ConfigError(f"{machines_file}:{line}: unsafe host: {_echoed(host)}")
         home = _validate_absolute_home(raw_home, machines_file, line)
         if short_name in seen_names:
             raise ConfigError(
-                f"{machines_file}:{line}: duplicate machine short name: {short_name}"
+                f"{machines_file}:{line}: duplicate machine short name: {_echoed(short_name)}"
             )
         endpoint = (host, home)
         if endpoint in seen_endpoints:
             raise ConfigError(
-                f"{machines_file}:{line}: duplicate machine endpoint: {host}:{home}"
+                f"{machines_file}:{line}: duplicate machine endpoint: {_echoed(f'{host}:{home}')}"
             )
         seen_names.add(short_name)
         seen_endpoints.add(endpoint)
@@ -733,7 +1031,7 @@ def load_configuration(
             _validate_component("root machine scope", machine_scope)
             if machine_scope not in seen_names:
                 raise ConfigError(
-                    f"{roots_file}:{line}: unknown machine scope: {machine_scope}"
+                    f"{roots_file}:{line}: unknown machine scope: {_echoed(machine_scope)}"
                 )
         _validate_component("archive name", archive_name)
         source_path = _validate_relative_source(raw_source, roots_file, line)
@@ -747,7 +1045,7 @@ def load_configuration(
         if rule_key in seen_rules:
             raise ConfigError(
                 f"{roots_file}:{line}: duplicate root scope/archive pair: "
-                f"{machine_scope}/{archive_name}"
+                f"{_echoed(f'{machine_scope}/{archive_name}')}"
             )
         seen_rules.add(rule_key)
         roots.append(
@@ -770,7 +1068,7 @@ def load_configuration(
             if key in destinations:
                 raise ConfigError(
                     "multiple root rows resolve to destination "
-                    f"{machine.short_name}/{root.archive_name}"
+                    f"{_echoed(f'{machine.short_name}/{root.archive_name}')}"
                 )
             destinations.add(key)
     return ConfigurationSnapshot(
@@ -791,8 +1089,8 @@ def _is_local_machine(machine: Machine, local_short: str, local_fqdn: str) -> bo
     host_is_local = machine.host in local_hosts
     if machine.short_name == local_short and not host_is_local:
         raise ConfigError(
-            f"machine {machine.short_name} claims the local short name but host "
-            f"{machine.host} is not a local endpoint"
+            f"machine {_echoed(machine.short_name)} claims the local short name "
+            f"but host {_echoed(machine.host)} is not a local endpoint"
         )
     return host_is_local
 
@@ -804,10 +1102,10 @@ def build_operations(
     root_names = {root.archive_name for root in configuration.roots}
     for selected in options.machines:
         if selected not in machine_names:
-            raise ConfigError(f"unknown machine: {selected}")
+            raise ConfigError(f"unknown machine: {_echoed(selected)}")
     for selected in options.roots:
         if selected not in root_names:
-            raise ConfigError(f"unknown root: {selected}")
+            raise ConfigError(f"unknown root: {_echoed(selected)}")
     selected_machines = set(options.machines)
     selected_roots = set(options.roots)
     local_short = socket.gethostname().split(".", maxsplit=1)[0]
@@ -837,34 +1135,87 @@ def build_operations(
     return tuple(operations)
 
 
-def print_configuration(
+def _configuration_text(
     configuration: Configuration, operations: Sequence[Operation]
-) -> None:
-    print("MACHINES")
-    print("short_name\thost\thome")
-    for machine in configuration.machines:
-        print(f"{machine.short_name}\t{machine.host}\t{machine.home}")
-    print("\nLOG ROOTS")
-    print("machine_scope\tarchive_name\tsource_path\trequirement")
-    for root in configuration.roots:
-        print(
-            f"{root.machine_scope}\t{root.archive_name}\t{root.source_path}\t"
-            f"{root.requirement.value}"
-        )
-    print("\nFETCH MATRIX")
-    print("machine\tarchive_name\tsource\tdestination\trequirement\ttransport")
+) -> str:
+    lines = ["MACHINES", "short_name\thost\thome"]
+    lines.extend(
+        f"{machine.short_name}\t{machine.host}\t{machine.home}"
+        for machine in configuration.machines
+    )
+    lines.extend(("", "LOG ROOTS", "machine_scope\tarchive_name\tsource_path\trequirement"))
+    lines.extend(
+        f"{root.machine_scope}\t{root.archive_name}\t{root.source_path}\t"
+        f"{root.requirement.value}"
+        for root in configuration.roots
+    )
+    lines.extend(
+        ("", "FETCH MATRIX", "machine\tarchive_name\tsource\tdestination\trequirement\ttransport")
+    )
     for operation in operations:
         transport = "local" if operation.local else operation.machine.transport
-        print(
+        lines.append(
             f"{operation.machine.short_name}\t{operation.root.archive_name}\t"
             f"{operation.machine.host}:{operation.source}\t{operation.destination}\t"
             f"{operation.root.requirement.value}\t{transport}"
         )
-    print("\nDEFAULT EXCLUDES (passed to rsync and applied to the source manifest)")
-    print("root_scope\tpattern\treason")
-    for rule in DEFAULT_EXCLUDES:
-        print(f"{rule.root_scope}\t{rule.pattern}\t{rule.reason}")
+    lines.extend(
+        (
+            "",
+            "DEFAULT EXCLUDES (passed to rsync and applied to the source manifest)",
+            "root_scope\tpattern\treason",
+        )
+    )
+    lines.extend(f"{rule.root_scope}\t{rule.pattern}\t{rule.reason}" for rule in DEFAULT_EXCLUDES)
+    return _shown("\n".join(lines) + "\n")
 
+
+def _configuration_document(
+    configuration: Configuration, operations: Sequence[Operation]
+) -> dict[str, object]:
+    """The list answer with the fields the text tables have no room for.
+
+    The machines table predates transports, so the text keeps its three
+    columns and the matrix carries the transport, as it always has.
+    The document names it in both places instead of making a caller
+    join a machine to an operation to learn how it's reached.
+    """
+    return {
+        "schema": "log-archive/v1",
+        "command": "list",
+        "machines": [
+            {
+                "short_name": machine.short_name,
+                "host": machine.host,
+                "home": str(machine.home),
+                "transport": machine.transport,
+            }
+            for machine in configuration.machines
+        ],
+        "roots": [
+            {
+                "machine_scope": root.machine_scope,
+                "archive_name": root.archive_name,
+                "source_path": str(root.source_path),
+                "requirement": root.requirement.value,
+            }
+            for root in configuration.roots
+        ],
+        "operations": [
+            {
+                "machine": operation.machine.short_name,
+                "archive_name": operation.root.archive_name,
+                "host": operation.machine.host,
+                "source": str(operation.source),
+                "destination": str(operation.destination),
+                "requirement": operation.root.requirement.value,
+                "transport": "local" if operation.local else operation.machine.transport,
+                "local": operation.local,
+            }
+            for operation in operations
+        ],
+        "default_excludes": [asdict(rule) for rule in DEFAULT_EXCLUDES],
+    }
 
 RESULT_COLUMNS = (
     "machine",
@@ -968,7 +1319,7 @@ def validate_history_file(history_path: Path) -> None:
             run_id = row["run_id"]
             if not run_id or run_id in seen:
                 raise SafetyError(
-                    f"duplicate or empty run_id in history: {run_id!r}"
+                    f"duplicate or empty run_id in history: {_echoed(run_id)}"
                 )
             seen.add(run_id)
     flags = os.O_WRONLY | os.O_APPEND
@@ -984,7 +1335,10 @@ def validate_history_file(history_path: Path) -> None:
 def _field(value: object) -> str:
     if value is None:
         return ""
-    return str(value).replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
+    # _shown first: a path that isn't UTF-8 arrives surrogateescaped,
+    # and the receipt's TSV is UTF-8. The document, the log, the
+    # warnings and the manifest all spell it the same way.
+    return _shown(str(value)).replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
 
 
 def _write_tsv(handle: TextIO, values: Iterable[object]) -> None:
@@ -1012,11 +1366,10 @@ def _open_exclusive_text(path: Path, mode: int = 0o600) -> TextIO:
     return os.fdopen(descriptor, "w", encoding="utf-8", newline="")
 
 
-def _read_tsv_table(path: Path) -> tuple[tuple[str, ...], list[dict[str, str]]]:
+def _parse_tsv_text(path: Path, text: str) -> tuple[tuple[str, ...], list[dict[str, str]]]:
     try:
-        with path.open("r", encoding="utf-8", newline="") as handle:
-            raw_rows = list(csv.reader(handle, delimiter="\t"))
-    except (OSError, csv.Error) as error:
+        raw_rows = list(csv.reader(io.StringIO(text, newline=""), delimiter="\t"))
+    except csv.Error as error:
         raise SafetyError(f"cannot parse TSV file {path}: {error}") from error
     if not raw_rows:
         return (), []
@@ -1030,6 +1383,14 @@ def _read_tsv_table(path: Path) -> tuple[tuple[str, ...], list[dict[str, str]]]:
         rows.append(dict(zip(header, raw_row, strict=True)))
     return header, rows
 
+
+def _read_tsv_table(path: Path) -> tuple[tuple[str, ...], list[dict[str, str]]]:
+    try:
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError) as error:
+        raise SafetyError(f"cannot parse TSV file {path}: {error}") from error
+    return _parse_tsv_text(path, text)
 
 def _blank_history_row() -> dict[str, str]:
     return {column: "" for column in HISTORY_COLUMNS}
@@ -1070,7 +1431,7 @@ def _read_receipt_fields(run_dir: Path) -> dict[str, str] | None:
     try:
         with run_file.open("r", encoding="utf-8", newline="") as handle:
             rows = list(csv.reader(handle, delimiter="\t"))
-    except (OSError, csv.Error) as error:
+    except (OSError, csv.Error, UnicodeDecodeError) as error:
         raise SafetyError(f"cannot parse receipt metadata {run_file}: {error}") from error
     fields: dict[str, str] = {}
     for line, row in enumerate(rows, start=1):
@@ -1335,7 +1696,7 @@ def backfill_history(archive_dir: Path, runs_dir: Path) -> tuple[int, bool]:
     for existing in existing_rows:
         run_id = existing["run_id"]
         if not run_id or run_id in seen:
-            raise SafetyError(f"duplicate or empty run_id in history: {run_id!r}")
+            raise SafetyError(f"duplicate or empty run_id in history: {_echoed(run_id)}")
         seen.add(run_id)
         receipt = receipt_rows.get(run_id)
         if migrated and receipt is not None:
@@ -1365,34 +1726,201 @@ def backfill_history(archive_dir: Path, runs_dir: Path) -> tuple[int, bool]:
     return len(additions), migrated
 
 
-def print_history(archive_dir: Path) -> None:
+@dataclass(frozen=True)
+class HistoryView:
+    columns: tuple[str, ...]
+    rows: tuple[dict[str, str], ...]
+    text: str
+    present: bool
+    legacy: bool
+
+
+def _unsearchable(directory: Path) -> SafetyError:
+    """The refusal for a directory nobody can look inside.
+
+    A directory without search permission makes every name below it
+    answer Permission denied, whether that name exists or not, so
+    naming the child would send the reader after a history file or a
+    lock that may not be there. The directory is the problem, and
+    loosening it is the repair. A destination or partials leaf the
+    run resets still lists cleanly at 0400, because the run repairs
+    an existing destination before it scans one and resets the
+    partials leaf before rsync uses it.
+    """
+    return SafetyError(
+        "directory isn't searchable (permissions), so what's inside it "
+        f"can't be judged: {directory}"
+    )
+
+
+def _read_history_bytes(history_path: Path) -> bytes | None:
+    """The history's bytes through one descriptor, or ``None`` if absent.
+
+    ``O_NONBLOCK`` is what lets the ``fstat`` judge a FIFO at once
+    instead of waiting for a writer, and it changes nothing for a
+    regular file. The refusals name the actual problem, since a
+    history at mode 000 shouldn't send its reader after ownership.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(history_path, flags)
+    except FileNotFoundError:
+        return None
+    except PermissionError as error:
+        if not os.access(history_path.parent, os.X_OK):
+            raise _unsearchable(history_path.parent) from error
+        raise SafetyError(
+            f"history file can't be read or inspected (permissions): {history_path}: "
+            f"{error.strerror or error}"
+        ) from error
+    except OSError as error:
+        # A symlink is the usual one here, and O_NOFOLLOW refuses it
+        # before the fstat ever sees a type.
+        raise SafetyError(
+            f"history path is not a safe owned regular file: {history_path}"
+        ) from error
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            metadata = os.fstat(handle.fileno())
+            if not stat.S_ISREG(metadata.st_mode):
+                raise SafetyError(
+                    f"history path is not a safe owned regular file: {history_path}"
+                )
+            if metadata.st_uid != os.getuid():
+                raise SafetyError(
+                    f"history file is not owned by the current user: {history_path}"
+                )
+            return handle.read()
+    except OSError as error:
+        raise SafetyError(f"cannot read history file {history_path}: {error}") from error
+
+
+def _parse_history_bytes(
+    history_path: Path, contents: bytes
+) -> tuple[str, tuple[str, ...], list[dict[str, str]]]:
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise SafetyError(f"cannot parse TSV file {history_path}: {error}") from error
+    header, rows = _parse_tsv_text(history_path, text)
+    return text, header, rows
+
+
+def _judge_history_for_run(history_path: Path) -> None:
+    """Whether a run's backfill could use this history, judged read-only.
+
+    This mirrors the backfill rather than the display. An absent or
+    empty history is fine, since the run writes the header, and a
+    legacy one is fine however read-only it sits, since migration
+    replaces it inside a directory the run resets. A current history
+    has to be appendable, and duplicate or empty run IDs refuse here
+    where the display would simply show them.
+    """
+    contents = _read_history_bytes(history_path)
+    if contents is None:
+        return
+    if not contents:
+        header: tuple[str, ...] = ()
+        rows: list[dict[str, str]] = []
+    else:
+        _, header, rows = _parse_history_bytes(history_path, contents)
+        if header not in {HISTORY_COLUMNS, LEGACY_HISTORY_COLUMNS}:
+            raise SafetyError(
+                f"unsupported history schema in {history_path}; refusing migration"
+            )
+        seen: set[str] = set()
+        for row in rows:
+            run_id = row["run_id"]
+            if not run_id or run_id in seen:
+                raise SafetyError(
+                    f"duplicate or empty run_id in history: {_echoed(run_id)}"
+                )
+            seen.add(run_id)
+    if header != LEGACY_HISTORY_COLUMNS and not os.access(history_path, os.W_OK):
+        raise SafetyError(
+            f"history file isn't safely appendable (permissions): {history_path}"
+        )
+
+
+def _read_history(archive_dir: Path) -> HistoryView:
+    """The history as it stands, read once and shown from those bytes.
+
+    The old printer parsed the file and then read it again to write it,
+    so the header it approved and the bytes a caller got could be two
+    different files. A missing history isn't an error: it's the current
+    schema with no rows, which is what the text header always said.
+    Display isn't judgement. A damaged history -- duplicate or empty
+    run IDs, say -- still shows here, because somebody diagnosing an
+    archive needs to see it, while a run and ``--list`` refuse it
+    through ``_judge_history_for_run``. Rows stay strings, blanks
+    included, since a blank legacy metric shouldn't become a number
+    on its way out; they aren't the file's exact bytes, because the
+    TSV parser has already unquoted a quoted field by the time a row
+    exists. The text shape is the bytes themselves, with one honest
+    exception: an empty file shows the current header, as a missing
+    one does, because a run accepts it and writes that header. The
+    document still tells them apart, since the empty file is present.
+    Calling it an unsupported schema while ``--list`` approved it was
+    the display disagreeing with the run for no reason.
+    """
+    empty = HistoryView(
+        columns=HISTORY_COLUMNS,
+        rows=(),
+        text="\t".join(HISTORY_COLUMNS) + "\n",
+        present=False,
+        legacy=False,
+    )
     runs_dir = archive_dir / "_fetch_runs"
     if not os.path.lexists(runs_dir):
-        print("\t".join(HISTORY_COLUMNS))
-        return
+        return empty
     validate_safe_directory_chain(archive_dir, runs_dir, leaf_may_be_missing=False)
     history_path = runs_dir / "history.tsv"
-    if not os.path.lexists(history_path):
-        print("\t".join(HISTORY_COLUMNS))
-        return
-    metadata = history_path.lstat()
-    if (
-        stat.S_ISLNK(metadata.st_mode)
-        or not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_uid != os.getuid()
-    ):
-        raise SafetyError(f"history path is not a safe owned regular file: {history_path}")
-    header, _ = _read_tsv_table(history_path)
-    if header == LEGACY_HISTORY_COLUMNS:
-        print(
-            "warning: legacy history schema; run --backfill-history to migrate "
-            "and add missing receipts",
-            file=sys.stderr,
+    contents = _read_history_bytes(history_path)
+    if contents is None:
+        return empty
+    if not contents:
+        return HistoryView(
+            columns=HISTORY_COLUMNS,
+            rows=(),
+            text=empty.text,
+            present=True,
+            legacy=False,
         )
-    elif header != HISTORY_COLUMNS:
+    text, header, rows = _parse_history_bytes(history_path, contents)
+    if header not in {HISTORY_COLUMNS, LEGACY_HISTORY_COLUMNS}:
         raise SafetyError(f"unsupported history schema in {history_path}")
-    sys.stdout.write(history_path.read_text(encoding="utf-8"))
+    return HistoryView(
+        columns=header,
+        rows=tuple(rows),
+        text=text,
+        present=True,
+        legacy=header == LEGACY_HISTORY_COLUMNS,
+    )
 
+
+def _history_document(
+    command: str,
+    view: HistoryView,
+    *,
+    additions: int | None = None,
+    migrated: bool | None = None,
+) -> dict[str, object]:
+    document: dict[str, object] = {
+        "schema": "log-archive/v1",
+        "command": command,
+        "present": view.present,
+        "legacy": view.legacy,
+        "columns": list(view.columns),
+        "rows": [dict(row) for row in view.rows],
+    }
+    if additions is not None:
+        document["added"] = additions
+        document["migrated"] = bool(migrated)
+    return document
 
 def _is_within(path: Path, parent: Path) -> bool:
     try:
@@ -1433,10 +1961,12 @@ def validate_safe_directory_chain(
 ) -> None:
     if not _is_within(target, archive_dir):
         raise SafetyError(f"destination escapes archive directory: {target}")
+    parent = archive_dir
     current = archive_dir
     missing = False
     for component in target.relative_to(archive_dir).parts:
         _validate_component("destination component", component)
+        parent = current
         current = current / component
         if missing:
             continue
@@ -1445,6 +1975,8 @@ def validate_safe_directory_chain(
         except FileNotFoundError:
             missing = True
             continue
+        except PermissionError as error:
+            raise _unsearchable(parent) from error
         except OSError as error:
             raise SafetyError(f"cannot inspect destination component {current}: {error}") from error
         if stat.S_ISLNK(metadata.st_mode):
@@ -1453,6 +1985,10 @@ def validate_safe_directory_chain(
             raise SafetyError(f"destination component is not a directory: {current}")
         try:
             resolved = current.resolve(strict=True)
+        except PermissionError as error:
+            raise _unsearchable(
+                parent if not os.access(parent, os.X_OK) else current
+            ) from error
         except OSError as error:
             raise SafetyError(f"cannot resolve destination component {current}: {error}") from error
         if not _is_within(resolved, archive_dir):
@@ -1478,12 +2014,181 @@ def ensure_safe_directory(archive_dir: Path, target: Path, mode: int = 0o700) ->
     os.chmod(target, mode, follow_symlinks=False)
 
 
+def _repair_existing_destination(archive_dir: Path, destination: Path) -> None:
+    """Reset an existing destination before anything reads inside it.
+
+    The destination scan comes long before ``ensure_safe_directory``,
+    because capacity is judged by expected growth, so a leaf the run
+    would eventually reset to 0700 could still defeat the scan: a
+    nonempty destination at 0400 can't have its children statted, and
+    an empty one at 0000 or 0100 can't even be listed. The list had
+    approved each of those chains, and the transfer then turned them
+    into a per-operation internal error inside a receipt.
+
+    Only an existing leaf is repaired. Creating the chain here would
+    also create directories for a run that capacity or a disappeared
+    source is about to refuse, and those runs don't create them now.
+    """
+    validate_safe_directory_chain(archive_dir, destination, leaf_may_be_missing=True)
+    try:
+        metadata = destination.lstat()
+    except FileNotFoundError:
+        return
+    except PermissionError as error:
+        raise _unsearchable(destination.parent) from error
+    except OSError as error:
+        raise SafetyError(
+            f"cannot inspect destination directory {destination}: {error}"
+        ) from error
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        raise SafetyError(f"unsafe directory component appeared: {destination}")
+    if metadata.st_uid != os.getuid():
+        raise SafetyError(
+            f"{destination} must be owned by uid {os.getuid()}, since a run "
+            "resets its permissions"
+        )
+    try:
+        os.chmod(destination, 0o700, follow_symlinks=False)
+    except OSError as error:
+        raise SafetyError(
+            f"cannot reset destination directory {destination}: {error}"
+        ) from error
+
+
 def validate_operation_destinations(
     archive_dir: Path, operations: Sequence[Operation]
 ) -> None:
     for operation in operations:
         validate_safe_directory_chain(
             archive_dir, operation.destination, leaf_may_be_missing=True
+        )
+
+
+def _judge_directory_chain(
+    archive_dir: Path, target: Path, *, reset: frozenset[Path]
+) -> None:
+    """A chain a run needs, judged without creating or chmodding it.
+
+    ``reset`` names the directories the run itself resets to 0700 on
+    its way in, and getting that set right is most of the honesty
+    here. ``--list`` shouldn't refuse a runs directory at 0500 that
+    the run would simply repair, and it shouldn't approve a missing
+    partials leaf under a 0500 intermediate that nobody resets. A
+    missing directory only needs its first missing parent judged,
+    since everything below that one the run creates for itself.
+    """
+    validate_safe_directory_chain(archive_dir, target, leaf_may_be_missing=True)
+    parent = archive_dir
+    current = archive_dir
+    for component in target.relative_to(archive_dir).parts:
+        current = current / component
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            if parent not in reset and not os.access(parent, os.W_OK | os.X_OK):
+                raise SafetyError(
+                    f"archive cannot hold {target}: {parent} isn't writable and "
+                    "searchable, so the directories below it can't be created"
+                )
+            return
+        except PermissionError as error:
+            raise _unsearchable(parent) from error
+        except OSError as error:
+            raise SafetyError(f"cannot inspect {current}: {error}") from error
+        if current in reset and metadata.st_uid != os.getuid():
+            raise SafetyError(
+                f"{current} must be owned by uid {os.getuid()}, since a run "
+                "resets its permissions"
+            )
+        parent = current
+
+
+def _judge_lock_path(lock_path: Path) -> None:
+    """The lock's type and permissions, where one exists.
+
+    A held lock isn't judged here. That's a fact about a moment rather
+    than about the archive, listing an archive during a fetch should
+    keep working, and ``FetchLock`` still refuses the real thing.
+    """
+    try:
+        metadata = lock_path.lstat()
+    except FileNotFoundError:
+        return
+    except PermissionError as error:
+        raise _unsearchable(lock_path.parent) from error
+    except OSError as error:
+        raise SafetyError(f"cannot inspect fetch lock {lock_path}: {error}") from error
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise SafetyError(f"fetch lock is not a regular file: {lock_path}")
+    if not os.access(lock_path, os.R_OK | os.W_OK):
+        raise SafetyError(f"fetch lock can't be opened (permissions): {lock_path}")
+
+
+def _judge_archive_state(
+    archive_dir: Path, operations: Sequence[Operation], *, transfer: bool
+) -> None:
+    """The archive state sitting in front of us, in read-only form.
+
+    This is the gap ``--list`` used to leave: it judged privacy and
+    destinations and stopped, while every run also creates or
+    validates the runs and state directories, opens the lock and
+    backfills the history, so a symlinked ``_fetch_runs`` or a
+    malformed history listed cleanly and refused a minute later.
+    Two of these checks earn their place even though a run made them
+    somewhere. ``latest`` was only found at finalization, where a run
+    did all its work, sealed its receipt, and then lost its document
+    to a stale regular file; a symlinked partials directory became an
+    ``internal_error`` per operation instead of the safety refusal it
+    is. Both refuse before a receipt exists now.
+
+    A presence check doesn't transfer, so it isn't held to the
+    destination and partials directories a transfer would create,
+    though existing destination chains are still judged for safety. The
+    list judges the transfer's archive, since the README sends a new
+    user there before the first one.
+
+    What this can't promise stays stated in the help: missing tools, a
+    held lock, sources, capacity, damaged receipts that a backfill
+    would walk, and anything another actor changes after the look.
+    """
+    runs_dir = archive_dir / "_fetch_runs"
+    state_dir = archive_dir / "_fetch_state"
+    _judge_directory_chain(archive_dir, runs_dir, reset=frozenset({runs_dir}))
+    _judge_directory_chain(archive_dir, state_dir, reset=frozenset({state_dir}))
+    _judge_history_for_run(runs_dir / "history.tsv")
+    latest = runs_dir / "latest"
+    try:
+        latest_metadata = latest.lstat()
+    except FileNotFoundError:
+        pass
+    except PermissionError as error:
+        raise _unsearchable(runs_dir) from error
+    except OSError as error:
+        raise SafetyError(f"cannot inspect latest path {latest}: {error}") from error
+    else:
+        if not stat.S_ISLNK(latest_metadata.st_mode):
+            raise SafetyError(f"refusing to replace non-symlink latest path: {latest}")
+    _judge_lock_path(state_dir / "fetch.lock")
+    if not transfer:
+        validate_operation_destinations(archive_dir, operations)
+        return
+    for operation in operations:
+        machine_dir = archive_dir / operation.machine.short_name
+        _judge_directory_chain(
+            archive_dir,
+            operation.destination,
+            reset=frozenset({machine_dir, operation.destination}),
+        )
+        partial_directory = (
+            state_dir
+            / "partials"
+            / operation.machine.short_name
+            / operation.root.archive_name
+        )
+        _judge_directory_chain(
+            archive_dir,
+            partial_directory,
+            reset=frozenset({state_dir, partial_directory}),
         )
 
 
@@ -1500,6 +2205,7 @@ class FetchLock:
         self.handle: TextIO | None = None
 
     def __enter__(self) -> FetchLock:
+        _judge_lock_path(self.path)
         flags = os.O_RDWR | os.O_CREAT
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -1524,27 +2230,75 @@ class FetchLock:
 
 
 class RunLogger:
-    """Tee human-readable progress to the terminal and the private run log."""
+    """Tee human-readable progress to a terminal stream and the private run log.
 
-    def __init__(self, path: Path) -> None:
+    The log file is the record, and the stream is only progress, so a
+    stream that breaks partway doesn't kill a run whose receipt is
+    still open, and neither does one whose reader simply stops. The
+    logger remembers the failure, stops writing there, and keeps the
+    log complete; a JSON run sends progress to stderr so stdout
+    carries the final document alone.
+    """
+
+    def __init__(self, path: Path, *, progress_to_stderr: bool = False) -> None:
         self.handle = _open_exclusive_text(path)
+        self.progress_to_stderr = progress_to_stderr
+        self.stream_error: str | None = None
+        self._broken: set[bool] = set()
+        self._finalizing = False
+
+    def stop_waiting(self) -> None:
+        """Progress from here on takes only what fits right now.
+
+        Finalization runs with the termination signals ignored, so a
+        wait there would leave SIGKILL as the only exit if the reader
+        never came back -- exactly the receipt integrity the
+        broken-stream design exists to protect.
+        """
+        self._finalizing = True
+
+    def _to_stream(self, text: str, *, error: bool) -> None:
+        to_stderr = error or self.progress_to_stderr
+        if to_stderr in self._broken:
+            return
+        name = "stderr" if to_stderr else "stdout"
+        try:
+            reason = _write_best_effort(
+                2 if to_stderr else 1,
+                text.encode("utf-8"),
+                stall_s=0.0 if self._finalizing else PROGRESS_STALL_S,
+            )
+        except (KeyboardInterrupt, RunInterrupted):
+            # An interrupted stream counts as broken rather than
+            # getting another chance in finalization, where trying
+            # the same full pipe again is what wedged a receipt.
+            self._broken.add(to_stderr)
+            if self.stream_error is None:
+                self.stream_error = f"progress to {name} stopped: interrupted"
+            raise
+        if reason is not None:
+            self._broken.add(to_stderr)
+            if self.stream_error is None:
+                self.stream_error = f"progress to {name} stopped: {reason}"
 
     def line(self, message: str = "", *, error: bool = False) -> None:
-        stream = sys.stderr if error else sys.stdout
-        print(message, file=stream, flush=True)
+        # The log goes first, because it's the record: a stream that
+        # stalls or gets interrupted shouldn't leave the log missing
+        # a line the run had already decided on.
+        message = _shown(message)
         print(message, file=self.handle, flush=True)
+        self._to_stream(message + "\n", error=error)
 
     def raw(self, text: str) -> None:
-        sys.stdout.write(text)
-        sys.stdout.flush()
+        text = _shown(text)
         self.handle.write(text)
         self.handle.flush()
+        self._to_stream(text, error=False)
 
     def close(self) -> None:
         self.handle.flush()
         os.fsync(self.handle.fileno())
         self.handle.close()
-
 
 def _write_exclusive_bytes(destination: Path, contents: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -1610,7 +2364,9 @@ class Receipt:
         os.mkdir(self.run_dir, 0o700)
         try:
             with ExitStack() as cleanup:
-                logger = RunLogger(self.run_dir / "fetch.log")
+                logger = RunLogger(
+                    self.run_dir / "fetch.log", progress_to_stderr=options.json_output
+                )
                 cleanup.callback(logger.close)
                 results = _open_exclusive_text(self.run_dir / "results.tsv")
                 cleanup.callback(results.close)
@@ -1651,7 +2407,7 @@ class Receipt:
             try:
                 failure = _open_exclusive_text(self.run_dir / "initialization_error.txt")
                 try:
-                    failure.write(f"{type(error).__name__}: {error}\n")
+                    failure.write(_shown(f"{type(error).__name__}: {error}\n"))
                     failure.flush()
                     os.fsync(failure.fileno())
                 finally:
@@ -1713,7 +2469,9 @@ class Receipt:
             "source_size": warning.source_size,
             "destination_size": warning.destination_size,
         }
-        self.warnings.write(json.dumps(record, sort_keys=True, ensure_ascii=True) + "\n")
+        self.warnings.write(
+            json.dumps(_json_ready(record), sort_keys=True, ensure_ascii=True) + "\n"
+        )
         self.warnings.flush()
 
     def manifest_path(self, operation: Operation) -> Path:
@@ -2332,7 +3090,10 @@ def write_source_manifest(
                 "mtime_ns": entry.mtime_ns,
                 "link_target": entry.link_target,
             }
-            handle.write(json.dumps(record, sort_keys=True, ensure_ascii=True) + "\n")
+            handle.write(
+                json.dumps(_json_ready(record), sort_keys=True, ensure_ascii=True)
+                + "\n"
+            )
         handle.flush()
         os.fsync(handle.fileno())
     finally:
@@ -2956,11 +3717,14 @@ def execute_transfer_operation(
     below_reserve = (
         options.min_free_bytes > 0 and current_disk.free < options.min_free_bytes
     )
-    destination_before = (
-        ManifestScan(entries=(), notices=())
-        if below_reserve
-        else scan_destination_tree(operation.destination)
-    )
+    if below_reserve:
+        # A reserve already breached refuses on the disk alone, so
+        # this run doesn't scan the destination, repair a leaf that's
+        # there, or create one that isn't.
+        destination_before = ManifestScan(entries=(), notices=())
+    else:
+        _repair_existing_destination(archive_dir, operation.destination)
+        destination_before = scan_destination_tree(operation.destination)
     detail = _capacity_refusal(
         initial_probe.estimated_bytes,
         destination_before.regular_bytes,
@@ -3229,6 +3993,8 @@ def _build_summary(
     warning_count: int,
     disk_before: DiskSnapshot,
     disk_after: DiskSnapshot,
+    *,
+    stopped_early: bool,
 ) -> RunSummary:
     successful = sum(result.successful for result in results)
     failed = len(results) - successful
@@ -3247,8 +4013,21 @@ def _build_summary(
         )
         for result in results
     )
-    status = "failed" if failed else ("complete_with_warnings" if warning_count else "complete")
-    exit_code = 1 if failed else 0
+    # The results alone can't say how the run ended. An interrupted
+    # run usually earned its exit 1 from the incomplete results
+    # finalization invents for work that hadn't run yet, but once
+    # every operation is recorded there are none left to invent: a
+    # signal during the last progress line, which can poll a full pipe
+    # for ten seconds after its result landed, sealed a "complete"
+    # receipt at exit 0 while the log said the user had interrupted
+    # it. The counts below stay the results' own, so a failed run can
+    # honestly hold no failed operation.
+    status = (
+        "failed"
+        if failed or stopped_early
+        else ("complete_with_warnings" if warning_count else "complete")
+    )
+    exit_code = 1 if failed or stopped_early else 0
     return RunSummary(
         run_id=run_id,
         started_utc=started_utc,
@@ -3296,15 +4075,25 @@ def _build_summary(
     )
 
 
+@dataclass(frozen=True)
+class RunOutcome:
+    summary: RunSummary
+    results: tuple[OperationResult, ...]
+    receipt: Path
+    stream_error: str | None
+
+
 def execute_run(
     archive_dir: Path,
     configuration_snapshot: ConfigurationSnapshot,
     fetcher_file: Path,
     options: Options,
     operations: Sequence[Operation],
-) -> int:
+) -> RunOutcome:
     validate_archive_directory(archive_dir)
-    validate_operation_destinations(archive_dir, operations)
+    _judge_archive_state(
+        archive_dir, operations, transfer=options.mode is not Mode.CHECK_SOURCES
+    )
     _require_commands(options, operations)
     runs_dir = archive_dir / "_fetch_runs"
     state_dir = archive_dir / "_fetch_state"
@@ -3317,15 +4106,30 @@ def execute_run(
         started_utc = utc_now()
         began = time.monotonic()
         disk_before = disk_snapshot(archive_dir)
-        receipt = Receipt(
-            archive_dir=archive_dir,
-            run_id=run_id,
-            options=options,
-            expected_operations=len(operations),
-            configuration_snapshot=configuration_snapshot,
-            fetcher_file=fetcher_file,
-            started_utc=started_utc,
+        # Termination waits until the receipt is inside the region
+        # that guarantees finalization. The header used to sit before
+        # that region, so a full pipe there plus a signal left an
+        # unsealed receipt at 130, and the help's account of 130 --
+        # an interrupt before a run has a receipt -- wasn't true.
+        # Blocking rather than ignoring is the point: a signal that
+        # arrives during setup stays pending and lands just inside
+        # the try below, where the run can finish its accounting.
+        blocked_signals = signal.pthread_sigmask(
+            signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
         )
+        try:
+            receipt = Receipt(
+                archive_dir=archive_dir,
+                run_id=run_id,
+                options=options,
+                expected_operations=len(operations),
+                configuration_snapshot=configuration_snapshot,
+                fetcher_file=fetcher_file,
+                started_utc=started_utc,
+            )
+        except BaseException:
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked_signals)
+            raise
         results: list[OperationResult] = []
         recorded_keys: set[str] = set()
         probed_operations = 0
@@ -3356,18 +4160,28 @@ def execute_run(
             nonlocal rsync_attempted_operations
             rsync_attempted_operations += 1
 
-        receipt.logger.line(f"Run: {run_id}")
-        receipt.logger.line(f"Mode: {options.mode.value}")
-        receipt.logger.line(f"Started: {started_utc}")
-        receipt.logger.line(f"Archive: {archive_dir}")
-        receipt.logger.line(f"Selected operations: {len(operations)}")
-        receipt.logger.line(
-            "Default excludes: "
-            + " ".join(f"{rule.root_scope}:{rule.pattern}" for rule in DEFAULT_EXCLUDES)
-        )
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        previous_sigint = signal.getsignal(signal.SIGINT)
+
+        def begin_finalization() -> None:
+            receipt.logger.stop_waiting()
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+
         unfinished_status = "not_attempted_internal_error"
         unfinished_detail = "run stopped before this operation completed"
+        stopped_early = False
         try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked_signals)
+            receipt.logger.line(f"Run: {run_id}")
+            receipt.logger.line(f"Mode: {options.mode.value}")
+            receipt.logger.line(f"Started: {started_utc}")
+            receipt.logger.line(f"Archive: {archive_dir}")
+            receipt.logger.line(f"Selected operations: {len(operations)}")
+            receipt.logger.line(
+                "Default excludes: "
+                + " ".join(f"{rule.root_scope}:{rule.pattern}" for rule in DEFAULT_EXCLUDES)
+            )
             discover_forwarded_ssh_agent(receipt.logger)
             unreachable_hosts = preflight_hosts(operations, receipt.logger)
             probes: dict[str, ProbeObservation] = {}
@@ -3476,21 +4290,24 @@ def execute_run(
                         f"Operation {operation.key} raised: {error}", error=True
                     )
         except KeyboardInterrupt:
+            begin_finalization()
+            stopped_early = True
             unfinished_status = "interrupted"
             unfinished_detail = "run interrupted before this operation completed"
             receipt.logger.line("Run interrupted by the user.", error=True)
         except RunInterrupted as error:
+            begin_finalization()
+            stopped_early = True
             unfinished_status = "interrupted"
             unfinished_detail = str(error)
             receipt.logger.line(str(error), error=True)
         except Exception as error:
+            begin_finalization()
+            stopped_early = True
             unfinished_detail = f"run stopped after internal error: {error}"
             receipt.logger.line(f"Run failed unexpectedly: {error}", error=True)
         finally:
-            previous_sigterm = signal.getsignal(signal.SIGTERM)
-            previous_sigint = signal.getsignal(signal.SIGINT)
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            begin_finalization()
             try:
                 for operation in operations:
                     if operation.key not in recorded_keys:
@@ -3514,24 +4331,104 @@ def execute_run(
                     warning_count,
                     disk_before,
                     disk_after,
+                    stopped_early=stopped_early,
                 )
                 receipt.finalize(summary)
             finally:
                 signal.signal(signal.SIGINT, previous_sigint)
                 signal.signal(signal.SIGTERM, previous_sigterm)
-        return summary.exit_code
+        return RunOutcome(
+            summary=summary,
+            results=tuple(results),
+            receipt=receipt.run_dir,
+            stream_error=receipt.logger.stream_error,
+        )
+
+
+def _interrupted(message: str, exit_code: int) -> int:
+    """The last word after a signal, if stderr is taking one.
+
+    A further signal during the note itself doesn't change the exit
+    the first one earned, so it's swallowed here rather than becoming
+    a traceback on the way out.
+    """
+    try:
+        _note(f"error: {message}")
+    except (KeyboardInterrupt, RunInterrupted):
+        pass
+    return exit_code
+
+
+def _refuse(error: FetchError, *, json_output: bool, exit_code: int = 2) -> int:
+    """A refusal's note and document, with a signal ending of its own.
+
+    The whole refusal is guarded, not just the document, because the
+    stderr note before it can be interrupted too. An error document
+    is small, so it only blocks when a reader has already stopped and
+    the pipe is full, but that's exactly the reader every other final
+    document survives, and this one used to escape ``_main`` entirely:
+    the document is written from an ``except`` handler, so nothing
+    above it caught what the signal raised, and a bad line under
+    SIGTERM exited 1 with a traceback. The new signal wins over the
+    refusal it interrupted, at 130 or 143, with a best-effort note
+    and no second attempt at a document that may already have started.
+    """
+    try:
+        _note(f"error: {error}")
+        # Once the first answer byte may have landed, stdout isn't owed
+        # another document. The exit and the stderr note above are all
+        # that's left, and they're enough: a caller with half a history
+        # and a 130 knows exactly what happened, where half a history
+        # with an error document glued to it parses as nothing at all.
+        if json_output and not _answer_started:
+            _emit_document(
+                {
+                    "schema": "log-archive-error/v1",
+                    "kind": _error_kind(error),
+                    "error": str(error),
+                    "exit_code": exit_code,
+                }
+            )
+    except RunInterrupted as interrupted:
+        return _interrupted(str(interrupted), 143)
+    except KeyboardInterrupt:
+        return _interrupted("run interrupted by SIGINT", 130)
+    return exit_code
 
 
 def _main(arguments: Sequence[str]) -> int:
+    global _answer_started
+    _answer_started = False
+    json_output = _json_requested(arguments)
     try:
+        # Inside the try, like everything else that writes: a signal
+        # during this note is an interruption, not a traceback.
+        problem = _stdout_problem()
+        if problem is not None:
+            _note(f"error: cannot write output: {problem}")
+            return 2
         options = parse_options(arguments)
-        if options is None:
-            return 0
+        if options.help_only:
+            written = (
+                _emit_document(
+                    {"schema": "log-archive/v1", "command": "help", "usage": USAGE}
+                )
+                if options.json_output
+                else _emit(USAGE)
+            )
+            return 0 if written else 2
         _validate_exclude_rules(DEFAULT_EXCLUDES)
         fetcher_file = Path(__file__).resolve()
         archive_dir = fetcher_file.parent
+        # The archive is judged before its configuration is read, on every
+        # action. --list used to skip this and the destination chain, so
+        # the inspection step the README recommends first could approve a
+        # world-readable archive or a symlinked destination that the run
+        # then refused.
+        validate_archive_directory(archive_dir)
         if options.history_only:
-            validate_archive_directory(archive_dir)
+            additions: int | None = None
+            migrated: bool | None = None
             if options.backfill_history:
                 runs_dir = archive_dir / "_fetch_runs"
                 state_dir = archive_dir / "_fetch_state"
@@ -3539,32 +4436,85 @@ def _main(arguments: Sequence[str]) -> int:
                 ensure_safe_directory(archive_dir, state_dir)
                 with FetchLock(state_dir / "fetch.lock"):
                     additions, migrated = backfill_history(archive_dir, runs_dir)
-                print(
+                    # The read stays inside the lock, so the count and
+                    # the rows are one observation. Read after it, a
+                    # run appending between them made the document
+                    # describe a history that never existed.
+                    view = _read_history(archive_dir)
+                _note(
                     f"history: added {additions} missing run(s); "
-                    f"legacy migration={'yes' if migrated else 'no'}",
-                    file=sys.stderr,
+                    f"legacy migration={'yes' if migrated else 'no'}"
                 )
-            print_history(archive_dir)
-            return 0
+            else:
+                view = _read_history(archive_dir)
+            if view.legacy:
+                _note(
+                    "warning: legacy history schema; run --backfill-history to migrate "
+                    "and add missing receipts"
+                )
+            command = "backfill-history" if options.backfill_history else "history"
+            written = (
+                _emit_document(
+                    _history_document(
+                        command, view, additions=additions, migrated=migrated
+                    )
+                )
+                if options.json_output
+                else _emit(view.text)
+            )
+            return 0 if written else 2
         machines_file = archive_dir / "machines.tsv"
         roots_file = archive_dir / "log_roots.tsv"
         configuration_snapshot = load_configuration(machines_file, roots_file)
         configuration = configuration_snapshot.configuration
         operations = build_operations(configuration, options, archive_dir)
         if options.list_only:
-            print_configuration(configuration, operations)
-            return 0
-        return execute_run(
+            _judge_archive_state(archive_dir, operations, transfer=True)
+            written = (
+                _emit_document(_configuration_document(configuration, operations))
+                if options.json_output
+                else _emit(_configuration_text(configuration, operations))
+            )
+            return 0 if written else 2
+        outcome = execute_run(
             archive_dir,
             configuration_snapshot,
             fetcher_file,
             options,
             operations,
         )
+        if outcome.stream_error is not None:
+            _note(
+                f"warning: {outcome.stream_error}; the run log in "
+                f"{outcome.receipt} is complete"
+            )
+        if options.json_output:
+            written = _emit_document(
+                {
+                    "schema": "log-archive/v1",
+                    "command": options.mode.value,
+                    "receipt": str(outcome.receipt),
+                    "summary": asdict(outcome.summary),
+                    "results": [asdict(result) for result in outcome.results],
+                    "progress_error": outcome.stream_error,
+                }
+            )
+            if not written:
+                return 2
+        return outcome.summary.exit_code
+    except RunInterrupted as error:
+        # A run with a receipt open catches this itself and finishes its
+        # accounting at exit 1. Before that point there's nothing to
+        # seal, and 143 says what actually happened to the process.
+        return _refuse(error, json_output=json_output, exit_code=143)
     except FetchError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 2
-
+        return _refuse(error, json_output=json_output)
+    except KeyboardInterrupt:
+        return _refuse(
+            RunInterrupted("run interrupted by SIGINT"),
+            json_output=json_output,
+            exit_code=130,
+        )
 
 def main(argv: Sequence[str] | None = None) -> int:
     os.umask(0o077)

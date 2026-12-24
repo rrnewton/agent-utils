@@ -63,6 +63,48 @@ is a quick presence/reachability check and does not walk full manifests.
 `--dry-run` runs rsync and records planned transfer metrics without copying
 source members.
 
+`--list` judges the archive state it can see, in read-only form: the
+privacy, every selected destination and partials chain, the runs and state
+directories where they exist, the lock and `latest` types, the history
+schema, and whether the archive can hold directories it doesn't have yet.
+It doesn't require rsync, du, ssh or agentcloudctl, and it can't promise
+the rest of a run either -- that the lock is free, that sources will
+answer, that capacity will hold, that a backfill won't find a damaged
+receipt, or that nothing changes after it looks. It also doesn't walk a
+destination's contents, so an unreadable directory nested inside one
+stays a run-time failure; the leaf itself is different, because a run
+repairs an existing destination before it scans one.
+`--check-sources` catches a missing ssh or agentcloudctl, and a dry run
+adds du and rsync. One action belongs on a line:
+`--list` takes only the selectors, the history commands take no fetch
+option, `--min-free-bytes` belongs to a fetch or a dry run, and no flag or
+selector may repeat. The whole line is judged before anything reads an
+archive, help included.
+
+Add `--json` to any action for one `log-archive/v1` document on stdout and
+nothing else there. Progress and warnings go to stderr, the run log keeps
+both either way, and a refusal answers one `log-archive-error/v1` document
+with the same words stderr got. History rows stay strings, blanks included,
+since a blank legacy metric shouldn't become a number on its way out; they
+aren't the file's exact bytes, because the TSV parser has already unquoted
+a quoted field, and showing a damaged history -- duplicate or empty run
+IDs, say -- isn't a judgement that a run would accept it. Exit 0 is
+success, 1 is a run with failed operations or one that was interrupted
+or stopped after its receipt opened, even when every operation had
+already been recorded, and 2 is a bad line, an unsafe
+or malformed archive, a held lock, or a final answer that can't be written.
+Lost progress doesn't change a run's exit, since the run log is the record:
+a stream that breaks, or a reader that stops accepting output, stops taking
+progress while the receipt still seals, and finalization never waits for a
+reader at all. A signal during the final document leaves half of it and
+the exit, never a second document glued to it, and an error document
+blocked on a full pipe ends the same way rather than tracing back out
+of the refusal. A signal while a receipt is open seals it at exit 1;
+an interrupt anywhere else is 130, and SIGTERM there is 143. A directory
+nobody can look inside is named in its own refusal, instead of a
+history file or lock that may not exist, and an empty history shows as
+present with no rows, since a run accepts it.
+
 View the quick history without reading the large receipts:
 
 ```bash
