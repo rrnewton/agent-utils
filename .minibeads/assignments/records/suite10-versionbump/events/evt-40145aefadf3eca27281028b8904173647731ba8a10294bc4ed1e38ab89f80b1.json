@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-40145aefadf3eca27281028b8904173647731ba8a10294bc4ed1e38ab89f80b1",
+  "op_id": "op-version-deliverable",
+  "op_fingerprint": "e8ff80478e75e6d23ea6a7c7dadb8a63e17a61dd959383506dd96bad16443a1c",
+  "assignment_id": "suite10-versionbump",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 237,
+  "causal_predecessors": [
+    "evt-422985b8320ba15e1297cfeb292022369b429c4d4b94fb4843b298fdb515400b"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-version-worker",
+    "agent_generation_digest": "sha256:version-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T12:44:51.305349780Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "version",
+        "kind": "code",
+        "description": "minibeads 0.30.0: Cargo.toml and Cargo.lock bumped from 0.29.0, CHANGELOG.md entry under [0.30.0] - 2026-12-24 (uncommitted in the worktree; coordinator commits after the clock lane)",
+        "heads": []
+      }
+    }
+  },
+  "hash": "a54fc7cec2dfc54199cf3c35677b7898bf91f510f6b73a91f12e4e6bbb0129ec"
+}

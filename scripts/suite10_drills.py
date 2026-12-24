@@ -39,7 +39,7 @@ host that couldn't run a drill from one that ran it and failed.
 
 Time is modelled on purpose with fixed dates, so every command runs with
 MB_ASSIGNMENT_INJECTED_CLOCK=1, which lifts the machine-clock bound that
-claim, renew, and takeover otherwise put on `--at`.
+every recording verb otherwise puts on `--at`.
 
 Nothing here touches a live store.
 
