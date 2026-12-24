@@ -7,8 +7,12 @@
 //! attempt time is filed before the model is asked, so a broken backend
 //! can't turn a 15-minute check into a retry storm. A success becomes the
 //! channel's current Discuss summary, with the summary it replaced kept in
-//! the timeline, and the job marks nothing read — its fetch takes the read
-//! scope, which writes no read state of its own.
+//! the timeline, and the job moves no read state that stood before it ran —
+//! its fetch takes the read scope, which writes no read state of its own, so
+//! covered messages keep their bits and the owner's undecided messages stay
+//! undecided. A glossary question the job posts is new rather than moved:
+//! the owner's standing mark-own setting decides where it starts, as it does
+//! for every post this server makes (`#549 own-read-stored`).
 //!
 //! Unknown terms go through the same cache-and-documents lookup a reader's
 //! WTF? press uses, capped per channel per day. Asking the coding agent

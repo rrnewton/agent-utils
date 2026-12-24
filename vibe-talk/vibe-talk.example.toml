@@ -700,12 +700,14 @@ enabled = true
 # channel then gets at most four summary chunks plus a merge per 24 hours over the prior day; a failed
 # attempt still uses that day's turn, so nothing retries in a storm. A success becomes
 # the channel's current Discuss summary, with the old one kept in its timeline, and the
-# job never marks anything read. Entries are channel ids or * patterns matched against
-# the id and configured label. Unknown terms go through the cache-and-documents glossary
+# job never moves read state that stood before it ran. Entries are channel ids or *
+# patterns matched against the id and configured label. Unknown terms go through the cache-and-documents glossary
 # lookup first, capped by daily_glossary_terms, and learned definitions join later
 # warm-ups while daily summaries are enabled. daily_ask_coding_agent is separate and off
 # by default because it posts unattended in the bot's name: at most one batched question
-# per writable channel per day, with the reply extracted on a later run.
+# per writable channel per day, with the reply extracted on a later run. That question is
+# a new post rather than read state moved, so the owner's mark-own setting decides where
+# it starts, as for every post this server makes.
 # daily_channels = []
 # daily_max_messages = 500    # 1 to 2000 messages read from the cache for one summary
 # daily_glossary_terms = 3    # 0 to 10 unknown terms tried per channel per day

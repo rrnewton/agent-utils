@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.10 — 2026-12-23
+
+A busy daily window keeps the chat bridge's warnings as context now, the way a quiet one already did, while placeholders still go. The daily job's own glossary question is also the one dismissal a pass may add: read state that stood before it ran doesn't move, and the owner's mark-own setting decides where that new post starts. (#3233 vibe-talk-glossary-calibration)
+
 ## 0.20.9 — 2026-12-23
 
 Every channel id mints a glossary question key the poster accepts, however long or punctuated the id is, and an unposted intent written under the old key format is rewritten to the key its question would carry today. (#3233 vibe-talk-glossary-calibration)

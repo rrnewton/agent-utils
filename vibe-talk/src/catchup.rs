@@ -236,7 +236,7 @@ pub struct BuiltContext {
     /// The subset of `unread_ids` whose ids are numeric and so can be marked read or unread
     /// through the dismiss/restore routes, in the same order.
     pub markable_ids: Vec<MessageId>,
-    /// Every non-noise message id this prompt actually shows.
+    /// Every message id this prompt actually shows, bridge warnings included.
     pub sent_ids: Vec<MessageId>,
     /// The window the prompt covers.
     pub window: WindowInfo,
@@ -479,7 +479,10 @@ pub fn chunk_contexts(
 }
 
 /// [`chunk_contexts`] for a daily period: read state doesn't cut a report
-/// first, and every chunk names the same period.
+/// first, and every chunk names the same period. Placeholders go, as they do
+/// in an ordinary window, while a bridge warning stays as context the agent
+/// may need (`#3401 bridge-warnings-auto-read`): a busy day shouldn't lose
+/// the warnings a quiet one keeps.
 #[must_use]
 pub fn chunk_daily_contexts(
     messages: &[Message],
@@ -491,7 +494,7 @@ pub fn chunk_daily_contexts(
     let mut current: Vec<Message> = Vec::new();
     let mut current_chars = 0_usize;
     for message in messages {
-        if message.noise {
+        if message.placeholder() {
             continue;
         }
         let chars = neutralize(&message.content)
@@ -1685,6 +1688,39 @@ mod tests {
             .map(|text| text.matches(PRODUCT_HEADING).count()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn daily_chunking_keeps_a_bridge_warning_and_drops_a_placeholder() {
+        let mut warning = message(
+            "2101",
+            "Bot",
+            "U_BOT",
+            "[agentctl chat bridge] WARNING: held",
+        );
+        warning.noise = true;
+        warning.bridge_warning = true;
+        let mut placeholder = message("2102", "Bot", "U_BOT", "placeholder nobody should see");
+        placeholder.noise = true;
+        let chunks = chunk_daily_contexts(
+            &[warning, placeholder],
+            &HashSet::new(),
+            &owner(),
+            "one day",
+        );
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].sent_ids, vec![MessageId("2101".to_owned())]);
+        assert!(
+            chunks[0].prompt.contains("WARNING: held"),
+            "{}",
+            chunks[0].prompt
+        );
+        assert!(
+            !chunks[0].prompt.contains("placeholder nobody should see"),
+            "{}",
+            chunks[0].prompt
+        );
+        assert!(chunks[0].unread_ids.is_empty(), "a warning counts as read");
     }
 
     #[test]

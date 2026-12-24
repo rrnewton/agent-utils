@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use vibe_talk::auth::Scope;
 use vibe_talk::chat::{ChatClient, ChatError, ChatIdentity};
-use vibe_talk::http::daily::{load_state, run_pass, DAILY_INTERVAL_MS};
+use vibe_talk::http::daily::{
+    load_state, run_pass, save_state, ChannelState, DailyState, PendingQuestion, DAILY_INTERVAL_MS,
+};
 use vibe_talk::model::{ChannelId, Message, MessageId, UserId};
 use vibe_talk::testing::{self, WRITE_CHANNEL};
 use vibe_talk::threads::{TimelinePage, TimelineRequest, TimelineView};
@@ -44,6 +46,7 @@ fn message_at(ms: i64, author_id: &str, content: &str) -> Message {
         spoken_content: String::new(),
         content_html: String::new(),
         noise: false,
+        bridge_warning: false,
         labels: Vec::new(),
         plain_labels: Vec::new(),
         manual_labels: Vec::new(),
@@ -267,11 +270,48 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
         "{\"term\": null}".to_owned(),
     ]);
     let dismissals_before = state.store.dismissals(&channel).await.expect("dismissals");
-    let report = run_pass(&state, until).await.expect("daily pass");
     assert_eq!(
-        state.store.dismissals(&channel).await.expect("dismissals"),
         dismissals_before,
-        "the unattended job moved read state"
+        vec![product.id.clone()],
+        "the owner's message stands undecided, because the fill took the read scope"
+    );
+    let report = run_pass(&state, until).await.expect("daily pass");
+    // The job moves no read state that stood before it ran: the owner's
+    // undecided message, the unread ops report, and the defining message all
+    // keep their bits, which is the half a write-scope retrieval would break.
+    // Its own glossary question had no bit to move, so the owner's standing
+    // mark-own setting decides where that new post starts, as it does for
+    // every post this server makes (`#549 own-read-stored`) — read here,
+    // because nothing turned the setting off. The question is therefore the
+    // one dismissal the pass may add, and this names it from the provider's
+    // side rather than trusting the job's receipt to say what it posted.
+    let questions: Vec<Message> = backend
+        .messages
+        .lock()
+        .expect("messages")
+        .iter()
+        .filter(|message| {
+            message
+                .content
+                .starts_with("The daily Discuss summary couldn't define")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(questions.len(), 1, "one batched question posted");
+    assert_eq!(questions[0].author_id.as_str(), "bot");
+    let mut expected: std::collections::BTreeSet<MessageId> =
+        dismissals_before.into_iter().collect();
+    expected.insert(questions[0].id.clone());
+    assert_eq!(
+        state
+            .store
+            .dismissals(&channel)
+            .await
+            .expect("dismissals")
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected,
+        "the unattended job moved read state that stood before it ran"
     );
     assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
 
@@ -544,4 +584,103 @@ async fn legacy_citations_survive_two_updates_through_the_handler() {
     assert_eq!(summary.cited_addresses, None);
     assert!(summary.text_html.contains(&href), "{}", summary.text_html);
     assert!(!summary.text_html.contains(&format!("({href})")));
+}
+
+#[tokio::test]
+async fn an_unposted_intent_under_the_old_colon_key_posts_once_under_the_new_one() {
+    let base = base_ms();
+    let until = base + DAY;
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![message_at(
+        base + 3_600_000,
+        "agent",
+        "Search now finds bookmarked passages by their words. Moonbase still owns the \
+         nightly cache sweep.",
+    )]);
+    let (state, summarizer, dir) = cached_state(backend.clone(), &daily_config(true)).await;
+    fill(&state).await;
+
+    // An intent a crash left behind, keyed the way the first daily build keyed
+    // questions: colons the poster refuses, which is how the branch knows the
+    // key provably posted nothing. Its asked time stands well before the
+    // retry, so the rewritten key can say which clock built it.
+    let asked_ms = base + 7_200_000;
+    let mut daily = DailyState {
+        v: 1,
+        channels: std::collections::BTreeMap::new(),
+    };
+    daily.channels.insert(
+        WRITE_CHANNEL.to_owned(),
+        ChannelState {
+            pending_question: Some(PendingQuestion {
+                question_id: None,
+                asked_ms,
+                terms: vec!["Moonbase".to_owned()],
+                key: format!("daily-glossary:{WRITE_CHANNEL}:{asked_ms}"),
+                posted: false,
+                reply_to: None,
+            }),
+            asked_terms: vec!["moonbase".to_owned()],
+            ..ChannelState::default()
+        },
+    );
+    let path = dir.path().join("daily-summaries/state.json");
+    save_state(&path, &daily).expect("seed the unposted intent");
+    summarizer.answer_prompts_with(vec![
+        "## Product changes\n\nSearch can now find a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nThe nightly cache sweep ran cleanly.\n\n\
+         ## Terms I didn't understand\n- None"
+            .to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+
+    // One post, and the key on disk is the one the original question would
+    // carry today: the seeded asked time, not the retry's, with no colon and
+    // the fingerprint's fixed width. The question itself carries its real
+    // post time, which is what the seven-day bound counts from.
+    let posts = backend.posts.lock().expect("posts").clone();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(posts[0].contains("Moonbase"), "{}", posts[0]);
+    let pending = load_state(&path).expect("state").channels[WRITE_CHANNEL]
+        .pending_question
+        .clone()
+        .expect("the question still stands");
+    assert!(pending.posted);
+    assert!(pending.question_id.is_some());
+    assert!(!pending.key.contains(':'), "{}", pending.key);
+    assert_eq!(pending.key.len(), 45, "{}", pending.key);
+    assert!(
+        pending.key.ends_with(&format!("-{asked_ms}")),
+        "the rewrite minted a retry-time identity: {}",
+        pending.key
+    );
+    assert_eq!(pending.asked_ms, until + 1_000);
+
+    // The next due pass finds it posted and unanswered, since nobody used the
+    // term after the question. It doesn't ask again, and the identity the
+    // rewrite filed is the one still standing.
+    backend.add(vec![message_at(
+        until + 7_200_000,
+        "agent",
+        "Bookmarks now follow a reader between their phone and their desk.",
+    )]);
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![
+        "## Product changes\n\nBookmarks follow a reader between devices.\n\n\
+         ## Ops and infrastructure\n\nNothing blocked the feature.\n\n\
+         ## Terms I didn't understand\n- None"
+            .to_owned(),
+    ]);
+    let report = run_pass(&state, until + DAY).await.expect("next day");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    assert_eq!(backend.posts.lock().expect("posts").len(), 1);
+    let again = load_state(&path).expect("state").channels[WRITE_CHANNEL]
+        .pending_question
+        .clone()
+        .expect("the question still stands unanswered");
+    assert_eq!(again.key, pending.key);
+    assert_eq!(again.question_id, pending.question_id);
+    assert!(again.posted);
 }
