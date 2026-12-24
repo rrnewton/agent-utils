@@ -4583,13 +4583,55 @@ function autoplayStorePass() {
 function autoplayThreadWork(id, root, summary, pass) {
   const unread = pass.unreadReplies.get(id) || [];
   const fold = threadUnread(id, root || null, pass.tally, summary || null);
+  const held = unread.some((message) => !ownsMessage(message));
+  // `#3416`: a thread the sweep has actually drawn and found holding nothing that
+  // isn't the owner's own doesn't stand on its reported count alone any more. The
+  // fold's seed can go on reporting replies another device read, or replies the
+  // sweep itself just heard, and a banner that counted them would send the reader
+  // back into an empty thread. A held unread reply always counts, and so does a
+  // report that has grown since the thread was drawn empty, since either is news.
+  const empty = autoplayEmptyThreads.get(`${pass.channel}\0${id}`);
+  const reported = (fold.unseen > 0 || fold.unread > unread.length) &&
+    !(empty && fold.unread <= empty.unread && fold.unseen <= empty.unseen);
   return {
     id,
     summary: summary || null,
     own: unread.filter((message) => ownsMessage(message)).map((message) => String(message.id)),
-    readable: unread.some((message) => !ownsMessage(message)) ||
-      fold.unseen > 0 || fold.unread > unread.length,
+    readable: held || reported,
+    fold: { unread: fold.unread, unseen: fold.unseen },
   };
+}
+
+/**
+ * `#3416`. The threads autoplay has drawn and found holding nothing unread that isn't the
+ * owner's own, by channel and thread, with the fold as it stood then (`autoplayThreadWork`
+ * says how a later report earns the thread its place back).
+ *
+ * @type {Map<string, { unread: number, unseen: number }>}
+ */
+const autoplayEmptyThreads = new Map();
+
+/** `#3416`: remember thread `id` as drawn empty, on the fold as it stands once its own replies are marked. */
+function noteAutoplayThreadEmpty(id, summary = null) {
+  autoplayPass = null;
+  const pass = autoplayStorePass();
+  const root = channelStore.current().messages.find((message) =>
+    threadOf(message) === id && message.thread?.is_root === true) || null;
+  autoplayEmptyThreads.set(`${pass.channel}\0${id}`, autoplayThreadWork(id, root, summary, pass).fold);
+  autoplayPass = null;
+}
+
+/**
+ * `#3416`: the pane drawing thread `id` as a thread, or null where no column has it open.
+ * Asked of each column's selection rather than its rows, since Main draws the root of a
+ * thread the right column has open, and that root isn't the thread.
+ *
+ * @param {string} id
+ */
+function autoplayThreadPane(id) {
+  return [...new Set([activePane(), ...KEY_PANES].filter(Boolean))].find((pane) =>
+    inColumn(pane === sidePane ? columns.side : columns.main, () =>
+      selection().view === "thread" && String(selection().threadId || "") === id)) || null;
 }
 
 /**
@@ -4641,9 +4683,11 @@ function autoplayWork(row, leaving = []) {
  * once the thread's read has drawn it, in every layout), and read from that reply. The
  * read it leaves is stopped first, so the view switch carries nothing into a thread that
  * doesn't hold it; a channel change, leaving reading mode, or another read starting
- * while the thread opens each stand the advance down. False where the thread, drawn,
- * turns out to hold nothing unread that isn't the owner's own — a reported reply can
- * arrive read — and it says so rather than calling the sweep done.
+ * while the thread opens each stand the advance down, and the page says only that nothing
+ * started. A thread that, drawn, holds nothing unread that isn't the owner's own is a
+ * different answer: his replies go read here, the thread is remembered as drawn empty, and
+ * the sweep is told so it can carry on where it was interrupted rather than stopping in a
+ * thread with nothing in it.
  *
  * @param {{ id: string, summary: any }} thread
  * @param {boolean} hold
@@ -4657,27 +4701,70 @@ async function readAutoplayThread(thread, hold) {
   readAloudOwner().readingMode = true;
   await opening;
   if (!channel || String(selectedChannelId() || "") !== channel || !readAloudOwner().readingMode ||
-      readAloudOwner().nowPlaying !== null || readAloudOwner().pendingRead !== null) return false;
+      readAloudOwner().nowPlaying !== null || readAloudOwner().pendingRead !== null) return { started: false };
+  const pane = autoplayThreadPane(thread.id);
+  const rows = pane ? paneRows(pane) : [];
+  // Nothing of the thread drawn at all is its read not landing, not an empty thread, and
+  // the sweep mustn't move past unread replies on the strength of a blank list.
+  if (!pane || !rows.some((row) => rowMessages(row).some((message) => threadOf(message) === thread.id))) {
+    return { started: false };
+  }
   const canon = channelStore.current();
   const repliesOf = (/** @type {HTMLElement} */ row) => rowMessages(row).filter((message) =>
     threadOf(message) === thread.id && message.thread?.is_root !== true && stillToDo(message, canon.dismissed));
-  for (const pane of [...new Set([activePane(), ...KEY_PANES].filter(Boolean))]) {
-    const rows = paneRows(pane);
-    const at = rows.findIndex((row) => repliesOf(row).some((message) => !ownsMessage(message)));
-    if (at < 0) continue;
-    // `#3327`: the owner's own unread in the thread as drawn, the ones its opening
-    // brought included, goes read rather than spoken or left standing.
-    const own = [...new Set(rows.flatMap((row) => repliesOf(row)
-      .filter((message) => ownsMessage(message)).map((message) => String(message.id))))];
-    if (own.length > 0) void guardQuietly(() => dismissMessages({ messages: own }))();
-    const ids = repliesOf(rows[at]).filter((message) => !ownsMessage(message))
-      .map((message) => String(message.id));
-    inColumn(pane === sidePane ? columns.side : columns.main, () => guardQuietly(() => readAloudOwner().readAloud(ids,
-      hold ? { part: 0, block: null, hold: true, advance: true } : null, "autoplay"))());
-    return true;
+  // `#3327`: the owner's own unread in the thread as drawn, the ones its opening brought
+  // included, goes read rather than spoken or left standing. Marked whether or not anything
+  // else is there to read, since a thread holding only his own words is exactly the case a
+  // reported count can't judge in advance.
+  const own = [...new Set(rows.flatMap((row) => repliesOf(row)
+    .filter((message) => ownsMessage(message)).map((message) => String(message.id))))];
+  const at = rows.findIndex((row) => repliesOf(row).some((message) => !ownsMessage(message)));
+  const ids = at < 0 ? [] : repliesOf(rows[at]).filter((message) => !ownsMessage(message))
+    .map((message) => String(message.id));
+  if (own.length > 0) void guardQuietly(() => dismissMessages({ messages: own }))();
+  if (at < 0) {
+    noteAutoplayThreadEmpty(thread.id, thread.summary);
+    return { started: false, thread: thread.id, empty: true };
   }
-  setStatus("That thread has nothing unread.");
-  return false;
+  inColumn(pane === sidePane ? columns.side : columns.main, () => guardQuietly(() => readAloudOwner().readAloud(ids,
+    hold ? { part: 0, block: null, hold: true, advance: true } : null, "autoplay"))());
+  return { started: true, thread: thread.id };
+}
+
+/**
+ * `#3416`. Come back out of a thread autoplay opened, to the list it opened the thread from.
+ * One column closes the thread, which returns to Main or to the cards by the thread's own
+ * origin; two columns close the right column's thread only where the cards behind it are
+ * where the sweep came from, since Main on the left was never taken off the screen and the
+ * thread can stay up beside it. The read standing in the thread is stopped first, as opening
+ * one stops the read it leaves. False where the reader moved on while the list came back.
+ *
+ * @param {any} pane
+ * @param {string} id
+ */
+async function leaveAutoplayThread(pane, id) {
+  const channel = String(selectedChannelId() || "");
+  const drawn = autoplayThreadPane(id);
+  if (drawn) {
+    // A thread heard to its end is drawn empty as surely as one that arrived read, and
+    // saying so here is what stops a stale reported count offering it again in its root's
+    // row, or counting it in the banner for the sweep that just finished it. Back out of a
+    // thread still holding unread replies records nothing, because it isn't empty.
+    const canon = channelStore.current();
+    const rows = paneRows(drawn);
+    const messages = rows.flatMap((row) => rowMessages(row)).filter((message) => threadOf(message) === id);
+    if (messages.length > 0 && !messages.some((message) => message.thread?.is_root !== true &&
+        stillToDo(message, canon.dismissed) && !ownsMessage(message))) noteAutoplayThreadEmpty(id);
+  }
+  readAloudOwner().stopReading();
+  const closing = layoutShown.columns()
+    ? (pane === sidePane ? closeSideThread() : undefined)
+    : closeThread();
+  readAloudOwner().readingMode = true;
+  await closing;
+  autoplayPass = null;
+  return Boolean(channel) && String(selectedChannelId() || "") === channel && readAloudOwner().readingMode &&
+    readAloudOwner().nowPlaying === null && readAloudOwner().pendingRead === null;
 }
 
 /**
@@ -4695,7 +4782,8 @@ const autoplay = createAutoplay({
   rowIsRead: (row) => rowIsRead(row),
   autoplayRow: (row, leaving) => {
     const work = autoplayWork(row, leaving);
-    return { own: work.own, readable: work.readable };
+    return { own: work.own, readable: work.readable,
+      thread: work.direct.length === 0 && work.thread !== null ? work.thread.id : null };
   },
   markOwnRead: (ids) => guardQuietly(() => dismissMessages({ messages: ids }))(),
   paneRowFor: (pane, id, card) => paneRowFor(pane, id, card),
@@ -4706,7 +4794,7 @@ const autoplay = createAutoplay({
     const work = autoplayWork(row);
     if (work.direct.length === 0 && work.thread !== null) {
       return guardQuietly(() => readAutoplayThread(work.thread, hold === true))()
-        .then((started) => started === true);
+        .then((outcome) => outcome && typeof outcome === "object" ? outcome : { started: false });
     }
     if (work.direct.length === 0) return false;
     if (row.hasAttribute("data-card")) {
@@ -4716,6 +4804,14 @@ const autoplay = createAutoplay({
       hold ? { part: 0, block: null, hold: true, advance: advance === true } : null, "autoplay"))();
     return true;
   },
+  // `#3416`: the diversion stands only while its thread is open and the read is in it, and
+  // coming back out of that thread is the page's, since each layout closes it differently.
+  inThread: (id, parts) => autoplayThreadPane(id) !== null && parts.length > 0 && parts.every((part) => {
+    const message = channelStore.current().messages.find((one) => String(one.id) === String(part));
+    return message !== undefined && threadOf(message) === id;
+  }),
+  leaveThread: (pane, id) => guardQuietly(() => leaveAutoplayThread(pane, id))()
+    .then((stood) => stood === true),
   setStatus: (text) => setStatus(text),
 });
 

@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-23T23:57:29+00:00
-updated_at: 2026-12-24T03:41:38+00:00
+updated_at: 2026-12-24T03:57:53+00:00
 ---
 
 # Description
@@ -53,6 +53,17 @@ the unread chip does, fetching replies no view has brought yet, and
 the voice reads on from there. The banner counts such a thread too,
 and a root heard out itself offers its thread next.
 
+A thread autoplay opened itself is a diversion, not a new sweep. The
+sweep keeps the list, the root or card it left from and its direction;
+it hears the thread's unread replies as one unit in their own order,
+then comes back and carries on the same way, with the banner measured
+over the list behind the thread. Back at the first reply reaches the
+older unread outside, held where the read was held. A thread that
+arrives read, or holding only the owner's own replies, doesn't strand
+the sweep: his replies go read, and the sweep moves to the next row
+that way or raises the banner where none is left, without counting
+the empty thread again. A thread opened by hand keeps its own sweep.
+
 # Acceptance Criteria
 
 - A banner switch backwards with archived messages intervening lands
@@ -65,6 +76,12 @@ and a root heard out itself offers its thread next.
   at the first unread reply and reads from there, by Back, by a natural
   finish and by the banner, which counts it; nothing says the sweep is
   done while a reply stands unread.
+- Unread work on both sides of a thread autoplay opens is all heard:
+  forward, reverse, Back and the banner, in Main, on cards and in two
+  columns, and the banner's count is the list behind the thread.
+- An unheld thread that arrives read or own-only marks the owner's
+  replies and continues the sweep it interrupted, to the next row or
+  to the banner, and it isn't counted again by a later banner.
 - A paused reverse Back cues the previous unread held on both voices,
   a mixed grouped row lands on screen and lights its unread part, Back
   marks the owner's own unread read as it skips them, and Back isn't

@@ -7846,11 +7846,11 @@ async function archivedThreadPage(mode, view, dealt = [], options = {}) {
     page.timeline = async (path, opts) => {
       if (new URL(path, "http://fixture.test").searchParams.get("view") === "thread") return serve(path, opts);
       const all = page.messages;
-      page.messages = all.filter((m) => !m.thread || m.thread.is_root);
+      page.messages = all.filter((m) => !m.thread || m.thread.is_root || m.thread.id !== first.id);
       try { return await serve(path, opts); } finally { page.messages = all; }
     };
   }
-  for (const id of ["200", ...(options.rootUnread ? [] : ["201"]), "202", ...dealt]) page.dealtWith.add(id);
+  for (const id of [...(options.oldUnread ? [] : ["200"]), ...(options.rootUnread ? [] : ["201"]), "202", ...dealt]) page.dealtWith.add(id);
   await signIn(page);
   await showDiscord(page, messages);
   await pickThread(page, view);
@@ -7872,13 +7872,18 @@ test("#3416 reverse-autoplay-unread: Main's archived root opens its thread at th
     "reverse Back didn't open the thread at its first unread reply");
   assert.equal(rowWithId(page, "208").getAttribute("data-reading"), "true", "the reply being read isn't the row lit");
   assert.deepEqual(page.dismissCalls, [], "Back marked something read on its way into the thread");
-  // Reading goes on from there inside the thread: finishing the first unread in reverse
-  // leaves the later one below, and the banner offers exactly that turn.
+  // The thread is heard as one unit in its own order, whichever way the sweep outside
+  // it runs, and only then does the sweep come back to Main: nothing older stands there,
+  // while the plain row Back left unread is the one thing below the root.
   page.deviceSpeech.utterances.at(-1).end(); await page.settle();
-  assert.equal(page.el("autoplay-turn").hidden, false, "the thread's later unread raised no banner");
+  assert.equal(deviceWords(page).at(-1), "Later unread reply.",
+    "a reverse sweep called the thread finished with its later reply still standing");
+  assert.equal(page.el("autoplay-turn").hidden, true, "the thread's own replies raised a banner");
+  page.deviceSpeech.utterances.at(-1).end(); await page.settle();
+  assert.equal(page.el("autoplay-turn").hidden, false, "the plain row below the root raised no banner");
   assert.equal(page.el("autoplay-turn-words").text(), "Nothing unread above · 1 unread below");
   await page.el("autoplay-turn-go").click(); await page.settle();
-  assert.equal(deviceWords(page).at(-1), "Later unread reply.", "the turn didn't read on inside the thread");
+  assert.equal(deviceWords(page).at(-1), "Later plain unread.", "the turn didn't read on in Main");
 
   // The banner: a forward sweep that runs out counts the archived root's thread, and its
   // one click opens that thread rather than claiming nothing is unread.
@@ -8159,4 +8164,305 @@ test("#3416 reverse-autoplay-unread: a natural finish opens the thread too, whoe
   assert.deepEqual(deviceWords(folded), ["Later plain unread.", "First unread reply."],
     "Fold read lost the archived root's thread");
   assert.equal(rowWithId(folded, "208").getAttribute("data-reading"), "true");
+});
+
+/** #3416: hear the device read standing now to its end, and let the sweep settle. */
+async function hearThreadReadOut(page) {
+  page.deviceSpeech.utterances.at(-1).end();
+  await page.settle();
+}
+
+test("#3416 reverse-autoplay-unread: the sweep comes back out of a thread it opened and finishes the list, both ways", async () => {
+  // Forward over two archived roots and a plain row: the ordinary shape, since a
+  // second thread below the first is what a channel usually looks like. Entering
+  // the first thread used to end the sweep inside it, with the second thread's
+  // reply and the plain message still unread under a status line saying nothing was.
+  const forward = await archivedThreadPage("1", "main", ["203"], { oldUnread: true });
+  await rowWithId(forward, "200").dispatch("click", {}); await forward.settle();
+  for (let reads = 0; reads < 5; reads += 1) await hearThreadReadOut(forward);
+  assert.deepEqual(deviceWords(forward), ["Old plain message.", "First unread reply.", "Later unread reply.",
+    "Second thread reply.", "Later plain unread."],
+  "a forward sweep didn't come back out of the threads it opened");
+  assert.equal(forward.el("status").text(), "Autoplay: nothing unread below.");
+  assert.equal(forward.el("autoplay-turn").hidden, true, "a finished list still offered a turn");
+
+  // Reverse hears each thread in its own order and then carries on up Main, so the
+  // later reply is never a banner and the older plain message is never stranded.
+  const reverse = await archivedThreadPage("reverse", "main", ["203"], { oldUnread: true });
+  await rowWithId(reverse, "205").dispatch("click", {}); await reverse.settle();
+  for (let reads = 0; reads < 5; reads += 1) {
+    await hearThreadReadOut(reverse);
+    assert.equal(reverse.el("autoplay-turn").hidden, true,
+      `a reverse sweep offered a turn with ${deviceWords(reverse).at(-1)} still to come`);
+  }
+  assert.deepEqual(deviceWords(reverse), ["Later plain unread.", "Second thread reply.", "First unread reply.",
+    "Later unread reply.", "Old plain message."],
+  "a reverse sweep didn't finish the threads and the list behind them");
+  assert.equal(reverse.el("status").text(), "Autoplay: nothing unread above.");
+
+  // Hide read takes the finished row and both roots off Main, and Fold read folds
+  // them into a run, so the return has no origin row to measure from in either. Its
+  // neighbours in the list the sweep left say where it stood, and the chain is the same.
+  for (const readMode of ["Hide read", "Fold read"]) {
+    const page = await archivedThreadPage("reverse", "main", ["203"], { oldUnread: true, readMode });
+    await rowWithId(page, "205").dispatch("click", {}); await page.settle();
+    for (let reads = 0; reads < 5; reads += 1) await hearThreadReadOut(page);
+    assert.deepEqual(deviceWords(page), ["Later plain unread.", "Second thread reply.", "First unread reply.",
+      "Later unread reply.", "Old plain message."], `${readMode} lost the sweep on its way back`);
+    assert.equal(page.el("status").text(), "Autoplay: nothing unread above.");
+    const ahead = await archivedThreadPage("1", "main", ["203"], { oldUnread: true, readMode });
+    await rowWithId(ahead, "200").dispatch("click", {}); await ahead.settle();
+    for (let reads = 0; reads < 5; reads += 1) await hearThreadReadOut(ahead);
+    assert.equal(deviceWords(ahead).at(-1), "Later plain unread.", `${readMode} stopped a forward sweep in a thread`);
+    assert.equal(ahead.el("status").text(), "Autoplay: nothing unread below.");
+  }
+
+  // Next past the last reply finishes the thread as hearing it out does, return and all.
+  const stepped = await archivedThreadPage("1", "main", ["203"], { oldUnread: true });
+  await rowWithId(stepped, "200").dispatch("click", {}); await stepped.settle();
+  await hearThreadReadOut(stepped); await hearThreadReadOut(stepped);
+  await stepped.el("read-next").click(); await stepped.settle();
+  assert.equal(deviceWords(stepped).at(-1), "Second thread reply.",
+    "Next past a thread's end didn't come back to Main");
+});
+
+test("#3416 reverse-autoplay-unread: Back comes out of a thread to the older unread, so K presses still land K back", async () => {
+  // One press per unread unit, threads included, and nothing marked read on the way:
+  // the plain row and both threads stand exactly as Back found them.
+  const page = await archivedThreadPage("reverse", "main", ["203"], { oldUnread: true });
+  await rowWithId(page, "205").dispatch("click", {}); await page.settle();
+  for (let presses = 0; presses < 3; presses += 1) {
+    await page.el("read-prev").click(); await page.settle();
+  }
+  assert.deepEqual(deviceWords(page), ["Later plain unread.", "Second thread reply.", "First unread reply.",
+    "Old plain message."], "Back didn't walk out of the threads it opened");
+  assert.deepEqual(page.dismissCalls, [], "Back marked something read on its way through the threads");
+  await page.el("read-prev").click(); await page.settle();
+  assert.equal(deviceWords(page).at(-1), "Old plain message.", "Back with nothing older didn't stay put");
+
+  // A pause travels out of the thread too: the older message is cued held, and it's
+  // the row standing read in Main until Resume speaks it.
+  const held = await archivedThreadPage("reverse", "main", ["203", "204"], { oldUnread: true });
+  await rowWithId(held, "205").dispatch("click", {}); await held.settle();
+  await held.el("read-prev").click(); await held.settle();
+  await held.el("read-aloud").click(); await held.settle();
+  const spoken = held.deviceSpeech.utterances.length;
+  await held.el("read-prev").click(); await held.settle();
+  assert.equal(held.deviceSpeech.utterances.length, spoken, "a paused Back out of a thread started the voice");
+  assert.equal(held.el("read-aloud-label").text(), "Resume");
+  assert.equal(rowWithId(held, "200").getAttribute("data-reading"), "true",
+    "the held older message isn't the row standing read");
+  await held.el("read-aloud").click(); await held.settle();
+  assert.equal(deviceWords(held).at(-1), "Old plain message.", "Resume didn't speak the cued message");
+
+  // The cloud voice, held through the same exit.
+  const cloud = await archivedThreadPage("reverse", "main", ["203", "204"], { oldUnread: true, cloud: true });
+  await rowWithId(cloud, "205").dispatch("click", {}); await cloud.settle();
+  await cloud.el("read-prev").click(); await cloud.settle();
+  assert.equal(rowWithId(cloud, "208").getAttribute("data-reading"), "true", "cloud Back didn't open the thread");
+  await cloud.el("read-aloud").click(); await cloud.settle();
+  await cloud.el("read-prev").click(); await cloud.settle();
+  assert.equal(rowWithId(cloud, "200").getAttribute("data-reading"), "true",
+    "a held cloud Back didn't land on the older unread");
+  assert.equal(cloud.audio.state, "suspended", "Back out of a thread started cloud audio while paused");
+  assert.equal(cloud.el("read-aloud-label").text(), "Resume");
+  await cloud.el("read-aloud").click(); await cloud.settle();
+  assert.equal(cloud.audio.state, "running");
+
+  // Nothing older anywhere: the press stays in the thread it was in, at its first
+  // unread reply, rather than leaving the reader in Main with a banner about it.
+  const oldest = await archivedThreadPage("reverse", "main", ["203", "204"]);
+  await rowWithId(oldest, "205").dispatch("click", {}); await oldest.settle();
+  await oldest.el("read-prev").click(); await oldest.settle();
+  await oldest.el("read-prev").click(); await oldest.settle();
+  assert.equal(deviceWords(oldest).at(-1), "First unread reply.", "Back with nothing older left the thread");
+  assert.equal(rowWithId(oldest, "208").getAttribute("data-reading"), "true");
+  assert.equal(oldest.el("autoplay-turn").hidden, true);
+});
+
+test("#3416 reverse-autoplay-unread: the banner after a thread counts the list behind it, and its turn finishes that list", async () => {
+  // Forward through the second thread, with a plain message and the first thread
+  // standing above its root: two rows, which is the banner's unit whatever the
+  // thread holds. The turn then opens the first thread and comes back out of it.
+  const forward = await archivedThreadPage("1", "main", ["205"], { oldUnread: true });
+  await rowWithId(forward, "203").dispatch("click", {}); await forward.settle();
+  await hearThreadReadOut(forward); await hearThreadReadOut(forward);
+  assert.deepEqual(deviceWords(forward), ["Second thread root.", "Second thread reply."]);
+  assert.equal(forward.el("autoplay-turn").hidden, false, "unread above the root raised no banner");
+  assert.equal(forward.el("autoplay-turn-words").text(), "Nothing unread below · 2 unread above",
+    "the banner counted the thread the sweep had just finished instead of Main");
+  await forward.el("autoplay-turn-go").click(); await forward.settle();
+  for (let reads = 0; reads < 3; reads += 1) await hearThreadReadOut(forward);
+  assert.deepEqual(deviceWords(forward), ["Second thread root.", "Second thread reply.", "First unread reply.",
+    "Later unread reply.", "Old plain message."], "the turn didn't finish what its count promised");
+  assert.equal(forward.el("status").text(), "Autoplay: nothing unread above.");
+  assert.equal(forward.el("autoplay-turn").hidden, true, "a read thread was offered again below");
+
+  // The same the other way: a root heard out into its thread in reverse, with the
+  // second thread and a plain row below it.
+  const reverse = await archivedThreadPage("reverse", "main", ["203"], { rootUnread: true });
+  await rowWithId(reverse, "201").dispatch("click", {}); await reverse.settle();
+  for (let reads = 0; reads < 3; reads += 1) await hearThreadReadOut(reverse);
+  assert.equal(reverse.el("autoplay-turn-words").text(), "Nothing unread above · 2 unread below");
+  await reverse.el("autoplay-turn-go").click(); await reverse.settle();
+  await hearThreadReadOut(reverse); await hearThreadReadOut(reverse);
+  assert.deepEqual(deviceWords(reverse), ["Archived thread root.", "First unread reply.", "Later unread reply.",
+    "Second thread reply.", "Later plain unread."]);
+  assert.equal(reverse.el("status").text(), "Autoplay: nothing unread below.");
+
+  // A thread the reader opened by hand diverted nothing, so its sweep stays the
+  // thread's own: reverse from its first unread reply offers the later one below,
+  // even with unread standing in Main.
+  const manual = await archivedThreadPage("reverse", "main", ["203", "204"], { oldUnread: true });
+  await pickThread(manual, "thread:spaces/A/threads/one");
+  manual.pure("setReadingMode(true)"); await manual.settle();
+  await rowWithId(manual, "208").dispatch("click", {}); await manual.settle();
+  await hearThreadReadOut(manual);
+  assert.equal(manual.el("autoplay-turn-words").text(), "Nothing unread above · 1 unread below",
+    "a hand-opened thread lost its own sweep");
+
+  // And a read the reader starts in the other column while autoplay's thread stands
+  // open isn't finished as that thread's: its banner is Main's, with the thread in it.
+  const moved = await archivedThreadPage("reverse", "columns", ["203", "204"], { oldUnread: true, wide: true });
+  await rowWithId(moved, "205").dispatch("click", {}); await moved.settle();
+  await hearThreadReadOut(moved);
+  assert.equal(deviceWords(moved).at(-1), "First unread reply.");
+  await rowWithId(moved, "200").dispatch("click", {}); await moved.settle();
+  await hearThreadReadOut(moved);
+  assert.equal(moved.el("autoplay-turn-words").text(), "Nothing unread above · 1 unread below");
+  await moved.el("autoplay-turn-go").click(); await moved.settle();
+  assert.equal(deviceWords(moved).at(-1), "First unread reply.", "the turn didn't reopen the thread in Main");
+});
+
+test("#3416 reverse-autoplay-unread: cards and two columns come back to the list the thread was opened from", async () => {
+  const cardsOf = (page) => [...page.el("side-cards").children].filter((row) => row.hasAttribute("data-card"));
+  const tapCard = async (page, at) => {
+    await cardsOf(page)[at].descendants().find((node) => node.hasClass("side-card")).click();
+    await page.settle();
+  };
+
+  // The thread list, both ways: closing the thread brings the cards back, and the
+  // second card is read from them rather than left unread behind a finished sweep.
+  const list = await archivedThreadPage("1", "threads", ["203"]);
+  await tapCard(list, 0);
+  for (let reads = 0; reads < 4; reads += 1) await hearThreadReadOut(list);
+  assert.deepEqual(deviceWords(list), ["Archived thread root.", "First unread reply.", "Later unread reply.",
+    "Second thread reply."], "a card sweep stopped inside the first card's thread");
+  assert.equal(list.el("status").text(), "Autoplay: nothing unread below.");
+
+  const backwards = await archivedThreadPage("reverse", "threads", ["203"]);
+  await tapCard(backwards, 1);
+  for (let reads = 0; reads < 4; reads += 1) await hearThreadReadOut(backwards);
+  assert.deepEqual(deviceWords(backwards), ["Second thread root.", "Second thread reply.", "First unread reply.",
+    "Later unread reply."], "a reverse card sweep didn't come back to the cards");
+  assert.equal(backwards.el("status").text(), "Autoplay: nothing unread above.");
+
+  // Two columns from Main: the thread opens on the right and can stay there, since
+  // Main was never taken off the screen, and the sweep carries on down the left.
+  const desk = await archivedThreadPage("reverse", "columns", ["203"], { oldUnread: true, wide: true });
+  await rowWithId(desk, "205").dispatch("click", {}); await desk.settle();
+  for (let reads = 0; reads < 5; reads += 1) await hearThreadReadOut(desk);
+  assert.deepEqual(deviceWords(desk), ["Later plain unread.", "Second thread reply.", "First unread reply.",
+    "Later unread reply.", "Old plain message."], "two columns stranded what the left column still showed");
+  assert.equal(desk.el("status").text(), "Autoplay: nothing unread above.");
+
+  // Two columns from the cards on the right, which the thread does replace: the
+  // return closes it, the cards come back with the first one read, and the plain
+  // message in Main isn't the cards' sweep to read.
+  const right = await archivedThreadPage("1", "columns", ["203"], { wide: true });
+  await right.documentEvent("pointerdown", { target: cardsOf(right)[0], pointerType: "mouse" });
+  await right.settle();
+  await tapCard(right, 0);
+  for (let reads = 0; reads < 4; reads += 1) await hearThreadReadOut(right);
+  assert.deepEqual(deviceWords(right), ["Archived thread root.", "First unread reply.", "Later unread reply.",
+    "Second thread reply."], "the right column's cards didn't get their sweep back");
+  assert.equal(right.el("status").text(), "Autoplay: nothing unread below.");
+  assert.deepEqual(cardsOf(right).map((card) => card.hasAttribute("data-thread-read")), [true, true],
+    "the cards didn't come back read");
+});
+
+test("#3416 reverse-autoplay-unread: a thread that arrives read or holding only the owner's words doesn't strand the sweep", async () => {
+  // Replies no view had brought, read on another device between Main's read and the
+  // opening: the sweep leaves the thread again and reaches the plain message behind
+  // it, both ways, rather than stopping inside a thread with nothing in it.
+  const reverse = await archivedThreadPage("reverse", "main", ["203", "204", "208", "209"],
+    { oldUnread: true, unheld: true });
+  assert.ok(rowWithId(reverse, "201").hasAttribute("data-unread-replies"), "the premise lost its unread chip");
+  await rowWithId(reverse, "205").dispatch("click", {}); await reverse.settle();
+  await hearThreadReadOut(reverse);
+  assert.deepEqual(deviceWords(reverse), ["Later plain unread.", "Old plain message."],
+    "an empty opening stranded the plain message above it");
+  await hearThreadReadOut(reverse);
+  assert.equal(reverse.el("status").text(), "Autoplay: nothing unread above.");
+  assert.equal(reverse.el("autoplay-turn").hidden, true,
+    "the empty thread was counted below by its stale reported count");
+
+  const forward = await archivedThreadPage("1", "main", ["203", "208", "209"], { oldUnread: true, unheld: true });
+  await rowWithId(forward, "200").dispatch("click", {}); await forward.settle();
+  for (let reads = 0; reads < 3; reads += 1) await hearThreadReadOut(forward);
+  assert.deepEqual(deviceWords(forward), ["Old plain message.", "Second thread reply.", "Later plain unread."],
+    "an empty opening stopped a forward sweep short of everything below it");
+  assert.equal(forward.el("status").text(), "Autoplay: nothing unread below.");
+
+  // The owner's own replies, which the fold can't judge before the thread is drawn:
+  // the banner counts the thread, its click marks his words read, and the sweep
+  // carries on to the plain message beyond it.
+  const own = await archivedThreadPage("1", "main", ["203", "204"], { oldUnread: true, unheld: true, ownerReplies: true });
+  await rowWithId(own, "205").dispatch("click", {}); await own.settle();
+  await hearThreadReadOut(own);
+  assert.equal(own.el("autoplay-turn-words").text(), "Nothing unread below · 2 unread above");
+  await own.el("autoplay-turn-go").click(); await own.settle();
+  assert.deepEqual(deviceWords(own), ["Later plain unread.", "Old plain message."],
+    "an own-only thread stopped the turn its own count had offered");
+  assert.ok(own.dismissCalls.some((call) => call.messages.includes("208") && call.messages.includes("209")),
+    "the owner's own replies in the drawn thread weren't marked read");
+  await hearThreadReadOut(own);
+  assert.equal(own.el("status").text(), "Autoplay: nothing unread above.");
+  assert.equal(own.el("autoplay-turn").hidden, true);
+
+  // Where his thread was all that stood that way, the sweep says so plainly in Main
+  // instead of leaving the reader in the thread claiming it held nothing.
+  const only = await archivedThreadPage("1", "main", ["203", "204"], { unheld: true, ownerReplies: true });
+  await rowWithId(only, "205").dispatch("click", {}); await only.settle();
+  await hearThreadReadOut(only);
+  await only.el("autoplay-turn-go").click(); await only.settle();
+  assert.deepEqual(deviceWords(only), ["Later plain unread."]);
+  assert.ok(only.dismissCalls.some((call) => call.messages.includes("208") && call.messages.includes("209")));
+  assert.equal(only.el("status").text(), "Autoplay: nothing unread above.");
+  assert.ok(rowWithId(only, "205"), "the sweep left the reader inside an empty thread");
+
+  // A root heard out into its own empty thread, with unread only behind it: the
+  // banner is measured without the thread, and its turn doesn't offer it back.
+  const root = await archivedThreadPage("1", "main", ["203", "204", "205", "208", "209"],
+    { oldUnread: true, rootUnread: true, unheld: true });
+  await rowWithId(root, "201").dispatch("click", {}); await root.settle();
+  await hearThreadReadOut(root);
+  assert.equal(root.el("autoplay-turn-words").text(), "Nothing unread below · 1 unread above",
+    "an empty thread raised no banner for what stood behind it");
+  await root.el("autoplay-turn-go").click(); await root.settle();
+  assert.equal(deviceWords(root).at(-1), "Old plain message.");
+  await hearThreadReadOut(root);
+  assert.equal(root.el("status").text(), "Autoplay: nothing unread above.");
+  assert.equal(root.el("autoplay-turn").hidden, true);
+
+  // Back into an empty thread while held reaches the older message held, and a Back
+  // whose only older row is empty offers the plain row below rather than doing nothing.
+  const held = await archivedThreadPage("reverse", "main", ["203", "204", "208", "209"],
+    { oldUnread: true, unheld: true });
+  await rowWithId(held, "205").dispatch("click", {}); await held.settle();
+  await held.el("read-aloud").click(); await held.settle();
+  await held.el("read-prev").click(); await held.settle();
+  assert.deepEqual(deviceWords(held), ["Later plain unread."], "a paused Back past an empty thread spoke");
+  assert.equal(held.el("read-aloud-label").text(), "Resume");
+  assert.equal(rowWithId(held, "200").getAttribute("data-reading"), "true");
+  await held.el("read-aloud").click(); await held.settle();
+  assert.equal(deviceWords(held).at(-1), "Old plain message.");
+
+  const stranded = await archivedThreadPage("reverse", "main", ["203", "204", "208", "209"], { unheld: true });
+  await rowWithId(stranded, "205").dispatch("click", {}); await stranded.settle();
+  await stranded.el("read-prev").click(); await stranded.settle();
+  assert.equal(stranded.el("autoplay-turn-words").text(), "Nothing unread above · 1 unread below",
+    "Back past an empty thread said nothing about the row below it");
+  await stranded.el("autoplay-turn-go").click(); await stranded.settle();
+  assert.equal(deviceWords(stranded).at(-1), "Later plain unread.");
 });

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.19.6 — 2026-12-23
+
+Autoplay comes back out of a thread it opened. It hears the thread's unread replies as one unit, whichever way the sweep outside it runs, then returns to the root or card it left from and carries on the same way, so threads and plain messages beyond the first one aren't left behind a status line saying nothing is unread. The banner after a thread counts the list behind it, Back at a thread's first reply reaches the older unread outside it, and a thread that arrives already read — or holding only your own replies, which go read — doesn't strand the sweep inside it. (#3416 reverse-autoplay-unread)
+
 ## 0.19.5 — 2026-12-23
 
 Autoplay opens a thread whose root is archived and reads from its first unread reply, in Main and on a card alike, so a sweep never says nothing is unread while a reply stands waiting and the banner counts the thread. Back made while the read is paused cues the previous unread held on both voices, a grouped row that's half archived still lands on screen and lights its unread half, and Back marks your own unread messages read as it skips them. (#3416 reverse-autoplay-unread)

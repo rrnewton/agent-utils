@@ -9,7 +9,7 @@ export type { HeldSentence, ReadAloud, ReadAloudDependencies, ScreenBox } from "
 export { AUTOPLAY_HISTORY_LIMIT, AUTOPLAY_WORDS, createAutoplay } from "./autoplay.ts";
 export { createFollowPause, createStartScrollWatch, firstMeaningfulVisible, followBand, followBehavior, followDelta, inFollowBand, inTallPort, MEANINGFUL_VISIBLE_PX, SCROLL_KEYS, tallFollowDelta, topAlignDelta } from "./followscroll.ts";
 export type { FollowPause, StartScrollWatch } from "./followscroll.ts";
-export type { Autoplay, AutoplayDependencies, AutoplayResume, AutoplayTrailEntry } from "./autoplay.ts";
+export type { Autoplay, AutoplayDependencies, AutoplayReadOutcome, AutoplayResume, AutoplayTrailEntry } from "./autoplay.ts";
 export { mountReadControls } from "./readcontrols.ts";
 export type { ReadControls, ReadControlsDependencies } from "./readcontrols.ts";
 export { mountCallControls } from "./callcontrols.ts";
