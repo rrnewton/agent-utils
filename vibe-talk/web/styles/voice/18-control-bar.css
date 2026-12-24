@@ -340,8 +340,9 @@
      so while the bar stands there it pays the phone's tighter edge too.
      Left at the base 0.7rem it left the channel selector 75px against
      its 80px floor at 375, and the pack scrolled in Channel and
-     Documents alike. Settings and Help keep their title header. */
-  :root[data-bar-placement="top"]:not([data-screen="settings"]):not([data-screen="help"]) #topbar {
+     Documents alike. The bar only stands on the main screen, so the
+     title headers — Settings, Help, Welcome — keep theirs. */
+  :root[data-bar-placement="top"][data-screen="main"] #topbar {
     padding-right: calc(0.25rem + env(safe-area-inset-right));
     padding-left: calc(0.25rem + env(safe-area-inset-left));
   }

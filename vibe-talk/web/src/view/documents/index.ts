@@ -165,6 +165,8 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   let readingNow = false;
   let wired = false;
   let liveTimer = 0;
+  /** Fetch's size watcher (`#3417`); null where the host has no such thing. */
+  let fetchWatcher: ResizeObserver | null = null;
   /**
    * The open chain (`#1082 documents-back-chain`): every document opened
    * through this view, the reader's current one last, each with the shared
@@ -383,23 +385,21 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   }
 
   /**
-   * One landing refresh, owned by a ticket (`#3417`). A superseded read
-   * paints nothing and says so, so it can neither clear the flags a
-   * newer landing owns nor leave a bare refresh — the minute tick, a
-   * document event the stale rows still name — standing at the offset
-   * it captured. Where this ticket still owns the landing, the read
-   * goes again under the same place; where a newer landing replaced
-   * it, this one yields without touching anything. Says whether this
-   * ticket's read is the one that painted.
+   * One landing refresh, owned by a ticket (`#3417`). The list's stream
+   * gives a landing the road: it supersedes whatever stands, while the
+   * minute tick, a document event the stale rows still name, a pull and
+   * a fetch follow-up all coalesce into the re-read owed behind it, so
+   * a batch over a hot server can't leave the reader looking at the old
+   * channel. A superseded landing answers false whether it landed late
+   * or threw, and the ticket says the same from this side, so a dead
+   * one can neither clear the flags a newer landing owns nor report an
+   * error it no longer owns. Says whether this ticket's read painted.
    */
   async function refreshWithLanding(place?: DocumentsListPlace): Promise<boolean> {
     const ticket = ++landingTicket;
     listLanding = true;
     try {
-      while (ticket === landingTicket) {
-        if (await list.refresh(place)) return ticket === landingTicket;
-      }
-      return false;
+      return (await list.refresh(place, { landing: true })) && ticket === landingTicket;
     } finally {
       if (ticket === landingTicket) listLanding = false;
     }
@@ -422,7 +422,10 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * wider than the word at rest, so a fixed reserve would let a counted
    * run cover the chips it was meant to keep reachable. The stylesheet
    * spends this only in the phone regime; a desk keeps Fetch in the bar.
-   * A hidden button measures nothing, and the list re-measures on return.
+   * A hidden button measures nothing, so a run that counted in Channel
+   * leaves the reserve of the label the reader left: every showing of
+   * the list re-measures, and a watcher on the button catches the box a
+   * window crossing regimes changes without touching the words.
    */
   function reserveFetchRoom(): void {
     try {
@@ -792,6 +795,19 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       // A host without the jump buttons keeps the view as it was.
     }
     const button = deps.byId("docs-fetch") as HTMLButtonElement;
+    // Fetch has a fixed box at a desk and its label's on a phone, so a
+    // window crossing regimes during a counted run changes the width
+    // with no label and no showing to see it (`#3417`). The reserve
+    // can't feed back into this box: the bar spends it as padding, and
+    // the button stands at the row's right edge either way.
+    try {
+      if (typeof ResizeObserver === "function") {
+        fetchWatcher = new ResizeObserver(() => reserveFetchRoom());
+        fetchWatcher.observe(button);
+      }
+    } catch {
+      fetchWatcher = null;
+    }
     const menu = deps.byId("docs-fetch-menu");
     const since = deps.byId("docs-since");
     let clearArmed = false;
@@ -1009,6 +1025,11 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         if (topEntry) restoreReaderPlace(topEntry);
         return;
       }
+      // Navigation has Fetch back on screen by now (`#3417`), and a run
+      // that counted or finished while the reader was away couldn't be
+      // measured there. Both list showings take the reserve afresh, as
+      // Back and the first entry already did through `toList`.
+      reserveFetchRoom();
       if (freshList) {
         // A switch that changed the channel isn't a return to the prior
         // screen (`#3417`): the new channel's list, at its newest end.
@@ -1081,6 +1102,8 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     unmount(): void {
       if (liveTimer !== 0) clearTimeout(liveTimer);
       liveTimer = 0;
+      fetchWatcher?.disconnect();
+      fetchWatcher = null;
       wired = false;
       listening.unmount();
       list.unmount();
