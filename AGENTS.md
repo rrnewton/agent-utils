@@ -153,9 +153,11 @@ and what the audit keeps is the separate question the bare-comment limit above
 answers, where the API search routes in the same SEARCH class refuse a named
 credential at 64 and scrub the bare comment. An escaped named credential in free
 text and a literal `\u0074oken:` also stay in a searched audit, although the
-escaped container refuses an api route, and flag values nobody modelled as a
-target, such as `pr create --head token=FAKE-…` or a label, travel with the audit
-clean where the proper clone branch through `-- --branch` refuses. Tight `;`
+escaped container refuses an api route, and flag values on a command nobody modelled as a
+target, such as `pr create --head token=FAKE-…`, `issue list --author`,
+`release download --dir` or `run list --branch`, travel with the audit clean,
+where a target command's parser answers for the flag values it consumed and
+the proper clone branch through `-- --branch` refuses. Tight `;`
 cuts don't recognise `;sha->`, `;sha:=`, `;café=` or `;@scope=` beside those, a
 fragment assignment refuses where query and matrix spellings run,
 `https://[2001:db8::1]/x` refuses on its own shaped atoms beside a token,
@@ -211,13 +213,25 @@ classes beside them), with `,user@3cda9943ff3f`, the `Pin …` credential name, 
 scp-like and tight `uses:` priced in the guide. The labelled-sha price covers any escape,
 `fish &amp; chips` and `report.pdf` outside prose only, an instant is spaced context, and
 lookalike colons, `docs,@FAKE-…`, `ctx = FAKE-…`, a named `sha:` record, five words,
-cross-argument items and a bare `user@FAKE-…` stay residues, beside standing over-refusals
-nobody fixed: `assignees`/`client_payload`, two api-query timestamps, digest images, CORS
-names, raw TOML, curl placeholders and standalone URLs. Clock chains, sign runs and dense
+cross-argument items and a bare `user@FAKE-…` stay residues, beside over-refusals nobody fixed in the api
+data seats: digest images (a body, title, gist or workflow runs one), CORS
+names, raw TOML, curl placeholders, standalone URLs and a search range, whose
+ship-anyway call belongs to the owner or the lead. Clock chains, sign runs and dense
 `:@` aren't squares or seconds of constant — a suffix index with a shipped differential,
 spans built once per word, charged shapes for each — where api keeps a linear constant, an
 escaped-comma clock chain isn't in the 64-times table, and the first XML shape takes 23.076
 s at 56 KB in api.
+One joint reading holds decoded structure beside what each raw word was, so an escape
+context and an escaped unnamed colon meet in the call, the span rescan, the cross-argument
+redaction and the record (`a%3Ab %3A FAKE-…`, `hello%20world`, nested and entity spellings,
+glued and tight), while a bare escaped colon, a name in front of its colon, five plain words
+and field prose keep their prices; a compatibility colon is machinery where literal `a:b`
+and the other widths aren't, and `curl%20…` is still the command it spells. Assigning an
+issue, dispatching with `client_payload` and bounding a commits query at both ends run in
+their documented places, with nested tokens, `client_secret`, an impossible second bound,
+`&sha=abc123456` and a search range still refusing, because `assignees` was a missing
+plural, the payload is a container boundary whose contents still answer, and a labelled
+instant validates in the full text.
 The guide names that stay
 list at fuller length, and this file carries the ones an agent reading only it needs.
 Don't put a secret in any of those places and expect the pacer to have stopped

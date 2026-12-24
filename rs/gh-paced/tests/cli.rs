@@ -12503,3 +12503,201 @@ fn a_pin_beside_an_instant_or_an_item_answers_on_routes() {
         assert_ran(&sb, &o, &content);
     }
 }
+
+/// An escape on both sides of an unnamed colon, and the core
+/// GitHub calls, on the routes a call actually takes.
+///
+/// The unit tests carry the full cross; what only a call can say
+/// is that the clone, homepage, header, input, gist, api and
+/// search seats agree about the leak and its record, that a
+/// dash-headed context beside it doesn't keep the value in the
+/// refusal, and that the realistic calls reach the fake with
+/// what the caller sent rather than merely exiting zero.
+#[test]
+fn an_escape_context_and_the_core_calls_answer_on_routes() {
+    const FAKE: &str = "FAKE-SYNTH-123456";
+    for text in [
+        format!("a%3Ab %3A {FAKE}"),
+        format!("a%2Fb %3A {FAKE}"),
+        format!("hello%20world %3A {FAKE}"),
+        format!("a\\nb %3A {FAKE}"),
+        format!("a\\u003ab &#58; {FAKE}"),
+        format!("a&colon;b &colon; {FAKE}"),
+        format!("a%253Ab %253A {FAKE}"),
+        format!("a：b %3A {FAKE}"),
+        format!("a：b user:{FAKE}"),
+        format!("%3A {FAKE} a%3Ab"),
+        format!("a%3Ab%3A {FAKE}"),
+        format!("a%3Ab%3A{FAKE}"),
+        format!("hello%20world%3A {FAKE}"),
+        format!("a%3Ab user\\u0040{FAKE}"),
+        format!("\\d user:{FAKE}"),
+    ] {
+        for args in [
+            vec!["repo".into(), "clone".into(), text.clone()],
+            vec![
+                "repo".into(),
+                "edit".into(),
+                "o/r".into(),
+                "--homepage".into(),
+                text.clone(),
+            ],
+            vec![
+                "api".into(),
+                "user".into(),
+                "-H".into(),
+                format!("Accept: {text}"),
+            ],
+            vec!["gist".into(), "view".into(), text.clone()],
+            vec!["api".into(), text.clone()],
+        ] {
+            let (sb, o) = credential_route(args);
+            assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &text);
+        }
+        for route in ["input-file", "input-stdin"] {
+            let (sb, o) = run_body_route(route, &text);
+            assert_refused_clean(&sb, &o, &[FAKE, "FAKE"], &text);
+        }
+        assert_search_clean(&text, &[FAKE]);
+    }
+    // A context a record marker hid in the neighbouring
+    // argument, and a command an escape glued together in a
+    // field file.
+    let (sb, o) = credential_route(vec![
+        "repo".into(),
+        "clone".into(),
+        "-a%3Ab".into(),
+        format!("%3A {FAKE}"),
+    ]);
+    let _ = &o;
+    assert!(!audit_text(&sb).contains(FAKE), "cross-argument record");
+    for content in [
+        format!("curl a%3Ab %3A {FAKE}"),
+        format!("curl%20a%3Ab %3A {FAKE}"),
+        format!("curl a：b user:{FAKE}"),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_refused_clean(&sb, &o, &[FAKE], &content);
+    }
+    for content in [
+        format!("a%3Ab %3A {FAKE}"),
+        format!("docs %3A {FAKE}"),
+        "The docs spell a%3Ab and %3A and hello%20world for readers.".to_string(),
+    ] {
+        let (sb, o) = credential_field_file(&content);
+        assert_ran(&sb, &o, &content);
+    }
+    // The realistic calls, with what the fake held beside the
+    // exit code.
+    let assignees = r#"{"assignees":["alice"]}"#;
+    let dispatch = r#"{"event_type":"deploy","client_payload":{"version":"1.2","ref":"main"}}"#;
+    for (endpoint, body) in [
+        ("repos/o/r/issues/1/assignees", assignees),
+        ("repos/o/r/dispatches", dispatch),
+    ] {
+        let sb = Sandbox::new("core-call", ROOMY);
+        let file = sb.path("body.json");
+        std::fs::write(&file, body).unwrap();
+        let files_seen = sb.path("files.out");
+        let o = sb.run(
+            &[
+                "api",
+                "-X",
+                "POST",
+                endpoint,
+                "--input",
+                file.to_str().unwrap(),
+            ],
+            &[("FAKE_GH_FILES_FILE", files_seen.to_str().unwrap())],
+        );
+        assert_ran(&sb, &o, endpoint);
+        assert!(
+            what_the_fake_held(&sb).contains(body),
+            "{endpoint} never reached gh: {:?}",
+            what_the_fake_held(&sb)
+        );
+    }
+    for args in [
+        vec![
+            "api".into(),
+            "-X".into(),
+            "POST".into(),
+            "repos/o/r/issues/1/assignees".into(),
+            "-F".into(),
+            "assignees[]=alice".into(),
+        ],
+        vec![
+            "api".into(),
+            "-X".into(),
+            "POST".into(),
+            "repos/o/r/dispatches".into(),
+            "-f".into(),
+            "event_type=deploy".into(),
+            "-F".into(),
+            "client_payload[version]=1.2".into(),
+            "-F".into(),
+            "client_payload[ref]=main".into(),
+        ],
+        vec![
+            "api".into(),
+            "repos/o/r/commits?since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z"
+                .into(),
+        ],
+        vec![
+            "api".into(),
+            "repos/o/r/commits?since=2024-01-01T10%3A30%3A00Z&until=2024-12-31T23%3A59%3A59Z&per_page=100"
+                .into(),
+        ],
+        vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            "Accept: x?since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z".into(),
+        ],
+        vec!["issue".into(), "list".into(), "--author".into(), format!("token={FAKE}")],
+        vec!["release".into(), "download".into(), "--dir".into(), format!("token={FAKE}")],
+        vec!["run".into(), "list".into(), "--branch".into(), format!("token={FAKE}")],
+        vec![
+            "pr".into(),
+            "create".into(),
+            "--head".into(),
+            format!("token={FAKE}"),
+            "--title".into(),
+            "t".into(),
+        ],
+    ] {
+        let label = args.join(" ");
+        let (sb, o) = credential_route(args);
+        assert_ran(&sb, &o, &label);
+        assert!(!audit_text(&sb).contains(FAKE), "{label:?} record");
+    }
+    // Fenced in a body and in a field file alike.
+    for route in ["body-file", "field-file", "input-file", "json-string"] {
+        let content = "```json\n{\"assignees\": [\"alice\"]}\n```";
+        let (sb, o) = run_body_route(route, content);
+        assert_ran(&sb, &o, route);
+    }
+    // The controls: a nested token, an impossible bound and a
+    // sha behind a good timestamp.
+    let (sb, o) = run_body_route(
+        "input-file",
+        &format!("{{\"client_payload\":{{\"token\":\"{FAKE}\"}}}}"),
+    );
+    assert_refused_clean(&sb, &o, &[FAKE], "nested token");
+    for endpoint in [
+        "repos/o/r/commits?since=2024-01-01T10:30:00Z&until=2024-12-31T23:99:59Z",
+        "repos/o/r/commits?since=2024-01-01T10:30:00Z&sha=abc123456",
+    ] {
+        let (sb, o) = credential_route(vec!["api".into(), endpoint.into()]);
+        assert_eq!(o.status.code(), Some(64), "{endpoint:?}: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), 0, "{endpoint:?} reached gh");
+    }
+    // The search record keeps ordinary words it used to take.
+    let (sb, o) = credential_route(vec![
+        "search".into(),
+        "issues".into(),
+        "assignees alice".into(),
+    ]);
+    assert_ran(&sb, &o, "assignees search");
+    assert!(audit_text(&sb).contains("alice"), "the search record");
+}

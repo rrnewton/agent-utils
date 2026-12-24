@@ -3272,6 +3272,7 @@ pub(crate) fn credential_key(key: &str) -> bool {
                     "nifiers",
                     "netring",
                     "nee",
+                    "nees",
                     "nor",
                     "nors",
                     "natory",
@@ -3681,6 +3682,13 @@ pub(crate) fn credential_key(key: &str) -> bool {
             _ => &[],
         };
         if tail.is_empty() {
+            return true;
+        }
+        // GitHub's dispatch container glued whole. Separated,
+        // the owner check skips `client` in front of `payload`
+        // instead, because the components behind the container
+        // still have to answer for themselves.
+        if owner == "client" && tail == "payload" {
             return true;
         }
         if tail.len() > 64
@@ -4490,8 +4498,16 @@ pub(crate) fn credential_key(key: &str) -> bool {
             .copied()
             .or_else(|| matches!(part.as_str(), "ec" | "dh").then_some("crypto"))
         {
+            // `client_payload` is a container name, not client
+            // material: `payload` ends this owner's claim, and
+            // what stands behind it (`[token]`, `[signing_hex]`,
+            // `_key`) answers through its own components below.
+            // A benign-tail entry couldn't say that, since it
+            // would have to know every dispatch subkey.
+            let container =
+                owner == "client" && parts.get(i + 1).is_some_and(|next| next == "payload");
             let tail = &joined[offsets[i + 1]..];
-            if !tail.is_empty() && !benign_owner_tail(owner, tail, true) {
+            if !container && !tail.is_empty() && !benign_owner_tail(owner, tail, true) {
                 return true;
             }
         }
@@ -4525,6 +4541,16 @@ pub(crate) fn credential_key(key: &str) -> bool {
                         || (after.len() > 1
                             && after.starts_with('s')
                             && after[1..].bytes().all(|b| b.is_ascii_digit())))
+                {
+                    continue;
+                }
+                // The container behind a glued prefix
+                // (`myclient_payload[ref]`) ends the owner the
+                // same way; an index between them doesn't
+                // (`client2_payload` is no documented key).
+                if spelling == "client"
+                    && (after.is_empty() || after == "s")
+                    && parts.get(i + 1).is_some_and(|next| next == "payload")
                 {
                     continue;
                 }
@@ -4656,25 +4682,40 @@ const MAX_PERCENT_ROUNDS: usize = 32;
 /// [`MAX_PERCENT_ROUNDS`]. Only judging and redaction read this;
 /// nothing sends it.
 pub(crate) fn percent_decoded(text: &str) -> Option<String> {
+    percent_decoded_marked(text, None).map(|(text, _)| text)
+}
+
+/// [`percent_decoded`] carrying one flag per byte when the
+/// caller asks for them: a byte an escape produced is flagged,
+/// and a copied byte keeps the flag it arrived with, however
+/// many rounds nesting takes. Callers that only judge the text
+/// pass `None` and pay nothing for the provenance.
+fn percent_decoded_marked(
+    text: &str,
+    flags: Option<Vec<bool>>,
+) -> Option<(String, Option<Vec<bool>>)> {
     if !text.contains('%') {
-        return Some(text.to_string());
+        return Some((text.to_string(), flags));
     }
     let mut text = text.to_string();
+    let mut flags = flags;
     for _ in 0..MAX_PERCENT_ROUNDS {
-        let decoded = percent_decoded_round(&text);
+        let (decoded, next) = percent_decoded_round(&text, flags.as_deref());
         if decoded == text {
-            return Some(text);
+            return Some((text, flags));
         }
         text = decoded;
+        flags = next;
     }
     // One more reading decides whether the bound or the text ran out:
     // a value that settled exactly at the bound is still readable.
-    (percent_decoded_round(&text) == text).then_some(text)
+    (percent_decoded_round(&text, flags.as_deref()).0 == text).then_some((text, flags))
 }
 
-fn percent_decoded_round(text: &str) -> String {
+fn percent_decoded_round(text: &str, flags: Option<&[bool]>) -> (String, Option<Vec<bool>>) {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut marked: Option<Vec<bool>> = flags.map(|_| Vec::with_capacity(bytes.len()));
     let mut i = 0;
     while i < bytes.len() {
         let escape = (bytes[i] == b'%')
@@ -4684,15 +4725,51 @@ fn percent_decoded_round(text: &str) -> String {
         match escape {
             Some(byte) => {
                 out.push(byte);
+                if let Some(marked) = &mut marked {
+                    marked.push(true);
+                }
                 i += 3;
             }
             None => {
                 out.push(bytes[i]);
+                if let (Some(marked), Some(flags)) = (&mut marked, flags) {
+                    marked.push(flags.get(i).copied().unwrap_or(false));
+                }
                 i += 1;
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let Some(marked) = marked else {
+        return (String::from_utf8_lossy(&out).into_owned(), None);
+    };
+    // The lossy conversion with its flags kept in step: a
+    // replacement character takes the flag of any byte in the
+    // invalid sequence it stands for.
+    let mut text = String::with_capacity(out.len());
+    let mut aligned = Vec::with_capacity(out.len());
+    let mut rest = &out[..];
+    let mut at = 0;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                text.push_str(valid);
+                aligned.extend_from_slice(&marked[at..]);
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                text.push_str(std::str::from_utf8(&rest[..valid]).unwrap_or(""));
+                aligned.extend_from_slice(&marked[at..at + valid]);
+                let bad = error.error_len().unwrap_or(rest.len() - valid);
+                let flag = marked[at + valid..at + valid + bad].iter().any(|f| *f);
+                text.push('\u{fffd}');
+                aligned.extend(std::iter::repeat_n(flag, '\u{fffd}'.len_utf8()));
+                at += valid + bad;
+                rest = &out[at..];
+            }
+        }
+    }
+    (text, Some(aligned))
 }
 
 /// The ASCII mark a compatibility form spells, when the form is
@@ -4780,22 +4857,178 @@ fn escape_markers(text: &str) -> bool {
 /// keeps its older, wider decoding, since `tok%65n=` has
 /// refused all along.
 fn escape_decoded(text: &str) -> Option<String> {
-    if !escape_markers(text) {
-        return Some(text.to_string());
-    }
-    let mut text = text.to_string();
-    for _ in 0..MAX_PERCENT_ROUNDS {
-        let decoded = percent_decoded(&escape_decoded_round(&text))?;
-        if decoded == text {
-            return Some(text);
-        }
-        text = decoded;
-    }
-    let decoded = percent_decoded(&escape_decoded_round(&text))?;
-    (decoded == text).then_some(text)
+    escape_decoded_with(text, None).map(|(text, _)| text)
 }
 
-fn escape_decoded_round(text: &str) -> String {
+fn escape_decoded_with(
+    text: &str,
+    flags: Option<Vec<bool>>,
+) -> Option<(String, Option<Vec<bool>>)> {
+    if !escape_markers(text) {
+        return Some((text.to_string(), flags));
+    }
+    let mut text = text.to_string();
+    let mut flags = flags;
+    for _ in 0..MAX_PERCENT_ROUNDS {
+        let (round, round_flags) = escape_decoded_round(&text, flags.as_deref());
+        let (decoded, next) = percent_decoded_marked(&round, round_flags)?;
+        if decoded == text {
+            return Some((text, flags));
+        }
+        text = decoded;
+        flags = next;
+    }
+    let (round, round_flags) = escape_decoded_round(&text, flags.as_deref());
+    let (decoded, _) = percent_decoded_marked(&round, round_flags)?;
+    (decoded == text).then_some((text, flags))
+}
+
+/// One joint reading of a text: its decoded structure, where
+/// each decoded byte came from an escape, and what each raw
+/// word was before decoding split or changed it.
+///
+/// Decoding isn't monotone, and that's the whole reason this
+/// type exists. The spelling is the claim in
+/// [`escape_context`], so `a%3Ab`, `hello%20world` and `a\\nb`
+/// are context while `a:b` holds no list mark and a decoded
+/// space leaves two plain words; the colon in `%3A`, meanwhile,
+/// exists only after decoding. Running the raw and decoded
+/// spellings as separate readings therefore lost the claim
+/// whenever an escape stood on both sides of an unnamed colon,
+/// in the call and in the record alike, although each half
+/// worked alone and a host beside the same colon refused. The
+/// flags say which decoded bytes an escape produced, nested
+/// however the families mix, and the segments say whether the
+/// raw word a fragment came from was context, so both halves
+/// of a word a decoded space split keep what the word was. A
+/// compatibility colon is the one width that's flagged, because
+/// flagging every compatibility mark would make `（docs）` and
+/// `hello，world` machinery where their ASCII forms are prose;
+/// an undecoded escape (`\\u0061`, `&copy;`) stays in the text,
+/// where [`escape_context`] already catches it.
+struct JointReading {
+    text: String,
+    /// Flagged bytes before each offset, so a range question
+    /// costs nothing however long a colon chain runs.
+    prefix: Vec<u32>,
+    /// `(decoded from, decoded to, raw from, raw to, context)`
+    /// per raw word.
+    segments: Vec<(usize, usize, usize, usize, bool)>,
+}
+
+#[derive(Clone, Copy)]
+struct Marks<'a> {
+    reading: &'a JointReading,
+    base: usize,
+}
+
+impl Marks<'_> {
+    fn any(self, from: usize, to: usize) -> bool {
+        let (from, to) = (
+            (self.base + from).min(self.reading.text.len()),
+            (self.base + to).min(self.reading.text.len()),
+        );
+        to > from && self.reading.prefix[to] > self.reading.prefix[from]
+    }
+
+    fn slice(self, from: usize) -> Self {
+        Marks {
+            reading: self.reading,
+            base: self.base + from,
+        }
+    }
+
+    /// Whether the raw word holding `at` was context.
+    fn context(self, at: usize) -> bool {
+        let at = self.base + at;
+        self.reading
+            .segments
+            .get(
+                self.reading
+                    .segments
+                    .partition_point(|(_, to, ..)| *to <= at),
+            )
+            .is_some_and(|(from, to, .., context)| *from <= at && at < *to && *context)
+    }
+}
+
+impl JointReading {
+    fn marks(&self) -> Marks<'_> {
+        Marks {
+            reading: self,
+            base: 0,
+        }
+    }
+}
+
+/// The joint reading, when decoding changes anything. Each raw
+/// word decodes on its own, since an escape never crosses
+/// spacing, and the literal gaps stand exactly as written.
+fn joint_decoded(text: &str) -> Option<JointReading> {
+    if !escape_markers(text) {
+        return None;
+    }
+    let words = spacing_words(text);
+    if words.is_empty() {
+        return None;
+    }
+    charge_authority(text.len());
+    let mut decoded = String::with_capacity(text.len());
+    let mut flags: Vec<bool> = Vec::with_capacity(text.len());
+    let mut segments = Vec::with_capacity(words.len());
+    let mut changed = false;
+    let mut cursor = 0;
+    for (start, word) in &words {
+        decoded.push_str(&text[cursor..*start]);
+        flags.extend(std::iter::repeat_n(false, start - cursor));
+        let from = decoded.len();
+        // Nesting past the bound can't be read at all, and the
+        // readers beside this one already refuse or drop such
+        // a value whole, so its spelling stands here.
+        let (word_decoded, word_flags) = escape_decoded_with(word, Some(vec![false; word.len()]))
+            .unwrap_or_else(|| (word.to_string(), Some(vec![false; word.len()])));
+        changed = changed || word_decoded != *word;
+        decoded.push_str(&word_decoded);
+        flags.extend(word_flags.unwrap_or_default());
+        segments.push((
+            from,
+            decoded.len(),
+            *start,
+            start + word.len(),
+            spaced_context(word),
+        ));
+        cursor = start + word.len();
+    }
+    decoded.push_str(&text[cursor..]);
+    flags.extend(std::iter::repeat_n(false, text.len() - cursor));
+    if !changed {
+        return None;
+    }
+    debug_assert_eq!(flags.len(), decoded.len());
+    let mut prefix = Vec::with_capacity(decoded.len() + 1);
+    let mut seen = 0u32;
+    prefix.push(0);
+    for flag in &flags {
+        seen += u32::from(*flag);
+        prefix.push(seen);
+    }
+    Some(JointReading {
+        text: decoded,
+        prefix,
+        segments,
+    })
+}
+
+/// What each word is as context, its raw word included where a
+/// joint reading stands behind it.
+fn word_contexts(words: &[(usize, &str)], escaped: Option<Marks<'_>>) -> Vec<bool> {
+    words
+        .iter()
+        .map(|(at, word)| spaced_context(word) || escaped.is_some_and(|marks| marks.context(*at)))
+        .collect()
+}
+
+fn escape_decoded_round(text: &str, flags: Option<&[bool]>) -> (String, Option<Vec<bool>>) {
     // A hex digit in either width, since the context reader
     // already counts a fullwidth escape as one.
     let hex_digit = |c: char| -> Option<u32> {
@@ -4837,16 +5070,20 @@ fn escape_decoded_round(text: &str) -> String {
         }
         (digits > 0 && value <= 0x10_ffff).then_some((value as u32, bytes))
     };
-    let mark = |value: u32, bytes: usize| -> Option<(char, usize)> {
+    let mark = |value: u32, bytes: usize| -> Option<(char, usize, bool)> {
         char::from_u32(value)
             .and_then(structural_mark)
-            .map(|c| (c, bytes))
+            .map(|c| (c, bytes, true))
     };
     // One escape at the head of `rest`, as the mark it spells
     // and the bytes of `rest` it took. A spelling for a letter
     // or for nothing this reader knows isn't one, and the
     // caller copies its first character and moves on.
-    let escape = |rest: &str| -> Option<(char, usize)> {
+    // The mark, the bytes it took, and whether an escape
+    // produced it: a compatibility width is ordinary
+    // punctuation in its own script, so only its colon counts
+    // as machinery beside the escapes proper.
+    let escape = |rest: &str| -> Option<(char, usize, bool)> {
         let first = rest.chars().next()?;
         let after = &rest[first.len_utf8()..];
         match first {
@@ -4873,14 +5110,14 @@ fn escape_decoded_round(text: &str) -> String {
                         let (value, bytes) = hex_exact(body, 2)?;
                         mark(value, 1 + c.len_utf8() + bytes)
                     }
-                    'n' => Some(('\n', 2)),
-                    't' => Some(('\t', 2)),
-                    'r' => Some(('\r', 2)),
-                    'b' => Some(('\u{8}', 2)),
-                    'f' => Some(('\u{c}', 2)),
-                    'v' => Some(('\u{b}', 2)),
-                    'a' => Some(('\u{7}', 2)),
-                    'e' => Some(('\u{1b}', 2)),
+                    'n' => Some(('\n', 2, true)),
+                    't' => Some(('\t', 2, true)),
+                    'r' => Some(('\r', 2, true)),
+                    'b' => Some(('\u{8}', 2, true)),
+                    'f' => Some(('\u{c}', 2, true)),
+                    'v' => Some(('\u{b}', 2, true)),
+                    'a' => Some(('\u{7}', 2, true)),
+                    'e' => Some(('\u{1b}', 2, true)),
                     c if c.is_ascii_digit() => {
                         // A CSS escape in its fixed widths, or a
                         // three-digit octal escape. Neither takes
@@ -4906,7 +5143,7 @@ fn escape_decoded_round(text: &str) -> String {
                                 })
                                 .flatten()
                             })
-                            .or((c == '0').then_some(('\0', 2)))
+                            .or((c == '0').then_some(('\0', 2, true)))
                     }
                     // An escaped mark keeps its backslash. The
                     // mark itself is already in the text for
@@ -4983,28 +5220,34 @@ fn escape_decoded_round(text: &str) -> String {
                     "verbar" | "vert" | "VerticalLine" => '|',
                     _ => return None,
                 };
-                Some((c, 1 + name.len() + 1))
+                Some((c, 1 + name.len() + 1, true))
             }
-            c => compat_mark(c).map(|mark| (mark, c.len_utf8())),
+            c => compat_mark(c).map(|mark| (mark, c.len_utf8(), mark == ':')),
         }
     };
     let mut out = String::with_capacity(text.len());
+    let mut marked: Option<Vec<bool>> = flags.map(|_| Vec::with_capacity(text.len()));
     let mut at = 0;
     while at < text.len() {
         let rest = &text[at..];
-        match escape(rest) {
-            Some((c, bytes)) => {
-                out.push(c);
-                at += bytes;
-            }
+        let (c, bytes, escaped) = match escape(rest) {
+            Some(found) => found,
             None => {
                 let c = rest.chars().next().unwrap();
-                out.push(c);
-                at += c.len_utf8();
+                (c, c.len_utf8(), false)
             }
+        };
+        out.push(c);
+        if let (Some(marked), Some(flags)) = (&mut marked, flags) {
+            // A copied character keeps its flag, and an escape
+            // over flagged bytes keeps theirs beside its own,
+            // which is what a nested spelling is.
+            let flag = escaped || flags[at..at + bytes].iter().any(|f| *f);
+            marked.extend(std::iter::repeat_n(flag, c.len_utf8()));
         }
+        at += bytes;
     }
-    out
+    (out, marked)
 }
 
 /// The key standing before the `=` or `:` at `at`, with where it
@@ -14736,7 +14979,7 @@ fn bare_strong(suffix: &str) -> bool {
         shaped_in_text(segment)
             && !instant_covering(suffix, colon).is_some_and(|end| {
                 let segment_end = colon + 1 + segment.len();
-                end >= segment_end || shaped_beyond_ordinary(&suffix[end..segment_end]).is_none()
+                end >= segment_end || shaped_beyond_ordinary_in(suffix, end, segment_end).is_none()
             })
     })
 }
@@ -15360,11 +15603,15 @@ impl AtomSuffixes {
 /// span to a later `@`, while `https://e.com:8080/docs
 /// @mention` and a dotted host beside a mention keep theirs,
 /// since nothing shaped stands where a password would.
-fn scan_authorities(text: &str) -> AuthorityScan {
-    scan_authorities_from(text, None)
+fn scan_authorities(text: &str, escaped: Option<Marks<'_>>) -> AuthorityScan {
+    scan_authorities_from(text, None, escaped)
 }
 
-fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) -> AuthorityScan {
+fn scan_authorities_from(
+    text: &str,
+    pending: Option<(bool, bool, bool, bool)>,
+    escaped: Option<Marks<'_>>,
+) -> AuthorityScan {
     let openings = authority_openings(text);
     // Every sign, host boundary and closing bracket once, in
     // one pass. A list of ports shouldn't read the suffix
@@ -15503,7 +15750,7 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
                 ));
             }
             taken.push((opening.start, text.len()));
-            return finish_scan(scan, text, finished, ambiguous, &taken, &signs);
+            return finish_scan(scan, text, finished, ambiguous, &taken, &signs, escaped);
         };
         match c {
             '@' => {
@@ -15611,7 +15858,7 @@ fn scan_authorities_from(text: &str, pending: Option<(bool, bool, bool, bool)>) 
         }
         taken.push((opening.start, finished));
     }
-    finish_scan(scan, text, finished, ambiguous, &taken, &signs)
+    finish_scan(scan, text, finished, ambiguous, &taken, &signs, escaped)
 }
 
 fn push_userinfo(
@@ -15679,6 +15926,14 @@ fn escape_hex(c: char) -> bool {
 /// a labelled sha beside one pays the labelled sha's standing
 /// price in a seat that isn't prose.
 fn escape_context(word: &str) -> bool {
+    // A colon in another width is machinery the way an escaped
+    // one is, since nobody spells `a：b` in prose by accident
+    // beside an item; the other compatibility marks stay the
+    // punctuation their script writes, and a lookalike colon
+    // keeps its identity.
+    if word.chars().any(|c| compat_mark(c) == Some(':')) {
+        return true;
+    }
     let chars: Vec<char> = word.chars().collect();
     let hex = |at: usize, n: usize| {
         chars
@@ -16603,12 +16858,29 @@ fn ordinary_sign(before: &str, host: &str) -> bool {
 /// overlap and each instant question is bounded, so a chain
 /// costs its length.
 fn shaped_beyond_ordinary(text: &str) -> Option<usize> {
-    charge_authority(text.len());
+    shaped_beyond_ordinary_in(text, 0, text.len())
+}
+
+/// [`shaped_beyond_ordinary`] over a span of a fuller text,
+/// answering in that text's offsets. The span is what the
+/// caller deferred, and it can end in the middle of the thing
+/// that explains it: the segment behind the first timestamp
+/// of `?since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z`
+/// stops at the second instant's own colon, so a reader
+/// holding only the slice met `until=2024-12-31T23`, no colon
+/// left in it and shaped all the same, and bounding a commits
+/// query at both ends refused although either bound alone
+/// ran. Validating a labelled instant in the full text is
+/// what keeps that honest in the other direction too, since
+/// the truncated slice of `until=2024-12-31T23:99:99Z` looks
+/// like a fine dated atom until the minutes arrive.
+fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize> {
+    charge_authority(to - from);
     let separator =
         |c: char| spacing_char(c) || matches!(compat_mark(c).unwrap_or(c), ',' | ';' | '|' | '&');
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let rest = &text[cursor..];
+    let mut cursor = from;
+    while cursor < to {
+        let rest = &text[cursor..to];
         let first = rest.chars().next().unwrap();
         if separator(first) {
             cursor += first.len_utf8();
@@ -16629,6 +16901,53 @@ fn shaped_beyond_ordinary(text: &str) -> Option<usize> {
                 .find(|(_, c)| separator(*c))
                 .map_or(rest.len(), |(at, _)| at);
         let item = &text[cursor..end];
+        // A plain benign key introducing a validated instant,
+        // address or clock explains its own span, comma
+        // fraction included, however the span cut it. Nothing
+        // about the key is a list — `since`, `until`, `x` and
+        // `filter[since]` run because the value validates —
+        // while a shaped prefix, a credential key, an
+        // impossible time and shaped material glued to the
+        // instant's end keep the answers they had, since the
+        // end has to land on a real boundary.
+        if let Some(end) = item.match_indices('=').find_map(|(eq, _)| {
+            let before = &item[..eq];
+            let key_at = before.rfind(['?', '#', '/', '\\']).map_or(0, |at| at + 1);
+            let key = &before[key_at..];
+            if key.is_empty()
+                || key.len() > 64
+                || !key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
+                || credential_key(key)
+                || method_override_key(key)
+                || shaped_in_text(before)
+            {
+                return None;
+            }
+            let value_at = cursor + eq + 1;
+            let end = ordinary_at(text, value_at)?;
+            (end > value_at
+                && text[end..].chars().next().is_none_or(|c| {
+                    separator(c)
+                        || matches!(
+                            c,
+                            '?' | '#' | '/' | '\\' | '"' | '\'' | '`' | ')' | ']' | '}' | '>'
+                                | '<' | '!' | '.' | '*'
+                        )
+                })
+                // A sentence period closes it; a dot with more
+                // value behind it doesn't.
+                && !(text[end..].starts_with('.')
+                    && text[end + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric())))
+            .then_some(end)
+        }) {
+            cursor = end.max(cursor + first.len_utf8());
+            continue;
+        }
         if shaped_in_text(item) && !regex_class(item) {
             // Each pinned revision or class in the item explains
             // its own span, left to right; a shaped host that
@@ -16874,6 +17193,7 @@ fn bare_item(
     at: usize,
     taken: &[(usize, usize)],
     contexts: &[bool],
+    escaped: Option<Marks<'_>>,
 ) -> Option<(usize, usize)> {
     let (word_start, word) = words[at];
     // Every list mark in the word once, and the spaced context
@@ -16982,27 +17302,35 @@ fn bare_item(
     // The spans build at the first question that needs them,
     // since a chain whose colons claim nothing shouldn't pay
     // for instants nobody asked about.
+    // An escape the decoded pieces forgot is still company
+    // in the word: the flags sit on the colons the pieces were
+    // cut at as readily as inside a piece, so the question is
+    // about the range in front of the item, not its pieces.
+    // The item's own mark stands at `pos` itself and doesn't
+    // count, which is what keeps a bare `%3AFAKE-…` bare.
     let own_before = |pos: usize| {
-        own.as_ref().is_some_and(|(pieces, before, _, spans)| {
-            let upto = pieces.partition_point(|(_, to)| *to <= pos);
-            before[upto]
-                || spans
-                    .borrow_mut()
-                    .get_or_insert_with(|| spanning_spans(word, pieces))
-                    .1
-                    .contains(&pos)
-        })
+        escaped.is_some_and(|marks| marks.any(word_start, word_start + pos))
+            || own.as_ref().is_some_and(|(pieces, before, _, spans)| {
+                let upto = pieces.partition_point(|(_, to)| *to <= pos);
+                before[upto]
+                    || spans
+                        .borrow_mut()
+                        .get_or_insert_with(|| spanning_spans(word, pieces))
+                        .1
+                        .contains(&pos)
+            })
     };
     let own_after = |pos: usize| {
-        own.as_ref().is_some_and(|(pieces, _, after, spans)| {
-            let from = pieces.partition_point(|(from, _)| *from < pos);
-            after[from]
-                || spans
-                    .borrow_mut()
-                    .get_or_insert_with(|| spanning_spans(word, pieces))
-                    .0
-                    .contains(&pos)
-        })
+        escaped.is_some_and(|marks| marks.any(word_start + pos, word_start + word.len()))
+            || own.as_ref().is_some_and(|(pieces, _, after, spans)| {
+                let from = pieces.partition_point(|(from, _)| *from < pos);
+                after[from]
+                    || spans
+                        .borrow_mut()
+                        .get_or_insert_with(|| spanning_spans(word, pieces))
+                        .0
+                        .contains(&pos)
+            })
     };
     // An empty colon may still have its context five words
     // behind its value, which is six behind the colon itself,
@@ -17378,8 +17706,18 @@ fn bare_item(
                         }
                     }
                     ranges.push((from, word.len()));
-                    let own: Vec<bool> =
-                        ranges.iter().map(|(a, b)| strong(&word[*a..*b])).collect();
+                    let own: Vec<bool> = ranges
+                        .iter()
+                        .map(|(a, b)| {
+                            strong(&word[*a..*b])
+                                || escaped
+                                    .is_some_and(|marks| marks.any(word_start + a, word_start + b))
+                                    && !word[*a..*b]
+                                        .trim_start_matches(['(', '[', '{', '<', '"', '\'', '`'])
+                                        .starts_with('@')
+                                    && !word[*a..*b].chars().all(list_context)
+                        })
+                        .collect();
                     let mut items = Vec::with_capacity(ranges.len());
                     let mut seen = false;
                     for ((a, b), own) in ranges.iter().zip(&own) {
@@ -17408,10 +17746,25 @@ fn bare_item(
                     || (sign == 0
                         && spaced
                         && ((1..=5).any(|back| {
-                            at >= back && contexts[at - back] && strong(words[at - back].1)
+                            at >= back
+                                && contexts[at - back]
+                                && (strong(words[at - back].1)
+                                    || !words[at - back]
+                                        .1
+                                        .trim_start_matches(['(', '[', '{', '<', '"', '\'', '`'])
+                                        .starts_with('@')
+                                        && !words[at - back].1.chars().all(list_context))
                         }) || (1..=5).any(|ahead| {
                             contexts.get(at + ahead).copied().unwrap_or(false)
-                                && words.get(at + ahead).is_some_and(|(_, w)| strong(w))
+                                && words.get(at + ahead).is_some_and(|(_, w)| {
+                                    strong(w)
+                                        || !w
+                                            .trim_start_matches([
+                                                '(', '[', '{', '<', '"', '\'', '`',
+                                            ])
+                                            .starts_with('@')
+                                            && !w.chars().all(list_context)
+                                })
                         })))
             };
             if claimed
@@ -17432,8 +17785,8 @@ fn bare_item(
         }
     }
     for (from, to) in instant_behind {
-        if let Some(offset) = shaped_beyond_ordinary(&text[from..to]) {
-            return Some((from + offset, at));
+        if let Some(offset) = shaped_beyond_ordinary_in(text, from, to) {
+            return Some((offset, at));
         }
     }
     // An unnamed empty colon with a shaped word right behind
@@ -17535,11 +17888,45 @@ fn bare_item(
                         )
                 })
             };
-            let target = instant || spaced_context(core);
+            // The core's own escapes are its context, in the
+            // range the core actually holds: a name behind a
+            // separator (`a%3Ab,sha%3A FAKE-…`) keeps its
+            // assignment, because the escape in front of the
+            // comma isn't in the core, and the colon's own
+            // flag stands behind the core either way.
+            let core_at = core.as_ptr() as usize - word.as_ptr() as usize;
+            // Spacing an escape produced right in front of the
+            // core glued it to the word before it, so
+            // `hello%20world%3A FAKE-…` answers the way the
+            // literal colon in `hello%20world:` already did,
+            // although decoding split the core from its escape.
+            // A literal space stops the question, which is what
+            // keeps `b.com sha: FAKE-…` a log line.
+            let glued = escaped.is_some_and(|marks| {
+                let at = word_start + core_at;
+                at > 0
+                    && text[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| spacing_char(c) && marks.any(at - c.len_utf8(), at))
+            });
+            let target = instant
+                || glued
+                || spaced_context(core)
+                || escaped.is_some_and(|marks| {
+                    marks.any(word_start + core_at, word_start + core_at + core.len())
+                });
+            // An item's own mark isn't company. The colon word
+            // itself counts only for what stands in front of
+            // its trailing colons, so a bare `%3A FAKE-…` keeps
+            // the bare price while `a%3Ab,: FAKE-…` and a
+            // separator opening the word still claim theirs.
+            let own_context = spaced_context(word)
+                || escaped.is_some_and(|marks| marks.any(word_start, word_start + whole.len()));
             let context = target
                 || (core.is_empty()
                     && (at.saturating_sub(5)..=(at + 6).min(words.len() - 1))
-                        .any(|i| i != at + 1 && contexts[i]));
+                        .any(|i| i != at + 1 && if i == at { own_context } else { contexts[i] }));
             if context && !in_taken(word_start + word.len() - 1) && authority_shaped(value) {
                 let start = item_marks
                     .last()
@@ -17548,16 +17935,12 @@ fn bare_item(
             }
         }
     }
-    // An encoded colon is still the item's colon in the
-    // record, where words were split before decoding, in
-    // whichever spelling it was encoded.
-    if spaced && escape_markers(word) {
-        if let Some(decoded) = escape_decoded(word) {
-            if decoded != word && bare_colons(&decoded).any(|(_, seg)| shaped_in_text(seg)) {
-                return Some((word_start, at));
-            }
-        }
-    }
+    // No blunt decoded clause stands here any more. The joint
+    // reading puts the decoded colon in front of this same
+    // reader with its context, so an instant behind an escaped
+    // colon and a quoted key answer the way their literal
+    // spellings do rather than claiming for shaped material
+    // anywhere behind the mark.
     None
 }
 
@@ -17568,14 +17951,44 @@ fn bare_item(
 /// next, and neither argument scrubbed on its own can see
 /// the join.
 pub(crate) fn bare_item_ranges(text: &str) -> Vec<(usize, usize)> {
-    let words = spacing_words(text);
-    let contexts: Vec<bool> = words.iter().map(|(_, w)| spaced_context(w)).collect();
-    (0..words.len())
-        .filter_map(|at| {
-            bare_item(text, &words, at, &[], &contexts)
-                .map(|(start, last)| (start, words[last].0 + words[last].1.len()))
-        })
-        .collect()
+    let ranges = |text: &str, escaped: Option<Marks<'_>>| {
+        let words = spacing_words(text);
+        let contexts = word_contexts(&words, escaped);
+        (0..words.len())
+            .filter_map(|at| {
+                bare_item(text, &words, at, &[], &contexts, escaped)
+                    .map(|(start, last)| (start, words[last].0 + words[last].1.len()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut found = ranges(text, None);
+    // The joint reading's items map back by the raw words they
+    // came from, since a decoded offset names nothing in the
+    // arguments the caller is redacting.
+    if let Some(joint) = joint_decoded(text) {
+        let raw = |at: usize, end: bool| {
+            joint
+                .segments
+                .iter()
+                .find(|(from, to, ..)| *from <= at && (at < *to || (end && at == *to)))
+                .map_or(
+                    at,
+                    |(_, _, raw_from, raw_to, _)| {
+                        if end {
+                            *raw_to
+                        } else {
+                            *raw_from
+                        }
+                    },
+                )
+        };
+        found.extend(
+            ranges(&joint.text, Some(joint.marks()))
+                .into_iter()
+                .map(|(from, to)| (raw(from, false), raw(to.saturating_sub(1), true))),
+        );
+    }
+    found
 }
 
 fn finish_scan(
@@ -17585,6 +17998,7 @@ fn finish_scan(
     ambiguous: Option<bool>,
     taken: &[(usize, usize)],
     signs: &[(usize, usize)],
+    escaped: Option<Marks<'_>>,
 ) -> AuthorityScan {
     // A bare shaped password that reached an `@` in a gap no
     // opening claimed (`…,user:FAKE-…?x @host`, a scheme with
@@ -17633,9 +18047,9 @@ fn finish_scan(
     if scan.password_start.is_none() {
         charge_authority(text.len());
         let words = spacing_words(text);
-        let contexts: Vec<bool> = words.iter().map(|(_, w)| spaced_context(w)).collect();
+        let contexts = word_contexts(&words, escaped);
         for at in 0..words.len() {
-            if let Some((start, _)) = bare_item(text, &words, at, taken, &contexts) {
+            if let Some((start, _)) = bare_item(text, &words, at, taken, &contexts, escaped) {
                 scan.held.push(AuthorityHeld::Password);
                 // A claimed item has to leave the record,
                 // whatever stands behind it. Only setting the
@@ -17754,18 +18168,20 @@ fn empty_password_upto(words: &[(usize, &str)], at: usize, look: &JoinLookahead)
 fn authority_lookahead(
     words: &[(usize, &str)],
     at: usize,
-    mut dotted: bool,
-    mut empty: bool,
-    schemeful: bool,
-    mut shaped: bool,
+    (mut dotted, mut empty, schemeful, mut shaped): (bool, bool, bool, bool),
     look: &JoinLookahead,
+    escaped: Option<Marks<'_>>,
 ) -> Option<(usize, Option<Unfinished>)> {
     for j in at + 1..words.len() {
         let word = words[j].1;
         if !authority_openings(word).is_empty() {
             return None;
         }
-        let scan = scan_authorities_from(word, Some((dotted, empty, schemeful, shaped)));
+        let scan = scan_authorities_from(
+            word,
+            Some((dotted, empty, schemeful, shaped)),
+            escaped.map(|marks| marks.slice(words[j].0)),
+        );
         let password_held = scan.held.iter().any(|held| match held {
             AuthorityHeld::Password => true,
             AuthorityHeld::Userinfo { userinfo, .. } => word[userinfo.0..userinfo.1].contains(':'),
@@ -17838,10 +18254,11 @@ fn authority_lookahead(
 fn joined_word_scans(
     text: &str,
     words: &[(usize, &str)],
+    escaped: Option<Marks<'_>>,
 ) -> (Vec<(usize, usize)>, Vec<Option<AuthorityScan>>) {
     let look = JoinLookahead::new(words);
     let next_at = &look.at;
-    let contexts: Vec<bool> = words.iter().map(|(_, w)| spaced_context(w)).collect();
+    let contexts = word_contexts(words, escaped);
     // The last word each bare item holds, where one stands. An
     // empty colon's item reaches into the next word even where
     // the colon's own word carries the opening
@@ -17850,12 +18267,14 @@ fn joined_word_scans(
     let mut scans: Vec<Option<AuthorityScan>> = (0..words.len()).map(|_| None).collect();
     let mut bare: Vec<Option<usize>> = Vec::with_capacity(words.len());
     for at in 0..words.len() {
-        let item = bare_item(text, words, at, &[], &contexts).map(|(_, last)| last);
+        let item = bare_item(text, words, at, &[], &contexts, escaped).map(|(_, last)| last);
         bare.push(item.filter(|last| {
             *last > at
                 || authority_openings(words[at].1).is_empty()
                 || scans[at]
-                    .get_or_insert_with(|| scan_authorities(words[at].1))
+                    .get_or_insert_with(|| {
+                        scan_authorities(words[at].1, escaped.map(|m| m.slice(words[at].0)))
+                    })
                     .held
                     .iter()
                     .any(|h| matches!(h, AuthorityHeld::Password))
@@ -17886,7 +18305,9 @@ fn joined_word_scans(
     while at < words.len() {
         let first = at;
         let mut state = scans[at]
-            .get_or_insert_with(|| scan_authorities(words[at].1))
+            .get_or_insert_with(|| {
+                scan_authorities(words[at].1, escaped.map(|m| m.slice(words[at].0)))
+            })
             .tail;
         let mut plain = 0;
         while let Some(kind) = state {
@@ -17935,15 +18356,22 @@ fn joined_word_scans(
                 Unfinished::Authority(dotted, empty, schemeful, shaped) => {
                     if invisible {
                         at += 1;
-                        state =
-                            scan_authorities_from(next, Some((dotted, empty, schemeful, shaped)))
-                                .tail;
+                        state = scan_authorities_from(
+                            next,
+                            Some((dotted, empty, schemeful, shaped)),
+                            escaped.map(|m| m.slice(words[at].0)),
+                        )
+                        .tail;
                     } else if opens_at && (!dotted || shaped) {
                         at += 1;
                         break;
-                    } else if let Some((upto, tail)) =
-                        authority_lookahead(words, at, dotted, empty, schemeful, shaped, &look)
-                    {
+                    } else if let Some((upto, tail)) = authority_lookahead(
+                        words,
+                        at,
+                        (dotted, empty, schemeful, shaped),
+                        &look,
+                        escaped,
+                    ) {
                         at = upto;
                         state = tail;
                     } else {
@@ -18065,29 +18493,44 @@ fn authority_credential(text: &str, safe: impl Fn(&str, Option<&str>) -> bool) -
     // a command the reader knows joins, on the text reader's
     // own terms, so prose backslashes and folds that aren't
     // one command keep their prices.
+    // The raw spelling and the joint reading beside it, where
+    // the decoded text keeps what each raw word was. Joining
+    // continuations first is what lets a fold beside an escape
+    // context keep both halves.
+    let read = |text: &str| {
+        authority_credential_spelled(text, &safe, None)
+            || joint_decoded(text).is_some_and(|joint| {
+                authority_credential_spelled(&joint.text, &safe, Some(joint.marks()))
+            })
+    };
     if text.contains('\\') {
         let joined = joined_continued_commands(text);
-        if joined != text && authority_credential_spelled(&joined, &safe) {
+        if joined != text && read(&joined) {
             return true;
         }
     }
-    authority_credential_spelled(text, &safe)
+    read(text)
 }
 
-fn authority_credential_spelled(text: &str, safe: &impl Fn(&str, Option<&str>) -> bool) -> bool {
+fn authority_credential_spelled(
+    text: &str,
+    safe: &impl Fn(&str, Option<&str>) -> bool,
+    escaped: Option<Marks<'_>>,
+) -> bool {
     let words = spacing_words(text);
-    let (ranges, mut scans) = joined_word_scans(text, &words);
+    let (ranges, mut scans) = joined_word_scans(text, &words, escaped);
     ranges.into_iter().any(|(first, last)| {
         let span = &text[words[first].0..words[last].0 + words[last].1.len()];
         // A span one word holds whole is the scan the join
         // already made; spacing inside a longer span is what
         // makes its scan a different question.
+        let span_marks = escaped.map(|marks| marks.slice(words[first].0));
         let scan = if first == last {
             scans[first]
                 .take()
-                .unwrap_or_else(|| scan_authorities(span))
+                .unwrap_or_else(|| scan_authorities(span, span_marks))
         } else {
-            scan_authorities(span)
+            scan_authorities(span, span_marks)
         };
         scan.held.iter().any(|held| match held {
             AuthorityHeld::Password => true,
@@ -18470,6 +18913,28 @@ fn command_pair_credential(
 /// own (`user?curl+-u+…` arrives spaced with the command
 /// riding on the endpoint, and `true;curl` runs it outright).
 fn command_word(word: &str) -> bool {
+    // A command an escape glued to its arguments is still the
+    // command: `curl%20a%3Ab %3A FAKE-…` in a field reached
+    // the command reader only through the plain decoded
+    // candidate, where the escape context beside the colon was
+    // already gone. Reading the decoded words here lets the
+    // raw line meet the embedded reader, joint reading and
+    // all; a letter in an escape stays there, as everywhere.
+    if escape_markers(word) {
+        if let Some(decoded) = escape_decoded(word) {
+            if decoded != word
+                && spacing_words(&decoded)
+                    .iter()
+                    .any(|(_, piece)| command_word_spelled(piece))
+            {
+                return true;
+            }
+        }
+    }
+    command_word_spelled(word)
+}
+
+fn command_word_spelled(word: &str) -> bool {
     // Every piece a shell or list separator cuts answers, since
     // `true;curl`, `echo x|curl`, `https://e.com/a,curl` and a
     // query's `x=1,curl` all run the command they glue on. An
@@ -20327,9 +20792,10 @@ fn embedded_url_credential(text: &str) -> bool {
             matches!(userinfo, "git" | "x-access-token")
         })
     };
+    // The authority reading already meets the raw spelling and
+    // the joint one, so a plain decoded copy here would only
+    // ask the same scan about a text that forgot its context.
     read(text)
-        || (escape_markers(text)
-            && escape_decoded(text).is_some_and(|decoded| decoded != text && read(&decoded)))
 }
 
 /// What credential a value carries when its place names no
@@ -21908,37 +22374,26 @@ fn scrub_word_ranges(
     text: &str,
     words: &[(usize, &str)],
 ) -> (Vec<(usize, usize)>, Vec<Option<AuthorityScan>>) {
-    let (mut ranges, scans) = joined_word_scans(text, words);
-    if words.len() < 2 || !escape_markers(text) {
+    let (mut ranges, scans) = joined_word_scans(text, words, None);
+    if words.len() < 2 {
         return (ranges, scans);
     }
-    let mut decoded = String::with_capacity(text.len());
-    let mut segments: Vec<(usize, usize)> = Vec::with_capacity(words.len());
-    let mut changed = false;
-    let mut cursor = 0;
-    for (start, word) in words {
-        decoded.push_str(&text[cursor..*start]);
-        let from = decoded.len();
-        // Nesting past the bound can't be read at all, and
-        // `scrub_token` already drops such a token whole, so
-        // its spelling stands here for the join to see.
-        let word_decoded = escape_decoded(word).unwrap_or_else(|| word.to_string());
-        changed = changed || word_decoded != *word;
-        decoded.push_str(&word_decoded);
-        segments.push((from, decoded.len()));
-        cursor = start + word.len();
-    }
-    if !changed {
+    // The joint reading, not a plain decoded copy: a span the
+    // escape context claims only exists where the decoded
+    // text still knows what its raw words were, and nesting
+    // past the bound keeps its spelling there for
+    // `scrub_token` to drop whole.
+    let Some(joint) = joint_decoded(text) else {
         return (ranges, scans);
-    }
-    decoded.push_str(&text[cursor..]);
-    let decoded_words = spacing_words(&decoded);
+    };
+    let decoded_words = spacing_words(&joint.text);
     let raw_of = |at: usize| {
-        segments
-            .partition_point(|(_, to)| *to <= at)
+        joint
+            .segments
+            .partition_point(|(_, to, ..)| *to <= at)
             .min(words.len() - 1)
     };
-    for (first, last) in joined_word_scans(&decoded, &decoded_words).0 {
+    for (first, last) in joined_word_scans(&joint.text, &decoded_words, Some(joint.marks())).0 {
         ranges.push((
             raw_of(decoded_words[first].0),
             raw_of(decoded_words[last].0),
@@ -22145,8 +22600,8 @@ fn port_like(password: &str, segment: &str, later_opening: bool) -> bool {
 /// would tidy off. Nothing behind the colon claims nothing
 /// on its own: the join decides whether a password follows,
 /// and a comment or a typo standing alone keeps its record.
-fn authority_password_start(token: &str) -> Option<usize> {
-    let start = scan_authorities(token).password_start?;
+fn authority_password_start(token: &str, escaped: Option<Marks<'_>>) -> Option<usize> {
+    let start = scan_authorities(token, escaped).password_start?;
     // A claimed password whose text is only spacing isn't one.
     (!trim_spacing(&token[start..]).is_empty()).then_some(start)
 }
@@ -22165,21 +22620,28 @@ fn scrub_token(token: &str, scan: Option<AuthorityScan>) -> (String, bool) {
     // query or a branch doesn't move. Nesting past the decoding bound
     // can't be read at all, and a record won't carry it.
     if escape_markers(token) {
-        match escape_decoded(token) {
-            None if !token.is_empty() => return ("<redacted>".to_string(), false),
-            Some(decoded) if decoded != token => {
-                let clean = scrub_token_plain(&decoded, None);
-                if clean.0 != decoded {
-                    return clean;
-                }
+        if escape_decoded(token).is_none() && !token.is_empty() {
+            return ("<redacted>".to_string(), false);
+        }
+        // The joint reading answers here too, since a correct
+        // span from the join wouldn't survive a rescan of the
+        // decoded token alone: `a:b : FAKE-…` holds no context
+        // its spelling didn't carry in with it.
+        if let Some(joint) = joint_decoded(token) {
+            let clean = scrub_token_plain(&joint.text, None, Some(joint.marks()));
+            if clean.0 != joint.text {
+                return clean;
             }
-            _ => {}
         }
     }
-    scrub_token_plain(token, scan)
+    scrub_token_plain(token, scan, None)
 }
 
-fn scrub_token_plain(token: &str, scan: Option<AuthorityScan>) -> (String, bool) {
+fn scrub_token_plain(
+    token: &str,
+    scan: Option<AuthorityScan>,
+    escaped: Option<Marks<'_>>,
+) -> (String, bool) {
     // A claimed password with no `@` behind it goes before the
     // `@` pass, since that pass would take an address in front
     // of a list item and with it the context that claimed the
@@ -22188,7 +22650,7 @@ fn scrub_token_plain(token: &str, scan: Option<AuthorityScan>) -> (String, bool)
         Some(scan) => scan
             .password_start
             .filter(|start| !trim_spacing(&token[*start..]).is_empty()),
-        None => authority_password_start(token),
+        None => authority_password_start(token, escaped),
     };
     if let Some(start) = claimed {
         // An ordinary pin or character class behind the item
@@ -22227,7 +22689,8 @@ fn scrub_token_plain(token: &str, scan: Option<AuthorityScan>) -> (String, bool)
             })
             .filter(|resume| shaped_beyond_ordinary(&token[*resume..]).is_none());
         if let Some(resume) = resume {
-            let (suffix, tail) = scrub_token_plain(&token[resume..], None);
+            let (suffix, tail) =
+                scrub_token_plain(&token[resume..], None, escaped.map(|m| m.slice(resume)));
             if shaped_beyond_ordinary(&suffix).is_none() {
                 return (format!("{}{suffix}", &token[..start]), tail);
             }
@@ -22331,7 +22794,7 @@ fn scrub_token_plain(token: &str, scan: Option<AuthorityScan>) -> (String, bool)
     // only a token the sign pass actually changed can answer
     // differently now.
     if out != token {
-        if let Some(start) = authority_password_start(&out) {
+        if let Some(start) = authority_password_start(&out, None) {
             out.truncate(start);
             return (out, true);
         }
@@ -38077,6 +38540,445 @@ mod tests {
                         authority_work()
                     ));
                 }
+            }
+        }
+        assert!(misses.is_empty(), "{}", misses.join("\n"));
+    }
+
+    /// An escape context and an escaped colon meet in one joint
+    /// reading, whichever families spell the two halves.
+    ///
+    /// The raw reading knew `a%3Ab` was context but held no
+    /// colon, and the decoded one held the colon in `%3A` beside
+    /// an `a:b` that isn't context at all, so running the two
+    /// spellings separately leaked whenever an escape stood on
+    /// both sides of an unnamed colon although each half worked
+    /// alone and a host beside the same colon refused. The cross
+    /// below is the product the review asked for rather than
+    /// another example beside `b.com`: every escape context
+    /// against every colon spelling, spaced in both orders,
+    /// glued and tight, with the prices that could have moved —
+    /// a bare escaped colon, a name in front of its colon, five
+    /// plain words, a plain word behind the colon and prose in a
+    /// field — standing in the same test.
+    #[test]
+    fn an_escape_context_meets_an_escaped_colon() {
+        let fake = "FAKE-SYNTH-123456";
+        let mut misses = Vec::new();
+        let field = |text: &str| api_field_file_credential(text.as_bytes()).is_some();
+        let credential = |misses: &mut Vec<String>, label: &str, text: &str| {
+            for (seat, refused) in [
+                ("target", target_credential(text, "octocat").is_some()),
+                ("embedded", embedded_url_credential(text)),
+                (
+                    "header",
+                    credential_header(&format!("Accept: {text}")).is_some(),
+                ),
+                ("input", api_input_credential(text.as_bytes()).is_some()),
+            ] {
+                if !refused {
+                    misses.push(format!("{label} {seat} ran {text:?}"));
+                }
+            }
+            let clean = strip_credentials(text);
+            if clean.contains(fake)
+                || clean.contains("FAKE")
+                || strip_credentials(&clean) != clean
+                || strip_credentials(&format!("search issues {text}")).contains(fake)
+            {
+                misses.push(format!("{label} record {text:?} -> {clean:?}"));
+            }
+        };
+        let contexts = [
+            "a%3Ab",
+            "a%2Fb",
+            "a%20b",
+            "hello%20world",
+            "a%41b",
+            r"a\nb",
+            r"a\u003ab",
+            "a&#58;b",
+            "a&colon;b",
+            "a%253Ab",
+            "a：b",
+            "a﹕b",
+            "&copy;",
+            "b.com",
+            "localhost",
+            "report.pdf",
+        ];
+        let colons = [
+            "%3A",
+            "%253A",
+            r"\u003a",
+            r"\x3a",
+            "&#58;",
+            "&colon;",
+            "：",
+            "﹕",
+            "%u003a",
+            "&amp;#58;",
+            ":",
+        ];
+        for context in contexts {
+            for colon in colons {
+                for text in [
+                    format!("{context} {colon} {fake}"),
+                    format!("{colon} {fake} {context}"),
+                    format!("{context}{colon} {fake}"),
+                    format!("{context}{colon}{fake}"),
+                    format!("{context} {colon}{fake}"),
+                ] {
+                    credential(&mut misses, "cross", &text);
+                }
+            }
+            // A name between the context and the colon, the
+            // four-word line in both orders, a named item and a
+            // shaped host behind an escaped sign.
+            for text in [
+                format!("{context} user %3A {fake}"),
+                format!("{context} a b c d %3A {fake}"),
+                format!("%3A {fake} a b c d {context}"),
+                format!("{context} user%3A{fake}"),
+                format!("{context} user\\u0040{fake}"),
+                format!("{context} \\u0040{fake}"),
+                format!("{context}, %3A {fake}"),
+                format!("({context}) %3A {fake}"),
+            ] {
+                credential(&mut misses, "joins", &text);
+            }
+            // Prose stays prose in a field, and a command on the
+            // line claims the same text, glued to its arguments
+            // by an escape as readily as spaced.
+            let text = format!("{context} %3A {fake}");
+            if !field(&format!("curl {text}")) {
+                misses.push(format!("command field ran {text:?}"));
+            }
+        }
+        // The fullwidth colon in the context, on its own: a
+        // compatibility colon is machinery, the other widths
+        // stay their script's punctuation, and a lookalike
+        // keeps its identity.
+        for text in [
+            format!("a：b user:{fake}"),
+            format!("a﹕b user:{fake}"),
+            format!("a︓b user:{fake}"),
+            format!("curl%20a%3Ab %3A {fake}"),
+            format!("curl a%3Ab %3A {fake}"),
+            format!("curl https://e.com/a \\\n a%3Ab %3A {fake}"),
+        ] {
+            credential(&mut misses, "width", &text);
+            if !field(&text) && text.starts_with("curl") {
+                misses.push(format!("continued or glued command field ran {text:?}"));
+            }
+        }
+        // The prices, whole. An item's own mark isn't company, a
+        // name in front of its colon keeps its assignment
+        // however the colon was spelled, five plain words travel,
+        // and literal `a:b` is still no context at all.
+        for colon in colons {
+            for text in [
+                format!("{colon} {fake}"),
+                format!("docs {colon} {fake}"),
+                format!("sha{colon} {fake}"),
+                format!("b.com sha{colon} {fake}"),
+                format!("a%3Ab sha{colon} {fake}"),
+                format!("user{colon}{fake}"),
+                format!("{colon}{fake}"),
+            ] {
+                if embedded_url_credential(&text)
+                    || credential_header(&format!("Accept: {text}")).is_some()
+                {
+                    misses.push(format!("a bare or named price moved {text:?}"));
+                }
+            }
+        }
+        for text in [
+            format!("a:b user:{fake}"),
+            format!("x:y:{fake}"),
+            format!("a%3Ab a b c d e %3A {fake}"),
+            format!("%3A {fake} a b c d e a%3Ab"),
+            format!("a%3Ab %3A one {fake}"),
+            format!("a%3Ab,sha%3A {fake}"),
+            format!("x%3Dsha%3A {fake}"),
+            format!("（docs） user:{fake}"),
+            format!("hello，world user:{fake}"),
+            format!("x\\d user:{fake}"),
+            "b.com %3A 2024-01-01T10:30:00.123456Z".to_string(),
+            "a%3Ab %3A 2024-01-01T10:30:00Z".to_string(),
+            "The docs spell a%3Ab and %3A and hello%20world for readers.".to_string(),
+        ] {
+            if embedded_url_credential(&text)
+                || credential_header(&format!("Accept: {text}")).is_some()
+            {
+                misses.push(format!("a standing price moved {text:?}"));
+            }
+        }
+        // A regex's `\d` standing alone is context outside
+        // prose, and only the glued spelling ran; the guides
+        // say that scope now.
+        credential(&mut misses, "regex", &format!("\\d user:{fake}"));
+        // Escaped chains cost their length, the joint reading's
+        // building included, with the context at the very end.
+        let n = 500;
+        for (name, text, expected) in [
+            ("escaped colons spaced", "%3A ".repeat(n), false),
+            ("escape contexts", "a%3Ab ".repeat(n), false),
+            (
+                "colon chain escape end",
+                format!("x{}:a%3Ab:{fake}", ":abc123456".repeat(n)),
+                true,
+            ),
+            (
+                "spaced escape end",
+                format!("{}a%3Ab %3A {fake}", "docs ".repeat(n)),
+                true,
+            ),
+            ("nested escapes", "a%25253Ab ".repeat(n), false),
+            ("entity colons spaced", "&#58; ".repeat(n), false),
+        ] {
+            if embedded_url_credential(&text) != expected {
+                misses.push(format!("{name}: the answer moved"));
+            }
+            for seat in ["embedded", "header", "record"] {
+                reset_authority_work();
+                match seat {
+                    "embedded" => {
+                        let _ = embedded_url_credential(&text);
+                    }
+                    "header" => {
+                        let _ = credential_header(&format!("Accept: {text}"));
+                    }
+                    _ => {
+                        let _ = strip_credentials(&text);
+                    }
+                }
+                if authority_work() > text.len() * 64 {
+                    misses.push(format!(
+                        "{name} {seat}: {} bytes cost {}",
+                        text.len(),
+                        authority_work()
+                    ));
+                }
+            }
+        }
+        assert!(misses.is_empty(), "{}", misses.join("\n"));
+    }
+
+    /// The core GitHub calls run: assigning an issue, dispatching
+    /// a workflow with a payload, and bounding a commits query
+    /// at both ends.
+    ///
+    /// None of the three needed an endpoint special case.
+    /// `assignees` was a missing English plural, since the short
+    /// stem `sig` crosses it and only `nee` stood in the tails;
+    /// `client_payload` is a container boundary rather than a
+    /// benign tail, because a tail list would have to know every
+    /// dispatch subkey; and the second timestamp arrived at the
+    /// deferred reader cut in half at its own colon, so a
+    /// labelled instant now validates in the full text. The
+    /// controls beside each one are what keep the fixes honest:
+    /// components behind the container still answer, an
+    /// impossible second bound still refuses, and a bare shaped
+    /// string under a benign key keeps the price it already had
+    /// under `body` and `inputs`.
+    #[test]
+    fn assignees_a_dispatch_payload_and_two_bounds_run() {
+        let fake = "FAKE-SYNTH-123456";
+        let mut misses = Vec::new();
+        for key in [
+            "assignees",
+            "Assignees",
+            "issue_assignees",
+            "assignees[]",
+            "assignees[0]",
+            "assignees2",
+            "a[assignees]",
+            "assignee",
+            "client_payload",
+            "client_payload[ref]",
+            "client_payload[environment]",
+            "client_payload[version]",
+            "clientpayload",
+            "clientPayload",
+            "myclient_payload[ref]",
+            "clients_payload[ref]",
+            "payload",
+            "reviewers",
+            "inputs[version]",
+        ] {
+            if credential_key(key) {
+                misses.push(format!("ordinary key refused {key:?}"));
+            }
+        }
+        for key in [
+            "client_payload[token]",
+            "client_payload_secret",
+            "client_payload[signing_hex]",
+            "client_payload_key",
+            "client_secret",
+            "client_data",
+            "client_hex",
+            "client2_payload",
+            "client_frobnicator",
+            "vault_payload",
+            "client_payloads",
+            "assigneestoken",
+            "sig",
+            "userpin",
+        ] {
+            if !credential_key(key) {
+                misses.push(format!("credential key ran {key:?}"));
+            }
+        }
+        let bodies = [
+            r#"{"assignees":["alice"]}"#.to_string(),
+            r#"{"assignees":["alice","bob"],"labels":["bug"]}"#.to_string(),
+            r#"{"assignee":"alice"}"#.to_string(),
+            r#"{"event_type":"deploy","client_payload":{"version":"1.2"}}"#.to_string(),
+            r#"{"event_type":"x","client_payload":{"ref":"main","environment":"prod","n":3}}"#
+                .to_string(),
+            r#"{"assignees":["a"],"assignees":["alice"]}"#.to_string(),
+            "```json\n{\"assignees\": [\"alice\"]}\n```".to_string(),
+            "```\n{\"event_type\": \"x\", \"client_payload\": {\"version\": \"1.2\"}}\n```"
+                .to_string(),
+            "assignees: [alice, bob]".to_string(),
+            format!("{{\"client_payload\":{{\"v\":\"{fake}\"}}}}"),
+        ];
+        for body in &bodies {
+            if api_input_credential(body.as_bytes()).is_some()
+                || api_field_file_credential(body.as_bytes()).is_some()
+            {
+                misses.push(format!("ordinary body refused {body:?}"));
+            }
+        }
+        for pair in [
+            "assignees[]=alice",
+            "assignees[]=bob",
+            "client_payload[version]=1.2",
+            "client_payload[ref]=main",
+            "client_payload[environment]=prod",
+            "event_type=deploy",
+        ] {
+            if api_field_credential(pair, true).is_some()
+                || api_field_credential(pair, false).is_some()
+            {
+                misses.push(format!("ordinary field refused {pair:?}"));
+            }
+        }
+        // What the container doesn't shelter, in an input and a
+        // field file alike.
+        for body in [
+            format!("{{\"client_payload\":{{\"token\":\"{fake}\"}}}}"),
+            format!("{{\"client_payload\":{{\"v\":\"Bearer {fake}\"}}}}"),
+            format!("{{\"client_payload\":{{\"v\":\"https://user:{fake}@e.com/x\"}}}}"),
+            format!("{{\"assignees\":[\"alice\"],\"token\":\"{fake}\"}}"),
+            format!("{{\"client_secret\":\"{fake}\"}}"),
+            format!("client_payload:\n  token: {fake}"),
+        ] {
+            if api_input_credential(body.as_bytes()).is_none() {
+                misses.push(format!("nested credential input ran {body:?}"));
+            }
+        }
+        if api_field_credential(&format!("client_payload[token]={fake}"), true).is_none() {
+            misses.push("nested field token ran".to_string());
+        }
+        if !strip_credentials("assignees alice").contains("alice") {
+            misses.push("the search record still scrubs assignees".to_string());
+        }
+        // Two bounds and their neighbours, in every seat that can
+        // refuse. The record cuts a target's query whole by
+        // design, so it isn't asked to keep one.
+        let queries = [
+            "repos/o/r/commits?since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z",
+            "repos/o/r/commits?until=2024-12-31T23:59:59Z&since=2024-01-01T10:30:00Z",
+            "x?since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z&per_page=100",
+            "x?per_page=100&since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z&page=2",
+            "x?a=2024-01-01T10:30:00Z&b=2024-06-01T10:30:00Z&c=2024-12-31T23:59:59Z",
+            "x?since=2024-01-01T10:30:00.123456Z&until=2024-12-31T23:59:59.999Z",
+            "x?since=2024-01-01T10:30:00,123456Z&until=2024-12-31T23:59:59Z",
+            "x?since=2024-01-01T10:30:00+05:30&until=2024-12-31T23:59:59-08:00",
+            "x?since=2024-01-01T10:30:00&until=2024-12-31T23:59:59",
+            "x?since=2024-01-01T10:30[UTC]&until=2024-12-31T23:59[America/New_York]",
+            "x?filter[since]=2024-01-01T10:30:00Z&filter[until]=2024-12-31T23:59:59Z",
+            "x?created=2024-01-01T10:30:00Z&updated=2024-12-31T23:59:59Z",
+            "repos/o/r/commits?since=2024-01-01T10%3A30%3A00Z&until=2024-12-31T23%3A59%3A59Z",
+            "repos/o/r/commits?since=2024-01-01T10%253A30%253A00Z&until=2024-12-31T23%253A59%253A59Z",
+            "x?since=2024-01-01&until=2024-12-31",
+            "x?since=10:30:00&until=23:59:59",
+        ];
+        for query in queries {
+            for (seat, refused) in [
+                ("target", target_credential(query, "octocat").is_some()),
+                ("embedded", embedded_url_credential(query)),
+                (
+                    "header",
+                    credential_header(&format!("Accept: {query}")).is_some(),
+                ),
+                ("input", api_input_credential(query.as_bytes()).is_some()),
+                (
+                    "field",
+                    api_field_file_credential(query.as_bytes()).is_some(),
+                ),
+            ] {
+                if refused {
+                    misses.push(format!("two bounds {seat} refused {query:?}"));
+                }
+            }
+        }
+        for query in [
+            "repos/o/r/commits?since=2024-01-01T10:30:00Z&until=2024-12-31T23:99:59Z",
+            "x?since=2024-01-01T10:30:00Z&until=2024-13-31T23:59:59Z",
+            "x?since=2024-01-01T10:30:00Z&sha=abc123456",
+            "x?since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z&sha=abc123456",
+            "x?since=2024-01-01T10:30:00Z&until=FAKE-SYNTH-123456",
+            "x?since=2024-01-01T10:30:00ZFAKE123456&until=2024-12-31T23:59:59Z",
+            // A search range still refuses, since no list mark
+            // cuts that core; the guides name it.
+            "q=created:2024-01-01T10:30:00Z..2024-12-31T23:59:59Z",
+        ] {
+            if !embedded_url_credential(query) || target_credential(query, "octocat").is_none() {
+                misses.push(format!("query control ran {query:?}"));
+            }
+        }
+        // A credential key doesn't borrow the instant behind
+        // it, in the seats that read names.
+        let named = "x?access_token=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z";
+        if target_credential(named, "octocat").is_none()
+            || api_input_credential(named.as_bytes()).is_none()
+        {
+            misses.push("a credential key borrowed its instant".to_string());
+        }
+        // A labelled-datetime chain costs its length.
+        let chain = format!(
+            "x?{}",
+            (0..500)
+                .map(|i| format!("k{i}=2024-01-01T10:30:00.123456Z"))
+                .collect::<Vec<_>>()
+                .join("&")
+        );
+        if embedded_url_credential(&chain) {
+            misses.push("the datetime chain refused".to_string());
+        }
+        for seat in ["embedded", "header", "record"] {
+            reset_authority_work();
+            match seat {
+                "embedded" => {
+                    let _ = embedded_url_credential(&chain);
+                }
+                "header" => {
+                    let _ = credential_header(&format!("Accept: {chain}"));
+                }
+                _ => {
+                    let _ = strip_credentials(&chain);
+                }
+            }
+            if authority_work() > chain.len() * 64 {
+                misses.push(format!(
+                    "datetime chain {seat}: {} bytes cost {}",
+                    chain.len(),
+                    authority_work()
+                ));
             }
         }
         assert!(misses.is_empty(), "{}", misses.join("\n"));

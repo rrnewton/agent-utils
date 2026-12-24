@@ -516,10 +516,11 @@ pull-request body files meet only the content guard,
 so a token in an otherwise clean one isn't refused for being a token.
 Config's --host and a clone's git-flag values answer as targets or
 credentials, a bare secret@evil.example/o/r included, and the proper clone
-branch through -- --branch refuses. Flag values nobody modelled as a target
-travel beside that, since this round didn't widen to a flag inventory: pr
-create --head token=FAKE-... and a --label carrying one reach gh with the
-value in hand and the audit clean. A homepage in either
+branch through -- --branch refuses. Flag values on a command nobody modelled as a target travel beside that,
+and that's the scope rather than a reading nobody widened: a target
+command's parser already answers for the flag values it consumed, while
+pr create --head token=FAKE-…, issue list --author, release download
+--dir and run list --branch run with clean records. A homepage in either
 its long or -h spelling, a TUF root and an OIDC issuer meet the target
 credential reading without a host judgment, a bare single-label target
 included. --cert-identity and its regex get their own readings: a bare email
@@ -859,21 +860,23 @@ user:FAKE-… travelled beside an a%2Fb that refused, with the api refusal keepi
 in its own record; it reads the spelling now, so any percent escape counts whatever byte or
 nesting it carries, beside %u, \\u and \\x, an HTML character reference named or numeric,
 and the short escapes, a\\nb and a\\\"b included, while a percent sign doing a percent's
-ordinary work (100%, 50%off, %TOKEN%) and a regex's \\d stay prose. A word also answers for
-the pieces its furniture and list marks cut it into and for a host behind a colon in one of
-them, so (b.com), [b.com], \"b.com\", <b.com>, **[::1]** and [link](example.com) refuse the
-way b.com) already did, where (docs), [1] and (o/r) cut into pieces that are still prose.
-localhost is the one single label that's a bare host, in any case and with a trailing dot, a
-port or a path behind it, because no reader tells myhost from a plain word without refusing
-prose. Non-percent escapes don't stop at context either. One decoded reading answers
-wherever percent did, so a colon or a sign inside the item — user\\u003aFAKE-…, user\\x3a…,
-user&#58;…, user&colon;…, a fullwidth colon or sign, token\\u003d… — refuses or scrubs the
-way token%3D… always did, nested however the families mix. Only structure decodes in it, so
-a letter stays in its escape and a literal \\u0074oken: and a raw fullwidth key keep their
-prices, while ordinary entities in a field's prose meet the same readers the punctuation
-would have met, which is what keeps a docs sentence with &amp;, &mdash;, &#39; and %20
-running. Compatibility marks answer for the punctuation they spell whole, so a fullwidth ＆
-isn't a list somebody has to remember beside ， and ；.
+ordinary work (100%, 50%off, %TOKEN%) stay prose, while a regex's \\d standing alone is
+context outside prose (\\d user:FAKE-… refuses there) and only the glued x\\d ran. A word
+also answers for the pieces its furniture and list marks cut it into and for a host behind a
+colon in one of them, so (b.com), [b.com], \"b.com\", <b.com>, **[::1]** and
+[link](example.com) refuse the way b.com) already did, where (docs), [1] and (o/r) cut into
+pieces that are still prose. localhost is the one single label that's a bare host, in any
+case and with a trailing dot, a port or a path behind it, because no reader tells myhost
+from a plain word without refusing prose. Non-percent escapes don't stop at context either.
+One decoded reading answers wherever percent did, so a colon or a sign inside the item —
+user\\u003aFAKE-…, user\\x3a…, user&#58;…, user&colon;…, a fullwidth colon or sign,
+token\\u003d… — refuses or scrubs the way token%3D… always did, nested however the families
+mix. Only structure decodes in it, so a letter stays in its escape and a literal
+\\u0074oken: and a raw fullwidth key keep their prices, while ordinary entities in a field's
+prose meet the same readers the punctuation would have met, which is what keeps a docs
+sentence with &amp;, &mdash;, &#39; and %20 running. Compatibility marks answer for the
+punctuation they spell whole, so a fullwidth ＆ isn't a list somebody has to remember beside
+， and ；.
 
 The joins beside those contexts answer on the same terms, in the call and in the record
 alike. A backslash-continued command is one shell command in every seat: the reader joins a
@@ -981,28 +984,97 @@ arguments either: a context in one argument and an item in the next run, usually
 clean record, and the records that remain needled there are mostly a bare shaped word in its
 own argument.
 
-An ordinary audit also confirmed standing over-refusals this round didn't fix, and they're
-named here rather than left for a reviewer to rediscover. The exact keys assignees and
-client_payload refuse with any value in --input, stdin and a field file, as fields and even
-fenced in a body, so {\"assignees\": [\"alice\"]} and a real dispatch payload don't go
-through, where singular assignee, inputs[version], reviewers and issue create --assignee
-alice run. Two ISO timestamps in an api query
-(repos/o/r/commits?since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z) refuse plain and
-percent-encoded, where either bound alone runs. Digest-pinned images refuse in Kubernetes
-and compose YAML fenced or not (image: ghcr.io/o/r@sha256:…, ubuntu@sha256:…, The digest
-sha256:… matches., - uses: docker://alpine:3.19), every Access-Control-Allow-* header
-refuses by name, Access-Control-Allow-Origin: * included, and a raw TOML inline table
-refuses as a file (x = { a = 1, b = 2 } and a real Cargo.toml alike) although the same text
-fenced or in a sentence runs. Curl placeholders and env examples (Bearer <YOUR-TOKEN>,
-YOUR_TOKEN_HERE, -u user:xxxxxxxx, -u ${USER}:${TOKEN}) refuse where Bearer $TOKEN and
-<redacted> run, and ordinary URLs standing alone refuse with them,
-https://en.wikipedia.org/wiki/Special:Search?search=hello%20world as a homepage and in a
-field among them, where the same link in a sentence runs, which doesn't help a homepage.
-None of these is this round's doing — base and successor answer identically where the audit
-compared them — and no sentence in this round claims any of them fixed. A search always runs
-and passes its query intact to gh beside them, but its record scrubs ordinary text: email
-local parts, whole query strings, assignees alice and long arguments truncated, where
-ordinary search syntax stays intact.
+An escape context and an escaped colon meet now, because one joint reading replaces the raw
+and decoded spellings running separately. The raw reading knew a%3Ab was context but held no
+colon, and the decoded one held the colon in %3A beside an a:b that isn't context at all, so
+a%3Ab %3A FAKE-… ran home, header, input, clone and gist with the value in records, a%2Fb
+%3A FAKE-… ran in every seat tried including the search record, and hello%20world, a%41b,
+a\\nb, \\u003a, &#58;, &colon;, a%253Ab and a fullwidth spelling went the same way on either
+side of the mark, although b.com %3A FAKE-… and a%3Ab : FAKE-… each refused clean. Copying
+the scrubber's range union into the call wouldn't have fixed it, since the scrubber
+rescanned the decoded token alone and the call rescans a multi-word span the same way. The
+decoder therefore carries one flag per byte when the caller asks for them — a byte an escape
+produced is flagged however the families nest, a copied byte keeps its flag, and a
+replacement character takes the flag of the invalid sequence it stands for — and the joint
+reading adds what each raw word was before decoding split or changed it, so both halves of
+hello%20world keep the word they came from and the nearest fragment preserves the raw word
+bound. That reading threads through the join, the authority scan, the span rescan, the
+cross-argument redaction and the record, with flag questions answered from prefix sums so a
+colon chain whose only escape sits at the end still costs its length. Flags only ever add
+context, and the claim still goes through the scan's taken ranges, instant and quoted-key
+skips and pin handling rather than a shortcut that would reopen those neighbours; the blunt
+decoded clause at the end of the bare item is gone with it, so a quoted key behind an
+escaped colon answers the way its literal spelling does. An item's own mark isn't company
+beside that. A bare %3A FAKE-…, docs %3A FAKE-… and a tight %3AFAKE-… keep the bare price, a
+name in front of its colon keeps its assignment however the colon was spelled (b.com sha%3A
+FAKE-…, and a%3Ab,sha%3A FAKE-… too, since the escape in front of the comma isn't in the
+core), five plain words travel in either order, a plain word behind the colon still leaves
+the shaped one the no-colon price, and prose in a field doesn't move because a field only
+reaches this reader when a command stands on the line. A command an escape glued to its
+arguments is that command all the same, so curl%20a%3Ab %3A FAKE-… in a field refuses where
+it used to arrive only through the plain decoded candidate with its context already gone. A
+colon in another width is machinery on the same terms: a：b user:FAKE-… refuses clean now,
+where literal a:b is still no context at all, the other compatibility marks stay the
+punctuation their script writes (（docs） and hello，world are prose where their ASCII forms
+are), and a lookalike ratio sign keeps its identity. Spacing an escape produced right in
+front of a core glued it to the word before it, a shaped host behind an escaped sign answers
+beside the colon cases, and the labelled-sha price widens exactly where an escaped colon now
+claims a shaped word outside prose.
+
+The core GitHub calls run, and none of the three fixes needed an endpoint special case.
+assignees was a missing English plural rather than a policy: the short stem sig crosses the
+word, the tails listed nee, and that one omission is why {\"assignee\":\"alice\"} ran while
+{\"assignees\":[\"alice\"]}, -F assignees[]=alice and the fenced spelling in a body refused
+with any value. Adding the plural also covers Assignees, issue_assignees, assignees[0] and
+a[assignees], which an exact-name carve-out would have missed. client_payload was an owner
+with an unknown tail, and it's a container boundary now instead of a benign tail, because a
+tail list would have to know every dispatch subkey somebody writes and client_payload[ref]
+would keep refusing. The components behind the container still answer for themselves, so
+client_payload[token], client_payload_secret, client_payload[signing_hex] and
+client_payload_key keep refusing beside client_secret, client_data, client2_payload and an
+invented tail, and values don't get a free pass either: the JSON reader recurses into a
+benign key's value, so a nested token, a Bearer value or a userinfo URL refuses in an input
+and a field file exactly as it does under inputs. A bare shaped string under a benign key
+keeps the price it already had under body and inputs, and this round doesn't claim
+otherwise. The two-timestamp query failed because the second instant arrived in two halves.
+The segment behind the first timestamp of
+repos/o/r/commits?since=2024-01-01T10:30:00Z&until=2024-12-31T23:59:59Z stops at the second
+instant's own colon, so the deferred reader met until=2024-12-31T23, no colon left in the
+slice and shaped all the same, although either bound alone ran and a bare truncated instant
+would have survived. A plain benign key introducing a validated instant now explains its own
+span, with the value validated in the full text and its end required to land on a real
+boundary. Nothing about the key is a list — since, until, created, x and filter[since] run
+because the value validates, in either order, three at a time, with dot and comma fractions,
+offsets, a bracketed zone, no zone, &per_page=100 beside them and percent-encoded or nested
+escapes — while 23:99, an impossible date, &sha=abc123456 after a good timestamp, shaped
+material glued to an instant's end and a credential key holding a timestamp keep their
+answers, since the truncated slice of an impossible time looks like a fine dated atom until
+the minutes arrive. One realistic neighbour stays refused and belongs in words rather than
+in a reviewer's notebook: a search range,
+q=created:2024-01-01T10:30:00Z..2024-12-31T23:59:59Z, since no list mark cuts that core
+before the instant reader judges it.
+
+The rest of the ordinary audit's over-refusals stay, at the scope a probe of every seat just
+confirmed rather than the scope an example suggests, and calling them standing shouldn't
+hide that this stack is what introduces the guard: a decision to ship them anyway belongs to
+the owner or the lead in words, not to this paragraph. Digest-pinned images refuse in the
+api data seats and a header, fenced or not (image: ghcr.io/o/r@sha256:…, ubuntu@sha256:…,
+The digest sha256:… matches., - uses: docker://alpine:3.19), where an input, a field file,
+an inline field and a JSON string all refuse at 64 while an issue or pull-request body
+inline, in a file or on stdin, a title, a gist and a workflow run, since those meet the
+content guard alone; freeing the api seats honestly means one span the authority reader, the
+scheme reader and the scrubber all share, which is a follow-up of its own. Every
+Access-Control-Allow-* name refuses in those same api seats, Access-Control-Allow-Origin: *
+included, and a raw TOML inline table refuses there too (x = { a = 1, b = 2 } and a real
+Cargo.toml alike) although the same text fenced or in a sentence runs. Curl placeholders and
+env examples (Bearer <YOUR-TOKEN>, YOUR_TOKEN_HERE, -u user:xxxxxxxx, -u ${USER}:${TOKEN})
+refuse where api data stands and Bearer $TOKEN and <redacted> run, ordinary URLs standing
+alone refuse with them, https://en.wikipedia.org/wiki/Special:Search?search=hello%20world as
+a homepage, a header and in a field among them, where the same link in a sentence runs,
+which doesn't help a homepage, and the search range above stands beside those. A search
+always runs and passes its query intact to gh beside them, but its record still scrubs
+ordinary text — email local parts, whole query strings and long arguments truncated, where
+ordinary search syntax and now assignees alice stay intact.
 
 Spacing ends a fragment in a one-value seat, because an open query is the only seat that
 needs to read through spacing there. https://a.com#frag b.com?x=Bearer+FAKE-… ran in a
@@ -1120,6 +1192,33 @@ still don't claim the routes they don't carry. The full spacing and escape cross
 ordinary audit's standing over-refusals, a searched audit for every pin or zone case and the
 timing rows themselves stay probe evidence, and that isn't a closing list, since the search
 seats, gist edit, release notes and editor named around it rest on probes too.
+
+The shipped seats for this round carry the cross itself rather than an example of it. One
+unit test puts every escape context — percent colon, slash, space, letter and nested, a
+short escape, \\u, numeric and named entities, &copy;, fullwidth and small colons, and a
+host, localhost and a dotted filename beside them — against every colon spelling, spaced
+unnamed in both orders, glued, tight and behind the colon, with a name between the context
+and the colon, the four-word line in both orders, an escaped sign, furniture and a separator
+in the same table. Its prices stand beside them: a bare escaped colon in every spelling, a
+name in front of its colon, five plain words, a plain word behind the colon, literal a:b,
+（docs）, hello，world, x\\d running where a lone \\d refuses outside prose, an instant behind
+an escaped colon, prose in a field beside curl and curl%20, and charged chains with the
+context at the very end. Another carries the keys and the query: assignees and dispatch
+payloads through an input, a field file, typed and raw fields, duplicate JSON keys and a
+fenced body, the nested-token and client_secret controls, both bounds in either order with
+fractions, offsets, a zone, escapes and pagination in a target, an embedded reading, a
+header, an input and a field file, an impossible second bound, a glued shaped tail,
+&sha=abc123456, the search range, and a labelled-datetime chain in the charged table. The
+cli test takes a representative subset on the routes — clone, homepage, header, gist, api,
+input file and stdin, and a searched record for the leak in its families, a dash-headed
+context beside it, a command an escape glued together in a field file — and then the
+realistic calls themselves, with what the fake held beside the exit code: posting assignees
+and a dispatch payload to their own endpoints, assignees[]= and client_payload[ref]= as
+fields, the two-bounds commits query plain and percent-encoded, fenced assignees in a body,
+a field file, an input and a JSON string, the unmodelled flag values running with clean
+records, and the nested-token and impossible-bound controls. Those tables still don't claim
+the routes they don't carry, and the remaining over-refusals above stay probe evidence at
+their stated seats rather than shipped cases.
 
 Everything after `--` arrives exactly apart from five named exceptions in the guide, a
 shell alias's flags moving after its name among them. Output that a process started by gh writes after gh exits is
