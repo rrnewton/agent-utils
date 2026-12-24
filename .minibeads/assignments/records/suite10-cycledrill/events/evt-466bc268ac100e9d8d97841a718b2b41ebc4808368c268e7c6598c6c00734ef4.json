@@ -1,0 +1,27 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-466bc268ac100e9d8d97841a718b2b41ebc4808368c268e7c6598c6c00734ef4",
+  "op_id": "op-cdrill-close",
+  "op_fingerprint": "68197f36cedf7f03d333863ab1d785407d6292ad69e8f0cc1c35adfc7703e00a",
+  "assignment_id": "suite10-cycledrill",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 293,
+  "causal_predecessors": [
+    "evt-8e18c180c2ca255a86c8121308ad692b2af3268657507c6d558c9ea1f46c4494"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T17:49:21.750489636Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "closed",
+    "payload": {
+      "reason": ""
+    }
+  },
+  "hash": "593b7a1dfbf93c0ff20a911d0548a93a5ed892b4e2812025b256f7e850fa237e"
+}
