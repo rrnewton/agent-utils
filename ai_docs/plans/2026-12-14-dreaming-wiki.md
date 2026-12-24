@@ -355,6 +355,18 @@ section above written first. No nightly automation and no AGENTS.md
 rewrite follow from it; both still wait for the measured result and the
 owner's word.
 
+The slice ran on 2026-12-23 and the result is modest, which is worth
+stating here rather than only in the report
+(`ai_docs/reports/measurements/2026-12-23-dreaming-wiki-eval.md`).
+Retrieval over the frozen questions, 28 of them answerable from markdown:
+raw FTS5 sections put the known source in the top five for 22/28 with 19
+stale hits in 150, the window reached 24/28 with none stale, and one
+manual dreaming page over coordinator health made it 25/28. The page's
+author had read the questions, so that last step is an upper bound, and
+no model answered anything. Nightly automation and an AGENTS.md rewrite
+aren't supported by this; blind pages over more clusters are the next
+evidence worth having.
+
 Two interpretations the first slice had to make, recorded here because
 the design above doesn't quite say them. First, the window governs the
 `ai_docs/` layers, while settled material -- `AGENTS.md`,
