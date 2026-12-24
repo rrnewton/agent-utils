@@ -1,0 +1,82 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-3d531250c950752f42c92f85a82da6bbf578cf8f04c0ce703a25a36231681f15",
+  "op_id": "op-coldser-finish",
+  "op_fingerprint": "9c186eff1fcc190b7077154bfa1c31109bf6238efdf3a5f584d79afdee65da73",
+  "assignment_id": "suite10-coldserializer",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 145,
+  "causal_predecessors": [
+    "evt-4a64111ba3c20c1ffa26799029f03a63163f55362037e87350677501164b3a03"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-coldser-worker",
+    "agent_generation_digest": "sha256:coldser-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T01:19:33.388638291Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "cold-serializer"
+        ],
+        "non_code_output": "review findings in the handoff",
+        "handoff_ref": "assignments/scratch/coldser-scratch/handoff-coldserializer.md",
+        "validation_refs": [
+          "assignments/scratch/coldser-scratch/human-issues-after.txt",
+          "assignments/scratch/coldser-scratch/logs/cargo-tests.log",
+          "bash assignments/scratch/coldser-scratch/t6_pidns.sh"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "Cold lock review: one winner in all 15 races; 1 high (PID-namespace double claim), 4 medium (budget cliff, unreclaimable lock shapes, refusals journaled, caller-owned lease clock), 5 low. Compared with review-3402-r4."
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "not-applicable",
+          "detail": "no disk declaration on this assignment"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: assignments/scratch/coldser-scratch/human-issues-after.txt, assignments/scratch/coldser-scratch/logs/cargo-tests.log, bash assignments/scratch/coldser-scratch/t6_pidns.sh"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: assignments/scratch/coldser-scratch/human-issues-after.txt, assignments/scratch/coldser-scratch/logs/cargo-tests.log, bash assignments/scratch/coldser-scratch/t6_pidns.sh"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: assignments/scratch/coldser-scratch/human-issues-after.txt, assignments/scratch/coldser-scratch/logs/cargo-tests.log, bash assignments/scratch/coldser-scratch/t6_pidns.sh"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "50159863651cb4ef6ec5482557ed26070f1f7254dd5d39b66842eac2c676dcf9"
+}

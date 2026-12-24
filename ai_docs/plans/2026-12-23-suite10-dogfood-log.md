@@ -277,3 +277,12 @@ inline after two sessions ended without work, and probed the serializer with
 That probe isn't a cold review, because its author isn't cold. The cold
 serializer review stays owed, alongside the systemd default, and no exit
 review is claimed.
+
+Two cold reviews then judged the serializer, and they agreed where it
+matters: one winner in every race, a lock budget that didn't match its
+critical sections, and holder identity that was only a PID. The fixes refuse
+before repairing, freeze duplicate creations, record holder start time and
+boot id under an elapsed ceiling, and let recycling record what it deleted.
+Nine drills pass now, including a real interrupted recycle and a contender
+in another PID namespace. The systemd default stays an owner decision, and
+the exit review still isn't claimed.

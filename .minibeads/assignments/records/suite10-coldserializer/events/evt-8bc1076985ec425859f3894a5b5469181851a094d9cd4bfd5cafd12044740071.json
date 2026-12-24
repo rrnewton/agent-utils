@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-8bc1076985ec425859f3894a5b5469181851a094d9cd4bfd5cafd12044740071",
+  "op_id": "op-coldser-ev-human",
+  "op_fingerprint": "95882bb28709277e447b1eca3fed41ddbc2cce39f772fef31979da823c0b94b3",
+  "assignment_id": "suite10-coldserializer",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 142,
+  "causal_predecessors": [
+    "evt-3e0e454985f31b0a84c76e0e3ca50f3271de1765b0ff954e716063bf7dd5ab4b"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-coldser-worker",
+    "agent_generation_digest": "sha256:coldser-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T01:19:25.717889873Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-38f7187a71c6",
+        "kind": "validation",
+        "reference": "assignments/scratch/coldser-scratch/human-issues-after.txt",
+        "text": "Human issues 2985 files hash 6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500 verified before and after all probes, byte-identical to human-issues-before.txt (recipe in human-hash.sh)."
+      }
+    }
+  },
+  "hash": "feed8c95c83a557e2c250a979cc986b2b7f5ef1668470e7841809175ba679a7a"
+}

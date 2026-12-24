@@ -1,0 +1,50 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-7fcb26abdc2eeff1d15058bf5858cc63eb9ba2495b9ee610086b6b488f5fb489",
+  "op_id": "op-r4fix-create",
+  "op_fingerprint": "d8536ef0d9bbbaf3324550c1ea83527de2ae07403e85379b31423044331c7954",
+  "assignment_id": "suite10-r4fix",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 139,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T01:12:16.814290932Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Fix five cold review must-fixes",
+        "parent": "suite10-round4",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "r4-fix"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "ext/minibeads/src",
+            "ext/minibeads/tests",
+            "scripts/suite10_drills.py"
+          ]
+        },
+        "allocations": [
+          "r4fix-scratch"
+        ],
+        "dependencies": []
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "a9175517f73a2cd925a4f5a975a35c377a424a31a8dea661de92ffcafbf8a328"
+}

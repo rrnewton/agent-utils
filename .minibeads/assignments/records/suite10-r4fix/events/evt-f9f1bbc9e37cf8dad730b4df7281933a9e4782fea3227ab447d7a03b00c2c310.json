@@ -1,0 +1,27 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-f9f1bbc9e37cf8dad730b4df7281933a9e4782fea3227ab447d7a03b00c2c310",
+  "op_id": "op-r4fix-close",
+  "op_fingerprint": "0ea6b76713ec4bf7dc0046f199ae4fc23f97a0beeb118c025330ced9f6637096",
+  "assignment_id": "suite10-r4fix",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 148,
+  "causal_predecessors": [
+    "evt-c5654bc254c6b74b2d495848b4ce69d037fbeecce0cf47beb6743498fb8d4d9b"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T01:41:31.993222818Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "closed",
+    "payload": {
+      "reason": ""
+    }
+  },
+  "hash": "2eb981af97bfd1d810ad9498e4246fefe5cecf0d3590eb9746184cdbca5431bf"
+}
