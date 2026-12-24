@@ -6,11 +6,13 @@ Zero cloud or network access required. Every guard includes a negative control.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import importlib
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import struct
@@ -217,6 +219,7 @@ def _http_request(
 
 @dataclass(frozen=True)
 class PortalEnv:
+    httpd: "portal_server.FarmPortalServer"
     """A running portal on a loopback port, with the key and paths behind it."""
 
     base_url: str
@@ -268,6 +271,7 @@ def portal_env(tmp_path: Path) -> Iterator[PortalEnv]:
     port = int(port_raw)
     try:
         yield PortalEnv(
+            httpd=httpd,
             base_url=f"http://{host}:{port}",
             priv_key=priv_key,
             authz_path=authz_path,
@@ -519,6 +523,69 @@ def test_download_endpoints_and_sha256_headers(portal_env: PortalEnv) -> None:
         status, headers, body = _http_request(base, path, headers={"Cf-Access-Jwt-Assertion": good_jwt})
         assert status == 200, path
         assert headers["x-content-sha256"] == hashlib.sha256(body).hexdigest()
+
+
+def test_download_versions_come_from_the_release_list_beside_the_binaries(portal_env: PortalEnv) -> None:
+    auth = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(portal_env.priv_key, email="alice@example.com")}
+    linux = portal_env.fake_download
+    windows = linux.parent / "farmd.exe"
+    windows.write_bytes(b"MZ fake windows client")
+    portal_env.httpd.config = dataclasses.replace(portal_env.httpd.config, farmd_windows_download_path=windows)
+
+    def release_list(windows_version: str, linux_version: str) -> None:
+        entries = {
+            "windows-x86_64": (windows, windows_version),
+            "linux-x86_64": (linux, linux_version),
+        }
+        (linux.parent / "releases.json").write_text(
+            json.dumps(
+                {
+                    platform: {
+                        "file": path.name,
+                        "version": version,
+                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    }
+                    for platform, (path, version) in entries.items()
+                }
+            )
+        )
+
+    def seen() -> tuple[list[str], str, str, str]:
+        page = _http_request(portal_env.base_url, "/", headers=auth)[2].decode()
+        assert "__" not in re.sub(r"<script>.*?</script>", "", page, flags=re.S)
+        names = [
+            _http_request(portal_env.base_url, path, headers=auth)[1]["content-disposition"].split('"')[1]
+            for path in ("/downloads/farmd.exe", "/downloads/farmd")
+        ]
+        return re.findall(r'class="version-badge">([^<]*)<', page), names[0], names[1], page
+
+    release_list("0.65.0", "0.65.0")
+    badges, exe, elf, page = seen()
+    assert (badges, exe, elf) == (["Latest: v0.65.0"], "farmd-0.65.0.exe", "farmd-0.65.0-linux-x86_64")
+    assert "Download farmd.exe v0.65.0" in page and "Download farmd v0.65.0" in page
+    # The commands on the page name the files the browser saves.
+    assert "chmod +x ~/Downloads/farmd-0.65.0-linux-x86_64 " in page
+    assert "double-click <code>farmd-0.65.0.exe</code>" in page
+
+    release_list("0.65.1", "0.65.0")
+    assert seen()[:3] == (
+        ["Windows: v0.65.1", "Linux: v0.65.0"],
+        "farmd-0.65.1.exe",
+        "farmd-0.65.0-linux-x86_64",
+    )
+    # A binary replaced without its list entry has no known version.
+    windows.write_bytes(b"MZ a newer build")
+    assert seen()[:3] == (["Linux: v0.65.0"], "farmd.exe", "farmd-0.65.0-linux-x86_64")
+    # A version that is not one never reaches the page or a header.
+    release_list('1"<script>', "0.65.0")
+    assert seen()[:2] == (["Linux: v0.65.0"], "farmd.exe")
+    for broken in ("not json", "[]", '{"linux-x86_64": 3}'):
+        (linux.parent / "releases.json").write_text(broken)
+        assert seen()[:3] == ([], "farmd.exe", "farmd"), broken
+    (linux.parent / "releases.json").unlink()
+    badges, exe, elf, page = seen()
+    assert (badges, exe, elf) == ([], "farmd.exe", "farmd")
+    assert "chmod +x ~/Downloads/farmd " in page
 
 
 def test_linux_installer_piped_default_yes_mode600_and_smoke(tmp_path: Path) -> None:

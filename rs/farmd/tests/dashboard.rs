@@ -79,20 +79,26 @@ impl Dashboard {
     /// purpose: a client library would fix up the Host header and
     /// hide exactly what these tests are for.
     fn raw(&self, request: &str) -> (u16, String, String) {
-        let mut stream = TcpStream::connect(&self.addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
+        self.try_raw(request).unwrap()
+    }
+
+    /// `raw`, for a caller the server may turn away by closing its socket.
+    fn try_raw(&self, request: &str) -> std::io::Result<(u16, String, String)> {
+        let mut stream = TcpStream::connect(&self.addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.write_all(request.as_bytes())?;
         let mut all = String::new();
-        stream.read_to_string(&mut all).unwrap();
+        stream.read_to_string(&mut all)?;
+        if all.is_empty() {
+            return Err(std::io::ErrorKind::ConnectionReset.into());
+        }
         let (head, body) = all.split_once("\r\n\r\n").unwrap_or((&all, ""));
         let status = head
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| panic!("no status in {all:?}"));
-        (status, head.to_string(), body.to_string())
+        Ok((status, head.to_string(), body.to_string()))
     }
 
     fn get(&self, path: &str, extra: &str) -> (u16, String, String) {
@@ -559,10 +565,15 @@ fn the_connection_cap_sheds_readably_and_then_recovers() {
     );
     drop(held);
     // The handlers see closed sockets and free their slots; poll
-    // briefly rather than sleeping a guessed amount.
+    // briefly rather than sleeping a guessed amount. Until they do, the
+    // server may close the socket without an answer.
+    let request = format!(
+        "GET /api/dashboard.json HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+        d.addr, d.token
+    );
     let mut status = 0;
     for _ in 0..50 {
-        status = d.authed("/api/dashboard.json").0;
+        status = d.try_raw(&request).map_or(0, |answer| answer.0);
         if status == 200 {
             break;
         }
