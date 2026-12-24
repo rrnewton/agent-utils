@@ -8,6 +8,7 @@ runs in a component suite that builds nothing.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -25,15 +26,72 @@ def test_drills_name_every_receipt() -> None:
         assert name in text
 
 
+def _drills():
+    """The drill script as a module, so the test asks the same probes the
+    drills ask about what this host can run."""
+    spec = importlib.util.spec_from_file_location(
+        "suite10_drills", REPO_ROOT / "scripts/suite10_drills.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_receipt_total_matches_the_script() -> None:
+    """Every drill prints a receipt or a skip, and the total is what the live
+    test holds the output to, so it can't drift from the script."""
+    text = (REPO_ROOT / "scripts/suite10_drills.py").read_text()
+    drills = _drills()
+    assert text.count("self.receipt(") == drills.RECEIPTS
+    for name in drills.SKIPPABLE:
+        assert f"def {name}(" in text, name
+    assert set(drills.host_skips()) <= set(drills.SKIPPABLE)
+
+
+def test_a_host_without_strace_skips_by_name_and_says_so(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        tmp_path: Path) -> None:
+    """The case the live test's total exists for: three drills need `strace`,
+    and a host without it must report three named skips rather than fail a
+    count that assumed it."""
+    drills = _drills()
+    monkeypatch.setattr(drills, "have_strace", lambda: False)
+    drills.host_skips.cache_clear()
+    try:
+        assert drills.host_skips() == drills.SKIPPABLE
+        drill = drills.Drill(Path("/no/such/mb"), tmp_path)
+        drill.interrupted_recycle()
+        drill.pid_namespace()
+        drill.masked_proc_namespace()
+    finally:
+        drills.host_skips.cache_clear()
+    out = capsys.readouterr().out
+    assert drill.skipped == list(drills.SKIPPABLE)
+    assert out.count(": SKIPPED — ") == len(drills.SKIPPABLE)
+    assert "PASS" not in out
+    assert drill.passed == 0
+
+
 @pytest.mark.skipif(not os.environ.get("SUITE10_MB_BIN"),
                     reason="SUITE10_MB_BIN doesn't name a built mb")
 def test_drills_live(tmp_path: Path) -> None:
+    drills = _drills()
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts/suite10_drills.py"),
          "--mb", os.environ["SUITE10_MB_BIN"], "--root", str(tmp_path / "d")],
         capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert proc.stdout.count("PASS") == 9
+    lines = proc.stdout.splitlines()
+    passed = [line for line in lines if ": PASS — " in line]
+    skipped = [line.split(":", 1)[0] for line in lines
+               if ": SKIPPED — " in line]
+    # A drill the host can run is never skipped, and one it can't is skipped
+    # by name, so a missing tool is reported as a skip rather than failing a
+    # count that assumed every tool: passes plus skips is every receipt.
+    assert sorted(skipped) == sorted(drills.host_skips()), proc.stdout
+    assert len(passed) + len(skipped) == drills.RECEIPTS, proc.stdout
+    assert lines[-1].startswith(f"drills: {len(passed)} passed, "
+                                f"{len(skipped)} skipped"), lines[-1]
 
 
 def test_the_graph_runs_the_drills_against_the_pinned_mb() -> None:
