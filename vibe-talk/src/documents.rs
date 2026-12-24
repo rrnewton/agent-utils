@@ -3470,8 +3470,16 @@ impl Service {
     /// each cached copy's title plus body. Unfetched index entries and message
     /// text are never searched. `searched` says how many fetched copies were
     /// examined, so a bounded-cache eviction is visible, never silent.
+    /// `channel` scopes the copies to documents mentioned there
+    /// (`#3417 docs-channel-filter`), as the list's scope does; `None`
+    /// searches every channel, which is what the glossary asks for.
     #[must_use]
-    pub fn search_documents(&self, query: &crate::search_query::Query, limit: usize) -> DocSearch {
+    pub fn search_documents(
+        &self,
+        query: &crate::search_query::Query,
+        limit: usize,
+        channel: Option<&str>,
+    ) -> DocSearch {
         let limit = limit.clamp(1, 50);
         let terms = query.positive_terms();
         let day_start = |day: crate::search_query::Day| day.start_ms_at_offset(0);
@@ -3480,7 +3488,16 @@ impl Service {
         // mention dropped are never examined, so `searched` counts
         // only copies search may surface.
         let mut all = self.cached_all();
-        all.retain(|doc| self.index.get(&doc.key).is_some());
+        all.retain(|doc| {
+            self.index.get(&doc.key).is_some_and(|entry| {
+                channel.is_none_or(|channel| {
+                    entry
+                        .mentions
+                        .iter()
+                        .any(|mention| mention.channel_id == channel)
+                })
+            })
+        });
         let searched = all.len();
         for doc in all {
             let haystack = format!("{}\n{}", doc.title, doc.content);

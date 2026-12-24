@@ -33,6 +33,14 @@ export interface ChannelKeysDependencies {
   changeChannel(): void;
   /** Settle the focus on the list. */
   settleFocus(): void;
+  /** Whether Documents is the view on screen (`#3417`): the same picker scopes its list there. */
+  documentsOnScreen?(): boolean;
+  /** The channel Documents shows, or null for every channel. */
+  documentsScope?(): string | null;
+  /** Choose a Documents scope: the All value, or a channel. */
+  chooseDocumentsScope?(value: string): void;
+  /** The picker's All channels value over Documents. */
+  allChannels?: string;
 }
 
 /** The keys, and the flag Escape on the picker clears. */
@@ -66,22 +74,32 @@ export function createChannelKeys(deps: ChannelKeysDependencies): ChannelKeys {
 
   return {
     stepChannel(event) {
-      if (!deps.channelOnScreen()) return false;
+      const documents = deps.documentsOnScreen?.() === true;
+      if (!documents && !deps.channelOnScreen()) return false;
       const picker = deps.picker();
       if (picker.hidden || picker.disabled) return false;
       // In the order shown, across service groups. `#355 provider-grouped-channels`.
-      const order = deps.channelsInPickerOrder();
-      const at = order.findIndex((channel) => String(channel.id) === String(deps.selectedChannelId()));
+      // Documents shows All channels at the head (`#3417`), so the keys
+      // step through it too; the channel view never offers it.
+      const all = deps.allChannels ?? "*";
+      const order: readonly SteppedChannel[] = documents
+        ? [{ id: all }, ...deps.channelsInPickerOrder()]
+        : deps.channelsInPickerOrder();
+      const standing = documents ? (deps.documentsScope?.() ?? all) : deps.selectedChannelId();
+      const at = order.findIndex((channel) => String(channel.id) === String(standing));
       const next = at < 0 ? null : order[at + (event.key === "ArrowDown" ? 1 : -1)];
       // At either end the list stops, rather than wrapping round to a channel at the other end.
       if (!next) return true;
-      deps.chooseChannel(String(next.id));
-      deps.changeChannel();
+      if (documents) deps.chooseDocumentsScope?.(String(next.id));
+      else {
+        deps.chooseChannel(String(next.id));
+        deps.changeChannel();
+      }
       deps.settleFocus();
       return true;
     },
     pickChannel() {
-      if (!deps.channelOnScreen()) return false;
+      if (!deps.channelOnScreen() && deps.documentsOnScreen?.() !== true) return false;
       const picker = deps.picker();
       if (picker.hidden || picker.disabled) return false;
       channelPickByKey.openedByKey();

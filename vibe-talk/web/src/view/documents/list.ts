@@ -83,6 +83,17 @@ export interface DocumentsList {
   downloadedOnly(): boolean;
   /** Show only downloaded documents, or all, composed with the bucket and Starred. */
   setDownloadedOnly(on: boolean): void;
+  /**
+   * Scope the list to one channel's documents, or to every channel where
+   * `channel` is null (`#3417 docs-channel-filter`). The scope goes to the
+   * server on every list read, so paging and the total are the channel's
+   * own; changing it ends any read still in flight for the old scope.
+   * Says whether the scope changed. The caller refreshes where it wants
+   * the new scope drawn now.
+   */
+  setChannelFilter(channel: string | null): boolean;
+  /** The channel the list is scoped to, or null for every channel. */
+  channelFilter(): string | null;
   /** Narrow the list to documents whose name matches `text`, locally (`#1767`); blank shows all. */
   setNameFilter(text: string): void;
   /** The current local name filter's text. */
@@ -101,7 +112,12 @@ export interface DocumentsList {
 }
 
 const LIST_ID = "documents-list";
-const LIST_PATH = "/api/v1/documents?limit=100";
+/** One list read (`#3417`): the channel scope rides every page, or the older pages would widen it again. */
+function listPath(limit: number, channel: string | null, beforeMs?: number): string {
+  const scope = channel === null ? "" : `&channel=${encodeURIComponent(channel)}`;
+  const before = beforeMs === undefined ? "" : `&before_ms=${beforeMs}`;
+  return `/api/v1/documents?limit=${limit}${scope}${before}`;
+}
 const FETCH_PATH = "/api/v1/documents/fetch";
 const FETCH_RECENT_PATH = "/api/v1/documents/fetch-recent";
 const FRESHNESS_PATH = (key: string) => `/api/v1/documents/${encodeURIComponent(key)}/freshness`;
@@ -349,6 +365,11 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   const freshCheckedAt = new Map<string, number>();
   const states: DocStatesStore = deps.docStates ?? createDocStatesStore(null);
   let rowsNow: readonly DocumentRow[] = [];
+  // The channel scope (`#3417 docs-channel-filter`): null reads every channel,
+  // and `rowsChannel` says which scope the held window was read under, so a
+  // refresh for a new scope never merges the old channel's pages into it.
+  let channelScope: string | null = null;
+  let rowsChannel: string | null | undefined = undefined;
   // The type filter's state lives with the list's other view state (no new
   // persistence key): `#1176 doc-kind-buckets`.
   let bucketFilter: DocumentBucket | "all" = "all";
@@ -376,6 +397,9 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   function visibleRows(): readonly DocumentRow[] {
     const held = states.states();
     return rowsNow.filter((row) => {
+      // The server scoped the read; this keeps a redraw between a scope
+      // change and its answer from showing the old channel's cards.
+      if (channelScope !== null && !(row.mentions ?? []).some((mention) => mention.channel_id === channelScope)) return false;
       if (bucketFilter !== "all" && bucketOfKind(row.kind) !== bucketFilter) return false;
       const state = docStateOf(held, row.key);
       if (state.hidden && !showingHidden) return false;
@@ -795,8 +819,14 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     );
     if (oldest === null) return;
     loadingOlder = true;
+    const scope = channelScope;
+    const generation = refreshGeneration;
     try {
-      const answer = (await deps.api(`/api/v1/documents?limit=100&before_ms=${oldest}`)) as DocumentsListAnswer;
+      const answer = (await deps.api(listPath(100, scope, oldest))) as DocumentsListAnswer;
+      // A scope change or a refresh while this page was in flight makes it
+      // another list's page (`#3417`): painting it would merge the old
+      // channel's older documents into the new scope.
+      if (generation !== refreshGeneration || scope !== channelScope) return;
       const older = Array.isArray(answer?.documents) ? answer.documents : [];
       const seen = new Set(rowsNow.map((row) => row.key));
       // Older cards land ABOVE the reader: keep the card under their eye in place by the
@@ -1036,7 +1066,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     if (rows.length === 0) {
       const note = document.createElement("p");
       note.className = "doc-empty";
-      note.textContent = "No documents yet.";
+      note.textContent = channelScope === null ? "No documents yet." : "No documents in this channel.";
       list.replaceChildren(note);
       placeBucketBar(list);
       return;
@@ -1194,15 +1224,16 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     // (which silently unlisted older starred rows). The first read asks for
     // the held count outright (the server caps it at 500); older pages follow
     // by mention time until the window is covered again.
-    const heldCount = rowsNow.length;
-    const heldOldest = rowsNow.reduce<number | null>(
+    const scope = channelScope;
+    // Only a window read under this scope is the reader's window here: a
+    // new channel starts from its newest page, however far the old one paged.
+    const held = rowsChannel === scope ? rowsNow : [];
+    const heldCount = held.length;
+    const heldOldest = held.reduce<number | null>(
       (min, row) => (row.last_mentioned_ms !== null && (min === null || row.last_mentioned_ms < min) ? row.last_mentioned_ms : min),
       null,
     );
-    const firstPath = heldCount >= 100
-      ? `/api/v1/documents?limit=${Math.min(500, heldCount * 2)}`
-      : LIST_PATH;
-    const held = rowsNow;
+    const firstPath = listPath(heldCount >= 100 ? Math.min(500, heldCount * 2) : 100, scope);
     const answer = (await deps.api(firstPath)) as DocumentsListAnswer;
     if (generation !== refreshGeneration) return;
     totalNow = typeof answer?.total === "number" ? answer.total : 0;
@@ -1215,6 +1246,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     const paintPartial = (): void => {
       const keys = new Set(fresh.map((row) => row.key));
       const following = !place && scroller !== null && listOnScreen() && atBottom(scroller, FOLLOW_SLACK_PX);
+      rowsChannel = scope;
       render([...held.filter((row) => !keys.has(row.key)), ...fresh]);
       if (following && scroller) landAtFoot(scroller);
     };
@@ -1227,7 +1259,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       const more = (): boolean => oldest !== null && (oldest > heldOldest || dedupeDocumentRows(fresh).length < heldCount);
       if (more()) paintPartial();
       while (more()) {
-        const page = (await deps.api(`/api/v1/documents?limit=100&before_ms=${oldest}`)) as DocumentsListAnswer;
+        const page = (await deps.api(listPath(100, scope, oldest!))) as DocumentsListAnswer;
         if (generation !== refreshGeneration) return;
         const older = Array.isArray(page?.documents) ? page.documents : [];
         if (older.length === 0) break;
@@ -1239,6 +1271,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
         if (more()) paintPartial();
       }
     }
+    rowsChannel = scope;
     render(fresh);
     if (scroller && listOnScreen()) {
       if (follow) landAtFoot(scroller);
@@ -1481,6 +1514,18 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       downloadedOnly = on === true;
       render(rowsNow);
     },
+    setChannelFilter(channel: string | null): boolean {
+      const scope = typeof channel === "string" && channel !== "" ? channel : null;
+      if (scope === channelScope) return false;
+      channelScope = scope;
+      // Reads in flight are the old scope's: their answers paint nothing.
+      // The held rows stay until the new scope's answer replaces them, and
+      // `visibleRows` keeps the old channel's cards off any redraw meanwhile.
+      refreshGeneration += 1;
+      endUndoOffer();
+      return true;
+    },
+    channelFilter: () => channelScope,
     setNameFilter(text: string): void {
       nameFilterText = typeof text === "string" ? text : "";
       render(rowsNow);

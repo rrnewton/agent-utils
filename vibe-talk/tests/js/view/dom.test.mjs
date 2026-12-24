@@ -3138,7 +3138,8 @@ test("`#624 voice-page-modularity`: showing a screen hides the others first, sho
 
 test("`#624 voice-page-modularity`: the control bar shows each pack member only on its view, and the bar itself only while a member shows", () => {
   const { createControlBar, PACK_VIEWS } = VIEW_SHELL;
-  assert.deepStrictEqual(PACK_VIEWS["discord-channel"], ["discord"]);
+  // `#3417`: one selector for the channel and for Documents' scope.
+  assert.deepStrictEqual(PACK_VIEWS["discord-channel"], ["discord", "docs"]);
   const els = new Map();
   const el = (id) => {
     if (!els.has(id)) els.set(id, { id, hidden: false, children: [] });
