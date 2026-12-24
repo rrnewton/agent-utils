@@ -4312,11 +4312,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Write the rewrites in plan order, naming what already moved
     /// when one fails, because a part-way failure's repeat has to
-    /// start from an honest account of the span.
+    /// start from an honest account of the span. The error rides
+    /// boxed: an undelivered message names the prompt its drain
+    /// stopped on now, and that grew `AgentError` past what a
+    /// pair should carry by value.
     fn write_rehome(
         &self,
         plan: &RehomePlan,
-    ) -> std::result::Result<(), (Vec<String>, AgentError)> {
+    ) -> std::result::Result<(), (Vec<String>, Box<AgentError>)> {
         let mut moved = Vec::new();
         for write in &plan.writes {
             let mut record = plan
@@ -4330,7 +4333,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 record.set_parked(Some(parked));
             }
             if let Err(error) = self.save(&record) {
-                return Err((moved, error));
+                return Err((moved, Box::new(error)));
             }
             moved.push(write.name.clone());
         }
@@ -4409,7 +4412,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         .iter()
                         .map(|r| r.name.clone())
                         .collect::<Vec<_>>(),
-                    error,
+                    Box::new(error),
                 )
             })
         });

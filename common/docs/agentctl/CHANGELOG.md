@@ -7,6 +7,18 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.8] - 2026-12-24
+
+### Fixed
+
+- A part-way rehome carries its error boxed (#3412
+  agentctl-muse-settings-notice). Naming the prompt a drain stopped
+  on grew the delivery error, and the coordination rewrite returns
+  that error beside the reports that already moved, which put the
+  pair past clippy's size threshold in the combined tree. Neither
+  change does this alone. The moved names and the diagnostic read
+  exactly as before.
+
 ## [0.50.7] - 2026-12-24
 
 ### Fixed
