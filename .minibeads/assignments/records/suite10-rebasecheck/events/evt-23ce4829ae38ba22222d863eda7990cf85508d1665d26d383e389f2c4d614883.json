@@ -1,0 +1,80 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-23ce4829ae38ba22222d863eda7990cf85508d1665d26d383e389f2c4d614883",
+  "op_id": "op-rebase-finish",
+  "op_fingerprint": "5b3014147a10348a5a1b48a80c0555e3c193fa632263e1a29e4c2b66279432b8",
+  "assignment_id": "suite10-rebasecheck",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 225,
+  "causal_predecessors": [
+    "evt-77457edbb89008a0112405c88763d2e99ceb1c9f2fe14aeba6700e81fca8b36d"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-rebase-worker",
+    "agent_generation_digest": "sha256:rebase-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T08:33:52.806747365Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "rebase-note"
+        ],
+        "handoff_ref": "ai_docs/plans/2026-12-23-suite10-exit-packet.md",
+        "validation_refs": [
+          "git merge-tree --write-tree --name-only HEAD origin/main",
+          "git replay --onto origin/main --ref-action=print origin/main..60ec0f2d55"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "11 ahead, 65 behind main e9a404769a; one mechanical conflict in revive.rs; note added to the exit packet, uncommitted"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "1 path inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: git merge-tree --write-tree --name-only HEAD origin/main, git replay --onto origin/main --ref-action=print origin/main..60ec0f2d55"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: git merge-tree --write-tree --name-only HEAD origin/main, git replay --onto origin/main --ref-action=print origin/main..60ec0f2d55"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: git merge-tree --write-tree --name-only HEAD origin/main, git replay --onto origin/main --ref-action=print origin/main..60ec0f2d55"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "74984a2ec6b8faff14c75cf5d10e2a41e8f601847e238923a45e9abe9dde76cc"
+}

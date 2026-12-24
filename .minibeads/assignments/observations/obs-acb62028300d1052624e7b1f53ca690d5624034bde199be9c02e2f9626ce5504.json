@@ -1,0 +1,23 @@
+{
+  "schema": "mb-assignment-observation/1",
+  "observation_id": "obs-acb62028300d1052624e7b1f53ca690d5624034bde199be9c02e2f9626ce5504",
+  "op_id": "cov-handoff",
+  "op_fingerprint": "5e369218ebd13ad92d151e648ca775047e0e957b7bea243b5056ec0b3623fb62",
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "observer": "declared-coordinator",
+  "recorded_at": "2026-12-24T08:29:18.472290628Z",
+  "observation": {
+    "kind": "coverage",
+    "payload": {
+      "counter": "partition-handoffs",
+      "covers_from": "2026-12-23T17:50:00Z",
+      "covers_until": "2026-12-24T08:29:18Z",
+      "source": "self-report:mu-suite10"
+    }
+  },
+  "hash": "29e3cac8f5c658964447e3515d96476d963f7b807bf73456e465476f72c76680"
+}

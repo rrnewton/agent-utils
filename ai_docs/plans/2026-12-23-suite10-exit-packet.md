@@ -109,6 +109,34 @@ simplest one that leaves nothing deleted on a guess, and it isn't the only
 alternative to stranding trees. The exit review can weigh it with the naming
 now honest.
 
+## Distance from main
+
+Checked against main `e9a404769a` on 2026-12-24: the branch is 11 commits
+ahead and 65 behind, merge base `1120ef7490`. It touches 410 files (253 of
+them store data under `.minibeads`) and main touched 347 (208 under
+`vibe-talk`). Nine overlap by name: seven agentctl sources,
+`validation/components.json` and `validation/repository.dag.yaml`. A dry-run
+merge reports one textual conflict, in `rs/agentctl/src/subagents/revive.rs`;
+the other eight merge cleanly, and the merged `components.json` still parses.
+
+The conflict is mechanical. Main added two parameters, `own_restart` and
+`departure`, to `revive_once` and to the call that wraps it, and the branch's
+#3402 hint turns that same call into a `match`. The resolution keeps the
+branch's arms and passes the two new arguments, which main's enclosing
+function already has in scope. A rebase meets it once: a dry-run replay
+applies the first eight commits cleanly and stops at the ninth, `60ec0f2d55`,
+the only commit that edits the seven agentctl sources. The `ext/minibeads` pin
+isn't a factor, because main never moved it.
+
+Not checked: nothing was built or run on a merged tree. The branch changes
+`ensure_headless_console_tab` and its `_automatic` variant to return
+`Option<String>`. Main has no new callers of either, in sources or tests, so
+it should still compile, but that is a reading and not a build. The replay
+stops at the first conflict, so the seven commits after `60ec0f2d55` were
+checked only as part of the whole-branch merge, which found nothing else. The
+#3402 hint has no test of its own. Whether validate's component coverage
+wants entries for files main added stays unknown until a gate runs.
+
 ## Named limits, not decisions
 
 The fold trusts coordinator verbs by shape, directory sync stops one level

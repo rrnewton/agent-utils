@@ -1,0 +1,49 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-74033ea167dd4c68ba7e415ee6b3a08cdc569df44960e5af13482ab681d96426",
+  "op_id": "op-stale-create",
+  "op_fingerprint": "0a988319f35d09f53263ad4be69f3d40bee7385f18797dc2066b89c2c82b822f",
+  "assignment_id": "suite10-staleclaim",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 218,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T08:29:12.241447741Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Default clock for holder mutations",
+        "parent": "suite10-round4",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "stale-fix"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "ext/minibeads/src",
+            "ext/minibeads/tests"
+          ]
+        },
+        "allocations": [
+          "stale-scratch"
+        ],
+        "dependencies": []
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "321898e53a4ed8c13388e6f3c88b6ac74636df90bc0444757b6d0dbfb1163e78"
+}

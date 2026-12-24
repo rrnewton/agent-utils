@@ -1,0 +1,7 @@
+{
+  "schema": "mb-assignment-claim/1",
+  "assignment_id": "suite10-staleclaim",
+  "generation": 1,
+  "claimed_at": "2026-12-24T08:31:28.158331891Z",
+  "op_id": "op-stale-claim"
+}

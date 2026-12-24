@@ -1,0 +1,24 @@
+{
+  "schema": "mb-assignment-observation/1",
+  "observation_id": "obs-daa4b313e147278ffb1cd38bb75490ef416b1a2ffc9eeeefcd963ffeec60f9e0",
+  "op_id": "attn-host",
+  "op_fingerprint": "27f045053310eac4a6cf2f454623f9af847870d0febd11e5962bd04bfa7a5790",
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "observer": "declared-coordinator",
+  "recorded_at": "2026-12-24T08:29:18.231010029Z",
+  "observation": {
+    "kind": "attention",
+    "payload": {
+      "occurred_at": "2026-12-24T08:29:18.231010029Z",
+      "partition": "team-prototype",
+      "minutes": 20,
+      "reason": "recovered dead workers after host failure and approval stall",
+      "source": "self-report:mu-suite10"
+    }
+  },
+  "hash": "4d6c71edd09658580ac75c72bb03b02763ecd9786861aa4504e0a628bff7529b"
+}

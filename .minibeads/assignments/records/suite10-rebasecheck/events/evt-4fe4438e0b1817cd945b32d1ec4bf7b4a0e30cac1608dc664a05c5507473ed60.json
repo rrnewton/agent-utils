@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-4fe4438e0b1817cd945b32d1ec4bf7b4a0e30cac1608dc664a05c5507473ed60",
+  "op_id": "op-rebase-deliverable",
+  "op_fingerprint": "b9ecb5ce17b8e3d12c20af9a80657cdcb49f894dbf985901a88c7d004803fab8",
+  "assignment_id": "suite10-rebasecheck",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 223,
+  "causal_predecessors": [
+    "evt-c8d8741feecc2799c5f4d2d9e8ede0850c744e6a2b873f39b71bc016e87c4ffe"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-rebase-worker",
+    "agent_generation_digest": "sha256:rebase-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T08:33:49.178333853Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "rebase-note",
+        "kind": "note",
+        "description": "Distance-from-main section in the suite10 exit packet (uncommitted edit in the working tree)",
+        "heads": []
+      }
+    }
+  },
+  "hash": "9384b77487af4997239090d5957a8493244bae61580c1cfbd7cbfc5dde99faa5"
+}

@@ -1,0 +1,23 @@
+{
+  "schema": "mb-assignment-observation/1",
+  "observation_id": "obs-e0c4e9a83340d73d0e5a4803e1b323cb9b85b5d066572098006370d8a2f7098b",
+  "op_id": "cov-attn",
+  "op_fingerprint": "dde1721ffe562cea5a0cac32b7d949c25f94c4e3668923eb0d9da52e560847d6",
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "observer": "declared-coordinator",
+  "recorded_at": "2026-12-24T08:29:18.321981576Z",
+  "observation": {
+    "kind": "coverage",
+    "payload": {
+      "counter": "coordinator-attention",
+      "covers_from": "2026-12-23T17:50:00Z",
+      "covers_until": "2026-12-24T08:29:18Z",
+      "source": "self-report:mu-suite10"
+    }
+  },
+  "hash": "974dc2634f9213cf765cc40b5f322b6eb0919e05cad1260a6ccad736b128dd2c"
+}

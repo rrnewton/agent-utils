@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-77457edbb89008a0112405c88763d2e99ceb1c9f2fe14aeba6700e81fca8b36d",
+  "op_id": "op-rebase-evidence",
+  "op_fingerprint": "46ec0715bd15401950b63f73119587b1b105ff8955955ac293f775768b3bd7a8",
+  "assignment_id": "suite10-rebasecheck",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 224,
+  "causal_predecessors": [
+    "evt-4fe4438e0b1817cd945b32d1ec4bf7b4a0e30cac1608dc664a05c5507473ed60"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-rebase-worker",
+    "agent_generation_digest": "sha256:rebase-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T08:33:49.387573839Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-e73f5c28bbe9",
+        "kind": "note",
+        "reference": "",
+        "text": "Against main e9a404769a, base 1120ef7490: 11 ahead, 65 behind. 9 files overlap by name; dry-run merge: 1 textual conflict (rs/agentctl/src/subagents/revive.rs, main added own_restart and departure to revive_once). Dry-run replay: first 8 commits clean, stops at 60ec0f2d55. Nothing built. Human hash 6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500 is as given in the brief and was not reproduced; .minibeads/issues and config.yaml show no diff against HEAD."
+      }
+    }
+  },
+  "hash": "f4d8572f1048b365fdb615ae72dbacbd6f3309538b7919d29f8fab33535847d5"
+}
