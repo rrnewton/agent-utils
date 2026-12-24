@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-6060421f2740f2b712b692a6459ba9f39848ed648c2af4e9f44470bae508a023",
+  "op_id": "op-cold3-e6",
+  "op_fingerprint": "f32f97ef172e3d08c6df4413bb982253aa03776610b5652e7c238b07758fc448",
+  "assignment_id": "suite10-colddelta3",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 190,
+  "causal_predecessors": [
+    "evt-d536a07724a3d59ed443820624c0e0571c7440728591a1dac2713254b0376029"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cold3-worker",
+    "agent_generation_digest": "sha256:cold3-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T04:39:44.345038254Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-3b5e1a57de99",
+        "kind": "finding",
+        "reference": "assignments/scratch/cold3-scratch/out/p4-strace.log",
+        "text": "S6 extent stop is per file: 6 lseek calls for a fragmented file after a big one, 40,004 for the same 20,000-extent file first (~18 ms untraced); recycle takes the lock before plan (store.rs:5438,5469)."
+      }
+    }
+  },
+  "hash": "f0f222f97b9f42fffa39789b3ac175b0419009e7b0e36f62f1a1954940820527"
+}
