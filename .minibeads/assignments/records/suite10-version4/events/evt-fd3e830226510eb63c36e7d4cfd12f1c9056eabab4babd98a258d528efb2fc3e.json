@@ -1,0 +1,79 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-fd3e830226510eb63c36e7d4cfd12f1c9056eabab4babd98a258d528efb2fc3e",
+  "op_id": "op-version4-finish",
+  "op_fingerprint": "93b022d8d5be6bbf6ca264e9942d0811492bf0f2683f4ed7498c1efa91e61c7e",
+  "assignment_id": "suite10-version4",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 285,
+  "causal_predecessors": [
+    "evt-cdc010eb226e9163f53ef5f270df78eea2c6e5491a541d67bac60cc3193c23bd"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T13:33:22.441566414Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "version"
+        ],
+        "handoff_ref": "ext/minibeads/CHANGELOG.md",
+        "validation_refs": [
+          "cargo update offline"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "0.32.0 released"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "3 paths inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: cargo update offline"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: cargo update offline"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: cargo update offline"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "185081919808215249706b250ea586fdbd1481e03f4f5054c37082f22a3eb421"
+}

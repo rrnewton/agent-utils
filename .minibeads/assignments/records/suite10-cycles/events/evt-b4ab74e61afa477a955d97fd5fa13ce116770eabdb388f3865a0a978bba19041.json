@@ -1,0 +1,82 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-b4ab74e61afa477a955d97fd5fa13ce116770eabdb388f3865a0a978bba19041",
+  "op_id": "op-cycles-finish",
+  "op_fingerprint": "78909816f0ff94fb5e2a8ae0d7b3ba6a9e524042de3c94afadfea2e1f7f60b1c",
+  "assignment_id": "suite10-cycles",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 279,
+  "causal_predecessors": [
+    "evt-b8e73f5682291148fe1cb6817de55fce095bbfcf80b4843ee86b29bfe935f803"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cycles-worker",
+    "agent_generation_digest": "sha256:cycles-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T13:32:26.780222868Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "cycle-freeze"
+        ],
+        "handoff_ref": "ext/minibeads/src/assignments/README.md",
+        "validation_refs": [
+          "cargo test (debug): lib 270, bin 453, assignment_cli 19, e2e 8, regressions 30",
+          "cargo fmt --check; cargo clippy --all-targets -- -D warnings",
+          "python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb",
+          "python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "Implemented, not packeted: a merged dependency cycle holds every member (both edges stand, none ready, claims refused by name, doctor names the cycle with each edge's writer) instead of quarantining one edge by event id; a coordinator ends it with dep remove. Not a literal claim freeze, because a claim group is one assignment's lineage and a cycle spans assignments (README says why). Limits: two coordinators cutting different edges leave none (pinned by a test); hand-written cycles now hold two assignments. Version bump to 0.32.0 and changelog are outside this lane's set and left to the version lane; commit 9eec247 in ext/minibeads is not pushed."
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "5 paths inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: cargo test (debug): lib 270, bin 453, assignment_cli 19, e2e 8, regressions 30, cargo fmt --check; cargo clippy --all-targets -- -D warnings, python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb, python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: cargo test (debug): lib 270, bin 453, assignment_cli 19, e2e 8, regressions 30, cargo fmt --check; cargo clippy --all-targets -- -D warnings, python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb, python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: cargo test (debug): lib 270, bin 453, assignment_cli 19, e2e 8, regressions 30, cargo fmt --check; cargo clippy --all-targets -- -D warnings, python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb, python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "e135ec36169809a841b7ae5613f7c6a130de5d400c47a0f8ae61ba96d8d1a6aa"
+}
