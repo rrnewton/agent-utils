@@ -23,6 +23,51 @@ pub(crate) enum PauseBehavior {
     Requeue,
 }
 
+/// How much foreground farm work may use, from least to most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Share {
+    /// Foreground jobs are held; background jobs continue.
+    None,
+    Light,
+    Full,
+}
+
+impl Share {
+    pub(crate) fn mode(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Light => "light",
+            Self::Full => "full",
+        }
+    }
+
+    /// The word shown for this share in the tray and the dashboard.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::None => "Foreground paused",
+            Self::Light => "Light",
+            Self::Full => "Full",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "light" => Some(Self::Light),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+fn share_full() -> Share {
+    Share::Full
+}
+fn share_light() -> Share {
+    Share::Light
+}
+
 /// Per-mode resource caps for the live farm layer (`farm.slice` + GPU jobs).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ModeLimits {
@@ -54,6 +99,16 @@ pub(crate) struct ModePolicy {
     /// `0 < gpu_compute_percent < 100`.
     #[serde(default = "default_gpu_duty_cycle_ms")]
     pub(crate) gpu_duty_cycle_ms: u64,
+    /// Share while nobody uses this computer: `full` or `light`.
+    #[serde(default = "share_full")]
+    pub(crate) when_away: Share,
+    /// Share while somebody uses it: `full`, `light`, or `none`.
+    #[serde(default = "share_light")]
+    pub(crate) when_present: Share,
+    /// Hold low-memory background jobs to the foreground limits too. Off by
+    /// default: they run at the lowest priority with their own memory cap.
+    #[serde(default)]
+    pub(crate) bound_background_by_foreground: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) pause_by_class: BTreeMap<String, PauseBehavior>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -79,10 +134,21 @@ fn default_gpu_duty_cycle_ms() -> u64 {
     DEFAULT_GPU_DUTY_CYCLE_MS
 }
 
+/// CPUs in the Full default before 0.65.0, on any machine.
+const OLD_DEFAULT_FULL_CPUS: u32 = 12;
+
+fn all_cpus() -> u32 {
+    std::thread::available_parallelism().map_or(OLD_DEFAULT_FULL_CPUS, |n| {
+        u32::try_from(n.get()).unwrap_or(1024).min(1024)
+    })
+}
+
 impl ModeLimits {
+    /// Full offers every CPU. Local work keeps the upper hand through CPU
+    /// weight, not through CPUs left idle.
     pub(crate) fn default_full() -> Self {
         Self {
-            cpus: 12,
+            cpus: all_cpus(),
             memory_gb: 48,
             gpu_memory_gb: 14,
             gpu_compute_percent: 100,
@@ -115,6 +181,9 @@ impl Default for ModePolicy {
             away_after_mins: DEFAULT_AWAY_AFTER_MINS,
             downshift_grace_secs: DEFAULT_DOWNSHIFT_GRACE_SECS,
             gpu_duty_cycle_ms: DEFAULT_GPU_DUTY_CYCLE_MS,
+            when_away: Share::Full,
+            when_present: Share::Light,
+            bound_background_by_foreground: false,
             pause_by_class: BTreeMap::new(),
             pause_by_profile: BTreeMap::new(),
             full: ModeLimits::default_full(),
@@ -133,6 +202,58 @@ impl ModePolicy {
             .unwrap_or_default()
     }
 
+    /// These settings as they act under a `control.json` mode.
+    pub(crate) fn under_control(mut self, control_mode: &str) -> Self {
+        let mode = if control_mode == "light" {
+            "light"
+        } else {
+            "full"
+        };
+        self.when_away = self.share_for(mode, "idle");
+        self.when_present = self.share_for(mode, "present");
+        self
+    }
+
+    /// Apply the settings page's changes, leaving what it doesn't show alone.
+    /// The page showed the settings with any `light` cap applied, so saving
+    /// them takes over from that cap.
+    pub(crate) fn patched(
+        self,
+        patch: &serde_json::Value,
+        control: &mut crate::tray::ControlState,
+    ) -> Result<Self, String> {
+        let fields = patch.as_object().ok_or("settings must be an object")?;
+        let mut merged =
+            serde_json::to_value(self.under_control(&control.mode)).map_err(|e| e.to_string())?;
+        for (key, value) in fields {
+            merged[key.as_str()] = value.clone();
+        }
+        let mut policy: Self =
+            serde_json::from_value(merged).map_err(|e| format!("bad settings: {e}"))?;
+        policy.validate()?;
+        if control.mode == "light" {
+            control.mode = "full".into();
+        }
+        Ok(policy)
+    }
+
+    /// The one rule that turns the owner's settings and live presence into a
+    /// share. `control_mode` is the tray's `control.json` mode, where `light`
+    /// (from `farmd mode light`, or an install older than these settings) caps
+    /// the result. An unknown presence never gets more than Light.
+    pub(crate) fn share_for(&self, control_mode: &str, presence: &str) -> Share {
+        let share = match presence {
+            "idle" => self.when_away,
+            "present" | "active" => self.when_present,
+            _ => self.when_present.min(Share::Light),
+        };
+        if control_mode == "light" {
+            share.min(Share::Light)
+        } else {
+            share
+        }
+    }
+
     pub(crate) fn away_threshold_ms(&self) -> u64 {
         u64::from(self.away_after_mins.clamp(1, 240)) * 60_000
     }
@@ -148,6 +269,9 @@ impl ModePolicy {
 
     pub(crate) fn validate(&mut self) -> Result<(), String> {
         self.schema = POLICY_SCHEMA.into();
+        if self.when_away == Share::None {
+            return Err("when_away must be full or light (pause the farm to stop it)".into());
+        }
         if self.away_after_mins == 0 || self.away_after_mins > 240 {
             return Err("away_after_mins must be between 1 and 240 minutes".into());
         }
@@ -203,6 +327,16 @@ impl ModePolicy {
         let Ok(mut parsed) = serde_json::from_str::<Self>(&text) else {
             return Self::default();
         };
+        // Earlier versions saved their 12-CPU default with every other
+        // setting. A file from one of them that still holds exactly that
+        // default never chose it, so it follows the new default.
+        let old_default = ModeLimits {
+            cpus: OLD_DEFAULT_FULL_CPUS,
+            ..ModeLimits::default_full()
+        };
+        if parsed.full == old_default && !text.contains("\"when_present\"") {
+            parsed.full = ModeLimits::default_full();
+        }
         if parsed.validate().is_err() {
             return Self::default();
         }
@@ -233,6 +367,9 @@ impl ModePolicy {
             "away_after_mins" => Some(json!(self.away_after_mins)),
             "downshift_grace_secs" => Some(json!(self.downshift_grace_secs)),
             "gpu_duty_cycle_ms" => Some(json!(self.gpu_duty_cycle_ms)),
+            "when_away" => Some(json!(self.when_away)),
+            "when_present" => Some(json!(self.when_present)),
+            "background.bound_by_foreground" => Some(json!(self.bound_background_by_foreground)),
             "full.cpus" => Some(json!(self.full.cpus)),
             "full.memory_gb" => Some(json!(self.full.memory_gb)),
             "full.gpu_memory_gb" => Some(json!(self.full.gpu_memory_gb)),
@@ -273,6 +410,34 @@ impl ModePolicy {
             policies.insert(name.into(), behavior);
             return self.validate();
         }
+        match key {
+            "when_away" | "when_present" => {
+                let share = Share::parse(value.trim()).ok_or_else(|| {
+                    format!(
+                        "{key} must be full, light{}",
+                        if key == "when_present" {
+                            ", or none"
+                        } else {
+                            ""
+                        }
+                    )
+                })?;
+                if key == "when_away" {
+                    self.when_away = share;
+                } else {
+                    self.when_present = share;
+                }
+                return self.validate();
+            }
+            "background.bound_by_foreground" => {
+                self.bound_background_by_foreground = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{key} must be true or false"))?;
+                return self.validate();
+            }
+            _ => {}
+        }
         let parse_u32 = || {
             value
                 .trim()
@@ -305,7 +470,8 @@ impl ModePolicy {
             "light.gpu_compute_percent" => self.light.gpu_compute_percent = parse_u8()?,
             _ => {
                 return Err(format!(
-                    "unknown config key {key:?} (valid: away_after_mins, downshift_grace_secs, \
+                    "unknown config key {key:?} (valid: when_away, when_present, \
+                     background.bound_by_foreground, away_after_mins, downshift_grace_secs, \
                      gpu_duty_cycle_ms, full.cpus, full.memory_gb, full.gpu_memory_gb, \
                      full.gpu_compute_percent, light.cpus, light.memory_gb, light.gpu_memory_gb, \
                      light.gpu_compute_percent, wsl.processors, wsl.memory_gb)"
@@ -641,6 +807,13 @@ pub(crate) fn evaluate_job_control(
             reason: "paused",
         };
     }
+    if effective_mode == "none" {
+        return JobControlDecision {
+            freeze: true,
+            over_limit: false,
+            reason: "owner-present",
+        };
+    }
     let limits = policy.limits_for(effective_mode);
     let max_cpu_milli = u64::from(limits.cpus).saturating_mul(1000);
     let max_mem_bytes = u64::from(limits.memory_gb).saturating_mul(1u64 << 30);
@@ -787,7 +960,7 @@ pub(crate) fn read_farm_slice_status() -> FarmSliceStatus {
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_farm_slice_limits(
     effective_mode: &str,
-    limits: &ModeLimits,
+    policy: &ModePolicy,
 ) -> Result<String, String> {
     if std::env::var_os("FARMD_SKIP_SLICE_APPLY").is_some() {
         return Ok("farm.slice skipped (FARMD_SKIP_SLICE_APPLY)".into());
@@ -795,12 +968,33 @@ pub(crate) fn apply_farm_slice_limits(
     if effective_mode == "paused" {
         return Ok("farm.slice caps retained while paused".into());
     }
-    let (eff_cpus, eff_mem_gb) = (limits.cpus.max(1), limits.memory_gb.max(1));
-    let cpu_quota_arg = format!("CPUQuota={}%", eff_cpus.saturating_mul(100));
-    let mem_max_arg = format!("MemoryMax={eff_mem_gb}G");
-    let mem_bytes = u64::from(eff_mem_gb).saturating_mul(1u64 << 30);
+    let limits = policy.limits_for(effective_mode);
     let dir =
         find_farm_slice_cgroup().ok_or("farm.slice cgroup not available; RAM cap retained")?;
+    // A governor holds foreground jobs to the mode inside their own cgroup.
+    // The slice then only has to leave room for the exempt background jobs.
+    let background = (!policy.bound_background_by_foreground)
+        .then(|| background_memory_max(&dir))
+        .flatten();
+    if effective_mode == "none" {
+        // Held jobs keep their memory, so only the CPU quota can move, and
+        // only background jobs would use it.
+        if background.is_none() {
+            return Ok("farm.slice caps retained while foreground jobs are held".into());
+        }
+        set_farm_slice(&dir, &["CPUQuota="], &[("cpu.max", "max 100000".into())])?;
+        return Ok("farm.slice -> all CPUs for background jobs (none)".into());
+    }
+    let (eff_cpus, eff_mem_gb) = (limits.cpus.max(1), limits.memory_gb.max(1));
+    let mem_bytes = u64::from(eff_mem_gb)
+        .saturating_mul(1u64 << 30)
+        .saturating_add(background.unwrap_or(0));
+    let cpu_quota_arg = if background.is_some() {
+        "CPUQuota=".to_string()
+    } else {
+        format!("CPUQuota={}%", eff_cpus.saturating_mul(100))
+    };
+    let mem_max_arg = format!("MemoryMax={mem_bytes}");
     {
         let counter = |file: &str| {
             std::fs::read_to_string(dir.join(file))
@@ -812,32 +1006,95 @@ pub(crate) fn apply_farm_slice_limits(
             return Err(format!("retaining farm.slice caps until resident RAM fits {eff_mem_gb} GiB; retrying the downshift"));
         }
     }
-    if let Ok(out) = std::process::Command::new("systemctl")
-        .args([
-            "--user",
-            "set-property",
-            "farm.slice",
-            &cpu_quota_arg,
-            &mem_max_arg,
-        ])
-        .output()
-    {
-        if out.status.success() {
-            return Ok(format!(
-                "farm.slice -> {cpu_quota_arg} {mem_max_arg} ({effective_mode})"
-            ));
-        }
-    }
-    // Direct cgroup v2 fallback if systemd user bus isn't reachable.
     let period = 100_000u64;
-    let quota = u64::from(eff_cpus).saturating_mul(period);
-    std::fs::write(dir.join("cpu.max"), format!("{quota} {period}\n"))
-        .map_err(|e| format!("write cpu.max: {e}"))?;
-    std::fs::write(dir.join("memory.max"), format!("{mem_bytes}\n"))
-        .map_err(|e| format!("write memory.max: {e}"))?;
-    Ok(format!(
-        "farm.slice cgroup -> {eff_cpus} CPUs / {eff_mem_gb} GB ({effective_mode})"
-    ))
+    let quota = if background.is_some() {
+        format!("max {period}")
+    } else {
+        format!("{} {period}", u64::from(eff_cpus).saturating_mul(period))
+    };
+    set_farm_slice(
+        &dir,
+        &[&cpu_quota_arg, &mem_max_arg],
+        &[("cpu.max", quota), ("memory.max", mem_bytes.to_string())],
+    )?;
+    Ok(if background.is_some() {
+        format!("farm.slice -> all CPUs, {eff_mem_gb} GB plus the background allowance ({effective_mode}; foreground jobs held to {eff_cpus} CPUs by the governor)")
+    } else {
+        format!("farm.slice -> {eff_cpus} CPUs / {eff_mem_gb} GB ({effective_mode})")
+    })
+}
+
+/// Set `farm.slice` properties through systemd, or straight in the cgroup
+/// when the user bus isn't reachable.
+#[cfg(target_os = "linux")]
+fn set_farm_slice(dir: &Path, properties: &[&str], files: &[(&str, String)]) -> Result<(), String> {
+    let applied = std::process::Command::new("systemctl")
+        .args(["--user", "set-property", "farm.slice"])
+        .args(properties)
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if applied {
+        return Ok(());
+    }
+    for (file, value) in files {
+        std::fs::write(dir.join(file), format!("{value}\n"))
+            .map_err(|e| format!("write {file}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The memory cap of a governor's background cgroup under `farm.slice`, or
+/// `None` when no governor splits foreground from background work there.
+#[cfg(target_os = "linux")]
+fn background_memory_max(slice: &Path) -> Option<u64> {
+    fn search(dir: &Path, depth: u8) -> Option<u64> {
+        if dir.ends_with("jobs/soak") {
+            return std::fs::read_to_string(dir.join("memory.max"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok();
+        }
+        if depth == 0 {
+            return None;
+        }
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .find_map(|e| search(&e.path(), depth - 1))
+    }
+    search(slice, 6)
+}
+
+/// CPU weight of `farm.slice` while a foreground job runs. Other work in this
+/// login has 100, so a busy machine still favours it two to one.
+#[cfg(target_os = "linux")]
+const FOREGROUND_CPU_WEIGHT: u32 = 50;
+
+/// Weigh the farm against the owner's own work: below normal while a
+/// foreground job runs, and only otherwise idle CPU for background jobs.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_farm_slice_weight(foreground: bool) -> Result<String, String> {
+    if std::env::var_os("FARMD_SKIP_SLICE_APPLY").is_some() {
+        return Ok("farm.slice weight skipped (FARMD_SKIP_SLICE_APPLY)".into());
+    }
+    // Another worker's slice isn't this one's to weigh.
+    delegated_worker_cgroup().map_err(|e| e.to_string())?;
+    let dir = find_farm_slice_cgroup().ok_or("farm.slice cgroup not available")?;
+    if foreground {
+        let weight = FOREGROUND_CPU_WEIGHT.to_string();
+        // The kernel refuses a weight while the group is still marked idle.
+        set_farm_slice(
+            &dir,
+            &[&format!("CPUWeight={weight}")],
+            &[("cpu.idle", "0".into()), ("cpu.weight", weight.clone())],
+        )?;
+        Ok(format!("farm.slice CPU weight -> {weight}"))
+    } else {
+        set_farm_slice(&dir, &["CPUWeight=idle"], &[("cpu.idle", "1".into())])?;
+        Ok("farm.slice CPU weight -> idle".into())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1352,7 +1609,7 @@ mod tests {
         assert!(!memory_reduction_safe(48, None, 24));
         assert!(memory_reduction_safe(48, Some(20), 24));
         assert!(memory_reduction_safe(24, Some(30), 48));
-        let pause = apply_farm_slice_limits("paused", &ModeLimits::default_paused()).unwrap();
+        let pause = apply_farm_slice_limits("paused", &ModePolicy::default()).unwrap();
         assert!(pause.contains("retained") || pause.contains("skipped"));
     }
 
@@ -1361,7 +1618,7 @@ mod tests {
         let mut p = ModePolicy::default();
         assert_eq!(p.away_after_mins, 10);
         assert_eq!(p.downshift_grace_secs, 60);
-        assert_eq!(p.full.cpus, 12);
+        assert_eq!(p.full.cpus, all_cpus());
         assert_eq!(p.full.memory_gb, 48);
         assert_eq!(p.full.gpu_memory_gb, 14);
         assert_eq!(p.full.gpu_compute_percent, 100);
@@ -1384,6 +1641,82 @@ mod tests {
         assert!(p.set_key("away_after_mins", "0").is_err());
         assert_eq!(dev_agent_reserve(14, 72, &p.full), (4, 24));
         assert_eq!(dev_agent_reserve(14, 72, &p.light), (8, 48));
+    }
+
+    #[test]
+    fn share_follows_presence_settings_and_a_light_cap() {
+        let mut p = ModePolicy::default();
+        assert_eq!(p.share_for("full", "idle"), Share::Full);
+        assert_eq!(p.share_for("full", "present"), Share::Light);
+        assert_eq!(p.share_for("full", "unknown"), Share::Light);
+        assert_eq!(p.share_for("light", "idle"), Share::Light);
+
+        p.set_key("when_present", "full").unwrap();
+        p.set_key("when_away", "light").unwrap();
+        assert_eq!(p.share_for("full", "active"), Share::Full);
+        assert_eq!(p.share_for("full", "idle"), Share::Light);
+        assert_eq!(p.share_for("light", "present"), Share::Light);
+        // Not knowing whether somebody is here never earns Full.
+        assert_eq!(p.share_for("full", "unavailable"), Share::Light);
+
+        p.set_key("when_present", "none").unwrap();
+        for control in ["full", "light"] {
+            assert_eq!(p.share_for(control, "present"), Share::None);
+            assert_eq!(p.share_for(control, "unknown"), Share::None);
+        }
+        assert_eq!(p.limits_for("none").cpus, 0);
+        assert!(evaluate_job_control("none", &p, false, 1, 1, 0, 0).freeze);
+        assert!(!evaluate_job_control("none", &p, false, 1, 1, 0, 0).over_limit);
+
+        assert!(p.clone().set_key("when_away", "none").is_err());
+        assert!(p.clone().set_key("when_present", "maybe").is_err());
+        p.set_key("background.bound_by_foreground", "true").unwrap();
+        assert_eq!(
+            p.get_key("background.bound_by_foreground"),
+            Some(serde_json::json!(true))
+        );
+    }
+
+    #[test]
+    fn an_untouched_old_full_default_moves_to_every_cpu_but_a_choice_stays() {
+        let path =
+            std::env::temp_dir().join(format!("farmd-policy-lift-{}.json", std::process::id()));
+        let mut saved = serde_json::to_value(ModePolicy::default()).unwrap();
+        saved["full"]["cpus"] = 12.into();
+        let old = saved.as_object_mut().unwrap();
+        for key in [
+            "when_away",
+            "when_present",
+            "bound_background_by_foreground",
+        ] {
+            old.remove(key);
+        }
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let loaded = ModePolicy::load(&path);
+        assert_eq!(loaded, ModePolicy::default());
+
+        // A changed limit is the owner's choice, in an old file or a new one.
+        saved["full"]["cpus"] = 10.into();
+        std::fs::write(&path, saved.to_string()).unwrap();
+        assert_eq!(ModePolicy::load(&path).full.cpus, 10);
+        let mut chosen = ModePolicy::default();
+        chosen.full.cpus = 12;
+        chosen.save(&path).unwrap();
+        assert_eq!(ModePolicy::load(&path).full.cpus, 12);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_slice_leaves_room_only_for_a_governed_background_group() {
+        let slice = std::env::temp_dir().join(format!("farmd-slice-{}", std::process::id()));
+        std::fs::create_dir_all(slice.join("farmd-worker.service")).unwrap();
+        assert_eq!(background_memory_max(&slice), None);
+        let soak = slice.join("farmd-worker.service/farm/jobs/soak");
+        std::fs::create_dir_all(&soak).unwrap();
+        std::fs::write(soak.join("memory.max"), "4096\n").unwrap();
+        assert_eq!(background_memory_max(&slice), Some(4096));
+        std::fs::remove_dir_all(&slice).unwrap();
     }
 
     #[test]

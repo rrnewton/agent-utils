@@ -380,6 +380,7 @@ mod tests {
             max_attempts: 1,
             outputs: outputs.iter().map(|s| s.to_string()).collect(),
             validate: None,
+            category: None,
         }
     }
 

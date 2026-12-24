@@ -424,6 +424,9 @@ one by hand is unsupported, and none of them appears in help.
   leg owed. Outputs travel as bytes only, whatever their mode, owner,
   or set-id bits were inside, so evidence that turns on those has to
   be a listing the wrapper writes down rather than a tree it ships.
+  `--category NAME` (1 to 64 of `a-z A-Z 0-9 . _ -`) sorts the job into a
+  group for the statistics. The name means nothing to farmd: it changes no
+  scheduling, and the worker isn't told it.
 - `status`, `queue --explain`, `cancel`, `wait` (`--timeout-ms 600000`,
   exit 0 only on `succeeded`), `collect --out DIR` (writes `job.json`,
   `job.log`, and artifacts at their declared paths, hash-checked). On
@@ -1906,8 +1909,39 @@ Scope follows health exactly, since it's the same snapshot. A submitter sees
 their own jobs and an admin-only storage panel that says so, while an
 HTCondor dashboard shows jobs as last reconciled. There are no job rows,
 deliberately: health carries no job id or label, and `farmd queue` remains
-the job view. The local panels are read for each snapshot while the backend is
+the job view for the farm. The local panels are read for each snapshot while the backend is
 down, which is most of the point.
+
+A worker or client token sees one machine: its own worker, or the one an
+admin bound it to with `adv token bind-worker-view`. Its health counts that
+worker and that worker's jobs, and no other machine is named to it. The page
+lists those jobs, with the queued ones the machine could run. Click a column
+to sort. The controls above the list narrow it by text, state, class,
+profile, category, and GPU use. The operator's view of every machine is
+`farmd adv fleet`, and the portal's fleet page drawn from it.
+
+### What the farm may use
+
+Settings, behind the gear, has three sections:
+
+1. **Host layer.** What Windows gives the WSL virtual machine.
+2. **Farm layer.** What the farm uses while you're away (Full or Light, Full
+   unless you change it) and while you're present (Full, Light, or None,
+   Light unless you change it). None freezes foreground jobs until you're
+   away. farmd treats not knowing whether somebody is there as present, and
+   never as a reason for Full. The fields below say what Full and Light mean
+   in CPUs, RAM, and GPU. Full starts at all the machine's CPUs. Foreground
+   jobs run at `nice 5` with a CPU weight of 50, against 100 for your own
+   work, so yours comes first when both want a core.
+3. **Low-memory background jobs.** They run at `nice 19` under a small memory
+   cap, and may use every core beside the foreground jobs, whatever the
+   farm layer says. One switch, off by default, holds them to the
+   foreground limits. A background job that wants the GPU always follows the
+   foreground rules. There's no off switch: pausing stops these jobs too.
+   They need a governed worker, since nothing else can hold the memory cap.
+
+`farmd config set` takes the same choices as `when_away`, `when_present`, and
+`bound_background_by_foreground`.
 
 Health's poll contract belongs to the server rather than the page, so any
 number of tabs still fetch the backend at most once every five seconds,
@@ -1945,7 +1979,8 @@ tray". Red means the backend didn't answer. Degraded is amber, because
 degraded work is still work and a red that means everything soon means
 nothing; green is busy and grey is idle. The menu carries ids only, never a
 URL or a token, and nothing in it mutates the farm — quitting the tray stops
-no worker. It takes health's options, `--config` included on Linux for the local
+no worker. A client bound to its machine's worker also gets lines for the
+jobs running there and the number queued that it could run. It takes health's options, `--config` included on Linux for the local
 governor, and probes no storage tier, since a tray state shows none and a hung
 mount shouldn't delay a red tray. Exit is 0 whenever a state prints, red
 included; a script reads the colour from the JSON. `adv tray --stream

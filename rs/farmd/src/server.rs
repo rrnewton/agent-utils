@@ -150,6 +150,39 @@ fn worker_view(state: &Path, who: &TokenRecord) -> Result<Option<String>, String
     Ok(Some(who.id.clone()))
 }
 
+/// The one worker a client or worker credential may see, `None` for the
+/// roles that see the whole farm.
+fn own_worker(state: &Path, who: &TokenRecord) -> Result<Option<String>, String> {
+    if matches!(who.role.as_str(), "client" | "worker") {
+        worker_view(state, who)
+    } else {
+        Ok(None)
+    }
+}
+
+/// One job as `worker-jobs` reports it.
+fn worker_job_row(j: &Job, now: u64) -> Value {
+    let last = j.attempts.last().filter(|_| j.state == "running");
+    json!({
+        "id": j.id,
+        "label": j.spec.label,
+        "profile": j.spec.profile,
+        "class": j.spec.class,
+        "category": j.spec.category,
+        "state": j.state,
+        "worker": last.map(|a| &a.worker),
+        "started_ms": last.map(|a| a.started_ms),
+        "running_ms": last.map(|a| now.saturating_sub(a.started_ms)),
+        "progress": j.progress,
+        "cpu_millicores": j.spec.resources.millicores(),
+        "memory_bytes": j.spec.resources.memory_bytes,
+        "gpu": crate::fleet::wants_gpu(j),
+    })
+}
+
+/// Queued jobs listed in one `worker-jobs` reply; `queued` counts them all.
+const QUEUED_ROWS: usize = 50;
+
 fn jobs(state: &Path) -> Result<Vec<Job>, String> {
     let mut v = checked(
         load_dir(&state.join("jobs"))?,
@@ -999,6 +1032,15 @@ fn retain(cfg: &ServerConfig, all: &mut Vec<Job>) -> Result<(), String> {
         return Ok(());
     }
     let mut excess = terminal - cfg.retain_terminal_jobs;
+    let leaving: Vec<&Job> = all
+        .iter()
+        .filter(|j| j.terminal())
+        .take(usize::try_from(excess).unwrap_or(usize::MAX))
+        .collect();
+    if let Err(e) = crate::fleet::archive(&cfg.state, &leaving) {
+        // Statistics lose these jobs; the farm keeps its storage bound.
+        eprintln!("farmd serve: job history: {e}");
+    }
     let mut kept = Vec::new();
     for j in all.drain(..) {
         if j.terminal() && excess > 0 {
@@ -1726,13 +1768,21 @@ fn health_sections(
     now: u64,
 ) -> Result<health::BackendSections, String> {
     let admin = who.role == "admin";
+    // A worker, or the dashboard bound to it, sees its own machine and jobs.
+    let only = own_worker(&cfg.state, who)?;
+    let ran_on = |j: &Job, worker: &str| j.attempts.iter().any(|a| a.worker == worker);
     let visible: Vec<&Job> = all
         .iter()
         .filter(|j| {
             admin
                 || (who.role == "submitter" && j.submitter == who.id)
-                || (who.role == "worker" && j.attempts.iter().any(|a| a.worker == who.id))
+                || only.as_deref().is_some_and(|w| ran_on(j, w))
         })
+        .collect();
+    let workers: Vec<WorkerRecord> = workers
+        .iter()
+        .filter(|w| only.as_ref().is_none_or(|id| *id == w.id))
+        .cloned()
         .collect();
     let rows: Vec<(&Job, &str)> = visible
         .iter()
@@ -1743,7 +1793,7 @@ fn health_sections(
             )
         })
         .collect();
-    let mut fleet = health::workers_rollup(workers, now, |w| fresh(cfg, w, now));
+    let mut fleet = health::workers_rollup(&workers, now, |w| fresh(cfg, w, now));
     let online: HashSet<&str> = workers
         .iter()
         .filter(|w| fresh(cfg, w, now))
@@ -1855,7 +1905,8 @@ fn handle_htcondor_gateway(
                 return Err("malformed-health: want {}".into());
             }
             let deadline = Instant::now() + timeout;
-            let sections = sched.health_snapshot(deadline, now_ms())?;
+            let only = own_worker(state, &who)?;
+            let sections = sched.health_snapshot(deadline, now_ms(), only.as_deref())?;
             Ok((serde_json::to_value(sections).unwrap(), no_blob()))
         }
         "queue" if !scoped_queue => {
@@ -1920,24 +1971,14 @@ fn handle_htcondor_gateway(
             let mut rows = Vec::new();
             if let Some(items) = q["jobs"].as_array() {
                 for item in items {
-                    let j = &item["job"];
-                    let last = j["attempts"].as_array().and_then(|a| a.last());
-                    let Some(last) = last else { continue };
-                    if j["state"] != "running"
-                        || target.as_ref().is_some_and(|w| last["worker"] != w.as_str())
-                    {
-                        continue;
+                    let j: Job = serde_json::from_value(item["job"].clone())
+                        .map_err(|e| format!("bad-queue-reply: {e}"))?;
+                    let here = j.attempts.last().is_some_and(|a| {
+                        target.as_ref().is_none_or(|w| *w == a.worker)
+                    });
+                    if j.state == "running" && here {
+                        rows.push(worker_job_row(&j, now_ms()));
                     }
-                    let r = &j["spec"]["resources"];
-                    let cpu = r["cpu_millicores"].as_u64().filter(|n| *n > 0)
-                        .or_else(|| r["cpus"].as_u64().map(|c| c.saturating_mul(1000)));
-                    rows.push(json!({
-                        "id": j["id"], "label": j["spec"]["label"],
-                        "profile": j["spec"]["profile"], "class": j["spec"]["class"],
-                        "state": j["state"], "worker": last["worker"],
-                        "started_ms": last["started_ms"], "progress": j["progress"],
-                        "cpu_millicores": cpu,
-                    }));
                 }
             }
             Ok((json!({"jobs": rows, "worker_id": target}), no_blob()))
@@ -2088,31 +2129,40 @@ fn handle(
         "worker-jobs" | "queue" if req.verb == "worker-jobs" || scoped_queue => {
             role(&who, "worker-jobs", &["client", "worker", "admin"])?;
             let target = worker_view(state, &who)?;
-            let rows: Vec<Value> = all
+            let mut rows: Vec<Value> = all
                 .iter()
-                .filter_map(|j| {
-                    let last = j.attempts.last()?;
-                    if j.state != "running"
-                        || expired_state(cfg, j, now).is_some()
-                        || target.as_ref().is_some_and(|worker| worker != &last.worker)
-                    {
-                        return None;
-                    }
-                    Some(json!({
-                        "id": j.id,
-                        "label": j.spec.label,
-                        "profile": j.spec.profile,
-                        "class": j.spec.class,
-                        "state": j.state,
-                        "worker": last.worker,
-                        "running_ms": now.saturating_sub(last.started_ms),
-                        "progress": j.progress,
-                        "cpu_millicores": j.spec.resources.millicores(),
-                    }))
+                .filter(|j| {
+                    j.state == "running"
+                        && expired_state(cfg, j, now).is_none()
+                        && j.attempts
+                            .last()
+                            .is_some_and(|a| target.as_ref().is_none_or(|w| *w == a.worker))
                 })
+                .map(|j| worker_job_row(j, now))
                 .take(if target.is_some() { 256 } else { 50 })
                 .collect();
-            Ok((json!({"jobs": rows, "worker_id": target}), no_blob()))
+            // Waiting jobs this machine is set up to run, so its owner sees
+            // what comes next without seeing the rest of the queue.
+            let ad = target
+                .as_ref()
+                .and_then(|id| workers.iter().find(|w| w.id == *id))
+                .map(|w| &w.ad);
+            let waiting: Vec<&Job> = ad.map_or_else(Vec::new, |ad| {
+                all.iter()
+                    .filter(|j| j.state == "queued" && static_fit(ad, &j.spec, &j.submitter))
+                    .collect()
+            });
+            rows.extend(
+                waiting
+                    .iter()
+                    .take(QUEUED_ROWS)
+                    .map(|j| worker_job_row(j, now)),
+            );
+            Ok((
+                json!({"jobs": rows, "worker_id": target,
+                       "queued": ad.is_some().then_some(waiting.len())}),
+                no_blob(),
+            ))
         }
         "releases" => {
             role(
@@ -2422,7 +2472,13 @@ fn handle(
             validate_job(j)?;
             atomic_write(&state.join("logs").join(format!("{}.log", j.id)), b"")?;
             save_job(state, j)?;
-            let out = json!({"job": j, "generation": generation, "lease_ms": cfg.lease_ms, "log_cap_bytes": cfg.log_cap, "artifact_cap_bytes": cfg.artifact_cap});
+            // A worker has no use for the category, and one older than 0.65.0
+            // refuses a job that carries it.
+            let mut granted = json!(j);
+            if let Some(spec) = granted["spec"].as_object_mut() {
+                spec.remove("category");
+            }
+            let out = json!({"job": granted, "generation": generation, "lease_ms": cfg.lease_ms, "log_cap_bytes": cfg.log_cap, "artifact_cap_bytes": cfg.artifact_cap});
             gc_state(state, &all); // cleared artifacts leave no quota wedge
             Ok((out, no_blob()))
         }
@@ -2693,6 +2749,79 @@ fn handle_rest(
     }
 }
 
+/// What part of the fleet view to answer with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FleetBody {
+    /// `now`, `load`, or `jobs`.
+    pub(crate) view: String,
+    pub(crate) hours: u64,
+    pub(crate) category: Option<String>,
+}
+
+fn fleet_view(
+    cfg: &ServerConfig,
+    all: &[Job],
+    workers: &[WorkerRecord],
+    now: u64,
+    body: &FleetBody,
+) -> Result<Value, String> {
+    if !matches!(body.hours, 24 | 168) {
+        return Err("bad-window: fleet takes 24h or 7d".into());
+    }
+    if body
+        .category
+        .as_deref()
+        .is_some_and(|c| !crate::valid_category(c))
+    {
+        return Err("bad-category: 1 to 64 of a-z A-Z 0-9 . _ -".into());
+    }
+    match body.view.as_str() {
+        "now" => Ok(crate::fleet::now_view(all, workers, now, |w| {
+            fresh(cfg, w, now)
+        })),
+        "load" => crate::fleet::load_view(&cfg.state, now, body.hours),
+        "jobs" => {
+            crate::fleet::jobs_view(&cfg.state, all, now, body.hours, body.category.as_deref())
+        }
+        other => Err(format!("bad-view: {other:?} (now, load, or jobs)")),
+    }
+}
+
+/// The fleet view read straight from a server's state directory, for the
+/// portal beside it. Needs that directory's owner, and changes no record.
+pub(crate) fn local_fleet(state: &Path, body: &FleetBody) -> Result<Value, String> {
+    if !state.join("jobs").is_dir() {
+        return Err(format!("no-server-state: {}", state.display()));
+    }
+    let cfg = ServerConfig::new(state.to_path_buf());
+    let _lock = txn_lock_wait(state, Duration::from_secs(5))?;
+    let (all, workers) = (jobs(state)?, worker_records(state)?);
+    fleet_view(&cfg, &all, &workers, now_ms(), body)
+}
+
+/// Record how busy the farm is, for as long as the server runs.
+fn record_load_forever(cfg: &ServerConfig) {
+    let every = std::env::var("FARMD_LOAD_SAMPLE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|s| (1..=3600).contains(s))
+        .unwrap_or(crate::fleet::SAMPLE_SECS);
+    loop {
+        let taken = txn_lock_wait(&cfg.state, Duration::from_secs(5)).and_then(|_lock| {
+            let now = now_ms();
+            let workers = worker_records(&cfg.state)?;
+            crate::fleet::sample(&cfg.state, &jobs(&cfg.state)?, &workers, now, |w| {
+                fresh(cfg, w, now)
+            })
+        });
+        if let Err(e) = taken {
+            eprintln!("farmd serve: load history: {e}");
+        }
+        std::thread::sleep(Duration::from_secs(every));
+    }
+}
+
 fn handle_read(
     cfg: &ServerConfig,
     who: &TokenRecord,
@@ -2703,6 +2832,11 @@ fn handle_read(
 ) -> Result<(Value, Outgoing), String> {
     let state = &cfg.state;
     match req.verb.as_str() {
+        "fleet" => {
+            role(who, "fleet", &["admin"])?;
+            let body: FleetBody = parse(req.body, "fleet")?;
+            Ok((fleet_view(cfg, all, workers, now, &body)?, no_blob()))
+        }
         "memory-loss" => {
             role(who, "memory-loss", &["admin"])?;
             let body: MemoryLossBody = parse(req.body, "memory-loss")?;
@@ -2917,7 +3051,7 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "append-log" => (&["worker"], LOG_CHUNK_CAP),
         "upload" => (&["worker"], cfg.artifact_cap),
         "claim" | "renew" | "report" | "report-usage" => (&["worker"], 0),
-        "memory-loss" => (&["admin"], 0),
+        "memory-loss" | "fleet" => (&["admin"], 0),
         "cancel" | "hold" | "release" | "reorder" | "have-blob" | "submit-graph" => {
             (&["submitter", "admin"], 0)
         }
@@ -3441,6 +3575,14 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
     // pre-auth connections are shed at once, not queued in the backlog
     // where they would hold legitimate clients behind them.
     let cfg = Arc::new(cfg);
+    // An HTCondor gateway keeps no job or worker records here to sample.
+    if cfg.htcondor_backend.is_none() {
+        let cfg = cfg.clone();
+        std::thread::Builder::new()
+            .name("load-history".into())
+            .spawn(move || record_load_forever(&cfg))
+            .map_err(|e| format!("start load history: {e}"))?;
+    }
     let sem = || Arc::new((Mutex::new(Counts::default()), Condvar::new()));
     let preauth: Sem = sem();
     let http_preauth: Sem = sem();

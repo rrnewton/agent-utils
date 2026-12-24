@@ -39,6 +39,22 @@
     <h3>2. Farm layer (live inside WSL — <code>farm.slice</code> &amp; GPU)</h3>
     <p class="settings-note" id="slice-summary">Live caps apply immediately when you save.</p>
     <div class="settings-inline">
+      <label>When you're away
+        <select id="set-when-away">
+          <option value="full">Full</option>
+          <option value="light">Light</option>
+        </select>
+      </label>
+      <label>When you're present
+        <select id="set-when-present">
+          <option value="full">Full</option>
+          <option value="light">Light</option>
+          <option value="none">None (foreground jobs wait)</option>
+        </select>
+      </label>
+    </div>
+    <p class="settings-hint">Full while present lets you watch the machine at full load. Even at Full, farm jobs run at a lower CPU priority than your own programs.</p>
+    <div class="settings-inline">
       <label>Away timeout (min) <input id="set-away-mins" type="number" min="1" max="240"></label>
       <label>Down-shift grace (sec) <input id="set-grace-secs" type="number" min="0" max="3600"></label>
     </div>
@@ -55,7 +71,7 @@
       </thead>
       <tbody>
         <tr>
-          <td><strong>Full</strong> (away)</td>
+          <td><strong>Full</strong></td>
           <td><input id="set-full-cpus" type="number" min="0" max="1024"></td>
           <td><input id="set-full-mem" type="number" min="0" max="4096"></td>
           <td><input id="set-full-gpu-mem" type="number" min="0" max="1024"></td>
@@ -63,7 +79,7 @@
           <td id="res-full" class="muted">—</td>
         </tr>
         <tr>
-          <td><strong>Light</strong> (active)</td>
+          <td><strong>Light</strong></td>
           <td><input id="set-light-cpus" type="number" min="0" max="1024"></td>
           <td><input id="set-light-mem" type="number" min="0" max="4096"></td>
           <td><input id="set-light-gpu-mem" type="number" min="0" max="1024"></td>
@@ -81,10 +97,16 @@
       </tbody>
     </table>
     <p class="settings-hint">Down-shifting freezes over-limit jobs immediately and only kills &amp; requeues them after the grace window. GPU 0% freezes GPU jobs without killing them.</p>
-    <div class="settings-actions">
-      <button type="button" id="save-policy-btn" class="ctrl-btn active">Apply live now</button>
-    </div>
   </section>
+  <section class="settings-layer">
+    <h3>3. Low-memory background jobs</h3>
+    <p class="settings-note">Always on. These jobs may use every CPU core of the Linux machine at the lowest priority (<code>nice 19</code>), so they only take CPU time nothing else wants. Their memory stays under a small cap of its own.</p>
+    <label class="settings-check"><input id="set-bound-background" type="checkbox"> Hold them to the foreground limits in section 2 as well</label>
+    <p class="settings-hint">Off by default. Pausing the farm always stops them too. A worker without a memory governor takes no background jobs, because nothing would enforce their cap.</p>
+  </section>
+  <div class="settings-actions">
+    <button type="button" id="save-policy-btn" class="ctrl-btn active">Apply live now</button>
+  </div>
 </dialog>
 </body>
 </html>

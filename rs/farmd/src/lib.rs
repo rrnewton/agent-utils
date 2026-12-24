@@ -49,6 +49,9 @@ pub mod dag;
 pub mod executor;
 /// Foreground-aware cgroup governor for a worker.
 #[cfg(not(windows))]
+pub(crate) mod fleet;
+
+#[cfg(not(windows))]
 pub mod governor;
 /// Recorded successor custody for an ungoverned host group.
 #[cfg(not(windows))]
@@ -112,6 +115,10 @@ pub(crate) mod doctor_storage;
 pub(crate) mod health;
 /// The typed installer backend a GUI calls (`farmd install`).
 pub(crate) mod install;
+/// Self-update of the all-users install, run by its service.
+pub(crate) mod machine_update;
+/// Per-user installs redirected into a packaged Windows app.
+pub(crate) mod sandbox_install;
 /// Authenticated, signature-verified automatic self-upgrade.
 pub mod self_update;
 /// The typed tray state an adapter will draw (`farmd/tray/v1`).
@@ -122,6 +129,8 @@ pub(crate) mod tray_dbus;
 pub(crate) mod tray_linux;
 #[cfg(any(windows, test))]
 pub(crate) mod tray_windows;
+/// Trial, confirmation, and rollback of a service's self-update.
+pub mod update_trial;
 #[cfg(any(windows, test))]
 pub(crate) mod win32;
 
@@ -508,6 +517,17 @@ pub struct SubmitBody {
     /// Foreground band or memory-bound background.
     #[serde(default = "foreground", skip_serializing_if = "is_foreground")]
     pub placement: String,
+    /// The submitter's own word for this kind of work, such as `training`.
+    /// Farmd only groups and filters by it; it means nothing to scheduling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+/// Whether `s` can be a job category: 1 to 64 of `[a-zA-Z0-9._-]`.
+pub fn valid_category(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// Translator-shaped validate request. Credit isn't representable.
@@ -1264,6 +1284,9 @@ pub struct Advertisement {
     /// Exact cap, when a worker applies an explicit mode policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_offer: Option<ModeOffer>,
+    /// Compute rate the worker's owner declared for its GPUs, in TFLOPS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_tflops: Option<u32>,
 }
 
 impl Advertisement {
@@ -1577,6 +1600,9 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
     if spec.background() && r.exclusive {
         return Err(bad("background work never takes a worker alone"));
     }
+    if spec.category.as_deref().is_some_and(|c| !valid_category(c)) {
+        return Err(bad("job category (1 to 64 of a-z A-Z 0-9 . _ -)"));
+    }
     if !safe_id(&spec.idempotency_key)
         || !safe_id(&spec.profile)
         || spec.label.is_empty()
@@ -1792,6 +1818,7 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || ad.memory_bytes > 1 << 55
         || ad.disk_bytes > 1 << 55
         || ad.gpu_memory_bytes.is_some_and(|g| g > 1 << 50)
+        || ad.gpu_tflops.is_some_and(|t| !(1..=100_000).contains(&t))
         || ad
             .free_gpu_memory_bytes
             .is_some_and(|f| f > ad.gpu_memory_bytes.unwrap_or(0))
@@ -2458,7 +2485,7 @@ impl Write for DeadlineStream {
 /// only a download may carry bulk bytes back.
 fn response_caps(verb: &str) -> (u64, u64) {
     match verb {
-        "queue" | "memory-loss" => (RESPONSE_BODY_CAP, 0),
+        "queue" | "memory-loss" | "fleet" => (RESPONSE_BODY_CAP, 0),
         "get-blob" => (HEADER_CAP, BLOB_CAP),
         "get-release" => (HEADER_CAP, self_update::RELEASE_MAX_BYTES),
         "get-log" => (HEADER_CAP, 65 << 20),

@@ -1879,16 +1879,18 @@ pub fn run_with_token_file(
     let mut no_release_key_logged = false;
     let mut last_applied_policy: Option<(
         String,
-        Option<crate::policy::ModeLimits>,
+        Option<crate::policy::ModePolicy>,
         Option<tray::PauseKind>,
     )> = None;
+    #[cfg(target_os = "linux")]
+    let mut last_foreground: Option<bool> = None;
     #[cfg(target_os = "linux")]
     let mut last_cap_failure: Option<(String, Instant)> = None;
     loop {
         if let Some(budget) = resolve_presence_budget(&ctx.cfg, now_ms()) {
             let key = (
                 budget.effective_mode.to_string(),
-                budget.limits.clone(),
+                budget.policy.clone(),
                 budget.pause,
             );
             let changed = last_applied_policy.as_ref() != Some(&key);
@@ -1906,8 +1908,8 @@ pub fn run_with_token_file(
                     .as_ref()
                     .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(5))
             {
-                if let Some(limits) = &budget.limits {
-                    match crate::policy::apply_farm_slice_limits(budget.effective_mode, limits) {
+                if let Some(policy) = &budget.policy {
+                    match crate::policy::apply_farm_slice_limits(budget.effective_mode, policy) {
                         Ok(msg) => {
                             eprintln!("farmd worker: {msg}");
                             last_cap_failure = None;
@@ -1926,6 +1928,17 @@ pub fn run_with_token_file(
                 }
             }
             last_applied_policy = Some(key);
+            #[cfg(target_os = "linux")]
+            {
+                let foreground = running.lock().unwrap().iter().any(|j| j.class != "soak");
+                if last_foreground != Some(foreground) {
+                    last_foreground = Some(foreground);
+                    match crate::policy::apply_farm_slice_weight(foreground) {
+                        Ok(msg) => eprintln!("farmd worker: {msg}"),
+                        Err(e) => eprintln!("farmd worker: CPU weight not applied ({e})"),
+                    }
+                }
+            }
         }
         if ctx.cfg.auto_update && last_update_check.is_none_or(|t| t.elapsed() >= update_interval) {
             if ctx.cfg.release_keys.is_empty() {
@@ -2149,6 +2162,28 @@ impl ResolvedBudget {
         self.pause == Some(tray::PauseKind::Now)
     }
 
+    /// Low-memory background jobs keep to their own memory cap at the lowest
+    /// priority, outside the foreground limits, unless the owner bound them.
+    pub(crate) fn background_exempt(&self) -> bool {
+        !self.pause_now()
+            && !self
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.bound_background_by_foreground)
+    }
+
+    /// Whether the mode's limits skip this job. A GPU job never skips them:
+    /// low CPU priority doesn't keep a GPU free for the owner.
+    pub(crate) fn exempts(&self, background: bool, gpu: bool) -> bool {
+        background && !gpu && self.background_exempt()
+    }
+
+    /// Whether a running job must be frozen now, by an explicit pause or
+    /// because the owner wants no foreground work while present.
+    pub(crate) fn holds(&self, background: bool, gpu: bool) -> bool {
+        self.pause_now() || (self.effective_mode == "none" && !self.exempts(background, gpu))
+    }
+
     pub(crate) fn cpu_and_memory_caps(&self, cfg_milli: u64, cfg_mem: u64) -> (u64, u64) {
         if let Some(ref l) = self.limits {
             (
@@ -2182,7 +2217,18 @@ impl ResolvedBudget {
     }
 }
 
-fn is_gpu_job_request(
+/// The nice value a job starts at. Foreground work gives way a little to
+/// the owner's own processes, background work to everything else.
+#[cfg(not(windows))]
+fn job_nice(background: bool) -> libc::c_int {
+    if background {
+        19
+    } else {
+        5
+    }
+}
+
+pub(crate) fn is_gpu_job_request(
     profile: Option<&Profile>,
     profile_name: &str,
     requirements: &[String],
@@ -2267,6 +2313,14 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
                 pause_requeues: None,
             }
         };
+    use crate::policy::Share;
+    let share = |control: &str| {
+        policy
+            .as_ref()
+            .unwrap_or(&crate::policy::ModePolicy::default())
+            .share_for(control, &snap.state)
+    };
+    // A stale file is mostly a signed-out desktop, where nobody is present.
     if now_ms.abs_diff(snap.observed_ms) > PRESENCE_MAX_AGE_MS {
         return Some(with_mode(active_pct, false, "presence-stale", "light"));
     }
@@ -2282,7 +2336,14 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
         // Older reference servers accept the paused admission reason.
         // The local presence snapshot carries which action was chosen.
         let mut budget = if pause == tray::PauseKind::Drain {
-            if full_now_active || (snap.state == "idle" && !snap.drain_from_light) {
+            let control = if snap.drain_from_light {
+                "light"
+            } else {
+                "full"
+            };
+            // A drain is there to finish the running jobs, so it never holds
+            // them at `none`.
+            if full_now_active || share(control) == Share::Full {
                 with_mode(idle_pct, true, "paused", "full")
             } else {
                 with_mode(active_pct, true, "paused", "light")
@@ -2297,14 +2358,26 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
     if full_now_active && snap.effective_mode.as_deref() == Some("full") {
         return Some(with_mode(idle_pct, false, "full-now-override", "full"));
     }
-    if snap.mode == "light" {
-        return Some(with_mode(active_pct, false, "light-mode", "light"));
-    }
-    match snap.state.as_str() {
-        "idle" => Some(with_mode(idle_pct, false, "desktop-idle", "full")),
-        "present" => Some(with_mode(active_pct, false, "desktop-active", "light")),
-        _ => Some(with_mode(active_pct, false, "presence-missing", "light")),
-    }
+    let share = share(&snap.mode);
+    // Servers accept a fixed list of reasons, so a held foreground is
+    // reported as the desktop activity that caused it.
+    let reason = match snap.state.as_str() {
+        _ if snap.mode == "light" && share == Share::Light => "light-mode",
+        "idle" if share == Share::Light => "light-mode",
+        "idle" => "desktop-idle",
+        "present" => "desktop-active",
+        _ => "presence-missing",
+    };
+    let percent = match share {
+        Share::Full => idle_pct,
+        Share::Light => active_pct,
+        Share::None => 0,
+    };
+    let mut budget = with_mode(percent, false, reason, share.mode());
+    // With background jobs bound to the foreground limits, `none` leaves
+    // nothing that this worker may take.
+    budget.vetoed = share == Share::None && !budget.background_exempt();
+    Some(budget)
 }
 
 fn advertise_probed(
@@ -2401,7 +2474,18 @@ fn advertise_probed(
     let (free_milli, free_memory) = if let Some(offer) = &mode_offer {
         (
             free_milli.min(offer.cpu_millicores.saturating_sub(raw.primary_cpu)),
-            free_memory.min(offer.memory_bytes.saturating_sub(raw.memory())),
+            free_memory.min(
+                offer.memory_bytes.saturating_sub(
+                    if presence_budget
+                        .as_ref()
+                        .is_some_and(ResolvedBudget::background_exempt)
+                    {
+                        raw.primary_memory
+                    } else {
+                        raw.memory()
+                    },
+                ),
+            ),
         )
     } else {
         (free_milli, free_memory)
@@ -2420,10 +2504,21 @@ fn advertise_probed(
         None => (None, None),
     };
     let budget_percent = presence_budget.as_ref().map(|b| b.percent);
-    let budget_reason = presence_budget.as_ref().map(|b| b.reason.to_string());
+    // Servers before 0.65.0 refuse a claim that names the override, so it's
+    // advertised as the desktop activity it overrides.
+    let budget_reason = presence_budget.as_ref().map(|b| {
+        match b.reason {
+            "full-now-override" => "desktop-active",
+            reason => reason,
+        }
+        .to_string()
+    });
     let frozen = governor
         .as_ref()
-        .is_some_and(|g| g.envelope_cpu_millicores == 0);
+        .is_some_and(|g| g.envelope_cpu_millicores == 0)
+        || presence_budget
+            .as_ref()
+            .is_some_and(|b| b.holds(false, false));
     // One moment for the whole advertisement, taken where the
     // verdicts are read rather than where the snapshot cloned them.
     let now = Instant::now();
@@ -2482,6 +2577,7 @@ fn advertise_probed(
         budget_percent,
         budget_reason,
         mode_offer,
+        gpu_tflops: cfg.gpu_tflops,
     }
 }
 
@@ -4431,8 +4527,12 @@ fn execute(
         // signal is cleared by fork. A governed tree is its cgroup's,
         // an ungoverned host tree the recorded group's, reaped by a
         // successor rather than at this worker's death.
-        cmd.pre_exec(|| {
+        let nice = job_nice(job.spec.background());
+        cmd.pre_exec(move || {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            // Refused only when the worker is already nicer than this,
+            // which leaves the job no less polite.
+            libc::setpriority(libc::PRIO_PROCESS, 0, nice);
             Ok(())
         });
     }
@@ -4447,7 +4547,7 @@ fn execute(
         (proven, note)
     };
     if resolve_presence_budget(&ctx.cfg, now_ms())
-        .is_some_and(|budget| budget.pause == Some(tray::PauseKind::Now))
+        .is_some_and(|budget| budget.holds(job.spec.background(), job_is_gpu))
     {
         if let Some(container) = &container {
             container.discard_records();
@@ -4749,8 +4849,8 @@ fn execute(
             let budget = resolve_presence_budget(&ctx.cfg, now_ms());
             let pause_now = budget
                 .as_ref()
-                .is_some_and(|budget| budget.pause == Some(tray::PauseKind::Now));
-            let requeue = pause_now
+                .is_some_and(|budget| budget.holds(job.spec.background(), job_is_gpu));
+            let requeue = budget.as_ref().is_some_and(ResolvedBudget::pause_now)
                 && lease.pause_requeue_supported.load(Ordering::SeqCst)
                 && budget.as_ref().is_some_and(|budget| {
                     budget
@@ -4798,7 +4898,9 @@ fn execute(
                 last_policy_check = Instant::now();
                 let now = now_ms();
                 let budget = resolve_presence_budget(&ctx.cfg, now);
-                let owner_paused = budget.as_ref().is_some_and(ResolvedBudget::pause_now);
+                let owner_paused = budget
+                    .as_ref()
+                    .is_some_and(|budget| budget.holds(job.spec.background(), job_is_gpu));
                 let freeze = budget.is_some_and(|budget| {
                     if owner_paused {
                         return true;
@@ -4848,6 +4950,9 @@ fn execute(
                         if budget.pause == Some(tray::PauseKind::Drain) {
                             fh.set_frozen(false);
                         }
+                        over_limit_since = None;
+                    } else if budget.exempts(job.spec.background(), job_is_gpu) {
+                        fh.set_frozen(false);
                         over_limit_since = None;
                     } else if let Some(ref pol) = budget.policy {
                         let decision = crate::policy::evaluate_job_control(
@@ -7160,21 +7265,26 @@ mod tests {
         // A percent alone and a preset's empty block each resolve a cap.
         load(preset(json!({"memory_cap_percent": 20})), soak.clone()).unwrap();
         load(preset(json!({})), soak.clone()).unwrap();
-        // A legacy empty block resolves none, so soak still refuses.
-        let e = load(
+        // Background work is on by default: a legacy profile's empty
+        // block, and no block at all, resolve a cap as well.
+        load(
             json!({"profile": "desktop", "disk_quota": "ext4-image", "background": {}}),
             soak.clone(),
         )
-        .unwrap_err();
-        assert!(e.starts_with("soak-off"), "{e}");
-        // Ci in the background wants a cap just as soak does.
-        let e = load(
+        .unwrap();
+        let both = json!({"argv": ["/guest"], "classes": ["ci"],
+            "placements": ["foreground", "background"]});
+        load(
             json!({"preset": "server", "disk_quota": "ext4-image"}),
-            json!({"argv": ["/guest"], "classes": ["ci"],
-                "placements": ["foreground", "background"]}),
+            both.clone(),
         )
-        .unwrap_err();
-        assert!(e.starts_with("soak-off"), "{e}");
+        .unwrap();
+        // Without a governor nothing could enforce the cap, so soak
+        // and ci in the background both refuse.
+        for profile in [soak.clone(), both] {
+            let e = load(serde_json::Value::Null, profile).unwrap_err();
+            assert!(e.starts_with("soak-off"), "{e}");
+        }
         // A byte cap over the envelope refuses under either spelling.
         for governor in [
             preset(json!({"memory_cap_bytes": 2_000_000_000u64})),

@@ -123,7 +123,7 @@ pub struct GovernorConfig {
     /// Host memory reserve, percent of `MemTotal` (10).
     #[serde(default)]
     pub host_memory_reserve_percent: Option<u64>,
-    /// Aggregate `cpu.weight` (10, the kernel minimum class).
+    /// `cpu.weight` of the foreground jobs (50, or 100 when dedicated).
     #[serde(default)]
     pub cpu_weight: Option<u64>,
     /// Per-job `pids.max` (8192).
@@ -151,8 +151,8 @@ pub struct GovernorConfig {
     /// `mkfs.ext4` and fusermount stay the system's either way.
     #[serde(default)]
     pub fuse2fs_path: Option<PathBuf>,
-    /// Aggregate declared-memory cap for soak work. Absent means soak
-    /// is off; a profile naming it then refuses at config load.
+    /// Aggregate declared-memory cap for soak work, in place of the
+    /// profile's default percent.
     #[serde(default)]
     pub soak_memory_cap_bytes: Option<u64>,
     #[serde(default)]
@@ -258,11 +258,9 @@ impl GovernorConfig {
         };
         // Explicit cap fields are judged before any default applies:
         // two spellings, or bytes beside a percent, name the conflict
-        // rather than silently preferring one. A preset's empty
-        // background block then earns its default percent below,
-        // while a legacy profile's empty block stays off, because its
-        // owner never asked for a cap. An explicit cap under a legacy
-        // profile is a deliberate edit and can stay.
+        // rather than silently preferring one. Without an explicit cap,
+        // background work gets the profile's default percent below:
+        // it's on by default everywhere.
         let background = self.background.as_ref();
         let cap_bytes = background.and_then(|b| b.memory_cap_bytes);
         let cap_percent = background.and_then(|b| b.memory_cap_percent);
@@ -277,16 +275,12 @@ impl GovernorConfig {
             None
         } else if cap_percent.is_some() {
             cap_percent
-        } else if background.is_some() && preset.is_some() {
-            Some(if dedicated {
-                25
-            } else if desk {
-                10
-            } else {
-                15
-            })
+        } else if dedicated {
+            Some(25)
+        } else if desk {
+            Some(10)
         } else {
-            None
+            Some(15)
         };
         if self.probe.kind == "none" && !dedicated {
             return Err("governor-probe-none-refused: probe kind none is dedicated only; a shared box can't bypass presence".into());
@@ -335,7 +329,7 @@ impl GovernorConfig {
             } else {
                 10
             }),
-            cpu_weight: self.cpu_weight.unwrap_or(if dedicated { 100 } else { 10 }),
+            cpu_weight: self.cpu_weight.unwrap_or(if dedicated { 100 } else { 50 }),
             pids_per_job: self.pids_per_job.unwrap_or(8192),
             presence_uids: self.presence_uids.clone(),
             allow_absent: self.allow_no_session_idle.unwrap_or(!desk),
@@ -1696,10 +1690,19 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    fn desktop_caps(&self) -> Option<(u64, u64)> {
+    /// The desktop mode's caps: `(foreground, whole worker)`, each CPU and
+    /// memory. The two differ while background jobs are exempt.
+    fn desktop_caps(&self) -> Option<((u64, u64), (u64, u64))> {
         let config = self.mode_config.as_ref()?;
-        crate::worker::resolve_presence_budget(config, now_ms())
-            .map(|mode| mode.cpu_and_memory_caps(self.base_milli, self.base_memory))
+        crate::worker::resolve_presence_budget(config, now_ms()).map(|mode| {
+            let foreground = mode.cpu_and_memory_caps(self.base_milli, self.base_memory);
+            let whole = if mode.background_exempt() {
+                (self.base_milli, self.base_memory)
+            } else {
+                foreground
+            };
+            (foreground, whole)
+        })
     }
 
     fn ad(
@@ -1831,12 +1834,11 @@ impl Runtime {
     /// Current split bounds.
     pub fn bounds(&self, slots: u64, disk: u64) -> AdmissionBounds {
         let ad = self.snapshot();
-        let (cpu, memory) = self
-            .desktop_caps()
-            .unwrap_or((self.base_milli, self.base_memory));
+        let base = (self.base_milli, self.base_memory);
+        let ((mode_cpu, mode_memory), (cpu, memory)) = self.desktop_caps().unwrap_or((base, base));
         AdmissionBounds {
-            band_cpu: ad.envelope_cpu_millicores.min(cpu),
-            band_memory: ad.envelope_memory_bytes.min(memory),
+            band_cpu: ad.envelope_cpu_millicores.min(mode_cpu),
+            band_memory: ad.envelope_memory_bytes.min(mode_memory),
             static_cpu: cpu,
             static_memory: memory,
             disk,
@@ -1977,11 +1979,16 @@ impl Runtime {
             used.add(c, *cp, *m, *d);
         }
         let desktop = self.desktop_caps();
-        let (mode_cpu, mode_memory) = desktop.unwrap_or((self.base_milli, self.base_memory));
+        let base = (self.base_milli, self.base_memory);
+        let ((mode_cpu, mode_memory), whole) = desktop.unwrap_or((base, base));
         if desktop.is_some() {
             // Primary and background are siblings. Only a limit on their
             // common owned cgroup covers both when desktop mode changes.
-            let aggregate = cpu_max(mode_cpu);
+            let aggregate = if whole.0 >= self.base_milli {
+                "max 100000".to_string()
+            } else {
+                cpu_max(whole.0)
+            };
             cg_write_changed(&self.jobs.join("cpu.max"), &aggregate)?;
             if cg_read(&self.jobs.join("cpu.max")) != aggregate {
                 return Err("governor-cgroup: aggregate cpu.max readback".into());
@@ -2015,7 +2022,7 @@ impl Runtime {
             .r
             .background_cap(self.base_memory)
             .unwrap_or(0)
-            .min(mode_memory);
+            .min(whole.1);
         for name in ["memory.max", "memory.high"] {
             cg_write_changed(
                 &self.soak_cgroup.join(name),
@@ -2024,12 +2031,12 @@ impl Runtime {
         }
         cg_write_changed(
             &self.jobs.join("memory.max"),
-            &memory_cap(mode_memory, used.memory()).max(4096).to_string(),
+            &memory_cap(whole.1, used.memory()).max(4096).to_string(),
         )?;
         let current: u64 = cg_read(&self.primary.join("memory.current"))
             .parse()
             .unwrap_or(0);
-        Ok(used.primary_memory > target || current > target || used.memory() > mode_memory)
+        Ok(used.primary_memory > target || current > target || used.memory() > whole.1)
     }
     /// Freeze or thaw every primary job's whole payload; soak stays resident (all root children
     /// except `storage`, nested delegated runs included) — never a
@@ -4271,12 +4278,52 @@ mod tests {
         );
         std::fs::write(&presence, serde_json::to_vec(&snapshot).unwrap()).unwrap();
         let bounds = runtime.bounds(2, 1_000_000_000);
+        // Background jobs get the whole box beside Light's foreground caps.
+        assert_eq!(bounds.static_cpu, 16_000);
+        assert_eq!(bounds.static_memory, 64u64 << 30);
+        assert!(bounds.band_cpu <= 6_000 && bounds.band_memory <= 24u64 << 30);
+        assert_eq!(
+            admission_refusal(&bounds, &DeclaredWork::default(), "soak", 16_000, 1, 1),
+            None
+        );
+
+        // The owner can hold both to one set of limits.
+        let mut policy = crate::policy::ModePolicy {
+            bound_background_by_foreground: true,
+            ..Default::default()
+        };
+        let publish = |policy: &crate::policy::ModePolicy, control: &str| {
+            let snapshot = crate::tray::presence_snapshot_for_policy(
+                Some(0),
+                &crate::tray::ControlState::from_mode(control, None, now_ms()).unwrap(),
+                policy,
+                now_ms(),
+            );
+            std::fs::write(&presence, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        };
+        publish(&policy, "full");
+        let bounds = runtime.bounds(2, 1_000_000_000);
         assert_eq!(bounds.static_cpu, 6_000);
         assert_eq!(bounds.static_memory, 24u64 << 30);
         assert_eq!(
             admission_refusal(&bounds, &DeclaredWork::default(), "soak", 6_001, 1, 1),
             Some("background-cpu")
         );
+
+        // `none` holds the foreground only; an explicit pause holds both.
+        policy.bound_background_by_foreground = false;
+        policy.when_present = crate::policy::Share::None;
+        publish(&policy, "full");
+        let bounds = runtime.bounds(2, 1_000_000_000);
+        let refusal = |b: &AdmissionBounds, class| {
+            admission_refusal(b, &DeclaredWork::default(), class, 1_000, 1, 1)
+        };
+        assert_eq!(refusal(&bounds, "ci"), Some("band-cpu"));
+        assert_eq!(refusal(&bounds, "soak"), None);
+        publish(&policy, "paused");
+        let bounds = runtime.bounds(2, 1_000_000_000);
+        assert_eq!(refusal(&bounds, "ci"), Some("shared-base"));
+        assert_eq!(refusal(&bounds, "soak"), Some("background-off"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4390,19 +4437,18 @@ mod tests {
                 .unwrap()
                 .resolve()
         };
-        // Empty blocks: a preset earns its default percent, while a
-        // legacy profile stays off because nobody asked it for a cap.
-        // Explicit caps survive under either, in either spelling.
+        // Without an explicit cap every profile earns its default
+        // percent. Explicit caps survive, in either spelling.
         for (json, cap) in [
             (r#"{"preset":"desktop","background":{}}"#, Some(100)),
             (r#"{"preset":"server","background":{}}"#, Some(150)),
             (r#"{"preset":"dedicated","background":{}}"#, Some(250)),
-            (r#"{"profile":"desktop","background":{}}"#, None),
+            (r#"{"profile":"desktop","background":{}}"#, Some(100)),
             (
                 r#"{"profile":"devserver","background":{"concurrency":4}}"#,
-                None,
+                Some(150),
             ),
-            (r#"{"preset":"desktop"}"#, None),
+            (r#"{"preset":"desktop"}"#, Some(100)),
             (
                 r#"{"profile":"desktop","background":{"memory_cap_percent":20}}"#,
                 Some(200),
