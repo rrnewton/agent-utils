@@ -38,6 +38,115 @@ hypothesis is that AGENTS.md is that big because the middle layers have
 nowhere to live; the eval is how we would know. Any wiki server is overkill;
 git review is a feature.
 
+## Existing software first (2026-12-23)
+
+Code is debt, so this section decides what we reuse before any
+implementation exists. The recommendation is reuse, with a thin owned gap:
+SQLite's FTS5 module does the ranking, ripgrep stays the zero-index
+fallback, and we write only what no candidate knows about — this
+repository's units, dates and sliding window. No off-the-shelf wiki or
+notes tool fits the contract closely enough that adopting it would delete
+that gap; in each case the wrapper we'd still have to write is about the
+size of the whole tool, plus a new runtime to provision on every host.
+
+The contract each candidate was judged against: paragraph, section and
+article units with a heading trail (a note-level hit still costs the
+reader the whole note, which is the token problem this plan exists to
+fix); plain markdown in git, offline, with no server and no model
+download; a default sliding window derived from open-issue citations,
+links and dates, with `--all` and `--since` beside it; and stable,
+byte-for-byte repeatable output an eval can diff. Sources were fetched
+2026-12-23 through the sanctioned read-only route (upstream READMEs and
+docs, linked below); what's installed here mattered too, since a tool
+that needs provisioning on restricted hosts isn't free.
+
+- **zk** (<https://github.com/zk-org/zk>) is a serious plain-text
+  Zettelkasten CLI in Go, with YAML front matter, wikilinks and a
+  full-text match strategy. Its unit is the note, though: `--match`
+  searches title and body and returns notes, so paragraph and section
+  units with heading trails would be ours to build around it anyway, and
+  the window rules have no expression in its filters. We'd add a Go
+  binary that isn't installed here, unsigned prebuilt releases upstream
+  warns about, and a notebook config, to save roughly the FTS5 query.
+  Rejected for search; its front-matter and link conventions are worth
+  copying, and the schema below does.
+- **QMD** (<https://github.com/tobi/qmd>) is the closest candidate and
+  the one to revisit. It's built for agentic flows, indexes markdown
+  collections into SQLite, offers FTS5 BM25 beside vector search and LLM
+  re-ranking, filters on front-matter metadata, and prints JSON. But
+  its BM25 unit is the document with a snippet, not a paragraph or
+  section we define, and collections are configured paths, so a window
+  that moves with open issues and links still needs our collector in
+  front of it. The install is the heavier problem: Node 22 or Bun (this
+  host ships Node 16; the repository provisions Node 22 only for
+  validation), native `node-llama-cpp`, and three GGUF models
+  auto-downloaded on first use, about 2 GB, on hosts where disk is tight
+  and egress is restricted. Re-ranking also makes output a function of a
+  model version, which the eval's stable-output rule doesn't want yet.
+  Adopt QMD if the eval shows keyword retrieval missing answers that
+  semantic search would catch; that is a measured trigger, not a guess.
+- **Tantivy** (<https://github.com/quickwit-oss/tantivy>), and
+  tantivy-cli beside it, is an excellent Rust search library, closer to
+  Lucene than to a wiki. Using it means writing and maintaining a Rust
+  crate in this workspace — more code than the Python gap, with a build
+  to cache — for ranking quality FTS5's BM25 already gives at this
+  corpus size, which is hundreds of files, not Wikipedia. Everything
+  above the index, the units and the window, would still be ours.
+- **Basic Memory** (<https://github.com/basicmachines-co/basic-memory>)
+  keeps knowledge as markdown with a graph of observations and
+  wikilinks, semantic search and an MCP server. It's a memory product,
+  though, with its own schema, sync and watcher, installed through `uv`
+  from PyPI; adopting it would hand the schema this plan says somebody
+  else must own to an upstream, and its search still returns notes
+  rather than our units. The AGPL licence is one more thing a public
+  repository would have to reason about.
+- **mdBook** (<https://github.com/rust-lang/mdBook>) and **Quartz**
+  (<https://github.com/jackyzha0/quartz>) publish markdown as a website,
+  a book in one case and a digital garden in the other. Neither is a
+  query tool an agent can run in a checkout: mdBook's search is a
+  client-side index for readers of the rendered book, Quartz needs a
+  Node site build, and both answer a different question from "which
+  section, in the current window, answers this". If the wiki ever wants
+  a rendered face, Quartz is the candidate then.
+- **SilverBullet** (<https://github.com/silverbulletmd/silverbullet>)
+  and **Gollum** (<https://github.com/gollum/gollum>) are wiki servers
+  over a folder or a git repository of markdown. A server is exactly
+  what the corpus size doesn't justify: it needs hosting, auth and
+  upgrades, its search is a web feature rather than a stable CLI
+  contract, and git review, which this plan treats as a feature,
+  becomes an export. Gollum also brings Ruby, which nothing here runs.
+- **Foam** (<https://github.com/foambubble/foam>) lives inside VS Code,
+  and **Obsidian** (<https://help.obsidian.md/cli>) ties its CLI to an
+  installed desktop application. Neither runs headless in CI or on a
+  restricted host, so neither can be the search an eval or a nightly
+  dream calls. They stay fine ways for a human to read the same files,
+  which plain markdown already allows.
+- **sqlite-utils** (<https://github.com/simonw/sqlite-utils>) can
+  configure FTS against a table, but the standard library's `sqlite3`
+  module already speaks FTS5 directly, and a dependency to save three
+  SQL statements is debt in the other direction. Most Python builds
+  include FTS5; where one doesn't, the tool probes and refuses clearly,
+  naming ripgrep.
+
+So the build case is narrow, and it's worth saying plainly what it
+isn't. We aren't writing a search engine, a wiki, a renderer or a sync
+layer. FTS5 ranks, git stores and reviews, markdown is the truth, and
+the disposable index lives outside git. What we own is one
+standard-library Python file: splitting markdown into the three units,
+reading dates and status the way this repository writes them, computing
+the window from citations and links, and printing stable rows. That
+file is repository infrastructure beside `scripts/workstream_check.py`,
+not an installable tool, because it only knows how to read this
+repository; it carries no version of its own.
+
+The debt has deletion triggers, written down so a later reader can act
+on them. If the eval shows semantic misses, adopt QMD for retrieval and
+keep only the window collector. If the corpus grows an order of
+magnitude and FTS5 rebuilds start hurting, Tantivy earns a second look.
+If a human-facing wiki is wanted, Quartz or Gollum renders the same
+files and nothing here changes. And if the window rules simplify to
+"everything recent", zk plus a filter may well be less code than ours.
+
 ## Design
 
 1. **Wiki layer.** `ai_docs/wiki/`, one page per topic, schema in
@@ -55,9 +164,10 @@ git review is a feature.
    filename, else the last commit touching the file; `--since` reads that
    same date. FTS5 is build-dependent, so the tool probes it and refuses
    clearly, naming ripgrep. The index is derived and disposable; markdown
-   is the truth. zk is the best
-   off-the-shelf alternative if writing a few hundred lines is refused, at
-   note rather than paragraph granularity.
+   is the truth. The existing-software section above supersedes this
+   plan's first guess that zk was the best off-the-shelf alternative:
+   QMD is closer, and the measured trigger for adopting it is stated
+   there.
 3. **Sliding window as a view, not a move.** Keep the explicit archived
    partition. `wiki/INDEX.md` and the search default scope are the window:
    only the bounded rules: wiki pages updated or linked within 90 days,
