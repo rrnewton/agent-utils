@@ -1,0 +1,82 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-8e18c180c2ca255a86c8121308ad692b2af3268657507c6d558c9ea1f46c4494",
+  "op_id": "op-cdrill-finish",
+  "op_fingerprint": "6d2734edd9135654675be715916cebf8554892c3128b7020f579b9ad9af9e77a",
+  "assignment_id": "suite10-cycledrill",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 292,
+  "causal_predecessors": [
+    "evt-b6387175ceb0ce1d24e1bf7224342e3c9c30bec9397f11a4bfc7bd3f19dbb60a"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cdrill-worker",
+    "agent_generation_digest": "sha256:cdrill-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T17:48:46.845329691Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "cycle-drill"
+        ],
+        "handoff_ref": ".minibeads/assignments/scratch/cdrill-scratch/handoff-cycledrill.md",
+        "validation_refs": [
+          "python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb (13 passed, 0 skipped, 0 findings)",
+          "run_component_tests.py --component repository-infrastructure -- -q -k suite10_drills, SUITE10_MB_BIN set (7 passed)",
+          "python3 -m mypy --strict --disallow-any-explicit --disallow-any-decorated . (1176 files, clean)",
+          "python3 scripts/validate.py --base HEAD --list; common/bin/dagrun list --dag validation.dag.yaml"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "cycle hold drill added; receipts 12 to 13; light validation steps run, build-mb and issue-parse not run; uncommitted"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "2 paths inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb (13 passed, 0 skipped, 0 findings), run_component_tests.py --component repository-infrastructure -- -q -k suite10_drills, SUITE10_MB_BIN set (7 passed), python3 -m mypy --strict --disallow-any-explicit --disallow-any-decorated . (1176 files, clean), python3 scripts/validate.py --base HEAD --list; common/bin/dagrun list --dag validation.dag.yaml"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb (13 passed, 0 skipped, 0 findings), run_component_tests.py --component repository-infrastructure -- -q -k suite10_drills, SUITE10_MB_BIN set (7 passed), python3 -m mypy --strict --disallow-any-explicit --disallow-any-decorated . (1176 files, clean), python3 scripts/validate.py --base HEAD --list; common/bin/dagrun list --dag validation.dag.yaml"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: python3 scripts/suite10_drills.py --mb ext/minibeads/target/debug/mb (13 passed, 0 skipped, 0 findings), run_component_tests.py --component repository-infrastructure -- -q -k suite10_drills, SUITE10_MB_BIN set (7 passed), python3 -m mypy --strict --disallow-any-explicit --disallow-any-decorated . (1176 files, clean), python3 scripts/validate.py --base HEAD --list; common/bin/dagrun list --dag validation.dag.yaml"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "d4fb972d09b86106b06d6980c2cda99f653a3c370a8a60349837611642c8f21a"
+}

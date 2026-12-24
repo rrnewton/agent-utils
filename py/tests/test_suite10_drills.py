@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -23,16 +24,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def test_drills_name_every_receipt() -> None:
     text = (REPO_ROOT / "scripts/suite10_drills.py").read_text()
     for name in ("expired holder", "torn event", "outbox replay",
-                 "merge conflict", "rollback", "moved store",
+                 "merge conflict", "rollback", "cycle hold", "moved store",
                  "amend widens", "amend narrows"):
         assert name in text
 
 
-def _drills():
+def _drills() -> ModuleType:
     """The drill script as a module, so the test asks the same probes the
     drills ask about what this host can run."""
     spec = importlib.util.spec_from_file_location(
         "suite10_drills", REPO_ROOT / "scripts/suite10_drills.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -54,7 +56,7 @@ def test_every_drill_that_prints_a_receipt_is_run() -> None:
     """The receipt total counts `self.receipt(` calls, so a drill that is
     written but left out of `run_all` would still be counted. Hold the two to
     each other: the methods that print a receipt are exactly the ones
-    `run_all` calls, and the amend drills are among them."""
+    `run_all` calls, and the amend and cycle drills are among them."""
     tree = ast.parse((REPO_ROOT / "scripts/suite10_drills.py").read_text())
     drill = next(node for node in tree.body
                  if isinstance(node, ast.ClassDef) and node.name == "Drill")
@@ -76,7 +78,7 @@ def test_every_drill_that_prints_a_receipt_is_run() -> None:
 
     printing = {name for name, function in methods.items()
                 if "receipt" in self_calls(function)}
-    assert {"amend_widens", "amend_narrows"} <= printing
+    assert {"amend_widens", "amend_narrows", "cycle_hold"} <= printing
     run = self_refs(methods["run_all"]) & set(methods)
     assert printing <= run, sorted(printing - run)
 
@@ -105,6 +107,38 @@ def test_a_host_without_strace_skips_by_name_and_says_so(
     assert drill.passed == 0
 
 
+def test_pull_merges_a_journal_the_way_git_does(tmp_path: Path) -> None:
+    """The cycle drill's merge: a file only one side has crosses over, files
+    both have must agree, and a difference is a conflict, not a winner."""
+    drills = _drills()
+    drill = drills.Drill(Path("/no/such/mb"), tmp_path)
+
+    def store(name: str, files: dict[str, str]) -> Path:
+        root = tmp_path / name / ".minibeads"
+        for rel, body in files.items():
+            path = root / "assignments" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body)
+        return root
+
+    ours = store("ours", {"records/x/events/e1.json": "one",
+                          "claims/x.json": "claim"})
+    theirs = store("theirs", {"records/x/events/e1.json": "one",
+                              "records/y/events/e2.json": "two"})
+    drill.pull(theirs, ours)
+    assert (ours / "assignments/records/y/events/e2.json").read_text() == "two"
+    assert not (theirs / "assignments/claims/x.json").exists(), \
+        "pull moved a file the wrong way"
+    drill.pull(ours, theirs)
+    assert drill.journal(ours) == drill.journal(theirs)
+    assert set(drill.journal(ours)) == {"records/x/events/e1.json",
+                                        "records/y/events/e2.json",
+                                        "claims/x.json"}
+    (theirs / "assignments/records/x/events/e1.json").write_text("other")
+    with pytest.raises(AssertionError, match="differs between the stores"):
+        drill.pull(theirs, ours)
+
+
 @pytest.mark.skipif(not os.environ.get("SUITE10_MB_BIN"),
                     reason="SUITE10_MB_BIN doesn't name a built mb")
 def test_drills_live(tmp_path: Path) -> None:
@@ -123,9 +157,10 @@ def test_drills_live(tmp_path: Path) -> None:
     # count that assumed every tool: passes plus skips is every receipt.
     assert sorted(skipped) == sorted(drills.host_skips()), proc.stdout
     assert len(passed) + len(skipped) == drills.RECEIPTS, proc.stdout
-    # Neither amend drill needs a tool the host might lack, so both pass
+    # None of these drills needs a tool the host might lack, so each passes
     # everywhere instead of being skipped by name.
-    for name in ("amend widens the bound", "amend narrows the bound"):
+    for name in ("amend widens the bound", "amend narrows the bound",
+                 "cycle hold"):
         assert any(line.startswith(f"{name}: PASS — ") for line in passed), \
             proc.stdout
     assert lines[-1].startswith(f"drills: {len(passed)} passed, "
