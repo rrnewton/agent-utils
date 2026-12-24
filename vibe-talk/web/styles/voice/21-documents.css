@@ -976,13 +976,60 @@
   :root[data-pane="docs"][data-docs="list"] #audio-source {
     display: none;
   }
+  /* `#3417 docs-channel-filter`: the channel selector keeps its Channel
+     box over Documents, and the row only has that room with Fetch out of
+     it. Downloaded plus Starred cost exactly what Channel's thread icon
+     plus Discuss cost, gaps included, so the selector lands at the same
+     left edge and width in both views at every phone width — which a
+     shrunken selector could never say, since it needs another 51px at
+     375 just to reach its floor while Fetch stands in the row. Fetch
+     takes the filter row's right end instead, still visible and one tap
+     away; the chips reserve its width and keep scrolling under it.
+     With the bar in the header that row is still the dock's bottom row,
+     so Fetch stands there too rather than floating over the list. */
+  /* The reserve is the row's own padding, not the chips': inside the
+     scroller it would only help once the chips scrolled, and Fetch
+     would cover the last chip until they did. */
+  :root[data-pane="docs"][data-docs="list"] #docs-filter-bar {
+    padding-right: 4.75rem;
+  }
+  :root[data-pane="docs"][data-docs="list"] #control-bar[data-placement="bottom"] #docs-fetch {
+    position: absolute;
+    right: 8px;
+    bottom: calc(100% + 0.125rem);
+    z-index: var(--z-strip);
+  }
+  :root[data-pane="docs"][data-docs="list"] #control-bar[data-placement="top"] #docs-fetch {
+    position: fixed;
+    right: 8px;
+    bottom: 0.125rem;
+    z-index: var(--z-strip);
+  }
+  /* Fetch's menu and its since prompt open above the row Fetch now
+     stands in, in either placement, or they'd cover the button that
+     opened them. */
+  :root[data-pane="docs"][data-docs="list"] #control-bar[data-placement="bottom"] .docs-menu,
+  :root[data-pane="docs"][data-docs="list"] #control-bar[data-placement="bottom"] .docs-since {
+    bottom: calc(100% + 3rem);
+  }
+  :root[data-pane="docs"][data-docs="list"] #control-bar[data-placement="top"] .docs-menu,
+  :root[data-pane="docs"][data-docs="list"] #control-bar[data-placement="top"] .docs-since {
+    position: fixed;
+    top: auto;
+    bottom: 3rem;
+    right: 8px;
+  }
 }
 
 /* The pair's view is decided by the control bar (Documents), but the
    reader is a Documents view with no list to filter: while a document
    is open the pair stands down, as Fetch does. */
 :root[data-pane="docs"][data-docs="reader"] #docs-starred-toggle,
-:root[data-pane="docs"][data-docs="reader"] #docs-downloaded-toggle {
+:root[data-pane="docs"][data-docs="reader"] #docs-downloaded-toggle,
+/* The channel selector scopes that same list (`#3417`), so it stands
+   down with them: a document being read doesn't change because a
+   filter behind it did, and Back draws the list under its scope. */
+:root[data-pane="docs"][data-docs="reader"] #discord-channel {
   display: none;
 }
 

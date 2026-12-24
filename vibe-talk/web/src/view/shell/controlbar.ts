@@ -40,8 +40,8 @@ export interface ControlBar {
  * beside it, which is the whole of `#83 channel-selector-in-bar`. The rule is therefore per member
  * and it follows WHERE THE MEMBER'S EFFECT LANDS:
  *
- *   * the channel picker names what the channel view is reading, and on the call view it names a
- *     channel you are not looking at;
+ *   * the channel picker names what the channel view is reading and which channel's documents
+ *     Documents shows (`#3417`), and on the call view it names a channel you are not looking at;
  *   * Sumry and Blockers go out through `sendUserMessage`, which draws the line into the
  *     TRANSCRIPT and needs a live call. Offering them over the channel means tapping a button
  *     whose whole result appears on a screen you are not on. Writing INTO the channel is a
@@ -56,7 +56,10 @@ export const PACK_VIEWS: Record<string, string[]> = {
   // `#1355 phone-bar-discuss-slot`: #audio-source lives in the hidable reader row on the
   // channel; over Documents it is a pack member again, where this entry prices it.
   "audio-source": ["docs"],
-  "discord-channel": ["discord"],
+  // `#3417 docs-channel-filter`: one selector, in this place in both
+  // views. Over Documents it scopes the list, All channels included;
+  // the voice call isn't scoped by it, so it stays off that view.
+  "discord-channel": ["discord", "docs"],
   // `gchat-thread-selector`. Main, All, or one thread of the channel picked beside it.
   "thread-select": ["discord"],
   // `#229 desktop-two-column`. One column or two, on the channel. Drawn only on a desk wide enough

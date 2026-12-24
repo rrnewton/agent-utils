@@ -37,6 +37,7 @@ const READER = await load("src/view/documents/reader.ts");
 const VIEW = await load("src/view/documents/index.ts");
 const SEARCH = await load("src/view/documents/search.ts");
 const VIEWSTATE = await load("src/view/documents/viewstate.ts");
+const CHANNELSCOPE = await load("src/view/documents/channelscope.ts");
 
 function requireModule(loaded, entry) {
   assert.ok(loaded.mod, `${entry} did not load: ${loaded.error ? loaded.error.message : "unknown error"}`);
@@ -4450,4 +4451,180 @@ test("`#3206`: a superseded documents refresh paints nothing when it lands late"
     assert.deepEqual(cards().map((kid) => kid.getAttribute("data-key")), ["fresh"],
       "the older refresh painted over the newer");
   });
+});
+
+// ---- the channel scope (`#3417 docs-channel-filter`) --------------------------------------------
+
+const scopedRow = (key, ms, channel) => ({
+  ...docRow(key, ms),
+  mentions: channel === null ? [] : [{ channel_id: channel, message_id: `${ms}`, posted_ms: ms }],
+});
+
+test("`#3417`: every list read carries the channel scope, and a new channel starts from its newest page", async () => {
+  const lead = [scopedRow("l1", 100, "lead"), scopedRow("l2", 200, "lead"), scopedRow("l3", 300, "lead")];
+  const build = [scopedRow("b1", 150, "build"), scopedRow("b2", 250, "build")];
+  // A two-row page per scope, so paging and the held window are both real.
+  const serve = (path) => {
+    const pool = path.includes("channel=lead") ? lead : path.includes("channel=build") ? build : [];
+    const before = /before_ms=(\d+)/.exec(path);
+    const held = before ? pool.filter((row) => row.last_mentioned_ms < Number(before[1])) : pool;
+    return { documents: held.slice(-2), total: pool.length };
+  };
+  await withList(serve, async ({ list, scroller, paths, fire, keys }) => {
+    assert.equal(list.setChannelFilter("lead"), true);
+    assert.equal(list.setChannelFilter("lead"), false, "the same scope counted as a change");
+    await list.refresh();
+    assert.deepEqual(keys(), ["l2", "l3"]);
+    scroller.scrollTop = 100;
+    fire(scroller, "scroll");
+    await flush([]);
+    assert.deepEqual(keys(), ["l1", "l2", "l3"], "the older page did not land");
+    assert.ok(paths.every((path) => path.includes("channel=lead")),
+      `a read left the scope behind: ${paths.join(", ")}`);
+    // The held window is the lead channel's. A refresh for build must not
+    // merge it in, however far the lead list had paged.
+    paths.length = 0;
+    list.setChannelFilter("build");
+    await list.refresh();
+    assert.deepEqual(keys(), ["b1", "b2"], "the old channel's window merged into the new scope");
+    assert.ok(paths.every((path) => path.includes("channel=build")), paths.join(", "));
+    // A channel with nothing in it says so, rather than claiming the
+    // server holds no documents at all.
+    list.setChannelFilter("quiet");
+    await list.refresh();
+    assert.deepEqual(keys(), []);
+  });
+});
+
+test("`#3417`: a page still in flight for the old channel paints nothing into the new one", async () => {
+  let open = () => {};
+  const opened = new Promise((resolve) => { open = resolve; });
+  const answer = (path) => {
+    if (path.includes("before_ms=")) return opened.then(() => ({ documents: [scopedRow("l1", 100, "lead")], total: 3 }));
+    if (path.includes("channel=build")) return { documents: [scopedRow("b1", 150, "build")], total: 1 };
+    return { documents: [scopedRow("l2", 200, "lead"), scopedRow("l3", 300, "lead")], total: 3 };
+  };
+  await withList(answer, async ({ list, scroller, fire, keys }) => {
+    list.setChannelFilter("lead");
+    await list.refresh();
+    scroller.scrollTop = 100;
+    fire(scroller, "scroll");
+    await flush([]);
+    // The older lead page is in flight; the reader changes channel first.
+    list.setChannelFilter("build");
+    await list.refresh();
+    assert.deepEqual(keys(), ["b1"]);
+    open();
+    await flush([]);
+    await flush([]);
+    assert.deepEqual(keys(), ["b1"], "the late lead page painted into the build list");
+  });
+});
+
+test("`#3417`: full-text search takes the scope, and a change drops the old hits and searches again", async () => {
+  const { createDocumentsSearch } = requireModule(SEARCH, "src/view/documents/search.ts");
+  const toggle = fakeElement("button");
+  const bar = fakeElement("div"); bar.hidden = true;
+  const field = fakeElement("input"); field.value = "quokka";
+  const fulltext = fakeElement("input"); fulltext.checked = true;
+  const go = fakeElement("button");
+  const note = fakeElement("p");
+  const results = fakeElement("ol");
+  const byId = (id) => ({ "docs-search-toggle": toggle, "docs-search-bar": bar, "docs-search-field": field, "docs-search-fulltext": fulltext, "docs-search-go": go, "docs-search-note": note, "docs-search-results": results })[id];
+  const paths = [];
+  let scope = "lead";
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag), createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }) };
+  try {
+    const search = createDocumentsSearch({
+      api: async (path) => {
+        paths.push(path);
+        const channel = path.includes("channel=build") ? "Build" : "Lead";
+        return { searched: 1, terms: ["quokka"], hits: [{ key: "doc", title: `${channel} report`, kind: "paste", fetched_ms: 5, title_match: false, snippet: "a quokka", snippet_start: 2 }] };
+      },
+      byId,
+      onOpen: () => {},
+      channelFilter: () => scope,
+    });
+    dispatchClick(toggle);
+    dispatchClick(go);
+    await flush([]);
+    assert.ok(paths[0].includes("&channel=lead"), `the search left the scope behind: ${paths[0]}`);
+    assert.ok(results.textContent.includes("Lead report"));
+    scope = "build";
+    search.scopeChanged();
+    assert.ok(!results.textContent.includes("Lead report"), "the old channel's hits stood");
+    await flush([]);
+    assert.ok(paths[1].includes("&channel=build"), `words standing in the field did not search the new channel: ${paths.join(", ")}`);
+    assert.ok(results.textContent.includes("Build report"));
+    // All searches every channel, which is the absence of the parameter.
+    scope = null;
+    search.scopeChanged();
+    await flush([]);
+    assert.ok(!paths[2].includes("channel="), paths[2]);
+    search.unmount();
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
+test("`#3417`: the scope is All first, a channel switch adopts, and a vanished channel falls back", () => {
+  const { createDocumentsChannelScope, DOCS_CHANNEL_KEY } =
+    requireModule(CHANNELSCOPE, "src/view/documents/channelscope.ts");
+  const option = (value, label) => { const el = fakeElement("option"); el.value = value; el.textContent = label; return el; };
+  const select = fakeElement("select");
+  select.title = "Which channel this view is reading.";
+  select.setAttribute("aria-label", "channel");
+  // Grouped by service, as the bar draws two services.
+  const group = fakeElement("optgroup");
+  group.append(option("lead", "lead team"), option("build", "build noise"));
+  select.append(group);
+  select.value = "lead";
+  const kept = new Map();
+  let reading = "lead";
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag) };
+  try {
+    const scope = createDocumentsChannelScope({
+      byId: () => select,
+      selectedChannelId: () => reading,
+      allChannels: "*",
+      storage: () => ({ getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) }),
+    });
+    // The first visit is All even from the channel, and All stands before
+    // the service groups.
+    assert.equal(scope.enter("discord"), false);
+    scope.syncPicker("docs");
+    assert.equal(scope.scope(), null);
+    assert.equal(select.children[0].value, "*", "All does not stand at the selector's head");
+    assert.equal(select.children[0].textContent, "All");
+    assert.equal(select.value, "*");
+    assert.equal(kept.get(DOCS_CHANNEL_KEY), "*");
+    // Transcripts stands in the channel pane, so a switch from it adopts
+    // that channel too; the call and a showing that names no mode don't.
+    reading = "build";
+    assert.equal(scope.enter("transcripts"), true);
+    assert.equal(scope.scope(), "build");
+    reading = "lead";
+    assert.equal(scope.enter("voice"), false);
+    assert.equal(scope.enter(undefined), false);
+    assert.equal(scope.scope(), "build", "a return that isn't a channel switch moved the scope");
+    // Giving the control back removes All and restores the channel
+    // picker's own words and channel.
+    scope.syncPicker("docs");
+    scope.syncPicker("discord");
+    assert.ok(!select.children.some((kid) => kid.value === "*"), "All stayed for the channel view");
+    assert.equal(select.title, "Which channel this view is reading.");
+    assert.equal(select.getAttribute("aria-label"), "channel");
+    assert.equal(select.value, "lead");
+    // The scoped channel leaves the picker: an invisible filter helps
+    // nobody, so the scope falls back and says it changed.
+    group.children = group.children.filter((kid) => kid.value !== "build");
+    group.childNodes = [...group.children];
+    assert.equal(scope.syncPicker("docs"), true, "the fallback didn't report a change");
+    assert.equal(scope.scope(), null);
+    assert.equal(select.value, "*");
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
+  }
 });

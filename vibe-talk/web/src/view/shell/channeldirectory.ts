@@ -40,6 +40,8 @@ export interface ChannelDirectoryViewDependencies {
   saveCacheChannels(): void;
   learnProviderAccounts(providers: ProviderDescription[]): void;
   boxes(): ChannelBoxes;
+  /** The bar's picker was rebuilt (`#3417`): Documents points it back at its scope where it's up. */
+  pickerFilled?(): void;
 }
 
 /** A channel as anything the server calls one may be handed to `channelName`. */
@@ -304,6 +306,7 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
     // first: through its owner, whose picker then shows it.
     deps.selectionOwner().selectChannel(String(showing));
     rememberActiveChannel();
+    deps.pickerFilled?.();
   }
 
   /** Take the server's whole answer about the list: both pickers, the hidden list, the cache. */

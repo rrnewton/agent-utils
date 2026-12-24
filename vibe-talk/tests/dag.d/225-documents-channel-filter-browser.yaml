@@ -1,0 +1,19 @@
+steps:
+  # `#3417 docs-channel-filter` against the real server binary: two channels
+  # seeded through the fake upstream, so the scoped lists, the selector's box
+  # and Fetch's place are all measured on documents the server really holds.
+  - group: check
+    job: documents-channel-filter-browser
+    desc: Documents keeps the bar's one channel selector in the pack (All first, one channel scoped on the server, Channel to Documents staying in the channel, no All on the channel and no selector in Voice or the reader), its Channel box within half a pixel at 375 with Fetch at the filter row's right end and its menu above that row, a desk unchanged, at 375x667 and 1280x800 in light and dark plus the bar in the header (#3417)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/documents_channel_filter_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 720
+    cpu_timeout: 180
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 120
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824
