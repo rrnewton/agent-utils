@@ -63,7 +63,10 @@ pub struct BackstopConfig {
     pub max_presses: u32,
     /// Minimum time between two presses for one prompt.
     pub press_spacing: Duration,
-    /// How long after delivery a prompt may still be pressed.
+    /// How long after delivery an ordinary prompt may still be pressed.
+    /// A stranded one with no proof it arrived does not expire this
+    /// way, because it may still be sitting in the composer; see
+    /// [`delivered_prompts`] for the proof that keeps that narrow.
     pub expire: Duration,
     /// Normalised characters matched at each end of a long prompt.
     pub anchor: usize,
@@ -110,8 +113,11 @@ pub struct DeliveredPrompt {
     pub text: String,
     /// When it was typed, in Unix seconds.
     pub typed_at: f64,
-    /// Whether a pass left it stranded, not proved delivered: it may sit
-    /// in a composer long after newer deliveries were typed (#1905).
+    /// Whether a pass left it stranded with no proof it ever arrived:
+    /// it may sit in a composer long after newer deliveries were typed
+    /// (#1905), so neither the lookback nor the newest-candidates cap
+    /// retires it. A confirmed or already-recovered record isn't
+    /// stranded in this sense, however its flags read (#3441).
     pub stranded: bool,
 }
 
@@ -150,13 +156,23 @@ pub(crate) fn stranded_marked(document: &serde_json::Map<String, Value>) -> bool
 }
 
 /// The prompts agentctl typed for the agent whose queue is at `queue`,
-/// newest first, timed within `lookback` of `now` (Unix seconds). Typed
+/// newest first. An ordinary prompt counts only within `lookback` of
+/// `now` (Unix seconds); a stranded one with no proof it arrived stays
+/// a candidate however old its stranding is (#3441
+/// backstop-animated-panel), because nothing about the lookback passing
+/// takes it out of the composer it may still sit in. The proof matters:
+/// a confirmed delivery keeps its `possibly_submitted` flag after
+/// transcript proof lands, so the flag alone would make nearly every
+/// proved prompt on a busy lane a permanent candidate, echoes included.
+/// A numeric `confirmed_at` or a `draft_recovered_at` therefore keeps
+/// the ordinary lookback and cap. Typed
 /// lanes are `processed/` and `failed/`; a pending prompt a pass left
 /// stranded was typed too and may be drawn late. The sender named in a
 /// prompt's header never filters this set: the recipient's queue is the
 /// attribution (#1905). A prompt timed by its stranding (see
-/// [`stranded_marked`]) counts from that later moment and is never
-/// evicted by the newest-candidates cap below; every other prompt is
+/// [`stranded_marked`]) counts from that later moment, and an
+/// unconfirmed one is never evicted by the newest-candidates cap
+/// below; every other prompt is
 /// timed by when it was typed (`inflight_at`) and the cap keeps the
 /// match set recent on a busy lane. A prompt quarantined as typed into
 /// the wrong program never counts, and neither does one whose pane
@@ -187,7 +203,15 @@ pub fn delivered_prompts(queue: &Path, now: f64, lookback: Duration) -> Vec<Deli
                 // may submit, as in `stale_draft`.
                 continue;
             }
-            let stranded = pending || stranded_marked(&document);
+            let marked = pending || stranded_marked(&document);
+            let stranded = marked
+                && document
+                    .get("confirmed_at")
+                    .and_then(Value::as_f64)
+                    .is_none()
+                && document
+                    .get("draft_recovered_at")
+                    .is_none_or(Value::is_null);
             let stranded_at = document.get("stranded_at").and_then(Value::as_f64);
             if pending && stranded_at.is_none() {
                 continue;
@@ -198,12 +222,21 @@ pub fn delivered_prompts(queue: &Path, now: f64, lookback: Duration) -> Vec<Deli
                 document.get("inflight_at").and_then(Value::as_f64),
                 stranded_at,
             ) {
-                (Some(typed), Some(left)) if stranded => Some(typed.max(left)),
+                (Some(typed), Some(left)) if marked => Some(typed.max(left)),
                 (Some(typed), _) => Some(typed),
                 (None, Some(left)) => Some(left),
                 (None, None) => None,
             };
-            let Some(typed_at) = typed_at.filter(|at| *at >= oldest && *at <= now + 1.0) else {
+            // An unconfirmed stranded prompt does not stop sitting in
+            // the composer when the ordinary lookback passes. What may
+            // press it still depends on the caller: the watcher adds
+            // static polls and busy and approval guards to the exact
+            // tail and position, while the delivery path's region
+            // recovery has the position and blocked guards only, on a
+            // screen no composer reader recognises.
+            let Some(typed_at) =
+                typed_at.filter(|at| (stranded || *at >= oldest) && *at <= now + 1.0)
+            else {
                 continue;
             };
             let Some(id) = document.get("id").and_then(Value::as_str) else {
@@ -238,6 +271,37 @@ pub fn delivered_prompts(queue: &Path, now: f64, lookback: Duration) -> Vec<Deli
         unmarked <= 20
     });
     found
+}
+
+/// One queue record's typed text by ID, whatever phase holds it and
+/// however old it is. The watcher needs the specific prompt it pressed
+/// to judge whether that prompt left the screen (#3441); the candidate
+/// set can't answer, since an ordinary record can expire or fall past
+/// the cap between the press and the next pass.
+pub(crate) fn prompt_text(queue: &Path, id: &str) -> Option<String> {
+    for phase in ["processed", "failed", "inbox", "inbox.v2"] {
+        let Ok(entries) = std::fs::read_dir(queue.join(phase)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let Ok(Value::Object(document)) = crate::agent::read_private_json(&path) else {
+                continue;
+            };
+            if document.get("id").and_then(Value::as_str) != Some(id) {
+                continue;
+            }
+            return ["typed_as", "text"]
+                .iter()
+                .filter_map(|field| document.get(*field).and_then(Value::as_str))
+                .find(|text| framed(text))
+                .map(str::to_owned);
+        }
+    }
+    None
 }
 
 /// Box-drawing characters a TUI frames its composer with: decoration, never
@@ -432,7 +496,10 @@ pub fn region_text(screen: &str, config: &BackstopConfig) -> Option<String> {
 
 /// A fingerprint of the screen's lower region that changes only when its
 /// text does: normalised like a match, with digit runs collapsed to one
-/// digit (a timer or clock ticking) and spinner glyphs removed, so a stuck
+/// digit (a timer or clock ticking) and spinner glyphs removed — Muse's
+/// terminals panel animates its monitor rows through ◆/◇/◈ below the
+/// editor, and counting that as output reset the poll run on every pass
+/// while a tail-only paste sat above it — so a stuck
 /// paste behind a ticking clock still counts as a static screen while any
 /// real output resets the count.
 pub fn static_fingerprint(screen: &str, config: &BackstopConfig) -> u64 {
@@ -442,7 +509,7 @@ pub fn static_fingerprint(screen: &str, config: &BackstopConfig) -> u64 {
         let mut previous_digit = false;
         for value in row.chars() {
             if ('\u{2800}'..='\u{28ff}').contains(&value)
-                || matches!(value, '◐' | '◑' | '◒' | '◓' | '◔' | '◕')
+                || matches!(value, '◐' | '◑' | '◒' | '◓' | '◔' | '◕' | '◆' | '◇' | '◈')
             {
                 continue;
             }
@@ -607,6 +674,42 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_only_paste_above_an_animated_monitor_panel_stays_static() {
+        // Live shape, 2026-12-24: a tall Muse paste scrolled its marker
+        // and head out of the editor, while the terminals panel below the
+        // bottom rule kept animating old monitors. The match held on every
+        // watcher pass, but the animated markers reset the static count,
+        // so Enter was never due.
+        let panel = |a: &str, b: &str, secs: u32| {
+            format!(
+                "◆ earlier work\n── ctrl+o to expand ────\n{}\n\n{}\nmain\n├ {a} Watch farm  watching 78h 33m {secs}s\n├ {b} Leap verdicts  watching 57h 47m {secs}s\n└ +3\n  model · xhigh · ~/work/slot · Launch overrides\n",
+                tail_only_screen(LONG_PROMPT, 80, 5)
+                    .lines()
+                    .skip(2)
+                    .take_while(|row| !row.chars().all(|c| c == '─'))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                "─".repeat(80)
+            )
+        };
+        let stuck = panel("◆", "◈", 42);
+        let later = panel("◇", "◆", 45);
+        assert!(
+            match_region(LONG_PROMPT, &stuck, &config()).is_some(),
+            "{stuck}"
+        );
+        assert_eq!(
+            static_fingerprint(&stuck, &config()),
+            static_fingerprint(&later, &config())
+        );
+        let changed = stuck.replace("earlier work", "new output arrived");
+        assert_ne!(
+            static_fingerprint(&stuck, &config()),
+            static_fingerprint(&changed, &config())
+        );
+    }
+
+    #[test]
     fn delivered_prompts_reads_only_framed_typed_records() {
         use std::os::unix::fs::DirBuilderExt;
         let queue = std::env::temp_dir().join(format!("agentctl-backstop-{}", std::process::id()));
@@ -685,6 +788,24 @@ mod tests {
                                "possibly_submitted": true,
                                "delivery_error": "late_paste_lost: the paste never showed"}),
         );
+        // Confirmed work keeps its possibly-submitted flag after
+        // transcript proof (#3441), and a recovered draft was already
+        // rescued: neither earns the exemption.
+        write(
+            "processed",
+            "old-confirmed.json",
+            serde_json::json!({"id": "old-confirmed", "text": PROMPT,
+                               "inflight_at": 100.0, "stranded_at": 3_900.0,
+                               "possibly_submitted": true, "confirmed_at": 3_950.0}),
+        );
+        write(
+            "failed",
+            "old-recovered.json",
+            serde_json::json!({"id": "old-recovered", "text": PROMPT,
+                               "inflight_at": 100.0, "stranded_at": 3_900.0,
+                               "possibly_submitted": true,
+                               "draft_recovered_at": 3_950.0}),
+        );
         write(
             "processed",
             "old-delivered.json",
@@ -711,11 +832,19 @@ mod tests {
                 .is_some_and(|prompt| prompt.stranded && prompt.typed_at == 3_900.0),
             "{found:?}"
         );
-        // Once the stranding itself is outside the lookback, it goes.
+        // The stranding itself falling outside the lookback doesn't
+        // retire it (#3441): a watcher that was down, or held busy past
+        // the lookback, still finds the paste where the pass left it.
+        // Unmarked deliveries do go, however recent the cap kept them.
+        let later = delivered_prompts(&queue, 99_999.0, Duration::from_secs(3600));
+        let later_ids: Vec<&str> = later.iter().map(|prompt| prompt.id.as_str()).collect();
+        assert!(later_ids.contains(&"old-stranded"), "{later_ids:?}");
+        assert!(later_ids.contains(&"lost"), "{later_ids:?}");
         assert!(
-            delivered_prompts(&queue, 99_999.0, Duration::from_secs(3600))
+            later_ids
                 .iter()
-                .all(|prompt| prompt.id != "old-stranded")
+                .all(|id| *id == "old-stranded" || *id == "lost"),
+            "{later_ids:?}"
         );
         let _ = std::fs::remove_dir_all(&queue);
     }

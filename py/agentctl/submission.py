@@ -912,8 +912,55 @@ def _region_match(text: str, screen: str) -> bool:
         offsets.append((position, position + len(row)))
         position += len(row)
     end_row = max(index for index, (start, _) in enumerate(offsets) if start < end)
-    last_content = max(index for index, row in enumerate(rows) if row.strip())
-    return last_content - end_row <= _REGION_TAIL_ROWS
+    # Chrome below the composer's bottom rule (Muse's terminals panel,
+    # then its footer) is not content after a stuck paste, as in Rust's
+    # last_content_row; counting to the footer made a tail-only paste
+    # above a monitor panel miss by several rows.
+    last = len(rows)
+    while last > 0 and not rows[last - 1].strip():
+        last -= 1
+    if last == 0:
+        return False
+    last_content = last - 1
+    for index in range(last - 1, -1, -1):
+        row = rows[index]
+        if index + 1 < last and (
+            not row
+            or all(_is_box_drawing(ch) or ch in "-=_" for ch in row)
+        ):
+            above = index
+            while above > 0 and not rows[above - 1].strip():
+                above -= 1
+            if above == 0:
+                return False
+            last_content = above - 1
+            break
+    return end_row <= last_content and last_content - end_row <= _REGION_TAIL_ROWS
+
+
+def _region_static(screen: str) -> str:
+    """The lower region with timers and animated markers neutralised.
+
+    Muse's terminals panel animates monitor rows through ◆/◇/◈ and ticks
+    their clocks below a stuck paste; neither is new output, and an exact
+    screen comparison would never see the paste sit still.
+    """
+    rows = []
+    for row in screen.splitlines()[-_REGION_ROWS:]:
+        stable = ""
+        previous_digit = False
+        for character in row:
+            if "\u2800" <= character <= "\u28ff" or character in "◐◑◒◓◔◕◆◇◈":
+                continue
+            if character.isascii() and character.isdigit():
+                if not previous_digit:
+                    stable += "0"
+                previous_digit = True
+            else:
+                previous_digit = False
+                stable += character
+        rows.append(stable)
+    return _normalise_region("\n".join(rows))
 
 
 def _flush_region_draft(
@@ -1333,7 +1380,7 @@ def _submit_verified_typed(
                 _State.QUESTION,
                 _State.MENU,
             )
-            if prev_region_screen == screen and not _blocked:
+            if prev_region_screen == _region_static(screen) and not _blocked:
                 receipt = _flush_region_draft(
                     terminal,
                     pane_id,
@@ -1344,7 +1391,7 @@ def _submit_verified_typed(
                 )
                 if receipt is not None:
                     return receipt
-            prev_region_screen = screen
+            prev_region_screen = _region_static(screen)
         else:
             prev_region_screen = None
         if monotonic() >= hold_deadline:

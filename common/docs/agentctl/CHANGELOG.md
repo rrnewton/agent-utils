@@ -7,6 +7,30 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.9] - 2026-12-24
+
+### Fixed
+
+- The stuck-paste backstop can see a paste sitting still above an
+  animated monitor panel (#3441 backstop-animated-panel). The static
+  fingerprint kept the ◆/◇/◈ markers a terminals panel cycles through
+  below the editor, so each animation step read as new output and reset
+  the watcher's poll run while its exact-tail match held on every pass.
+  The markers go the way of the spinners and clocks in the watcher and
+  in both editions' inline stage waits, where Rust compared the exact
+  bottom region on a grace poll slower than those clocks and Python
+  demanded byte-identical screens. A stranded candidate with no proof
+  it arrived also no longer expires with the two-hour lookback, because
+  that window passing doesn't take a paste out of a composer. Confirmed
+  work keeps its `possibly_submitted` flag, so a numeric `confirmed_at`
+  or a `draft_recovered_at` keeps the lookback and the cap instead of
+  making nearly every proved prompt on a busy lane a permanent
+  candidate, and the watcher stamps a record recovered once a prompt
+  it pressed leaves the region.
+  Python's region match stops counting the panel and footer below the
+  bottom rule as content after a paste, which had made a tail-only
+  paste above a panel miss by several rows.
+
 ## [0.50.8] - 2026-12-24
 
 ### Fixed

@@ -1577,7 +1577,7 @@ fn flush_region_prompt(
 /// [`crate::stale_draft::note_recovered`] does for a composer-matched
 /// draft: the drain then treats the prompt as delivered, never lost,
 /// and never types it again.
-fn note_region_recovered(queue: &std::path::Path, id: &str, evidence: &str) {
+pub(crate) fn note_region_recovered(queue: &std::path::Path, id: &str, evidence: &str) {
     for phase in ["processed", "failed", "inbox", "inbox.v2"] {
         let Ok(entries) = std::fs::read_dir(queue.join(phase)) else {
             continue;
@@ -2223,6 +2223,13 @@ fn submit_verified_typed(
     let stage_deadline = started.saturating_add(timeouts.stage);
     let grace_deadline = stage_deadline.saturating_add(timeouts.stage_grace);
     let mut prev_tail: Option<String> = None;
+    // The region branch keeps its own static fingerprint beside the
+    // exact tail: a terminals panel below the editor animates its
+    // monitor markers and ticks their clocks, and the grace poll is
+    // slower than a clock, so an exact tail could never repeat while
+    // the paste sat still above it (#3441 backstop-animated-panel).
+    // The composer-shaped branches keep their exact-tail rule.
+    let mut prev_region: Option<u64> = None;
     let view = loop {
         if runtime.cancelled() {
             flush_staged_on_cancel(terminal);
@@ -2253,6 +2260,7 @@ fn submit_verified_typed(
                     queued: true,
                 }));
             }
+            prev_region = None;
             // Fallback for every harness: bottom tail unchanged across
             // polls and fuzzy-matching our paste means it is sitting there.
             let tail = bottom_region(&screen);
@@ -2272,8 +2280,11 @@ fn submit_verified_typed(
             // tail shows (#1897). Once the tail is unchanged across two
             // reads it is sitting there, not mid-redraw: submit it from
             // the region instead of stranding it at the stage deadline.
-            let tail = bottom_region(&screen);
-            if prev_tail.as_deref() == Some(tail.as_str()) {
+            let tail = crate::paste_backstop::static_fingerprint(
+                &screen,
+                &crate::paste_backstop::BackstopConfig::default(),
+            );
+            if prev_region == Some(tail) {
                 if let Some(receipt) = flush_region_prompt(
                     terminal,
                     pane_id,
@@ -2286,11 +2297,14 @@ fn submit_verified_typed(
                     return Ok(Submission::Verified(receipt));
                 }
             }
-            prev_tail = Some(tail);
+            prev_region = Some(tail);
         } else if static_tail_holds(&screen, text) {
             // No composer model on this read (mid-redraw): keep waiting in
             // grace rather than stranding the paste; Enter needs a view.
+            prev_region = None;
             prev_tail = Some(bottom_region(&screen));
+        } else {
+            prev_region = None;
         }
         // No early give-up on an idle pane with a visibly empty composer:
         // a paste to an idle or done Claude Code pane can render after the
@@ -7233,6 +7247,69 @@ mod tests {
                 "width {width}: typed exactly once"
             );
         }
+    }
+
+    /// #3441: the same fresh tail-only paste, with a terminals panel
+    /// below the bottom rule animating its monitor markers and ticking
+    /// their clocks on every read. The grace poll is slower than a
+    /// clock, so an exact tail would never repeat; the static
+    /// fingerprint sees the paste sitting still and the delivery
+    /// submits it in the same call.
+    #[test]
+    fn a_fresh_tail_only_paste_above_an_animated_panel_is_submitted_not_stranded() {
+        struct AnimatedScreen {
+            inner: NarrowScreen,
+            reads: std::sync::Mutex<u32>,
+        }
+        impl PromptTerminal for AnimatedScreen {
+            fn read_screen(&self, pane_id: &str) -> Result<String> {
+                let screen = self.inner.read_screen(pane_id)?;
+                if !self.inner.pastes.lock().unwrap().is_empty()
+                    && self.inner.keys.lock().unwrap().is_empty()
+                {
+                    let mut reads = self.reads.lock().unwrap();
+                    *reads += 1;
+                    let markers = ["◆", "◇", "◈"];
+                    let marker = markers[(*reads as usize) % markers.len()];
+                    return Ok(screen.replace(
+                        "  model · context left\n",
+                        &format!(
+                            "main\n├ {marker} Watch farm  watching 78h 33m {}s\n└ +3\n  model · context left\n",
+                            40 + *reads
+                        ),
+                    ));
+                }
+                Ok(screen)
+            }
+            fn send_text(&self, pane_id: &str, text: &str) -> Result<()> {
+                self.inner.send_text(pane_id, text)
+            }
+            fn send_keys(&self, pane_id: &str, keys: &str) -> Result<()> {
+                self.inner.send_keys(pane_id, keys)
+            }
+        }
+        let text = narrow_prompt();
+        let screen = AnimatedScreen {
+            inner: NarrowScreen::new(&text, 80),
+            reads: std::sync::Mutex::new(0),
+        };
+        let clock = Clock::default();
+        let outcome = submit_verified(
+            &screen,
+            "w1:p1",
+            "claude",
+            &text,
+            in_lock_timeouts(),
+            &clock,
+        )
+        .unwrap();
+        let receipt = match outcome {
+            Submission::Verified(receipt) => receipt,
+            other => panic!("expected Verified, got {other:?}"),
+        };
+        assert!(receipt.evidence.contains("tail"), "{}", receipt.evidence);
+        assert_eq!(*screen.inner.keys.lock().unwrap(), ["Enter"]);
+        assert_eq!(screen.inner.pastes.lock().unwrap().len(), 1);
     }
 
     /// #1683 (the incident's shape): one sender's paste is stranded where

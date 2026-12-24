@@ -2253,3 +2253,28 @@ def test_dangerous_permission_answer_requires_confirm_dangerous() -> None:
                verify=lambda p: None,
                sleep=hook_terminal.sleep, monotonic=lambda: hook_terminal.seconds)
     assert not hook_terminal.keys
+
+
+def test_tail_only_paste_above_animated_monitor_panel() -> None:
+    # Live shape, 2026-12-24: Muse's editor kept only a tall paste's tail
+    # (no marker or head), with its terminals panel and footer below the
+    # bottom rule. Panel chrome isn't content after the paste, and its
+    # animated markers and ticking clocks aren't new output.
+    from agentctl.submission import _region_match, _region_static
+
+    tail = _tail_only_screen(_NARROW_TEXT, 80, 5).splitlines()
+    body = tail[: next(i for i, r in enumerate(tail) if set(r) == {"─"})]
+
+    def screen(a: str, b: str, secs: int) -> str:
+        return "\n".join(body) + "\n\n" + "─" * 80 + (
+            f"\nmain\n├ {a} Watch farm  watching 78h 33m {secs}s"
+            f"\n├ {b} Leap verdicts  watching 57h 47m {secs}s\n└ +3"
+            "\n  model · xhigh · ~/work/slot · Launch overrides\n"
+        )
+
+    stuck, later = screen("◆", "◈", 42), screen("◇", "◆", 45)
+    assert _region_match(_NARROW_TEXT, stuck)
+    assert _region_static(stuck) == _region_static(later)
+    assert _region_static(stuck) != _region_static(
+        stuck.replace("earlier output", "new output arrived")
+    )

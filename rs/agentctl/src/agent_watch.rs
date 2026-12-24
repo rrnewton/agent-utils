@@ -9283,13 +9283,54 @@ fn sweep_paste_backstop(
             continue;
         };
         let candidates = delivered_prompts(&queue, now, config.expire);
+        // A blank screen is a mid-redraw read, not evidence either way:
+        // it mustn't retire a pressed prompt whose paste may still be
+        // sitting there, any more than it can match a new one (#3441).
+        if screen.trim().is_empty() {
+            if let Some(entry) = state.general_backstop.get(&agent) {
+                rows.push(json!({"agent": agent, "id": entry.prompt_id,
+                                 "backstop": "held-blank"}));
+            }
+            continue;
+        }
+        // Dispose of a pressed entry on its own evidence before
+        // accepting whatever matches now (#3441). Candidates come back
+        // newest first, so the prompts queued behind a rescue drain
+        // onto the screen at once, and a newer match would otherwise
+        // replace the old entry without its recovery stamp — leaving
+        // an unconfirmed record a permanent candidate after its own
+        // rescue. One that left without a press proved nothing, and
+        // the ordinary consumed path below still clears it.
+        if let Some(entry) = state.general_backstop.get(&agent).cloned() {
+            if entry.presses > 0
+                && crate::paste_backstop::prompt_text(&queue, &entry.prompt_id)
+                    .is_some_and(|old| match_region(&old, &screen, &config).is_none())
+            {
+                state.general_backstop.remove(&agent);
+                let recovered = !options.check_only;
+                if recovered {
+                    crate::submission::note_region_recovered(
+                        &queue,
+                        &entry.prompt_id,
+                        &format!(
+                            "the watcher backstop pressed Enter {} time(s) on this \
+                             stuck prompt, matched in the pane's lower region, and \
+                             then saw it leave the region",
+                            entry.presses
+                        ),
+                    );
+                }
+                rows.push(json!({"agent": agent, "id": entry.prompt_id,
+                                 "backstop": "consumed", "recovered": recovered}));
+            }
+        }
         let matched = candidates.iter().find_map(|prompt| {
             match_region(&prompt.text, &screen, &config).map(|found| (prompt, found))
         });
         let Some((prompt, _found)) = matched else {
             if let Some(entry) = state.general_backstop.remove(&agent) {
                 rows.push(json!({"agent": agent, "id": entry.prompt_id,
-                                 "backstop": "consumed"}));
+                                 "backstop": "consumed", "recovered": false}));
             }
             continue;
         };
@@ -17868,10 +17909,82 @@ mod tests {
             let screens = vec![("worker".to_owned(), cleared, harness.to_owned())];
             let rows = run_backstop(&mut probe, &mut notifier, &mut state, screens, &[1_300.0]);
             assert_eq!(rows[0]["backstop"], "consumed", "{harness}: {rows:?}");
+            assert_eq!(rows[0]["recovered"], true, "{harness}: {rows:?}");
             assert_eq!(notifier.presses.len(), 1, "{harness}");
             assert!(state.general_backstop.is_empty(), "{harness}");
+            // The rescue stamps its own record (#3441), so an
+            // unconfirmed stranded prompt doesn't stay a candidate
+            // after the backstop itself submitted it.
+            let record =
+                crate::agent::read_private_json(&queue.join("processed/lane.json")).unwrap();
+            assert!(
+                record["draft_recovered_at"].is_number(),
+                "{harness}: {record}"
+            );
             let _ = std::fs::remove_dir_all(&queue);
         }
+    }
+
+    #[test]
+    fn a_rescue_is_stamped_before_a_newer_prompt_takes_the_screen() {
+        // #3441, the live shape: prompts wait behind the stuck one, so
+        // the pass after the press shows a newer prompt matching the
+        // bottom instead of an empty screen. The old entry is disposed
+        // of on its own evidence first, or the new match would replace
+        // it and the rescued record would never earn its stamp. A blank
+        // mid-redraw screen in between isn't that evidence.
+        let queue = sweep_queue("backstop-two", 1_000.0);
+        let newer = "[from lane-b via agentctl · reply: agentctl send lane-b]\nthe queue behind the rescue drains at once\nand this newer prompt takes the bottom rows\nwith its own unrelated ending here.";
+        crate::agent::atomic_json(
+            &queue.join("processed/newer.json"),
+            &json!({"id": "newer", "text": newer, "delivery_state": "processed",
+                    "inflight_at": 1_100.0}),
+        )
+        .unwrap();
+        let stuck = backstop_screen("claude", SWEEP_PROMPT);
+        let mut probe = SweepProbe {
+            queue: queue.clone(),
+            screens: vec![("worker".into(), stuck.clone(), "claude".into())],
+        };
+        let mut notifier = RecordingNotifier::default();
+        let mut state = WatchState::default();
+        let screens = vec![("worker".to_owned(), stuck, "claude".to_owned())];
+        let rows = run_backstop(
+            &mut probe,
+            &mut notifier,
+            &mut state,
+            screens,
+            &[1_120.0, 1_180.0, 1_240.0],
+        );
+        assert_eq!(rows[0]["backstop"], "pressed", "{rows:?}");
+        assert_eq!(rows[0]["id"], "lane", "{rows:?}");
+        // Blank isn't evidence: the entry stands and nothing is stamped.
+        let screens = vec![(
+            "worker".to_owned(),
+            "  \n\n".to_owned(),
+            "claude".to_owned(),
+        )];
+        let rows = run_backstop(&mut probe, &mut notifier, &mut state, screens, &[1_270.0]);
+        assert_eq!(rows[0]["backstop"], "held-blank", "{rows:?}");
+        assert!(state.general_backstop.contains_key("worker"));
+        let record = crate::agent::read_private_json(&queue.join("processed/lane.json")).unwrap();
+        assert!(record.get("draft_recovered_at").is_none(), "{record}");
+        // The newer prompt takes the screen: the rescue is stamped and
+        // cleared first, then the new match starts its own poll run.
+        let screens = vec![(
+            "worker".to_owned(),
+            backstop_screen("claude", newer),
+            "claude".to_owned(),
+        )];
+        let rows = run_backstop(&mut probe, &mut notifier, &mut state, screens, &[1_300.0]);
+        assert_eq!(rows[0]["backstop"], "consumed", "{rows:?}");
+        assert_eq!(rows[0]["id"], "lane", "{rows:?}");
+        assert_eq!(rows[0]["recovered"], true, "{rows:?}");
+        assert_eq!(rows[1]["id"], "newer", "{rows:?}");
+        let record = crate::agent::read_private_json(&queue.join("processed/lane.json")).unwrap();
+        assert!(record["draft_recovered_at"].is_number(), "{record}");
+        assert_eq!(state.general_backstop["worker"].prompt_id, "newer");
+        let _ = std::fs::remove_dir_all(&queue);
     }
 
     #[test]
@@ -17929,6 +18042,9 @@ mod tests {
         );
         assert!(notifier.presses.is_empty());
         assert!(state.general_backstop.is_empty());
+        // Leaving without a press proved nothing, so no recovery stamp.
+        let record = crate::agent::read_private_json(&queue.join("processed/lane.json")).unwrap();
+        assert!(record.get("draft_recovered_at").is_none(), "{record}");
         // Someone else's text at the bottom, however long it sits: the
         // match set is only what agentctl delivered, so no press.
         let foreign =

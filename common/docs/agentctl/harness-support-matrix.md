@@ -372,10 +372,23 @@ in `rs/agentctl/src/stale_draft.rs`.
   text, which cannot contain that run of a delivered prompt, still
   gets no key. Since #1905 the match set times a record a pass left
   stranded (`stranded_at`, possibly submitted, or a lost paste) by
-  its stranding rather than its typing and never evicts it for newer
-  deliveries, and a stranded record vouches on the composer-shaped
+  its stranding rather than its typing and, where no proof of arrival
+  stands, never evicts it for newer deliveries, and a stranded record
+  vouches on the composer-shaped
   path beyond the latest few deliveries — whatever sender typed it,
-  as long as the recipient's own queue records it.
+  as long as the recipient's own queue records it. Since #3441
+  backstop-animated-panel the static fingerprint also removes the
+  ◆/◇/◈ markers Muse's terminals panel animates through below the
+  editor, in the watcher and in both editions' inline stage waits, so
+  a panel of old monitors can't keep resetting the poll run under a
+  paste that isn't moving; a stranded candidate with no numeric
+  `confirmed_at` and no `draft_recovered_at` doesn't expire with the
+  ordinary lookback (confirmed work keeps its `possibly_submitted`
+  flag, so it keeps the lookback and cap), the watcher stamps its own
+  rescue recovered on that prompt's own evidence before accepting a
+  newer match (a blank screen isn't evidence), and Python's region
+  match no longer counts the panel and
+  footer below the bottom rule as content after a paste.
 
 This is the row the owner did not know diverged: the backstop grew up
 Claude-first, reached Muse in #1546, and an unrecognised TUI still gets
