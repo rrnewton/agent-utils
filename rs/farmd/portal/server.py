@@ -26,6 +26,7 @@ import html
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -35,7 +36,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
@@ -94,6 +95,47 @@ class PortalConfig:
         for rk in self.release_keys:
             if not SERVER_KEY_RE.fullmatch(rk):
                 raise ValueError("release_keys entries must be 64 lowercase hex characters.")
+
+
+RELEASE_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+.][0-9A-Za-z.-]+)?")
+
+
+def _release_version(binary: Path, platform: str, sha256: str) -> Optional[str]:
+    """The version of a staged binary, from the releases.json in its directory.
+
+    The entry counts only when its hash is that of the staged file, so a list
+    and a binary from different releases never show a wrong version.
+    """
+    manifest = binary.parent / "releases.json"
+    try:
+        entry = json.loads(manifest.read_text(encoding="utf-8"))[platform]
+        version, listed = entry["version"], entry["sha256"]
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        LOGGER.warning("no %s version from %s: %r", platform, manifest, exc)
+        return None
+    if listed != sha256:
+        LOGGER.warning("%s lists another %s binary than %s", manifest, platform, binary)
+        return None
+    return version if isinstance(version, str) and RELEASE_VERSION_RE.fullmatch(version) else None
+
+
+def _windows_filename(version: Optional[str]) -> str:
+    return f"farmd-{version}.exe" if version else "farmd.exe"
+
+
+def _linux_filename(version: Optional[str]) -> str:
+    return f"farmd-{version}-linux-x86_64" if version else "farmd"
+
+
+def _version_badges(windows: Optional[str], linux: Optional[str]) -> str:
+    """One badge when every staged binary has the same version, else one each."""
+    if windows and windows == linux:
+        labels = [f"Latest: v{windows}"]
+    else:
+        labels = [f"{name}: v{v}" for name, v in (("Windows", windows), ("Linux", linux)) if v]
+    return "".join(f'<span class="version-badge">{html.escape(label)}</span>' for label in labels)
 
 
 def _sha256_file(path: Path) -> str:
@@ -447,7 +489,13 @@ class _PortalHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_file(self, path: Optional[Path], content_type: str, filename: str) -> None:
+    def _send_file(
+        self,
+        path: Optional[Path],
+        content_type: str,
+        filename: str,
+        saved_as: Optional[Callable[[Path, str], str]] = None,
+    ) -> None:
         if path is None or not path.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Download '{filename}' is not available."})
             return
@@ -457,6 +505,8 @@ class _PortalHandler(BaseHTTPRequestHandler):
             return
         data = resolved.read_bytes()
         sha256 = hashlib.sha256(data).hexdigest()
+        if saved_as is not None:
+            filename = saved_as(path, sha256)
         self.send_response(HTTPStatus.OK)
         self._send_security_headers()
         self.send_header("Content-Type", content_type)
@@ -563,13 +613,16 @@ class _PortalHandler(BaseHTTPRequestHandler):
                     '<a href="/bench/">Benchmarks (/bench/)</a>'
                 )
             dashboard_nav = f'<nav class="portal-nav">{dashboard_links}</nav>'
+            win_version: Optional[str] = None
+            linux_version: Optional[str] = None
             if cfg.farmd_windows_download_path is not None and cfg.farmd_windows_download_path.is_file():
                 win_sha = _sha256_file(cfg.farmd_windows_download_path)
+                win_version = _release_version(cfg.farmd_windows_download_path, "windows-x86_64", win_sha)
                 win_size_kib = max(1, cfg.farmd_windows_download_path.stat().st_size // 1024)
                 windows_dl_block = (
                     '<div class="platform-actions">'
                     '<a class="dl-primary" href="/downloads/farmd.exe" id="dl-farmd-exe">'
-                    f"Download farmd.exe ({win_size_kib:,} KiB)</a>"
+                    f"Download farmd.exe{f' v{win_version}' if win_version else ''} ({win_size_kib:,} KiB)</a>"
                     "</div>"
                     '<div class="sha-row"><span class="sha-label">SHA-256:</span> '
                     f'<code id="win-sha256">{html.escape(win_sha, quote=True)}</code></div>'
@@ -580,11 +633,12 @@ class _PortalHandler(BaseHTTPRequestHandler):
                 )
             if cfg.farmd_download_path is not None and cfg.farmd_download_path.is_file():
                 linux_sha = _sha256_file(cfg.farmd_download_path)
+                linux_version = _release_version(cfg.farmd_download_path, "linux-x86_64", linux_sha)
                 linux_size_kib = max(1, cfg.farmd_download_path.stat().st_size // 1024)
                 linux_dl_block = (
                     '<div class="platform-actions">'
                     '<a class="dl-primary secondary-dl" href="/downloads/farmd" id="dl-farmd-linux">'
-                    f"Download farmd ({linux_size_kib:,} KiB)</a>"
+                    f"Download farmd{f' v{linux_version}' if linux_version else ''} ({linux_size_kib:,} KiB)</a>"
                     "</div>"
                     '<div class="sha-row"><span class="sha-label">SHA-256:</span> '
                     f'<code id="linux-sha256">{html.escape(linux_sha, quote=True)}</code></div>'
@@ -600,6 +654,9 @@ class _PortalHandler(BaseHTTPRequestHandler):
                 .replace("__DASHBOARD_NAV__", dashboard_nav)
                 .replace("__WINDOWS_DOWNLOAD_BLOCK__", windows_dl_block)
                 .replace("__LINUX_DOWNLOAD_BLOCK__", linux_dl_block)
+                .replace("__VERSION_BADGES__", _version_badges(win_version, linux_version))
+                .replace("__WINDOWS_FILENAME__", html.escape(_windows_filename(win_version), quote=True))
+                .replace("__LINUX_FILENAME__", html.escape(_linux_filename(linux_version), quote=True))
                 .replace("__SSH_USER__", html.escape(cfg.ssh_user, quote=True))
                 .replace("__SSH_HOST__", html.escape(cfg.ssh_host, quote=True))
                 .replace(
@@ -635,10 +692,20 @@ class _PortalHandler(BaseHTTPRequestHandler):
             self._send_file(cfg.install_ps1_path, "text/plain; charset=utf-8", "install-worker.ps1")
             return
         if path == "/downloads/farmd":
-            self._send_file(cfg.farmd_download_path, "application/octet-stream", "farmd")
+            self._send_file(
+                cfg.farmd_download_path,
+                "application/octet-stream",
+                "farmd",
+                lambda path, sha: _linux_filename(_release_version(path, "linux-x86_64", sha)),
+            )
             return
         if path == "/downloads/farmd.exe":
-            self._send_file(cfg.farmd_windows_download_path, "application/octet-stream", "farmd.exe")
+            self._send_file(
+                cfg.farmd_windows_download_path,
+                "application/octet-stream",
+                "farmd.exe",
+                lambda path, sha: _windows_filename(_release_version(path, "windows-x86_64", sha)),
+            )
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})

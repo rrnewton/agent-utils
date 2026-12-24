@@ -300,6 +300,17 @@
       gap: 0.75rem;
       margin-top: 0.5rem;
     }
+    .version-badge {
+      display: inline-block;
+      margin-left: 0.4rem;
+      padding: 0.15rem 0.6rem;
+      border: 1px solid var(--accent);
+      border-radius: 999px;
+      color: var(--accent);
+      font-size: 0.95rem;
+      font-weight: 600;
+      white-space: nowrap;
+    }
     a.dl-link {
       color: var(--accent);
       text-decoration: none;
@@ -329,7 +340,7 @@
     <p class="hint">farmd is an experimental trusted-machine prototype, not a finished product. A worker is trusted to run a job and report the result honestly, and submitted code is trusted too, so enroll only machines you trust and don't use this for public or untrusted donors. <code>farmd quickstart</code> says what's proven and what isn't.</p>
 
     <section class="card step-card primary-step">
-      <h2>Step 1. Download &amp; Install <code>farmd</code></h2>
+      <h2>Step 1. Download &amp; Install <code>farmd</code> __VERSION_BADGES__</h2>
       <p class="hint">Download the binary for your platform from this signed-in browser session (unauthenticated scripts receive the sign-in page) and run its install flow first. If you are enrolling a Linux worker or setting up an advanced SSH tunnel, generate your <code>ssh-ed25519</code> public key here and paste it into Step 2 below.</p>
 
       <div class="platform-grid">
@@ -337,7 +348,7 @@
           <h3>Windows Client &amp; Tray (<code>farmd.exe</code>)</h3>
           __WINDOWS_DOWNLOAD_BLOCK__
           <ol class="steps-list">
-            <li>Download and double-click <code>farmd.exe</code> (if Windows SmartScreen prompts for this unsigned build, click <strong>More info &rarr; Run anyway</strong>).</li>
+            <li>Download and double-click <code>__WINDOWS_FILENAME__</code> (if Windows SmartScreen prompts for this unsigned build, click <strong>More info &rarr; Run anyway</strong>).</li>
             <li>In <strong>Step 2</strong> below, pick a name for this computer and click <strong>Generate Connection Code</strong>.</li>
             <li>Click <strong>Copy connection code</strong>, paste it into the installer's single field, and click <strong>Preview plan &rarr; Install</strong>.</li>
           </ol>
@@ -348,7 +359,7 @@
           __LINUX_DOWNLOAD_BLOCK__
           <p class="hint" style="margin:0.25rem 0 0;">Headless one-command CLI install or upgrade (no browser or TTY required — paste your Step 2 connection code into <code>~/code.txt</code> first):</p>
           <div class="code-row" style="margin-bottom:0.4rem;">
-            <pre id="cmd-linux-cli" class="code">chmod +x ~/Downloads/farmd &amp;&amp; ~/Downloads/farmd install apply --yes --code-file ~/code.txt --client</pre>
+            <pre id="cmd-linux-cli" class="code">chmod +x ~/Downloads/__LINUX_FILENAME__ &amp;&amp; ~/Downloads/__LINUX_FILENAME__ install apply --yes --code-file ~/code.txt --client</pre>
           </div>
           <ol class="steps-list">
             <li>Or enroll a pull worker with <code>install-worker.sh</code> after completing Step 2 (once on <code>0.45.0+</code>, workers and trays self-upgrade automatically).</li>
