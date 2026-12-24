@@ -1,0 +1,41 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-381ef42bfc538bda276793f3f1c46836f9291abde94332450f1e66ae673f7059",
+  "op_id": "op-serializer-create",
+  "op_fingerprint": "3699880d6982c022910b00511ae368efac434b428454233991c12dd4c29a67ae",
+  "assignment_id": "suite10-serializer",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 131,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T00:48:27.824430141Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "reviewer",
+        "summary": "Cold serializer review with concurrent probes",
+        "parent": "suite10-round4",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "serializer-review"
+        ],
+        "continued_deliverables": [],
+        "allocations": [],
+        "dependencies": []
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "0c7ff1ec71c7dc27eb548bc525865f01ee521a0191198b7a419f9c1df8fa8204"
+}

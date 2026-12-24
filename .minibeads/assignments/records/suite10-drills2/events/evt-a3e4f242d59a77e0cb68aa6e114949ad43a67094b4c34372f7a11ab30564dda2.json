@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-a3e4f242d59a77e0cb68aa6e114949ad43a67094b4c34372f7a11ab30564dda2",
+  "op_id": "op-drills2-deliv",
+  "op_fingerprint": "73d05c651c1ac07d81c5c685789db23947b7bef9b8b1fb6d427615afd20f5d33",
+  "assignment_id": "suite10-drills2",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 121,
+  "causal_predecessors": [
+    "evt-38ce7c911df4768a9e905b8fa05bd7c90d39d8b29f1676a6b0879dbae664e6f2"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T00:27:33.694511838Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "drills",
+        "kind": "script",
+        "description": "",
+        "heads": []
+      }
+    }
+  },
+  "hash": "f2bfd5ad1ac6436ea0e9e07cf95dc57b47287921ac0dd0457b80ef88b5d1cce6"
+}

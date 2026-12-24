@@ -348,11 +348,18 @@ steps:
       classification: light
       rss_baseline_bytes: 536870912
 
+  # Both issue-parse steps may be the one that builds the pinned mb, under their
+  # shared lock, so both carry that build's memory. Typed assignments (#3402) grew
+  # the crate past the old 512 MiB baseline: a cold run on 2026-12-23 was OOM-killed
+  # four times at the 640 MiB cap and reported NO_RESULT, which also stranded the
+  # live walks that depend on issue-parse. The baseline below matches
+  # minibeads.build-mb, where the measurement lives.
   - group: hygiene
     job: issue-parse-self-test
     desc: prove the pinned-mb issue-parse guard can fail
     cmd: python3 scripts/check_issue_parse.py --self-test
     jobs_flag: ""
+    jobs_env: CARGO_BUILD_JOBS
     labels: [validation-hygiene]
     timeout: 960
     cpu_timeout: 600
@@ -360,13 +367,15 @@ steps:
       resources: {cargo-target: 1}
       est_duration_s: 60
       classification: cpu-bound
-      rss_baseline_bytes: 536870912
+      preferred_inner_jobs: 2
+      rss_baseline_bytes: 1610612736
 
   - group: hygiene
     job: issue-parse
     desc: refuse an issue file the pinned mb reader cannot parse
     cmd: python3 scripts/check_issue_parse.py
     jobs_flag: ""
+    jobs_env: CARGO_BUILD_JOBS
     labels: [validation-hygiene]
     timeout: 960
     cpu_timeout: 600
@@ -374,7 +383,8 @@ steps:
       resources: {cargo-target: 1}
       est_duration_s: 30
       classification: cpu-bound
-      rss_baseline_bytes: 536870912
+      preferred_inner_jobs: 2
+      rss_baseline_bytes: 1610612736
 
   - group: hygiene
     job: signal-targets-self-test
@@ -453,6 +463,95 @@ steps:
       est_duration_s: 1
       classification: light
       rss_baseline_bytes: 134217728
+
+  # #3402 suite10-typed-assignments: the live minibeads walks. The eval tests in
+  # repository-infrastructure skip their live cases unless an environment variable names a
+  # built mb, and nothing set one, so CI counted unit tests around walks it never ran. These
+  # steps run the scripts directly instead: there is no skip to hide behind, and the receipt
+  # names the live walk. Selection is exact rather than labelled, because no component owns
+  # the submodule: scripts/validate.py's PATH_STEPS sends a pin bump, a .gitmodules change
+  # and either eval script or its test to both walks, and the dependency closure brings this
+  # build. The workspace label alone keeps the steps in a full-impact plan without buying a
+  # release build for every repository-infrastructure edit.
+  #
+  # The build depends on hygiene.issue-parse on purpose. That step is the one place that
+  # checks the pinned submodule out without the network in a fresh worktree, and its locked
+  # cargo build is what fills the registry cache on a cold hosted runner, whose workflow
+  # fetches only rs/Cargo.toml: 100 of minibeads' 141 locked dependencies aren't in that lock at
+  # the versions minibeads pins. After it, this build runs --offline, so the eval binary
+  # can't quietly resolve something the pin didn't name. A pin that introduces a dependency
+  # no cache holds fails at issue-parse first, by name, rather than here.
+  - group: minibeads
+    job: build-mb
+    desc: pinned minibeads mb the live layer eval and recovery drills run against
+    cmd: >-
+      cargo build --release --locked --offline --manifest-path ext/minibeads/Cargo.toml
+      --bin mb --target-dir rs/target/validation-adapters/minibeads ${DAGRUN_EXTRA_ARGS} &&
+      if [ -n "$DAGRUN_ARTIFACT_READY_DIR" ] && [ -n "$DAGRUN_OUTER_RUN" ]; then
+      signal_dir="$DAGRUN_ARTIFACT_READY_DIR/$DAGRUN_OUTER_RUN" &&
+      mkdir -p "$signal_dir" && : > "$signal_dir/minibeads-mb.tmp-$$" &&
+      mv "$signal_dir/minibeads-mb.tmp-$$" "$signal_dir/minibeads-mb"; fi
+    deps: [hygiene.issue-parse]
+    cmdtype: cargo-build
+    # Measured 2026-12-23 at minibeads 14b61bd; remeasure when the pin moves materially.
+    publishes:
+      - name: minibeads-mb
+        path: rs/target/validation-adapters/minibeads/release/mb
+        measured_bytes: 11944216
+    jobs_flag: ""
+    labels: [validation-workspace]
+    timeout: 14400
+    cpu_timeout: 1800
+    hint:
+      resources: {cargo-target: 1}
+      # Cold target, two Cargo jobs, load1 about 84 on 316 threads: 146 s, process-tree RSS
+      # sampled every 0.2 s peaking at 1,039,863,808 bytes (0.968 GiB). Peak plus max(25%,
+      # 512 MiB) (#818's rule) needs 1,576,734,720 bytes; the 1.5 GiB baseline x 1.25 caps
+      # it at 1.875 GiB.
+      est_duration_s: 150
+      classification: cpu-bound
+      preferred_inner_jobs: 2
+      rss_baseline_bytes: 1610612736
+
+  - group: minibeads
+    job: layer-eval
+    desc: clean-environment layer eval against the pinned mb (core, assignments, disk, rollback)
+    cmd: python3 scripts/suite10_layer_eval.py --mb rs/target/validation-adapters/minibeads/release/mb
+    deps: [minibeads.build-mb]
+    artifact_deps:
+      - step: minibeads.build-mb
+        artifact: minibeads-mb
+    jobs_flag: ""
+    labels: [validation-workspace]
+    timeout: 3600
+    cpu_timeout: 600
+    hint:
+      # Measured beside the build above: 5.7 s, sampled tree RSS 114,126,848 bytes. The
+      # walks spawn mb dozens of times, so a hot host stretches the wall, not the memory.
+      est_duration_s: 10
+      classification: latency-bound
+      preferred_inner_jobs: 1
+      rss_baseline_bytes: 1073741824
+
+  - group: minibeads
+    job: drills
+    desc: recovery drills against the pinned mb, on disposable copies of a store
+    cmd: python3 scripts/suite10_drills.py --mb rs/target/validation-adapters/minibeads/release/mb
+    deps: [minibeads.build-mb]
+    artifact_deps:
+      - step: minibeads.build-mb
+        artifact: minibeads-mb
+    jobs_flag: ""
+    labels: [validation-workspace]
+    timeout: 3600
+    cpu_timeout: 600
+    hint:
+      # Measured beside the build above: 1.8 s, sampled tree RSS 49,815,552 bytes; peak
+      # plus 512 MiB stays under this baseline's 640 MiB cap.
+      est_duration_s: 5
+      classification: latency-bound
+      preferred_inner_jobs: 1
+      rss_baseline_bytes: 536870912
 
   - group: docs
     job: embedded-userguides

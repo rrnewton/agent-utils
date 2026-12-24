@@ -425,9 +425,11 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("site/", frozenset()),
     # Its component still adds PYTHON; PATH_STEPS adds the other callers.
     ("scripts/check_no_any.py", frozenset()),
-    # Submodules: each project under ext/ has its own repository, CI and releases, and nothing in
-    # this repository builds, embeds or tests it, so a pin bump owes only the always-on hygiene
-    # group. Exact rules, not "ext/": a new submodule must be classified on purpose.
+    # Submodules: each project under ext/ has its own repository, CI and releases, and no group
+    # here observes it. Minibeads isn't unobserved, though: hygiene builds the pinned mb to
+    # parse this repository's issues, and since #3402 a pin bump also owes the live layer eval
+    # and recovery drills, which PATH_STEPS names exactly because no component owns the
+    # submodule. Exact rules, not "ext/": a new submodule must be classified on purpose.
     (".gitmodules", frozenset()),
     ("ext/minibeads", frozenset()),
     # Prose and agent-facing material. Not embedded anywhere, so nothing can go red for it.
@@ -557,6 +559,26 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
     # The other two mypy invocations that read the shared config.
     "py/pyproject.toml": ("cross.check.mypy", "vibe-talk.check.scripts"),
     "scripts/run_pytest_shard.py": ("cross.dagrun.cpu-footprint",),
+    # The live suite 1.0 walks (#3402). A step's own command already selects it for
+    # the script that command names, but nothing in a command names the pin, the
+    # sibling walk, or a test file, so the table says those outright. Either
+    # minibeads walk changing runs both, since they share one built binary and a
+    # store shape; the core eval stands alone, and agentctl's own paths reach it
+    # through its component label instead.
+    "ext/minibeads": (
+        "repository.minibeads.layer-eval", "repository.minibeads.drills"),
+    ".gitmodules": (
+        "repository.minibeads.layer-eval", "repository.minibeads.drills"),
+    "scripts/suite10_layer_eval.py": (
+        "repository.minibeads.layer-eval", "repository.minibeads.drills"),
+    "scripts/suite10_drills.py": (
+        "repository.minibeads.layer-eval", "repository.minibeads.drills"),
+    "py/tests/test_suite10_layer_eval.py": (
+        "repository.minibeads.layer-eval", "repository.minibeads.drills"),
+    "py/tests/test_suite10_drills.py": (
+        "repository.minibeads.layer-eval", "repository.minibeads.drills"),
+    "scripts/agentctl_core_eval.py": ("python.agentctl.core-eval",),
+    "py/tests/test_agentctl_core_eval.py": ("python.agentctl.core-eval",),
     "vibe-talk/README.md": ("vibe-talk.test.unit",
         *(f"vibe-talk.test.page-{i}" for i in range(6))),
     "vibe-talk/vibe-talk.example.toml": ("vibe-talk.test.unit",),
@@ -3605,6 +3627,52 @@ def self_test() -> int:
                 f"differential while another tool's cross files must not; paths={shared_paths}"
             )
 
+    # The live suite 1.0 walks (#3402), over a synthetic graph carrying the
+    # real tags and edges: this self-test stays offline and doesn't load the
+    # contract, while the eval tests check the tags against the real graph.
+    # A pin bump is the case groups can't express, since it selects no group
+    # and no component, and its walks have to bring their build with them.
+    eval_steps: dict[str, dict[str, object]] = {
+        "repository.hygiene.issue-parse": {"cmd": "", "deps": []},
+        "repository.minibeads.build-mb": {
+            "cmd": "", "deps": ["repository.hygiene.issue-parse"]},
+        "repository.minibeads.layer-eval": {
+            "cmd": "", "deps": ["repository.minibeads.build-mb"],
+            "artifact_deps": [{"step": "repository.minibeads.build-mb",
+                                 "artifact": "minibeads-mb"}]},
+        "repository.minibeads.drills": {
+            "cmd": "", "deps": ["repository.minibeads.build-mb"],
+            "artifact_deps": [{"step": "repository.minibeads.build-mb",
+                                 "artifact": "minibeads-mb"}]},
+        "python.agentctl.build-rust": {"cmd": "", "deps": []},
+        "python.agentctl.core-eval": {
+            "cmd": "", "deps": ["python.agentctl.build-rust"],
+            "artifact_deps": [{"step": "python.agentctl.build-rust",
+                                 "artifact": "agentctl-adapters"}]},
+        "unrelated.step": {"cmd": "", "deps": []},
+    }
+    mb_walks = {"repository.hygiene.issue-parse", "repository.minibeads.build-mb",
+                "repository.minibeads.layer-eval", "repository.minibeads.drills"}
+    core_walk = {"python.agentctl.build-rust", "python.agentctl.core-eval"}
+    for eval_path, want_steps in (
+        ("ext/minibeads", mb_walks),
+        (".gitmodules", mb_walks),
+        ("scripts/suite10_layer_eval.py", mb_walks),
+        ("scripts/suite10_drills.py", mb_walks),
+        ("py/tests/test_suite10_layer_eval.py", mb_walks),
+        ("py/tests/test_suite10_drills.py", mb_walks),
+        ("scripts/agentctl_core_eval.py", core_walk),
+        ("py/tests/test_agentctl_core_eval.py", core_walk),
+        ("ai_docs/notes.md", set()),
+    ):
+        got_steps = path_steps(eval_steps, [eval_path], set())
+        if got_steps != want_steps:
+            failures.append(
+                "live eval selection (#3402): a pin, eval or test change must run "
+                f"its walks and their build, and nothing else; path={eval_path} "
+                f"want={sorted(want_steps)} got={sorted(got_steps)}"
+            )
+
     def expect(
         paths: list[str], want: set[str], why: str, want_components: set[str] | None = None
     ) -> None:
@@ -4034,7 +4102,7 @@ def self_test() -> int:
     expect(
         [".gitmodules", "ext/minibeads"],
         set(),
-        "a submodule pin is validated in its own repository and owes only the hygiene group",
+        "a submodule pin selects no group; hygiene always runs, and PATH_STEPS above adds the live walks",
     )
     expect(
         ["ext/another-project"],

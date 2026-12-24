@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-c223c263ec0ba5cf43c29a49d2d011f0b76ad3edac5fb578fad575f804e251b3",
+  "op_id": "op-wiring-evidence",
+  "op_fingerprint": "df961a12a4a5356ce0723b66e93de5959970e897d701c3291c319ca6ac575836",
+  "assignment_id": "suite10-wiring",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 127,
+  "causal_predecessors": [
+    "evt-7ab4717f73052f516ccae95aed37e9d59828ea4e7e2bcd534196fbac550cf03e"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-wiring-worker",
+    "agent_generation_digest": "sha256:wiring-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T00:48:14.008649765Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-0e9112e7aa90",
+        "kind": "validation",
+        "reference": "assignments/scratch/wiring-scratch/handoff.md",
+        "text": "Four live DAG steps. Minibeads steps PASS boxed through validate --steps after raising issue-parse from a measured OOM; graph contract 134 passed; eval tests 55 passed; self-test, list and dagrun list clean. Core eval ran against the seam-scratch binary, not the exact step, since rust_agentctl() would cold-build agentctl here. A cold hosted runner cannot build mb offline alone, so build-mb depends on issue-parse to check out the pin and fill the cache. Human hash 6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500 holds."
+      }
+    }
+  },
+  "hash": "4f6092d615ac730c7fb81aba2e403f4043df263d49f1bab4dc5eab6d8c03bc16"
+}

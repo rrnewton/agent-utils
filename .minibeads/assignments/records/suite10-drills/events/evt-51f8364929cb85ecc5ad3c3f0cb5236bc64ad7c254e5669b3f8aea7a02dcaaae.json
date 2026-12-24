@@ -1,0 +1,40 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-51f8364929cb85ecc5ad3c3f0cb5236bc64ad7c254e5669b3f8aea7a02dcaaae",
+  "op_id": "op-drills-claim",
+  "op_fingerprint": "fbf8de0162f909a78089572306f9e35c599694520401b9b899709a288bafd38a",
+  "assignment_id": "suite10-drills",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 110,
+  "causal_predecessors": [
+    "evt-63356f428026fe06a26c4433bff127fabc7add423058a81958ff916cc8fe2120"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-drills-worker",
+    "agent_generation_digest": "sha256:drills-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T00:14:39.160801630Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "claimed",
+    "payload": {
+      "claim": {
+        "schema": "mb-assignment-claim/1",
+        "assignment_id": "suite10-drills",
+        "holder": {
+          "registry": "dev-agent-utils",
+          "lane": "suite10-drills-worker",
+          "agent_generation_digest": "sha256:drills-worker-20261223"
+        },
+        "generation": 1,
+        "claimed_at": "2026-12-24T00:14:39.160801630Z",
+        "until": "2026-12-24T04:14:39.160801630Z",
+        "op_id": "op-drills-claim"
+      },
+      "to_state": "working"
+    }
+  },
+  "hash": "d8bca555753ce8dc3f6b70f17bd90d2baf16799f45d8947afbfa8b07316df7e9"
+}

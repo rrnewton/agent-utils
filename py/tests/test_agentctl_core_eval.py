@@ -4,10 +4,11 @@ The helpers get tested directly, because they're where the eval could
 lie: an environment that inherits a token, a PATH directory that
 smuggles the suite back in, a tree check that waves a journal through,
 or a process check that counts the eval itself and therefore never
-passes. The live run against a real ``agentctl`` happens only when
-``AGENTCTL_CORE_EVAL_BIN`` names a binary, so CI without one doesn't
-break and doesn't pretend it ran the eval either. CI should name the
-distributed artifact there.
+passes. CI runs the live walk itself, in ``python.agentctl.core-eval``
+against the binary ``python.agentctl.build-rust`` publishes. The live
+case here still needs ``AGENTCTL_CORE_EVAL_BIN`` to name a binary,
+because this file also runs in a component suite that builds nothing; a
+wiring test below pins the graph step instead.
 """
 
 from __future__ import annotations
@@ -494,3 +495,29 @@ def test_live_core_eval_against_a_real_agentctl() -> None:
             root / "r" / "dist" / "agentctl"]
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_the_graph_runs_this_walk_on_the_built_artifact() -> None:
+    # Beside the shards, not inside one (#3402): real wrappers and a tmux
+    # server shouldn't sit under a cap measured for pytest, and a direct
+    # script step has no skip for the receipt to hide behind.
+    import validate
+    from dagrun.io import dag_from_path
+
+    steps = dag_from_path(REPO_ROOT / "validation.dag.yaml").by_tag()
+    walk = steps["python.agentctl.core-eval"]
+    assert "rust_agentctl()" in walk.cmd
+    assert 'scripts/agentctl_core_eval.py --agentctl "$agentctl_bin"' in walk.cmd
+    assert walk.deps == ["python.agentctl.build-rust"]
+    assert [(d.step, d.artifact) for d in walk.artifact_deps] == [
+        ("python.agentctl.build-rust", "agentctl-adapters")]
+    # Agentctl's own paths reach the walk through the component label, the
+    # way they reach the shards; the eval's paths are named exactly, since
+    # repository-infrastructure owns them.
+    assert "component-agentctl" in walk.labels
+    _groups, _because, components, _cb = validate.selection_for(
+        ["rs/agentctl/src/lib.rs"])
+    assert "agentctl" in components
+    for path in ("scripts/agentctl_core_eval.py",
+                 "py/tests/test_agentctl_core_eval.py"):
+        assert validate.PATH_STEPS[path] == ("python.agentctl.core-eval",)

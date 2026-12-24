@@ -258,3 +258,22 @@ paths.
 
 What stays packeted: backfill as a typed verb, live evals wired into
 validation, and the systemd default. The exit review still isn't earned.
+
+## Round 4: drills, wiring, and backfill
+
+Six recovery drills pass on copies: an expired holder fenced by takeover, a
+torn event fencing mutations while reads recover nothing, outbox replay,
+offset claims frozen and resolved, rollback without assignments, and a moved
+store keeping its relative scratch. Backfill is a named coordinator act held
+from automation, and archived work can't arrive finished. Dedicated DAG
+steps now run the live walks, so a skip can't stand in for one; a cold hosted
+runner builds the pinned tracker through the issue-parse cache, and that
+dependency is explicit.
+
+Workers kept dying this round, and the store kept saying where. The
+coordinator verified and committed one worker's code, wrote the drills
+inline after two sessions ended without work, and probed the serializer with
+16 claimants over six clean and stale rounds for exactly one winner each.
+That probe isn't a cold review, because its author isn't cold. The cold
+serializer review stays owed, alongside the systemd default, and no exit
+review is claimed.

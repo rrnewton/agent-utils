@@ -79,6 +79,47 @@ steps:
       # peak + 512 MiB = 2.35 GiB, under this 2.5 GiB cap.
       rss_baseline_bytes: 2147483648
 
+  # #3402 suite10-typed-assignments: the live agentctl core walk, beside the shards rather
+  # than inside one. Its test in repository-infrastructure skips the live case unless
+  # AGENTCTL_CORE_EVAL_BIN names a binary, and nothing set one; moving that test into a shard
+  # would also put real detached wrappers and a tmux server under a cap measured for pytest.
+  # This step runs the script directly, so there's no skip, and it resolves the binary the
+  # way the shards do: rust_agentctl() restores the build-rust artifact when the bundle
+  # matches this checkout and falls back to a Cargo freshness check over the target that
+  # step just built when it doesn't, which a dirty tree always is. The eval's root is a
+  # fresh directory under validate's private TMPDIR, short enough for the control socket
+  # (#2383), and its tmux socket stays inside that root. No --mb here: core alone is the
+  # claim, and the eval itself reports enabling reporting in place as not covered.
+  # The component label is the selection, at component granularity like the shards, so a
+  # Python-edition agentctl edit pays for this Rust walk too; validate.py's PATH_STEPS adds
+  # the eval script and its test, which repository-infrastructure owns.
+  - group: agentctl
+    job: core-eval
+    desc: clean-environment agentctl core eval against the built Rust binary
+    cmd: >-
+      agentctl_bin="$(PYTHONPATH=py python3 -c 'from tests.rust_binary import rust_agentctl;
+      print(rust_agentctl())')" && test -n "$agentctl_bin" &&
+      python3 scripts/agentctl_core_eval.py --agentctl "$agentctl_bin"
+    deps: [agentctl.build-rust]
+    artifact_deps:
+      - step: agentctl.build-rust
+        artifact: agentctl-adapters
+    jobs_flag: ""
+    labels: [validation-workspace, component-agentctl]
+    timeout: 14400
+    cpu_timeout: 900
+    hint:
+      # Measured 2026-12-23 against a debug binary, load1 about 84 on 316 threads: 50 s,
+      # sampled RSS peaking at 608,858,112 bytes with the detached wrappers and the tmux
+      # server counted by their root, since they leave the eval's session. A release binary
+      # is smaller in both directions, and the eval waits on events with 180 s budgets, so a
+      # hot host stretches the wall well before it threatens the memory. Peak plus 512 MiB
+      # (#818's rule) stays under this baseline's 1.25 GiB cap.
+      est_duration_s: 60
+      classification: latency-bound
+      preferred_inner_jobs: 2
+      rss_baseline_bytes: 1073741824
+
   - group: dagrun
     job: shard-0
     desc: dagrun Python tests, shard 1 of 2
