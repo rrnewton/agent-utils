@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-09ce4c4cf63f8cbfe26381858213a7749d34eba9dad71a64ef7a1beebffe7a0f",
+  "op_id": "op-cold2-ev3",
+  "op_fingerprint": "4f3d8731d3f2a5d53cea843cd840899a8eebdb6ba15cfbacc73a60b4c4ef7053",
+  "assignment_id": "suite10-colddelta2",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 168,
+  "causal_predecessors": [
+    "evt-d4b8d2bc91f2890e6d86c3bafb808bc668c59b282f4dc452a6a8bf0161c4bf95"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cold2-worker",
+    "agent_generation_digest": "sha256:cold2-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T04:09:06.176817359Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-c6cfaa818c78",
+        "kind": "finding",
+        "reference": "assignments/scratch/cold2-scratch/out/b5.log",
+        "text": "S3 at the check-writable door: two 300k-name build trees refuse with exit 65 and the message 'a recycle after those have gone has the room', when nothing is finished and no recycle can run."
+      }
+    }
+  },
+  "hash": "b228049137dc5bc3d4e5cc18e59ffb2c9d04e0d7b88dc4d8137bca118332270c"
+}
