@@ -4876,17 +4876,22 @@ test("`#3206`: a superseded documents refresh paints nothing when it lands late"
   let calls = 0;
   let open = () => {};
   const opened = new Promise((resolve) => { open = resolve; });
+  const fresh = { ...docRow("fresh", 200), mentions: [{ channel_id: "lead", message_id: "200", posted_ms: 200 }] };
   const answer = () => {
     calls += 1;
     if (calls === 1) return opened.then(() => ({ documents: [docRow("stale", 100)], total: 1 }));
-    return { documents: [docRow("fresh", 200)], total: 1 };
+    return { documents: [fresh], total: 1 };
   };
   await withMeasuredList(answer, async ({ list, cards }) => {
     const first = list.refresh();
+    // Refreshes serialize now (`#3417`), so a bare re-read would queue
+    // behind this one rather than supersede it. A scope change still
+    // supersedes whatever stands, and its read paints at once.
+    list.setChannelFilter("lead");
     await list.refresh();
     assert.deepEqual(cards().map((kid) => kid.getAttribute("data-key")), ["fresh"]);
     open();
-    await first;
+    assert.equal(await first, false, "the superseded refresh claimed it painted");
     assert.deepEqual(cards().map((kid) => kid.getAttribute("data-key")), ["fresh"],
       "the older refresh painted over the newer");
   });
@@ -5213,24 +5218,23 @@ test("`#3417`: an overlapping refresh can't clobber the fresh landing", async ()
     view.chooseChannelScope("build");
     await flush([]);
     assert.equal(held.length, 1, "the fresh refresh didn't start");
-    // The stale rows still hold the key, so a document event starts a bare
-    // refresh that supersedes the fresh one and knows only the old offset.
+    // The stale rows still hold the key, so a document event asks for a
+    // bare refresh. It joins the landing's stream as one owed re-read
+    // instead of superseding the read that knows where to land.
     view.takeDocumentEvent({ key: "lead-doc" });
     await flush([]);
-    assert.equal(held.length, 2, "the document event didn't supersede the fresh refresh");
+    assert.equal(held.length, 1, "the document event started a read beside the landing");
     held[0].settled = true;
     held[0].gate.resolve({ documents: rowsFor("build"), total: 1 });
     await flush([]);
-    // Whatever reads now stand — the bare one, and the fresh re-drive that
-    // has to repair its landing — let them all land.
-    for (const read of held.filter((one) => !one.settled)) {
-      read.settled = true;
-      read.gate.resolve({ documents: rowsFor(read.channel), total: 1 });
-    }
-    await flush([]);
-    await flush([]);
     assert.equal(scroller.scrollTop, scroller.scrollHeight,
       "the fresh list landed at the old channel's offset, not its newest end");
+    assert.equal(held.length, 2, "the owed re-read didn't follow the landing");
+    held[1].settled = true;
+    held[1].gate.resolve({ documents: rowsFor("build"), total: 1 });
+    await flush([]);
+    assert.equal(scroller.scrollTop, scroller.scrollHeight,
+      "the owed re-read moved the list off its newest end");
     assert.ok(byId("documents-list").children.some((kid) => kid.getAttribute?.("data-key") === "build-doc"),
       "the fresh list isn't the build channel's");
     // A second scope change owns the landing: the superseded fresh refresh
@@ -5288,5 +5292,294 @@ test("`#3417`: the filter row reserves Fetch's measured width, busy labels inclu
     await flush([]);
     assert.equal(reserved["--docs-fetch-width"], "50px",
       "the reserve didn't come back to Fetch at rest");
+  });
+});
+
+// Scoped list reads held by hand, the unscoped first visit answered at
+// once: the deltas below drive landings and events against each other.
+function heldScopedReads() {
+  const held = [];
+  const rowsFor = (channel, key = `${channel}-doc`) => [scopedRow(key, 100, channel)];
+  const onApi = (path) => {
+    if (!String(path).startsWith("/api/v1/documents?")) return undefined;
+    const channel = /channel=(\w+)/.exec(path)?.[1] ?? null;
+    if (channel === null) return { documents: rowsFor("lead"), total: 1 };
+    const gate = deferredCheck();
+    held.push({ channel, gate });
+    return gate.promise;
+  };
+  const keys = (byId) => byId("documents-list").children
+    .map((kid) => kid.getAttribute?.("data-key"))
+    .filter((key) => key !== null && key !== undefined);
+  return { held, rowsFor, onApi, keys };
+}
+
+test("`#3417`: bare refreshes coalesce into one owed re-read, whoever asked", async () => {
+  const reads = [];
+  const answer = () => {
+    const gate = deferredCheck();
+    reads.push(gate);
+    return gate.promise;
+  };
+  await withList(answer, async ({ list, paths, keys }) => {
+    // The tick, a pull and a fetch follow-up all ask this one way, so
+    // three bare asks stand for the lot of them.
+    const first = list.refresh();
+    const second = list.refresh();
+    const third = list.refresh();
+    await flush([]);
+    assert.equal(paths.length, 1, "bare refreshes started reads beside each other");
+    reads[0].resolve({ documents: [docRow("a", 100)], total: 1 });
+    assert.equal(await first, true);
+    await flush([]);
+    assert.equal(paths.length, 2, "the coalesced asks didn't earn exactly one re-read");
+    assert.deepEqual(keys(), ["a"], "the first read didn't paint before the re-read started");
+    reads[1].resolve({ documents: [docRow("b", 100)], total: 1 });
+    assert.equal(await second, true);
+    assert.equal(await third, true);
+    assert.deepEqual(keys(), ["b"]);
+    assert.equal(paths.length, 2, "a settled stream kept reading");
+  });
+});
+
+test("`#3417`: a document-event batch paints every read before the next one starts", async () => {
+  const { held, rowsFor, onApi, keys } = heldScopedReads();
+  await withDocumentsView({ onApi }, async ({ view, byId }) => {
+    await view.show();
+    const scroller = byId("scroll-area");
+    scroller.scrollTop = 700;
+    view.chooseChannelScope("build");
+    await flush([]);
+    // One event per round, the oldest read answering each time, and an
+    // event landing during the event refresh itself from the second
+    // round on. Two loops superseding each other never painted the new
+    // channel here; one stream paints it, then every re-read after it.
+    for (let round = 0; round < 6; round += 1) {
+      const key = round === 0 ? "lead-doc" : `build-${round - 1}`;
+      view.takeDocumentEvent({ key });
+      view.takeDocumentEvent({ key });
+      await flush([]);
+      assert.equal(held.length, round + 1,
+        `round ${round}: an event started a read beside the one standing`);
+      held[round].gate.resolve({ documents: rowsFor("build", `build-${round}`), total: 1 });
+      await flush([]);
+      assert.deepEqual(keys(byId), [`build-${round}`],
+        `round ${round}: the read that answered didn't paint`);
+      assert.equal(scroller.scrollTop, scroller.scrollHeight,
+        `round ${round}: the list left its newest end`);
+      assert.equal(held.length, round + 2,
+        `round ${round}: the batch didn't coalesce into one owed re-read`);
+    }
+    held[6].gate.resolve({ documents: rowsFor("build", "build-6"), total: 1 });
+    await flush([]);
+    assert.deepEqual(keys(byId), ["build-6"]);
+    assert.equal(held.length, 7, "the batch kept reading after it ended");
+  });
+});
+
+test("`#3417`: a superseded landing that throws reports nothing, and the newer one paints", async () => {
+  const { held, rowsFor, onApi, keys } = heldScopedReads();
+  await withDocumentsView({ onApi }, async ({ view, byId, statuses }) => {
+    await view.show();
+    const scroller = byId("scroll-area");
+    scroller.scrollTop = 700;
+    view.chooseChannelScope("build");
+    await flush([]);
+    view.chooseChannelScope("lead");
+    await flush([]);
+    assert.equal(held.length, 2, "the newer landing didn't supersede the one standing");
+    held[0].gate.reject(new Error("the old scope's read failed"));
+    await flush([]);
+    await drain();
+    assert.ok(!statuses.some((text) => text.includes("old scope")),
+      `a dead landing reported its error: ${statuses.join(" | ")}`);
+    assert.equal(held.length, 2, "a superseded landing re-drove itself after throwing");
+    held[1].gate.resolve({ documents: rowsFor("lead"), total: 1 });
+    await flush([]);
+    assert.deepEqual(keys(byId), ["lead-doc"]);
+    assert.equal(scroller.scrollTop, scroller.scrollHeight,
+      "the newer landing didn't land at its newest end");
+  });
+});
+
+test("`#3417`: an owed re-read carries a failed landing's place, then the list is the reader's again", async () => {
+  const { held, rowsFor, onApi, keys } = heldScopedReads();
+  await withDocumentsView({ onApi }, async ({ view, byId, statuses }) => {
+    await view.show();
+    const scroller = byId("scroll-area");
+    scroller.scrollTop = 700;
+    view.chooseChannelScope("build");
+    await flush([]);
+    view.takeDocumentEvent({ key: "lead-doc" });
+    await flush([]);
+    held[0].gate.reject(new Error("the landing read failed"));
+    await flush([]);
+    assert.equal(held.length, 2, "the owed re-read didn't follow the failed landing");
+    held[1].gate.resolve({ documents: rowsFor("build"), total: 1 });
+    await flush([]);
+    assert.deepEqual(keys(byId), ["build-doc"]);
+    assert.equal(scroller.scrollTop, scroller.scrollHeight,
+      "the owed re-read painted the new channel at the old channel's offset");
+    assert.ok(!statuses.some((text) => text.includes("landing read failed")),
+      `a landing its re-read repaired still reported the failure: ${statuses.join(" | ")}`);
+    // The fresh landing is spent, so a return keeps the place the reader
+    // moved to rather than landing the channel afresh.
+    scroller.scrollTop = 500;
+    const showing = view.show();
+    await flush([]);
+    assert.equal(held.length, 3, "the return didn't re-read the list");
+    held[2].gate.resolve({ documents: rowsFor("build"), total: 1 });
+    await showing;
+    assert.equal(scroller.scrollTop, 500, "the return treated a landed list as still owed a fresh landing");
+  });
+});
+
+test("`#3417`: a superseded deep refresh that throws on a later page says it painted nothing", async () => {
+  const rows = ["a", "b", "c", "d", "e"].map((key, i) => docRow(key, (i + 1) * 100));
+  const page = deferredCheck();
+  let phase = 0;
+  const answer = (path) => {
+    if (path.includes("channel=lead")) {
+      return { documents: [{ ...docRow("fresh", 600), mentions: [{ channel_id: "lead", message_id: "600", posted_ms: 600 }] }], total: 1 };
+    }
+    if (phase === 0) return { documents: rows, total: 5 };
+    if (!path.includes("before_ms=")) return { documents: [rows[2], rows[3], docRow("f", 600)], total: 4 };
+    return page.promise;
+  };
+  await withMeasuredList(answer, async ({ list, cards }) => {
+    await list.refresh();
+    phase = 1;
+    const deep = list.refresh();
+    await flush([]);
+    await flush([]);
+    list.setChannelFilter("lead");
+    await list.refresh();
+    assert.deepEqual(cards().map((kid) => kid.getAttribute("data-key")), ["fresh"]);
+    page.reject(new Error("the old window's page failed"));
+    assert.equal(await deep, false, "a superseded page's failure reached its caller");
+    assert.deepEqual(cards().map((kid) => kid.getAttribute("data-key")), ["fresh"],
+      "the superseded deep refresh painted after throwing");
+  });
+});
+
+test("`#3417`: a view return re-measures Fetch, and a size change does it without a label", async () => {
+  const rows = [docRow("a", 100), docRow("b", 200)];
+  const checks = [];
+  const onApi = (path) => {
+    const key = freshnessKey(path);
+    if (!key) return undefined;
+    const gate = deferredCheck();
+    checks.push({ key, gate });
+    return gate.promise;
+  };
+  const watchers = [];
+  const savedObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; watchers.push(this); }
+    observe(element) { this.element = element; }
+    disconnect() { this.disconnected = true; }
+  };
+  try {
+    await withDocumentsView({ listRows: rows, onApi }, async ({ view, byId }) => {
+      const refreshItem = byId("docs-fetch-refresh");
+      refreshItem.setAttribute("data-act", "refresh");
+      const button = byId("docs-fetch");
+      // Ten pixels a character on a phone, a fixed box at a desk, and
+      // nothing at all while navigation has the button hidden.
+      let desk = false;
+      button.getBoundingClientRect = () => ({
+        width: button.hidden ? 0 : desk ? 68 : button.textContent.length * 10,
+      });
+      const reserved = {};
+      byId("docs-filter-bar").style = {
+        setProperty: (name, value) => { reserved[name] = value; },
+      };
+      await view.show();
+      assert.equal(watchers.length, 1, "the view didn't watch Fetch's size");
+      assert.equal(watchers[0].element, button, "the watcher stands on something else");
+      dispatchClick(refreshItem);
+      await flush([]);
+      assert.equal(reserved["--docs-fetch-width"], "170px");
+      // The reader switches to Channel and the check counts there: the
+      // hidden button measures nothing, so the old reserve stands.
+      button.hidden = true;
+      checks[0].gate.resolve({ update_available: false });
+      await flush([]);
+      assert.equal(button.textContent, "Checking 1/2 fetched…");
+      assert.equal(reserved["--docs-fetch-width"], "170px",
+        "a hidden button moved the reserve");
+      button.hidden = false;
+      await view.show();
+      assert.equal(reserved["--docs-fetch-width"], "210px",
+        "the return kept the reserve of the label the reader left");
+      // A window crossing regimes changes the box without changing the
+      // words, which no label or showing can see.
+      desk = true;
+      watchers[0].callback();
+      assert.equal(reserved["--docs-fetch-width"], "68px",
+        "the desk box didn't reach the reserve");
+      desk = false;
+      watchers[0].callback();
+      assert.equal(reserved["--docs-fetch-width"], "210px",
+        "the phone box didn't reach the reserve on the way back");
+      // A run that finishes while the reader is away leaves it too wide.
+      button.hidden = true;
+      checks[1].gate.resolve({ update_available: false });
+      await flush([]);
+      assert.equal(button.textContent, "Fetch");
+      assert.equal(reserved["--docs-fetch-width"], "210px");
+      button.hidden = false;
+      await view.show();
+      assert.equal(reserved["--docs-fetch-width"], "50px",
+        "the return kept a finished run's reserve");
+    });
+  } finally {
+    if (savedObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = savedObserver;
+  }
+});
+
+test("`#3417`: a fetch follow-up behind a landing doesn't put its card back where the old channel had it", async () => {
+  const lead = ["a", "b", "c", "d", "e", "f"].map((key, i) => ({
+    ...scopedRow(key, (i + 1) * 100, "lead"), fetched: false, fetched_ms: null,
+  }));
+  const build = ["x", "y", "c"].map((key, i) => scopedRow(key, (i + 1) * 100, "build"));
+  const post = deferredCheck();
+  const reads = [];
+  let phase = 0;
+  const answer = (path, options) => {
+    if (options?.method === "POST") return post.promise;
+    if (phase === 0) return { documents: lead, total: lead.length };
+    const gate = deferredCheck();
+    reads.push(gate);
+    return gate.promise;
+  };
+  await withMeasuredList(answer, async ({ list, scroller, cards, topOf }) => {
+    list.setChannelFilter("lead");
+    await list.refresh();
+    phase = 1;
+    scroller.scrollTop = 200;
+    assert.equal(topOf("c"), 0, "fixture: card c is not at the band's top");
+    const download = cards().find((kid) => kid.getAttribute("data-key") === "c")
+      ?.children.find((kid) => String(kid.className).includes("doc-download"));
+    dispatchClick(download);
+    await flush([]);
+    // The scope changes while the fetch stands, and its follow-up joins
+    // the re-read owed behind the fresh landing.
+    list.setChannelFilter("build");
+    const landing = list.refresh({ top: 0, follow: true });
+    await flush([]);
+    post.resolve({ fetched: [{ key: "c", title: "c fetched title", version: null, fetched_ms: 999 }] });
+    await flush([]);
+    assert.equal(reads.length, 1, "the fetch follow-up started a read beside the landing");
+    reads[0].resolve({ documents: build, total: build.length });
+    assert.equal(await landing, true);
+    await flush([]);
+    assert.equal(reads.length, 2, "the follow-up didn't earn its owed re-read");
+    reads[1].resolve({ documents: build, total: build.length });
+    await flush([]);
+    await drain();
+    assert.equal(scroller.scrollTop, scroller.scrollHeight,
+      "the tapped card's old place pulled the new channel off its newest end");
   });
 });

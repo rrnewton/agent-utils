@@ -44,14 +44,21 @@ export interface DocumentsListPlace {
 /** The Documents list's commands. */
 export interface DocumentsList {
   /**
-   * Redraw from the server. With `place`, land there after the rows render
-   * (the bottom where `follow`, else exactly `top`); without it, keep the
-   * scroller's current place by the same rule. Says whether this read is
-   * the one that painted: a refresh or scope change that started later
-   * supersedes it, and its caller mustn't apply a landing or clear a
-   * flag on the strength of an answer that painted nothing (`#3417`).
+   * Redraw from the server, in the list's one refresh stream (`#3417`).
+   * With `place`, land there after the rows render (the bottom where
+   * `follow`, else exactly `top`); without it, keep the scroller's
+   * current place by the same rule. A landing — a named place, or
+   * `landing` where the place itself is nothing recorded — supersedes
+   * whatever stands, as a scope change does. Every bare ask (the minute
+   * tick, a document event, a pull, a fetch follow-up) instead joins
+   * one owed re-read behind the read standing, so each read paints
+   * before the next one starts and a batch can't starve the reader.
+   * Says whether this ask's read is the one that painted: a superseded
+   * read answers false whether it landed late or threw, and its caller
+   * mustn't apply a landing, clear a flag, or report an error on the
+   * strength of an answer that painted nothing.
    */
-  refresh(place?: DocumentsListPlace): Promise<boolean>;
+  refresh(place?: DocumentsListPlace, options?: { landing?: boolean }): Promise<boolean>;
   /** Fetch the unfetched rows whose cards are on screen, newest first; how many arrived. */
   fetchVisible(progress?: (done: number, total: number) => unknown): Promise<number>;
   /** Fetch unfetched rows last mentioned at or after `cutoffMs`. */
@@ -112,6 +119,24 @@ export interface DocumentsList {
   /** The row held for `key`, or null where the list has not drawn it (`#2006`). */
   rowFor(key: string): DocumentRow | null;
   unmount(): void;
+}
+
+/** One caller waiting on the refresh stream (`#3417`). */
+interface RefreshWaiter {
+  resolve(painted: boolean): void;
+  reject(error: unknown): void;
+}
+
+/**
+ * One read of the refresh stream: the place it lands on, the landing
+ * waiting on it where one is, and the bare asks it answers. A landing
+ * rides separately because an owed re-read can inherit it, place and
+ * all, where its own read failed.
+ */
+interface RefreshRun {
+  place?: DocumentsListPlace;
+  landing?: RefreshWaiter;
+  waiters: RefreshWaiter[];
 }
 
 const LIST_ID = "documents-list";
@@ -393,9 +418,6 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   let undoOffer: { key: string; timer: ReturnType<typeof setTimeout> } | null = null;
   // A committed swipe's click, claimed so the card does not also open.
   let swipeClaimedClick = false;
-  // A document event's re-read standing, and one more owed (`#2852`).
-  let eventRefreshing = false;
-  let eventRefreshAgain = false;
 
   function visibleRows(): readonly DocumentRow[] {
     const held = states.states();
@@ -745,6 +767,17 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   let loadingOlder = false;
   // `#3206`: which refresh is the newest; a superseded one paints nothing, however late it lands.
   let refreshGeneration = 0;
+  // The refresh stream (`#3417`): the read standing, and the bare asks
+  // coalesced into the one re-read owed behind it. Only a landing or a
+  // scope change takes the standing read's place; nothing else starts
+  // a read beside it, which is what let a document-event batch and a
+  // landing supersede each other without either painting.
+  let refreshStanding: RefreshRun | null = null;
+  let refreshOwed: RefreshWaiter[] | null = null;
+  // How many landings and scope changes have taken the list somewhere
+  // else (`#3417`): a place captured before one describes the list the
+  // reader left, so a fetch that ends after it mustn't restore it.
+  let refreshLandings = 0;
   // Whether the last render put a captured place back (`#1999`): a refresh
   // whose redraw already restored the reader's relative place must not be
   // overwritten by the absolute offset the refresh captured before its reads.
@@ -1183,6 +1216,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     // refresh (whose re-read can re-title cards and grow them) each get
     // the card put back at the top the tap found it at.
     const place = captureCardPlace(row.key);
+    const era = refreshLandings;
     const hadError = errors.has(row.key);
     busy.add(row.key);
     errors.delete(row.key);
@@ -1194,14 +1228,17 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       try {
         await refresh();
       } finally {
-        restoreCardPlace(place);
+        // Behind a landing this re-read paints the list the reader was
+        // taken to (`#3417`); the tapped card's old top isn't a place
+        // in it, however the card itself came along.
+        if (era === refreshLandings) restoreCardPlace(place);
       }
       // A retry that lands replaces the failure it retried (`#1999`): the
       // status line must not go on saying the fetched document failed.
       if (hadError) deps.onStatus?.(`Fetched ${row.file_name}.`);
     } else {
       render(rowsNow);
-      restoreCardPlace(place);
+      if (era === refreshLandings) restoreCardPlace(place);
     }
   }
 
@@ -1215,14 +1252,30 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     deps.onOpen(row.key);
   }
 
-  async function refresh(place?: DocumentsListPlace): Promise<boolean> {
+  /**
+   * One read of the stream. The generation guards every await in it,
+   * a rejection included (`#3417`): a read a landing or a scope change
+   * superseded answers false however it ended, so a dead landing
+   * can't report its error and a dead page can't reach its caller.
+   * Only the read still standing throws.
+   */
+  async function refreshRead(place?: DocumentsListPlace): Promise<boolean> {
+    const generation = ++refreshGeneration;
+    try {
+      return await refreshReadAt(generation, place);
+    } catch (error) {
+      if (generation !== refreshGeneration) return false;
+      throw error;
+    }
+  }
+
+  async function refreshReadAt(generation: number, place?: DocumentsListPlace): Promise<boolean> {
     // Keep the reader's place across the redraw, as the message views do: a reader parked
     // at the bottom follows newly appended documents there (which is also how entering the
     // list at its newest end lands at the bottom); anyone else stays where they were.
     // A caller returning to the list (`#1264`) names the place instead: it was
     // recorded when the document opened, because by return time the shared
     // scroller holds the reader's place, not the list's.
-    const generation = ++refreshGeneration;
     const scroller = scrollerOrNull();
     const follow = place ? place.follow : scroller !== null && listOnScreen() && atBottom(scroller, FOLLOW_SLACK_PX);
     const top = place ? place.top : scroller ? scroller.scrollTop : 0;
@@ -1291,6 +1344,92 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       else if (place || !anchoredOnRender) deps.toPosition(scroller, top);
     }
     return true;
+  }
+
+  /**
+   * Drive the stream from `first` until nothing is owed (`#3417`). The
+   * read standing always settles — painting, answered false where a
+   * landing or a scope change superseded it, or throwing where it
+   * still stands — before the owed re-read starts, so a continuing
+   * batch costs reads without starving the reader. A run another one
+   * replaced settles its own callers and stops there, since the newer
+   * driver owns whatever is owed; that's also what keeps a hung
+   * superseded read from holding the stream behind it.
+   *
+   * A landing that painted is answered at once and the re-read behind
+   * it is bare, so it keeps wherever the reader has moved to. A
+   * landing whose read failed hasn't landed anyone, so the re-read
+   * inherits it whole rather than painting the new channel at the
+   * offset it captured; only a failure with nothing owed reaches it.
+   */
+  async function driveRefresh(first: RefreshRun): Promise<void> {
+    let run = first;
+    for (;;) {
+      refreshStanding = run;
+      let painted = false;
+      let failure: { error: unknown } | null = null;
+      try {
+        painted = await refreshRead(run.place);
+      } catch (error) {
+        failure = { error };
+      }
+      if (failure !== null) {
+        for (const waiter of run.waiters) waiter.reject(failure.error);
+        if (refreshStanding !== run) {
+          run.landing?.resolve(false);
+          return;
+        }
+        const owed = refreshOwed;
+        refreshOwed = null;
+        if (owed === null) {
+          refreshStanding = null;
+          run.landing?.reject(failure.error);
+          return;
+        }
+        run = { place: run.landing ? run.place : undefined, landing: run.landing, waiters: owed };
+        continue;
+      }
+      for (const waiter of run.waiters) waiter.resolve(painted);
+      run.landing?.resolve(painted);
+      if (refreshStanding !== run) return;
+      const owed = refreshOwed;
+      refreshOwed = null;
+      if (owed === null) {
+        refreshStanding = null;
+        return;
+      }
+      run = { waiters: owed };
+    }
+  }
+
+  /** Start the owed re-read where nothing stands; a scope change can leave one behind it. */
+  function pumpRefresh(): void {
+    if (refreshStanding !== null || refreshOwed === null) return;
+    const waiters = refreshOwed;
+    refreshOwed = null;
+    void driveRefresh({ waiters });
+  }
+
+  function refresh(place?: DocumentsListPlace, options?: { landing?: boolean }): Promise<boolean> {
+    return new Promise<boolean>((resolve, reject) => {
+      const waiter: RefreshWaiter = { resolve, reject };
+      // A landing supersedes whatever stands, and a named place is one
+      // however it was asked. What was already owed stays owed behind
+      // it, since the asks that coalesced there still want their read.
+      if (options?.landing || place !== undefined) {
+        refreshLandings += 1;
+        void driveRefresh({ place, landing: waiter, waiters: [] });
+        return;
+      }
+      if (refreshStanding !== null) {
+        (refreshOwed ??= []).push(waiter);
+        return;
+      }
+      const waiters = refreshOwed ?? [];
+      refreshOwed = null;
+      waiters.push(waiter);
+      void driveRefresh({ waiters });
+    });
   }
 
   /**
@@ -1528,10 +1667,20 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       const scope = typeof channel === "string" && channel !== "" ? channel : null;
       if (scope === channelScope) return false;
       channelScope = scope;
-      // Reads in flight are the old scope's: their answers paint nothing.
+      // Reads in flight are the old scope's: their answers paint nothing,
+      // and the stream doesn't wait behind one, however long it hangs.
       // The held rows stay until the new scope's answer replaces them, and
       // `visibleRows` keeps the old channel's cards off any redraw meanwhile.
       refreshGeneration += 1;
+      refreshLandings += 1;
+      refreshStanding = null;
+      // A caller that wants the new scope drawn now starts its landing in
+      // this same task, and what's owed rides behind it. Where none does
+      // — a document open over the list — the owed read still goes.
+      if (refreshOwed !== null) {
+        if (typeof queueMicrotask === "function") queueMicrotask(pumpRefresh);
+        else pumpRefresh();
+      }
       endUndoOffer();
       return true;
     },
@@ -1549,16 +1698,11 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
       if (typeof key !== "string" || busy.has(key)) return;
       if (!rowsNow.some((row) => row.key === key) || !listOnScreen()) return;
       errors.delete(key);
-      // One re-read at a time: a batch's events coalesce into the refresh
-      // standing plus one more, never one read per document.
-      if (eventRefreshing) { eventRefreshAgain = true; return; }
-      eventRefreshing = true;
-      void (async () => {
-        try {
-          do { eventRefreshAgain = false; await refresh(); } while (eventRefreshAgain);
-        } catch { /* the minute's re-check says the same rows */ }
-        eventRefreshing = false;
-      })();
+      // The stream coalesces a batch (`#3417`): events during a read join
+      // the one re-read owed behind it, never one read per document and
+      // never a read beside a landing. The minute's re-check says the
+      // same rows where this one fails.
+      void refresh().catch(() => undefined);
     },
     unmount(): void {
       endUndoOffer();

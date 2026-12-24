@@ -128,6 +128,16 @@ edge with a priced case, and reserves Fetch's busy width by measure. A
 document link no longer spends the first visit, since the reader hides
 the selector it would have met.
 
+The delta review then drove the races a round further, and its successor
+serializes the list's refreshes rather than letting a landing and a
+document-event batch supersede each other without either painting. Bare
+asks coalesce into the re-read owed behind the one standing, a superseded
+read that throws reports nothing, and a failed landing gives its place to
+that re-read instead of leaving the new channel at the old offset. Every
+showing of the list also re-measures Fetch, with a watcher on the button
+for a window crossing regimes, since a run that counted in Channel left
+the reserve of the label the reader had left.
+
 Two limits are worth stating. A document's reader still shows every
 channel's mentions once it's open by link, because the document is the
 subject there rather than the list. And the page fit test's other views

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.21.2 — 2026-12-23
+
+Changing channel in Documents no longer waits out a batch of document events: the new channel paints, and the updates that arrived while it loaded follow in one re-read. A Fetch run that counted or finished in another view also leaves the filter chips the room its button really needs when you come back. (#3417 docs-channel-filter)
+
 ## 0.21.1 — 2026-12-23
 
 The Documents channel filter now fits with the bar in the header as well as in the dock, and a long Fetch run can't cover the filter chips. Scrolling just after changing channel no longer mixes the old channel's documents into the new list, a background refresh can't leave the new list at the old channel's place, and opening a document link doesn't use up the first visit that shows All.
