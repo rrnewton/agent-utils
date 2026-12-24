@@ -30,6 +30,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import TypedDict, cast
 
 from playwright.sync_api import Page, sync_playwright
 import browser_waits
@@ -43,6 +44,37 @@ HEIGHT_KEY = "vibe-talk.voice.discuss-timeline-height"
 COLLAPSED_KEY = "vibe-talk.voice.discuss-timeline-collapsed"
 
 Json = dict[str, object]
+
+
+class PaneState(TypedDict):
+    gone: bool
+    height: float
+    top: float
+    bottom: float
+    head: float
+    roomGone: bool
+
+
+class PanelState(TypedDict):
+    top: float
+    bottom: float
+    height: float
+    scrollHeight: int
+    clientHeight: int
+
+
+class ComposeState(TypedDict):
+    top: float
+    bottom: float
+
+
+class SweepState(TypedDict):
+    panel: PanelState
+    headBottom: float
+    compose: ComposeState
+    composerInside: bool
+    covered: list[str]
+    panes: dict[str, PaneState]
 
 
 def check(condition: bool, message: str) -> None:
@@ -209,6 +241,47 @@ PANES_FIT = """() => {
     && ['discuss-current-section', 'discuss-timeline-section', 'discuss-latest', 'discuss-followup', 'discuss-send'].every(inside);
 }"""
 
+# `#3433 clipped-stills`: one cap's worth of panel geometry. A pane is gone whole or at
+# least its own header row, the composer stands inside the panel, and a panel that fits
+# has nothing under that composer. The photographed scenes sit at two caps; the fault
+# lived between them, where flex shrink passed through every sliced height, so the walk
+# sweeps the caps instead of trusting the frames it happened to photograph.
+PANE_SWEEP = """() => {
+  const panel = document.getElementById('discuss-panel');
+  const p = panel.getBoundingClientRect();
+  const compose = panel.querySelector('.discuss-compose').getBoundingClientRect();
+  const panes = {};
+  for (const [id, head] of [['discuss-current-section', '#discuss-current-head'],
+      ['discuss-timeline-section', '#discuss-timeline-head'],
+      ['discuss-latest', '.discuss-qa > summary'],
+      ['discuss-search', '#discuss-search-input']]) {
+    const el = document.getElementById(id);
+    const gone = !el || el.hidden || el.getClientRects().length === 0;
+    const r = gone ? null : el.getBoundingClientRect();
+    const h = gone ? null : el.querySelector(head);
+    panes[id] = { gone, height: r ? r.height : 0, top: r ? r.top : 0, bottom: r ? r.bottom : 0,
+                  head: h ? h.getBoundingClientRect().height : 0,
+                  roomGone: !!(el && el.hasAttribute('data-room-gone')) };
+  }
+  const rows = [panel.querySelector('.discuss-status-row'),
+    ...['discuss-search', 'discuss-status-detail', 'discuss-current-section',
+        'discuss-timeline-section', 'discuss-latest', 'discuss-draft-offer']
+      .map((id) => document.getElementById(id))];
+  const covered = rows.filter((el) => el && !el.hidden && el.getClientRects().length > 0
+    && el.getBoundingClientRect().bottom > compose.top + 1).map((el) => el.id || el.className);
+  const parts = [panel.querySelector('.discuss-compose'),
+    ...['discuss-followup', 'discuss-save-draft', 'discuss-send'].map((id) => document.getElementById(id))];
+  return {
+    panel: { top: p.top, bottom: p.bottom, height: p.height,
+             scrollHeight: panel.scrollHeight, clientHeight: panel.clientHeight },
+    headBottom: document.getElementById('discuss-head').getBoundingClientRect().bottom,
+    compose: { top: compose.top, bottom: compose.bottom },
+    composerInside: parts.every((el) => { const r = el.getBoundingClientRect();
+      return r.height > 0 && r.top >= p.top - 1 && r.bottom <= p.bottom + 1; }),
+    covered, panes,
+  };
+}"""
+
 
 class Walk:
     def __init__(self, page: Page, instance: Instance, phone: bool, shots: Path | None, tag: str) -> None:
@@ -246,6 +319,76 @@ class Walk:
         check(bool(self.page.evaluate(PANES_FIT)),
               f"{self.tag}: {what}: the panes, Latest or the composer left the panel, or the panel scrolls: "
               f"{json.dumps(self.page.evaluate(GEOMETRY))}")
+
+    def pane_state(self, what: str) -> SweepState:
+        """`#3433 clipped-stills`: no pane sliced at this cap, and the composer whole in it.
+
+        A panel that fits also has nothing under its sticky composer. One that doesn't is
+        a panel whose fixed rows and the one pane it kept are taller than it is, and that
+        panel scrolls; what it may never do is slice a pane between gone and its header.
+        """
+        self.page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        state = cast(SweepState, self.page.evaluate(PANE_SWEEP))
+        for pane_id, pane in state["panes"].items():
+            check(pane["gone"] or float(pane["height"]) >= float(pane["head"]) + 1,
+                  f"{self.tag}: {what}: {pane_id} stands sliced at {pane['height']}px "
+                  f"under a {pane['head']}px header: {json.dumps(state)}")
+        check(bool(state["composerInside"]),
+              f"{self.tag}: {what}: the composer isn't whole inside the panel: {json.dumps(state)}")
+        if int(state["panel"]["scrollHeight"]) <= int(state["panel"]["clientHeight"]) + 1:
+            check(not state["covered"],
+                  f"{self.tag}: {what}: a panel that fits still has rows under its composer: {json.dumps(state)}")
+        return state
+
+    def sweep_floating_caps(self) -> None:
+        """Every cap a floating panel can take, by the channel composer's lift alone.
+
+        Its window stays 800px tall throughout, because that lift — not the window — is
+        what squeezes this panel, and a viewport query never sees it.
+        """
+        page = self.page
+        held = page.evaluate("""() => ['discuss-panel', 'discuss-current-section'].map(
+          (id) => document.getElementById(id).style.getPropertyValue('--composer-top'))""")
+        seen: dict[str, object] = {}
+        try:
+            for cap in (481, 460, 420, 380, 340, 300, 270, 250, 230, 210, 192):
+                # The stylesheet's cap at this height: 800 less 6rem less the lift and its 4px.
+                lift = 800 - 96 - 4 - cap
+                page.evaluate("""(lift) => { for (const id of ['discuss-panel', 'discuss-current-section'])
+                  document.getElementById(id).style.setProperty('--composer-top', `${lift}px`); }""", lift)
+                state = self.pane_state(f"floating cap {cap}px")
+                check(abs(float(state["panel"]["height"]) - cap) <= 1,
+                      f"{self.tag}: the lift left a {state['panel']['height']}px panel, not {cap}px")
+                seen[str(cap)] = {pane_id: ("gone" if pane["gone"] else round(float(pane["height"]), 1))
+                                  for pane_id, pane in state["panes"].items()}
+            # At the floor the pane it kept is reachable whole, not merely present: scrolled
+            # to the panel's end it stands between the sticky head and the sticky composer.
+            page.evaluate("() => { const p = document.getElementById('discuss-panel'); p.scrollTop = p.scrollHeight; }")
+            state = self.pane_state("floating cap 192px scrolled to its end")
+            standing = [pane for pane in state["panes"].values() if not pane["gone"]]
+            check(len(standing) == 1 and float(standing[0]["top"]) >= float(state["headBottom"]) - 1
+                  and float(standing[0]["bottom"]) <= float(state["compose"]["top"]) + 1,
+                  f"{self.tag}: the pane a 192px panel kept can't be scrolled whole into view: {json.dumps(state)}")
+            page.evaluate("() => { document.getElementById('discuss-panel').scrollTop = 0; }")
+        finally:
+            page.evaluate("""(held) => { ['discuss-panel', 'discuss-current-section'].forEach((id, at) => {
+              const style = document.getElementById(id).style;
+              if (held[at]) style.setProperty('--composer-top', held[at]);
+              else style.removeProperty('--composer-top'); }); }""", held)
+            self.pane_state("floating cap restored")
+        self.sidecar["floating_caps"] = seen
+
+    def sweep_heights(self, what: str, heights: tuple[int, ...], width: int) -> None:
+        """The same invariant where the window's height is what sizes the panel."""
+        page = self.page
+        seen: dict[str, object] = {}
+        for height_px in heights:
+            page.set_viewport_size({"width": width, "height": height_px})
+            page.wait_for_function(f"() => window.innerHeight === {height_px}")
+            state = self.pane_state(f"{what} at {height_px}px")
+            seen[str(height_px)] = {pane_id: ("gone" if pane["gone"] else round(float(pane["height"]), 1))
+                                    for pane_id, pane in state["panes"].items()}
+        self.sidecar[what.replace(' ', '_')] = seen
 
     def open_discuss(self) -> None:
         page = self.page
@@ -568,6 +711,8 @@ def walk(page: Page, phone: bool, shots: Path | None, tag: str, whole: bool = Tr
         drive.ask("Who reviews the fix?")
         drive.ask("When does it ship?")
         drive.fits("the default panel")
+        if whole and not phone:
+            drive.sweep_floating_caps()
         if phone:
             # The phone's half sheet: a Latest pair stands, so the timeline is collapsed by
             # default (no choice kept) and the answer has the room.
@@ -575,6 +720,12 @@ def walk(page: Page, phone: bool, shots: Path | None, tag: str, whole: bool = Tr
                   and page.evaluate(f"localStorage.getItem({json.dumps(COLLAPSED_KEY)})") is None,
                   f"{tag}: the half sheet did not collapse the timeline by default beside a Latest pair")
             drive.latest_lines("half sheet default", "When does it ship?")
+            if whole:
+                # The half sheet at every height a keyboard or a short phone leaves it,
+                # 601px included: a viewport tier at 600 would have changed the rules
+                # exactly where the sheet was still too short for them.
+                drive.sweep_heights("half sheet", (915, 800, 700, 650, 601, 579, 560, 500, 400, 331, 915), 412)
+                drive.fits("the half sheet restored")
             if not whole:
                 # The other theme's phone corner: the two-lines bar at the half-sheet default
                 # (above) and with the keyboard up, nothing else again.
@@ -595,6 +746,10 @@ def walk(page: Page, phone: bool, shots: Path | None, tag: str, whole: bool = Tr
         page.wait_for_function(
             "() => document.getElementById('discuss-timeline-section').getAttribute('data-collapsed') === 'false'")
         check(bool(page.evaluate(TOP_ROW_WHOLE)), f"{tag}: the timeline's top row stands with its first line cut off")
+        if phone:
+            drive.sweep_heights("full sheet", (915, 700, 601, 579, 470, 400, 360, 915), 412)
+        else:
+            drive.sweep_heights("docked column", (800, 700, 620, 601, 579, 500, 430, 380, 340, 800), 1280)
         drive.boundary()
         drive.keys()
         drive.collapse_and_hint()
@@ -632,7 +787,7 @@ def main() -> int:
             walk(context.new_page(), touch, args.screenshots, tag, whole)
             context.close()
         browser.close()
-    print("discuss split browser: held summary, drag, keys, collapse hint, reload, Latest to its end, blur holds, keyboard up passed")
+    print("discuss split browser: held summary, drag, keys, collapse hint, reload, Latest to its end, blur holds, keyboard up, pane caps swept passed")
     return 0
 
 

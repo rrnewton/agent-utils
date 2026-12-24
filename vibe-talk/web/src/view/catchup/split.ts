@@ -7,8 +7,8 @@
 //
 // This module owns the timeline pane's size and fold (kept per device through the injected
 // keeps, never sent to the server), the boundary's pointer and keyboard handling, the
-// collapsed header's count and new-summary hint, the clipped-edge marks the panes' fades
-// read (`#3433 clipped-stills`), and the scroll-owner helpers the panel
+// collapsed header's count and new-summary hint, which panes have room to stand and
+// the clipped-edge marks their fades read (`#3433 clipped-stills`), and the scroll-owner helpers the panel
 // draws through: nothing here writes the summary pane's scroll position, and a timeline
 // redraw keeps the reader's row where it stood (owner request 370). The stylesheet lays the
 // panes out (22-discuss.css); this code only states the choices on the elements.
@@ -93,9 +93,68 @@ export function timelineNewHint(fresh: number): string {
   return fresh === 1 ? "1 new summary" : `${fresh} new summaries`;
 }
 
+/**
+ * `#3433 clipped-stills`: one pane asking for room. `floor` is the least it can stand at —
+ * its header row, or the timeline's header and a row of body — and `want` is what it should
+ * keep before a pane behind it gets anything, where that differs: the Latest pair reserves
+ * its header and two whole lines, or a summary header beside it would take the second line.
+ */
+export interface PaneRoom {
+  id: string;
+  floor: number;
+  want?: number;
+}
+
+/**
+ * The panes that fit `available` pixels, in the order they were asked for. A pane stands
+ * whole or not at all, which flex shrink can't say at any floor: a floor of nothing passes
+ * through every sliced height as a panel's cap falls, and real floors together overflow a
+ * short panel under its sticky composer. The first pane always stands, even where the fixed
+ * rows alone overflow the panel, because that panel scrolls it whole between its sticky
+ * head and composer and a panel with no pane at all would have lost the summary for nothing.
+ * A pixel of tolerance keeps a pane that fits to within rounding.
+ */
+export function panesThatFit(available: number, panes: readonly PaneRoom[]): string[] {
+  const standing: string[] = [];
+  let room = available;
+  for (const pane of panes) {
+    if (standing.length > 0 && pane.floor > room + 1) continue;
+    standing.push(pane.id);
+    room = Math.max(0, room - Math.max(pane.floor, pane.want ?? pane.floor));
+  }
+  return standing;
+}
+
+/**
+ * A computed `min-height` in pixels, where the stylesheet's floors are concerned: a length,
+ * a share of the panel's content height, or the `max()` of the two a docked summary keeps.
+ * Chromium resolves the rest — `calc()`, rems, a measured variable — to pixels already, and
+ * anything this doesn't recognise answers null rather than a guess.
+ */
+export function cssFloorPx(value: string, contentHeight: number): number | null {
+  const text = value.trim();
+  const length = (one: string): number | null => {
+    const px = /^(-?[\d.]+)px$/.exec(one.trim());
+    if (px !== null) return Number(px[1]);
+    const share = /^(-?[\d.]+)%$/.exec(one.trim());
+    return share === null ? null : (Number(share[1]) / 100) * contentHeight;
+  };
+  const direct = length(text);
+  if (direct !== null) return direct;
+  const group = /^(max|min)\((.*)\)$/.exec(text);
+  if (group === null || group[2] === undefined) return null;
+  const parts = group[2].split(",").map(length);
+  if (parts.some((part) => part === null)) return null;
+  const known = parts as number[];
+  return group[1] === "max" ? Math.max(...known) : Math.min(...known);
+}
+
 /** The element surface the split reads and writes; a host without one of them skips that part. */
 interface SplitElement {
+  id?: string;
   hidden?: boolean;
+  contains?(other: unknown): boolean;
+  classList?: { contains(name: string): boolean };
   textContent: string | null;
   scrollTop?: number;
   scrollHeight?: number;
@@ -165,9 +224,12 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
   let headRows = 0;
   let headSummaries = 0;
   let drag: { startY: number; startPx: number; startScroll: number; max: number; moved: boolean; wasFolded: boolean; px: number } | null = null;
-  // The clipped-edge observers stand once per split, as the Latest watcher does;
-  // a remount only re-adds the scroll listeners its teardown took down.
+  // The room and clipped-edge observers stand once per split, as the Latest watcher
+  // does; a remount only re-adds the listeners its teardown took down.
   let clipsWatched = false;
+  // The summary header as last measured, so its floor survives the pane stepping aside.
+  let currentHeadPx: number | null = null;
+  let sizeObserver: { observe(target: unknown): void } | null = null;
 
   const el = (id: string): SplitElement | null => deps.maybe(id) as unknown as SplitElement | null;
 
@@ -503,17 +565,19 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
    * where it stands scrolled now, as a document read marks its rows (`#2266 vibe-talk-doc-reader-navigator-campaign`,
    * view/documents/reader.ts). A pixel of tolerance keeps the ends honest, since a browser
    * reports a scroller at its foot a fraction short of it; a pane with no scrollport to speak
-   * of — hidden, or shrunk to its border in a short panel — clips nothing. Only a changed
-   * mark is written, so scrolling a long summary doesn't restyle it on every event.
+   * of clips nothing, and neither does one standing at its sticky header alone, where a foot
+   * fade would only fade that header from below. Only a changed mark is written, so scrolling
+   * a long summary doesn't restyle it on every event.
    */
-  function markScrollerClip(box: SplitElement): void {
+  function markScrollerClip(box: SplitElement, headerPx = 0): void {
     const { scrollTop, clientHeight, scrollHeight } = box;
     if (typeof scrollTop !== "number" || typeof clientHeight !== "number"
         || typeof scrollHeight !== "number") return;
     const shown = clientHeight > 1;
     const marks: [string, boolean][] = [
       ["data-clip-top", shown && scrollTop > 1],
-      ["data-clip-bottom", shown && scrollTop + clientHeight < scrollHeight - 1],
+      ["data-clip-bottom", shown && clientHeight > headerPx + 2
+        && scrollTop + clientHeight < scrollHeight - 1],
     ];
     for (const [name, on] of marks) {
       if ((box.getAttribute(name) !== null) === on) continue;
@@ -522,47 +586,178 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
     }
   }
 
-  /**
-   * Keep those marks current. Scrolling is only one way an edge starts or stops clipping:
-   * a redraw, a fold opening, the keyboard and a dragged boundary all do it with no scroll
-   * event of the pane's own, so a resize and a mutation inside the pane mark it again too.
-   * The mutation filter names the attributes that change height and never the marks
-   * themselves, or marking a pane would wake its own observer.
-   */
-  function watchScrollerClips(listen: (el: HTMLElement, type: string, handler: (event: never) => void) => void): void {
-    const boxes: { node: HTMLElement; box: SplitElement }[] = [];
-    for (const id of ["discuss-current-section", "discuss-timeline", "discuss-latest"]) {
-      const node = deps.maybe(id);
-      if (node !== null) boxes.push({ node, box: node as unknown as SplitElement });
+  interface ComputedRoom {
+    display: string;
+    position: string;
+    minHeight: string;
+    maxHeight: string;
+    marginTop: string;
+    marginBottom: string;
+    paddingTop: string;
+    paddingBottom: string;
+    borderTopWidth: string;
+    borderBottomWidth: string;
+    fontSize: string;
+  }
+
+  function computedRoom(node: unknown): ComputedRoom | null {
+    const read = (globalThis as unknown as { getComputedStyle?: (el: unknown) => unknown }).getComputedStyle;
+    if (typeof read !== "function") return null;
+    try {
+      const style = read(node) as Partial<ComputedRoom> | null;
+      return style !== null && typeof style.display === "string" && typeof style.minHeight === "string"
+        ? style as ComputedRoom : null;
+    } catch {
+      return null;
     }
-    if (boxes.length === 0) return;
-    const markAll = (): void => {
-      for (const { box } of boxes) markScrollerClip(box);
+  }
+
+  /**
+   * `#3433 clipped-stills`: decide which panes stand, from the room the panel really has.
+   *
+   * A floating panel's cap isn't its window's height — the channel composer's lift can
+   * squeeze it to 192px in a tall window, and a dragged half sheet can be shorter than any
+   * viewport query expects — so this reads the cap where one stands and the panel's own
+   * height where it doesn't, measures every fixed row the panel is showing now (an opened
+   * status explanation, a draft offer and a Retry all count, which no query could know), and
+   * keeps the panes whose stylesheet floors fit what's left. An open search comes first, then
+   * the Latest pair, the summary and the timeline; a pane holding the focus comes before all
+   * of them, so shrinking a window never takes the focus away with the pane it stood in.
+   * The summary's floor is stated first from its header as measured, because its counts line
+   * may wrap and a fixed floor was either short of that header or taller than a keyboard-up
+   * sheet's whole room for panes.
+   */
+  function statePaneRoom(): void {
+    const panelNode = deps.maybe("discuss-panel");
+    const panel = panelNode as unknown as SplitElement | null;
+    if (panelNode === null || panel === null || panel.hidden === true) return;
+    if (typeof panel.clientHeight !== "number" || panel.clientHeight <= 0) return;
+    const panelStyle = computedRoom(panelNode);
+    if (panelStyle === null) return;
+    const px = (value: string): number => {
+      const known = parseFloat(value);
+      return Number.isFinite(known) ? known : 0;
     };
-    markAll();
-    for (const { node, box } of boxes) listen(node, "scroll", (() => markScrollerClip(box)) as never);
+
+    const head = rectHeight(el("discuss-current-head"));
+    if (head !== null && head > 0 && head !== currentHeadPx) {
+      currentHeadPx = head;
+      // The border over the header is the pane's too.
+      panel.style?.setProperty?.("--discuss-current-floor", `${Math.round(head + 1)}px`);
+    }
+
+    const cap = cssFloorPx(panelStyle.maxHeight, panel.clientHeight);
+    const client = cap === null ? panel.clientHeight
+      : cap - px(panelStyle.borderTopWidth) - px(panelStyle.borderBottomWidth);
+    const content = client - px(panelStyle.paddingTop) - px(panelStyle.paddingBottom);
+    const order = ["discuss-search", "discuss-latest", "discuss-current-section", "discuss-timeline-section"];
+    const active = (globalThis as { document?: { activeElement?: unknown } }).document?.activeElement;
+    const asking: (PaneRoom & { node: SplitElement; focused: boolean })[] = [];
+    let fixed = 0;
+    for (const child of Array.from(panel.children ?? [])) {
+      const node = child as SplitElement;
+      const style = computedRoom(child);
+      if (style === null || style.position === "absolute" || style.position === "fixed") continue;
+      // The ask bar's top margin is `auto` on a phone: computed, it is whatever room was
+      // left over, which is the very thing being measured.
+      const margins = (node.classList?.contains("discuss-ask") === true ? 0 : px(style.marginTop))
+        + px(style.marginBottom);
+      const id = typeof node.id === "string" ? node.id : "";
+      if (order.includes(id)) {
+        if (node.hidden === true) continue;
+        const floor = (cssFloorPx(style.minHeight, content) ?? 0) + margins;
+        asking.push({
+          id, node, floor,
+          // The Latest pair's header and two whole lines, reserved before the summary.
+          want: id === "discuss-latest" ? 6.5 * (px(panelStyle.fontSize) || 16) + margins : undefined,
+          focused: active !== undefined && active !== null && node.contains?.(active) === true,
+        });
+      } else if (style.display !== "none") {
+        fixed += (rectHeight(node) ?? 0) + margins;
+      }
+    }
+    asking.sort((a, b) => Number(b.focused) - Number(a.focused) || order.indexOf(a.id) - order.indexOf(b.id));
+    const standing = new Set(panesThatFit(content - fixed, asking));
+    for (const pane of asking) {
+      const gone = !standing.has(pane.id);
+      if ((pane.node.getAttribute("data-room-gone") !== null) === gone) continue;
+      if (gone) pane.node.setAttribute("data-room-gone", "");
+      else pane.node.removeAttribute?.("data-room-gone");
+    }
+  }
+
+  /**
+   * Keep the room and the fade marks current. Scrolling is only one way either changes: a
+   * redraw, a fold opening, the keyboard, a dragged boundary, the channel composer's lift
+   * (written on the panel as a style) and a late image or font swap inside a pane all do it
+   * with no scroll event of the pane's own. So the size observer watches the panel, its rows
+   * and each scroller's own children, the mutation observer watches what redraws them, and a
+   * window resize covers a floating cap growing past a panel that had stopped growing with
+   * it. The mutation filter names the attributes that change height and never the marks
+   * themselves, or marking a pane would wake its own observer. Each observer stands on its
+   * own, since one refusing in this host is no reason to lose the other.
+   */
+  function watchPaneRoomAndClips(listen: (el: HTMLElement, type: string, handler: (event: never) => void) => void): void {
+    const panel = deps.maybe("discuss-panel");
+    const boxes: { node: HTMLElement; box: SplitElement; header: () => number }[] = [];
+    const heads: [string, () => number][] = [
+      ["discuss-current-section", () => currentHeadPx ?? 45],
+      ["discuss-timeline", () => 0],
+      ["discuss-latest", () => {
+        const summary = el("discuss-latest")?.querySelector?.(".discuss-qa > summary");
+        return rectHeight(summary as SplitElement | null | undefined ?? null) ?? 32;
+      }],
+    ];
+    for (const [id, header] of heads) {
+      const node = deps.maybe(id);
+      if (node !== null) boxes.push({ node, box: node as unknown as SplitElement, header });
+    }
+    if (panel === null && boxes.length === 0) return;
+    const refresh = (): void => {
+      statePaneRoom();
+      for (const { box, header } of boxes) markScrollerClip(box, header());
+    };
+    const observeSizes = (): void => {
+      if (sizeObserver === null || panel === null) return;
+      sizeObserver.observe(panel);
+      for (const child of Array.from((panel as unknown as SplitElement).children ?? [])) sizeObserver.observe(child);
+      for (const { box } of boxes) {
+        for (const child of Array.from(box.children ?? [])) sizeObserver.observe(child);
+      }
+    };
+    refresh();
+    for (const { node, box, header } of boxes) listen(node, "scroll", (() => markScrollerClip(box, header())) as never);
+    // A pane holding the focus keeps its room, so taking the focus is a room change too.
+    if (panel !== null) listen(panel, "focusin", refresh as never);
     if (clipsWatched) return;
     clipsWatched = true;
     const globals = globalThis as unknown as {
       ResizeObserver?: new (cb: () => void) => { observe(target: unknown): void };
       MutationObserver?: new (cb: () => void) => { observe(target: unknown, options: unknown): void };
+      addEventListener?: (type: string, handler: () => void) => void;
     };
+    globals.addEventListener?.("resize", refresh);
     try {
       if (typeof globals.ResizeObserver === "function") {
-        const sizes = new globals.ResizeObserver(markAll);
-        for (const { node } of boxes) sizes.observe(node);
-      }
-      if (typeof globals.MutationObserver === "function") {
-        const content = new globals.MutationObserver(markAll);
-        for (const { node } of boxes) {
-          content.observe(node, {
-            childList: true, subtree: true, characterData: true,
-            attributes: true, attributeFilter: ["open", "hidden", "class", "style"],
-          });
-        }
+        sizeObserver = new globals.ResizeObserver(refresh);
+        observeSizes();
       }
     } catch {
-      // No observers in this host: the scroll listeners still mark the edges.
+      sizeObserver = null;
+    }
+    try {
+      if (panel !== null && typeof globals.MutationObserver === "function") {
+        new globals.MutationObserver(() => {
+          observeSizes();
+          refresh();
+        }).observe(panel, {
+          childList: true, subtree: true, characterData: true,
+          attributes: true,
+          attributeFilter: ["open", "hidden", "class", "style", "data-sheet", "data-timeline-size", "data-collapsed", "data-composing"],
+        });
+      }
+    } catch {
+      // No mutation observer in this host: sizes, resizes and scrolls still keep it current.
     }
   }
 
@@ -638,7 +833,7 @@ export function createTimelineSplit(deps: TimelineSplitDependencies): TimelineSp
   function mount(listen: (el: HTMLElement, type: string, handler: (event: never) => void) => void): void {
     mountComposing(listen);
     watchLatest();
-    watchScrollerClips(listen);
+    watchPaneRoomAndClips(listen);
     const head = deps.maybe("discuss-timeline-head");
     const fold = deps.maybe("discuss-timeline-fold");
     const grip = deps.maybe("discuss-split");

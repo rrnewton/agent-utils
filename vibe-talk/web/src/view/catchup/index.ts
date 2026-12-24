@@ -10,8 +10,8 @@ export { FRESH_CLASS, STRUCK_BULLET_CLASS, STRUCK_SECTION_CLASS, applyStrikes, c
 export type { StrikeElement } from "./strikes.ts";
 export { DELETED_CITE_CLASS, OWNER_CITE_CLASS, READ_CITE_CLASS, createStrikeIndex } from "./strikeindex.ts";
 export type { StrikeFacts, StrikeIndex, StrikeIndexElement, StrikeTally } from "./strikeindex.ts";
-export { TIMELINE_COLLAPSE_BELOW_PX, TIMELINE_MIN_PX, TIMELINE_STEP_PX, createTimelineSplit, releasedTimeline, splitLatestPair, timelineEntryKey, timelineKeyAct, timelineNewHint } from "./split.ts";
-export type { SplitEntry, TimelineSplit, TimelineSplitDependencies } from "./split.ts";
+export { TIMELINE_COLLAPSE_BELOW_PX, TIMELINE_MIN_PX, TIMELINE_STEP_PX, createTimelineSplit, cssFloorPx, panesThatFit, releasedTimeline, splitLatestPair, timelineEntryKey, timelineKeyAct, timelineNewHint } from "./split.ts";
+export type { PaneRoom, SplitEntry, TimelineSplit, TimelineSplitDependencies } from "./split.ts";
 export type {
   CatchupAnswer,
   CatchupFooterLink,

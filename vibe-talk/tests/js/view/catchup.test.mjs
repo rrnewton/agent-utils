@@ -27,7 +27,7 @@ const {
   createStrikeIndex, DELETED_CITE_CLASS, OWNER_CITE_CLASS, READ_CITE_CLASS,
   hoursSinceStart, countForHours, boundForHours, hoursFloor1, formatHoursFloor1, summaryTimeLabel, withoutTimestampCitations, uncoveredInScope,
   summarySearchWords, summarySearchMatches, summarySearchRows, summarySearchHits,
-  splitLatestPair, timelineEntryKey, releasedTimeline, timelineKeyAct, timelineNewHint, createTimelineSplit,
+  splitLatestPair, timelineEntryKey, releasedTimeline, timelineKeyAct, timelineNewHint, createTimelineSplit, cssFloorPx, panesThatFit,
   TIMELINE_MIN_PX, TIMELINE_COLLAPSE_BELOW_PX, TIMELINE_STEP_PX,
 } = VIEW;
 
@@ -3696,39 +3696,125 @@ test("split: on a phone's half sheet a Latest pair collapses the timeline by def
   }
 });
 
-test("split: a pane's fade marks say which edges have more past them, and a scroll end carries none (#3433 clipped-stills)", () => {
-  const fx = splitFixture();
-  const current = fx.els["discuss-current-section"];
-  const timeline = fx.els["discuss-timeline"];
-  // Scene 74's own phone geometry: the summary at its head with more below it, and the
-  // timeline's 47px body standing 89px into 167px, clipped at both edges.
-  Object.assign(current, { scrollTop: 0, clientHeight: 133, scrollHeight: 512 });
-  Object.assign(timeline, { scrollTop: 89, clientHeight: 47, scrollHeight: 167 });
-  fx.split.mount((el, type, handler) => el.addEventListener(type, handler));
-  const marks = (el) => [el.hasAttribute("data-clip-top"), el.hasAttribute("data-clip-bottom")];
-  assert.deepEqual(marks(current), [false, true], "the summary's sliced foot was not marked");
-  assert.deepEqual(marks(timeline), [true, true], "the timeline was not marked at both edges");
-  // Its foot, a fraction short as a browser reports one: nothing is past it, so the fade
-  // that would hide the last line goes, while the top keeps its own.
-  timeline.scrollTop = 119.6;
-  fire(timeline, "scroll");
-  assert.deepEqual(marks(timeline), [true, false], "a pane at its foot kept a fade over its last line");
-  timeline.scrollTop = 0;
-  fire(timeline, "scroll");
-  assert.deepEqual(marks(timeline), [false, true]);
-  // Content that fits clips nothing, and neither does a pane shrunk to its border in a
-  // short panel, however much it holds.
-  Object.assign(current, { scrollTop: 0, clientHeight: 133, scrollHeight: 133 });
-  fire(current, "scroll");
-  assert.deepEqual(marks(current), [false, false], "a summary that fits kept a fade");
-  Object.assign(current, { scrollTop: 40, clientHeight: 0, scrollHeight: 512 });
-  fire(current, "scroll");
-  assert.deepEqual(marks(current), [false, false], "a pane with no scrollport was marked as clipping");
-  // Latest is watched too; unmeasured in this fixture, it simply carries no mark.
-  assert.deepEqual(marks(fx.els["discuss-latest"]), [false, false]);
-  assert.ok((fx.els["discuss-latest"].listeners.scroll || []).length > 0, "Latest has no scroll listener");
+test("split: no pane lands between gone and its header at any cap, and Latest keeps its lines first (#3433 clipped-stills)", () => {
+  // The probe's desk rows: about 210px fixed, then the panes in the order the manager
+  // asks for them. The photographed 192px and 481px caps were never the hard part; the
+  // caps between them were, where flex shrink sliced first the summary and then the
+  // timeline's header. Every pixel of cap is asked here, not a chosen few.
+  const desk = [
+    { id: "latest", floor: 33, want: 104 },
+    { id: "summary", floor: 46 },
+    { id: "timeline", floor: 88 },
+  ];
+  for (let cap = 160; cap <= 560; cap += 1) {
+    const standing = panesThatFit(cap - 210, desk);
+    const floors = desk.filter((pane) => standing.includes(pane.id)).reduce((sum, pane) => sum + pane.floor, 0);
+    assert.ok(standing.length >= 1, `a ${cap}px panel kept no pane at all`);
+    assert.ok(standing.length === 1 || floors <= cap - 210 + 1,
+      `a ${cap}px panel kept ${standing} at ${floors}px of floors in ${cap - 210}px`);
+    // The timeline never stands where the summary couldn't: the pane the reader opened
+    // Discuss for isn't the one that goes first.
+    assert.ok(!standing.includes("timeline") || standing.includes("summary"), `a ${cap}px panel kept only the timeline`);
+  }
+  assert.deepEqual(panesThatFit(57.1, [{ id: "summary", floor: 46 }, { id: "timeline", floor: 92 }]), ["summary"],
+    "the keyboard-up half sheet lost its summary or kept its timeline");
+  // Composing, the Latest pair's two lines are the room: a summary header beside it would
+  // take the second line, so the summary steps aside whole. With the channel composer
+  // holding the keyboard the Summarize bar stays and the pair gets what's left, one line.
+  const phone = [{ id: "latest", floor: 33, want: 104 }, { id: "summary", floor: 46 }, { id: "timeline", floor: 45 }];
+  assert.deepEqual(panesThatFit(103, phone), ["latest"]);
+  assert.deepEqual(panesThatFit(57.1, phone), ["latest"]);
+  assert.deepEqual(panesThatFit(225, phone), ["latest", "summary", "timeline"]);
+  // An open search comes first, and a pane holding the focus is asked for first by the
+  // manager, which is the same call with that pane at the head of the list.
+  assert.deepEqual(panesThatFit(70, [{ id: "search", floor: 48 }, ...phone]), ["search"]);
+  assert.deepEqual(panesThatFit(80, [phone[1], phone[0], phone[2]]), ["summary", "latest"]);
+  // The stylesheet's floors as Chromium computes them, a docked summary's max() included.
+  assert.equal(cssFloorPx("88px", 400), 88);
+  assert.equal(cssFloorPx("max(144px, 15%)", 400), 144);
+  assert.equal(cssFloorPx("max(144px, 15%)", 1200), 180);
+  assert.equal(cssFloorPx("none", 400), null);
+  assert.equal(cssFloorPx("auto", 400), null);
 });
 
+test("split: a pane's fade marks say which edges have more past them, and a scroll end carries none (#3433 clipped-stills)", () => {
+  const saved = [globalThis.ResizeObserver, globalThis.MutationObserver];
+  const watchers = [];
+  class FakeObserver {
+    constructor(cb) { this.cb = cb; this.seen = []; watchers.push(this); }
+    observe(target, options) { this.seen.push([target, options]); }
+  }
+  globalThis.ResizeObserver = FakeObserver;
+  globalThis.MutationObserver = FakeObserver;
+  try {
+    const fx = splitFixture();
+    const current = fx.els["discuss-current-section"];
+    const timeline = fx.els["discuss-timeline"];
+    const latest = fx.els["discuss-latest"];
+    // Scene 74's own phone geometry: the summary at its head with more below it, and the
+    // timeline's 47px body standing 89px into 167px, clipped at both edges. Latest stands
+    // at the composing sheet's 103px, also with more below it.
+    Object.assign(current, { scrollTop: 0, clientHeight: 133, scrollHeight: 512 });
+    Object.assign(timeline, { scrollTop: 89, clientHeight: 47, scrollHeight: 167 });
+    Object.assign(latest, { scrollTop: 20, clientHeight: 103, scrollHeight: 400 });
+    fx.split.mount((el, type, handler) => el.addEventListener(type, handler));
+    const marks = (el) => [el.hasAttribute("data-clip-top"), el.hasAttribute("data-clip-bottom")];
+    assert.deepEqual(marks(current), [false, true], "the summary's sliced foot was not marked");
+    assert.deepEqual(marks(timeline), [true, true], "the timeline was not marked at both edges");
+    assert.deepEqual(marks(latest), [true, true], "Latest was not marked from its own geometry");
+    // Its foot, a fraction short as a browser reports one: nothing is past it, so the fade
+    // that would hide the last line goes, while the top keeps its own.
+    timeline.scrollTop = 119.6;
+    fire(timeline, "scroll");
+    assert.deepEqual(marks(timeline), [true, false], "a pane at its foot kept a fade over its last line");
+    timeline.scrollTop = 0;
+    fire(timeline, "scroll");
+    assert.deepEqual(marks(timeline), [false, true]);
+    // A late image or a font swap grows the content with no scroll and no mutation inside
+    // the pane: the size observer watches the scrollers' children, so it still re-marks.
+    assert.equal(watchers.length, 3, "the Latest, size and mutation observers don't all stand");
+    assert.ok(watchers[1].seen.some(([target]) => target === fx.els["discuss-panel"]), "the panel isn't size-watched");
+    Object.assign(current, { scrollTop: 0, clientHeight: 133, scrollHeight: 133 });
+    watchers[1].cb();
+    assert.deepEqual(marks(current), [false, false], "a summary that came to fit kept a fade");
+    // A redraw is the mutation observer's, and its filter never names the marks themselves.
+    const filter = watchers[2].seen[0][1].attributeFilter;
+    assert.ok(!filter.includes("data-clip-bottom") && !filter.includes("data-room-gone"),
+      "marking a pane would wake its own observer");
+    Object.assign(current, { scrollHeight: 512 });
+    watchers[2].cb();
+    assert.deepEqual(marks(current), [false, true], "a redrawn summary wasn't marked again");
+    // Standing at its header alone, a pane carries no foot fade: there is no content below
+    // that header to fade, only the header itself.
+    Object.assign(current, { clientHeight: 45 });
+    fire(current, "scroll");
+    assert.deepEqual(marks(current), [false, false], "a header alone was faded from below");
+    Object.assign(current, { scrollTop: 40, clientHeight: 0 });
+    fire(current, "scroll");
+    assert.deepEqual(marks(current), [false, false], "a pane with no scrollport was marked as clipping");
+  } finally {
+    [globalThis.ResizeObserver, globalThis.MutationObserver] = saved;
+  }
+  // One observer refusing in this host leaves the other standing, and a remount isn't
+  // needed to retry it.
+  const seen = [];
+  globalThis.ResizeObserver = class { constructor() { throw new Error("no sizes here"); } };
+  globalThis.MutationObserver = class {
+    constructor(cb) { this.cb = cb; seen.push(this); }
+    observe() {}
+  };
+  try {
+    const fx = splitFixture();
+    Object.assign(fx.els["discuss-latest"], { scrollTop: 0, clientHeight: 80, scrollHeight: 80 });
+    fx.split.mount((el, type, handler) => el.addEventListener(type, handler));
+    assert.equal(seen.length, 1, "a refused size observer took the mutation observer with it");
+    fx.els["discuss-latest"].scrollHeight = 300;
+    seen[0].cb();
+    assert.equal(fx.els["discuss-latest"].hasAttribute("data-clip-bottom"), true);
+  } finally {
+    [globalThis.ResizeObserver, globalThis.MutationObserver] = saved;
+  }
+});
 test("catchup: a preview timeout enters the capped backoff, a landed bound is not cleared, and only the GETs are timed (#3207)", async () => {
   const timedOut = () => Object.assign(new Error("Discord did not answer within 20 seconds."), { timedOut: true });
   { // First preview (channel scope too) times out, then lands with its own bound.
