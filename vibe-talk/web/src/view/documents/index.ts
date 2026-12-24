@@ -204,6 +204,8 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * of the list starts at its newest end, as a channel change does.
    */
   let freshList = false;
+  /** Which landing refresh owns `listLanding` and the place it lands on (`#3417`). */
+  let landingTicket = 0;
 
   /** The shared scroller's place now, or 0 where it cannot be read. */
   function scrollTopNow(): number {
@@ -380,19 +382,56 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     return true;
   }
 
-  /** Read the list afresh under its scope, landing at its newest end. */
-  function refreshFreshList(): void {
+  /**
+   * One landing refresh, owned by a ticket (`#3417`). A superseded read
+   * paints nothing and says so, so it can neither clear the flags a
+   * newer landing owns nor leave a bare refresh — the minute tick, a
+   * document event the stale rows still name — standing at the offset
+   * it captured. Where this ticket still owns the landing, the read
+   * goes again under the same place; where a newer landing replaced
+   * it, this one yields without touching anything. Says whether this
+   * ticket's read is the one that painted.
+   */
+  async function refreshWithLanding(place?: DocumentsListPlace): Promise<boolean> {
+    const ticket = ++landingTicket;
     listLanding = true;
-    void list.refresh({ top: 0, follow: true })
-      .then(() => {
-        freshList = false;
-      })
-      .catch((error: unknown) => {
-        deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
-      })
-      .finally(() => {
-        listLanding = false;
-      });
+    try {
+      while (ticket === landingTicket) {
+        if (await list.refresh(place)) return ticket === landingTicket;
+      }
+      return false;
+    } finally {
+      if (ticket === landingTicket) listLanding = false;
+    }
+  }
+
+  /** Read the list afresh under its scope, landing at its newest end. */
+  async function refreshFreshList(): Promise<void> {
+    try {
+      // A document opened while the rows were in flight keeps its place,
+      // and the list still owes Back this landing.
+      if (await refreshWithLanding({ top: 0, follow: true }) && !readingNow) freshList = false;
+    } catch (error) {
+      deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
+    }
+  }
+
+  /**
+   * The filter row reserves Fetch's measured width (`#3417`). On a phone
+   * Fetch stands over that row's right end, and its busy labels are far
+   * wider than the word at rest, so a fixed reserve would let a counted
+   * run cover the chips it was meant to keep reachable. The stylesheet
+   * spends this only in the phone regime; a desk keeps Fetch in the bar.
+   * A hidden button measures nothing, and the list re-measures on return.
+   */
+  function reserveFetchRoom(): void {
+    try {
+      const width = deps.byId("docs-fetch").getBoundingClientRect?.().width;
+      if (typeof width !== "number" || !Number.isFinite(width) || width <= 0) return;
+      deps.byId("docs-filter-bar").style?.setProperty("--docs-fetch-width", `${Math.ceil(width)}px`);
+    } catch {
+      // A host that cannot measure keeps the stylesheet's resting reserve.
+    }
   }
 
   /**
@@ -406,7 +445,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     const fellBack = channelScope.syncPicker(view);
     if (view !== "docs") return;
     const changed = applyChannelScope();
-    if ((fellBack || changed) && entered && !readingNow && freshList) refreshFreshList();
+    if ((fellBack || changed) && entered && !readingNow && freshList) void refreshFreshList();
   }
 
   // ---- React and the discussion jumps (`#2006`) ---------------------------------------------
@@ -580,6 +619,9 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   function toList(redraw = true): void {
     const wasReading = readingNow;
     readingNow = false;
+    // Meeting the list is what spends the first visit (`#3417`): a reader
+    // who arrived through a document link meets the scope here, on All.
+    channelScope.enter();
     syncShowHiddenOffer();
     chain = [];
     if (wasReading) deps.onLevelChange?.();
@@ -606,6 +648,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     } catch {
       // A host without the bar pack keeps the toggle where it is.
     }
+    reserveFetchRoom();
     // Back from a fetch: the rows redraw with their fetched state, landing
     // where the list was left (`#1264`), applied by the refresh after its
     // rows render however late they arrive; the anchor recorded when the
@@ -617,18 +660,14 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       // The scope changed while the document was open (`#3417`): the
       // reader kept its place, and the list behind it starts at the new
       // channel's newest end rather than another channel's anchor.
-      refreshFreshList();
+      void refreshFreshList();
     } else if (redraw) {
-      listLanding = true;
       const place = listAnchor;
-      void list.refresh(takeListPlace())
-        .then(() => {
-          listLanding = false;
-          if (!readingNow) list.restorePlace(place);
+      void refreshWithLanding(takeListPlace())
+        .then((painted) => {
+          if (painted && !readingNow) list.restorePlace(place);
         })
-        .catch(() => {
-          listLanding = false;
-        });
+        .catch(() => undefined);
     }
   }
 
@@ -756,9 +795,14 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     const menu = deps.byId("docs-fetch-menu");
     const since = deps.byId("docs-since");
     let clearArmed = false;
+    // Every label re-measures the reserve (`#3417`), counted ones included.
+    const setFetchLabel = (label: string): void => {
+      button.textContent = label;
+      reserveFetchRoom();
+    };
     const setBusy = (on: boolean, label?: string): void => {
       button.disabled = on;
-      button.textContent = on ? (label ?? "Fetching…") : "Fetch";
+      setFetchLabel(on ? (label ?? "Fetching…") : "Fetch");
     };
     const report = (run: Promise<unknown>, done: (value: never) => string): void => {
       setBusy(true);
@@ -774,7 +818,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     ): void => {
       setBusy(true);
       run((doneCount, total) => {
-        if (total > 0) button.textContent = `Fetching ${doneCount}/${total}`;
+        if (total > 0) setFetchLabel(`Fetching ${doneCount}/${total}`);
       }).then(
         (n) => deps.onStatus?.(`Fetched ${n} document${n === 1 ? "" : "s"}.`),
         (error: unknown) => deps.onStatus?.(error instanceof Error ? error.message : String(error)),
@@ -843,7 +887,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
           setBusy(true, "Checking fetched…");
           list
             .refreshFetched((doneCount, total) => {
-              if (total > 0) button.textContent = `Checking ${doneCount}/${total} fetched…`;
+              if (total > 0) setFetchLabel(`Checking ${doneCount}/${total} fetched…`);
             })
             .then(
               ({ updated, current, skipped }) =>
@@ -909,7 +953,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       // The scope before any read (`#3417`), and the selector pointed at
       // it in the same task as the pane switch, so the control doesn't
       // paint the channel being read over Documents first.
-      channelScope.enter(from);
+      channelScope.enter(from, !key && !readingNow);
       channelScope.syncPicker("docs");
       applyChannelScope();
       // While the view stays open, keep it current (a minute's re-check).
@@ -932,8 +976,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         entered = true;
         toList(false);
         try {
-          await list.refresh(takeListPlace());
-          freshList = false;
+          if (await refreshWithLanding(takeListPlace()) && !readingNow) freshList = false;
         } catch (error) {
           deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
         }
@@ -969,27 +1012,17 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       if (freshList) {
         // A switch that changed the channel isn't a return to the prior
         // screen (`#3417`): the new channel's list, at its newest end.
-        listLanding = true;
-        try {
-          await list.refresh({ top: 0, follow: true });
-          freshList = false;
-        } catch (error) {
-          deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
-        } finally {
-          listLanding = false;
-        }
+        await refreshFreshList();
         return;
       }
-      listLanding = true;
       const place = listAnchor;
+      let painted = false;
       try {
-        await list.refresh(takeListPlace());
+        painted = await refreshWithLanding(takeListPlace());
       } catch (error) {
         deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
-      } finally {
-        listLanding = false;
       }
-      list.restorePlace(place);
+      if (painted) list.restorePlace(place);
     },
     channelScope: () => channelScope.scope(),
     chooseChannelScope(value: string): void {
@@ -1002,7 +1035,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       applyChannelScope();
       // An open document keeps its place (R12): the list behind it owes
       // a fresh landing at Back, and nothing scrolls the reader now.
-      if (entered && !readingNow) refreshFreshList();
+      if (entered && !readingNow) void refreshFreshList();
     },
     syncChannelPicker,
     showList: back,

@@ -392,7 +392,7 @@ test("`#2233 vibe-talk-glossary-popup`: THE CONTROL (the code before): without t
   const control = await glossaryPage(PHONE, {
     arrange: (p) => { p.documents = [{ ...RUNBOOK }]; },
     script: await brokenModule([{ file: "src/app/main.js",
-      find: '    chooseMajorView("docs");\n    void documentsView.show(key);\n  },\n  tokenKnown:',
+      find: '    chooseMajorView("docs", true);\n    void documentsView.show(key);\n  },\n  tokenKnown:',
       replace: "    void documentsView.show(key);\n  },\n  tokenKnown:" }]),
   });
   await tapDefinedTerm(control, "deploy");

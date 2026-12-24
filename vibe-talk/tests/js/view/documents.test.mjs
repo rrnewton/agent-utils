@@ -4591,6 +4591,10 @@ test("`#3417`: the scope is All first, a channel switch adopts, and a vanished c
       allChannels: "*",
       storage: () => ({ getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) }),
     });
+    // A document link meets only the reader, where the selector stands
+    // down, so it doesn't spend the first visit.
+    assert.equal(scope.enter(undefined, false), false);
+    assert.equal(kept.has(DOCS_CHANNEL_KEY), false, "a document link persisted a visit");
     // The first visit is All even from the channel, and All stands before
     // the service groups.
     assert.equal(scope.enter("discord"), false);
@@ -4627,4 +4631,127 @@ test("`#3417`: the scope is All first, a channel switch adopts, and a vanished c
   } finally {
     if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
   }
+});
+
+test("`#3417`: scrolling just after a scope change pages nothing from the old window", async () => {
+  const build = deferredCheck();
+  const answer = (path) => {
+    if (path.includes("channel=build")) return build.promise;
+    if (path.includes("before_ms=")) return { documents: [scopedRow("x1", 50, "build")], total: 1 };
+    return { documents: [scopedRow("l2", 200, "lead"), scopedRow("l3", 300, "lead")], total: 3 };
+  };
+  await withList(answer, async ({ list, scroller, paths, fire, keys }) => {
+    list.setChannelFilter("lead");
+    await list.refresh();
+    paths.length = 0;
+    list.setChannelFilter("build");
+    const refreshing = list.refresh();
+    // The trigger still reads the lead rows and their total while the build
+    // answer is in flight. A page started here captures the fresh
+    // refresh's generation, so only the held window's own scope can stop it.
+    scroller.scrollTop = 100;
+    fire(scroller, "scroll");
+    await flush([]);
+    assert.ok(!paths.some((path) => path.includes("before_ms=")),
+      `a scroll after the scope change paged from the old cursor: ${paths.join(", ")}`);
+    build.resolve({ documents: [scopedRow("b1", 150, "build")], total: 1 });
+    assert.equal(await refreshing, true, "the refresh that painted doesn't say so");
+    assert.deepEqual(keys(), ["b1"]);
+  });
+});
+
+test("`#3417`: an overlapping refresh can't clobber the fresh landing", async () => {
+  const held = [];
+  const rowsFor = (channel) => [scopedRow(`${channel}-doc`, 100, channel)];
+  const onApi = (path) => {
+    if (!String(path).startsWith("/api/v1/documents?")) return undefined;
+    const channel = /channel=(\w+)/.exec(path)?.[1] ?? null;
+    if (channel === null) return { documents: rowsFor("lead"), total: 1 };
+    const gate = deferredCheck();
+    held.push({ channel, gate, settled: false });
+    return gate.promise;
+  };
+  await withDocumentsView({ onApi }, async ({ view, byId }) => {
+    await view.show();
+    const scroller = byId("scroll-area");
+    scroller.scrollTop = 700;
+    view.chooseChannelScope("build");
+    await flush([]);
+    assert.equal(held.length, 1, "the fresh refresh didn't start");
+    // The stale rows still hold the key, so a document event starts a bare
+    // refresh that supersedes the fresh one and knows only the old offset.
+    view.takeDocumentEvent({ key: "lead-doc" });
+    await flush([]);
+    assert.equal(held.length, 2, "the document event didn't supersede the fresh refresh");
+    held[0].settled = true;
+    held[0].gate.resolve({ documents: rowsFor("build"), total: 1 });
+    await flush([]);
+    // Whatever reads now stand — the bare one, and the fresh re-drive that
+    // has to repair its landing — let them all land.
+    for (const read of held.filter((one) => !one.settled)) {
+      read.settled = true;
+      read.gate.resolve({ documents: rowsFor(read.channel), total: 1 });
+    }
+    await flush([]);
+    await flush([]);
+    assert.equal(scroller.scrollTop, scroller.scrollHeight,
+      "the fresh list landed at the old channel's offset, not its newest end");
+    assert.ok(byId("documents-list").children.some((kid) => kid.getAttribute?.("data-key") === "build-doc"),
+      "the fresh list isn't the build channel's");
+    // A second scope change owns the landing: the superseded fresh refresh
+    // must neither re-drive itself nor clear the newer one's flags.
+    held.length = 0;
+    scroller.scrollTop = 500;
+    view.chooseChannelScope("lead");
+    await flush([]);
+    view.chooseChannelScope("build");
+    await flush([]);
+    assert.equal(held.length, 2);
+    held[0].gate.resolve({ documents: rowsFor("lead"), total: 1 });
+    await flush([]);
+    assert.equal(held.length, 2, "a superseded scope re-drove its own refresh");
+    held[1].gate.resolve({ documents: rowsFor("build"), total: 1 });
+    await flush([]);
+    assert.equal(scroller.scrollTop, scroller.scrollHeight,
+      "the newest scope didn't land at its newest end");
+  });
+});
+
+test("`#3417`: the filter row reserves Fetch's measured width, busy labels included", async () => {
+  const rows = [docRow("a", 100), docRow("b", 200)];
+  const checks = [];
+  const onApi = (path) => {
+    const key = freshnessKey(path);
+    if (!key) return undefined;
+    const gate = deferredCheck();
+    checks.push({ key, gate });
+    return gate.promise;
+  };
+  await withDocumentsView({ listRows: rows, onApi }, async ({ view, byId }) => {
+    const refreshItem = byId("docs-fetch-refresh");
+    refreshItem.setAttribute("data-act", "refresh");
+    await view.show();
+    const button = byId("docs-fetch");
+    // Ten pixels a character: every label measures differently, as the
+    // real ones do, and the reserve has to follow the measure.
+    button.getBoundingClientRect = () => ({ width: button.textContent.length * 10 });
+    const reserved = {};
+    byId("docs-filter-bar").style = {
+      setProperty: (name, value) => { reserved[name] = value; },
+    };
+    dispatchClick(refreshItem);
+    await flush([]);
+    assert.equal(button.textContent, "Checking fetched…");
+    assert.equal(reserved["--docs-fetch-width"], `${"Checking fetched…".length * 10}px`,
+      "the busy label grew over the chips instead of shrinking their scroller");
+    checks[0].gate.resolve({ update_available: false });
+    await flush([]);
+    assert.equal(button.textContent, "Checking 1/2 fetched…");
+    assert.equal(reserved["--docs-fetch-width"], `${"Checking 1/2 fetched…".length * 10}px`,
+      "the counted label outgrew the reserve");
+    checks[1].gate.resolve({ update_available: false });
+    await flush([]);
+    assert.equal(reserved["--docs-fetch-width"], "50px",
+      "the reserve didn't come back to Fetch at rest");
+  });
 });

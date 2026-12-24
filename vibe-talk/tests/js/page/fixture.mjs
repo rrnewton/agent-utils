@@ -8386,6 +8386,9 @@ function serveByChannel(page, byChannel) {
 
 /** Point the channel VIEW at a channel and let it read. */
 async function readChannel(page, id) {
+  // Over Documents the one selector scopes the list (`#3417`), so reading
+  // a channel starts by standing in the channel view.
+  if (page.tab() === "docs") await chooseMode(page, "discord");
   page.el("discord-channel").value = String(id);
   await page.el("discord-channel").dispatch("change");
   await page.settle();

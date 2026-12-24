@@ -980,29 +980,35 @@
      box over Documents, and the row only has that room with Fetch out of
      it. Downloaded plus Starred cost exactly what Channel's thread icon
      plus Discuss cost, gaps included, so the selector lands at the same
-     left edge and width in both views at every phone width — which a
-     shrunken selector could never say, since it needs another 51px at
-     375 just to reach its floor while Fetch stands in the row. Fetch
-     takes the filter row's right end instead, still visible and one tap
-     away; the chips reserve its width and keep scrolling under it.
-     With the bar in the header that row is still the dock's bottom row,
-     so Fetch stands there too rather than floating over the list. */
+     left edge and width in both views at the priced phone widths — which
+     a shrunken selector could never say, since it needs another 51px at
+     375 just to reach its floor while Fetch stands in the row. At 360
+     both views draw the floor and the pack scrolls, so the equality
+     doesn't promise that width a fit. Fetch takes the filter row's
+     right end instead, still visible and one tap away; the chips
+     reserve its measured width and keep scrolling beside it. With the
+     bar in the header that row is still the dock's bottom row, so Fetch
+     stands there too rather than floating over the list. */
   /* The reserve is the row's own padding, not the chips': inside the
      scroller it would only help once the chips scrolled, and Fetch
-     would cover the last chip until they did. */
+     would cover the last chip until they did. The view measures the
+     button on every label, because a counted run ("Checking 12/100
+     fetched…") is far wider than the word at rest; the chips' scroller
+     shrinks for the run instead of losing its right end under a
+     disabled button. The fallback is Fetch at rest. */
   :root[data-pane="docs"][data-docs="list"] #docs-filter-bar {
-    padding-right: 4.75rem;
+    padding-right: calc(var(--docs-fetch-width, 3.75rem) + 16px + env(safe-area-inset-right));
   }
   :root[data-pane="docs"][data-docs="list"] #control-bar[data-placement="bottom"] #docs-fetch {
     position: absolute;
-    right: 8px;
+    right: calc(8px + env(safe-area-inset-right));
     bottom: calc(100% + 0.125rem);
     z-index: var(--z-strip);
   }
   :root[data-pane="docs"][data-docs="list"] #control-bar[data-placement="top"] #docs-fetch {
     position: fixed;
-    right: 8px;
-    bottom: 0.125rem;
+    right: calc(8px + env(safe-area-inset-right));
+    bottom: calc(0.125rem + env(safe-area-inset-bottom));
     z-index: var(--z-strip);
   }
   /* Fetch's menu and its since prompt open above the row Fetch now
@@ -1016,8 +1022,8 @@
   :root[data-pane="docs"][data-docs="list"] #control-bar[data-placement="top"] .docs-since {
     position: fixed;
     top: auto;
-    bottom: 3rem;
-    right: 8px;
+    bottom: calc(3rem + env(safe-area-inset-bottom));
+    right: calc(8px + env(safe-area-inset-right));
   }
 }
 

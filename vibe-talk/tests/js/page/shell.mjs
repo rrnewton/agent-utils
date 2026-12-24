@@ -1453,6 +1453,33 @@ test("THE BAR FITS ON THE OWNER'S 375px PHONE, ON EVERY VIEW", async () => {
   for (const width of [393, 412]) {
     assert.ok(docsPhoneCost <= width, `the Documents view needs ${docsPhoneCost.toFixed(1)}px at ${width}px`);
   }
+  // The header placement, priced from its own phone rule: the topbar kept
+  // the base 0.7rem a side, which left the selector under its floor and
+  // scrolled the pack in both views. While the bar stands there the header
+  // pays the dock's tighter edge, so both rows cost what the dock costs.
+  const headerPadMatch = /:root\[data-bar-placement="top"\][^{]*#topbar \{\s*padding-right: calc\(([\d.]+rem) \+ env\(safe-area-inset-right\)\);/.exec(CSS_CODE);
+  assert.ok(headerPadMatch, "the phone header doesn't tighten its edge while the bar stands there");
+  const headerPad = lengthPx(headerPadMatch[1]);
+  // The thread picker is a fixed square on a phone, not the select floor
+  // `memberPx` reads from the base rules.
+  const phoneThread = lengthPx(/#thread-select \{[^}]*?width: ([\d.]+rem);/.exec(CSS_CODE)[1]);
+  const phoneCost = (members, pad) => members.reduce(
+    (total, id) => total + (id === "thread-select" ? phoneThread : memberPx(id)), 0)
+    + phoneSwitch + phoneGap * members.length + 2 * pad;
+  // This fixture's channel has no threads, so the thread icon the real
+  // bar pins there joins the row by name.
+  const channelPhoneMembers = [...channel.shown.filter((id) => id !== "view-switch" && id !== "audio-source"),
+    ...(channel.shown.includes("thread-select") ? [] : ["thread-select"])];
+  for (const [where, members] of [["channel", channelPhoneMembers], ["Documents", docsPhoneMembers]]) {
+    for (const width of [375, 393, 412]) {
+      assert.ok(phoneCost(members, headerPad) <= width,
+        `the ${where} view in the header needs ${phoneCost(members, headerPad).toFixed(1)}px at ${width}px, ` +
+          "so the pack scrolls and a control is out of reach");
+    }
+    // ...and the base header edge really is the one that broke it.
+    assert.ok(phoneCost(members, headerPad) - 2 * headerPad + paddingXPx(cssBlock("#topbar")) > PHONE_PX,
+      `the ${where} view fits the header's base edge too, so this case prices nothing`);
+  }
   // In the reader Fetch, the Downloaded/Starred pair (`#1909`, `#2001`)
   // and the channel selector (`#3417`, a list filter like them) leave the
   // bar and Outline stands in Fetch's place (`#1544`: never together), so
