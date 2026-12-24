@@ -1,0 +1,27 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-851a8ca029a0633444f265630cf53181bd4c25b4567e90df45f5ca5c2fc175c2",
+  "op_id": "op-starv-close",
+  "op_fingerprint": "0e3be34c16f49a27ba6211e31b1b15abd5a650f2eb548ff7136e3d7cbf4ebe2b",
+  "assignment_id": "suite10-starvation",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 163,
+  "causal_predecessors": [
+    "evt-5c8c80f7723ef161f29a9d7d4065cd63087cdf0abcac11c11afa0301424babb1"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T03:55:06.986784112Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "closed",
+    "payload": {
+      "reason": ""
+    }
+  },
+  "hash": "350b5238b806d2eb41034c0da8000de3e119eb85ae58782fe15fe1867cbbc16d"
+}
