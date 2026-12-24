@@ -147,32 +147,100 @@ conflict, in `rs/agentctl/src/subagents/revive.rs`; the other eight merge
 cleanly, and the merged `components.json` still parses.
 
 Main has since moved. The local `origin/main` ref, updated by a push on
-2026-12-24 at 4:49 PM ET and not refreshed for this audit, is `8938f95a01`,
-54 commits past `e9a404769a`. Against it the branch is 17 ahead and 119
-behind, with the same merge base and the same nine overlapping files, but a
-dry-run merge conflicts in three: `rs/agentctl/src/client.rs`,
+2026-12-24 at 4:49 PM ET and not refreshed for this audit (a `git fetch` from
+this lane is refused by the proxy with a 403), is `8938f95a01`, 54 commits
+past `e9a404769a`. Against it, at branch tip `dda66aeabb`, the branch is 18
+ahead and 119 behind (`git rev-list --left-right --count origin/main...HEAD`),
+with the same merge base and the same nine overlapping files, but a dry-run
+merge (`git merge-tree --write-tree origin/main HEAD`, in memory, nothing
+checked out) conflicts in three: `rs/agentctl/src/client.rs`,
 `rs/agentctl/src/subagents/revive.rs` and `validation/components.json`, and a
-replay stops at the second commit, `04adf8b1b4`, on `components.json`. The
-`client.rs` and `components.json` conflicts haven't been read, and nothing
-below speaks to them.
+replay stops at the second commit, `04adf8b1b4`, on `components.json`. All
+three were read in full on 2026-12-24. Two are mechanical, meaning both sides'
+text survives unchanged and the resolution needs no new decision. One isn't.
 
-The conflict is mechanical. Main added two parameters, `own_restart` and
-`departure`, to `revive_once` and to the call that wraps it, and the branch's
-#3402 hint turns that same call into a `match`. The resolution keeps the
-branch's arms and passes the two new arguments, which main's enclosing
-function already has in scope. A rebase onto `e9a404769a` meets it once: a
-replay done in memory applies the first three commits cleanly and stops at the
-fourth, `60ec0f2d55`, the only commit that edits the seven agentctl sources.
-The `ext/minibeads` pin isn't a factor, because main never moved it.
+**`validation/components.json`: mechanical.** Both sides added test files at
+the same spot in the `test_files` list of `repository-infrastructure`, between
+`py/tests/test_rust_only.py` and `py/tests/test_validate_pin_set.py`, where
+the base had nothing. Main added `test_standalone_cli.py` and
+`test_sweep_test_mounts.py`; the branch added `test_suite10_drills.py`,
+`test_suite10_layer_eval.py` and `test_suite10_reporting.py`. Keep all five,
+and keep the list sorted: every string list of more than three entries in the
+base file is, and git's union (main's two, then the branch's three) isn't,
+because `test_sweep_test_mounts.py` sorts after `test_suite10_*`. The order is
+`test_standalone_cli`, `test_suite10_drills`, `test_suite10_layer_eval`,
+`test_suite10_reporting`, `test_sweep_test_mounts`. Applied in memory, the
+union parses as JSON, that list has 44 entries, and every test file named in
+the merged manifest under `py/tests` exists in the merged tree. No check that
+requires the order turned up; it is the file's convention.
 
-Not checked: nothing was built or run on a merged tree. The branch changes
-`ensure_headless_console_tab` and its `_automatic` variant to return
-`Option<String>`. `e9a404769a` has no new callers of either, in sources or tests, so
-it should still compile, but that is a reading and not a build. The replay
-stops at the first conflict, so the thirteen commits after `60ec0f2d55` were
-checked only as part of the whole-branch merge, which found nothing else. The
-#3402 hint has no test of its own. Whether validate's component coverage
-wants entries for files main added stays unknown until a gate runs.
+**`rs/agentctl/src/client.rs`: mechanical.** Both sides inserted a new
+`#[test]` at the same point of the tests module, right after
+`a_panicking_fixture_user_does_not_fail_the_next_one`: main's
+`a_redraw_signals_the_harness_group_not_only_its_launcher` (#3412
+agentctl-muse-settings-notice) and the branch's
+`harness_resolution_takes_path_then_the_fixed_locations` (#3402). Keep both,
+in either order, with a blank line between. Neither leans on the other: the
+helpers each needs (`redraw_process_group`, which only main has,
+`resolve_harness_executable_from`, which only the branch has,
+`ProcessGroupGuard`, `SEQUENCE` and the imports) all resolve by name in the
+merged file.
+
+**`rs/agentctl/src/subagents/revive.rs`: not mechanical, and the reading
+against `e9a404769a` below no longer holds.** Main restructured the function
+the branch edited. `revive_with_mode` now only forwards to a new
+`revive_with_mode_departure` (passing `own_restart` and `None` for the
+departure), which calls `revive_once` once, and `revive_once` now returns
+`Result<(Value, Option<FinishedQueue>)>`. The queue carry-over that used to
+follow the call inside `revive_with_mode`, the code the branch's hunk sat in
+front of, moved into `finish_revive`. So there is no text from the two sides
+to keep together: git shows the branch's `match` arms as the other side of
+main's new function. The branch's whole change to the file is one hunk (20
+insertions, 2 deletions): `revive_once(...)?` becomes a `match` whose
+`UnknownAgent` arm, when `newest_archive` finds a stopped lane's record,
+returns "has no live record, but stop archived one: run `agentctl revive NAME
+--archived`". Take main's side of both hunks whole, then re-apply that one arm.
+Recommended placement is in `revive_with_mode`, around the forwarded call, with
+the same guarded `UnknownAgent` arm and `other => other`. After the
+`revive_once` call the departure function has no error exit of its own (its
+only other `Err(` is a match arm on the drain), so the one error
+`revive_with_mode` can see is `revive_once`'s, which is what the branch
+matched, and the severing replace, which calls the departure function
+directly (`revive.rs:10318` on main), keeps its behaviour. Putting the arm
+inside the departure function would also work but would hand the hint to the
+replace path. Everything the arm names still exists on main: `newest_archive`
+(`revive.rs:1439`), `fail`, `AgentError::UnknownAgent` and the `Result` alias
+with `AgentError` as its error; and main has no archived-lane hint of its own.
+
+Against `e9a404769a` the one conflict, in `revive.rs`, was mechanical: main
+added two parameters, `own_restart` and `departure`, to `revive_once` and to
+the call that wraps it, and the branch's #3402 hint turned that same call into
+a `match`, so the resolution kept the branch's arms and passed the two new
+arguments. A rebase onto `e9a404769a` met it once: a replay done in memory
+applied the first three commits cleanly and stopped at the fourth,
+`60ec0f2d55`, the only commit that edits the seven agentctl sources. The
+`ext/minibeads` pin isn't a factor, because main never moved it.
+
+A rebase onto `8938f95a01` stops at `04adf8b1b4` (`components.json`, replayed)
+and, predicted from where each commit inserts and not replayed, at
+`60ec0f2d55` (all three files) and at `4fd70e946d` (`components.json` again,
+because it inserts into the gap where main also added lines). `af023f7eda`
+inserts far from main's lines. The `components.json` recipe is the same at
+each stop.
+
+Not checked: nothing was built or run on a merged tree. Only the
+`components.json` union was applied, in memory; the `client.rs` and `revive.rs`
+resolutions are readings. The branch changes `ensure_headless_console_tab` and
+its `_automatic` variant to return `Option<String>`. Neither `e9a404769a` nor
+`8938f95a01` has a new caller of either, in sources or tests
+(`git grep ensure_headless_console_tab -- rs` finds 19 lines on main, on the
+branch and at the base alike), so it should still compile, but that is a
+reading and not a build. The replay stops at the first conflict, so the
+commits after it were checked only as part of the whole-branch merge, which
+found nothing else. The #3402 hint has no test of its own, and the `revive.rs`
+resolution is where one belongs: stop a lane, revive it without `--archived`,
+and expect the message. Whether validate's component coverage wants entries
+for files main added stays unknown until a gate runs.
 
 ## Named limits, not decisions
 
