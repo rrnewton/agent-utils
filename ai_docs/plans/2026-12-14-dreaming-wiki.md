@@ -44,20 +44,23 @@ git review is a feature.
 
 ## Existing software first (2026-12-23)
 
-Code is debt, so this section decides what we reuse before any
-implementation exists. The recommendation is reuse, with a thin owned gap:
+Code is debt, so this section decides what we reuse. It was written before
+the measurement below, although the FTS5 arms ran through a prototype of
+the eventual tool, so code existed before those numbers whatever order the
+commits landed in. The recommendation is reuse, with a thin owned gap:
 SQLite's FTS5 module does the ranking, ripgrep stays the zero-index
 fallback, and we write only what no candidate knows about — this
 repository's units, dates and sliding window. No off-the-shelf wiki or
 notes tool fits the contract closely enough that adopting it would delete
-that gap; in each case the wrapper we'd still have to write is about the
-size of the whole tool, plus a new runtime to provision on every host.
+that gap. In each case the units, dates and window would still be ours to
+write beside a new runtime, although nobody measured a wrapper against the
+whole tool, so that comparison stays a judgement rather than a number.
 
 The contract each candidate was judged against: paragraph, section and
 article units with a heading trail (a note-level hit still costs the
 reader the whole note, which is the token problem this plan exists to
 fix); plain markdown in git, offline, with no server and no model
-download; a default sliding window derived from open-issue citations,
+download; a default sliding window derived from live-issue citations,
 links and dates, with `--all` and `--since` beside it; and stable,
 byte-for-byte repeatable output an eval can diff. Sources were fetched
 2026-12-23 through the sanctioned read-only route (upstream READMEs and
@@ -80,15 +83,18 @@ that needs provisioning on restricted hosts isn't free.
   re-ranking, filters on front-matter metadata, and prints JSON. But
   its BM25 unit is the document with a snippet, not a paragraph or
   section we define, and collections are configured paths, so a window
-  that moves with open issues and links still needs our collector in
-  front of it. The install is the heavier problem: Node 22 or Bun (this
-  host ships Node 16; the repository provisions Node 22 only for
-  validation), native `node-llama-cpp`, and three GGUF models
-  auto-downloaded on first use, about 2 GB, on hosts where disk is tight
-  and egress is restricted. Re-ranking also makes output a function of a
-  model version, which the eval's stable-output rule doesn't want yet.
-  Adopt QMD if the eval shows keyword retrieval missing answers that
-  semantic search would catch; that is a measured trigger, not a guess.
+  that moves with live issues and links still needs our collector in
+  front of it. The install still matters, at its real price rather than
+  an inflated one. QMD's README documents an embedding-only path with no
+  expansion or reranking model, about 300 MB; the roughly 2 GB figure is
+  the full hybrid's three GGUF models. It needs Node 22 or Bun, and this
+  host ships Node 16, but `scripts/with-node22` provisions the pinned 22
+  rather than leaving it absent. Native `node-llama-cpp` and restricted
+  egress remain real costs, and re-ranking would make output a function
+  of a model version, which the eval's stable-output rule doesn't want
+  yet. Adoption may still lose on runtime and disk, just not on a
+  sevenfold price. The trigger below tries a phrase boost in FTS5 first,
+  then adopts QMD only for the misses that survive it.
 - **Tantivy** (<https://github.com/quickwit-oss/tantivy>), and
   tantivy-cli beside it, is an excellent Rust search library, closer to
   Lucene than to a wiki. Using it means writing and maintaining a Rust
@@ -134,67 +140,90 @@ that needs provisioning on restricted hosts isn't free.
 
 ### What indexing buys over raw markdown, measured
 
-The frozen 30 questions below were run, verbatim, against the corpus as
-it stood on 2026-12-23 (450 markdown files across `ai_docs/`,
-`common/docs/`, `skills/` and `AGENTS.md`, about 6.5 MB of body text; this
-plan excluded, because it lists the questions and would otherwise find
-its own question sheet). Each question has a known source file or two,
-chosen by reading the corpus before any arm ran, and two questions
-(11, workstream captures, and 29, nightly baselines) turned out to have
-no markdown source at all: their answers live in a script docstring,
-which is a corpus gap that no search technology fixes and a dreaming
-pass can. Recall therefore carries 28 as its denominator. Cost is the
-bytes of the top five hits, with tokens at roughly four bytes each, and
-latency is the whole 30-question run on this host, corpus load included.
+The frozen 30 questions below were run, verbatim, against the corpus at
+`a1f7b93aad18`, the base the first slice branched from (450 markdown files
+across `ai_docs/`, `common/docs/`, `skills/` and `AGENTS.md` with this plan
+excluded, because it lists the questions and would otherwise find its own
+question sheet; about 6.5 MB of body text). The gold map, scorer and every
+arm live in `scripts/wiki_eval.py`, and the eval report names the exact
+checkouts and commands, so these numbers reproduce rather than resting on
+scratch. Two questions have no markdown source at all -- their answers live
+in a script docstring -- so recall carries 28. Scoring is file-level: any
+section of a gold file in the top five counts, whether or not that section
+answers the question. Cost is the bytes of the top five hits, with tokens
+at roughly four bytes each.
 
-| Arm | Gold at 1 | Gold in top 5 | MRR | Top-5 bytes | Stale hits | Run |
+| Arm | Docs | Gold at 1 | Gold in top 5 | MRR | Top-5 bytes | Stale hits |
 | --- | --- | --- | --- | --- | --- | --- |
-| ripgrep, any content word | -- | 28/28 anywhere, 14/28 in first 5 files | -- | 23,081,561 total output | unfiltered | 0.64 s |
-| ripgrep, every content word | -- | 15/28, 5 questions empty | -- | 13.7 files a question | unfiltered | 1.69 s |
-| FTS5 sections, everything | 13/28 | 22/28 | 0.579 | 309,077 (~77k tok) | 19/150 | 2.0 s cold |
-| FTS5 sections, window | 19/28 | 24/28 | 0.762 | 431,215 (~108k tok) | 0/150 | 1.1 s |
-| FTS5 paragraphs, window | 19/28 | 24/28 | 0.768 | 151,449 (~38k tok) | 0/150 | 1.1 s |
+| ripgrep, any content word | 450 | -- | 28/28 anywhere | -- | 23,081,561 total output | unfiltered |
+| ripgrep, every content word | 450 | -- | 15/28, 5 questions empty | -- | 13.7 files a question | unfiltered |
+| FTS5 sections, everything | 450 | 13/28 | 21/28 | 0.574 | 435,026 (~109k tok) | 18/150 |
+| FTS5 sections, simple filter | 265 | 18/28 | 24/28 | 0.744 | 483,477 (~121k tok) | 0/150 |
+| FTS5 sections, window without its link hop | 158 | 19/28 | 25/28 | 0.775 | 518,629 (~130k tok) | 0/150 |
+| FTS5 sections, full window | 165 | 19/28 | 24/28 | 0.768 | 518,645 (~130k tok) | 0/150 |
+| FTS5 paragraphs, full window | 165 | 17/28 | 24/28 | 0.732 | 110,398 (~28k tok) | 0/150 |
 
 Ripgrep frames the problem rather than losing a contest. A skilled agent
-picks distinctive terms and does far better than either mechanical arm,
-but mechanically the choice is stark: any-word matching finds every
-known source buried in 254 files and three quarters of a megabyte of
-lines a question, while every-word matching loses half the answers
-because a real question contains words no single document holds
-together. Ranking is what an index buys. FTS5's BM25 puts the known
-source first for 13 questions with no scope at all, and the window --
-settled docs and skills, recent and cited working docs, no archived,
-superseded, changelog or rendered-copy material -- lifts that to 19 and
-removes every stale hit. Paragraphs match sections on recall for about
-a third of the bytes, which matters for how the tool should be used even
-though sections stay the default unit a reader can act on.
+picks distinctive terms and does far better than either mechanical arm, and
+there's no skilled-terms baseline here, but mechanically the choice is
+stark: any-word matching finds every known source buried in about 254 files
+and three quarters of a megabyte of lines a question, while every-word
+matching loses half the answers. Ranking is what an index buys.
+
+The ablation is the part that changes the conclusion, and a cold review had
+to ask for it. The simple filter drops only archived, superseded and stale
+material, changelogs, rendered copies and transient stubs, for 265
+documents, 24/28 in the top five, 18 at first, MRR 0.744 and 483,477 bytes.
+The full window gives the same 24/28, one more at first, MRR 0.768, and
+more bytes at 518,645. Its link hop actually costs a question on this set,
+pulling in seven documents and pushing question 26's gold file to sixth,
+which is why the window without the hop reaches 25/28. So the citations,
+dates and links that justify owning a collector haven't yet earned anything
+measurable. The window stays because it defines what's current as the wiki
+grows and cited material should be reachable, and deleting a rule over one
+in-sample question would be overfitting of another kind, but nobody should
+say the window did most of the work. Exclusions and ranking did.
+
+Zero stale hits aren't a finding either. The window excludes those statuses
+by construction, and "stale" means only the partition or a declared status,
+not age. The numbers are in-sample as well: the changelog exclusion came
+from seeing this measurement, and the heading weight and stopword list were
+never held out. Paragraphs match sections on recall for about a fifth of
+the bytes, while missing a different question, which matters for how the
+tool should be used even though sections stay the default unit a reader can
+act on. Nested sections also spend top-five slots on a repeated file for 25
+of 30 questions, so the token cost is worse than the ranking suggests.
 
 ### What semantic search would add, and what it costs
 
 Embeddings weren't measured, and the reason is concrete rather than
 procedural. No local model existed on this host on 2026-12-23: no QMD,
 Ollama or Hugging Face cache, and no sentence-transformers, torch or
-numpy in the Python here. Downloading QMD's roughly 2 GB of models onto
-tight disk through restricted egress to answer a planning question is
-the cost under discussion, so paying it for the measurement would beg
-it, and sending the corpus to a hosted embedding service isn't on the
-table at all -- transcripts aside, the working docs aren't ours to
-upload for an experiment.
+numpy in the Python here. Downloading even the embedding-only model onto
+tight disk through restricted egress to answer a planning question pays
+the cost under discussion, and sending the corpus to a hosted embedding
+service isn't on the table at all -- transcripts aside, the working docs
+aren't ours to upload for an experiment.
 
-The ceiling is still visible from the keyword misses. Four of 28 known
-sources stay out of the top five, and they're exactly the paraphrase
-cases embeddings exist for: a version number as proof a binary is
-latest (the source talks about build stamps, never "latest"), network
-git on a restricted host (the source says Herdr and `with-proxy`, never
-"restricted"), what a standing agent is, and what check-only promises.
-A perfect semantic arm therefore gains at most 4/28 on recall here,
-plus whatever it does to ranking inside the top five. That's real, and
-it isn't obviously worth 2 GB of models, a Node 22 runtime this host
-doesn't ship, re-embedding whenever the model changes, and output that
-moves with model versions when the eval wants byte-for-byte repeats.
-Dreaming attacks the same four questions from the other side, since a
-wiki page written in the vocabulary people ask with is findable by
-keyword; the first slice measures how far that gets.
+The four misses aren't all paraphrase, which is where the first draft
+overclaimed. Two are vocabulary gaps: a version number as proof a binary is
+latest (question 21, gold ranked 40th, and the source never says "latest")
+and network git on a restricted host (24, 26th, never "restricted"). The
+other two have their exact terms in the gold file. What a standing agent is
+(26) ranks sixth, and what check-only promises (28, with check, only,
+watcher and state all present) ranks 25th, so that's OR-ranking losing the
+phrase rather than missing the words. A phrase boost in FTS5, through a
+phrase or NEAR clause beside the OR terms, might recover those without any
+model at all.
+
+Semantic search's honest ceiling is therefore four questions, and only two
+of them are plainly its to claim. That's real. At about 300 MB for QMD's
+embedding-only path, with Node 22 provisioned by `scripts/with-node22`, it
+also isn't the purchase the first draft priced, although a native runtime,
+re-embedding whenever the model changes, and output that moves with model
+versions still count against it. Dreaming attacks the vocabulary pair from
+the other side, since a wiki page written in the words people ask with is
+findable by keyword.
 
 Per tool, semantic value breaks down this way. QMD is the only candidate
 whose semantic search is local, first-class and built for agents --
@@ -205,37 +234,45 @@ but beside its own schema, watcher and optional cloud, and the local
 install still pulls models through PyPI; adopting it for embeddings
 means adopting a memory product. zk, Tantivy, sqlite-utils, mdBook,
 Quartz and this plan's FTS5 are keyword systems, differing in ranking
-and runtime rather than kind, and none of them would find the four
-paraphrase misses either. SilverBullet, Gollum, Foam and Obsidian keep
+and runtime rather than kind, and none of them would find the two
+vocabulary misses either, although a phrase boost might find the other
+pair. SilverBullet, Gollum, Foam and Obsidian keep
 search inside a server or an editor, so semantic plugins there don't
 help a headless agent or an eval. Privacy follows the same lines: local
 keyword and local embeddings both keep the corpus here, hosted anything
 doesn't, and offline use is free for FTS5 while QMD is offline only after
 its models arrive.
 
-The trigger stays measured, and now it has a number on it. If a later
-eval run -- same questions, same gold, models already present on some
-host -- shows a local hybrid arm recovering most of those four misses
-without losing the window's zero stale hits, QMD earns adoption for
-retrieval and we keep only the window collector. Until then, semantic
-search is a 4/28 ceiling at a 2 GB price, and the cheaper work is
-writing the wiki pages that close the vocabulary gap.
+The trigger stays measured, and it goes cheapest first. A later eval run
+adds the phrase-boost arm in FTS5 before any model enters the picture,
+judged on questions 26 and 28 and on what it does to everything else. Only
+then, on a host that already has the model, does a local embedding-only QMD
+arm get judged on what survives; if it recovers most of the remaining
+misses without wrecking ranking inside the top five, QMD earns adoption for
+retrieval and we keep only the collector. Zero stale hits isn't part of the
+test, since exclusions give that to any arm by construction. Until then,
+semantic search is a two-question vocabulary claim, four at the very most,
+at about 300 MB, and the cheaper work is a phrase boost and the wiki pages
+that close the vocabulary gap.
 
 
 So the build case is narrow, and it's worth saying plainly what it
 isn't. We aren't writing a search engine, a wiki, a renderer or a sync
 layer. FTS5 ranks, git stores and reviews, markdown is the truth, and
-the disposable index lives outside git. What we own is one
-standard-library Python file: splitting markdown into the three units,
+the index is built in memory per query. What we own is a
+standard-library Python tool: splitting markdown into the three units,
 reading dates and status the way this repository writes them, computing
-the window from citations and links, and printing stable rows. That
-file is repository infrastructure beside `scripts/workstream_check.py`,
-not an installable tool, because it only knows how to read this
-repository; it carries no version of its own.
+the window from citations and links, enforcing the wiki schema, and
+printing stable rows, plus a separate evaluator carrying the gold map so
+the tool doesn't judge itself. Both are repository infrastructure beside
+`scripts/workstream_check.py`,
+not installable tools, because they only know how to read this
+repository; they carry no version of their own.
 
 The debt has deletion triggers, written down so a later reader can act
-on them. If the eval shows semantic misses, adopt QMD for retrieval and
-keep only the window collector. If the corpus grows an order of
+on them. If a phrase boost leaves semantic misses that a local embedding-only
+arm recovers, adopt QMD for retrieval and keep only the window
+collector. If the corpus grows an order of
 magnitude and FTS5 rebuilds start hurting, Tantivy earns a second look.
 If a human-facing wiki is wanted, Quartz or Gollum renders the same
 files and nothing here changes. And if the window rules simplify to
@@ -257,19 +294,38 @@ files and nothing here changes. And if the window rules simplify to
    unit text. Date and status come from wiki front matter, else the dated
    filename, else the last commit touching the file; `--since` reads that
    same date. FTS5 is build-dependent, so the tool probes it and refuses
-   clearly, naming ripgrep. The index is derived and disposable; markdown
-   is the truth. The existing-software section above supersedes this
+   clearly, naming ripgrep. The index is built in memory for one unit kind
+   per query -- about a third of a second at this corpus size, where a
+   persistent copy cost about 43 MB a checkout with no eviction -- so
+   markdown in git is the only state. Repository hygiene runs
+   `wiki.py check` on every change, and it validates slug, front matter,
+   status, updated, sources and supersedes plus INDEX.md drift. The existing-software section above supersedes this
    plan's first guess that zk was the best off-the-shelf alternative:
    QMD is closer, and the measured trigger for adopting it is stated
    there.
 3. **Sliding window as a view, not a move.** Keep the explicit archived
-   partition. `wiki/INDEX.md` and the search default scope are the window:
-   only the bounded rules: wiki pages updated or linked within 90 days,
-   plans an open issue still cites, reference a wiki page links to, reports
-   from the last 45 days to start, and anything those link to. Every layer
-   has a window rule, or it simply re-graveyards. Archived and superseded are one `--all`
-   away, never deleted and never injected. A file archives when its episode
-   ends or a wiki page supersedes it; age alone only leaves the window.
+   partition. The search default scope is the window, and INDEX.md isn't
+   it: the index lists every current wiki page, windowed or not, since a
+   page nobody has linked lately is still the page on its topic. Settled
+   material is always in, because it's current by definition and a window
+   that dropped it would search almost nothing until the wiki grew. That
+   means `AGENTS.md`, `ai_docs/AGENTS.md`, `common/docs/` and `skills/`,
+   and settled material was 122 of the 165 windowed files when this was
+   measured, so it isn't a footnote. The window governs `ai_docs/`:
+   wiki pages updated within 90 days or linked recently from material
+   already in, plans a live (open or in-progress) issue still cites,
+   reports from the last 45 days with a future date never counting as
+   recent, reference a windowed wiki page links to, and one hop of links
+   from those seeds only. Archived, superseded and stale material never
+   enters, not even through a link and including a path a page's
+   `supersedes:` names, and neither do transient stubs, changelogs or
+   rendered copies; all of it is one `--all` away. Two layers are
+   currently vacuous rather than covered, and saying so beats claiming
+   every layer has a rule: `ai_docs/README.md` has no window rule and
+   isn't in unless a seed links it, and `reference/` holds only a README,
+   so its rule admitted nothing in the measured corpus. A file archives
+   when its episode ends or a wiki page supersedes it; age alone only
+   leaves the window.
 4. **AGENTS.md tiers.** Stable rules human-owned (publication, safety,
    naming), scoped rules by path or description where supported, and a
    mutable Current section the dream may rewrite under a hard line cap,
@@ -358,28 +414,25 @@ owner's word.
 The slice ran on 2026-12-23 and the result is modest, which is worth
 stating here rather than only in the report
 (`ai_docs/reports/measurements/2026-12-23-dreaming-wiki-eval.md`).
-Retrieval over the frozen questions, 28 of them answerable from markdown:
-raw FTS5 sections put the known source in the top five for 22/28 with 19
-stale hits in 150, the window reached 24/28 with none stale, and one
-manual dreaming page over coordinator health made it 25/28. The page's
-author had read the questions, so that last step is an upper bound, and
-no model answered anything. Nightly automation and an AGENTS.md rewrite
-aren't supported by this; blind pages over more clusters are the next
-evidence worth having.
+Retrieval over the frozen questions, 28 of them answerable from markdown
+and scored at file level: raw FTS5 sections put the known source file in
+the top five for 21/28 with 18 stale hits in 150, a simple exclusion filter
+reached 24/28, the full window also reached 24/28 for more bytes, and one
+manual dreaming page over coordinator health made it 25/28. The window's
+zero stale hits are true by construction, its numbers are in-sample, and
+the page's author had read the questions, so that last step is an upper
+bound. No model answered anything. Nightly automation and an AGENTS.md
+rewrite aren't supported by this; a phrase-boost arm and blind pages over
+more clusters are the next evidence worth having.
 
-Two interpretations the first slice had to make, recorded here because
-the design above doesn't quite say them. First, the window governs the
-`ai_docs/` layers, while settled material -- `AGENTS.md`,
-`ai_docs/AGENTS.md`, `common/docs/` and `skills/` -- is always in, since
-it's current by definition and a window that dropped it would search
-almost nothing until the wiki grew. Second, changelogs and rendered
-guides stay out of the window even though they sit in settled territory:
-a changelog's file date is recent while its entries are history, and its
-dense little sections out-ranked the current answer in the measurement
-above, while a rendered guide is a generated copy of a template that's
-already in. Link expansion is one hop from the windowed seeds, never the
-closure and never through settled pages into history, and archived or
-superseded material doesn't enter through a link at all.
+Changelogs and rendered guides deserve a note of their own, since they sit
+in settled territory and stay out anyway. A changelog's file date is recent
+while its entries are history, and its dense little sections out-ranked the
+current answer in the measurement above -- which is where the exclusion came
+from, hence the in-sample caution -- while a rendered guide is a generated
+copy of a template that's already in. Everything else the first slice had to
+decide is in the design above now, rather than recorded here as an
+interpretation a reader could miss.
 
 ## Sources
 
@@ -409,7 +462,7 @@ superseded material doesn't enter through a link at all.
   <https://help.obsidian.md/cli>, sqlite-utils
   <https://github.com/simonw/sqlite-utils>
 
-## Schema and search, specified before code
+## Schema and search, as specified
 
 One page, `ai_docs/wiki/<slug>.md`, slug rules as issues:
 
@@ -427,15 +480,22 @@ One page, `ai_docs/wiki/<slug>.md`, slug rules as issues:
     what replaced them. No transcript text, secret or client name, ever;
     link the durable record instead.
 
-`SCHEMA.md` owns that shape and `INDEX.md` is the window: one line per
-current page, generated, never hand-edited. Search is one standard-library
-Python tool, FTS5 probed at start and refused clearly naming ripgrep when
-absent. Units are paragraph (blank-line block, code fences whole), section
-(heading to next heading of same or higher level) and article. The index
-lives outside git, keyed by path and content hash, rebuilt when a hash
-moves and disposable at any time. Default scope is the window; `--all`
-adds archived and superseded, `--since` reads the same date the row
-prints. Output is stable: path, heading trail, date, status, unit text,
-in rank then path order, so two runs on one tree agree byte for byte.
-Tests before any claim: unit splitting, front-matter and filename dates,
-window membership, FTS5 absence, and a query whose answer is known.
+`SCHEMA.md` owns that shape, and `INDEX.md` lists every current page
+rather than the window: one line a page, generated, never hand-edited, with
+repository hygiene checking the schema and the index on every change.
+Search is one standard-library Python tool, FTS5 probed at start and refused
+clearly naming ripgrep when absent. Units are paragraph (blank-line block,
+code fences whole), section (heading to next heading of same or higher
+level) and article. The index is built in memory for one unit kind per
+query, because a persistent copy cost about 43 MB a checkout with no
+eviction for a rebuild of about a third of a second; if the corpus grows
+enough that the rebuild hurts, a bounded index earns a look with its
+eviction rule designed at the same time. Default scope is the window;
+`--all` adds archived and superseded, `--since` reads the same date the row
+prints. Output is stable: path, heading trail, date, status, unit text, in
+rank then path order, so two runs on one tree agree byte for byte. The
+evaluator is a separate script carrying the gold map and scorer, since the
+tool shouldn't judge itself. Tests cover unit splitting, front-matter and
+filename dates, window membership including the hop, supersedes, unwindowed
+linkers, live issues and future dates, schema breaks, FTS5 absence, and a
+query whose answer is known.
