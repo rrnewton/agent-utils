@@ -2344,24 +2344,34 @@ record; nothing caps the tail.
 An ordinary query ending in `café` isn't a panic, and a pin or class tail behind a zone
 costs its length. The colon search reads the bytes now rather than slicing the text, since a
 colon can't stand inside a multibyte character, which keeps the shared search and its
-charging as they were and leaves the instant window — the one that extends to the end of a
-character starting inside it — as the only fixed-byte text slice a character can stand
-astride. The pin loop answers from the item rather than from the segment in front of each
-pin: the atoms a mark finished and the joined-base64 windows build once with their suffix
-answers beside them, only the atom a cut clips meets the predicate itself, and the one
-window a cut can invent starts at the cut and stands whole in a bounded stretch. A character
-class needed the same treatment beside the pins, which a class tail that runs doesn't show,
-because the first class there explains the rest of the expression and the loop stops; shaped
-classes with shaped material or valid pins behind them each re-read everything outside their
-brackets. The first included character behind every position answers from a list built once,
-so an outside costs the characters it holds rather than the item behind the class, and a
-shaped outside leaves its last shaped atom — or a joined window where no atom was shaped —
-for the classes behind it, since a character in one class's outside stands in every later
-one too until the loop passes it. What can change is only what stands in front of that
-witness, where a later class sits inside brackets an earlier one skipped, so a mark the loop
-hasn't passed settles most classes outright, the atom's suffix index answers a cut into the
-atom itself, and a witness the loop passed sends the query back to a scan of its own
-outside. Material behind pins or classes still refuses with a clean record, and nothing caps
+charging as they were; no unguarded fixed-byte slice remains beside it, because the instant
+window, a target's bound and a bounded joined stretch all extend to the end of a character
+standing astride their fixed byte, and the rest walk to a boundary, demand ASCII first, or
+slice bytes. The pin loop answers from the item rather than from the segment in front of
+each pin: the atoms a mark finished and the joined-base64 windows build once with their
+suffix answers beside them, only the atom a cut clips meets the predicate itself, and the
+one window a cut can invent starts at the cut and stands whole in a bounded stretch. A
+character class's outside is what its brackets say it is now, rather than what an earlier
+scan happened to keep. A character stands in the outside starting at a position exactly
+where its innermost opener stands in front of that position, so an outside is the direct
+characters of the block the position sits in, from there to the block's end, followed by one
+fixed tail for that block — its parent's direct characters behind the block, then the
+parent's own tail. Each block keeps its direct text indexed once and its tail as a summary
+it shares with every class inside it, however many blocks stand in front of the same tail
+and whether that tail is plain, joined or shaped, and no state travels from one class to the
+next. A summary answers for a string nobody builds, so atoms and outsides both carry one
+that concatenates in bounded work: an atom summary holds what the long-atom predicate reads,
+the assignment keys and final value, the last colon's name and tag, the segment budget's
+runs, the bracket chain a plain name needs and the trimmed core included, while a short core
+still meets the predicate itself and its own helpers decide every bounded piece. Percent
+escapes are part of that summary rather than a reason to leave it, since a direct atom's
+suffixes decode together round by round and an escape one piece leaves unfinished settles
+against a bounded stretch behind the join, with the tail's own suffixes answering for the
+rest. Joined-base64 windows are bounded beside that, so a summary keeps which of its windows
+stand far enough from either end to survive a concatenation and re-reads only the stretch
+around a join, where a window can appear, move or stop being one. Suffix and tail summaries
+chain as deep as the text or the brackets, so dropping one doesn't recurse along that chain
+either. Material behind pins or classes still refuses with a clean record, and nothing caps
 the tail.
 
 An open query isn't ended by a nested link, and a list's second link refuses for its own

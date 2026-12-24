@@ -9350,26 +9350,7 @@ fn atom_percent_decoded(candidate: &str) -> Option<String> {
             let byte = text
                 .get(i + 1..i + 3)
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok())?;
-            if !(byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'+' | b'.'
-                        | b'-'
-                        | b'_'
-                        | b'~'
-                        | b':'
-                        | b'='
-                        | b'!'
-                        | b'$'
-                        | b'\''
-                        | b'('
-                        | b')'
-                        | b'*'
-                        | b'['
-                        | b']'
-                        | b'%'
-                ))
-            {
+            if !atom_escape_byte(byte) {
                 return None;
             }
             out.push(byte);
@@ -17060,332 +17041,2311 @@ impl<'a> ShapedItem<'a> {
     }
 }
 
-/// What kept a character class's outside shaped the last time
-/// a class in the item asked: a shaped atom, or a joined
-/// window where no atom was shaped.
-enum OutsideWitness {
-    Atom {
-        /// (where the character stands in the item, where it
-        /// stands in `text`), one per character of the atom.
-        chars: Vec<(usize, usize)>,
-        text: String,
-        /// The mark in front of the atom in the outside that
-        /// found it, where one stood there.
-        mark_before: Option<usize>,
-        /// The atom's suffix index, settled on first asking
-        /// where the atom is long and carries no percent
-        /// escape the index can't read.
-        index: Option<Box<AtomSuffixes>>,
-    },
-    Joined {
-        start: usize,
-        before: Option<usize>,
-    },
-}
-
-/// Whether anything shaped stands outside the brackets
-/// behind each character class in one list item, answered in
-/// order without re-reading that outside at every class.
+/// What a character class's outside is, built from the item's
+/// brackets once rather than kept as one witness between calls.
 ///
-/// Building the outside and asking the predicate about it per
-/// class was the pin square again with a cheaper pass in
-/// front of it: shaped classes with shaped material at the
-/// end of an unseparated tail, or valid pins between the
-/// classes, each re-read everything behind them, which a
-/// class tail that runs doesn't show, because the first
-/// class there explains the rest of the expression and the
-/// loop stops. Two things settle it. The first included
-/// character at or behind every position answers from a list
-/// built once — a bracket span jumps whole, however many of
-/// them stand in the tail — so an outside costs the
-/// characters it actually holds rather than the item behind
-/// the class. And a shaped outside leaves a witness the
-/// later classes can keep: the last shaped atom in it, or a
-/// joined window where no atom was shaped. A character in
-/// one class's outside stands in every later class's outside
-/// too, once the loop hasn't passed it, with the same
-/// character behind it, since the depth at that character
-/// is nothing in either reading. What can change is only
-/// what stands in front of the witness, where a later class
-/// sits inside brackets an earlier one skipped. A mark the
-/// loop hasn't passed still ends the atom there, so most
-/// classes answer from the witness outright; where the loop
-/// cut into the atom itself, the atom's suffix index answers
-/// the clipped atom, and where new characters joined the
-/// atom in front, those characters are the stretch between
-/// the class and the witness, which is what the query reads.
-/// A witness the loop passed, or one the new characters
-/// talked out of being shaped, sends the query back to a
-/// scan of its own outside, and that scan leaves the next
-/// witness behind it.
-struct ClassOutside<'a> {
-    item: &'a str,
-    /// The first character an outside starting at each byte
-    /// position includes, where one stands there.
-    first: Vec<Option<usize>>,
-    witness: Option<OutsideWitness>,
+/// The witness this replaced was wrong in both directions that
+/// mattered. It kept the last shaped atom a scan found and,
+/// where a mark stood in the new prefix in front of that atom,
+/// it never looked at the characters behind the mark, so a
+/// plain name a bracket had split in two (`?e]lasticsearch8.11`)
+/// refused where the predicate ran it. And keeping only that
+/// one atom meant a scan had nothing to say once the loop
+/// passed it: bracketed classes with a pin in each block, in
+/// front of a long plain tail no shaped atom stands in, each
+/// rebuilt and re-judged the same common tail, which is the
+/// square the witness was supposed to remove, with a cheaper
+/// pass in front of it. A percent escape anywhere in a long
+/// atom took that atom out of its suffix index beside that.
+///
+/// The brackets themselves say what every outside is. A
+/// character stands in the outside starting at a position
+/// exactly where its innermost opener stands in front of that
+/// position, so an outside is the direct characters of the
+/// block the position sits in, from there to the block's end,
+/// followed by one fixed tail for that block: its parent's
+/// direct characters behind the block, then the parent's own
+/// tail. Each block therefore keeps its direct text indexed
+/// once and its tail as a summary it shares with every class
+/// inside it, however many blocks stand in front of the same
+/// tail and whether that tail is plain, joined or shaped.
+///
+/// A summary has to answer [`shaped_in_text`] for a string
+/// nobody builds, so atoms and outsides both carry one that
+/// concatenates in bounded work. An atom summary holds what
+/// the long-atom predicate reads — the assignment keys and
+/// final value, the last colon's name and tag, the segment
+/// budget's runs, the bracket chain a plain name needs, and
+/// the trimmed core — while a short core still meets
+/// [`strong_shaped_atom_core`] itself and the predicate's own
+/// helpers decide every bounded piece. The name in front of
+/// the last colon is settled on first asking and kept, since
+/// only a port needs it whole and a chain of clocks shouldn't
+/// pay for every name inside it. Percent escapes are part of
+/// the summary rather than a reason to leave it: a direct
+/// atom's suffixes decode together, round by round, so an
+/// escape in the part the loop already passed, at the end, or
+/// repeated through the atom all answer from the same index,
+/// and a summary knows whether its text is clean, decodes,
+/// can't decode, or ends in an escape a later piece could
+/// still finish. Only that last case, where the boundary
+/// itself decides the decoding, meets the predicate on the
+/// materialised atom.
+///
+/// Joined-base64 windows are bounded, so an outside summary
+/// keeps which of its windows stand far enough from either
+/// end to survive a concatenation, beside a bounded stretch
+/// at each end. Joining two summaries re-reads only the
+/// stretch around the join, where a window can appear, move
+/// or stop being one; the rest answer from the flags. Builds
+/// charge their passes and a query charges the bounded
+/// stretches and atoms it actually reads, so the charged
+/// table sees the real work rather than a promise about it.
+use std::rc::Rc;
+
+type AtomCache = Rc<std::cell::RefCell<Option<Rc<AtomInfo>>>>;
+type DirectAtom = (usize, usize, std::cell::RefCell<Option<Rc<AtomLeaf>>>);
+
+enum AtomRawKind {
+    Leaf(Rc<str>),
+    Concat(Rc<AtomRaw>, Rc<AtomRaw>, usize),
+    Slice(Rc<AtomRaw>, usize, usize),
 }
 
-impl<'a> ClassOutside<'a> {
-    fn new(item: &'a str) -> Self {
-        charge_authority(item.len());
-        // Each bracket's span, the way the depth walk read it:
-        // a closer matches the opener in front of it that
-        // nothing closed yet, a closer with no opener is its
-        // own, and an opener nothing closes takes the rest.
-        let mut span_end = vec![item.len(); item.len() + 1];
-        let mut opens = Vec::new();
-        for (at, c) in item.char_indices() {
-            match c {
-                '[' => opens.push(at),
-                ']' => {
-                    if let Some(open) = opens.pop() {
-                        span_end[open] = at + 1;
-                    }
+struct AtomRaw(AtomRawKind);
+
+fn raw_len(raw: &AtomRaw) -> usize {
+    match &raw.0 {
+        AtomRawKind::Leaf(text) => text.len(),
+        AtomRawKind::Concat(_, _, len) => *len,
+        AtomRawKind::Slice(_, from, to) => to - from,
+    }
+}
+
+fn raw_slice(raw: &Rc<AtomRaw>, from: usize, to: usize) -> Rc<AtomRaw> {
+    if from == 0 && to == raw_len(raw) {
+        return raw.clone();
+    }
+    Rc::new(AtomRaw(AtomRawKind::Slice(raw.clone(), from, to)))
+}
+
+fn raw_text(raw: &AtomRaw) -> String {
+    let mut out = String::with_capacity(raw_len(raw));
+    // An explicit stack, since a rope of block tails can be as
+    // deep as the brackets are.
+    let mut stack: Vec<(&AtomRaw, usize, usize)> = vec![(raw, 0, raw_len(raw))];
+    while let Some((node, from, to)) = stack.pop() {
+        match &node.0 {
+            AtomRawKind::Leaf(text) => out.push_str(&text[from..to]),
+            AtomRawKind::Slice(inner, start, _) => {
+                stack.push((inner, start + from, start + to));
+            }
+            AtomRawKind::Concat(left, right, _) => {
+                let cut = raw_len(left);
+                if to > cut {
+                    stack.push((right, from.saturating_sub(cut), to - cut));
                 }
-                _ => {}
+                if from < cut {
+                    stack.push((left, from, to.min(cut)));
+                }
             }
         }
-        let mut first = vec![None; item.len() + 1];
-        for (at, c) in item.char_indices().rev() {
-            first[at] = match c {
-                '[' => first[span_end[at]],
-                ']' => first[at + 1],
-                _ => Some(at),
-            };
-        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Default)]
+struct BudgetSums {
+    mixed: usize,
+    pure: usize,
+    vouched: usize,
+    family: bool,
+    heavy: bool,
+    bad: bool,
+}
+
+impl BudgetSums {
+    fn add(self, other: Self) -> Self {
         Self {
-            item,
-            first,
-            witness: None,
+            mixed: (self.mixed + other.mixed).min(99),
+            pure: (self.pure + other.pure).min(99),
+            vouched: (self.vouched + other.vouched).min(99),
+            family: self.family || other.family,
+            heavy: self.heavy || other.heavy,
+            bad: self.bad || other.bad,
         }
     }
 
-    /// The characters of the outside starting at `from` that
-    /// stand in front of `until`, or all of them where
-    /// `until` is the item's end or past it.
-    fn outside(&self, from: usize, until: usize) -> Vec<(usize, char)> {
-        let mut chars = Vec::new();
-        let mut at = self.first[from];
-        while let Some(pos) = at.filter(|pos| *pos < until) {
-            let c = self.item[pos..].chars().next().unwrap();
-            chars.push((pos, c));
-            at = self.first[pos + c.len_utf8()];
-        }
-        charge_authority(chars.iter().map(|(_, c)| c.len_utf8()).sum::<usize>() + 1);
-        chars
+    fn passes(self, charged: usize) -> bool {
+        let mixed = self.mixed + charged;
+        !self.bad
+            && mixed <= 4
+            && self.pure <= 4
+            && mixed + self.pure <= 5
+            && self.vouched <= 14
+            && !(self.family && self.heavy)
     }
+}
 
-    /// Whether the kept witness still says the outside
-    /// starting at `from` is shaped.
-    fn witness_holds(&mut self, from: usize) -> bool {
-        let Some(witness) = self.witness.take() else {
-            return false;
+#[derive(Clone)]
+struct BudgetRun {
+    len: usize,
+    digits: usize,
+    text: Option<Rc<str>>,
+}
+
+fn run_family_name(run: &BudgetRun) -> bool {
+    run.digits == 0
+        && run.len <= 8
+        && run
+            .text
+            .as_deref()
+            .is_some_and(|text| FAMILIES.contains(&text.to_ascii_lowercase().as_str()))
+}
+
+fn run_sums(run: &BudgetRun, incoming_family: bool) -> BudgetSums {
+    let mut sums = BudgetSums::default();
+    if run.digits == 0 {
+        return sums;
+    }
+    if run.digits == run.len {
+        sums.family = incoming_family;
+        sums.pure = if run.text.as_deref().is_some_and(date_digits) {
+            1
+        } else {
+            run.len.saturating_sub(2)
         };
-        let held = self.witness_answers(witness, from);
-        match held {
-            Some(witness) => {
-                self.witness = Some(witness);
-                true
-            }
-            None => false,
+        return sums;
+    }
+    // A mixed run this long is no plain component, and the
+    // known names aren't asked about it.
+    let Some(text) = run.text.as_deref().filter(|_| run.len <= 32) else {
+        sums.bad = true;
+        return sums;
+    };
+    if known_digit_component(text, &text.to_ascii_lowercase()) {
+        sums.family = family_word_shape(&text.to_ascii_lowercase());
+        sums.mixed = 1;
+        sums.vouched = run.digits;
+        return sums;
+    }
+    let mut rest = text;
+    let mut cost = 0;
+    while let Some(first) = rest.find(|c: char| c.is_ascii_digit()) {
+        let tail = &rest[first..];
+        let end = tail
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(tail.len());
+        let number = &tail[..end];
+        cost += if date_digits(number) || year_digits(number) {
+            3
+        } else {
+            number.len()
+        };
+        rest = &tail[end..];
+    }
+    sums.heavy = cost >= 3;
+    sums.mixed = cost;
+    sums
+}
+
+/// The segment budget's runs for one string: the first and
+/// last runs whole, since a concatenation can merge either
+/// one, and the runs between them summed for either family
+/// name that could stand in front of them.
+#[derive(Clone)]
+struct Budget {
+    len: usize,
+    runs: usize,
+    first: Option<BudgetRun>,
+    first_touching: bool,
+    last: Option<BudgetRun>,
+    last_touching: bool,
+    middle: [BudgetSums; 2],
+    middle_outgoing: Option<bool>,
+}
+
+fn empty_budget() -> Budget {
+    Budget {
+        len: 0,
+        runs: 0,
+        first: None,
+        first_touching: false,
+        last: None,
+        last_touching: false,
+        middle: [BudgetSums::default(); 2],
+        middle_outgoing: None,
+    }
+}
+
+enum BudgetPiece {
+    Run(BudgetRun),
+    Block([BudgetSums; 2], Option<bool>, usize),
+}
+
+fn budget_pieces(budget: &Budget) -> Vec<BudgetPiece> {
+    let mut pieces = Vec::new();
+    if let Some(first) = &budget.first {
+        pieces.push(BudgetPiece::Run(first.clone()));
+        if budget.runs > 2 {
+            pieces.push(BudgetPiece::Block(
+                budget.middle,
+                budget.middle_outgoing,
+                budget.runs - 2,
+            ));
+        }
+        if budget.runs > 1 {
+            pieces.push(BudgetPiece::Run(budget.last.clone().unwrap()));
         }
     }
+    pieces
+}
 
-    fn witness_answers(&self, witness: OutsideWitness, from: usize) -> Option<OutsideWitness> {
-        match witness {
-            OutsideWitness::Joined { start, before } => {
-                if from > start {
-                    return None;
-                }
-                if before.is_some_and(|pos| pos >= from) {
-                    return Some(OutsideWitness::Joined { start, before });
-                }
-                // Only an alphanumeric character joining the
-                // window's run in front can take the window
-                // away; anything else leaves the run starting
-                // where it started.
-                match self.outside(from, start).last() {
-                    None => Some(OutsideWitness::Joined {
-                        start,
-                        before: None,
-                    }),
-                    Some(&(pos, c)) if !c.is_ascii_alphanumeric() => Some(OutsideWitness::Joined {
-                        start,
-                        before: Some(pos),
-                    }),
-                    Some(_) => None,
-                }
-            }
-            OutsideWitness::Atom {
-                chars,
-                text,
-                mark_before,
-                mut index,
-            } => {
-                let (first, _) = *chars.first().unwrap();
-                let (last, _) = *chars.last().unwrap();
-                if from > last {
-                    return None;
-                }
-                if from <= first {
-                    if mark_before.is_some_and(|pos| pos >= from) {
-                        return Some(OutsideWitness::Atom {
-                            chars,
-                            text,
-                            mark_before,
-                            index,
-                        });
-                    }
-                    let prefix = self.outside(from, first);
-                    if let Some(&(pos, _)) = prefix.iter().rev().find(|(_, c)| atom_mark(*c)) {
-                        return Some(OutsideWitness::Atom {
-                            chars,
-                            text,
-                            mark_before: Some(pos),
-                            index,
-                        });
-                    }
-                    if prefix.is_empty() {
-                        return Some(OutsideWitness::Atom {
-                            chars,
-                            text,
-                            mark_before: None,
-                            index,
-                        });
-                    }
-                    // New characters joined the atom in front,
-                    // so the atom the outside holds is theirs
-                    // and the old one together.
-                    return Self::atom_witness(prefix, &chars, &text, 0);
-                }
-                // The loop cut into the atom itself. What
-                // stands in front of the clipped atom in this
-                // outside is the stretch between the class and
-                // the atom's first remaining character, and a
-                // mark in it ends the question the usual way.
-                let at = chars.partition_point(|(pos, _)| *pos < from);
-                let (start, offset) = chars[at];
-                let prefix = self.outside(from, start);
-                let joined = match prefix.iter().rposition(|(_, c)| atom_mark(*c)) {
-                    Some(mark) => &prefix[mark + 1..],
-                    None => &prefix[..],
-                };
-                if !joined.is_empty() {
-                    return Self::atom_witness(joined.to_vec(), &chars, &text, at);
-                }
-                let suffix = &text[offset..];
-                let shaped = if suffix.len() > 96 && !text.contains('%') {
-                    index
-                        .get_or_insert_with(|| Box::new(AtomSuffixes::new(text.clone())))
-                        .shaped_from(offset)
-                } else {
-                    charge_authority(suffix.len());
-                    strong_shaped_atom(suffix)
-                };
-                shaped.then_some(OutsideWitness::Atom {
-                    chars,
-                    text,
-                    mark_before,
-                    index,
-                })
-            }
-        }
+fn budget_concat(a: &Budget, b: &Budget) -> Budget {
+    if a.len == 0 {
+        return b.clone();
     }
-
-    /// The witness for an atom new characters joined in front
-    /// of `chars[at..]`, where that atom is shaped.
-    fn atom_witness(
-        prefix: Vec<(usize, char)>,
-        chars: &[(usize, usize)],
-        text: &str,
-        at: usize,
-    ) -> Option<OutsideWitness> {
-        let offset = chars.get(at).map_or(text.len(), |(_, offset)| *offset);
-        let mut joined: String = prefix.iter().map(|(_, c)| c).collect();
-        let head = joined.len();
-        joined.push_str(&text[offset..]);
-        charge_authority(joined.len());
-        if !strong_shaped_atom(&joined) {
-            return None;
-        }
-        let mut held = Vec::with_capacity(prefix.len() + chars.len() - at);
-        let mut upto = 0;
-        for (pos, c) in prefix {
-            held.push((pos, upto));
-            upto += c.len_utf8();
-        }
-        held.extend(
-            chars[at..]
-                .iter()
-                .map(|(pos, was)| (*pos, head + was - offset)),
-        );
-        Some(OutsideWitness::Atom {
-            chars: held,
-            text: joined,
-            mark_before: None,
-            index: None,
+    if b.len == 0 {
+        return a.clone();
+    }
+    let mut pieces = budget_pieces(a);
+    let mut rest = budget_pieces(b);
+    if a.last_touching && b.first_touching && !pieces.is_empty() && !rest.is_empty() {
+        let (Some(BudgetPiece::Run(left)), BudgetPiece::Run(right)) =
+            (pieces.pop(), rest.remove(0))
+        else {
+            unreachable!("touching runs stand at the join")
+        };
+        let len = left.len + right.len;
+        pieces.push(BudgetPiece::Run(BudgetRun {
+            len,
+            digits: left.digits + right.digits,
+            text: (len <= 32).then(|| {
+                Rc::from(format!(
+                    "{}{}",
+                    left.text.as_deref().unwrap_or(""),
+                    right.text.as_deref().unwrap_or("")
+                ))
+            }),
+        }));
+    }
+    pieces.extend(rest);
+    let runs: usize = pieces
+        .iter()
+        .map(|piece| match piece {
+            BudgetPiece::Run(_) => 1,
+            BudgetPiece::Block(_, _, count) => *count,
         })
+        .sum();
+    let first = match pieces.first() {
+        Some(BudgetPiece::Run(run)) => Some(run.clone()),
+        _ => None,
+    };
+    let last = match pieces.last() {
+        Some(BudgetPiece::Run(run)) => Some(run.clone()),
+        _ => None,
+    };
+    let mut middle = [BudgetSums::default(); 2];
+    let mut middle_outgoing = None;
+    if pieces.len() > 2 {
+        for (slot, incoming) in middle.iter_mut().zip([false, true]) {
+            let mut family = incoming;
+            for piece in &pieces[1..pieces.len() - 1] {
+                match piece {
+                    BudgetPiece::Run(run) => {
+                        *slot = slot.add(run_sums(run, family));
+                        family = run_family_name(run);
+                    }
+                    BudgetPiece::Block(sums, outgoing, _) => {
+                        *slot = slot.add(sums[usize::from(family)]);
+                        if let Some(outgoing) = outgoing {
+                            family = *outgoing;
+                        }
+                    }
+                }
+            }
+            middle_outgoing = Some(family);
+        }
     }
+    Budget {
+        len: a.len + b.len,
+        runs,
+        first,
+        first_touching: a.runs > 0 && a.first_touching,
+        last,
+        last_touching: b.runs > 0 && b.last_touching,
+        middle,
+        middle_outgoing,
+    }
+}
 
-    /// Whether anything shaped stands outside the brackets
-    /// in `item[from..]`, which is [`shaped_in_text`] about
-    /// the outside the depth walk built there.
-    fn shaped(&mut self, from: usize) -> bool {
-        if self.witness_holds(from) {
-            return true;
+fn budget_passes(budget: &Budget, charged: usize) -> bool {
+    let Some(first) = &budget.first else {
+        return BudgetSums::default().passes(charged);
+    };
+    let mut sums = run_sums(first, false);
+    if budget.runs > 1 {
+        let mut family = run_family_name(first);
+        sums = sums.add(budget.middle[usize::from(family)]);
+        if let Some(outgoing) = budget.middle_outgoing {
+            family = outgoing;
         }
-        let chars = self.outside(from, self.item.len());
-        let mut text = String::new();
-        let mut offsets = Vec::with_capacity(chars.len());
-        for (_, c) in &chars {
-            offsets.push(text.len());
-            text.push(*c);
+        sums = sums.add(run_sums(budget.last.as_ref().unwrap(), family));
+    }
+    sums.passes(charged)
+}
+
+/// Whether a string is a chain of plain bracketed sub-keys,
+/// ends inside one, or can't be either however it's finished.
+#[derive(Clone)]
+enum BracketChain {
+    Valid,
+    Incomplete(Rc<str>),
+    Bad,
+}
+
+#[derive(Clone)]
+struct FirstClose {
+    prefix_len: usize,
+    prefix_text: Option<Rc<str>>,
+    after: BracketChain,
+}
+
+#[derive(Clone)]
+struct OpenInfo {
+    head_len: usize,
+    head_text: Option<Rc<str>>,
+    chain: BracketChain,
+}
+
+#[derive(Clone)]
+struct PlainInfo {
+    len: usize,
+    text: Option<Rc<str>>,
+    chain: BracketChain,
+    first_close: Option<Rc<FirstClose>>,
+    open: Option<Rc<OpenInfo>>,
+}
+
+fn short_text(a: Option<&str>, b: Option<&str>, len: usize, cap: usize) -> Option<Rc<str>> {
+    (len <= cap).then(|| Rc::from(format!("{}{}", a.unwrap_or(""), b.unwrap_or(""))))
+}
+
+fn chain_concat(a: &BracketChain, b: &PlainInfo) -> BracketChain {
+    match a {
+        BracketChain::Valid => b.chain.clone(),
+        BracketChain::Bad => BracketChain::Bad,
+        BracketChain::Incomplete(pending) => match &b.first_close {
+            None => {
+                if pending.len() + b.len > 64 {
+                    BracketChain::Bad
+                } else {
+                    BracketChain::Incomplete(Rc::from(format!(
+                        "{pending}{}",
+                        b.text.as_deref().unwrap_or("")
+                    )))
+                }
+            }
+            Some(close) => {
+                if pending.len() + close.prefix_len > 64 {
+                    return BracketChain::Bad;
+                }
+                let inside = format!("{pending}{}", close.prefix_text.as_deref().unwrap_or(""));
+                if inside.is_empty() || plain_dotted(&inside) {
+                    close.after.clone()
+                } else {
+                    BracketChain::Bad
+                }
+            }
+        },
+    }
+}
+
+fn plain_concat(a: &PlainInfo, b: &PlainInfo) -> PlainInfo {
+    if a.len == 0 {
+        return b.clone();
+    }
+    if b.len == 0 {
+        return a.clone();
+    }
+    let len = a.len + b.len;
+    PlainInfo {
+        len,
+        text: short_text(a.text.as_deref(), b.text.as_deref(), len, 64),
+        chain: chain_concat(&a.chain, b),
+        first_close: match (&a.first_close, &b.first_close) {
+            (Some(close), _) => Some(Rc::new(FirstClose {
+                prefix_len: close.prefix_len,
+                prefix_text: close.prefix_text.clone(),
+                after: chain_concat(&close.after, b),
+            })),
+            (None, Some(close)) => Some(Rc::new(FirstClose {
+                prefix_len: a.len + close.prefix_len,
+                prefix_text: short_text(
+                    a.text.as_deref(),
+                    close.prefix_text.as_deref(),
+                    a.len + close.prefix_len,
+                    64,
+                ),
+                after: close.after.clone(),
+            })),
+            (None, None) => None,
+        },
+        open: match (&a.open, &b.open) {
+            (Some(open), _) => Some(Rc::new(OpenInfo {
+                head_len: open.head_len,
+                head_text: open.head_text.clone(),
+                chain: chain_concat(&open.chain, b),
+            })),
+            (None, Some(open)) => Some(Rc::new(OpenInfo {
+                head_len: a.len + open.head_len,
+                head_text: short_text(
+                    a.text.as_deref(),
+                    open.head_text.as_deref(),
+                    a.len + open.head_len,
+                    64,
+                ),
+                chain: open.chain.clone(),
+            })),
+            (None, None) => None,
+        },
+    }
+}
+
+#[derive(Clone)]
+struct NameInfo {
+    len: usize,
+    budget: Budget,
+    plain: PlainInfo,
+    has_dot: bool,
+}
+
+fn empty_plain() -> PlainInfo {
+    PlainInfo {
+        len: 0,
+        text: Some(Rc::from("")),
+        chain: BracketChain::Valid,
+        first_close: None,
+        open: None,
+    }
+}
+
+fn empty_name() -> NameInfo {
+    NameInfo {
+        len: 0,
+        budget: empty_budget(),
+        plain: empty_plain(),
+        has_dot: false,
+    }
+}
+
+fn name_concat(a: &NameInfo, b: &NameInfo) -> NameInfo {
+    if a.len == 0 {
+        return b.clone();
+    }
+    if b.len == 0 {
+        return a.clone();
+    }
+    NameInfo {
+        len: a.len + b.len,
+        budget: budget_concat(&a.budget, &b.budget),
+        plain: plain_concat(&a.plain, &b.plain),
+        has_dot: a.has_dot || b.has_dot,
+    }
+}
+
+fn plain_name_info(name: &NameInfo) -> bool {
+    if !budget_passes(&name.budget, 0) {
+        return false;
+    }
+    match &name.plain.open {
+        None => name.plain.text.as_deref().is_some_and(plain_dotted),
+        Some(open) => {
+            open.head_text.as_deref().is_some_and(plain_dotted)
+                && matches!(open.chain, BracketChain::Valid)
         }
-        // The last shaped atom is the witness, because it's
-        // the one the loop passes last. The atoms don't
-        // overlap, so judging them from the end costs the
-        // outside once however many of them answer no.
-        let mut end = chars.len();
-        while end > 0 {
-            let mut start = end;
-            while start > 0 && !atom_mark(chars[start - 1].1) {
-                start -= 1;
+    }
+}
+
+fn key_good(name: &NameInfo) -> bool {
+    name.len == 0
+        || plain_name_info(name)
+        || (name.len <= 34 && name.plain.text.as_deref().is_some_and(glued_option_key))
+}
+
+#[derive(Clone)]
+struct TagInfo {
+    len: usize,
+    all_digits: bool,
+    text: Option<Rc<str>>,
+}
+
+fn tag_concat(a: &TagInfo, b: &TagInfo) -> TagInfo {
+    TagInfo {
+        len: a.len + b.len,
+        all_digits: a.all_digits && b.all_digits,
+        text: short_text(a.text.as_deref(), b.text.as_deref(), a.len + b.len, 64),
+    }
+}
+
+#[derive(Clone)]
+struct EqInfo {
+    first_key: NameInfo,
+    other_good: bool,
+    rest: Rc<AtomInfo>,
+    budget_to_last: Budget,
+}
+
+#[derive(Clone)]
+struct ColonInfo {
+    name: NameInfo,
+    tag: TagInfo,
+    /// The name whole, settled on first asking. Only a port
+    /// needs it, and building it eagerly would make a chain of
+    /// clocks pay for every name inside it at every character.
+    name_atom: AtomCache,
+    name_source: Option<ColonNameSource>,
+}
+
+#[derive(Clone)]
+enum ColonNameSource {
+    /// A piece in front, then the name of the piece behind it.
+    Concat(Rc<AtomInfo>, Rc<AtomInfo>),
+    Direct(Rc<str>),
+}
+
+fn colon_name_atom(colon: &ColonInfo) -> Rc<AtomInfo> {
+    if let Some(name) = colon.name_atom.borrow().as_ref() {
+        return name.clone();
+    }
+    // Walk the chain rather than recursing along it, since a
+    // long atom's names nest as deep as its characters. Each
+    // name on the way is kept, so the suffixes behind this one
+    // don't build theirs again.
+    let mut chain: Vec<(AtomCache, Rc<AtomInfo>)> = Vec::new();
+    let mut current = colon.clone();
+    let mut name = loop {
+        if let Some(name) = current.name_atom.borrow().as_ref() {
+            break name.clone();
+        }
+        let (front, behind) = match current.name_source.clone() {
+            Some(ColonNameSource::Concat(front, behind)) => (front, behind),
+            Some(ColonNameSource::Direct(text)) => {
+                let name = atom_from_text(&text);
+                *current.name_atom.borrow_mut() = Some(name.clone());
+                break name;
             }
-            // `start..end` is an atom where the character in
-            // front of it is a mark or nothing stands there;
-            // walk the mark itself off before the next round.
-            let atom = &text[offsets.get(start).copied().unwrap_or(text.len())
-                ..offsets.get(end).copied().unwrap_or(text.len())];
-            if start < end && strong_shaped_atom(atom) {
-                self.witness = Some(OutsideWitness::Atom {
-                    chars: chars[start..end]
-                        .iter()
-                        .zip(&offsets[start..end])
-                        .map(|((pos, _), offset)| (*pos, offset - offsets[start]))
-                        .collect(),
-                    text: atom.to_string(),
-                    mark_before: start.checked_sub(1).map(|mark| chars[mark].0),
-                    index: None,
-                });
-                return true;
+            None => unreachable!("an unsettled colon name knows its pieces"),
+        };
+        chain.push((current.name_atom.clone(), front));
+        current = behind
+            .f
+            .colon
+            .as_deref()
+            .expect("the piece behind carries the colon")
+            .clone();
+    };
+    for (cache, front) in chain.into_iter().rev() {
+        name = atom_concat(&front, &name);
+        *cache.borrow_mut() = Some(name.clone());
+    }
+    name
+}
+
+#[derive(Clone)]
+struct AtomFields {
+    len: usize,
+    text: Option<Rc<str>>,
+    has_alpha: bool,
+    digits: usize,
+    shouting_bad: bool,
+    has_dot: bool,
+    all_digits: bool,
+    budget: Budget,
+    plain: PlainInfo,
+    eq: Option<Rc<EqInfo>>,
+    colon: Option<Rc<ColonInfo>>,
+}
+
+fn fields_name(fields: &AtomFields) -> NameInfo {
+    NameInfo {
+        len: fields.len,
+        budget: fields.budget.clone(),
+        plain: fields.plain.clone(),
+        has_dot: fields.has_dot,
+    }
+}
+
+fn fields_tag(fields: &AtomFields) -> TagInfo {
+    TagInfo {
+        len: fields.len,
+        all_digits: fields.all_digits,
+        text: (fields.len <= 64).then(|| fields.text.clone()).flatten(),
+    }
+}
+
+fn empty_fields() -> AtomFields {
+    AtomFields {
+        len: 0,
+        text: Some(Rc::from("")),
+        has_alpha: false,
+        digits: 0,
+        shouting_bad: false,
+        has_dot: false,
+        all_digits: true,
+        budget: empty_budget(),
+        plain: empty_plain(),
+        eq: None,
+        colon: None,
+    }
+}
+
+fn fields_concat(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> AtomFields {
+    let (x, y) = (&a.f, &b.f);
+    if x.len == 0 {
+        return y.clone();
+    }
+    if y.len == 0 {
+        return x.clone();
+    }
+    AtomFields {
+        len: x.len + y.len,
+        text: short_text(x.text.as_deref(), y.text.as_deref(), x.len + y.len, 128),
+        has_alpha: x.has_alpha || y.has_alpha,
+        digits: (x.digits + y.digits).min(4),
+        shouting_bad: x.shouting_bad || y.shouting_bad,
+        has_dot: x.has_dot || y.has_dot,
+        all_digits: x.all_digits && y.all_digits,
+        budget: budget_concat(&x.budget, &y.budget),
+        plain: plain_concat(&x.plain, &y.plain),
+        eq: match (&x.eq, &y.eq) {
+            (Some(left), Some(right)) => Some(Rc::new(EqInfo {
+                first_key: left.first_key.clone(),
+                other_good: left.other_good
+                    && key_good(&name_concat(&fields_name(&left.rest.f), &right.first_key))
+                    && right.other_good,
+                rest: right.rest.clone(),
+                budget_to_last: budget_concat(&x.budget, &right.budget_to_last),
+            })),
+            (Some(left), None) => Some(Rc::new(EqInfo {
+                first_key: left.first_key.clone(),
+                other_good: left.other_good,
+                rest: atom_concat(&left.rest, b),
+                budget_to_last: left.budget_to_last.clone(),
+            })),
+            (None, Some(right)) => Some(Rc::new(EqInfo {
+                first_key: name_concat(&fields_name(x), &right.first_key),
+                other_good: right.other_good,
+                rest: right.rest.clone(),
+                budget_to_last: budget_concat(&x.budget, &right.budget_to_last),
+            })),
+            (None, None) => None,
+        },
+        colon: match (&x.colon, &y.colon) {
+            (_, Some(right)) => Some(Rc::new(ColonInfo {
+                name: name_concat(&fields_name(x), &right.name),
+                tag: right.tag.clone(),
+                name_atom: Rc::new(std::cell::RefCell::new(None)),
+                name_source: Some(ColonNameSource::Concat(a.clone(), b.clone())),
+            })),
+            (Some(left), None) => Some(Rc::new(ColonInfo {
+                name: left.name.clone(),
+                tag: tag_concat(&left.tag, &fields_tag(y)),
+                name_atom: left.name_atom.clone(),
+                name_source: left.name_source.clone(),
+            })),
+            (None, None) => None,
+        },
+    }
+}
+
+#[derive(Clone)]
+enum PercentState {
+    Clean,
+    Valid(Rc<AtomInfo>),
+    Invalid,
+    /// The text ends inside an escape a later piece could
+    /// still finish. Standing alone it doesn't decode, so the
+    /// raw spelling answers; what a join does to it depends on
+    /// the boundary itself.
+    Pending,
+    Unknown,
+}
+
+struct AtomInfo {
+    f: AtomFields,
+    trim_left: usize,
+    trim_right: usize,
+    left_trim_f: AtomFields,
+    right_trim_f: AtomFields,
+    core_f: Option<AtomFields>,
+    core_percent: PercentState,
+    percent: PercentState,
+    raw: Rc<AtomRaw>,
+    shaped: std::cell::RefCell<Option<bool>>,
+    pieces: Option<(Rc<AtomInfo>, Rc<AtomInfo>)>,
+    suffixes: std::cell::RefCell<Vec<(usize, Rc<AtomInfo>)>>,
+    resolved: std::cell::RefCell<Option<PercentState>>,
+}
+
+fn take_atom_children(info: &mut AtomInfo) -> Vec<Rc<AtomInfo>> {
+    let mut children = Vec::new();
+    if let Some((a, b)) = info.pieces.take() {
+        children.push(a);
+        children.push(b);
+    }
+    children.extend(
+        info.suffixes
+            .borrow_mut()
+            .drain(..)
+            .map(|(_, suffix)| suffix),
+    );
+    for percent in [
+        std::mem::replace(&mut info.percent, PercentState::Clean),
+        std::mem::replace(&mut info.core_percent, PercentState::Clean),
+    ] {
+        if let PercentState::Valid(decoded) = percent {
+            children.push(decoded);
+        }
+    }
+    if let Some(PercentState::Valid(decoded)) = info.resolved.borrow_mut().take() {
+        children.push(decoded);
+    }
+    let mut fields = vec![&mut info.f, &mut info.left_trim_f, &mut info.right_trim_f];
+    if let Some(core) = &mut info.core_f {
+        fields.push(core);
+    }
+    for fields in fields {
+        if let Some(eq) = fields.eq.take() {
+            if let Ok(eq) = Rc::try_unwrap(eq) {
+                children.push(eq.rest);
             }
-            end = start.saturating_sub(1);
-            if start == 0 {
+        }
+        if let Some(colon) = fields.colon.take() {
+            if let Ok(colon) = Rc::try_unwrap(colon) {
+                // The cache itself can be shared with a
+                // summary that kept this colon, so only its
+                // last holder dismantles what it holds.
+                if Rc::strong_count(&colon.name_atom) == 1 {
+                    if let Some(name) = colon.name_atom.borrow_mut().take() {
+                        children.push(name);
+                    }
+                }
+                if let Some(ColonNameSource::Concat(a, b)) = colon.name_source {
+                    children.push(a);
+                    children.push(b);
+                }
+            }
+        }
+    }
+    children
+}
+
+/// Suffix and tail summaries chain as deep as the text or the
+/// brackets, so dropping one can't recurse along that chain:
+/// a long atom behind many blocks overflowed the stack when
+/// the last tail holding it went away.
+impl Drop for AtomInfo {
+    fn drop(&mut self) {
+        let mut stack = take_atom_children(self);
+        while let Some(mut info) = stack.pop() {
+            if let Some(info) = Rc::get_mut(&mut info) {
+                stack.extend(take_atom_children(info));
+            }
+        }
+    }
+}
+
+impl Drop for AtomRaw {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        let take = |raw: &mut AtomRaw, stack: &mut Vec<Rc<AtomRaw>>| match std::mem::replace(
+            &mut raw.0,
+            AtomRawKind::Leaf(Rc::from("")),
+        ) {
+            AtomRawKind::Leaf(_) => {}
+            AtomRawKind::Concat(a, b, _) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            AtomRawKind::Slice(inner, _, _) => stack.push(inner),
+        };
+        take(self, &mut stack);
+        while let Some(mut raw) = stack.pop() {
+            if let Some(raw) = Rc::get_mut(&mut raw) {
+                take(raw, &mut stack);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn atom_info(
+    f: AtomFields,
+    trim_left: usize,
+    trim_right: usize,
+    left_trim_f: AtomFields,
+    right_trim_f: AtomFields,
+    core_f: Option<AtomFields>,
+    core_percent: PercentState,
+    percent: PercentState,
+    raw: Rc<AtomRaw>,
+) -> Rc<AtomInfo> {
+    Rc::new(AtomInfo {
+        f,
+        trim_left,
+        trim_right,
+        left_trim_f,
+        right_trim_f,
+        core_f,
+        core_percent,
+        percent,
+        raw,
+        shaped: std::cell::RefCell::new(None),
+        pieces: None,
+        suffixes: std::cell::RefCell::new(Vec::new()),
+        resolved: std::cell::RefCell::new(None),
+    })
+}
+
+fn empty_atom() -> Rc<AtomInfo> {
+    atom_info(
+        empty_fields(),
+        0,
+        0,
+        empty_fields(),
+        empty_fields(),
+        None,
+        PercentState::Clean,
+        PercentState::Clean,
+        Rc::new(AtomRaw(AtomRawKind::Leaf(Rc::from("")))),
+    )
+}
+
+fn trim_atom(fields: &AtomFields, raw: Rc<AtomRaw>) -> Rc<AtomInfo> {
+    atom_info(
+        fields.clone(),
+        fields.len,
+        fields.len,
+        fields.clone(),
+        fields.clone(),
+        None,
+        PercentState::Clean,
+        PercentState::Clean,
+        raw,
+    )
+}
+
+fn core_atom(info: &Rc<AtomInfo>) -> Rc<AtomInfo> {
+    let fields = info.core_f.clone().expect("a core stands there");
+    atom_info(
+        fields.clone(),
+        0,
+        0,
+        empty_fields(),
+        empty_fields(),
+        Some(fields),
+        info.core_percent.clone(),
+        info.core_percent.clone(),
+        raw_slice(&info.raw, info.trim_left, info.f.len - info.trim_right),
+    )
+}
+
+fn char_atom(c: char) -> Rc<AtomInfo> {
+    let len = c.len_utf8();
+    let text: Rc<str> = Rc::from(c.to_string());
+    let alphanum = c.is_ascii_alphanumeric();
+    let budget = if alphanum {
+        let run = BudgetRun {
+            len: 1,
+            digits: usize::from(c.is_ascii_digit()),
+            text: Some(text.clone()),
+        };
+        Budget {
+            len,
+            runs: 1,
+            first: Some(run.clone()),
+            first_touching: true,
+            last: Some(run),
+            last_touching: true,
+            middle: [BudgetSums::default(); 2],
+            middle_outgoing: None,
+        }
+    } else {
+        Budget {
+            len,
+            ..empty_budget()
+        }
+    };
+    let plain = PlainInfo {
+        len,
+        text: Some(text.clone()),
+        chain: match c {
+            '[' => BracketChain::Incomplete(Rc::from("")),
+            _ => BracketChain::Bad,
+        },
+        first_close: (c == ']').then(|| {
+            Rc::new(FirstClose {
+                prefix_len: 0,
+                prefix_text: Some(Rc::from("")),
+                after: BracketChain::Valid,
+            })
+        }),
+        open: (c == '[').then(|| {
+            Rc::new(OpenInfo {
+                head_len: 0,
+                head_text: Some(Rc::from("")),
+                chain: BracketChain::Incomplete(Rc::from("")),
+            })
+        }),
+    };
+    let fields = AtomFields {
+        len,
+        text: Some(text.clone()),
+        has_alpha: c.is_ascii_alphabetic(),
+        digits: usize::from(c.is_ascii_digit()),
+        shouting_bad: !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'),
+        has_dot: c == '.',
+        all_digits: c.is_ascii_digit(),
+        budget: budget.clone(),
+        plain,
+        eq: (c == '=').then(|| {
+            Rc::new(EqInfo {
+                first_key: empty_name(),
+                other_good: true,
+                rest: empty_atom(),
+                budget_to_last: budget,
+            })
+        }),
+        colon: (c == ':').then(|| {
+            Rc::new(ColonInfo {
+                name: empty_name(),
+                tag: TagInfo {
+                    len: 0,
+                    all_digits: true,
+                    text: Some(Rc::from("")),
+                },
+                name_atom: Rc::new(std::cell::RefCell::new(Some(empty_atom()))),
+                name_source: None,
+            })
+        }),
+    };
+    let percent = if c == '%' {
+        PercentState::Pending
+    } else {
+        PercentState::Clean
+    };
+    let raw = Rc::new(AtomRaw(AtomRawKind::Leaf(text)));
+    if strong_trim_char(c) {
+        atom_info(
+            fields.clone(),
+            len,
+            len,
+            fields.clone(),
+            fields,
+            None,
+            PercentState::Clean,
+            percent,
+            raw,
+        )
+    } else {
+        atom_info(
+            fields.clone(),
+            0,
+            0,
+            empty_fields(),
+            empty_fields(),
+            Some(fields),
+            percent.clone(),
+            percent,
+            raw,
+        )
+    }
+}
+
+fn percent_concat(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> PercentState {
+    if a.f.len == 0 {
+        return b.percent.clone();
+    }
+    if b.f.len == 0 {
+        return a.percent.clone();
+    }
+    match (&a.percent, &b.percent) {
+        (PercentState::Unknown, _) | (_, PercentState::Unknown) => PercentState::Unknown,
+        // An escape the front piece left unfinished consumes
+        // characters the piece behind it hadn't decoded yet,
+        // so neither summary says what the join decodes to.
+        (PercentState::Pending, PercentState::Pending) => PercentState::Pending,
+        (PercentState::Pending, PercentState::Invalid) => PercentState::Invalid,
+        (PercentState::Pending, _) => PercentState::Unknown,
+        (PercentState::Invalid, _) | (_, PercentState::Invalid) => PercentState::Invalid,
+        (_, PercentState::Pending) => PercentState::Pending,
+        (PercentState::Clean, PercentState::Clean) => PercentState::Clean,
+        (PercentState::Clean, PercentState::Valid(decoded)) => {
+            PercentState::Valid(atom_concat(a, decoded))
+        }
+        (PercentState::Valid(decoded), PercentState::Clean) => {
+            PercentState::Valid(atom_concat(decoded, b))
+        }
+        (PercentState::Valid(left), PercentState::Valid(right)) => {
+            PercentState::Valid(atom_concat(left, right))
+        }
+    }
+}
+
+fn atom_concat(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> Rc<AtomInfo> {
+    if a.f.len == 0 {
+        return b.clone();
+    }
+    if b.f.len == 0 {
+        return a.clone();
+    }
+    let raw = Rc::new(AtomRaw(AtomRawKind::Concat(
+        a.raw.clone(),
+        b.raw.clone(),
+        a.f.len + b.f.len,
+    )));
+    let fields = fields_concat(a, b);
+    let left_trim_f = if a.core_f.is_none() {
+        let behind = trim_atom(&b.left_trim_f, raw_slice(&b.raw, 0, b.trim_left));
+        fields_concat(a, &behind)
+    } else {
+        a.left_trim_f.clone()
+    };
+    let right_trim_f = if b.core_f.is_none() {
+        let front = trim_atom(
+            &a.right_trim_f,
+            raw_slice(&a.raw, a.f.len - a.trim_right, a.f.len),
+        );
+        fields_concat(&front, b)
+    } else {
+        b.right_trim_f.clone()
+    };
+    let (core_f, mut core_percent) = match (&a.core_f, &b.core_f) {
+        (Some(_), Some(_)) => {
+            let front_trim = trim_atom(
+                &a.right_trim_f,
+                raw_slice(&a.raw, a.f.len - a.trim_right, a.f.len),
+            );
+            let behind_trim = trim_atom(&b.left_trim_f, raw_slice(&b.raw, 0, b.trim_left));
+            let middle_f = fields_concat(&front_trim, &behind_trim);
+            let middle = trim_atom(
+                &middle_f,
+                raw_slice(&raw, a.f.len - a.trim_right, a.f.len + b.trim_left),
+            );
+            let left = core_atom(a);
+            let right = core_atom(b);
+            let joined = atom_concat(&left, &middle);
+            // The core's fields come from its pieces directly
+            // rather than from concatenating the core whole,
+            // since that concatenation would ask for its own
+            // core and find this same question waiting.
+            let core = fields_concat(&joined, &right);
+            let percent = match percent_concat(&middle, &right) {
+                PercentState::Unknown => PercentState::Unknown,
+                _ => {
+                    let behind = atom_concat(&middle, &right);
+                    percent_concat(&left, &behind)
+                }
+            };
+            (Some(core), percent)
+        }
+        (Some(core), None) => (Some(core.clone()), a.core_percent.clone()),
+        (None, Some(core)) => (Some(core.clone()), b.core_percent.clone()),
+        (None, None) => (None, PercentState::Clean),
+    };
+    let trim_left = if a.core_f.is_none() {
+        a.f.len + b.trim_left
+    } else {
+        a.trim_left
+    };
+    let trim_right = if b.core_f.is_none() {
+        b.f.len + a.trim_right
+    } else {
+        b.trim_right
+    };
+    let percent = percent_concat(a, b);
+    if trim_left == 0 && trim_right == 0 {
+        core_percent = percent.clone();
+    }
+    let mut info = atom_info(
+        fields,
+        trim_left,
+        trim_right,
+        left_trim_f,
+        right_trim_f,
+        core_f,
+        core_percent,
+        percent,
+        raw,
+    );
+    Rc::get_mut(&mut info).expect("a fresh summary").pieces = Some((a.clone(), b.clone()));
+    info
+}
+
+fn ordinary_long_fields(fields: &AtomFields) -> bool {
+    if let Some(eq) = &fields.eq {
+        if eq.rest.f.len == 0 || !key_good(&eq.first_key) || !eq.other_good {
+            return false;
+        }
+        let canonical = eq.rest.f.len <= 96
+            && eq
+                .rest
+                .f
+                .text
+                .as_deref()
+                .is_some_and(|text| canonical_atom(text, &text.to_ascii_lowercase()));
+        return (budget_passes(&fields.budget, 0)
+            || (canonical && budget_passes(&eq.budget_to_last, 1)))
+            && !atom_shaped(&eq.rest);
+    }
+    let Some(colon) = &fields.colon else {
+        return false;
+    };
+    if colon.tag.len == 0 || colon.tag.len > 64 {
+        return false;
+    }
+    let tag = colon.tag.text.as_deref().unwrap_or("");
+    let canonical = canonical_atom(tag, &tag.to_ascii_lowercase());
+    plain_name_info(&colon.name)
+        && ((canonical && budget_passes(&colon.name.budget, 1))
+            || (budget_passes(&fields.budget, 0) && tag.split('+').all(plain_dotted)))
+}
+
+fn core_shaped_fields(fields: &AtomFields) -> bool {
+    if fields.len <= 96 {
+        let text = fields.text.as_deref().unwrap_or("");
+        charge_authority(text.len());
+        return strong_shaped_atom_core(text);
+    }
+    if !fields.has_alpha {
+        return false;
+    }
+    // A version, a date and a comment anchor all stop inside
+    // a few dozen bytes, so past the bound a shouting name is
+    // the only exemption in front of the ordinary shapes, the
+    // way the suffix index already reads a long core.
+    if !fields.shouting_bad && fields.digits < 4 {
+        return false;
+    }
+    !ordinary_long_fields(fields)
+}
+
+fn written_shaped(info: &Rc<AtomInfo>) -> bool {
+    let Some(core) = &info.core_f else {
+        return false;
+    };
+    if let Some(colon) = core
+        .colon
+        .as_deref()
+        .filter(|colon| colon.tag.len > 0 && colon.tag.all_digits && colon.name.has_dot)
+    {
+        // A port or a file's line number isn't the value, and
+        // trimming or taking a port off twice wouldn't be the
+        // same question, so the head answers as a core itself.
+        return core_shaped_fields(&colon_name_atom(colon).f);
+    }
+    core_shaped_fields(core)
+}
+
+fn atom_suffix(info: &Rc<AtomInfo>, mut from: usize) -> Rc<AtomInfo> {
+    if let Some((_, suffix)) = info.suffixes.borrow().iter().find(|(at, _)| *at == from) {
+        return suffix.clone();
+    }
+    let wanted = from;
+    let mut rights = Vec::new();
+    let mut current = info.clone();
+    loop {
+        if from == 0 {
+            break;
+        }
+        if from >= current.f.len {
+            current = empty_atom();
+            break;
+        }
+        match &current.pieces {
+            Some((a, b)) if from < a.f.len => {
+                rights.push(b.clone());
+                current = a.clone();
+            }
+            Some((a, b)) => {
+                from -= a.f.len;
+                current = b.clone();
+            }
+            None => {
+                let text = raw_text(&raw_slice(&current.raw, from, current.f.len));
+                charge_authority(text.len());
+                current = atom_from_text(&text);
                 break;
             }
         }
+    }
+    for right in rights.into_iter().rev() {
+        current = atom_concat(&current, &right);
+    }
+    info.suffixes.borrow_mut().push((wanted, current.clone()));
+    current
+}
+
+/// An escape one piece left unfinished, finished against the
+/// piece behind it without reading that piece whole. The
+/// unfinished cluster can only consume characters near the
+/// join, so a bounded stretch behind the join settles the
+/// decoding there, and the tail's own suffix index answers
+/// for everything behind that stretch. The tail leaf is kept
+/// on the summary itself, since every block in front of a
+/// common tail asks about the same one.
+fn pending_resolved(a: &Rc<AtomInfo>, b: &Rc<AtomInfo>) -> PercentState {
+    let front = raw_text(&a.raw);
+    charge_authority(front.len());
+    let text = raw_text(&raw_slice(&b.raw, 0, 1024.min(b.f.len)));
+    let mut at = 16.min(b.f.len);
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    loop {
+        let boundary = format!("{front}{}", &text[..at.min(text.len())]);
+        match atom_percent_decoded(&boundary) {
+            Some(decoded) => {
+                let rest = atom_suffix(b, at);
+                let head = atom_from_text(&decoded);
+                return match resolved_percent(&rest) {
+                    PercentState::Clean => PercentState::Valid(atom_concat(
+                        &head,
+                        &with_percent(&rest, PercentState::Clean, rest.raw.clone()),
+                    )),
+                    PercentState::Valid(behind) => PercentState::Valid(atom_concat(&head, &behind)),
+                    PercentState::Pending => PercentState::Pending,
+                    PercentState::Invalid => PercentState::Invalid,
+                    PercentState::Unknown => PercentState::Unknown,
+                };
+            }
+            None => match percent_undecoded(&boundary) {
+                PercentState::Invalid => return PercentState::Invalid,
+                PercentState::Pending if at < b.f.len && at < 1024 => {
+                    at += 1;
+                    while at < text.len() && !text.is_char_boundary(at) {
+                        at += 1;
+                    }
+                }
+                _ => return PercentState::Unknown,
+            },
+        }
+    }
+}
+
+fn resolved_percent(info: &Rc<AtomInfo>) -> PercentState {
+    // An explicit stack, since unfinished tails chain as deep
+    // as the brackets and a class can ask about the innermost
+    // one first.
+    let known = |info: &Rc<AtomInfo>| {
+        if matches!(info.percent, PercentState::Unknown) {
+            info.resolved
+                .borrow()
+                .clone()
+                .unwrap_or(PercentState::Unknown)
+        } else {
+            info.percent.clone()
+        }
+    };
+    let mut stack = vec![(info.clone(), false)];
+    while let Some((current, visited)) = stack.pop() {
+        if !matches!(current.percent, PercentState::Unknown) || current.resolved.borrow().is_some()
+        {
+            continue;
+        }
+        if !visited {
+            stack.push((current.clone(), true));
+            if let Some((a, b)) = &current.pieces {
+                stack.push((a.clone(), false));
+                stack.push((b.clone(), false));
+            }
+            continue;
+        }
+        let resolved = match &current.pieces {
+            None => PercentState::Unknown,
+            Some((a, b)) => {
+                let front_state = known(a);
+                let behind_state = known(b);
+                let clean = |piece: &Rc<AtomInfo>, state: &PercentState| match state {
+                    PercentState::Valid(decoded) => Some(decoded.clone()),
+                    PercentState::Clean => {
+                        Some(with_percent(piece, PercentState::Clean, piece.raw.clone()))
+                    }
+                    _ => None,
+                };
+                match (&front_state, &behind_state) {
+                    (PercentState::Pending, PercentState::Clean | PercentState::Valid(_)) => {
+                        pending_resolved(a, b)
+                    }
+                    (PercentState::Pending, PercentState::Pending) => PercentState::Pending,
+                    (PercentState::Invalid, _) | (_, PercentState::Invalid) => {
+                        PercentState::Invalid
+                    }
+                    (_, PercentState::Pending) => PercentState::Pending,
+                    _ => match (clean(a, &front_state), clean(b, &behind_state)) {
+                        (Some(front), Some(behind)) => {
+                            if matches!(front_state, PercentState::Clean)
+                                && matches!(behind_state, PercentState::Clean)
+                            {
+                                PercentState::Clean
+                            } else {
+                                PercentState::Valid(atom_concat(&front, &behind))
+                            }
+                        }
+                        _ => PercentState::Unknown,
+                    },
+                }
+            }
+        };
+        *current.resolved.borrow_mut() = Some(resolved);
+    }
+    known(info)
+}
+
+fn atom_shaped(info: &Rc<AtomInfo>) -> bool {
+    if let Some(shaped) = *info.shaped.borrow() {
+        return shaped;
+    }
+    let shaped = match resolved_percent(info) {
+        PercentState::Valid(decoded) => written_shaped(&decoded),
+        PercentState::Unknown => {
+            let text = raw_text(&info.raw);
+            charge_authority(text.len());
+            strong_shaped_atom(&text)
+        }
+        _ => written_shaped(info),
+    };
+    *info.shaped.borrow_mut() = Some(shaped);
+    shaped
+}
+
+fn atom_escape_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'+' | b'.'
+                | b'-'
+                | b'_'
+                | b'~'
+                | b':'
+                | b'='
+                | b'!'
+                | b'$'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'['
+                | b']'
+                | b'%'
+        )
+}
+
+fn with_percent(info: &Rc<AtomInfo>, percent: PercentState, raw: Rc<AtomRaw>) -> Rc<AtomInfo> {
+    let core_percent = if info.trim_left == 0 && info.trim_right == 0 {
+        percent.clone()
+    } else {
+        info.core_percent.clone()
+    };
+    let mut held = atom_info(
+        info.f.clone(),
+        info.trim_left,
+        info.trim_right,
+        info.left_trim_f.clone(),
+        info.right_trim_f.clone(),
+        info.core_f.clone(),
+        core_percent,
+        percent,
+        raw,
+    );
+    Rc::get_mut(&mut held).expect("a fresh summary").pieces = info.pieces.clone();
+    held
+}
+
+fn percent_undecoded(text: &str) -> PercentState {
+    // Decode round by round, carrying an escape the text ends
+    // inside, so a trailing `%4` doesn't read as the permanent
+    // invalid a `%zz` in the middle is.
+    let mut text = text.to_string();
+    for _ in 0..MAX_PERCENT_ROUNDS {
+        if !text.contains('%') {
+            return PercentState::Unknown;
+        }
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let (mut i, mut complete) = (0, false);
+        while i < bytes.len() {
+            if bytes[i] != b'%' {
+                out.push(bytes[i]);
+                i += 1;
+                continue;
+            }
+            if i + 1 >= bytes.len() {
+                out.push(b'%');
+                break;
+            }
+            if i + 2 >= bytes.len() {
+                if !bytes[i + 1].is_ascii_hexdigit() {
+                    return PercentState::Invalid;
+                }
+                out.extend_from_slice(&bytes[i..]);
+                break;
+            }
+            let Some(byte) = text
+                .get(i + 1..i + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .filter(|byte| atom_escape_byte(*byte))
+            else {
+                return PercentState::Invalid;
+            };
+            out.push(byte);
+            i += 3;
+            complete = true;
+        }
+        text = String::from_utf8(out).unwrap_or_default();
+        if !complete {
+            return PercentState::Pending;
+        }
+    }
+    PercentState::Unknown
+}
+
+fn budget_from_text(text: &str) -> Budget {
+    let bytes = text.as_bytes();
+    let mut runs: Vec<(usize, usize, BudgetRun)> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !bytes[at].is_ascii_alphanumeric() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && bytes[at].is_ascii_alphanumeric() {
+            at += 1;
+        }
+        runs.push((
+            start,
+            at,
+            BudgetRun {
+                len: at - start,
+                digits: bytes[start..at]
+                    .iter()
+                    .filter(|b| b.is_ascii_digit())
+                    .count(),
+                text: (at - start <= 32).then(|| Rc::from(&text[start..at])),
+            },
+        ));
+    }
+    if runs.is_empty() {
+        return Budget {
+            len: text.len(),
+            ..empty_budget()
+        };
+    }
+    let mut middle = [BudgetSums::default(); 2];
+    let mut middle_outgoing = None;
+    if runs.len() > 2 {
+        for (slot, incoming) in middle.iter_mut().zip([false, true]) {
+            let mut family = incoming;
+            for (_, _, run) in &runs[1..runs.len() - 1] {
+                *slot = slot.add(run_sums(run, family));
+                family = run_family_name(run);
+            }
+            middle_outgoing = Some(family);
+        }
+    }
+    Budget {
+        len: text.len(),
+        runs: runs.len(),
+        first: Some(runs.first().unwrap().2.clone()),
+        first_touching: runs.first().unwrap().0 == 0,
+        last: Some(runs.last().unwrap().2.clone()),
+        last_touching: runs.last().unwrap().1 == text.len(),
+        middle,
+        middle_outgoing,
+    }
+}
+
+fn chain_from_text(mut text: &str) -> BracketChain {
+    loop {
+        if text.is_empty() {
+            return BracketChain::Valid;
+        }
+        let Some(rest) = text.strip_prefix('[') else {
+            return BracketChain::Bad;
+        };
+        let Some(close) = rest.find(']') else {
+            return if rest.len() > 64 {
+                BracketChain::Bad
+            } else {
+                BracketChain::Incomplete(Rc::from(rest))
+            };
+        };
+        let inside = &rest[..close];
+        if !inside.is_empty() && !plain_dotted(inside) {
+            return BracketChain::Bad;
+        }
+        text = &rest[close + 1..];
+    }
+}
+
+fn plain_from_text(text: &str) -> PlainInfo {
+    PlainInfo {
+        len: text.len(),
+        text: (text.len() <= 64).then(|| Rc::from(text)),
+        chain: chain_from_text(text),
+        first_close: text.find(']').map(|at| {
+            Rc::new(FirstClose {
+                prefix_len: at,
+                prefix_text: (at <= 64).then(|| Rc::from(&text[..at])),
+                after: chain_from_text(&text[at + 1..]),
+            })
+        }),
+        open: text.find('[').map(|at| {
+            Rc::new(OpenInfo {
+                head_len: at,
+                head_text: (at <= 64).then(|| Rc::from(&text[..at])),
+                chain: chain_from_text(&text[at..]),
+            })
+        }),
+    }
+}
+
+fn name_from_text(text: &str) -> NameInfo {
+    NameInfo {
+        len: text.len(),
+        budget: budget_from_text(text),
+        plain: plain_from_text(text),
+        has_dot: text.contains('.'),
+    }
+}
+
+fn fields_from_text(text: &str) -> AtomFields {
+    let eqs: Vec<usize> = text
+        .bytes()
+        .enumerate()
+        .filter(|(_, b)| *b == b'=')
+        .map(|(at, _)| at)
+        .collect();
+    AtomFields {
+        len: text.len(),
+        text: (text.len() <= 128).then(|| Rc::from(text)),
+        has_alpha: text.bytes().any(|b| b.is_ascii_alphabetic()),
+        digits: text.bytes().filter(|b| b.is_ascii_digit()).count().min(4),
+        shouting_bad: !text
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+        has_dot: text.contains('.'),
+        all_digits: text.bytes().all(|b| b.is_ascii_digit()),
+        budget: budget_from_text(text),
+        plain: plain_from_text(text),
+        eq: eqs.first().map(|&first| {
+            let last = *eqs.last().unwrap();
+            Rc::new(EqInfo {
+                first_key: name_from_text(&text[..first]),
+                other_good: eqs
+                    .windows(2)
+                    .all(|pair| key_good(&name_from_text(&text[pair[0] + 1..pair[1]]))),
+                rest: atom_from_text(&text[last + 1..]),
+                budget_to_last: budget_from_text(&text[..last + 1]),
+            })
+        }),
+        colon: text.rfind(':').map(|at| {
+            Rc::new(ColonInfo {
+                name: name_from_text(&text[..at]),
+                tag: TagInfo {
+                    len: text.len() - at - 1,
+                    all_digits: text[at + 1..].bytes().all(|b| b.is_ascii_digit()),
+                    text: (text.len() - at - 1 <= 64).then(|| Rc::from(&text[at + 1..])),
+                },
+                name_atom: Rc::new(std::cell::RefCell::new(None)),
+                name_source: Some(ColonNameSource::Direct(Rc::from(&text[..at]))),
+            })
+        }),
+    }
+}
+
+fn percent_from_text(text: &str) -> PercentState {
+    if !text.contains('%') {
+        PercentState::Clean
+    } else if let Some(decoded) = atom_percent_decoded(text) {
+        PercentState::Valid(atom_from_text(&decoded))
+    } else {
+        percent_undecoded(text)
+    }
+}
+
+fn atom_from_text(text: &str) -> Rc<AtomInfo> {
+    if text.is_empty() {
+        return empty_atom();
+    }
+    charge_authority(text.len());
+    let fields = fields_from_text(text);
+    let trim_left = text.len() - text.trim_start_matches(strong_trim_char).len();
+    let trim_right = text.len() - text.trim_end_matches(strong_trim_char).len();
+    let core =
+        (trim_left + trim_right < text.len()).then(|| &text[trim_left..text.len() - trim_right]);
+    let percent = percent_from_text(text);
+    let (core_f, core_percent) = match core {
+        None => (None, PercentState::Clean),
+        Some(_) if trim_left == 0 && trim_right == 0 => (Some(fields.clone()), percent.clone()),
+        Some(core) => (Some(fields_from_text(core)), percent_from_text(core)),
+    };
+    atom_info(
+        fields,
+        trim_left,
+        trim_right,
+        if trim_left > 0 {
+            fields_from_text(&text[..trim_left])
+        } else {
+            empty_fields()
+        },
+        if trim_right > 0 {
+            fields_from_text(&text[text.len() - trim_right..])
+        } else {
+            empty_fields()
+        },
+        core_f,
+        core_percent,
+        percent,
+        Rc::new(AtomRaw(AtomRawKind::Leaf(Rc::from(text)))),
+    )
+}
+
+/// One direct atom, with every suffix indexed where the atom
+/// is long enough for classes cutting into it to matter.
+struct AtomLeaf {
+    text: Rc<str>,
+    whole: Rc<AtomInfo>,
+    suffixes: std::cell::RefCell<Option<Vec<Option<Rc<AtomInfo>>>>>,
+}
+
+#[derive(Clone, Copy)]
+enum PercentNode {
+    Empty,
+    Invalid,
+    Node {
+        ch: char,
+        next: usize,
+        has_percent: bool,
+    },
+}
+
+fn atom_suffix_percents(text: &str, chars: &[(usize, char)]) -> Vec<PercentState> {
+    let n = chars.len();
+    let mut original_percent = vec![false; n + 1];
+    for i in (0..n).rev() {
+        original_percent[i] = chars[i].1 == '%' || original_percent[i + 1];
+    }
+    if !original_percent[0] {
+        return vec![PercentState::Clean; n + 1];
+    }
+    // Every suffix decodes together. A round turns each suffix
+    // into a character in front of another suffix's round, so
+    // the escapes a cut clips, the ones in the part already
+    // passed and the ones repeated through the atom all settle
+    // in the same passes, and no suffix is decoded whole to
+    // answer a class that cut into it.
+    let mut states: Vec<PercentNode> = (0..=n)
+        .map(|i| {
+            if i == n {
+                PercentNode::Empty
+            } else {
+                PercentNode::Node {
+                    ch: chars[i].1,
+                    next: i + 1,
+                    has_percent: original_percent[i],
+                }
+            }
+        })
+        .collect();
+    let node = |states: &[PercentNode], i: usize| match states[i] {
+        PercentNode::Node { ch, next, .. } => Some((ch, next)),
+        _ => None,
+    };
+    for _ in 0..MAX_PERCENT_ROUNDS {
         charge_authority(text.len());
-        let Some(&start) = base64_joined_windows(&text).1.last() else {
-            self.witness = None;
+        let mut next_states = states.clone();
+        let mut complete = false;
+        for i in (0..n).rev() {
+            let PercentNode::Node { ch, next, .. } = states[i] else {
+                continue;
+            };
+            if ch != '%' {
+                next_states[i] = match next_states[next] {
+                    PercentNode::Invalid => PercentNode::Invalid,
+                    behind => PercentNode::Node {
+                        ch,
+                        next,
+                        has_percent: matches!(
+                            behind,
+                            PercentNode::Node {
+                                has_percent: true,
+                                ..
+                            }
+                        ),
+                    },
+                };
+                continue;
+            }
+            let Some((first, after_first)) = node(&states, next) else {
+                next_states[i] = PercentNode::Node {
+                    ch,
+                    next,
+                    has_percent: true,
+                };
+                continue;
+            };
+            let Some((second, after_second)) = node(&states, after_first) else {
+                next_states[i] = if first.is_ascii_hexdigit() {
+                    PercentNode::Node {
+                        ch,
+                        next,
+                        has_percent: true,
+                    }
+                } else {
+                    PercentNode::Invalid
+                };
+                continue;
+            };
+            let hex = format!("{first}{second}");
+            let Some(byte) = u8::from_str_radix(&hex, 16)
+                .ok()
+                .filter(|byte| first.is_ascii() && second.is_ascii() && atom_escape_byte(*byte))
+            else {
+                next_states[i] = PercentNode::Invalid;
+                continue;
+            };
+            complete = true;
+            let decoded = byte as char;
+            next_states[i] = match next_states[after_second] {
+                PercentNode::Invalid => PercentNode::Invalid,
+                behind => PercentNode::Node {
+                    ch: decoded,
+                    next: after_second,
+                    has_percent: decoded == '%'
+                        || matches!(
+                            behind,
+                            PercentNode::Node {
+                                has_percent: true,
+                                ..
+                            }
+                        ),
+                },
+            };
+        }
+        states = next_states;
+        if !complete {
+            break;
+        }
+    }
+    // Decoded suffixes share their tails the same way, so
+    // their summaries build from the end in one pass.
+    let mut decoded: Vec<Option<Rc<AtomInfo>>> = vec![None; n + 1];
+    decoded[n] = Some(empty_atom());
+    let mut percents: Vec<PercentState> = vec![PercentState::Clean; n + 1];
+    for i in (0..n).rev() {
+        percents[i] = if !original_percent[i] {
+            PercentState::Clean
+        } else {
+            match states[i] {
+                PercentNode::Empty => PercentState::Clean,
+                PercentNode::Invalid => PercentState::Invalid,
+                PercentNode::Node {
+                    ch,
+                    next,
+                    has_percent,
+                } => {
+                    if !has_percent {
+                        let behind = decoded[next].clone().unwrap_or_else(empty_atom);
+                        let info = atom_concat(&char_atom(ch), &behind);
+                        decoded[i] = Some(info.clone());
+                        PercentState::Valid(info)
+                    } else if ch == '%' {
+                        // A complete escape still standing after
+                        // the shared round bound is nesting nobody
+                        // should have to read from a summary; the
+                        // predicate itself answers that atom.
+                        match node(&states, next) {
+                            None => PercentState::Pending,
+                            Some((_, after)) if matches!(states[after], PercentNode::Empty) => {
+                                PercentState::Pending
+                            }
+                            _ => PercentState::Unknown,
+                        }
+                    } else {
+                        match &percents[next] {
+                            PercentState::Pending => PercentState::Pending,
+                            PercentState::Invalid => PercentState::Invalid,
+                            _ => PercentState::Unknown,
+                        }
+                    }
+                }
+            }
+        };
+        // A clean suffix behind a decoded character still
+        // needs its decoded summary where an earlier suffix
+        // reaches it through an escape.
+        if decoded[i].is_none() {
+            if let PercentNode::Node {
+                ch,
+                next,
+                has_percent: false,
+            } = states[i]
+            {
+                let behind = decoded[next].clone().unwrap_or_else(empty_atom);
+                decoded[i] = Some(atom_concat(&char_atom(ch), &behind));
+            }
+        }
+    }
+    percents
+}
+
+impl AtomLeaf {
+    fn new(text: &str) -> Self {
+        let leaf = Self {
+            text: Rc::from(text),
+            whole: empty_atom(),
+            suffixes: std::cell::RefCell::new(None),
+        };
+        let whole = atom_from_text(text);
+        Self { whole, ..leaf }
+    }
+
+    fn suffix(&self, from: usize) -> Rc<AtomInfo> {
+        if from == 0 {
+            return self.whole.clone();
+        }
+        if self.suffixes.borrow().is_none() {
+            // Suffixes settle together on first asking, since
+            // classes cutting into one atom ask about many of
+            // them and each suffix is a character in front of
+            // the next.
+            let text = &self.text;
+            charge_authority(text.len());
+            let chars: Vec<(usize, char)> = text.char_indices().collect();
+            let percents = atom_suffix_percents(text, &chars);
+            let raw: Rc<AtomRaw> = Rc::new(AtomRaw(AtomRawKind::Leaf(text.clone())));
+            let mut suffixes: Vec<Option<Rc<AtomInfo>>> = vec![None; text.len() + 1];
+            let mut info = empty_atom();
+            suffixes[text.len()] = Some(info.clone());
+            for (i, (at, c)) in chars.iter().enumerate().rev() {
+                info = atom_concat(&char_atom(*c), &info);
+                info = with_percent(&info, percents[i].clone(), raw_slice(&raw, *at, text.len()));
+                suffixes[*at] = Some(info.clone());
+            }
+            *self.suffixes.borrow_mut() = Some(suffixes);
+        }
+        self.suffixes.borrow().as_ref().unwrap()[from]
+            .clone()
+            .unwrap_or_else(empty_atom)
+    }
+}
+const JOINED_EDGE: usize = 48;
+const JOINED_STRETCH: usize = 96;
+
+#[derive(Clone, Copy, Default)]
+struct JoinedFlags {
+    any: bool,
+    early: bool,
+    late: bool,
+    middle: bool,
+}
+
+impl JoinedFlags {
+    fn add(&mut self, start: usize, len: usize) {
+        self.any = true;
+        let early = start + JOINED_EDGE <= len;
+        let late = start >= JOINED_EDGE;
+        self.early |= early;
+        self.late |= late;
+        self.middle |= early && late;
+    }
+}
+
+fn bounded_prefix(text: &str) -> &str {
+    let mut end = JOINED_STRETCH.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn bounded_suffix(text: &str) -> &str {
+    let mut start = text.len().saturating_sub(JOINED_STRETCH);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+struct OutsideSummary {
+    len: usize,
+    has_mark: bool,
+    first: Rc<AtomInfo>,
+    last: Rc<AtomInfo>,
+    middle_shaped: bool,
+    joined: JoinedFlags,
+    prefix: Rc<str>,
+    suffix: Rc<str>,
+    prefix_upper: usize,
+    suffix_upper: usize,
+}
+
+fn empty_outside() -> Rc<OutsideSummary> {
+    Rc::new(OutsideSummary {
+        len: 0,
+        has_mark: false,
+        first: empty_atom(),
+        last: empty_atom(),
+        middle_shaped: false,
+        joined: JoinedFlags::default(),
+        prefix: Rc::from(""),
+        suffix: Rc::from(""),
+        prefix_upper: 0,
+        suffix_upper: 0,
+    })
+}
+
+fn outside_concat(a: &Rc<OutsideSummary>, b: &Rc<OutsideSummary>) -> Rc<OutsideSummary> {
+    if a.len == 0 {
+        return b.clone();
+    }
+    if b.len == 0 {
+        return a.clone();
+    }
+    let len = a.len + b.len;
+    let mut joined = JoinedFlags {
+        any: a.joined.early || b.joined.late,
+        early: a.joined.early || b.joined.middle,
+        late: a.joined.middle || b.joined.late,
+        middle: a.joined.middle || b.joined.middle,
+    };
+    // A joined window spans well inside the edge bound, with
+    // its padding beside it, so only the stretch around the
+    // join can hold a window the flags don't already answer.
+    // Plain text doesn't pay for that stretch either, since a
+    // window needs capitals wherever it stands.
+    if a.suffix_upper + b.prefix_upper >= 2 {
+        let edge = format!("{}{}", a.suffix, b.prefix);
+        charge_authority(edge.len());
+        let boundary = a.suffix.len();
+        for start in base64_joined_windows(&edge).1 {
+            if start + JOINED_EDGE >= boundary && start < boundary + JOINED_EDGE {
+                joined.add(a.len - boundary + start, len);
+            }
+        }
+    }
+    let prefix = if a.len >= JOINED_STRETCH {
+        a.prefix.clone()
+    } else {
+        Rc::from(bounded_prefix(&format!("{}{}", a.prefix, b.prefix)))
+    };
+    let suffix = if b.len >= JOINED_STRETCH {
+        b.suffix.clone()
+    } else {
+        Rc::from(bounded_suffix(&format!("{}{}", a.suffix, b.suffix)))
+    };
+    Rc::new(OutsideSummary {
+        len,
+        has_mark: a.has_mark || b.has_mark,
+        first: if a.has_mark {
+            a.first.clone()
+        } else {
+            atom_concat(&a.first, &b.first)
+        },
+        last: if b.has_mark {
+            b.last.clone()
+        } else {
+            atom_concat(&a.last, &b.last)
+        },
+        middle_shaped: a.middle_shaped
+            || b.middle_shaped
+            || (a.has_mark && b.has_mark && atom_shaped(&atom_concat(&a.last, &b.first))),
+        joined,
+        prefix_upper: if a.len >= JOINED_STRETCH {
+            a.prefix_upper
+        } else {
+            (a.prefix_upper + b.prefix_upper).min(2)
+        },
+        suffix_upper: if b.len >= JOINED_STRETCH {
+            b.suffix_upper
+        } else {
+            (a.suffix_upper + b.suffix_upper).min(2)
+        },
+        prefix,
+        suffix,
+    })
+}
+
+fn outside_shaped(outside: &OutsideSummary) -> bool {
+    outside.joined.any
+        || outside.middle_shaped
+        || atom_shaped(&outside.first)
+        || (outside.has_mark && atom_shaped(&outside.last))
+}
+
+struct DirectIndex {
+    text: Rc<str>,
+    atoms: Vec<DirectAtom>,
+    joined_starts: Vec<usize>,
+    shaped_prefix: Vec<usize>,
+    upper: Vec<usize>,
+}
+
+impl DirectIndex {
+    fn new(text: &str) -> Self {
+        charge_authority(text.len());
+        let mut atoms = Vec::new();
+        let mut start = 0;
+        for (at, b) in text.bytes().enumerate() {
+            if matches!(
+                b,
+                b',' | b';' | b'|' | b'&' | b'?' | b'/' | b'@' | b'\\' | b'#'
+            ) {
+                atoms.push((start, at, std::cell::RefCell::new(None)));
+                start = at + 1;
+            }
+        }
+        atoms.push((start, text.len(), std::cell::RefCell::new(None)));
+        // A middle atom only ever answers whether it's
+        // shaped, so its leaf settles on first asking where a
+        // query actually cuts into it or keeps it at an end.
+        let mut shaped_prefix = vec![0];
+        for (start, end, _) in &atoms {
+            shaped_prefix.push(
+                shaped_prefix.last().unwrap()
+                    + usize::from(strong_shaped_atom(&text[*start..*end])),
+            );
+        }
+        charge_authority(text.len());
+        Self {
+            text: Rc::from(text),
+            atoms,
+            joined_starts: base64_joined_windows(text).1,
+            shaped_prefix,
+            upper: text
+                .bytes()
+                .enumerate()
+                .filter(|(_, b)| b.is_ascii_uppercase())
+                .map(|(at, _)| at)
+                .collect(),
+        }
+    }
+
+    fn leaf(&self, i: usize) -> Rc<AtomLeaf> {
+        if let Some(leaf) = self.atoms[i].2.borrow().as_ref() {
+            return leaf.clone();
+        }
+        let leaf = Rc::new(AtomLeaf::new(&self.text[self.atoms[i].0..self.atoms[i].1]));
+        *self.atoms[i].2.borrow_mut() = Some(leaf.clone());
+        leaf
+    }
+
+    fn upper_in(&self, from: usize, to: usize) -> usize {
+        let count =
+            self.upper.partition_point(|at| *at < to) - self.upper.partition_point(|at| *at < from);
+        count.min(2)
+    }
+
+    fn joined_in(&self, from: usize, to: usize) -> bool {
+        if from > to {
+            return false;
+        }
+        self.joined_starts
+            .get(self.joined_starts.partition_point(|at| *at < from))
+            .is_some_and(|at| *at <= to)
+    }
+
+    fn suffix(&self, from: usize) -> Rc<OutsideSummary> {
+        let text = &self.text;
+        if from >= text.len() {
+            return empty_outside();
+        }
+        let len = text.len() - from;
+        let last_index = self.atoms.len() - 1;
+        let i = self.atoms.partition_point(|(_, end, _)| *end <= from);
+        let (first, has_mark, middle_from) = if from < self.atoms[i].0 {
+            // The position is the mark in front of this atom.
+            (empty_atom(), true, i)
+        } else {
+            (
+                self.leaf(i).suffix(from - self.atoms[i].0),
+                i < last_index,
+                i + 1,
+            )
+        };
+        let middle_shaped = middle_from < last_index
+            && self.shaped_prefix[last_index] > self.shaped_prefix[middle_from];
+        // Windows behind the cut are the direct text's own,
+        // since their segments didn't move. The cut can invent
+        // one at its own head by clipping a run that started
+        // earlier, and that window starts there or nowhere.
+        let mut joined = JoinedFlags::default();
+        if self.joined_in(from, text.len()) {
+            joined.any = true;
+        }
+        if text.len() >= JOINED_EDGE && self.joined_in(from, text.len() - JOINED_EDGE) {
+            joined.early = true;
+        }
+        if self.joined_in(from + JOINED_EDGE, text.len()) {
+            joined.late = true;
+        }
+        if text.len() >= JOINED_EDGE && self.joined_in(from + JOINED_EDGE, text.len() - JOINED_EDGE)
+        {
+            joined.middle = true;
+        }
+        let prefix = bounded_prefix(&text[from..]);
+        let prefix_upper = self.upper_in(from, from + prefix.len());
+        if text.as_bytes()[from].is_ascii_alphanumeric()
+            && prefix_upper >= 2
+            && !self.joined_starts.contains(&from)
+        {
+            charge_authority(prefix.len());
+            if base64_joined_windows(prefix).1.contains(&0) {
+                joined.add(0, len);
+            }
+        }
+        let suffix = bounded_suffix(&text[from..]);
+        Rc::new(OutsideSummary {
+            len,
+            has_mark,
+            last: if has_mark {
+                self.leaf(last_index).whole.clone()
+            } else {
+                first.clone()
+            },
+            first,
+            middle_shaped,
+            joined,
+            prefix_upper,
+            suffix_upper: self.upper_in(text.len() - suffix.len(), text.len()),
+            prefix: Rc::from(prefix),
+            suffix: Rc::from(suffix),
+        })
+    }
+}
+
+struct OutsideBlock {
+    parent: Option<usize>,
+    boundary: usize,
+    direct_text: String,
+    direct: std::cell::RefCell<Option<Rc<DirectIndex>>>,
+    tail: std::cell::RefCell<Option<Rc<OutsideSummary>>>,
+}
+
+/// Whether anything shaped stands outside the brackets behind
+/// each character class in one list item, in any order the
+/// classes ask.
+///
+/// Building the outside and asking the predicate about it per
+/// class was the pin square again with a cheaper pass in front
+/// of it, and the witness that followed it kept too little of
+/// a scan to settle either a plain name a bracket split or a
+/// common tail behind many blocks. The block tails above are
+/// what the brackets actually share, so no state travels from
+/// one class to the next and no answer depends on which class
+/// asked first.
+struct ClassOutside {
+    blocks: Vec<OutsideBlock>,
+    /// (block, direct offset) for every byte position, settled
+    /// in the bracket pass itself.
+    seat: Vec<(usize, usize)>,
+}
+
+impl ClassOutside {
+    fn new(item: &str) -> Self {
+        charge_authority(item.len());
+        let mut blocks = vec![OutsideBlock {
+            parent: None,
+            boundary: 0,
+            direct_text: String::new(),
+            direct: std::cell::RefCell::new(None),
+            tail: std::cell::RefCell::new(None),
+        }];
+        let mut stack = vec![0usize];
+        let mut seat = vec![(0, 0); item.len() + 1];
+        for (at, c) in item.char_indices() {
+            let current = *stack.last().unwrap();
+            seat[at] = (current, blocks[current].direct_text.len());
+            for inside in at + 1..at + c.len_utf8() {
+                seat[inside] = seat[at];
+            }
+            match c {
+                '[' => {
+                    let id = blocks.len();
+                    blocks.push(OutsideBlock {
+                        parent: Some(current),
+                        boundary: blocks[current].direct_text.len(),
+                        direct_text: String::new(),
+                        direct: std::cell::RefCell::new(None),
+                        tail: std::cell::RefCell::new(None),
+                    });
+                    stack.push(id);
+                }
+                ']' => {
+                    if stack.len() > 1 {
+                        stack.pop();
+                    }
+                }
+                _ => blocks[current].direct_text.push(c),
+            }
+        }
+        let current = *stack.last().unwrap();
+        seat[item.len()] = (current, blocks[current].direct_text.len());
+        Self { blocks, seat }
+    }
+
+    fn direct(&self, block: usize) -> Rc<DirectIndex> {
+        if let Some(direct) = self.blocks[block].direct.borrow().as_ref() {
+            return direct.clone();
+        }
+        let direct = Rc::new(DirectIndex::new(&self.blocks[block].direct_text));
+        *self.blocks[block].direct.borrow_mut() = Some(direct.clone());
+        direct
+    }
+
+    fn tail(&self, block: usize) -> Rc<OutsideSummary> {
+        // Ancestors settle from the root down, without
+        // recursing as deep as the brackets nest.
+        let mut chain = Vec::new();
+        let mut current = block;
+        while self.blocks[current].tail.borrow().is_none() {
+            chain.push(current);
+            match self.blocks[current].parent {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        for id in chain.into_iter().rev() {
+            let tail = match self.blocks[id].parent {
+                None => empty_outside(),
+                Some(parent) => {
+                    let parent_tail = self.blocks[parent]
+                        .tail
+                        .borrow()
+                        .clone()
+                        .expect("ancestors settle first");
+                    let suffix = self.direct(parent).suffix(self.blocks[id].boundary);
+                    outside_concat(&suffix, &parent_tail)
+                }
+            };
+            *self.blocks[id].tail.borrow_mut() = Some(tail);
+        }
+        self.blocks[block].tail.borrow().clone().unwrap()
+    }
+
+    /// Whether anything shaped stands outside the brackets in
+    /// `item[from..]`, which is [`shaped_in_text`] about the
+    /// outside the depth walk built there.
+    fn shaped(&mut self, from: usize) -> bool {
+        let Some(&(block, offset)) = self.seat.get(from) else {
             return false;
         };
-        let at = offsets.partition_point(|offset| *offset < start);
-        self.witness = Some(OutsideWitness::Joined {
-            start: chars[at].0,
-            before: at.checked_sub(1).map(|before| chars[before].0),
-        });
-        true
+        let suffix = self.direct(block).suffix(offset);
+        let tail = self.tail(block);
+        outside_shaped(&outside_concat(&suffix, &tail))
     }
 }
 
@@ -17534,9 +19494,13 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
                 // functions up. A colon can't stand inside a
                 // multibyte character, so searching the bytes
                 // keeps the shared search and its charging as
-                // they were, and the instant window stays the
-                // only fixed-byte text slice a character can
-                // stand astride.
+                // they were. No unguarded fixed-byte slice
+                // remains beside it: the instant window, a
+                // target's bound and a bounded joined stretch
+                // all start from a fixed byte and then extend
+                // to the end of a character standing astride
+                // it, and the rest walk to a boundary, demand
+                // ASCII first, or slice bytes.
                 colon_at = text.as_bytes()[from..limit]
                     .iter()
                     .position(|b| *b == b':')
@@ -17578,10 +19542,11 @@ fn shaped_beyond_ordinary_in(text: &str, from: usize, to: usize) -> Option<usize
             // to explain it, claim where they stand. Whether
             // anything shaped remains answers from the item's
             // atoms and windows built once, and a class's
-            // outside keeps its witness for the classes behind
-            // it, so a pin or class tail costs its length the
-            // way the query tail in front of it does.
-            let mut outside: Option<ClassOutside<'_>> = None;
+            // outside is its block's direct text in front of
+            // that block's fixed tail, so a pin or class tail
+            // costs its length the way the query tail in front
+            // of it does.
+            let mut outside: Option<ClassOutside> = None;
             let mut from = 0;
             'item: loop {
                 let segment = &item[from..];
@@ -39720,6 +41685,80 @@ mod tests {
                 format!("{zone}{}", "[?x@[a-z0-9.-]+?o/r@3cda9943ff3f]".repeat(400)),
                 false,
             ),
+            // The same blocks in front of a tail, which is
+            // where a kept witness had nothing left to say
+            // once the loop passed its own pin: every scan
+            // rebuilt the common plain tail, and joined
+            // material behind that tail didn't save it, since
+            // the scan kept the pin in preference to the
+            // window. A shaped atom at the end is the control
+            // that ran flat all along, and nested blocks share
+            // their tails the same way sibling ones do.
+            (
+                "zone bracketed blocks, plain tail",
+                format!(
+                    "{zone}{}{}",
+                    "[?x@[a-z0-9.-]+?o/r@3cda9943ff3f]".repeat(250),
+                    "?a=1".repeat(2500)
+                ),
+                false,
+            ),
+            (
+                "zone bracketed blocks, joined behind tail",
+                format!(
+                    "{zone}{}{}?dXNlcj/wYXNz",
+                    "[?x@[a-z0-9.-]+?o/r@3cda9943ff3f]".repeat(250),
+                    "?a=1".repeat(2500)
+                ),
+                true,
+            ),
+            (
+                "zone nested blocks, plain tail",
+                {
+                    let mut text = zone.to_string();
+                    for _ in 0..250 {
+                        text.push_str("[?x@[a-z0-9.-]+?a");
+                    }
+                    for _ in 0..250 {
+                        text.push_str("a]");
+                    }
+                    text.push_str(&"?a=1".repeat(2500));
+                    text
+                },
+                false,
+            ),
+            // Classes cutting into a long atom, with a percent
+            // escape in the part already passed, at the end,
+            // and repeated through it. An escape anywhere in
+            // the atom used to take the whole atom out of its
+            // suffix index, so each class judged the remaining
+            // suffix whole; an escape one block leaves
+            // unfinished stands beside them, since the common
+            // tail behind it is what finishes that escape.
+            (
+                "zone classes in a percent atom",
+                format!("{zone}%41{}abc123456", "a[?x@[a-z0-9.-]+?]".repeat(400)),
+                true,
+            ),
+            (
+                "zone classes in an atom, escape last",
+                format!("{zone}{}%41abc123456", "a[?x@[a-z0-9.-]+?]".repeat(400)),
+                true,
+            ),
+            (
+                "zone classes in an escaped atom",
+                format!("{zone}{}abc123456", "%41[?x@[a-z0-9.-]+?]".repeat(400)),
+                true,
+            ),
+            (
+                "zone unfinished escapes, long tail",
+                format!(
+                    "{zone}{}41{}",
+                    "[?x@[a-z0-9.-]+?%25]".repeat(250),
+                    "a".repeat(10000)
+                ),
+                true,
+            ),
         ];
         for (name, chain, refused) in &chains {
             for seat in ["embedded", "header", "input", "record"] {
@@ -39967,11 +42006,21 @@ mod tests {
     /// joined windows a cut clips or invents, wide letters,
     /// percent escapes, long atoms the loop cuts into, and
     /// shaped material inside brackets a class's outside
-    /// shouldn't see. The outside asks in growing order, the
-    /// way the loop asks it, because the witness it keeps is
-    /// exactly the state a fresh reading per query wouldn't
-    /// test; the naive depth walk beside it is the reading
-    /// the class loop used to build per class.
+    /// shouldn't see. A plain name a bracket split in two
+    /// stands here by name rather than by luck, since random
+    /// pieces almost never put its completion behind a mark
+    /// inside skipped brackets, and that is exactly where a
+    /// kept witness once refused a call the predicate ran.
+    /// The outside asks in growing order and then backwards,
+    /// because no state travels from one class to the next
+    /// any more and an answer shouldn't depend on which
+    /// class asked first; the naive depth walk beside it is
+    /// the reading the class loop used to build per class.
+    /// Atom summaries meet the predicate at every split of
+    /// their atoms beside that, since a summary that only
+    /// answers whole atoms hasn't been asked what a join
+    /// does to an assignment, a port, a bracket chain or an
+    /// escape the front piece left unfinished.
     #[test]
     fn shaped_item_and_class_outside_answer_like_the_predicate() {
         let pieces: Vec<String> = [
@@ -40006,13 +42055,24 @@ mod tests {
             "v1.2.3",
             "SHA256",
             "a=b=c=d=e=f=g=h=i=j=k=l=m=n=o=p=q=r=s=t=u=v=w=x=y=z=1",
+            "?e",
+            "lasticsearch8.11",
+            "?elasticsearch8.11",
+            "%25",
+            "%4",
+            "a=",
+            "a:",
+            "...",
+            "%5Bb%5D",
+            "?dXNlcj",
+            "/wYXNz",
         ]
         .iter()
         .map(|piece| piece.to_string())
         .chain([
-            format!("{}abc123456", "a".repeat(110)),
+            format!("{}abc123456", "a".repeat(104)),
             "%41".repeat(40),
-            "A".repeat(110),
+            "A".repeat(104),
         ])
         .collect();
         let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -40047,7 +42107,31 @@ mod tests {
             format!("[{}]abc123456", "?x@[a-z0-9.-]+".repeat(10)),
             format!("{}{}", "[".repeat(30), "?x@[a-z0-9.-]+".repeat(10)),
             format!("{}[abc123456]", "?x@[a-z0-9.-]+".repeat(10)),
+            format!("{}%41abc123456", "a[?x@[a-z0-9.-]+?]".repeat(30)),
+            format!("%41{}abc123456", "a[?x@[a-z0-9.-]+?]".repeat(30)),
+            format!("{}41{}", "[?x@[a-z0-9.-]+?%25]".repeat(20), "a".repeat(112)),
+            format!(
+                "{}{}?dXNlcj/wYXNz",
+                "[?x@[a-z0-9.-]+?o/r@3cda9943ff3f]".repeat(20),
+                "?a=1".repeat(80)
+            ),
         ]);
+        // Every listed name a bracket can split, at every cut
+        // and behind every mark a query, path, fragment or
+        // backslash writes. The shaped suffix alone isn't the
+        // atom the outside holds where the name's head stands
+        // behind the mark inside the brackets.
+        for name in ["elasticsearch8.11", "python3.12", "neo4j5.15"] {
+            for cut in 1..name.len() - 2 {
+                for mark in ["?", "/", "#", "\\"] {
+                    items.push(format!(
+                        "?x@[a-z0-9.-]+?[{mark}x@[a-z0-9.-]+?{}]{}",
+                        &name[..cut],
+                        &name[cut..]
+                    ));
+                }
+            }
+        }
         let naive = |item: &str, from: usize| {
             let mut outside = String::new();
             let mut depth = 0usize;
@@ -40062,7 +42146,7 @@ mod tests {
             shaped_in_text(&outside)
         };
         let (mut asked, mut shaped, mut clean) = (0usize, 0usize, 0usize);
-        for item in &items {
+        for (number, item) in items.iter().enumerate() {
             let index = ShapedItem::new(item);
             let mut outside = ClassOutside::new(item);
             let positions: Vec<usize> = item
@@ -40070,26 +42154,83 @@ mod tests {
                 .map(|(at, _)| at)
                 .chain([item.len()])
                 .collect();
-            for from in positions {
+            for from in &positions {
                 asked += 1;
                 assert_eq!(
-                    index.shaped(from),
-                    shaped_in_text(&item[from..]),
+                    index.shaped(*from),
+                    shaped_in_text(&item[*from..]),
                     "item {item:?} from {from}"
                 );
-                let want = naive(item, from);
+                let want = naive(item, *from);
                 if want {
                     shaped += 1;
                 } else {
                     clean += 1;
                 }
-                assert_eq!(outside.shaped(from), want, "outside {item:?} from {from}");
+                assert_eq!(outside.shaped(*from), want, "outside {item:?} from {from}");
+            }
+            if number % 4 != 0 && number < 500 {
+                continue;
+            }
+            let mut backwards = ClassOutside::new(item);
+            for from in positions.into_iter().rev() {
+                assert_eq!(
+                    backwards.shaped(from),
+                    naive(item, from),
+                    "outside backwards {item:?} from {from}"
+                );
             }
         }
         assert!(asked > 30_000, "only {asked} positions asked");
         assert!(
             shaped > 5_000 && clean > 5_000,
             "{shaped} shaped, {clean} clean"
+        );
+        // An atom summary answers like the predicate however
+        // its pieces were joined, so every split of these
+        // atoms asks it: assignments and their final values,
+        // ports and clock chains, bracketed keys an escape
+        // spelled, shouting names, furniture at either end,
+        // and escapes that are finished, unfinished, invalid
+        // or nested where the join falls.
+        let atoms = [
+            "elasticsearch8.11".to_string(),
+            "a".repeat(112),
+            format!("{}a", "a=".repeat(50)),
+            "A_".repeat(50),
+            "%41".repeat(50),
+            format!("{}%41abc123456", "a".repeat(104)),
+            format!("{}%4", "a".repeat(104)),
+            format!("a.{}123", "a:".repeat(50)),
+            format!("a{}=x", "%5Bb%5D".repeat(25)),
+            format!("a{}:1.2.3", "[b]".repeat(35)),
+            format!("....{}....", "a=".repeat(35)),
+            format!("{}%2541{}", "a".repeat(56), "b".repeat(56)),
+            format!("{}%252541{}", "a".repeat(56), "b".repeat(56)),
+            format!("oStrictHostKeyChecking={}", "a".repeat(104)),
+            format!(
+                "{}=20240115123456_add_foreign_key_to_users_and_create_index_on_email.rb",
+                "a=".repeat(25)
+            ),
+            format!("{}éabc123456", "a".repeat(104)),
+        ];
+        let (mut splits, mut shaped_atoms) = (0usize, 0usize);
+        for text in &atoms {
+            let want = strong_shaped_atom(text);
+            shaped_atoms += usize::from(want);
+            assert_eq!(atom_shaped(&atom_from_text(text)), want, "atom {text:?}");
+            for cut in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                splits += 1;
+                let joined =
+                    atom_concat(&atom_from_text(&text[..cut]), &atom_from_text(&text[cut..]));
+                assert_eq!(atom_shaped(&joined), want, "atom {text:?} cut {cut}");
+            }
+        }
+        assert!(splits > 1_200, "only {splits} atom splits asked");
+        assert!(
+            shaped_atoms > 3 && shaped_atoms < atoms.len(),
+            "{shaped_atoms} shaped atoms of {}",
+            atoms.len()
         );
     }
 }

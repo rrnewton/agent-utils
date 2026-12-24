@@ -2801,6 +2801,87 @@ of that is hot-host evidence. The farm stays hard-held until a successor delta r
 this tree, nobody ran a real gh, and full validate, the gate and any landing wait for that
 review.
 
+Corrections from the CHANGES review of 0.19.2 sit here rather than only in a later round,
+because the character-class witness beside the pin fix wasn't safe to ship. The café panic
+and the pin tail were both genuinely fixed — the reviewer's own differentials couldn't move
+either reading, and the original pin tail ran flat beside its separated control — but the
+witness refused a call the previous tree ran and it still cost the square in front of an
+ordinary plain tail. It kept the last shaped atom a scan found and, where a mark stood in
+the new prefix, it never looked at the characters behind that mark, so `?e]lasticsearch8.11`
+behind a zone refused in a header and an input where the predicate runs it; every
+runtime-name template the review tried moved the same way, which means the sentence above
+calling 0.19.2 a patch because no refusal that answered moves wasn't true of that tree.
+Bracketed class-and-pin blocks in front of a long plain `?a=1` tail also ran as a clean
+square, 10.5 s at 58.4 KB and 444 times the length charged, because each scan kept its own
+block's pin and passing that pin rescanned the common tail, and joined material behind the
+tail didn't save it. A percent escape anywhere in a long atom took that atom out of its
+suffix index beside that, in the part the loop already passed included. The document
+sentence about fixed-byte slices overstated its case too, since a target's bound and a
+bounded joined stretch also start from a fixed byte before they extend; no unguarded one
+remains is the claim the code supports. 0.19.3 replaces the witness with what the brackets
+actually share, and the farm stayed hard-held through both trees.
+
+0.19.3 answers that review, and it's one round in the class outside alone. The colon search,
+the pin index and everything from the rounds before don't need reopening; what stayed was a
+witness that kept too little of a scan to settle either a plain name a bracket split or a
+common tail behind many blocks. It's a patch because the only answers that move are the ones
+that witness itself moved: the split name runs again the way it ran before the witness, and
+nothing that answered before it changes in either direction, which a differential against
+the naive depth walk is there to say. The farm stays hard-held until a successor delta
+review says otherwise, and nobody in this round ran a real gh.
+
+A character class's outside is what its brackets say it is now, rather than what an earlier
+scan happened to keep. A character stands in the outside starting at a position exactly
+where its innermost opener stands in front of that position, so an outside is the direct
+characters of the block the position sits in, from there to the block's end, followed by one
+fixed tail for that block — its parent's direct characters behind the block, then the
+parent's own tail. Each block keeps its direct text indexed once and its tail as a summary
+it shares with every class inside it, however many blocks stand in front of the same tail
+and whether that tail is plain, joined or shaped, and no state travels from one class to the
+next. A summary answers for a string nobody builds, so atoms and outsides both carry one
+that concatenates in bounded work: an atom summary holds what the long-atom predicate reads,
+the assignment keys and final value, the last colon's name and tag, the segment budget's
+runs, the bracket chain a plain name needs and the trimmed core included, while a short core
+still meets the predicate itself and its own helpers decide every bounded piece. Percent
+escapes are part of that summary rather than a reason to leave it, since a direct atom's
+suffixes decode together round by round and an escape one piece leaves unfinished settles
+against a bounded stretch behind the join, with the tail's own suffixes answering for the
+rest. Joined-base64 windows are bounded beside that, so a summary keeps which of its windows
+stand far enough from either end to survive a concatenation and re-reads only the stretch
+around a join, where a window can appear, move or stop being one. Suffix and tail summaries
+chain as deep as the text or the brackets, so dropping one doesn't recurse along that chain
+either. Material behind pins or classes still refuses with a clean record, and nothing caps
+the tail.
+
+The shipped seats carry the shapes the review found missing rather than a probe of them. The
+charged table now holds bracketed class-and-pin blocks in front of a long plain tail beside
+the shaped-end control it already carried, with joined material behind that tail and nested
+blocks sharing theirs the same way, and classes cutting into a long atom whose escape stands
+in the part already passed, at the end, and repeated through it, an escape one block leaves
+unfinished in front of a common long tail included, through an embedded reading, a header,
+an input and the record. The differential puts a plain name a bracket split in two by name,
+since random pieces almost never put its completion behind a mark inside skipped brackets: a
+long runtime name, a short one and one carrying a digit itself answer at every cut and
+behind every mark a query, path, fragment or backslash writes, at every position and in both
+query orders, because an answer shouldn't depend on which class asked first. Atom summaries
+meet the predicate at every split of their atoms beside that, assignments, ports, bracketed
+keys an escape spelled and escapes a join leaves unfinished included, since a summary that
+only answers whole atoms hasn't been asked what a join does to any of them. The cli test
+takes the split name on a header, an input and a search, then the plain tail behind many
+blocks running on those routes, with joined or shaped material behind that same tail
+refusing clean and classes in a long escaped atom answering the same way.
+
+Verification ran hermetically in one pass with a fake HOME and a PATH that holds no gh,
+Cargo locked and offline, and the logged run is the committed tree's own, since the same
+script ran again after the commit. The combined Rust suite passed 308 library and 149 cli
+tests for gh-paced beside its neighbours and dagrun's six synchronization tests, the graph
+suite 135, the planner's Python suite 157, and the nine Python suites 243; formatting,
+clippy with warnings denied, strict mypy, the validate self-check and the document checks,
+tool versions included, all passed. Load stayed well under the host's 316 threads, so none
+of that is hot-host evidence. The farm stays hard-held until a successor delta review of
+this tree, nobody ran a real gh, and full validate, the gate and any landing wait for that
+review.
+
 The endpoint's two readings and the priced scan's per-command inventory are
 below, since they belong to classification rather than identity. The identity rounds were checked
 hermetically, against recorder fakes with synthetic values and no gh on

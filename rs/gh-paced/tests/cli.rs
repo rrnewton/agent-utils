@@ -12959,3 +12959,109 @@ fn wide_letters_and_pin_tails_answer_on_routes() {
         assert_search_clean(&shaped, &["abc123456"]);
     }
 }
+
+/// A plain name a bracket split, and bracketed blocks in
+/// front of their common tail, on real routes.
+///
+/// The split name ran before a kept witness refused it, since
+/// the witness never looked at the characters behind the last
+/// mark inside the brackets, so every mark a query, path,
+/// fragment or backslash writes stands here. The charged
+/// table in the unit tests carries the block and percent
+/// work at size; what a call adds is that a plain tail behind
+/// many blocks finishes and runs, joined or shaped material
+/// behind that same tail still refuses with a clean record,
+/// and classes cutting into a long escaped atom answer the
+/// same way in a header, an input and a search.
+#[test]
+fn split_names_and_block_tails_answer_on_routes() {
+    let zone = "b.com 2024-01-01T10:30:00[UTC]?x";
+    for mark in ["?", "/", "#", "\\"] {
+        let text = format!("{zone}?x@[a-z0-9.-]+?[{mark}x@[a-z0-9.-]+?e]lasticsearch8.11");
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_ran(&sb, &o, &format!("split name {mark} header"));
+        let (sb, o) = run_body_route("input-file", &text);
+        assert_ran(&sb, &o, &format!("split name {mark} input"));
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), text]);
+        assert_ran(&sb, &o, &format!("split name {mark} search"));
+    }
+
+    let block = "[?x@[a-z0-9.-]+?o/r@3cda9943ff3f]";
+    let plain = format!("{zone}{}{}", block.repeat(200), "?a=1".repeat(2000));
+    let (sb, o) = credential_route(vec![
+        "api".into(),
+        "user".into(),
+        "-H".into(),
+        format!("Accept: {plain}"),
+    ]);
+    assert_ran(&sb, &o, "bracketed blocks, plain tail header");
+    let (sb, o) = credential_route(vec!["search".into(), "issues".into(), plain.clone()]);
+    assert_ran(&sb, &o, "bracketed blocks, plain tail search");
+    let short_plain = format!("{zone}{}{}", block.repeat(20), "?a=1".repeat(200));
+    let (sb, o) = run_body_route("input-file", &short_plain);
+    assert_ran(&sb, &o, "bracketed blocks, plain tail input");
+
+    for (tail, needle, label) in [
+        ("?dXNlcj/wYXNz", "dXNlcj", "joined behind the tail"),
+        ("?b=abc123456", "abc123456", "shaped behind the tail"),
+    ] {
+        let shaped = format!("{plain}{tail}");
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {shaped}"),
+        ]);
+        assert_refused_clean(&sb, &o, &[needle], &format!("{label}, header"));
+        let (sb, o) = run_body_route("input-file", &format!("{short_plain}{tail}"));
+        assert_refused_clean(&sb, &o, &[needle], &format!("{label}, input"));
+        assert_search_clean(&shaped, &[needle]);
+    }
+
+    // Classes cutting into one long atom, its escape in the
+    // part already passed and at the end alike.
+    for (text, short, label) in [
+        (
+            format!("{zone}%41{}abc123456", "a[?x@[a-z0-9.-]+?]".repeat(300)),
+            format!("{zone}%41{}abc123456", "a[?x@[a-z0-9.-]+?]".repeat(30)),
+            "escape passed",
+        ),
+        (
+            format!("{zone}{}%41abc123456", "a[?x@[a-z0-9.-]+?]".repeat(300)),
+            format!("{zone}{}%41abc123456", "a[?x@[a-z0-9.-]+?]".repeat(30)),
+            "escape last",
+        ),
+        (
+            format!(
+                "{zone}{}41{}",
+                "[?x@[a-z0-9.-]+?%25]".repeat(200),
+                "a".repeat(8000)
+            ),
+            format!(
+                "{zone}{}41{}",
+                "[?x@[a-z0-9.-]+?%25]".repeat(20),
+                "a".repeat(800)
+            ),
+            "unfinished escapes",
+        ),
+    ] {
+        let (sb, o) = credential_route(vec![
+            "api".into(),
+            "user".into(),
+            "-H".into(),
+            format!("Accept: {text}"),
+        ]);
+        assert_eq!(o.status.code(), Some(64), "{label} header: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), 0, "{label} header reached gh");
+        let (sb, o) = run_body_route("input-file", &short);
+        assert_eq!(o.status.code(), Some(64), "{label} input: {}", stderr(&o));
+        assert_eq!(route_starts(&sb), 0, "{label} input reached gh");
+        let (sb, o) = credential_route(vec!["search".into(), "issues".into(), text]);
+        assert_ran(&sb, &o, &format!("{label} search"));
+    }
+}
