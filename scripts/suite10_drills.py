@@ -14,16 +14,28 @@ prints one receipt per drill. What each one really does:
   live work (it keeps everything), then the store is moved to a new directory.
   Neither of those interrupts anything. An earlier version of this docstring
   promised interrupted redaction and recycling; it did not deliver them.
-- interrupted recycle: the one real interruption. The recycle runs under
-  `strace` with every `unlinkat` slowed, and the drill SIGKILLs it after the
-  allocation directory is gone and before the journal write, then recovers by
-  running the recycle again. Skipped, and says so, without `strace`.
+- interrupted recycle (after the delete): the one real interruption. The
+  recycle runs under `strace` with the journal's `fsync` stalled for ten
+  minutes, and the drill SIGKILLs it once the allocation directory is gone,
+  which is before the journal write, then recovers by running the recycle
+  again. The stall is far longer than anything the drill waits for, so what
+  it waits on is the directory vanishing, never a clock. A kill landing
+  inside `remove_dir_all` is NOT staged: the order a directory's children go
+  isn't ours to choose, and a deletion that takes the marker before the kill
+  leaves an allocation only a person can clear (the assignments README names
+  it under its limits). Skipped, and says so, without `strace`.
 - lock identity: a lock naming a live process that started later than the
-  holder did (PID reuse) is reclaimed, a real live holder is not, and a
-  contender in a new PID namespace gets the retryable exit 69 instead of a
-  second claim. The namespace part is skipped, and says so, without
-  unprivileged `unshare`; there is still no drill for an interrupted
-  redaction apply.
+  holder did (PID reuse) is reclaimed, and a real live holder is not.
+- lock identity across PID namespaces: with a real holder stalled inside its
+  critical section, a contender in a new PID namespace, and one whose `/proc`
+  is masked so it can't read its own namespace at all, each get the retryable
+  exit 69 and write nothing. Then the holder is killed and a retry reclaims
+  its lock. Both are skipped, and say so, without `strace` or unprivileged
+  `unshare`. There is still no drill for an interrupted redaction apply.
+
+Every drill prints either one PASS line per receipt or a SKIPPED line naming
+what the host lacks, and the last line totals them, so a caller can tell a
+host that couldn't run a drill from one that ran it and failed.
 
 Time is modelled on purpose with fixed dates, so every command runs with
 MB_ASSIGNMENT_INJECTED_CLOCK=1, which lifts the machine-clock bound that
@@ -37,6 +49,7 @@ Usage: python3 scripts/suite10_drills.py --mb /path/to/mb [--root DIR]
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -52,11 +65,116 @@ T0 = "2026-12-23T12:00:00Z"
 LATER = "2026-12-23T14:00:00Z"
 
 
+#: Receipts the drills print when every tool is present, and which of the
+#: drills may be skipped (and why) when one isn't. The test holds the output
+#: to these, so a drill can't be dropped or skipped silently.
+RECEIPTS = 10
+SKIPPABLE = ("interrupted_recycle", "pid_namespace", "masked_proc_namespace")
+
+#: How long a stalled syscall sleeps. It is not a timing the drills depend
+#: on: they wait for an event (a directory gone, a lock written, a contender's
+#: exit) and then kill the stalled process, so this only has to outlast them.
+STALL = "600s"
+
+
+def have_strace() -> bool:
+    return shutil.which("strace") is not None
+
+
+def unshare_works(*flags: str, shell: str = "true") -> bool:
+    """Whether this host lets an unprivileged process make the namespaces."""
+    if shutil.which("unshare") is None:
+        return False
+    probe = subprocess.run(["unshare", "-r", *flags, "sh", "-c", shell],
+                           capture_output=True)
+    return probe.returncode == 0
+
+
+PID_NS = ("-p", "-f", "--mount-proc")
+MASKED_PROC = ("-p", "-f", "-m")
+MASK_PROC = "mount -t tmpfs tmpfs /proc && exec \"$@\""
+
+
+@functools.cache
+def host_skips() -> tuple[str, ...]:
+    """The drills this host can't run, from the same probes the drills use to
+    decide. The drills skip exactly these and the test expects exactly these,
+    so a host that can run a drill never skips it and one that can't never
+    fails for it."""
+    if not have_strace():
+        return SKIPPABLE
+    skips = []
+    if not unshare_works(*PID_NS):
+        skips.append("pid_namespace")
+    if not unshare_works(*MASKED_PROC,
+                         shell=MASK_PROC.replace('"$@"', "true")):
+        skips.append("masked_proc_namespace")
+    return tuple(skips)
+
+
+def wait_for(what: str, ready, proc: subprocess.Popen | None = None,
+             patience: float = 120.0) -> None:
+    """Poll for an event. The patience only bounds a drill that is broken;
+    nothing passes or fails on how long the event took."""
+    deadline = time.monotonic() + patience
+    while not ready():
+        assert proc is None or proc.poll() is None, \
+            f"the process ended before {what}"
+        assert time.monotonic() < deadline, f"{what} never happened"
+        time.sleep(0.005)
+
+
+def children_of(parent: int) -> list[int]:
+    """Direct children, read from /proc/<pid>/stat. The `children` file isn't
+    built into every kernel, and the fourth field is the parent everywhere."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it exited while we were looking
+        if int(fields[1]) == parent:
+            found.append(int(entry.name))
+    return found
+
+
+def traced_child(strace: subprocess.Popen) -> int:
+    """The process `strace -f` is tracing, found by its parent rather than by
+    running pgrep after the event, so the kill has nothing to race."""
+    wait_for("strace started its tracee",
+             lambda: children_of(strace.pid), strace)
+    return children_of(strace.pid)[0]
+
+
+def kill_traced(strace: subprocess.Popen) -> None:
+    """SIGKILL the traced process, then the tracer. `strace` keeps sleeping
+    out an injected delay after its tracee dies, so it can't be waited on:
+    the tracee is killed first and seen dead, and only then is the tracer
+    told to go, which keeps the kill the interruption the drill means."""
+    child = traced_child(strace)
+    os.kill(child, signal.SIGKILL)
+
+    def dead() -> bool:
+        try:
+            state = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1]
+        except FileNotFoundError:
+            return True
+        return state.split()[0] in ("Z", "X")
+
+    wait_for("the traced process died", dead)
+    strace.kill()
+    strace.wait(timeout=60)
+
+
 class Drill:
     def __init__(self, mb: Path, root: Path) -> None:
         self.mb = mb
         self.root = root
         self.failures: list[str] = []
+        self.passed = 0
+        self.skipped: list[str] = []
 
     def env(self, lane: str, **extra: str) -> dict[str, str]:
         env = dict(os.environ)
@@ -100,7 +218,13 @@ class Drill:
         self.run(store, *args)
 
     def receipt(self, name: str, detail: str) -> None:
+        self.passed += 1
         print(f"{name}: PASS — {detail}")
+
+    def skip(self, drill: str, why: str) -> None:
+        assert drill in SKIPPABLE, drill
+        self.skipped.append(drill)
+        print(f"{drill}: SKIPPED — {why}")
 
     def expired_holder(self) -> None:
         store = self.fresh("expired")
@@ -237,33 +361,33 @@ class Drill:
         return json.loads(shown)["recycled_allocations"]
 
     def interrupted_recycle(self) -> None:
-        if shutil.which("strace") is None:
-            print("interrupted_recycle: SKIPPED — strace isn't installed, and "
-                  "it is what holds the process between the delete and the "
-                  "journal write")
+        if "interrupted_recycle" in host_skips():
+            self.skip("interrupted_recycle",
+                      "strace isn't installed, and it is what holds the "
+                      "process between the delete and the journal write")
             return
         store = self.finished_with_allocation("interrupted")
         allocation = store / "assignments/scratch/s-a"
         assert allocation.is_dir()
+        # The lock's own staged file is the first fsync. The second is the
+        # journal write that follows the delete, which is what stalls: the
+        # delete has finished by then, and nothing can move on until killed.
         proc = subprocess.Popen(
             ["strace", "-f", "-o", str(self.root / "interrupted.strace"),
-             "-e", "trace=unlinkat", "-e", "inject=unlinkat:delay_exit=800ms",
+             "-e", "trace=fsync",
+             "-e", f"inject=fsync:delay_enter={STALL}:when=2",
              str(self.mb), "--mb-beads-dir", str(store), "assignment",
              "recycle", "a", "--op", "r1"],
             env=self.env("coord"), cwd=store.parent,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            # Wait on the event, not a clock: the directory vanishing is the
-            # moment the delete has happened and the journal write hasn't.
-            deadline = time.monotonic() + 120
-            while allocation.exists():
-                assert proc.poll() is None, "recycle ended before the delete"
-                assert time.monotonic() < deadline, "delete never happened"
-                time.sleep(0.005)
-            child = subprocess.run(["pgrep", "-P", str(proc.pid)],
-                                   capture_output=True, text=True)
-            os.kill(int(child.stdout.split()[0]), signal.SIGKILL)
+            # The event is the directory vanishing: the delete has happened
+            # and the journal write is held behind the stalled fsync.
+            wait_for("the delete", lambda: not allocation.exists(), proc)
+            kill_traced(proc)
         finally:
+            if proc.poll() is None:
+                proc.kill()
             proc.wait(timeout=60)
         assert not allocation.exists()
         assert self.recycled(store) == [], "the journal knew before the retry"
@@ -274,10 +398,11 @@ class Drill:
         assert self.recycled(store) == ["s-a"], self.recycled(store)
         again = self.run(store, "assignment", "recycle", "a", "--op", "r3")
         assert "removed" not in again.stdout, again.stdout
-        self.receipt("interrupted recycle",
+        self.receipt("interrupted recycle (after the delete)",
                      "SIGKILL after the directory was gone and before the "
                      "journal write; the retry recorded s-a, a second retry "
-                     "recorded nothing")
+                     "recorded nothing. A kill inside the delete isn't "
+                     "staged")
 
     def plant_lock(self, store: Path, pid: int, start: int) -> None:
         stat = Path(f"/proc/{pid}/stat").read_text()
@@ -322,65 +447,135 @@ class Drill:
                      "a recorded start time that doesn't match the live "
                      "process reclaimed the lock; the matching one held it "
                      "(exit 69)")
-        self.pid_namespace()
 
-    def pid_namespace(self) -> None:
-        probe = subprocess.run(
-            ["unshare", "-r", "-p", "-f", "--mount-proc", "true"],
-            capture_output=True) if shutil.which("unshare") else None
-        if probe is None or probe.returncode != 0 or shutil.which(
-                "strace") is None:
-            print("pid_namespace: SKIPPED — needs strace to slow a real "
-                  "holder and unprivileged `unshare -r -p` to contend from "
-                  "another PID namespace; this host has one of them missing")
-            return
-        store = self.fresh("pidns")
-        self.run(store, "assignment", "create", "x", "--op", "cx")
+    def claim_events(self, store: Path, ident: str = "x") -> list[str]:
+        """The lane of every claimed event the journal holds for `ident`."""
+        events = (store / "assignments/records" / ident / "events").glob(
+            "*.json")
+        found = []
+        for event in events:
+            body = json.loads(event.read_text())
+            if body["event"]["kind"] == "claimed":
+                found.append(body["actor"]["lane"])
+        return found
+
+    def stalled_holder(self, store: Path) -> subprocess.Popen:
+        """A real holder, inside its critical section and held there.
+
+        The staged lock file's fsync is the first and the journal write's the
+        second, so the holder stalls with the lock taken and nothing written.
+        The stall outlasts anything the drill waits for; what it waits on is
+        the lock file appearing.
+        """
         holder = subprocess.Popen(
             ["strace", "-f", "-o", str(self.root / "pidns.strace"),
-             "-e", "trace=fsync", "-e", "inject=fsync:delay_enter=4s:when=2",
+             "-e", "trace=fsync",
+             "-e", f"inject=fsync:delay_enter={STALL}:when=2",
              str(self.mb), "--mb-beads-dir", str(store), "assignment",
              "claim", "x", "--op", "h1"],
             env=self.env("h1"), cwd=store.parent,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        lock = store / "minibeads.lock"
+        wait_for("the holder took the lock", lock.exists, holder)
+        # The lock is the bare PID line an older mb parses.
+        assert lock.read_text().strip().isdigit(), lock.read_text()
+        return holder
+
+    def contender_in(self, store: Path, namespace: Sequence[str],
+                     wrapper: str | None = None
+                     ) -> subprocess.CompletedProcess[str]:
+        """One claim from inside new namespaces, giving a live holder only a
+        short wait: the holder never lets go, so this returns when the
+        contender's own budget does, whenever it started."""
+        command = [str(self.mb), "--mb-beads-dir", str(store), "assignment",
+                   "claim", "x", "--op", "h2"]
+        if wrapper is not None:
+            command = ["sh", "-c", wrapper, "mb", *command]
+        return subprocess.run(
+            ["unshare", "-r", *namespace, *command],
+            capture_output=True, text=True, cwd=store.parent,
+            env=self.env("h2", MB_LOCK_WAIT_MS="1200"))
+
+    def contended_then_reclaimed(self, store: Path,
+                                 holder: subprocess.Popen,
+                                 contender: subprocess.CompletedProcess[str]
+                                 ) -> None:
+        """What both namespace drills assert once the contender is back."""
         try:
-            lock = store / "minibeads.lock"
-            deadline = time.monotonic() + 120
-            while not lock.exists():
-                assert holder.poll() is None, "holder ended before locking"
-                assert time.monotonic() < deadline, "holder never locked"
-                time.sleep(0.005)
-            # The lock is the bare PID line an older mb parses.
-            assert lock.read_text().strip().isdigit(), lock.read_text()
-            contender = subprocess.run(
-                ["unshare", "-r", "-p", "-f", "--mount-proc", str(self.mb),
-                 "--mb-beads-dir", str(store), "assignment", "claim", "x",
-                 "--op", "h2"],
-                capture_output=True, text=True, cwd=store.parent,
-                env=self.env("h2", MB_LOCK_WAIT_MS="1200"))
+            assert contender.returncode == 69, (
+                contender.returncode, contender.stdout, contender.stderr)
+            assert holder.poll() is None, "the holder ended on its own"
+            assert self.claim_events(store) == [], \
+                "a contender claimed while the holder was inside its section"
         finally:
-            holder.wait(timeout=120)
-        assert holder.returncode == 0, holder.returncode
-        assert contender.returncode == 69, (contender.returncode,
-                                            contender.stdout, contender.stderr)
-        events = list((store / "assignments/records/x/events").glob("*.json"))
-        claimed = [e for e in events if '"claimed"' in e.read_text()]
-        assert len(claimed) == 1, len(claimed)
+            if holder.poll() is None:
+                kill_traced(holder)
+            holder.wait(timeout=60)
+        # The holder died with its lock. It named its identity, so the next
+        # caller sees a dead process and reclaims instead of waiting.
+        self.run(store, "assignment", "claim", "x", "--op", "h3", lane="h3")
+        assert self.claim_events(store) == ["h3"], self.claim_events(store)
         self.run(store, "assignment", "doctor")
+
+    def pid_namespace(self) -> None:
+        if "pid_namespace" in host_skips():
+            self.skip("pid_namespace",
+                      "needs strace to hold a real holder and unprivileged "
+                      "`unshare -r -p` to contend from another PID "
+                      "namespace; this host has one of them missing")
+            return
+        store = self.fresh("pidns")
+        self.run(store, "assignment", "create", "x", "--op", "cx")
+        holder = self.stalled_holder(store)
+        contender = self.contender_in(store, PID_NS)
+        self.contended_then_reclaimed(store, holder, contender)
         self.receipt("lock identity (PID namespace)",
-                     "a contender in a new PID namespace got exit 69 while "
-                     "the real holder worked; one claim event, doctor clean")
+                     "a contender in a new PID namespace got exit 69 and "
+                     "wrote nothing while the real holder stalled in its "
+                     "section; after the holder was killed a retry reclaimed "
+                     "the lock, one claim event, doctor clean")
+
+    def masked_proc_namespace(self) -> None:
+        if "masked_proc_namespace" in host_skips():
+            self.skip("masked_proc_namespace",
+                      "needs strace to hold a real holder and unprivileged "
+                      "`unshare -r -p -m` with a tmpfs over /proc; this host "
+                      "has one of them missing")
+            return
+        store = self.fresh("maskedproc")
+        self.run(store, "assignment", "create", "x", "--op", "cx")
+        holder = self.stalled_holder(store)
+        # A sandbox that hides /proc leaves the contender unable to read its
+        # own PID namespace. It has no way to tell whether the holder's PID
+        # means anything where it stands, so it has to treat the holder as
+        # held instead of asking `kill`, which in a new PID namespace names
+        # nothing and used to read as "dead".
+        contender = self.contender_in(store, MASKED_PROC, MASK_PROC)
+        self.contended_then_reclaimed(store, holder, contender)
+        self.receipt("lock identity (masked /proc)",
+                     "a contender that couldn't read its own PID namespace "
+                     "got exit 69 and wrote nothing while the real holder "
+                     "stalled in its section; after the holder was killed a "
+                     "retry reclaimed the lock, one claim event, doctor clean")
 
     def run_all(self) -> int:
         for drill in (self.expired_holder, self.torn_and_pending,
                       self.outbox_replay, self.merge_and_rollback,
                       self.interrupted_and_moved, self.interrupted_recycle,
-                      self.lock_identity):
+                      self.lock_identity, self.pid_namespace,
+                      self.masked_proc_namespace):
             try:
                 drill()
             except AssertionError as error:
                 self.failures.append(f"{drill.__name__}: {error}")
                 print(f"{drill.__name__}: FINDING — {error}")
+        # The total is how a caller tells a host that couldn't run a drill
+        # from one that ran it and failed: every receipt is a pass, a skip
+        # the host explains, or a finding above.
+        print(f"drills: {self.passed} passed, {len(self.skipped)} skipped "
+              f"({', '.join(self.skipped) or 'none'}), "
+              f"{len(self.failures)} findings, {RECEIPTS} receipts when "
+              f"nothing is skipped")
         return 1 if self.failures else 0
 
 

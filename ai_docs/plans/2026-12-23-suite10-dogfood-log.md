@@ -286,3 +286,10 @@ boot id under an elapsed ceiling, and let recycling record what it deleted.
 Nine drills pass now, including a real interrupted recycle and a contender
 in another PID namespace. The systemd default stays an owner decision, and
 the exit review still isn't claimed.
+
+A second cold pass left two blockers, and both are answered: an unknown
+PID namespace reads as held rather than guessed at, and one shared budget
+bounds what a recycle can hold the lock through. Ten event-driven drills
+pass, including a contender whose `/proc` is masked. Cycle edges, git not
+taking the lock, and the systemd default stay named, so this still isn't an
+exit claim.

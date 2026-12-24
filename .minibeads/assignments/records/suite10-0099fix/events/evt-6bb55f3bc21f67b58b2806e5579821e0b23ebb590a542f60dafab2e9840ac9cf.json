@@ -1,0 +1,37 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-6bb55f3bc21f67b58b2806e5579821e0b23ebb590a542f60dafab2e9840ac9cf",
+  "op_id": "op-0099-deliv",
+  "op_fingerprint": "752b0afa42b611b22c8dfb89994c8fc0132ebe05b58be4f86474f82b0f3909d3",
+  "assignment_id": "suite10-0099fix",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 152,
+  "causal_predecessors": [
+    "evt-5cc3da22fa769cb7e87656f4619e56ab86382d1e0b40cf48957afc901ef9d38b"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-0099-worker",
+    "agent_generation_digest": "sha256:0099-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T02:18:04.765061194Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "0099-fix",
+        "kind": "code",
+        "description": "Fail closed on an unknown PID namespace; one shared walk budget bounds every locked tree walk, with the lock wait priced from it",
+        "heads": [
+          {
+            "head": "1b119a8c7ccd049fee4013f8512d2271da48c3dc",
+            "note": ""
+          }
+        ]
+      }
+    }
+  },
+  "hash": "6227c2f3ae6d947ba5a4e57e08d8dc4368976b8f2be60b0d992bc972203228fa"
+}
