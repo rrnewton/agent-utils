@@ -13,6 +13,12 @@ export interface ChannelBoxListenersDependencies {
   lookup(id: string): HTMLElement;
   /** A channel chosen on the bar's picker, in this order: the selection's first, the change started, then Ctrl+K's word. */
   selectChannel(): unknown;
+  /** `#3418 hide-channel`. The picker's submenu entry, where its value is one: no channel was chosen. */
+  choosePickerLevel(): boolean;
+  /** `#3418`. The picker left, or Escape on it: back to the level the channel being read is on. */
+  resetPickerLevel(force?: boolean): unknown;
+  notePickerKey(key: string): unknown;
+  notePickerPointer(): unknown;
   changeSelectedChannel(): unknown;
   channelPicked(): unknown;
   /** The Settings pickers: another service, then another channel (its panels closed, its box drawn again). */
@@ -38,7 +44,8 @@ export interface ChannelBoxListenersDependencies {
   directorySearchKey(event: KeyboardEvent): unknown;
   directoryMore(): unknown;
   directoryRetry(): unknown;
-  /** Remove the channel, and the alias saved or cleared. */
+  /** Hide or remove the channel, and the alias saved or cleared. */
+  hideChannel(): unknown;
   removeChannel(): unknown;
   saveAlias(): unknown;
   clearAlias(): unknown;
@@ -72,11 +79,27 @@ export function mountChannelBoxListeners(deps: ChannelBoxListenersDependencies):
   const { listen, unmount } = createListening();
   const el = (id: string): HTMLElement => deps.lookup(id);
   // A channel the reader chose on the picker is the selection's first, before anything that reads it
-  // hears of the change.
-  listen<Event>(el("discord-channel"), "change", () => deps.selectChannel());
-  listen<Event>(el("discord-channel"), "change", () => deps.changeSelectedChannel());
-  // `#224 keyboard-shortcuts`. After the change above has started: a channel chosen from Ctrl+K.
-  listen<Event>(el("discord-channel"), "change", () => deps.channelPicked());
+  // hears of the change. `#3418 hide-channel`: the picker's Hidden and Channels entries come
+  // first of all, because they choose no channel — the picker changes level and opens again,
+  // and Ctrl+K's word waits for the channel actually picked from the submenu.
+  listen<Event>(el("discord-channel"), "change", () => {
+    if (deps.choosePickerLevel()) return;
+    deps.selectChannel();
+    deps.changeSelectedChannel();
+    // `#224 keyboard-shortcuts`. After the change above has started: a channel chosen from Ctrl+K.
+    deps.channelPicked();
+  });
+  // `#3418`. A submenu dismissed without a choice shouldn't leave the bar at that level: the
+  // picker goes back to the channel being read as it's left. Escape says the same where the
+  // platform lets the page hear it; where the open list keeps it, blur still settles this.
+  listen<Event>(el("discord-channel"), "blur", () => deps.resetPickerLevel());
+  listen<KeyboardEvent>(el("discord-channel"), "keydown", (event) => {
+    // A key the page hears means the native list was closed, where arrows and type-ahead
+    // step the value: the submenu entries don't act from there (`#3418`).
+    if (event.key === "Escape") deps.resetPickerLevel(true);
+    else deps.notePickerKey(event.key);
+  });
+  listen<Event>(el("discord-channel"), "pointerdown", () => deps.notePickerPointer());
   // `#355 provider-grouped-channels`. Another service: its channels, its facts, its Add, Browse and list.
   listen<Event>(el("settings-service"), "change", () => deps.chooseSettingsService());
   listen<Event>(el("settings-channel"), "change", () => deps.changeSettingsChannel());
@@ -98,6 +121,7 @@ export function mountChannelBoxListeners(deps: ChannelBoxListenersDependencies):
   listen<KeyboardEvent>(el("channel-directory-search"), "keydown", (event) => deps.directorySearchKey(event));
   listen<Event>(el("channel-directory-more"), "click", () => deps.directoryMore());
   listen<Event>(el("channel-directory-retry"), "click", () => deps.directoryRetry());
+  listen<Event>(el("hide-channel"), "click", () => deps.hideChannel());
   listen<Event>(el("remove-channel"), "click", () => deps.removeChannel());
   listen<Event>(el("save-alias"), "click", () => deps.saveAlias());
   listen<Event>(el("add-noise-rule"), "click", () => deps.addNoiseRule());

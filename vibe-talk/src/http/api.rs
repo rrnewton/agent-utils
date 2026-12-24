@@ -12286,7 +12286,7 @@ pub async fn show_channel(
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "unknown_channel",
-            "only a channel named in this server's configuration file can be hidden or shown again",
+            "only a channel named in this server's configuration file can be taken off the list or put back",
         ));
     };
     unhide_configured_channel(&state, &configured.id).await?;

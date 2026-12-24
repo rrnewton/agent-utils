@@ -1,4 +1,4 @@
-// The Settings channel box: service choice, add/rename/remove, hidden channels and the picker.
+// The Settings channel box: service choice, add/rename/hide/remove, removed channels and the picker.
 // Moved from voice.js for #624 voice-page-modularity. Reading selection and provider grouping stay
 // with the channel view; all channel facts come from the injected directory owner.
 
@@ -40,12 +40,14 @@ export interface ChannelSettingsDependencies {
   saveCacheChannels(): void;
   fillReadingSelect(): void;
   restateChannelSeam(): void;
+  /** `#3418 hide-channel`. Which channels are hidden from the bar's picker, and the choice. */
+  pickerHidden: { hidden(id: unknown): boolean; set(id: string, on: boolean): void };
   setStatus(text: string): void;
 }
 
 export function mountChannelSettings(deps: ChannelSettingsDependencies) {
   const el = <K extends keyof ElementById>(id: K): ElementById[K] => deps.lookup(id) as ElementById[K];
-  const EMPTY_CHANNEL_LIST = "Your channel list is empty. Add a channel, or show a hidden one again below.";
+  const EMPTY_CHANNEL_LIST = "Your channel list is empty. Add a channel, or put a removed one back below.";
   // --- Settings, one service at a time -------------------------------------------------------------
   //
   // `#355 provider-grouped-channels`. The owner: "under the Channels setting ... drop-down for
@@ -236,6 +238,57 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
   function renderRemoveChannel(channel: ChannelInfo | null | undefined) {
     el("remove-channel").hidden = channel === null || channel === undefined;
     el("remove-channel-state").textContent = "";
+    renderHideChannel(channel);
+  }
+
+  /**
+   * Hide beside Remove, for every channel on the list. `#3418 hide-channel`.
+   *
+   * The owner drew the line himself: "if I remove it, I assume it will be completely removed
+   * from the server and for example agents using the vibe talk CLI will no longer be able to
+   * find messages from that previous work channel that is now deprecated. Whereas if I simply
+   * hide it, it will stop polluting my channel picker in the app but will still be available
+   * to search." So Hide writes no channel state at all. It's a synced setting about the
+   * picker (`core/channels/pickerhidden.ts`), which leaves the server's list, search, the
+   * voice agent and the CLI exactly as they were, and reaches the owner's other devices on
+   * the settings sync. Settings' own picker still lists a hidden channel, because this is
+   * where it gets shown again.
+   */
+  function renderHideChannel(channel: ChannelInfo | null | undefined) {
+    const button = el("hide-channel");
+    button.hidden = channel === null || channel === undefined;
+    if (!channel) return;
+    const hidden = deps.pickerHidden.hidden(channel.id);
+    // No aria-pressed beside a label that turns round: "Show in picker, pressed" would
+    // say the opposite of the state.
+    button.textContent = hidden ? "Show in picker" : "Hide";
+    button.title = hidden
+      ? "Put this channel back in the channel picker"
+      : "Take this channel out of the channel picker, and keep it in search and the command line";
+  }
+
+  /**
+   * Hide the box's channel from the picker, or show it there again. `#3418`.
+   *
+   * The channel being read stays being read when it's hidden: hiding is tidying the picker,
+   * not leaving the channel, and the bar keeps naming it. Nothing is asked of the server
+   * here; the settings sync carries the choice on its next pass, and says so in Settings
+   * where a token may only read.
+   */
+  function hideChannel() {
+    const channel = deps.directory.known(el("settings-channel").value);
+    if (!channel) return;
+    const hidden = !deps.pickerHidden.hidden(channel.id);
+    deps.pickerHidden.set(String(channel.id), hidden);
+    deps.fillReadingSelect();
+    renderPickerHidden();
+    const here = deps.tokenScope() !== "write"
+      ? " This token can only read, so the choice stays on this device."
+      : "";
+    el("remove-channel-state").textContent = (hidden
+      ? `Hidden. "${deps.channelName(channel)}" is out of the channel picker, under its ` +
+        "Hidden entry. Search and the command line still see it."
+      : `Shown. "${deps.channelName(channel)}" is back in the channel picker.`) + here;
   }
 
   /**
@@ -263,14 +316,16 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       const show = document.createElement("button");
       show.type = "button";
       show.className = "secondary";
-      show.textContent = "Show again";
+      show.textContent = "Put back";
       show.setAttribute("aria-label", `Show ${deps.channelName(channel)} again`);
       show.addEventListener("click", deps.guard(() => showChannelAgain(channel)));
       row.append(name, show);
       return row;
     });
     el("hidden-channel-list").replaceChildren(...rows);
-    el("fold-hidden-channels").textContent = `Hidden channels (${rows.length})`;
+    // "Removed", now that Hide means something else (`#3418`): these are off the server's
+    // list altogether, and the word has to say so beside a Hide button that keeps a channel.
+    el("fold-hidden-channels").textContent = `Removed channels (${rows.length})`;
     el("hidden-channels").hidden = rows.length === 0;
     deps.folds().renderAll();
   }
@@ -288,10 +343,12 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       return;
     }
     const previousChannel = deps.selectedChannelId();
+    // `#3418`: from both ends, since the removing device's clear may never have landed.
+    deps.pickerHidden.set(String(channel.id), false);
     deps.adoptChannelList(payload);
     pointSettingsAt(channel.id);
     renderChannelBox();
-    said.textContent = `Shown again. "${deps.channelName(channel)}" is back in the picker.`;
+    said.textContent = `Put back. "${deps.channelName(channel)}" is on the server's list again.`;
     if (deps.selectedChannelId() !== previousChannel) await deps.changeSelectedChannel();
   }
 
@@ -354,8 +411,9 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     }
     // Redrawn from the answer rather than from a re-read: the server hands back the whole list
     // precisely so the two pickers and the editor cannot disagree about what exists.
-    deps.adoptChannelList(payload);
     const addedId = String((payload.channel && payload.channel.id) || id);
+    deps.pickerHidden.set(addedId, false);
+    deps.adoptChannelList(payload);
     pointSettingsAt(addedId);
     renderChannelBox();
     el("new-channel-id").value = "";
@@ -388,6 +446,9 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       return;
     }
     const previousChannel = deps.selectedChannelId();
+    // `#3418`. A removed channel carries no hide choice with it, so putting it back later
+    // doesn't quietly keep it out of the picker.
+    deps.pickerHidden.set(String(id), false);
     deps.forgetChannelScopes((channel) => channel === String(id));
     deps.adoptChannelList(payload);
     // The directory is cached while Settings stays open. Put a removed source back into its real
@@ -399,8 +460,9 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     said.textContent =
       channel.added === true
         ? "Removed. It is no longer in the picker."
-        : `Removed from your list. "${deps.channelName(channel)}" is still in this server's ` +
-          "configuration file, so it can be shown again below.";
+        : `Removed. "${deps.channelName(channel)}" is off this server's list, so search ` +
+          "and the command line no longer see it. Its configuration file still names it, " +
+          "so it can be put back below.";
     if (deps.selectedChannelId() !== previousChannel) await deps.changeSelectedChannel();
   }
 
@@ -455,6 +517,11 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     }
     el("channel-alias").value = channel.alias || "";
     renderRemoveChannel(channel);
+    renderChannelFacts(channel);
+  }
+
+  /** The one line saying what this channel is, drawn alone where only it changed. */
+  function renderChannelFacts(channel: ChannelInfo) {
     // ONE LINE, ALWAYS VISIBLE, saying what this channel is. The configured label is named either
     // way: it is what clearing a name goes back to, and without it on screen the owner cannot tell
     // what he would be returning to. Where the channel CAME FROM is here too, because it is what
@@ -466,9 +533,24 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       ? "Added in this app."
       : "From the server's configuration file.";
     const posting = writeSourceSentence(channel);
-    el("channel-facts").textContent = posting ? `${named} ${origin} ${posting}` : `${named} ${origin}`;
+    const hiddenHere = deps.pickerHidden.hidden(channel.id)
+      ? " Hidden from the channel picker; search and the command line still see it."
+      : "";
+    el("channel-facts").textContent =
+      (posting ? `${named} ${origin} ${posting}` : `${named} ${origin}`) + hiddenHere;
     // The same sentence inside the rename panel, where it is what the input is described by.
     el("alias-state").textContent = named;
+  }
+
+  /**
+   * `#3418`. Only what a Hide changed: its button and the facts line. The whole box would
+   * reset the alias field from the saved value, so another device hiding a channel would
+   * erase a rename being typed here, and pressing Hide would do the same to the owner's own.
+   */
+  function renderPickerHidden() {
+    const channel = allChannelsChosen() ? null : deps.directory.known(el("settings-channel").value);
+    renderHideChannel(channel);
+    if (channel) renderChannelFacts(channel);
   }
 
   /**
@@ -635,6 +717,8 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     renderHiddenChannels,
     addChannel,
     removeChannel,
+    hideChannel,
+    renderPickerHidden,
     renderChannelBox,
     allChannelsChosen,
     renderAliasEditor,

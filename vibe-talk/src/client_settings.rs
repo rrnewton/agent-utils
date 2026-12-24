@@ -145,6 +145,11 @@ pub const SYNCED_KEYS: &[&str] = &[
     // vibe-talk-draft-sync-across-devices`). On unless turned off; the
     // Save draft button syncs either way.
     "vibe-talk.draft-autosync",
+    // Channels hidden from the bar's picker (`#3418 hide-channel`): a JSON
+    // array of channel ids, display-only. The server never reads it back
+    // into the channel list, so a hidden channel stays searchable and in
+    // the CLI; Remove is the separate server state that takes one away.
+    "vibe-talk.voice.picker-hidden-channels",
 ];
 
 /// Summarize collapsed messages: `"1"` is on; anything else, or nothing held, is off.

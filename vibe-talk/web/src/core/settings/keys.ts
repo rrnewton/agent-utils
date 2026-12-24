@@ -75,6 +75,10 @@ export const SYNCED_SETTING_KEYS: readonly string[] = [
   "vibe-talk.voice.summarizer-banner-dismissed",
   // `#1840 vibe-talk-draft-sync-across-devices`. Whether drafts auto-sync.
   "vibe-talk.draft-autosync",
+  // `#3418 hide-channel`. Channels hidden from the bar's picker, as a JSON
+  // array of ids. Display only: the server's list, search and the CLI are
+  // untouched, which is what separates Hide from Remove.
+  "vibe-talk.voice.picker-hidden-channels",
 ];
 
 /** `#488 slack-app-agents`. Who is who: which account is the owner, the coding agent, a person or
