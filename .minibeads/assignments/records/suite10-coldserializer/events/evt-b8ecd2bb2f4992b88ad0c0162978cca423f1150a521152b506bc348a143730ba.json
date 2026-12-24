@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-b8ecd2bb2f4992b88ad0c0162978cca423f1150a521152b506bc348a143730ba",
+  "op_id": "op-coldser-ev-probes",
+  "op_fingerprint": "1ea98d8c1655604f277fd7874e7fb1489cdb133f2dcf97d05517ea77eedc2577",
+  "assignment_id": "suite10-coldserializer",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 143,
+  "causal_predecessors": [
+    "evt-8bc1076985ec425859f3894a5b5469181851a094d9cd4bfd5cafd12044740071"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-coldser-worker",
+    "agent_generation_digest": "sha256:coldser-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T01:19:25.827599465Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-0643b772d584",
+        "kind": "validation",
+        "reference": "assignments/scratch/coldser-scratch/logs",
+        "text": "Probe logs t1 to t8. Races (15 of them) gave one winner each; lock budget cliff and refusal-journal growth measured (t1, t5, t8); wedged lock shapes (t2, t3); lease boundary, fencing and forged clock (t4); PID-namespace double claim (t6); torn claim projection healed by the next mutation (t7e). Unit tests on a source copy: 9 lib tests and 1 CLI race test pass (cargo-tests.log)."
+      }
+    }
+  },
+  "hash": "4f062728c40cda0f390664b2bad2a7190a7ebbee1c7b4be5be1dae7863e694e1"
+}

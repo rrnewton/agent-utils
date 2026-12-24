@@ -33,7 +33,7 @@ def test_drills_live(tmp_path: Path) -> None:
          "--mb", os.environ["SUITE10_MB_BIN"], "--root", str(tmp_path / "d")],
         capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert proc.stdout.count("PASS") == 6
+    assert proc.stdout.count("PASS") == 9
 
 
 def test_the_graph_runs_the_drills_against_the_pinned_mb() -> None:
