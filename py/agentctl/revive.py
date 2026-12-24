@@ -2491,16 +2491,21 @@ def _carry_over_queue_locked(
         return target
 
     def read(path: Path) -> dict[str, object] | None:
+        # Prompts go through the queue reader itself, as Rust's
+        # carry reads them with load_message, rather than a plain
+        # read that borrowed only its shape bound. A FIFO in any
+        # lane blocked that read indefinitely while the carry held
+        # the new queue's delivery lock, a symlink to a valid
+        # document outside the queue carried in, and a failed,
+        # in-flight or cancelled document with no text or a
+        # non-string id came over where load_message skips it. A
+        # pending FIFO drops here where Rust's raw copy of an
+        # unreadable pending prompt still hangs on it, which is
+        # the better answer rather than a parity loss to hide.
         try:
-            document = json.loads(path.read_text(encoding="utf-8"),
-                                  parse_constant=agent._reject_json_constant)
-            # The queue reader's shape bound: a surrogate or a
-            # deeply nested deadline won't read here either,
-            # where carrying it would crash the atomic write.
-            agent._validate_json_depth(document, finite=False)
-        except (OSError, ValueError, RecursionError):
+            return agent._load(str(path))
+        except (AgentDeliveryError, OSError):
             return None
-        return cast(dict[str, object], document) if isinstance(document, dict) else None
 
     def paths(lane: str) -> list[Path]:
         directory = old_queue / lane
@@ -2593,9 +2598,6 @@ def _carry_over_queue_locked(
             document = read(path)
             if document is None:
                 continue
-            text = document.get("text")
-            if not isinstance(text, str) or not text:
-                continue
             reason: str | None = None
             detail = ""
             tombstone = old_queue / "cancel" / f"{identifier}.json"
@@ -2673,14 +2675,12 @@ def _carry_over_queue_locked(
 
 def _carried_order(path: Path) -> tuple[bool, float, str]:
     try:
-        document = json.loads(path.read_text(encoding="utf-8"),
-                              parse_constant=agent._reject_json_constant)
-        # The document reader's bound, or a surrogate or deeply
-        # nested file that reader is about to skip still took a
-        # timed place in the order here.
-        agent._validate_json_depth(document, finite=False)
-        queued_at = document.get("queued_at") if isinstance(document, dict) else None
-    except (OSError, ValueError, RecursionError):
+        # The queue reader itself, as the carry's prompt reader
+        # uses it: a file that reader is about to skip -- torn, a
+        # surrogate, no text, a symlink -- takes no timed place,
+        # and a FIFO can't block the order under the delivery lock.
+        queued_at = agent._load(str(path)).get("queued_at")
+    except (AgentDeliveryError, OSError):
         queued_at = None
     try:
         numeric = (float(queued_at) if isinstance(queued_at, (int, float))

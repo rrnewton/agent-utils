@@ -180,9 +180,15 @@ duplicate set errors with nothing moved, and a scan that skips what it
 can't read skips this too. An unreadable tombstone says nothing in the
 reading, where an invalid count still quarantines first and a
 cancelled copy answers "already retired". The readers outside a drain
-follow the same rule: a carry copies tombstones and failure sidecars
-as their exact bytes, and an archived-queue sweep skips what the queue
-reader won't read. The closing
+follow the same rule: its carry reads the prompts through the queue
+reader itself, their order included, so a FIFO can't block it under
+the delivery lock and a symlink or a document with no text stays in
+the archive, while tombstones and failure sidecars copy as their
+exact bytes and a sidecar that isn't UTF-8 simply doesn't count in
+status. Its archived-queue sweep skips what the queue reader won't
+read, guards the notice row for a field the reader accepted, and
+keeps a row only where its filing succeeded, a sidecar that can't be
+written not unfiling the item beside it. The closing
 duplicate-hold rescan is the drainer's too, over the paths it selected,
 since only it knows what that drain was asked to take.
 

@@ -1589,11 +1589,19 @@ failure sidecars come over as their exact bytes in both editions,
 since neither is the carry's to read: a torn, surrogate or deeply
 nested one copies as it stands instead of crashing the carry
 part-way through the new queue, and in Python a source that isn't a
-readable regular file stays in the archive. The prompts themselves still go
-through the document reader, and the editions split on one that
-reader won't read: Rust copies a pending one raw into the new
-`failed/` with an invalid row in the report, while Python leaves it
-in the archive without a row.
+readable regular file stays in the archive. The prompts themselves go
+through the queue reader itself, their order included, so a FIFO in
+any lane can't block a Python carry under the new queue's delivery
+lock, a symlink to a document outside the queue doesn't carry in, and
+a failed, in-flight or cancelled document the reader won't read —
+torn, no text, a non-string id — stays in the archive, as Rust leaves
+it. A pending one still splits the editions: Rust copies it raw into
+the new `failed/` with an invalid row in the report, while Python
+leaves it in the archive without a row. A pending FIFO drops in
+Python, though, where Rust's raw copy hangs on it; that's the better
+answer, so Python doesn't match Rust there. A sidecar copied raw may not
+be UTF-8 either, and the status counter doesn't count what it can't
+decode in either edition.
 
 A fresh conversation doesn't inherit the old one's order. The carry
 supersedes old ordering items in every phase it would otherwise copy —
@@ -6769,10 +6777,11 @@ spent, expired document with a malformed order therefore expires
 standing and files malformed when the edit lands during the wait,
 while a spent, expired document the gate holds expires standing and
 stays pending on the reload. The claim judgement comes before all of
-that, so a processed record still settles its copy, a decisive filing
-still holds one pending, and a torn duplicate still errors with
-nothing moved; Rust's untypable raw-slash filing also keeps its
-precedence at the turn and the reload.
+that for a readable set that reaches it, so a processed record still
+settles its copy and a decisive filing still holds one pending. Which
+copies reach it splits the editions, as the damaged sentences below
+say; Rust's untypable raw-slash filing also keeps its precedence at
+the turn and the reload.
 
 A retirement falls through that judgement to the count and then the
 one set-aside reading at the turn and the reload alike, so a tombstone
@@ -6803,17 +6812,29 @@ expires as invalid where the reading reaches it. A document the reader
 won't read at all — a lone surrogate, or nesting past its bound — gets
 the torn file's answer at its own site, which isn't one ending
 everywhere: a lone standing prompt quarantines its raw bytes intact at
-its turn with later work going on, a damaged copy in a judged duplicate
-set errors with nothing moved, and a scan that skips what it can't read
-skips this too. A tombstone that won't read says nothing in the reading,
+its turn with later work going on, and a scan that skips what it can't
+read skips this too. A duplicate splits the editions. In Python a
+damaged copy in a judged duplicate set errors with nothing moved,
+because its drain judges the copies before it loads the pending one
+alone. Rust's pane drain isn't that answer in general: its turn loads
+the pending copy first, so a damaged pending copy beside a processed
+record alone quarantines raw before the judgement sees the set, while
+a damaged other copy beside a readable pending one still errors in
+both when the judgement reads it. A tombstone that won't read says
+nothing in the reading,
 so a prompt with a readable count and no cancelled copy settles
 cancelled with no detail rather than stranding in flight; an invalid
 count quarantines first, and a cancelled copy answers "already retired"
 instead. Outside the drain the same care holds without parsing what
 isn't a prompt: a revive carry copies tombstones and failure sidecars
-as their exact bytes, and the archived-queue sweep skips what the queue
-reader won't read, in flight included, so neither raises on a torn or
-deeply nested file.
+as their exact bytes and reads the prompts through the queue reader,
+while the archived-queue sweep skips what that reader won't read, in
+flight included, guards the notice row for a field the reader
+accepted, and keeps a row only where its filing succeeded. A torn or
+deeply nested item in those lanes therefore raises out of neither,
+and a directory
+planted at a sweep destination costs its own item, a sidecar that
+can't be written not unfiling the item beside it.
 
 A wait isn't a promise that every deadline ends expired, either. A
 readiness refusal judges the document the drain read before the wait,
@@ -7122,8 +7143,9 @@ drain judges it in Rust's order once the claim judgement leaves it
 clear — expiry where that pass reaches a clean copy, else the count
 parse and then the reading at its turn — and a null one is no deadline
 at all. A lone document the reader won't read quarantines raw at its
-turn instead, while a damaged copy in a judged duplicate set errors
-with nothing moved. agentctl's own internal items are
+turn instead, while in this edition a damaged copy in a judged
+duplicate set errors with nothing moved, since Python judges the
+copies before it loads the pending one alone. agentctl's own internal items are
 the one queueing exception: a journal's teaching and brief, or a
 paused restart's notice, queue without that check, waiting tombstone
 included, because refusing them left a revive journal standing on the

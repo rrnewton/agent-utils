@@ -1006,8 +1006,11 @@ def _validate_json_depth(value: object, *, maximum: int = 64, finite: bool = Tru
     leaving the item where it stood. Refusing both here gives the
     document the answer each site already gives a torn one, which
     isn't one answer everywhere: a lone standing prompt quarantines
-    its raw bytes at its turn, a damaged duplicate errors with
-    nothing moved, an unreadable tombstone says nothing, and a scan
+    its raw bytes at its turn, in this edition a damaged duplicate
+    errors with nothing moved (Rust's pane turn loads the pending
+    copy first, so a damaged one beside a processed record alone
+    quarantines raw there), an unreadable tombstone says nothing,
+    and a scan
     that skips what it can't read skips this too. Only the bounded
     readers also refuse a non-finite number: the generic queue has
     always typed a prompt whose ``queued_at`` overflows a float,

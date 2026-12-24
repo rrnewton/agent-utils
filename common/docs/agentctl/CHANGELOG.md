@@ -5,8 +5,8 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
-0.51.1 through 0.51.9 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.9 are one unlanded stack over 0.50.9, so nobody
+0.51.1 through 0.51.10 are breaking patches, which doesn't contradict that
+rule. 0.51.0 through 0.51.10 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
@@ -15,6 +15,74 @@ commit below it. Once 0.51 lands, a breaking change needs a new minor
 again.
 
 ## [Unreleased]
+
+## [0.51.10] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. Python's
+  archived-queue sweep guards the notice row for a field the queue
+  reader accepted and keeps a row only where its filing succeeded,
+  where an envelope whose `from` isn't an object, a stamp in the
+  first hours of year 1 or a directory at a destination raised out
+  of an archive the rename had already published. Its revive carry
+  reads prompts and their order through the queue reader itself, so
+  a FIFO can't block it under the new queue's delivery lock and a
+  symlink or a document with no text stays in the archive, while
+  the status counter skips a carried sidecar that isn't UTF-8
+  instead of crashing on it. No crate code moved, so the internal
+  `agent-queue` crate stays at its unlanded 0.2.0 and agent-teams
+  needs no new patch.
+
+- The readers outside the drain finish the job (owner 358 review).
+  0.51.9 put the sweep's items through the queue reader and stopped
+  at its reader, but the sweep wrote the cancelled record before it
+  described the item: `describe()` walked `envelope.from.team`
+  without asking whether either level was an object, and its stamp
+  guard wrapped the reading but not the conversion five hours west
+  of UTC, which year 1 doesn't survive. Both raised after the
+  filing, leaving a duplicate in two lanes, later work unswept and
+  no notice at all, and a directory under a cancelled, failed or
+  sidecar name took the whole sweep down the same way. The row now
+  answers nothing for a non-object, as Rust's `Value::get` does,
+  the whole stamp falls back to now, and each filing answers per
+  item: the sweep keeps a row only where the filing succeeded, a
+  filing it can't make leaves that item unreported where it stands,
+  and a sidecar that can't be written doesn't unfile the item
+  beside it. The carry's prompt reader was the other half. It was a
+  plain `read_text` that borrowed only the queue reader's shape
+  bound, so a FIFO in any lane blocked the carry indefinitely while
+  it held the delivery lock, a symlink to a valid document outside
+  the queue carried in, and a failed, in-flight or cancelled
+  document with no text or a non-string id came over where Rust's
+  `load_message` skips it; the carried order read the same plain
+  way. Both go through `_load` now. A pending FIFO therefore drops
+  in Python where Rust's raw `fs::copy` of an unreadable pending
+  prompt still hangs on it, which the guide says plainly, because
+  that's the better answer rather than a parity loss to hide.
+  Copying sidecars raw also made a bad-UTF-8 one reachable, and
+  `_queued_archived_undelivered` caught only `OSError`, so every
+  status and list row crashed on a file nobody was meant to read;
+  it catches `ValueError` beside it and doesn't count what it can't
+  decode, as Rust's counter doesn't. Committed tests drive a
+  non-object envelope at both levels, year 1 and a blocked filing
+  at every sweep caller beside later work, the same bad row through
+  the real archive move and its notice, and FIFOs in the pending,
+  in-flight, failed, archived and cancelled lanes beside a symlink,
+  no-text and empty documents, a bad id and
+  a bad-UTF-8 sidecar carried as exact bytes and then counted
+  through a real status row.
+
+- The damaged-duplicate sentence names Python, in the guide, the
+  matrix and the queue README. It's true there, because Python's
+  drain judges the copies before it loads the pending one alone,
+  while Rust's pane drain loads the pending copy first: a damaged
+  pending copy beside a processed record alone quarantines raw
+  there before the judgement sees the set, and a damaged other copy
+  beside a readable pending one still errors in both when the
+  judgement reads it. Nothing in the drain moved, since nothing
+  types late in either edition, and the 0.51.9 entry is corrected
+  below.
 
 ## [0.51.9] - 2026-12-24
 
@@ -76,7 +144,18 @@ again.
   tombstone says nothing only where a readable count and no cancelled
   copy let the reading speak. The dead `_set_aside_retired` and the
   internal comments that kept the old absolutes go with them, and the
-  0.51.7 and 0.51.8 entries are corrected below.
+  0.51.7 and 0.51.8 entries are corrected below. (Several claims
+  weren't whole here either, and 0.51.10 answers them. The sweep's
+  reader was fixed but its notice wasn't, so an envelope whose
+  `from` isn't an object and a stamp in the first hours of year 1
+  still raised after the archive published, and a directory at a
+  destination took the whole sweep down; the carry's prompt reader
+  and its order still read plain, so a FIFO blocked the carry under
+  the delivery lock where a symlink and a document with no text came
+  over; a bad-UTF-8 sidecar the raw copy made reachable crashed the
+  status counter; and the damaged-duplicate sentences here and in
+  0.51.8 were Python's answer rather than both editions', since
+  Rust's pane turn loads the pending copy first.)
 
 ## [0.51.8] - 2026-12-24
 

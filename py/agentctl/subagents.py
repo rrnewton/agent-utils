@@ -10072,7 +10072,12 @@ class ManagedAgents:
                 try:
                     if "archived by revive" in sidecar.read_text(encoding="utf-8"):
                         count += 1
-                except OSError:
+                except (OSError, ValueError):
+                    # The carry copies a sidecar as its exact bytes,
+                    # so one that isn't UTF-8 can stand here now;
+                    # Rust's counter doesn't count what it can't
+                    # decode, and a status row isn't worth crashing
+                    # for a file nobody was meant to read.
                     continue
         return count
 
@@ -17094,7 +17099,13 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
     surrogate, nesting past its bound, no text -- is skipped where
     it stands, because the caller runs this after the rename has
     already published the archive and a damaged file mustn't raise
-    out of it.
+    out of it. The notice row and the filing take the same care, as
+    Rust's do: a field the reader accepted can still be the wrong
+    shape for the notice, and a filing the sweep can't make -- a
+    directory under the destination's name, say -- leaves that item
+    unreported where it stands rather than taking the later items
+    and the notice down with it. A sidecar that can't be written
+    doesn't unfile its item, either.
     """
     import datetime as _dt
     items: list[dict[str, str]] = []
@@ -17105,14 +17116,21 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
     def describe(document: dict[str, object], identifier: str, outcome: str) -> dict[str, str]:
         sender = document.get("sender")
         if not isinstance(sender, str):
+            # The queue reader doesn't judge the envelope, so either
+            # level can be anything; Rust's Value::get answers
+            # nothing for a non-object, and this walk does the same.
             envelope = document.get("envelope")
-            sender = envelope.get("from", {}).get("team") if isinstance(envelope, dict) else None
+            source = envelope.get("from") if isinstance(envelope, dict) else None
+            sender = source.get("team") if isinstance(source, dict) else None
         text = document.get("text")
         queued_at = document.get("queued_at")
         # A readable stamp can still be no time at all -- an
         # overflowing float, an integer no float holds, a year the
-        # calendar hasn't got -- and the notice isn't worth raising
-        # out of a published archive for.
+        # calendar hasn't got, or the first hours of year 1, which
+        # the calendar holds in UTC but not five hours west of it --
+        # and the notice isn't worth raising out of a published
+        # archive for. The conversion sits inside the guard with
+        # the reading, so the whole stamp falls back to now.
         seconds = time.time()
         if isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool):
             try:
@@ -17121,31 +17139,60 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
                 candidate = math.nan
             if math.isfinite(candidate):
                 seconds = candidate
+        eastern = _dt.timezone(_dt.timedelta(hours=-5))
         try:
-            moment = _dt.datetime.fromtimestamp(seconds, tz=_dt.timezone.utc)
+            stamp = _dt.datetime.fromtimestamp(seconds, tz=_dt.timezone.utc).astimezone(
+                eastern).strftime("%Y-%m-%d %H:%M ET")
         except (OverflowError, OSError, ValueError):
-            moment = _dt.datetime.fromtimestamp(time.time(), tz=_dt.timezone.utc)
-        stamp = moment.astimezone(
-            _dt.timezone(_dt.timedelta(hours=-5))).strftime("%Y-%m-%d %H:%M ET")
+            stamp = _dt.datetime.fromtimestamp(time.time(), tz=_dt.timezone.utc).astimezone(
+                eastern).strftime("%Y-%m-%d %H:%M ET")
         return {"id": identifier, "sender": sender if isinstance(sender, str) else "unknown",
                 "first_line": (text.splitlines()[0][:80] if isinstance(text, str) and text else ""),
                 "queued_et": stamp, "outcome": outcome}
 
-    def quarantine(path: Path, document: dict[str, object], error: str) -> None:
+    def quarantine(path: Path, document: dict[str, object], error: str) -> bool:
         # The one filing both halves share (#2838, Rust
         # file_archived_possibly_submitted): the flag and every typing
         # stamp kept, the ordinary quarantine sidecar beside it, never
-        # the cancelled filing that relabels it untyped.
+        # the cancelled filing that relabels it untyped. Rust keeps
+        # the raised row only where its filing is_ok(), and a sidecar
+        # it can't write doesn't fail that filing; this answers the
+        # same way, so a directory planted at the destination costs
+        # its own item and nothing behind it.
         failed = dict(document)
         failed.update({"possibly_submitted": True, "delivery_state": "failed",
                        "delivery_error": error, "delivery_failed_at": time.time()})
         failed_dir = queue / "failed"
-        failed_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        destination = failed_dir / path.name
-        agent._atomic_json(str(destination), failed)
-        agent._failed_metadata(str(destination), outcome="possibly_submitted", error=error)
-        items.append(describe(document, path.stem, "possibly_submitted"))
-        path.unlink(missing_ok=True)
+        try:
+            failed_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            destination = failed_dir / path.name
+            agent._atomic_json(str(destination), failed)
+            try:
+                agent._failed_metadata(
+                    str(destination), outcome="possibly_submitted", error=error)
+            except (AgentDeliveryError, OSError):
+                pass  # the item is filed either way, as in Rust
+            path.unlink(missing_ok=True)
+        except (AgentDeliveryError, OSError):
+            return False
+        return True
+
+    def cancel(path: Path, document: dict[str, object], reason: str, detail: str) -> bool:
+        # The cancelled half of the same per-item answer: a filing
+        # this sweep can't make leaves the item where it stands,
+        # unreported, where raising used to lose the later work and
+        # the whole notice after the archive had already published.
+        aside = dict(document)
+        aside.update({"delivery_state": "cancelled", "cancel_reason": reason,
+                      "cancel_detail": detail, "cancelled_at": time.time()})
+        cancelled = queue / "cancelled"
+        try:
+            cancelled.mkdir(mode=0o700, parents=True, exist_ok=True)
+            agent._atomic_json(str(cancelled / path.name), aside)
+            path.unlink(missing_ok=True)
+        except (AgentDeliveryError, OSError):
+            return False
+        return True
 
     for lane in ("inbox", "inbox.v2"):
         directory = queue / lane
@@ -17159,22 +17206,19 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
             # #2838, before expiry: a slash command typing may have
             # reached is never stranded-archived/-expired "not delivered".
             if _raw_slash_typing_may_have_reached(document):
-                quarantine(path, document,
-                           "archived while pending; typing may already have reached this raw "
-                           "slash command, never replayed")
+                item = describe(document, path.stem, "possibly_submitted")
+                if quarantine(path, document,
+                              "archived while pending; typing may already have reached this raw "
+                              "slash command, never replayed"):
+                    items.append(item)
                 continue
             not_after = document.get("not_after")
             expired = isinstance(not_after, (int, float)) and not isinstance(not_after, bool) and not_after <= now_ms
             reason = "stranded-expired" if expired else "stranded-archived"
-            aside = dict(document)
-            aside.update({"delivery_state": "cancelled", "cancel_reason": reason,
-                          "cancel_detail": "coordinator archived; raised, not delivered",
-                          "cancelled_at": time.time()})
-            cancelled = queue / "cancelled"
-            cancelled.mkdir(mode=0o700, parents=True, exist_ok=True)
-            agent._atomic_json(str(cancelled / path.name), aside)
-            items.append(describe(document, path.stem, reason))
-            path.unlink(missing_ok=True)
+            item = describe(document, path.stem, reason)
+            if cancel(path, document, reason,
+                      "coordinator archived; raised, not delivered"):
+                items.append(item)
     inflight = queue / "inflight"
     if inflight.is_dir():
         for path in sorted(inflight.glob("*.json")):
@@ -17185,16 +17229,13 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
             except (AgentDeliveryError, OSError):
                 continue
             if _typing_may_have_reached(document):
-                quarantine(path, document,
-                           "archived while inflight; may have been typed, never replayed")
+                item = describe(document, path.stem, "possibly_submitted")
+                if quarantine(path, document,
+                              "archived while inflight; may have been typed, never replayed"):
+                    items.append(item)
             else:
-                aside = dict(document)
-                aside.update({"delivery_state": "cancelled", "cancel_reason": "stranded-archived",
-                              "cancel_detail": "coordinator archived while inflight untyped; raised, not delivered",
-                              "cancelled_at": time.time()})
-                cancelled = queue / "cancelled"
-                cancelled.mkdir(mode=0o700, parents=True, exist_ok=True)
-                agent._atomic_json(str(cancelled / path.name), aside)
-                items.append(describe(document, path.stem, "stranded-archived"))
-            path.unlink(missing_ok=True)
+                item = describe(document, path.stem, "stranded-archived")
+                if cancel(path, document, "stranded-archived",
+                          "coordinator archived while inflight untyped; raised, not delivered"):
+                    items.append(item)
     return items

@@ -221,8 +221,10 @@ exact original in `raw_text` (else `text`).
   document with a malformed order expires standing and files malformed
   when the edit lands during the wait, and one the gate holds expires
   standing and stays pending on the reload. The claim judgement comes
-  first, so a processed record settles its copy, a decisive filing
-  holds one pending, and a torn duplicate errors with nothing moved.
+  first for a readable set that reaches it, so a processed record
+  settles its copy and a decisive filing holds one pending; which
+  copies reach it splits the editions, as the damaged sentences in
+  this bullet say.
   A retirement falls through to the count and the one reading at both
   sites, so a tombstone keeps the operator's reason in Python too and
   a count that isn't a count quarantines the raw bytes; the
@@ -236,11 +238,17 @@ exact original in `raw_text` (else `text`).
   parse first, so a count that isn't a count quarantines the raw
   bytes. A document the reader won't read — a lone surrogate or
   nesting past its bound — gets the torn file's answer at its site:
-  a lone standing prompt quarantines raw at its turn, a damaged copy
-  in a judged duplicate set errors with nothing moved, and an
+  a lone standing prompt quarantines raw at its turn, and an
   unreadable tombstone says nothing in the reading, where an invalid
   count still quarantines first and a cancelled copy answers
-  "already retired". Python's selection still
+  "already retired". A duplicate splits the editions: in Python a
+  damaged copy in a judged duplicate set errors with nothing moved,
+  because its drain judges the copies before it loads the pending
+  one alone, while Rust's pane drain loads the pending copy first,
+  so a damaged pending copy beside a processed record alone
+  quarantines raw before the judgement sees the set and a damaged
+  other copy beside a readable pending one still errors in both.
+  Python's selection still
   refuses `inbox.v2/`, a waiting tombstone, an `inbox/` `raw_slash`,
   and a valid future hand edit there, meaning a whole number of
   unsigned milliseconds within 64 bits, since writers put a real
@@ -880,9 +888,20 @@ carry copies a tombstone only when the new queue still gives it work or
 neither queue has seen its identifier, so it no longer manufactures the
 spent one that used to wedge every Python send and drain. Tombstones
 and failure sidecars copy as their exact bytes in both editions, so a
-torn or deeply nested one doesn't crash the carry, and the
+torn or deeply nested one doesn't crash the carry, while the prompts
+go through the queue reader itself, their order included: a FIFO in
+any lane can't block a Python carry under the delivery lock, a
+symlink to a document outside the queue doesn't carry in, and a
+failed, in-flight or cancelled document the reader won't read stays
+in the archive. A pending FIFO drops in Python where Rust's raw copy
+of an unreadable pending prompt hangs on it, and a sidecar copied raw
+that isn't UTF-8 doesn't count in either edition's status. The
 archived-queue sweep skips what the queue reader won't read, in flight
-included, rather than raising after the archive has been published. Interactive
+included, guards the notice row for a field the reader accepted, and
+keeps a row only where its filing succeeded, rather than raising
+after the archive has been published; a directory planted at a
+destination costs its own item, and a sidecar that can't be written
+doesn't unfile the item beside it. Interactive
 agents of every harness and headless agents use the same queue
 message ID and tombstone (`cancel_message` in
 `rs/agentctl/src/subagents.rs`, `cancel` in

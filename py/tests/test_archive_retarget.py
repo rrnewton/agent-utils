@@ -179,3 +179,121 @@ def test_archive_sweep_skips_what_the_queue_reader_wont_read(tmp_path: Path) -> 
         assert not (queue / "cancelled" / Path(relative).name).exists(), relative
         assert not (queue / "failed" / Path(relative).name).exists(), relative
     assert (queue / "cancelled/later.json").exists()
+
+
+def test_archive_sweep_guards_the_notice_and_files_per_item(tmp_path: Path) -> None:
+    # The reader isn't the only place a published archive could
+    # raise. It accepts an envelope whose "from" isn't an object and
+    # a stamp in the first hours of year 1, and the notice raised on
+    # both after the sweep had already written the cancelled record,
+    # so the item stood in two lanes with later work unswept and no
+    # notice at all. A directory planted at a destination did the
+    # same. Rust's walk answers nothing for a non-object, its stamp
+    # is integer arithmetic, and it keeps a row only where the filing
+    # succeeded, a sidecar it can't write not unfiling its item.
+    queue = _queue(tmp_path / "queue")
+    raw = {"sender": "lead", "proof": "manager", "sender_token": "g"}
+    _put(queue, "inbox", "a-envelope", "teach", envelope={"from": "lead"})
+    _put(queue, "inbox", "b-envelope-list", "teach", envelope={"from": ["lead"]})
+    _put(queue, "inbox", "c-envelope-string", "teach", envelope="lead")
+    _put(queue, "inbox", "d-team", "teach", envelope={"from": {"team": "peers"}})
+    # Year 1, 01:00 UTC: the calendar holds it there, but not five
+    # hours west, so the conversion has to sit inside the guard.
+    (queue / "inbox/e-year1.json").write_text(json.dumps(
+        {"id": "e-year1", "text": "old work", "queued_at": -62_135_596_800 + 3600}),
+        encoding="utf-8")
+    (queue / "inbox/f-year1-exact.json").write_text(json.dumps(
+        {"id": "f-year1-exact", "text": "older work", "queued_at": -62_135_596_800}),
+        encoding="utf-8")
+    # Filings this sweep can't make, one per caller: a directory at
+    # the cancelled or failed destination leaves that item where it
+    # stands, unreported, and costs nothing behind it.
+    _put(queue, "inbox", "g-blocked-cancelled", "blocked")
+    (queue / "cancelled/g-blocked-cancelled.json").mkdir()
+    _put(queue, "inbox.v2", "h-blocked-raw", "/compact", raw_slash=raw,
+         possibly_submitted=True)
+    (queue / "failed/h-blocked-raw.json").mkdir()
+    _put(queue, "inflight", "i-blocked-typed", "half typed", paste_started_at=1.0)
+    (queue / "failed/i-blocked-typed.json").mkdir()
+    _put(queue, "inflight", "j-blocked-untyped", "never typed")
+    (queue / "cancelled/j-blocked-untyped.json").mkdir()
+    # A directory under the sidecar's name doesn't unfile its item.
+    _put(queue, "inflight", "k-sidecar-dir", "half typed", paste_started_at=1.0)
+    (queue / "failed/k-sidecar-dir.json.error").mkdir()
+    _put(queue, "inbox", "z-later", "later work")
+    _put(queue, "inflight", "z-inflight-later", "never typed")
+
+    items = _set_aside_archived_queue(queue)
+
+    by_id = {item["id"]: item for item in items}
+    assert {item["id"]: item["outcome"] for item in items} == {
+        "a-envelope": "stranded-archived",
+        "b-envelope-list": "stranded-archived",
+        "c-envelope-string": "stranded-archived",
+        "d-team": "stranded-archived",
+        "e-year1": "stranded-archived",
+        "f-year1-exact": "stranded-archived",
+        "k-sidecar-dir": "possibly_submitted",
+        "z-later": "stranded-archived",
+        "z-inflight-later": "stranded-archived",
+    }
+    assert by_id["a-envelope"]["sender"] == "unknown"
+    assert by_id["b-envelope-list"]["sender"] == "unknown"
+    assert by_id["c-envelope-string"]["sender"] == "unknown"
+    assert by_id["d-team"]["sender"] == "peers"
+    # The year-1 stamps fall back to now rather than raising. The
+    # fallback is today's, so the row can't carry year 1 or a
+    # negative year, and the shape stays the notice's own.
+    for identifier in ("e-year1", "f-year1-exact"):
+        stamp = by_id[identifier]["queued_et"]
+        assert stamp.endswith(" ET") and int(stamp[:4]) > 2000, (identifier, stamp)
+        assert (queue / f"cancelled/{identifier}.json").exists()
+        assert not (queue / f"inbox/{identifier}.json").exists()
+    for lane, identifier in (("inbox", "g-blocked-cancelled"),
+                             ("inbox.v2", "h-blocked-raw"),
+                             ("inflight", "i-blocked-typed"),
+                             ("inflight", "j-blocked-untyped")):
+        assert (queue / f"{lane}/{identifier}.json").exists(), identifier
+    assert json.loads((queue / "failed/k-sidecar-dir.json").read_text())[
+        "possibly_submitted"] is True
+    assert (queue / "failed/k-sidecar-dir.json.error").is_dir()
+    assert not (queue / "inflight/k-sidecar-dir.json").exists()
+    assert (queue / "cancelled/z-later.json").exists()
+    assert (queue / "cancelled/z-inflight-later.json").exists()
+
+
+def test_archive_move_still_raises_its_notice_beside_a_bad_row(tmp_path: Path) -> None:
+    # The publish-then-raise shape itself, through _move_to_archive:
+    # the rename has already published the archive when the sweep
+    # meets the envelope and the year-1 stamp, so a raise there lost
+    # the notice for work that had already moved.
+    registry = tmp_path / "registry"
+    lead = registry / "agents" / "lead"
+    lead.mkdir(parents=True)
+    (lead / "agent.json").write_text("{}")
+    (registry / "coordinator.json").write_text(json.dumps({"name": "lead"}))
+    queue = _queue(registry / "agents" / "worker" / "queue")
+    _put(queue, "inbox", "a-teach", "teach", envelope={"from": "lead"})
+    (queue / "inbox/b-year1.json").write_text(json.dumps(
+        {"id": "b-year1", "text": "old work", "queued_at": -62_135_596_800 + 3600}),
+        encoding="utf-8")
+    _put(queue, "inbox", "g-blocked", "blocked")
+    (queue / "cancelled/g-blocked.json").mkdir()
+    _put(queue, "inbox", "z-later", "later work")
+    archive = registry / "archive"
+    archive.mkdir()
+    destination = archive / "worker-old"
+
+    manager = ManagedAgents(HerdrClient(herdr_bin="absent-herdr"), registry)
+    manager._move_to_archive("worker", destination, archive)
+
+    assert not (registry / "agents" / "worker").exists()
+    assert (destination / "queue/cancelled/a-teach.json").exists()
+    assert (destination / "queue/inbox/g-blocked.json").exists()
+    notices = list((lead / "queue" / "inbox").glob("*.json"))
+    assert len(notices) == 1
+    text = json.loads(notices[0].read_text())["text"]
+    assert "[stranded-archived] a-teach from unknown" in text
+    assert "[stranded-archived] b-year1" in text
+    assert "[stranded-archived] z-later" in text
+    assert "g-blocked" not in text

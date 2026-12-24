@@ -1182,7 +1182,10 @@ def test_a_revive_carry_copies_tombstones_and_sidecars_raw(
     # a stamp no float holds is untimed rather than an overflow.
     assert revive._carried_order(old / "inbox/damaged.json")[0] is True
     huge = old / "huge.json"
-    huge.write_text(json.dumps({"queued_at": 10 ** 400}), encoding="utf-8")
+    # A prompt the queue reader accepts, so the order really reaches
+    # the stamp no float holds rather than skipping the file first.
+    huge.write_text(json.dumps(
+        {"id": "huge", "text": "huge stamp", "queued_at": 10 ** 400}), encoding="utf-8")
     assert revive._carried_order(huge)[0] is True
     assert revive._carried_order(old / "inbox/later.json") == (False, 2.0, "later.json")
 
@@ -1191,7 +1194,7 @@ def test_a_revive_carry_copies_tombstones_and_sidecars_raw(
     new = Path(manager._queue("worker"))
     for relative, raw in raw_artifacts.items():
         copied = new / relative
-        assert copied.read_text(encoding="utf-8") == raw, relative
+        assert copied.read_bytes() == raw.encode("utf-8"), relative
         assert copied.stat().st_mode & 0o777 == 0o600, relative
     assert not (new / "cancel/ghost-dir.json").exists()
     assert (old / "cancel/ghost-dir.json").is_dir()
@@ -1200,6 +1203,90 @@ def test_a_revive_carry_copies_tombstones_and_sidecars_raw(
     assert json.loads((new / "cancelled/settled.json").read_text())["cancel_detail"] == "too late"
     assert sorted(str(row["id"]) for row in carried["archived"]) == [
         "deep-1", "settled", "surrogate-1", "torn-1"]
+
+
+def test_a_revive_carry_reads_prompts_through_the_queue_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The raw copy couldn't block the carry, but the prompt reader
+    # beside it was a plain read_text that borrowed only the queue
+    # reader's shape bound. A FIFO in any lane blocked the carry
+    # indefinitely while it held the new queue's delivery lock, a
+    # symlink to a valid document outside the queue carried in, and
+    # a failed, in-flight or cancelled document with no text came
+    # over where Rust's load_message skips it. The carried order
+    # read the same plain way. A sidecar copied raw can also be no
+    # UTF-8 at all, which the status counter then has to skip rather
+    # than crash every status and list row on.
+    from agentctl import revive
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    archive = tmp_path / "archive"
+    old = archive / "queue"
+    lanes = ("inbox", "inbox.v2", "inflight", "failed", "cancelled",
+             "failed-archive-2026-12-24")
+    for lane in lanes:
+        (old / lane).mkdir(parents=True, exist_ok=True)
+        os.mkfifo(old / lane / f"fifo-{lane.replace('.', '-').replace('/', '-')}.json",
+                  mode=0o600)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(
+        {"id": "linked", "text": "outside work", "queued_at": 1.0}), encoding="utf-8")
+    (old / "inbox/linked.json").symlink_to(outside)
+    (old / "failed/linked-failed.json").symlink_to(outside)
+    (old / "inbox/dir-prompt.json").mkdir()
+    for lane in ("inbox", "inflight", "failed", "cancelled"):
+        (old / lane / f"notext-{lane}.json").write_text(json.dumps(
+            {"id": f"notext-{lane}", "queued_at": 1.0}), encoding="utf-8")
+        (old / lane / f"empty-{lane}.json").write_text(json.dumps(
+            {"id": f"empty-{lane}", "text": "", "queued_at": 1.0}), encoding="utf-8")
+    (old / "failed/bad-id.json").write_text(json.dumps(
+        {"id": 7, "text": "filed work", "queued_at": 1.0}), encoding="utf-8")
+    # Work that really carries, behind every damaged shape above.
+    (old / "failed/bad-1.json").write_text(json.dumps(
+        {"id": "bad-1", "text": "filed work", "queued_at": 1.0}), encoding="utf-8")
+    sidecar = b'{"error": "\xff archived by revive"}'
+    (old / "failed/bad-1.json.error").write_bytes(sidecar)
+    (old / "inflight/uncertain.json").write_text(json.dumps(
+        {"id": "uncertain", "text": "half typed", "queued_at": 1.0}), encoding="utf-8")
+    (old / "cancelled/settled.json").write_text(json.dumps(
+        {"id": "settled", "text": "settled work", "queued_at": 1.0,
+         "cancel_reason": "expired", "cancel_detail": "too late"}), encoding="utf-8")
+    (old / "inbox/later.json").write_text(json.dumps(
+        {"id": "later", "text": "later work", "queued_at": 2.0}), encoding="utf-8")
+    (old / "inbox.v2/later-v2.json").write_text(json.dumps(
+        {"id": "later-v2", "text": "later v2 work", "queued_at": 3.0}), encoding="utf-8")
+
+    # The order blocks on nothing and gives a skipped file no timed
+    # place, the symlink and the no-text document included.
+    assert revive._carried_order(old / "inbox/fifo-inbox.json")[0] is True
+    assert revive._carried_order(old / "inbox/linked.json")[0] is True
+    assert revive._carried_order(old / "inbox/notext-inbox.json")[0] is True
+    assert revive._carried_order(old / "inbox/later.json") == (False, 2.0, "later.json")
+
+    carried = revive._carry_over_queue(manager, "worker", archive)
+
+    new = Path(manager._queue("worker"))
+    assert sorted(str(row["id"]) for row in carried["carried"]) == ["later", "later-v2"]
+    assert sorted(str(row["id"]) for row in carried["archived"]) == [
+        "bad-1", "settled", "uncertain"]
+    assert [row["id"] for row in carried["uncertain"]] == ["uncertain"]
+    for lane in lanes:
+        standing = {path.name for path in (new / lane).glob("*.json")} \
+            if (new / lane).is_dir() else set()
+        assert not {name for name in standing
+                    if name.startswith(("fifo-", "notext-", "empty-", "linked",
+                                        "dir-prompt", "bad-id"))}, (lane, standing)
+    assert (new / "failed/bad-1.json.error").read_bytes() == sidecar
+    assert (new / "failed/bad-1.json.error").stat().st_mode & 0o777 == 0o600
+    assert (new / "inbox/later.json").exists()
+    assert (new / "inbox.v2/later-v2.json").exists()
+    # Carried, then counted: the settled copy and the uncertain
+    # filing's readable sidecar count, the bad-UTF-8 one doesn't,
+    # and the real status row doesn't crash on it.
+    assert manager._queued_archived_undelivered("worker") == 2
+    assert manager.status("worker")["queued_archived_undelivered"] == 2
 
 
 def test_a_turn_runner_pair_that_cannot_queue_never_launches(
