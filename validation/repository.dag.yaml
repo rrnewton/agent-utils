@@ -349,6 +349,19 @@ steps:
       rss_baseline_bytes: 536870912
 
   - group: hygiene
+    job: wiki-schema
+    desc: wiki pages obey their schema and the generated index has not drifted
+    cmd: python3 scripts/wiki.py check
+    jobs_flag: ""
+    labels: [validation-hygiene]
+    timeout: 480
+    cpu_timeout: 60
+    hint:
+      est_duration_s: 1
+      classification: light
+      rss_baseline_bytes: 268435456
+
+  - group: hygiene
     job: issue-parse-self-test
     desc: prove the pinned-mb issue-parse guard can fail
     cmd: python3 scripts/check_issue_parse.py --self-test

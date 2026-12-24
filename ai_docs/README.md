@@ -13,6 +13,8 @@ other document into one level of subfolders:
 - `archived/` — finished episodes, with `archived/evidence/`,
   `archived/handoffs/`, `archived/records/` and `archived/transient/`.
 - `superseded/` — documents replaced by a newer one on the same topic.
+- `wiki/` — one undated page per topic under `wiki/SCHEMA.md`, plus the
+  generated `wiki/INDEX.md`. Search it with `python3 scripts/wiki.py`.
 
 `transient/` now holds only one-line redirect stubs for documents that moved
 to the layout above, so old links keep working. Rules: see

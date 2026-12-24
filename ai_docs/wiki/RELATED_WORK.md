@@ -15,7 +15,7 @@ its sliding window.
 | System | What it does well | Why it isn't the search here |
 | --- | --- | --- |
 | [zk](https://github.com/zk-org/zk) | Plain-text Zettelkasten CLI, front matter, links, full-text match | Its unit is the note, and the window has no expression in its filters |
-| [QMD](https://github.com/tobi/qmd) | Local BM25, embeddings and re-ranking for agents, JSON output | Closest candidate; needs Node 22 and about 2 GB of models for a 4/28 ceiling |
+| [QMD](https://github.com/tobi/qmd) | Local BM25, embeddings and re-ranking for agents, JSON output | Closest candidate; needs Node 22 and about 300 MB for embedding-only search (about 2 GB for the full hybrid), for a 4/28 ceiling |
 | [Tantivy](https://github.com/quickwit-oss/tantivy) | Excellent Rust search library | A crate to maintain, for ranking FTS5 already gives at this size |
 | [Basic Memory](https://github.com/basicmachines-co/basic-memory) | Markdown knowledge graph, semantic search, MCP | A memory product with its own schema, sync and optional cloud |
 | [mdBook](https://github.com/rust-lang/mdBook), [Quartz](https://github.com/jackyzha0/quartz) | Publishing markdown as a book or a garden | Renderers rather than query tools an agent can run in a checkout |
@@ -26,10 +26,16 @@ its sliding window.
 Semantic search deserves its own sentence, because it's the one capability
 keyword search genuinely lacks. QMD is the only candidate that offers it
 locally and first-class for agents, and the plan names the measured
-trigger for adopting it: a local hybrid arm recovering most of the four
-paraphrase misses without losing the window's zero stale hits. Until a
-host has the models, that arm is unmeasured, and the corpus isn't going
-to a hosted embedding service to settle the question.
+trigger for adopting it. That trigger tries the cheaper arm first,
+because two of the four misses have their exact terms in the gold file
+and lose on OR-ranking rather than vocabulary, so a phrase boost in FTS5
+might recover them without any model at all. Only the misses that
+survive that are semantic search's to claim, at about 300 MB for QMD's
+embedding-only path rather than the full hybrid's 2 GB, with Node 22
+provisioned by `scripts/with-node22`. Runtime and disk may still decide
+against it; a sevenfold price shouldn't. Until a host has the model,
+that arm is unmeasured, and the corpus isn't going to a hosted
+embedding service to settle the question.
 
 The debt has other deletion triggers too, all in the plan. A corpus an
 order of magnitude bigger earns Tantivy a second look, a human-facing
