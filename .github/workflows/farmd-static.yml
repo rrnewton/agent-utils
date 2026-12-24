@@ -25,7 +25,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
+      # The ring crate compiles C for the target, which rustup's target
+      # doesn't bring a compiler for.
+      - name: Install the musl C compiler
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build static farmd
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --locked --release --manifest-path rs/Cargo.toml -p farmd --target x86_64-unknown-linux-musl
       - name: Prove it is static and runs
         run: |

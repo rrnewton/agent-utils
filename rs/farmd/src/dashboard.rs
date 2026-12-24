@@ -13,9 +13,9 @@
 //! before the snapshot is touched, so an unauthenticated caller
 //! can't make farmd poll its backend.
 
+#[cfg(not(windows))]
 use crate::doctor_storage::{storage_snapshot, storage_timeout};
 use crate::health::Health;
-#[cfg(not(windows))]
 use crate::policy::Share;
 #[cfg(not(windows))]
 use crate::shared::StorageSnapshot;
