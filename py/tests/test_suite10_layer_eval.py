@@ -3,9 +3,11 @@
 The helpers get tested directly, because they're where the eval could lie:
 an environment that quietly inherits a token, a filesystem check that waves
 hidden state through, or a failure that doesn't name its layer and step.
-The live run against a real ``mb`` happens only when
-``SUITE10_LAYER_EVAL_MB`` names a built binary, so CI without one doesn't
-break and doesn't pretend it ran the eval either.
+CI runs the live walk itself, in ``repository.minibeads.layer-eval``
+against the pinned binary that graph builds, so there's no skip in the
+receipt. The live case here still needs ``SUITE10_LAYER_EVAL_MB`` to name
+a built binary, because this file also runs in a component suite that
+builds nothing; a wiring test below pins the graph step instead.
 """
 
 from __future__ import annotations
@@ -250,3 +252,41 @@ def test_live_layer_eval_against_a_real_mb(tmp_path: Path) -> None:
         assert needle in proc.stdout, needle
     assert not (tmp_path / "eval-root" / "allocations"
                 / "eval-scratch-1").exists()
+
+
+def test_the_graph_builds_the_pinned_mb_and_runs_this_walk() -> None:
+    # The wiring is what was missing (#3402), so it gets a test of its own:
+    # selection judged against the real graph, not a table read back.
+    import validate
+    from dagrun.io import dag_from_path
+
+    steps = dag_from_path(REPO_ROOT / "validation.dag.yaml").by_tag()
+    build = steps["repository.minibeads.build-mb"]
+    walk = steps["repository.minibeads.layer-eval"]
+    assert "cargo build --release --locked --offline" in build.cmd
+    assert "ext/minibeads/Cargo.toml" in build.cmd
+    assert "rs/target/validation-adapters/minibeads" in build.cmd
+    assert "DAGRUN_ARTIFACT_READY_DIR" in build.cmd  # it signals what it publishes
+    assert build.deps == ["repository.hygiene.issue-parse"]
+    assert [(a.name, a.path) for a in build.publishes] == [
+        ("minibeads-mb", "rs/target/validation-adapters/minibeads/release/mb")]
+    assert build.publishes[0].measured_bytes
+    assert walk.cmd == ("python3 scripts/suite10_layer_eval.py --mb "
+                        "rs/target/validation-adapters/minibeads/release/mb")
+    assert walk.deps == ["repository.minibeads.build-mb"]
+    assert [(d.step, d.artifact) for d in walk.artifact_deps] == [
+        ("repository.minibeads.build-mb", "minibeads-mb")]
+    graph: dict[str, dict[str, object]] = {
+        tag: {"cmd": step.cmd, "deps": step.deps,
+              "artifact_deps": [{"step": d.step, "artifact": d.artifact}
+                                  for d in step.artifact_deps]}
+        for tag, step in steps.items()}
+    walks = {"repository.hygiene.issue-parse", "repository.minibeads.build-mb",
+             "repository.minibeads.layer-eval", "repository.minibeads.drills"}
+    for path in ("ext/minibeads", ".gitmodules",
+                 "scripts/suite10_layer_eval.py", "scripts/suite10_drills.py",
+                 "py/tests/test_suite10_layer_eval.py",
+                 "py/tests/test_suite10_drills.py"):
+        chosen = validate.path_steps(graph, [path], set())
+        assert walks <= chosen, (path, sorted(chosen))
+        assert not any(tag.startswith("vibe-talk.") for tag in chosen), path

@@ -1,0 +1,27 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-5e25db11ee29cb65f275a85f2ebd85f9dd05bb560a3374e20fdcfcc577619f56",
+  "op_id": "op-drills-close",
+  "op_fingerprint": "6176eadbe6e2d28f3a8369df347d65e73120c3f207ef3292934059fd2262337d",
+  "assignment_id": "suite10-drills",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 112,
+  "causal_predecessors": [
+    "evt-939dbef2141ec853115fd2de1da88f4a5bbdac4572750a1b8686dd14230593e0"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T00:15:01.500471229Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "closed",
+    "payload": {
+      "reason": ""
+    }
+  },
+  "hash": "b7b9d986ce5ded5c674e9a80fb26806fa390589e3458f09079827096c5b66c9e"
+}

@@ -1,0 +1,39 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-7ab4717f73052f516ccae95aed37e9d59828ea4e7e2bcd534196fbac550cf03e",
+  "op_id": "op-wiring-check",
+  "op_fingerprint": "94d6b53341fe60a068f274ceed5eb02ee8f5590f18bee1d7fec8dc31c09a7340",
+  "assignment_id": "suite10-wiring",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 126,
+  "causal_predecessors": [
+    "evt-f4eae470afa1dae194378b9104117f1c4919705fab134f443e2c3e285d3add03"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-wiring-worker",
+    "agent_generation_digest": "sha256:wiring-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T00:48:10.567054272Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "validation/repository.dag.yaml",
+        "validation/python-components.dag.yaml",
+        "scripts/validate.py",
+        "py/tests/test_agentctl_core_eval.py",
+        "py/tests/test_suite10_layer_eval.py",
+        "py/tests/test_suite10_drills.py"
+      ],
+      "violations": [],
+      "byte_total": 352863,
+      "passed": true,
+      "source_violations": [],
+      "build_violations": []
+    }
+  },
+  "hash": "dfee462fee62a5996d10e1ba486c18aa429a760666c2a664e83ce1ab16282ed1"
+}

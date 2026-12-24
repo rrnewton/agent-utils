@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-897ac7a765d5d2a3e94a1f4c5bbb97fc0a9b164cb41900a51179eb4fca1643e1",
+  "op_id": "op-serializer-deliv",
+  "op_fingerprint": "e30d2a4faa4ca3500557ff0eeb873d100919e394045b0465bd2403d49518ae6d",
+  "assignment_id": "suite10-serializer",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 134,
+  "causal_predecessors": [
+    "evt-4a5ffe9eb7e439b38b519f10d8d98aec824236bf70bde0aa1fb9d0cd7c9dce9c"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T00:48:28.149415911Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "serializer-review",
+        "kind": "review",
+        "description": "",
+        "heads": []
+      }
+    }
+  },
+  "hash": "fe84aaa40b9a38f0502d0a3f927f19c8b4bca1d9d4d1dd26c88471764acb718e"
+}
