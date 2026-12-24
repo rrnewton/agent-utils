@@ -1,0 +1,7 @@
+{
+  "schema": "mb-assignment-claim/1",
+  "assignment_id": "suite10-starvation",
+  "generation": 1,
+  "claimed_at": "2026-12-24T03:35:44.521823730Z",
+  "op_id": "op-starv-claim"
+}
