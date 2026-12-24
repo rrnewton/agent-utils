@@ -39,7 +39,7 @@ function hung(opts) {
   });
 }
 
-function load(handler, hash = "#token=sekret") {
+function load(handler, hash = "#token=sekret", prepare = () => {}) {
   const env = {
     now: 1_797_000_000_000,
     calls: [],
@@ -98,6 +98,7 @@ function load(handler, hash = "#token=sekret") {
       return handler(env, env.calls.length, opts);
     },
   });
+  prepare(env.main);
   vm.runInContext(SOURCE, context);
   return env;
 }
@@ -250,6 +251,79 @@ test("the first fetch hanging says it's waiting, then retries", async () => {
   await env.advance(10000); // backed-off retry
   assert.match(env.main.text, /3 running, 5 queued/);
   assert.equal(env.stale.hidden, true);
+});
+
+// Rows and controls with only what the jobs table code touches.
+function jobsPage(jobs) {
+  const body = { rows: [], appendChild(row) {
+    this.rows = this.rows.filter((r) => r !== row).concat(row);
+  } };
+  body.rows = jobs.map((dataset) => ({ dataset, hidden: false, parentNode: body }));
+  const heads = {};
+  const buttons = ["cpu", "ram", "start", "state"].map((sort) => ({
+    dataset: { sort },
+    closest: (what) => what === "th" ? heads[sort] ||= {
+      setAttribute(k, v) { this[k] = v; }, removeAttribute(k) { delete this[k]; },
+    } : null,
+  }));
+  const select = { dataset: { jobFilter: "category" }, value: "", type: "select-one",
+    options: [{ value: "" }, { value: "ci" }],
+    appendChild(o) { this.options.push(o); } };
+  const gpu = { dataset: { jobFilter: "gpu" }, type: "checkbox", checked: false };
+  return { body, heads, buttons, select, gpu, find(query) {
+    if (query === "tr[data-job]") return body.rows.slice();
+    if (query === "[data-sort]") return buttons;
+    if (query === "[data-job-filter]") return [select, gpu];
+    return [];
+  } };
+}
+
+test("jobs sort and filter, and a refresh keeps both", async () => {
+  const jobs = () => [
+    { id: "a", cpu: "2000", ram: "10", start: "5", state: "running", category: "ci", gpu: "0" },
+    { id: "b", cpu: "", ram: "30", start: "", state: "queued", category: "training", gpu: "1" },
+    { id: "c", cpu: "10000", ram: "20", start: "9", state: "running", category: "ci", gpu: "" },
+  ].map((j) => ({ job: "", ...j }));
+  const listeners = {};
+  let table = jobsPage(jobs());
+  const env = load((e) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    table = jobsPage(jobs()); // every poll brings a fresh table
+    return page(e.now);
+  }, "#token=sekret", (main) => {
+    main.addEventListener = (name, fn) => { (listeners[name] ||= []).push(fn); };
+    main.querySelectorAll = (query) => table.find(query);
+    main.querySelector = () => null;
+  });
+  const order = () => table.body.rows.filter((r) => !r.hidden).map((r) => r.dataset.id).join("");
+  const sortBy = (key) => {
+    const button = { dataset: { sort: key } };
+    for (const fn of listeners.click) fn({ target: { closest: () => button } });
+  };
+  const filter = (control) => { for (const fn of listeners.change) fn({ target: control }); };
+  await env.advance(0);
+  assert.equal(order(), "abc", "the server's order until somebody sorts");
+
+  sortBy("cpu"); // as numbers, and a job without a figure goes last
+  assert.equal(order(), "cab");
+  assert.equal(table.heads.cpu["aria-sort"], "descending");
+  sortBy("cpu");
+  assert.equal(order(), "acb");
+  assert.equal(table.heads.cpu["aria-sort"], "ascending");
+  await env.advance(5000);
+  assert.equal(order(), "acb", "a refresh keeps the order");
+
+  sortBy("ram");
+  assert.equal(order(), "bca");
+  filter({ dataset: { jobFilter: "gpu" }, type: "checkbox", checked: true });
+  assert.equal(order(), "b", "an unknown GPU need isn't a GPU job");
+  filter({ dataset: { jobFilter: "gpu" }, type: "checkbox", checked: false });
+  filter({ dataset: { jobFilter: "category" }, type: "select-one", value: "training" });
+  await env.advance(5000);
+  assert.equal(order(), "b", "a refresh keeps the filter");
+  assert.equal(table.select.value, "training");
+  assert.ok(table.select.options.some((o) => o.value === "training"),
+    "a chosen value stays listed after its jobs have gone");
 });
 
 test("the finished installer displays the worker-aware connection summary", async () => {

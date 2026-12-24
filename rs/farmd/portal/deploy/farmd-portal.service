@@ -17,10 +17,12 @@ ExecStart=/usr/bin/python3 /opt/farmd/portal/server.py \
   --ssh-host-fingerprint "${SSH_HOST_FINGERPRINT}" \
   --ssh-known-hosts-line "${SSH_KNOWN_HOSTS_LINE}" \
   --farmd-server-key "${FARMD_SERVER_KEY}" \
+  --release-key "${FARMD_RELEASE_KEY}" \
   --farmd-bin /usr/local/bin/farmd \
   --farmd-state-dir /var/lib/farmd/server \
   --authorized-keys /var/lib/farmd/.ssh/authorized_keys \
   --farmd-download /var/lib/farmd-portal/downloads/farmd \
+  --farmd-windows-download /var/lib/farmd-portal/downloads/farmd.exe \
   --allowlist /etc/farmd-portal/allowlist.txt \
   --cf-team-domain "${CF_ACCESS_TEAM_DOMAIN}" \
   --cf-audience "${CF_ACCESS_AUDIENCE}"

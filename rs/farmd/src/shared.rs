@@ -145,6 +145,12 @@ pub struct WorkerConfig {
     /// CPU and memory and scaled by the live presence/control budget.
     #[serde(default)]
     pub gpu_memory_bytes: Option<u64>,
+    /// Published single-precision compute rate of this worker's GPUs together,
+    /// in TFLOPS, for the farm portal's totals. Nothing is scheduled by it and
+    /// farmd never guesses it. A server older than 0.65.0 refuses a worker
+    /// that sets it, so update the server first.
+    #[serde(default)]
+    pub gpu_tflops: Option<u32>,
     /// Budget percentage while the desktop user is active or in Light mode
     /// (default 50, range 0..=100).
     #[serde(default)]

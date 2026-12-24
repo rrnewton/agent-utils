@@ -12,6 +12,8 @@ Endpoints:
   GET  /downloads/install.ps1  PowerShell interactive pairing installer (+ X-Content-Sha256)
   GET  /downloads/farmd        Configured Linux farmd binary (+ X-Content-Sha256)
   GET  /downloads/farmd.exe    Configured Windows farmd client (+ X-Content-Sha256)
+  GET  /farm                   Fleet dashboard: workers, load history, job statistics
+  GET  /api/fleet/{workers,load,jobs}  The dashboard's data (auth required)
   GET  /healthz                Loopback liveness probe (no secrets)
 """
 from __future__ import annotations
@@ -34,13 +36,14 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from auth import Allowlist, AuthConfigError, AuthError, PortalAuthenticator  # noqa: E402
+from fleet import FleetError, FleetReader  # noqa: E402
 from validation import (  # noqa: E402
     SERVER_KEY_RE,
     ValidationError,
@@ -77,6 +80,7 @@ class PortalConfig:
     install_sh_path: Path = HERE / "install-worker.sh"
     install_ps1_path: Path = HERE / "install-worker.ps1"
     ui_html_path: Path = HERE / "ui.html"
+    fleet_html_path: Path = HERE / "fleet.html"
 
     def effective_owners_dir(self) -> Path:
         return self.owners_dir or (self.authorized_keys_path.parent / "portal-owners")
@@ -400,6 +404,8 @@ class FarmPortalServer(ThreadingHTTPServer):
         self.config = config
         self.authenticator = authenticator
         self.ui_template = config.ui_html_path.read_text(encoding="utf-8")
+        self.fleet_template = config.fleet_html_path.read_text(encoding="utf-8")
+        self.fleet = FleetReader(config.farmd_bin, config.farmd_state_dir)
         super().__init__(server_address, _PortalHandler)
 
 
@@ -550,14 +556,13 @@ class _PortalHandler(BaseHTTPRequestHandler):
         cfg = self.server.config
         if path == "/":
             portal_host = urlsplit(cfg.portal_url).netloc or cfg.portal_url
-            dashboard_nav = ""
+            dashboard_links = '<a href="/farm">Fleet dashboard (/farm)</a>'
             if cfg.dashboards_dir is not None and cfg.dashboards_dir.is_dir():
-                dashboard_nav = (
-                    '<nav class="portal-nav">'
+                dashboard_links += (
                     '<a href="/validate/">Test Health (/validate/)</a>'
                     '<a href="/bench/">Benchmarks (/bench/)</a>'
-                    "</nav>"
                 )
+            dashboard_nav = f'<nav class="portal-nav">{dashboard_links}</nav>'
             if cfg.farmd_windows_download_path is not None and cfg.farmd_windows_download_path.is_file():
                 win_sha = _sha256_file(cfg.farmd_windows_download_path)
                 win_size_kib = max(1, cfg.farmd_windows_download_path.stat().st_size // 1024)
@@ -605,6 +610,23 @@ class _PortalHandler(BaseHTTPRequestHandler):
             )
             self._send_html(HTTPStatus.OK, rendered)
             return
+
+        if path == "/farm":
+            self._send_html(
+                HTTPStatus.OK,
+                self.server.fleet_template.replace("__USER_EMAIL__", html.escape(user_email, quote=True)),
+            )
+            return
+        if path.startswith("/api/fleet/"):
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            try:
+                reply = self.server.fleet.answer(path[len("/api/fleet/"):], query)
+            except FleetError as exc:
+                self._send_json(exc.status, {"error": str(exc)})
+                return
+            if reply is not None:
+                self._send_json(HTTPStatus.OK, reply)
+                return
 
         if path == "/downloads/install.sh":
             self._send_file(cfg.install_sh_path, "text/x-shellscript; charset=utf-8", "install-worker.sh")

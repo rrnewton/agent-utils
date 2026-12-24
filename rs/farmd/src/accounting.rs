@@ -264,6 +264,7 @@ struct JobReceipt<'a> {
     id: &'a str,
     profile: &'a str,
     class: &'a str,
+    category: Option<&'a str>,
     cause: ExitCause,
     terminal_ms: Option<u64>,
     requested: &'a Resources,
@@ -317,6 +318,7 @@ fn receipt<'a>(state: &Path, job: &'a Job) -> Result<JobReceipt<'a>, String> {
         id: &job.id,
         profile: &job.spec.profile,
         class: &job.spec.class,
+        category: job.spec.category.as_deref(),
         cause,
         terminal_ms: job
             .terminal()
@@ -324,6 +326,30 @@ fn receipt<'a>(state: &Path, job: &'a Job) -> Result<JobReceipt<'a>, String> {
         requested: &job.spec.resources,
         requested_wall_ms: job.spec.timeout_secs.saturating_mul(1000),
         attempts: stored.attempts.into_values().collect(),
+    })
+}
+
+/// What one finished job cost, over all its attempts.
+#[derive(Default)]
+pub(crate) struct Usage {
+    pub(crate) finished_ms: Option<u64>,
+    /// `None` when no attempt has a recorded end.
+    pub(crate) run_ms: Option<u64>,
+    /// `None` unless every attempt was measured.
+    pub(crate) cpu_usec: Option<u64>,
+}
+
+pub(crate) fn usage(state: &Path, job: &Job) -> Result<Usage, String> {
+    let r = receipt(state, job)?;
+    let timed: Vec<u64> = r.attempts.iter().filter_map(|a| a.wall_ms).collect();
+    Ok(Usage {
+        finished_ms: r.terminal_ms,
+        run_ms: (!timed.is_empty()).then(|| timed.iter().sum()),
+        cpu_usec: if r.attempts.is_empty() {
+            None
+        } else {
+            r.attempts.iter().map(|a| a.cpu_usec).sum()
+        },
     })
 }
 

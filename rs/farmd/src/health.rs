@@ -1013,7 +1013,11 @@ fn finish(h: &mut Health) -> i32 {
     };
     if let (Some(j), Some(w)) = (&h.jobs, &h.workers) {
         let (queued, running) = (j.by_state.queued, j.by_state.running);
-        if w.fresh == 0 {
+        // A computer that only uses the farm has no worker to be missing.
+        let no_worker_here =
+            w.total == 0 && matches!(h.backend.scope.as_deref(), Some("client" | "worker"));
+        if no_worker_here {
+        } else if w.fresh == 0 {
             add(
                 "no-fresh-workers",
                 "degraded",
@@ -1198,6 +1202,7 @@ mod tests {
                 budget_percent: None,
                 budget_reason: None,
                 mode_offer: None,
+                gpu_tflops: None,
             },
         }
     }

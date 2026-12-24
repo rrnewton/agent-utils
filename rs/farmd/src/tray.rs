@@ -14,6 +14,7 @@
 //! the adapters consume.
 
 use crate::health::Health;
+use crate::policy::Share;
 use crate::*;
 
 /// One menu entry. Ids only, never argv or a URL: the adapter maps
@@ -466,10 +467,17 @@ pub(crate) fn user_presence_for_signals(
             .idle_ms
             .is_some_and(|idle| idle < policy.away_threshold_ms());
     let full_now_note = full_now.then(|| format!("farm gets {}", full_now_mode_label(policy)));
+    let farm_gets = |presence: &str| match policy.share_for(&eff.mode, presence) {
+        Share::None => "foreground farm jobs are paused",
+        Share::Light => "farm gets Light",
+        Share::Full => "farm gets Full",
+    };
     let farm_if_active = if eff.mode == "paused" {
         "farm is Paused"
     } else {
-        full_now_note.as_deref().unwrap_or("farm gets Light")
+        full_now_note
+            .as_deref()
+            .unwrap_or_else(|| farm_gets("active"))
     };
     if signals.other_user_at_console {
         return UserPresence {
@@ -522,15 +530,8 @@ pub(crate) fn user_presence_for_signals(
     let span = format_idle_span(ms);
     let farm_uses = match eff.mode.as_str() {
         "paused" => "farm is Paused",
-        _ if full_now => farm_if_active,
-        "light" => "farm gets Light",
-        _ => {
-            if is_active {
-                "farm gets Light"
-            } else {
-                "farm gets Full"
-            }
-        }
+        _ if is_active => farm_if_active,
+        _ => farm_gets("idle"),
     };
     if is_active {
         UserPresence {
@@ -695,6 +696,7 @@ pub(crate) fn valid_budget_reason(code: &str) -> bool {
         code,
         "desktop-idle"
             | "desktop-active"
+            | "full-now-override"
             | "light-mode"
             | "paused"
             | "presence-stale"
@@ -827,26 +829,40 @@ pub(crate) fn presence_snapshot_for_signals(
             ("paused", "paused", 0, "paused")
         } else if full_now.is_some() {
             ("present", "full", 100, "full-now-override")
-        } else if eff.mode == "light" {
-            let st = match effective_idle {
+        } else {
+            let state = match effective_idle {
                 Some(ms) if ms >= threshold => "idle",
                 Some(_) => "present",
                 None => "unknown",
             };
-            (st, "light", 50, "light-mode")
-        } else {
-            match effective_idle {
-                Some(ms) if ms >= threshold => ("idle", "full", 100, "desktop-idle"),
-                Some(_) => ("present", "light", 50, "desktop-active"),
-                None => ("unknown", "light", 50, "presence-missing"),
-            }
+            let share = policy.share_for(&eff.mode, state);
+            let budget = match share {
+                Share::None => 0,
+                Share::Light => 50,
+                Share::Full => 100,
+            };
+            let reason = match state {
+                _ if eff.mode == "light" && share == Share::Light => "light-mode",
+                "idle" if share == Share::Light => "light-mode",
+                "idle" => "desktop-idle",
+                "present" => "desktop-active",
+                _ => "presence-missing",
+            };
+            (state, share.mode(), budget, reason)
         };
+    // A worker older than the away setting only follows `mode`, so an away
+    // share of Light reaches it as the mode it knows.
+    let mode = if eff.mode == "full" && state == "idle" && effective_mode == "light" {
+        "light".to_string()
+    } else {
+        eff.mode
+    };
     PresenceSnapshot {
         schema: "farmd/presence/v1".into(),
         state: state.into(),
         idle_secs: effective_idle.map(|ms| ms / 1000),
         idle_ms: effective_idle,
-        mode: eff.mode,
+        mode,
         pause_until_ms: eff.paused_until_ms,
         pause_kind: eff.pause_kind,
         drain_from_light: eff.drain_from_light,
@@ -1004,16 +1020,6 @@ pub(crate) fn sync_veto_file(veto_file: &Path, control: &ControlState, now_ms: u
     }
 }
 
-pub(crate) fn light_limit_summary_for(policy: &crate::policy::ModePolicy) -> String {
-    let l = &policy.light;
-    let gpu_bit = if l.gpu_compute_percent == 0 {
-        format!("GPU frozen ({} GB max)", l.gpu_memory_gb)
-    } else {
-        format!("{} GB GPU @ {}%", l.gpu_memory_gb, l.gpu_compute_percent)
-    };
-    format!("max {} CPUs / {} GB RAM / {gpu_bit}", l.cpus, l.memory_gb)
-}
-
 fn full_now_duration(policy: &crate::policy::ModePolicy) -> String {
     format!(
         "until you're away {} min",
@@ -1066,6 +1072,19 @@ fn presence_clause(presence: Option<&UserPresence>) -> Option<String> {
     }
 }
 
+/// The share in force now, outside a pause. No presence signal at all is a
+/// machine without a desktop to watch, which counts as away.
+pub(crate) fn current_share(
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    presence: Option<&UserPresence>,
+) -> Share {
+    if presence.is_some_and(|p| p.full_now) {
+        return Share::Full;
+    }
+    policy.share_for(&control.mode, presence.map_or("idle", |p| p.state.as_str()))
+}
+
 fn status_summary(
     health: Option<&Health>,
     control: &ControlState,
@@ -1100,12 +1119,7 @@ fn status_summary(
     if presence.is_some_and(|p| p.full_now) {
         return format!("Farm now: {}{jobs_suffix}", full_now_mode_label(policy));
     }
-    let user_present = presence.is_some_and(|p| p.state == "active");
-    let effective_mode = if eff.mode == "light" || user_present {
-        "Light"
-    } else {
-        "Full"
-    };
+    let effective_mode = current_share(&eff, policy, presence).label();
     match clause {
         Some(c) => format!("Farm now: {effective_mode} ({c}){jobs_suffix}"),
         None => format!("Farm now: {effective_mode}{jobs_suffix}"),
@@ -1157,11 +1171,6 @@ fn build_menu_with_policy(
             label.to_string()
         }
     };
-    let light_detail = light_limit_summary_for(policy);
-    let full_detail = format!(
-        "{} CPUs / {} GB RAM",
-        policy.full.cpus, policy.full.memory_gb
-    );
     let mut menu = vec![
         disabled_item(
             "header",
@@ -1183,22 +1192,6 @@ fn build_menu_with_policy(
             false,
         ));
     }
-    menu.push(item(
-        "mode-full",
-        &check(
-            eff.mode == "full",
-            &format!("When you're away: Full ({full_detail})"),
-        ),
-        false,
-    ));
-    menu.push(item(
-        "mode-light",
-        &check(
-            eff.mode == "light",
-            &format!("When you're away: Light ({light_detail})"),
-        ),
-        false,
-    ));
     if eff.mode == "paused" {
         menu.push(item("resume", "Resume farm jobs", false));
     }
@@ -1287,22 +1280,20 @@ fn format_tooltip(
     } else {
         format!("{running} jobs")
     };
-    let user_present = presence.is_some_and(|p| p.state == "active");
     let override_label = presence
         .is_some_and(|p| p.full_now)
         .then(|| full_now_mode_label(policy));
+    let effective_label;
     let effective = if let Some(label) = override_label.as_deref() {
         label
-    } else if eff.mode == "light" || user_present {
-        if user_present {
-            "Light (you're active)"
-        } else {
-            "Light"
-        }
-    } else if presence.is_some_and(|p| p.state == "idle") {
-        "Full (you're away)"
     } else {
-        "Full"
+        let label = current_share(&eff, policy, presence).label();
+        effective_label = match presence.map(|p| p.state.as_str()) {
+            Some("active") => format!("{label} (you're active)"),
+            Some("idle") => format!("{label} (you're away)"),
+            _ => label.to_string(),
+        };
+        &effective_label
     };
     truncate_str(
         &format!("farmd {ver} — Farm now: {effective} · {jobs_str}"),
@@ -1416,14 +1407,14 @@ pub(crate) fn state_with_control_policy_and_presence(
     now_ms: u64,
 ) -> TrayState {
     let eff = control.effective(now_ms);
-    let user_present = presence.as_ref().is_some_and(|p| p.state == "active");
+    let share = current_share(&eff, policy, presence.as_ref());
     let icon_color = if !health.backend.reachable || health.tray.icon == "down" {
         "red"
     } else if eff.mode == "paused" {
         "grey"
     } else if presence.as_ref().is_some_and(|p| p.full_now) {
         "green"
-    } else if eff.mode == "light" || user_present || health.tray.icon == "degraded" {
+    } else if share != Share::Full || health.tray.icon == "degraded" {
         "amber"
     } else {
         color(&health.tray.icon)
@@ -1448,6 +1439,84 @@ pub(crate) fn state_with_control_policy_and_presence(
         generated_ms: health.generated_ms,
         presence,
     }
+}
+
+/// Save the settings page's changes beside `control_path`. The caller then
+/// publishes presence, which hands them to the worker.
+pub(crate) fn save_settings(
+    control_path: &Path,
+    patch: &serde_json::Value,
+    now_ms: u64,
+) -> Result<(ControlState, crate::policy::ModePolicy), String> {
+    use crate::policy::ModePolicy;
+    let before = ControlState::load(control_path, now_ms);
+    let mut control = before.clone();
+    let policy = ModePolicy::load_beside_control(control_path).patched(patch, &mut control)?;
+    policy.save(&ModePolicy::path_beside_control(control_path))?;
+    if control != before {
+        control.save(control_path)?;
+    }
+    Ok((control, policy))
+}
+
+/// This computer's jobs, as the right-click menu shows them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LocalJobs {
+    /// Name and running time of each running job, longest first.
+    pub(crate) running: Vec<(String, Option<u64>)>,
+    /// Jobs waiting that this computer could run. `None` when the server
+    /// doesn't say.
+    pub(crate) queued: Option<u64>,
+}
+
+/// Running jobs named in the menu before it says "and N more".
+const MENU_JOBS: usize = 4;
+
+impl LocalJobs {
+    /// The rows that belong to the bound local worker.
+    pub(crate) fn from_rows(
+        rows: &[crate::dashboard::JobRow],
+        worker: Option<&str>,
+        queued: Option<u64>,
+    ) -> Option<Self> {
+        let worker = worker?;
+        let mut running: Vec<_> = rows
+            .iter()
+            .filter(|r| r.state == "running" && r.worker.as_deref() == Some(worker))
+            .map(|r| {
+                let name = if r.label.is_empty() { &r.id } else { &r.label };
+                let name = crate::clean_text(name).replace(['\n', '\t'], " ");
+                (truncate_str(&name, 48), r.running_ms)
+            })
+            .collect();
+        running.sort_by_key(|(_, ms)| std::cmp::Reverse(ms.unwrap_or(0)));
+        Some(Self { running, queued })
+    }
+}
+
+/// Put this computer's running and queued jobs under the status line.
+pub(crate) fn add_local_jobs(state: &mut TrayState, jobs: &LocalJobs) {
+    let Some(at) = state.menu.iter().position(|m| m.id == "status") else {
+        return;
+    };
+    let queued = jobs
+        .queued
+        .map_or_else(String::new, |n| format!(" · {n} queued"));
+    let mut items = vec![disabled_item(
+        "local-jobs",
+        format!("This computer: {} running{queued}", jobs.running.len()),
+    )];
+    for (name, ms) in jobs.running.iter().take(MENU_JOBS) {
+        let span = ms.map_or_else(String::new, |ms| format!(" ({})", format_idle_span(ms)));
+        items.push(disabled_item("local-job", format!("    {name}{span}")));
+    }
+    if jobs.running.len() > MENU_JOBS {
+        items.push(disabled_item(
+            "local-job",
+            format!("    and {} more", jobs.running.len() - MENU_JOBS),
+        ));
+    }
+    state.menu.splice(at + 1..at + 1, items);
 }
 
 /// The tray when no snapshot could be had at all.
@@ -1722,8 +1791,6 @@ mod tests {
                 "status",
                 "open-dashboard",
                 "mode-full-now",
-                "mode-full",
-                "mode-light",
                 "pause-1h",
                 "pause-4h",
                 "pause-forever",
@@ -1769,10 +1836,11 @@ mod tests {
             live_active.menu[1].label,
             "Farm now: Light (you're active, input 2 s ago) · 3 jobs"
         );
-        assert!(live_active
+        // The away choice lives in Settings, not beside the Pause items.
+        assert!(!live_active
             .menu
             .iter()
-            .any(|m| m.id == "mode-full" && m.label.starts_with("✓ When you're away: Full")));
+            .any(|m| m.label.contains("When you're away")));
         let light = ControlState::from_mode("light", None, busy.health.generated_ms).unwrap();
         let live_light = state_with_control_and_presence(
             &busy.health,
@@ -1961,7 +2029,11 @@ mod tests {
             .contains("Full (your override, until you're away 7 min)"));
         assert!(tray.menu.iter().any(|item| {
             item.id == "mode-full-now"
-                && item.label == "✓ Full now: 12 CPUs / 48 GB (until you're away 7 min)"
+                && item.label
+                    == format!(
+                        "✓ Full now: {} CPUs / 48 GB (until you're away 7 min)",
+                        policy.full.cpus
+                    )
         }));
         let away_at = initial + policy.away_threshold_ms();
         let away = MachinePresenceSignals {
@@ -1979,6 +2051,79 @@ mod tests {
         assert!(transitions.contains("full-now-override-start"));
         assert!(transitions.contains("full-now-override-clear"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_menu_names_this_computers_jobs_and_nobody_elses() {
+        let row = |id: &str, state: &str, worker: &str, ms: u64| crate::dashboard::JobRow {
+            id: id.into(),
+            label: format!("label {id}"),
+            state: state.into(),
+            worker: Some(worker.into()),
+            running_ms: Some(ms),
+            ..Default::default()
+        };
+        let mut rows = vec![
+            row("a", "running", "mine", 90_000),
+            row("b", "running", "mine", 7_200_000),
+            row("x", "running", "theirs", 1),
+            row("q", "queued", "mine", 0),
+        ];
+        assert_eq!(LocalJobs::from_rows(&rows, None, None), None);
+        let jobs = LocalJobs::from_rows(&rows, Some("mine"), Some(3)).unwrap();
+        let mut state = tray("busy");
+        add_local_jobs(&mut state, &jobs);
+        let labels: Vec<&str> = state.menu[1..6].iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(
+            labels[1..],
+            [
+                "This computer: 2 running · 3 queued",
+                "    label b (2 h)",
+                "    label a (1 min)",
+                "Open farmd dashboard",
+            ]
+        );
+        assert!(state.menu[2..5].iter().all(|m| !m.enabled && !m.default));
+
+        for i in 0..5 {
+            rows.push(row(&format!("n{i}"), "running", "mine", 10));
+        }
+        let mut state = tray("busy");
+        let jobs = LocalJobs::from_rows(&rows, Some("mine"), None).unwrap();
+        add_local_jobs(&mut state, &jobs);
+        assert_eq!(state.menu[2].label, "This computer: 7 running");
+        assert_eq!(state.menu[7].label, "    and 3 more");
+    }
+
+    #[test]
+    fn settings_for_away_and_present_reach_the_tray_and_older_workers() {
+        let full = ControlState::default_full();
+        let mut policy = crate::policy::ModePolicy {
+            when_away: Share::Light,
+            when_present: Share::Full,
+            ..Default::default()
+        };
+        let snap = |policy: &crate::policy::ModePolicy, idle| {
+            presence_snapshot_for_machine(Some(idle), false, &full, policy, 1)
+        };
+        let here = snap(&policy, 0);
+        assert_eq!(here.effective_mode.as_deref(), Some("full"));
+        assert_eq!((here.mode.as_str(), here.budget_percent), ("full", 100));
+        let away = snap(&policy, 3_600_000);
+        assert_eq!(away.effective_mode.as_deref(), Some("light"));
+        // An older worker reads `mode` and would otherwise go to Full.
+        assert_eq!((away.mode.as_str(), away.budget_percent), ("light", 50));
+
+        policy.when_present = Share::None;
+        let held = snap(&policy, 0);
+        assert_eq!(held.effective_mode.as_deref(), Some("none"));
+        assert_eq!((held.mode.as_str(), held.budget_percent), ("full", 0));
+        let presence = user_presence_for_policy(Some(0), &full, &policy, 1);
+        assert!(presence.label.ends_with("foreground farm jobs are paused"));
+        assert_eq!(
+            current_share(&full, &policy, Some(&presence)).label(),
+            "Foreground paused"
+        );
     }
 
     #[test]

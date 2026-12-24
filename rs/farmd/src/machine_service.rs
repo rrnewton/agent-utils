@@ -240,7 +240,9 @@ pub(crate) fn client_report_presence(
     serde_json::from_slice(&resp).map_err(|e| format!("machine-service /v1/presence bad JSON: {e}"))
 }
 
-pub(crate) type WorkerJobs = (Vec<crate::dashboard::JobRow>, Option<String>);
+/// Job rows, the worker they're limited to, and how many queued jobs that
+/// worker could run.
+pub(crate) type WorkerJobs = (Vec<crate::dashboard::JobRow>, Option<String>, Option<u64>);
 pub(crate) type JobsFetcher = Arc<dyn Fn() -> WorkerJobs + Send + Sync>;
 
 pub(crate) fn client_fetch_jobs(endpoint_path: &Path) -> Result<WorkerJobs, String> {
@@ -270,7 +272,7 @@ pub(crate) enum WslPriorityTarget {
 impl WslPriorityTarget {
     fn for_mode(mode: &str) -> Option<Self> {
         match mode {
-            "light" => Some(Self::BelowNormal),
+            "light" | "none" => Some(Self::BelowNormal),
             "full" => Some(Self::Normal),
             _ => None,
         }
@@ -467,6 +469,33 @@ pub(crate) fn client_send_control_mode(
         serde_json::from_slice(&resp).map_err(|e| format!("bad /v1/control JSON: {e}"))?;
     serde_json::from_value(parsed["control"].clone())
         .map_err(|e| format!("bad /v1/control state: {e}"))
+}
+
+/// Save settings-page changes for every user of this computer.
+pub(crate) fn client_save_policy(
+    endpoint_path: &Path,
+    patch: &serde_json::Value,
+) -> Result<(ControlState, crate::policy::ModePolicy), String> {
+    let ep = read_endpoint(endpoint_path)?;
+    let (status, resp) = bridge_http_call(
+        &ep,
+        "POST",
+        "/v1/policy",
+        Some(patch.to_string().as_bytes()),
+        Duration::from_secs(3),
+    )?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&resp).map_err(|e| format!("bad /v1/policy JSON: {e}"))?;
+    if status != 200 {
+        return Err(parsed["error"]
+            .as_str()
+            .map_or_else(|| format!("machine service: HTTP {status}"), str::to_string));
+    }
+    let part = |name: &str| parsed[name].clone();
+    Ok((
+        serde_json::from_value(part("control")).map_err(|e| format!("bad /v1/policy: {e}"))?,
+        serde_json::from_value(part("policy")).map_err(|e| format!("bad /v1/policy: {e}"))?,
+    ))
 }
 
 pub(crate) fn current_session_id() -> u32 {
@@ -682,6 +711,34 @@ pub(crate) fn serve_bridge(
                         status: 200,
                         content_type: "application/json",
                         body: serde_json::to_vec(&snap).unwrap(),
+                        set_cookie: None,
+                    }
+                }
+                ("POST", "/v1/policy") => {
+                    let now = now_ms();
+                    let saved = serde_json::from_slice(&req.body)
+                        .map_err(|e| format!("bad settings: {e}"))
+                        .and_then(|patch| crate::tray::save_settings(&control_path, &patch, now));
+                    let (status, body) = match saved {
+                        Ok((control, policy)) => {
+                            let (signals, _) = aggregator.lock().unwrap().aggregate(now);
+                            crate::tray::publish_presence_with_signals(
+                                &control_path,
+                                &control,
+                                signals,
+                                now,
+                            );
+                            (
+                                200,
+                                serde_json::json!({"control": control, "policy": policy}),
+                            )
+                        }
+                        Err(e) => (400, serde_json::json!({"error": e})),
+                    };
+                    Response {
+                        status,
+                        content_type: "application/json",
+                        body: body.to_string().into_bytes(),
                         set_cookie: None,
                     }
                 }
@@ -1005,7 +1062,7 @@ mod tests {
                 ctrl_bg,
                 ep_bg,
                 fetcher,
-                Arc::new(|| (Vec::new(), None)),
+                Arc::new(|| (Vec::new(), None, None)),
                 stop_bg,
                 BridgePresence {
                     manage_wsl_priority: false,
@@ -1079,6 +1136,44 @@ mod tests {
         assert_eq!(away.effective_mode.as_deref(), Some("light"));
         let (cleared, _, _) = client_fetch_state(&ep_path).unwrap();
         assert_eq!(cleared.full_now_since_ms, None);
+
+        // Settings: a posted key changes, the others stay, and a bad value
+        // or a wrong token changes nothing.
+        let policy_path = crate::policy::ModePolicy::path_beside_control(&ctrl_path);
+        let (_, saved) =
+            client_save_policy(&ep_path, &serde_json::json!({"when_present": "none"})).unwrap();
+        assert_eq!(saved.when_present, crate::policy::Share::None);
+        let (_, saved) = client_save_policy(
+            &ep_path,
+            &serde_json::json!({"bound_background_by_foreground": true}),
+        )
+        .unwrap();
+        assert!(saved.bound_background_by_foreground);
+        assert_eq!(saved.when_present, crate::policy::Share::None);
+        let on_disk = std::fs::read(&policy_path).unwrap();
+        assert!(client_save_policy(&ep_path, &serde_json::json!({"when_away": "none"})).is_err());
+        let (st_unauth, _) = bridge_http_call(
+            &bad_ep,
+            "POST",
+            "/v1/policy",
+            Some(b"{\"when_present\": \"full\"}"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(st_unauth, 401);
+        assert_eq!(std::fs::read(&policy_path).unwrap(), on_disk);
+        client_report_presence(
+            &ep_path,
+            2,
+            MachinePresenceSignals {
+                idle_ms: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, policy, snapshot) = client_fetch_state(&ep_path).unwrap();
+        assert_eq!(policy.when_present, crate::policy::Share::None);
+        assert_eq!(snapshot.effective_mode.as_deref(), Some("none"));
 
         let ctrl = client_send_control(&ep_path, "pause-1h").unwrap();
         assert_eq!(ctrl.mode, "paused");

@@ -50,6 +50,34 @@ The worker also recognizes standard CUDA OOM diagnostics in a failing GPU
 attempt's retained log tail. Omitted measurements remain unknown. These
 estimates are for accounting and do not change scheduling or limits.
 
+## Fleet view and load history
+
+On the reference server, `farmd adv fleet` answers three questions as JSON:
+
+- `farmd adv fleet now`: every worker, and the farm's totals.
+- `farmd adv fleet load --window 24h|7d`: the totals over time.
+- `farmd adv fleet jobs --window 24h|7d [--category NAME]`: how many jobs
+  finished and how, CPU-hours, GPU-hours, and run times, for the farm and for
+  each category.
+
+It takes an admin token with the usual connection flags, or `--state DIR` on
+the server itself. The portal's `/farm` page is drawn from the second form.
+An HTCondor gateway answers `fleet` as unsupported.
+
+`farmd serve` records a load sample every five minutes and keeps eight days,
+in `fleet/load.jsonl` under its state directory. When retention removes a job
+record, a one-line summary goes to `fleet/jobs.jsonl`, up to 16 MiB, so the
+statistics reach back further than the records. History starts when a server
+of version 0.65.0 or later starts, and a gap means the server wasn't running.
+
+CPU-hours are the cores a job reserved times how long it ran. The CPU time
+actually used is a separate figure, with the number of jobs it was measured
+on. GPU-hours are the run time of jobs that asked for a GPU. GPU compute in
+TFLOPS is whatever the workers declare as `gpu_tflops` in their configs. The
+view says how many GPU workers declare it, and farmd never estimates one that
+doesn't. Update the server before setting `gpu_tflops` on a worker, since an
+older server refuses the field.
+
 ## Pause running jobs
 
 `farmd mode pause` closes admissions and pauses reference-worker payloads
@@ -529,7 +557,9 @@ restoring it, including a revocation, so re-revoke before removing any
 veto. Uninstall is drain, revoke, disable and remove the units, and
 remove config, token, state, image store, and the SSH credential by
 hand; there is no uninstall command and no ledger to check that list
-against, so the enrollment record is the list. Turning the
+against, so the enrollment record is the list. A server
+older than 0.65.0 refuses a job record that has a category, so going back
+past that version needs those records gone first. Turning the
 installer's `tray_autostart` off removes only the managed tray pair,
 which isn't an uninstall of anything else.
 

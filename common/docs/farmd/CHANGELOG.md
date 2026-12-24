@@ -5,6 +5,33 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.65.0] - 2026-12-24
+
+### Added
+
+- The Windows all-users service updates `farmd.exe` in place from the signed `releases.json`. It keeps the replaced binary, puts it back when the new one doesn't start, and does nothing without a pinned release key.
+- `farmd submit --category NAME` labels a job with a name of the submitter's choosing (1 to 64 of `a-z A-Z 0-9 . _ -`). It's kept in the job record and its receipt, and never sent to workers. Jobs without one read as `uncategorized`.
+- `farmd adv fleet now|load|jobs` for the operator: every worker, the load over the last 24 hours or 7 days, and job statistics by category. `farmd serve` records a load sample every five minutes for eight days, and keeps summaries of jobs that retention removes. Reference server only.
+- A fleet dashboard on the portal at `/farm`, with a paged worker list, load charts, and statistics for each category.
+- Optional `gpu_tflops` in a worker config, for the fleet's GPU total. farmd never estimates it.
+- The dashboard's Settings choose what the farm may use while you're away (Full or Light) and while you're present (Full, Light, or None). `farmd config` has the same keys: `when_away` and `when_present`.
+- The dashboard's job list sorts by any column, and filters by text, state, class, profile, category, and GPU use.
+- The tray menu shows this machine's running and queued jobs.
+- The installer finds a farmd that an app sandbox such as Claude Desktop's put under `%LOCALAPPDATA%\Packages`, and moves it to the normal place, so an upgrade leaves one tray.
+
+### Changed
+
+- **Breaking for observers:** a worker or client token's `health` covers its own worker and that worker's jobs. Submitter and admin tokens are unchanged.
+- The Full and Light choices left the tray menu. The pause entries stay, and so do the command-line actions.
+- Full has no default CPU cap below the machine's own size. Foreground jobs start at `nice 5` with a CPU weight of 50, below the owner's own work.
+- Low-memory background jobs are on by default on every governed worker, at `nice 19`, and may use all CPU cores whatever the foreground limits are. One setting, off by default, holds them to the foreground limits. A pause still stops them.
+- The local dashboard no longer shows other machines.
+
+### Upgrade notes
+
+- Update the server before any worker that sets `gpu_tflops`, or any submitter that uses `--category`: an older server refuses the new field.
+- Going back to an older server isn't possible while its state holds a job with a category, because the older one refuses that record.
+
 ## [0.64.1] - 2026-12-21
 
 ### Fixed

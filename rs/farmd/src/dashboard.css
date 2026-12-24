@@ -241,6 +241,43 @@ th, td {
 th { color: var(--muted); font-weight: 600; font-size: 12px; }
 td.n, th.n { text-align: right; }
 td.job-name { font-weight: 500; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+select {
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+  max-width: 220px;
+}
+.sort-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.sort-btn:hover { color: var(--ink); }
+.sort-btn::after { content: " ↕"; opacity: 0.5; }
+th[aria-sort] .sort-btn { color: var(--ink); }
+th[aria-sort="descending"] .sort-btn::after { content: " ↓"; opacity: 1; }
+th[aria-sort="ascending"] .sort-btn::after { content: " ↑"; opacity: 1; }
+.settings-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
 .link-btn {
   background: transparent;
   color: var(--accent);
@@ -341,12 +378,6 @@ td.job-name { font-weight: 500; max-width: 280px; overflow: hidden; text-overflo
   display: flex;
   justify-content: flex-end;
 }
-.ctrl-label {
-  font-size: 12px;
-  color: var(--muted);
-  align-self: center;
-  margin-right: 2px;
-}
 .kpi-strip {
   display: flex;
   flex-wrap: wrap;
@@ -354,12 +385,6 @@ td.job-name { font-weight: 500; max-width: 280px; overflow: hidden; text-overflo
   margin-bottom: 10px;
 }
 .big { font-size: 24px; font-weight: 700; }
-.sys-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 14px;
-}
-.sys-grid section { margin-bottom: 0; }
 .card-sub { font-size: 12.5px; color: var(--muted); margin: -4px 0 8px; }
 .entry {
   border-top: 1px solid var(--line);
@@ -530,6 +555,5 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 @media (max-width: 560px) {
   main { padding: 12px 10px 28px; }
   .hero-top { flex-direction: column; align-items: flex-start; }
-  .sys-grid { grid-template-columns: 1fr; }
   td.job-name { max-width: 140px; }
 }

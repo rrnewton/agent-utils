@@ -141,6 +141,86 @@ function paintBanner() {
       : "The next poll is backed off or the backend is answering slowly.");
 }
 
+// How the jobs table is shown. It lives here because each refresh replaces
+// the table, and the filters above it, with the server's own order.
+const jobsView = { sort: "", descending: true, filters: {} };
+
+function sortedJobs(rows, view) {
+  if (!view.sort) return rows;
+  const value = (row) => {
+    const raw = row.dataset[view.sort] || "";
+    if (view.sort === "state" || view.sort === "category") return raw;
+    return raw === "" ? null : Number(raw);
+  };
+  // Rows without a value go last either way round.
+  return rows.map((row) => ({ row, v: value(row) })).sort((a, b) => {
+    if (a.v === null || b.v === null) return (a.v === null) - (b.v === null);
+    const order = a.v < b.v ? -1 : a.v > b.v ? 1 : 0;
+    return view.descending ? -order : order;
+  }).map((x) => x.row);
+}
+
+function jobMatches(row, filters) {
+  return Object.entries(filters).every(([name, want]) =>
+    !want || row.dataset[name] === want);
+}
+
+function paintJobs() {
+  if (typeof main.querySelectorAll !== "function") return;
+  const rows = [...main.querySelectorAll("tr[data-job]")];
+  if (!rows.length) return;
+  let shownRows = 0;
+  for (const row of rows) {
+    row.hidden = !jobMatches(row, jobsView.filters);
+    if (!row.hidden) shownRows += 1;
+  }
+  const body = rows[0].parentNode;
+  for (const row of sortedJobs(rows, jobsView)) body.appendChild(row);
+  for (const control of main.querySelectorAll("[data-job-filter]")) {
+    const want = jobsView.filters[control.dataset.jobFilter] || "";
+    if (control.type === "checkbox") {
+      control.checked = want === "1";
+      continue;
+    }
+    // Keep a chosen value visible after its last job has gone.
+    if (want && ![...control.options].some((o) => o.value === want)) {
+      const option = document.createElement("option");
+      option.value = want;
+      option.textContent = want;
+      control.appendChild(option);
+    }
+    control.value = want;
+  }
+  for (const button of main.querySelectorAll("[data-sort]")) {
+    const on = button.dataset.sort === jobsView.sort;
+    const head = button.closest("th");
+    if (head) {
+      if (on) head.setAttribute("aria-sort", jobsView.descending ? "descending" : "ascending");
+      else head.removeAttribute("aria-sort");
+    }
+  }
+  const count = document.getElementById("jobs-shown");
+  if (count) count.textContent = "Showing " + shownRows + " of " + rows.length;
+}
+
+// Replacing the page closes an open drop-down and drops keyboard focus, so
+// a poll leaves the page alone for a while after somebody opens a filter,
+// and puts focus back on the control that had it.
+const FILTER_HOLD_MS = 20000;
+let filterOpenedMs = 0;
+function filterInUse() {
+  const el = document.activeElement;
+  return !!(el && el.tagName === "SELECT" && el.dataset.jobFilter) &&
+    Date.now() - filterOpenedMs < FILTER_HOLD_MS;
+}
+function focusedControl() {
+  const el = document.activeElement;
+  if (!el || !el.dataset) return null;
+  if (el.dataset.sort) return '[data-sort="' + el.dataset.sort + '"]';
+  if (el.dataset.jobFilter) return '[data-job-filter="' + el.dataset.jobFilter + '"]';
+  return null;
+}
+
 async function refresh() {
   if (!token) {
     say("Your dashboard session expired or wasn't opened from farmd. " +
@@ -172,7 +252,13 @@ async function refresh() {
     const html = await r.text();
     // Server-rendered and escaped in Rust; no field reaches this
     // string unescaped, and tests prove a canary worker id stays text.
-    main.innerHTML = html;
+    if (!filterInUse()) {
+      const focused = focusedControl();
+      main.innerHTML = html;
+      paintJobs();
+      const again = focused && main.querySelector(focused);
+      if (again) again.focus({ preventScroll: true });
+    }
     if (typeof main.querySelectorAll === "function") {
       for (const el of main.querySelectorAll("time.local-time[data-ms]")) {
         const ms = Number(el.dataset.ms);
@@ -258,6 +344,13 @@ if (typeof main.addEventListener === "function") {
       }
       return;
     }
+    if (target.dataset.sort) {
+      const key = target.dataset.sort;
+      jobsView.descending = jobsView.sort === key ? !jobsView.descending : true;
+      jobsView.sort = key;
+      paintJobs();
+      return;
+    }
     if (target.dataset.openSettings) {
       openSettingsDialog();
       return;
@@ -281,6 +374,18 @@ if (typeof main.addEventListener === "function") {
         if (body) body.textContent = "Could not load log: " + String(e);
       }
     }
+  });
+}
+if (typeof main.addEventListener === "function") {
+  main.addEventListener("focusin", () => { filterOpenedMs = Date.now(); });
+  main.addEventListener("change", (ev) => {
+    const control = ev.target;
+    const name = control && control.dataset ? control.dataset.jobFilter : "";
+    if (!name) return;
+    jobsView.filters[name] = control.type === "checkbox"
+      ? (control.checked ? "1" : "") : control.value;
+    filterOpenedMs = 0;
+    paintJobs();
   });
 }
 const logClose = typeof document.getElementById === "function" ? document.getElementById("log-close") : null;
@@ -367,6 +472,11 @@ async function openSettingsDialog() {
           " · MemoryMax " + (slice.memory_max_gb || "unlimited")
         : "Edits publish to the worker via presence.json and apply live to farm.slice.";
     }
+    if (byId("set-when-away")) byId("set-when-away").value = pol.when_away || "full";
+    if (byId("set-when-present")) byId("set-when-present").value = pol.when_present || "light";
+    if (byId("set-bound-background")) {
+      byId("set-bound-background").checked = !!pol.bound_background_by_foreground;
+    }
     if (byId("set-away-mins")) byId("set-away-mins").value = pol.away_after_mins ?? 10;
     if (byId("set-grace-secs")) byId("set-grace-secs").value = pol.downshift_grace_secs ?? 60;
     if (pol.full) {
@@ -444,6 +554,9 @@ if (savePolBtn && typeof savePolBtn.addEventListener === "function") {
   savePolBtn.addEventListener("click", async () => {
     const byId = (id) => document.getElementById(id);
     const policy = {
+      when_away: byId("set-when-away").value,
+      when_present: byId("set-when-present").value,
+      bound_background_by_foreground: byId("set-bound-background").checked,
       away_after_mins: Number(byId("set-away-mins").value),
       downshift_grace_secs: Number(byId("set-grace-secs").value),
       full: {
@@ -470,7 +583,8 @@ if (savePolBtn && typeof savePolBtn.addEventListener === "function") {
       if (!r.ok) {
         showSettingsStatus(data.error || "Failed to apply policy", true);
       } else {
-        showSettingsStatus("Applied live farm limits (Full " + policy.full.cpus + " CPUs/" + policy.full.memory_gb + " GB; Light " + policy.light.cpus + " CPUs/" + policy.light.memory_gb + " GB).", false);
+        const share = { full: "Full", light: "Light", none: "no foreground jobs" };
+        showSettingsStatus("Applied: " + share[policy.when_away] + " when away, " + share[policy.when_present] + " when present (Full " + policy.full.cpus + " CPUs/" + policy.full.memory_gb + " GB; Light " + policy.light.cpus + " CPUs/" + policy.light.memory_gb + " GB).", false);
         await refresh();
       }
     } catch (e) {

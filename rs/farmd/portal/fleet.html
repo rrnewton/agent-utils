@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>farmd — Fleet dashboard</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --panel: #161b22;
+      --panel-alt: #1c222b;
+      --border: #30363d;
+      --grid: #262c36;
+      --text: #e6edf3;
+      --muted: #9aa4af;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --err: #f85149;
+      /* Chart series, checked together for colour-blind separation on --panel. */
+      --series-1: #338ced;
+      --series-2: #e76624;
+      --series-3: #00a888;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 1.5rem 1rem 4rem; background: var(--bg); color: var(--text); font: 0.92rem/1.5 var(--sans); }
+    main { max-width: 1180px; margin: 0 auto; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.75rem; border-bottom: 1px solid var(--border); padding-bottom: 0.9rem; margin-bottom: 1rem; }
+    h1 { margin: 0; font-size: 1.45rem; }
+    h2 { margin: 1.75rem 0 0.7rem; font-size: 1.12rem; }
+    h3 { margin: 0; font-size: 0.92rem; font-weight: 600; }
+    a { color: var(--accent); }
+    .muted, .hint { color: var(--muted); }
+    .hint { font-size: 0.84rem; margin: 0.4rem 0; }
+    .identity { color: var(--muted); font-size: 0.86rem; }
+    .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; margin: 0.75rem 0; }
+    .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+    button, select { font: inherit; color: var(--text); background: var(--panel-alt); border: 1px solid var(--border); border-radius: 6px; padding: 0.35rem 0.75rem; cursor: pointer; }
+    .segmented button { border: 0; border-radius: 0; }
+    .segmented button[aria-pressed="true"] { background: var(--accent); color: #0b0f14; font-weight: 600; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    button:focus-visible, select:focus-visible, a:focus-visible, svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button.link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 0.75rem; }
+    .tile, .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 0.8rem 1rem; min-width: 0; }
+    .tile .label { color: var(--muted); font-size: 0.82rem; }
+    .tile .value { font-size: 1.55rem; font-weight: 650; line-height: 1.3; }
+    .tile .sub { color: var(--muted); font-size: 0.8rem; }
+    .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 0.75rem; }
+    .chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; }
+    .legend { display: flex; gap: 0.9rem; font-size: 0.8rem; color: var(--muted); }
+    .legend span::before { content: ""; display: inline-block; width: 14px; height: 3px; border-radius: 2px; margin-right: 0.35rem; vertical-align: middle; background: var(--key); }
+    .plot { position: relative; margin-top: 0.4rem; }
+    svg { display: block; width: 100%; height: 170px; }
+    svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+    .tip { position: absolute; top: 0; pointer-events: none; background: var(--panel-alt); border: 1px solid var(--border); border-radius: 6px; padding: 0.35rem 0.6rem; font-size: 0.8rem; white-space: nowrap; z-index: 2; }
+    .tip b { font-weight: 650; }
+    .tip div::before { content: ""; display: inline-block; width: 10px; height: 3px; margin-right: 0.35rem; vertical-align: middle; background: var(--key, transparent); }
+    details { margin-top: 0.4rem; font-size: 0.82rem; }
+    summary { cursor: pointer; color: var(--muted); }
+    .scroll { overflow-x: auto; }
+    details .scroll { max-height: 220px; overflow-y: auto; }
+    table { border-collapse: collapse; width: 100%; font-size: 0.86rem; }
+    th, td { text-align: left; padding: 0.4rem 0.9rem 0.4rem 0; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; }
+    td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+    td.wrap { white-space: normal; min-width: 12rem; }
+    tr[aria-current="true"] { background: var(--panel-alt); }
+    .state::before { content: "●"; margin-right: 0.35rem; color: var(--muted); }
+    .state.good::before { color: var(--ok); }
+    .state.bad::before { content: "✕"; color: var(--err); }
+    .pager { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-top: 0.7rem; }
+    .error { border: 1px solid var(--err); border-radius: 8px; padding: 0.6rem 0.9rem; color: #ffb4ae; }
+    .loading { opacity: 0.55; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<!--email_off-->
+  <main>
+    <header>
+      <div>
+        <h1>Farm fleet</h1>
+        <a href="/">Add a machine</a>
+      </div>
+      <div class="identity">__USER_EMAIL__</div>
+    </header>
+    <p id="error" class="error" role="alert" hidden></p>
+
+    <section aria-labelledby="now-title">
+      <h2 id="now-title">Now</h2>
+      <div class="tiles" id="now-tiles"><p class="muted">Loading…</p></div>
+      <p class="hint" id="gpu-note"></p>
+    </section>
+
+    <section aria-labelledby="workers-title">
+      <h2 id="workers-title">Workers</h2>
+      <div class="panel">
+        <div class="scroll"><table id="workers"></table></div>
+        <div class="pager">
+          <button type="button" id="prev">Previous</button>
+          <span id="page-label" role="status"></span>
+          <button type="button" id="next">Next</button>
+          <label>Rows <select id="page-size"><option>10</option><option selected>25</option><option>50</option><option>100</option></select></label>
+        </div>
+      </div>
+    </section>
+
+    <h2>History</h2>
+    <div class="filters">
+      <div class="segmented" role="group" aria-label="Time range">
+        <button type="button" data-window="24h">Last 24 hours</button>
+        <button type="button" data-window="7d">Last 7 days</button>
+      </div>
+      <span class="hint">Covers the load charts and the job statistics below.</span>
+    </div>
+
+    <section aria-labelledby="load-title">
+      <h3 id="load-title">Load over time</h3>
+      <p class="hint" id="load-note"></p>
+      <div class="charts" id="load-charts"></div>
+    </section>
+
+    <section aria-labelledby="jobs-title">
+      <h2 id="jobs-title">Finished jobs</h2>
+      <div class="filters">
+        <label>Category <select id="category"><option value="">All categories</option></select></label>
+      </div>
+      <div id="jobs">
+        <div class="tiles" id="job-tiles"></div>
+        <p class="hint" id="cpu-note"></p>
+        <div class="charts" id="job-charts"></div>
+        <h3 style="margin-top:1rem">By category</h3>
+        <div class="panel scroll"><table id="categories"></table></div>
+        <h3 style="margin-top:1rem" id="recent-title">Recent jobs</h3>
+        <div class="panel scroll"><table id="recent"></table></div>
+      </div>
+    </section>
+  </main>
+<!--/email_off-->
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const REFRESH_MS = 60000;
+    const HOUR_MS = 3600000;
+    const GIB = 2 ** 30;
+    const start = new URLSearchParams(location.hash.slice(1));
+    const view = {
+      page: 1,
+      pageSize: 25,
+      window: start.get("window") === "7d" ? "7d" : "24h",
+      category: start.get("category") || "",
+    };
+
+    // Every name from the farm goes in as text, never as markup.
+    function el(tag, props = {}, ...children) {
+      const node = document.createElement(tag);
+      for (const [key, value] of Object.entries(props)) {
+        if (key === "class") node.className = value;
+        else if (key === "text") node.textContent = value;
+        else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+        else if (value !== null && value !== undefined) node.setAttribute(key, value);
+      }
+      node.append(...children);
+      return node;
+    }
+    function svg(tag, attrs, text) {
+      const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    const figure = (n, digits = 0) => n.toLocaleString("en-US", { maximumFractionDigits: digits });
+    const hours = (n) => figure(n, n < 10 ? 2 : n < 100 ? 1 : 0);
+    const gib = (bytes) => bytes / GIB;
+    function span(ms) {
+      if (ms === null || ms === undefined) return "—";
+      if (ms < 1000) return ms + " ms";
+      const s = Math.round(ms / 1000);
+      if (s < 60) return s + " s";
+      if (s < 3600) return Math.floor(s / 60) + " min " + (s % 60) + " s";
+      if (s < 172800) return Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min";
+      return Math.floor(s / 86400) + " days";
+    }
+    function when(ms, long) {
+      const day = { month: "short", day: "numeric" };
+      const time = { hour: "numeric", minute: "2-digit" };
+      return new Date(ms).toLocaleString([], long ? { ...day, ...time } : view.window === "7d" ? day : time);
+    }
+
+    async function get(path) {
+      const reply = await fetch(path, { cache: "no-store" });
+      let body = null;
+      try { body = await reply.json(); } catch (_) { /* a proxy's sign-in page */ }
+      if (!reply.ok || !body) {
+        throw new Error(body && body.error ? body.error
+          : "The portal answered " + reply.status + ". Reload to sign in again.");
+      }
+      return body;
+    }
+
+    function tile(label, value, sub) {
+      return el("div", { class: "tile" }, el("div", { class: "label", text: label }),
+        el("div", { class: "value", text: value }), el("div", { class: "sub", text: sub || "" }));
+    }
+
+    // columns: [title, numeric, cell(row) -> string or node]
+    function table(target, columns, rows, empty, mark) {
+      const head = el("tr", {}, ...columns.map(([title, numeric]) =>
+        el("th", { class: numeric ? "n" : null, scope: "col", text: title })));
+      const body = rows.map((row) => el("tr", { "aria-current": mark && mark(row) ? "true" : null },
+        ...columns.map(([, numeric, cell]) => {
+          const made = cell(row);
+          return el("td", { class: numeric ? "n" : null }, made instanceof Node ? made : String(made));
+        })));
+      if (!rows.length) {
+        body.push(el("tr", {}, el("td", { colspan: columns.length, class: "muted", text: empty })));
+      }
+      target.replaceChildren(el("thead", {}, head), el("tbody", {}, ...body));
+    }
+
+    // Round axis steps: 1, 2, 2.5 or 5 times a power of ten, whole for counts.
+    function axis(top, whole) {
+      const raw = Math.max(top, whole ? 1 : 0.001) / 4;
+      const power = 10 ** Math.floor(Math.log10(raw));
+      let step = [1, 2, 2.5, 5, 10].map((m) => m * power).find((s) => s >= raw * 0.999);
+      if (whole) step = Math.max(1, Math.ceil(step));
+      const ticks = [];
+      for (let v = 0; v < top + step * 0.999 || ticks.length < 2; v += step) ticks.push(v);
+      return ticks;
+    }
+
+    // One chart, one axis. `series` is [{name, color, value(row)}], `rows` have
+    // t_ms. Lines break where samples are missing; columns stack.
+    function chart({ title, rows, series, from, to, gapMs, columnMs, digits = 0, whole = false }) {
+      const W = 520, H = 170, left = 46, right = 10, top = 10, bottom = 22;
+      const values = rows.map((r) => series.map((s) => s.value(r)));
+      const highest = Math.max(0, ...values.map((v) => columnMs ? v.reduce((a, b) => a + b, 0) : Math.max(...v)));
+      const ticks = axis(highest, whole);
+      const max = ticks[ticks.length - 1];
+      const x = (t) => left + (t - from) / (to - from) * (W - left - right);
+      const y = (v) => top + (1 - v / max) * (H - top - bottom);
+      const plot = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0",
+        "aria-label": title + ". Use the left and right arrow keys to read values." });
+      for (const v of ticks) {
+        plot.append(svg("line", { x1: left, x2: W - right, y1: y(v), y2: y(v), stroke: "var(--grid)" }));
+        plot.append(svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" },
+          v >= 10000 ? figure(v / 1000, 1) + "K" : figure(v, whole ? 0 : 2)));
+      }
+      for (let i = 0; i <= 4; i += 1) {
+        const t = from + (to - from) * i / 4;
+        plot.append(svg("text", { x: x(t), y: H - 5,
+          "text-anchor": i === 0 ? "start" : i === 4 ? "end" : "middle" }, when(t)));
+      }
+      const at = (r) => x(r.t_ms + (columnMs || 0) / 2);
+      if (columnMs) {
+        const width = Math.min(24, Math.max(2, (x(from + columnMs) - x(from)) - 2));
+        rows.forEach((r, i) => {
+          let base = 0;
+          const last = values[i].findLastIndex((v) => v > 0);
+          values[i].forEach((v, k) => {
+            if (!v) return;
+            const y1 = y(base) - (base ? 2 : 0), y0 = Math.min(y(base + v), y1 - 1);
+            const r4 = k === last ? Math.min(4, width / 2, y1 - y0) : 0;
+            const x0 = at(r) - width / 2, x1 = x0 + width;
+            plot.append(svg("path", { fill: series[k].color,
+              d: `M${x0},${y1}V${y0 + r4}Q${x0},${y0} ${x0 + r4},${y0}H${x1 - r4}Q${x1},${y0} ${x1},${y0 + r4}V${y1}Z` }));
+            base += v;
+          });
+        });
+      } else {
+        series.forEach((s, k) => {
+          const runs = [];
+          rows.forEach((r, i) => {
+            if (!i || r.t_ms - rows[i - 1].t_ms > gapMs) runs.push([]);
+            runs[runs.length - 1].push([x(r.t_ms), y(values[i][k])]);
+          });
+          for (const run of runs) {
+            const line = run.map((p) => p.map((n) => n.toFixed(1)).join(",")).join("L");
+            if (s.area && run.length > 1) {
+              plot.append(svg("path", { fill: s.color, "fill-opacity": "0.1",
+                d: `M${run[0][0]},${y(0)}L${line}L${run[run.length - 1][0]},${y(0)}Z` }));
+            }
+            // A lone sample has no line, so it shows as a dot.
+            plot.append(run.length > 1
+              ? svg("path", { d: "M" + line, fill: "none", stroke: s.color, "stroke-width": 2,
+                "stroke-linejoin": "round", "stroke-linecap": "round" })
+              : svg("circle", { cx: run[0][0], cy: run[0][1], r: 4, fill: s.color }));
+          }
+        });
+      }
+
+      const cross = svg("line", { y1: top, y2: H - bottom, stroke: "var(--muted)", visibility: "hidden" });
+      plot.append(cross);
+      const tip = el("div", { class: "tip", role: "status", hidden: "" });
+      const box = el("div", { class: "plot" }, plot, tip);
+      let current = -1;
+      const show = (i) => {
+        if (i < 0 || i >= rows.length) return;
+        current = i;
+        const px = at(rows[i]);
+        cross.setAttribute("x1", px);
+        cross.setAttribute("x2", px);
+        cross.setAttribute("visibility", "visible");
+        tip.replaceChildren(el("span", { class: "muted", text: when(rows[i].t_ms, true) }),
+          ...series.map((s, k) => el("div", { style: "--key:" + s.color },
+            el("b", { text: figure(values[i][k], digits) }), " " + s.name)));
+        tip.hidden = false;
+        const share = px / W * box.clientWidth;
+        const width = tip.offsetWidth;
+        tip.style.left = Math.max(0, share + 12 + width > box.clientWidth ? share - 12 - width : share + 12) + "px";
+      };
+      const hide = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
+      plot.addEventListener("pointermove", (ev) => {
+        if (!rows.length) return;
+        const area = plot.getBoundingClientRect();
+        const px = (ev.clientX - area.left) / area.width * W;
+        let best = 0;
+        rows.forEach((r, i) => { if (Math.abs(at(r) - px) < Math.abs(at(rows[best]) - px)) best = i; });
+        show(best);
+      });
+      plot.addEventListener("pointerleave", hide);
+      plot.addEventListener("focus", () => show(rows.length - 1));
+      plot.addEventListener("blur", hide);
+      plot.addEventListener("keydown", (ev) => {
+        const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+        if (step) { ev.preventDefault(); show(current + step); }
+      });
+
+      const numbers = el("table");
+      const details = el("details", {}, el("summary", { text: "Show as table" }),
+        el("div", { class: "scroll" }, numbers));
+      details.addEventListener("toggle", () => table(numbers,
+        [["Time", false, (i) => when(rows[i].t_ms, true)],
+          ...series.map((s, k) => [s.name, true, (i) => figure(values[i][k], digits)])],
+        rows.map((_, i) => i).reverse(), "No samples."));
+      return el("div", { class: "panel" },
+        el("div", { class: "chart-head" }, el("h3", { text: title }),
+          el("div", { class: "legend" }, ...series.map((s) =>
+            el("span", { style: "--key:" + s.color, text: s.name })))),
+        box, details);
+    }
+
+    const BLUE = "var(--series-1)", ORANGE = "var(--series-2)", AQUA = "var(--series-3)";
+
+    async function loadWorkers() {
+      const data = await get(`/api/fleet/workers?page=${view.page}&page_size=${view.pageSize}`);
+      const l = data.load;
+      view.page = data.page;
+      const offline = data.total - l.workers_online;
+      const missing = l.gpu_workers - l.gpu_workers_with_tflops;
+      $("now-tiles").replaceChildren(
+        tile("Workers working", figure(l.workers_working), `of ${figure(l.workers_online)} online`),
+        tile("Workers idle", figure(l.workers_idle), offline ? `${figure(offline)} more offline` : "none offline"),
+        tile("CPU cores", figure(l.cpu_millicores / 1000), `${figure(l.cpu_allocated_millicores / 1000, 1)} in use by jobs`),
+        tile("RAM", figure(gib(l.memory_bytes)) + " GB", `${figure(gib(l.memory_allocated_bytes), 1)} GB reserved by jobs`),
+        tile("GPU compute", l.gpu_workers_with_tflops ? figure(l.gpu_tflops) + " TFLOPS" : "—",
+          l.gpu_workers_with_tflops ? `${figure(l.gpu_tflops_allocated)} TFLOPS running GPU jobs`
+            : l.gpu_workers ? "not declared by any worker" : "no GPU workers online"),
+        tile("Jobs running", figure(l.jobs_running), `${figure(l.jobs_queued)} queued`));
+      $("gpu-note").textContent = missing > 0
+        ? `GPU compute covers ${l.gpu_workers_with_tflops} of ${l.gpu_workers} online GPU workers: the others don't declare gpu_tflops in their worker config.`
+        : "";
+      table($("workers"), [
+        ["Worker", false, (w) => el("code", { text: w.id })],
+        ["Status", false, (w) => el("span", {
+          class: "state" + (w.online ? " good" : ""),
+          text: w.online ? "Online" : `Offline, seen ${span(data.now_ms - w.last_seen_ms)} ago` })],
+        ["Activity", false, (w) => !w.online ? "—" : w.working ? `Working (${w.jobs_running})` : w.paused ? "Paused" : "Idle"],
+        ["CPU cores", true, (w) => figure(w.cpu_millicores / 1000, 1)],
+        ["RAM", true, (w) => figure(gib(w.memory_bytes), 1) + " GB"],
+        ["GPU memory", true, (w) => w.gpu_memory_bytes ? figure(gib(w.gpu_memory_bytes), 1) + " GB" : "—"],
+        ["GPU TFLOPS", true, (w) => w.gpu_tflops ? figure(w.gpu_tflops) : "—"],
+        ["Profiles", false, (w) => w.profiles.join(", ") || "—"],
+        ["Labels", false, (w) => w.labels.join(", ") || "—"],
+      ], data.workers, "No workers registered yet.");
+      const first = (data.page - 1) * data.page_size;
+      $("page-label").textContent = data.total
+        ? `${first + 1}–${first + data.workers.length} of ${data.total} · page ${data.page} of ${data.pages}` : "";
+      $("prev").disabled = data.page <= 1;
+      $("next").disabled = data.page >= data.pages;
+    }
+
+    async function loadHistory() {
+      const data = await get("/api/fleet/load?window=" + view.window);
+      const rows = data.samples;
+      const common = { rows, to: data.now_ms, from: data.now_ms - data.window_hours * HOUR_MS,
+        gapMs: data.sample_secs * 3500 };
+      $("load-note").textContent = rows.length
+        ? `One sample every ${data.sample_secs / 60} minutes; a break in a line means the server wasn't recording.`
+        : "No samples yet. The server records one every few minutes from version 0.65.0 on.";
+      const pair = (title, used, total, scale, more) => ({ title, ...more, series: [
+        { name: "In use", color: BLUE, area: true, value: (r) => r[used] / scale },
+        { name: "Total online", color: ORANGE, value: (r) => r[total] / scale }] });
+      const charts = [
+        { title: "Workers", whole: true, series: [
+          { name: "Working", color: BLUE, area: true, value: (r) => r.workers_working },
+          { name: "Online", color: ORANGE, value: (r) => r.workers_online }] },
+        pair("CPU cores", "cpu_allocated_millicores", "cpu_millicores", 1000, { digits: 1 }),
+        pair("RAM (GB)", "memory_allocated_bytes", "memory_bytes", GIB, { digits: 1 }),
+        { title: "Jobs", whole: true, series: [
+          { name: "Running", color: BLUE, area: true, value: (r) => r.jobs_running },
+          { name: "Queued", color: AQUA, value: (r) => r.jobs_queued }] },
+      ];
+      if (rows.some((r) => r.gpu_workers_with_tflops)) {
+        charts.splice(3, 0, pair("GPU compute (TFLOPS, declared)", "gpu_tflops_allocated", "gpu_tflops", 1, {}));
+      }
+      $("load-charts").replaceChildren(...(rows.length ? charts.map((c) => chart({ ...common, ...c })) : []));
+    }
+
+    const STATE_WORDS = { succeeded: "Succeeded", failed: "Failed", cancelled: "Cancelled",
+      could_not_run: "Could not run", aborted: "Aborted" };
+
+    async function loadJobs() {
+      const wanted = view.category;
+      const data = await get(`/api/fleet/jobs?window=${view.window}` +
+        (wanted ? "&category=" + encodeURIComponent(wanted) : ""));
+      if (wanted !== view.category) return; // a newer choice is on its way
+      const o = data.overall;
+      const share = o.total ? figure(o.succeeded / o.total * 100, 1) + "% of finished jobs" : "";
+      $("job-tiles").replaceChildren(
+        tile("Finished", figure(o.total), wanted || "all categories"),
+        tile("Succeeded", figure(o.succeeded), share),
+        tile("Failed", figure(o.failed), `${figure(o.could_not_run)} more could not run`),
+        tile("Cancelled", figure(o.cancelled + o.aborted), ""),
+        tile("CPU-hours", hours(o.cpu_hours), "cores reserved × run time"),
+        tile("GPU-hours", hours(o.gpu_hours), "run time of GPU jobs"),
+        tile("Median run time", span(o.run_ms.median), `95% within ${span(o.run_ms.p95)}`));
+      $("cpu-note").textContent = o.jobs_with_measured_cpu
+        ? `CPU time actually used: ${hours(o.cpu_hours_used)} hours, measured on ${figure(o.jobs_with_measured_cpu)} of ${figure(o.total)} jobs.` : "";
+      const common = { rows: data.timeline, from: data.timeline[0].t_ms, to: data.now_ms, columnMs: data.timeline_step_ms };
+      const every = data.timeline_step_ms === HOUR_MS ? "hour" : "6 hours";
+      $("job-charts").replaceChildren(
+        chart({ ...common, title: `Jobs finished per ${every}`, whole: true, series: [
+          { name: "Succeeded", color: BLUE, value: (r) => r.succeeded },
+          { name: "Did not succeed", color: ORANGE, value: (r) => r.finished - r.succeeded }] }),
+        chart({ ...common, title: `CPU-hours finished per ${every}`, digits: 2, series: [
+          { name: "CPU-hours", color: BLUE, value: (r) => r.cpu_hours }] }));
+      const names = data.categories.map((c) => c.category);
+      if (wanted && !names.includes(wanted)) names.push(wanted);
+      $("category").replaceChildren(el("option", { value: "", text: "All categories" }),
+        ...names.map((name) => el("option", { value: name, text: name })));
+      $("category").value = wanted;
+      table($("categories"), [
+        ["Category", false, (c) => el("button", { type: "button", class: "link", text: c.category,
+          onclick: () => choose({ category: c.category === view.category ? "" : c.category }) })],
+        ["Running", true, (c) => figure(c.running)],
+        ["Queued", true, (c) => figure(c.queued)],
+        ["Finished", true, (c) => figure(c.total)],
+        ["Succeeded", true, (c) => figure(c.succeeded)],
+        ["Failed", true, (c) => figure(c.failed)],
+        ["Could not run", true, (c) => figure(c.could_not_run)],
+        ["Cancelled", true, (c) => figure(c.cancelled + c.aborted)],
+        ["CPU-hours", true, (c) => hours(c.cpu_hours)],
+        ["GPU-hours", true, (c) => hours(c.gpu_hours)],
+        ["Median run", true, (c) => span(c.run_ms.median)],
+        ["Longest run", true, (c) => span(c.run_ms.max)],
+      ], data.categories, "No jobs in this period.", (c) => c.category === view.category);
+      $("recent-title").textContent = wanted ? `Recent jobs in ${wanted}` : "Recent jobs";
+      table($("recent"), [
+        ["Job", false, (j) => el("span", { title: j.id, text: j.label })],
+        ["Result", false, (j) => el("span", {
+          class: "state" + (j.state === "succeeded" ? " good" : j.state === "failed" || j.state === "could_not_run" ? " bad" : ""),
+          text: STATE_WORDS[j.state] || j.state })],
+        ["Category", false, (j) => j.category || "uncategorized"],
+        ["Profile", false, (j) => j.profile],
+        ["Worker", false, (j) => j.worker || "—"],
+        ["Finished", false, (j) => when(j.finished_ms, true)],
+        ["Run time", true, (j) => span(j.run_ms)],
+        ["Cores", true, (j) => figure(j.cpu_millicores / 1000, 1)],
+        ["GPU", false, (j) => j.gpu ? "yes" : "no"],
+      ], data.recent, "No jobs finished in this period.");
+    }
+
+    const problems = new Map();
+    // Old figures stay on the page, dimmed, until the new ones arrive.
+    async function run(name, areas, load) {
+      areas.forEach((id) => $(id).classList.add("loading"));
+      try {
+        await load();
+        problems.delete(name);
+      } catch (e) {
+        problems.set(name, e.message);
+      }
+      areas.forEach((id) => $(id).classList.remove("loading"));
+      $("error").textContent = [...new Set(problems.values())].join(" ") +
+        (problems.size ? " Figures below may be out of date." : "");
+      $("error").hidden = !problems.size;
+    }
+    const workers = () => run("workers", ["now-tiles", "workers"], loadWorkers);
+    const history = () => run("load", ["load-charts"], loadHistory);
+    const jobs = () => run("jobs", ["jobs"], loadJobs);
+
+    function choose(change) {
+      const windowChanged = "window" in change && change.window !== view.window;
+      Object.assign(view, change);
+      const hash = new URLSearchParams({ window: view.window });
+      if (view.category) hash.set("category", view.category);
+      window.history.replaceState(null, "", "#" + hash);
+      for (const b of document.querySelectorAll("[data-window]")) {
+        b.setAttribute("aria-pressed", String(b.dataset.window === view.window));
+      }
+      if (windowChanged) history();
+      jobs();
+    }
+
+    for (const b of document.querySelectorAll("[data-window]")) {
+      b.addEventListener("click", () => choose({ window: b.dataset.window }));
+    }
+    $("category").addEventListener("change", (ev) => choose({ category: ev.target.value }));
+    $("prev").addEventListener("click", () => { view.page -= 1; workers(); });
+    $("next").addEventListener("click", () => { view.page += 1; workers(); });
+    $("page-size").addEventListener("change", (ev) => {
+      view.pageSize = Number(ev.target.value);
+      view.page = 1;
+      workers();
+    });
+    workers();
+    history();
+    choose({});
+    // Skipped while somebody reads a chart or a table, so it isn't replaced
+    // under them.
+    setInterval(() => {
+      if (document.hidden) return;
+      workers();
+      if (!document.querySelector(".plot:hover, .plot :focus, details[open], select:focus")) {
+        history();
+        jobs();
+      }
+    }, REFRESH_MS);
+  </script>
+</body>
+</html>

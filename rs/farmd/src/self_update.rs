@@ -333,8 +333,57 @@ pub fn load_release_signing_key(key_path: &Path) -> Result<ed25519_dalek::Signin
     Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
 }
 
+/// Existing `releases.json` entries, so that signing one platform leaves the
+/// others at their own version. An unreadable manifest is an error: writing a
+/// fresh one over it would silently withdraw every other platform.
+#[cfg(not(windows))]
+fn existing_release_entries(
+    dir: &Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let path = dir.join("releases.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("bad-release-manifest {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(e) => Err(format!("bad-release-manifest {}: {e}", path.display())),
+    }
+}
+
+/// Whether `entry` already carries this key's signature for exactly this
+/// binary, whatever version it was signed as.
+#[cfg(not(windows))]
+fn entry_signed_for(
+    entry: &serde_json::Value,
+    platform: &str,
+    file: &str,
+    sha256: &str,
+    size: u64,
+    key: &VerifyingKey,
+) -> bool {
+    let text = |k: &str| entry[k].as_str().unwrap_or_default();
+    let Some(sig) = unhex::<64>(text("signature").trim()) else {
+        return false;
+    };
+    let message = signing_message_for_entry(
+        platform,
+        text("version"),
+        sha256,
+        size,
+        entry["expires_ms"].as_u64(),
+    );
+    text("file") == file
+        && text("sha256") == sha256
+        && key
+            .verify_strict(&message, &Signature::from_bytes(&sig))
+            .is_ok()
+}
+
 /// Sign release binaries in `dir` offline using `key_path` and atomically write
 /// `dir/releases.json` with `file`, `version`, `sha256`, and `signature`.
+///
+/// Platforms release on their own cadence. Entries this call doesn't sign stay
+/// as they are, and without `platform_files` a binary that already carries a
+/// valid signature keeps its signed version instead of taking `version`.
 #[cfg(not(windows))]
 pub fn sign_releases_dir(
     key_path: &Path,
@@ -350,7 +399,8 @@ pub fn sign_releases_dir(
     }
     let sk = load_release_signing_key(key_path)?;
     let pub_hex = hex(sk.verifying_key().as_bytes());
-    let targets: Vec<(String, String)> = if platform_files.is_empty() {
+    let scanned = platform_files.is_empty();
+    let targets: Vec<(String, String)> = if scanned {
         [("linux-x86_64", "farmd"), ("windows-x86_64", "farmd.exe")]
             .into_iter()
             .filter(|(_, f)| dir.join(f).is_file())
@@ -365,7 +415,8 @@ pub fn sign_releases_dir(
             dir.display()
         ));
     }
-    let mut manifest_map = serde_json::Map::new();
+    let mut manifest_map = existing_release_entries(dir)?;
+    let mut signed: Vec<String> = Vec::new();
     for (platform, file_name) in targets {
         if platform.is_empty() || platform.len() > 64 || platform.contains('/') {
             return Err(format!("bad-platform: {platform:?}"));
@@ -398,6 +449,14 @@ pub fn sign_releases_dir(
             ));
         }
         let sha256 = hex(&h.finalize());
+        if scanned
+            && manifest_map.get(&platform).is_some_and(|entry| {
+                entry_signed_for(entry, &platform, base, &sha256, size, &sk.verifying_key())
+            })
+        {
+            continue;
+        }
+        signed.push(platform.clone());
         let msg = signing_message(&platform, version, &sha256, size);
         let sig = hex(&sk.sign(&msg).to_bytes());
         manifest_map.insert(
@@ -409,6 +468,13 @@ pub fn sign_releases_dir(
                 "signature": sig,
             }),
         );
+    }
+    if signed.is_empty() {
+        return Err(format!(
+            "nothing-to-sign: every release binary in {} is unchanged and already signed; \
+             name one with --platform-file to sign it again",
+            dir.display()
+        ));
     }
     let out_path = dir.join("releases.json");
     let tmp_path = dir.join(format!(".releases.json.tmp.{}", std::process::id()));
@@ -429,6 +495,7 @@ pub fn sign_releases_dir(
         "manifest": out_path.display().to_string(),
         "public_key": pub_hex,
         "version": version,
+        "signed": signed,
         "releases": manifest_map,
     }))
 }
@@ -444,9 +511,55 @@ pub fn prev_binary_path(exe: &Path) -> PathBuf {
     exe.with_file_name(name)
 }
 
-/// Remove a leftover `.prev` binary after a prior self-update completed.
+/// Unused name for a replaced binary that may still be running. Windows
+/// refuses to delete one, and allows it to be renamed.
+pub(crate) fn retired_binary_path(exe: &Path) -> PathBuf {
+    let mut name = retired_prefix(exe);
+    name.push_str(&format!("{}-{}", now_ms(), std::process::id()));
+    exe.with_file_name(name)
+}
+
+fn retired_prefix(exe: &Path) -> String {
+    let name = exe
+        .file_name()
+        .map_or_else(|| "farmd".into(), |n| n.to_string_lossy().into_owned());
+    format!(".{name}.retired-")
+}
+
+/// Binaries that a tray in another session was still running when they were
+/// replaced.
+pub(crate) fn retired_binaries(exe: &Path) -> Vec<PathBuf> {
+    let prefix = retired_prefix(exe);
+    let Some(Ok(entries)) = exe.parent().map(std::fs::read_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Remove leftover `.prev` and retired binaries after a prior self-update
+/// completed. A pending trial keeps them, because its rollback needs `.prev`.
 pub fn cleanup_prev_binary(exe: &Path) {
+    if crate::update_trial::is_pending(exe) {
+        return;
+    }
     let _ = std::fs::remove_file(prev_binary_path(exe));
+    for old in retired_binaries(exe) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+/// What happens to the replaced binary after a successful swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapMode {
+    /// The pre-swap probe is the whole proof, so `.prev` goes at once.
+    Immediate,
+    /// Keep `.prev` and open a trial that the restarted service must confirm
+    /// (see [`crate::update_trial`]).
+    Trial,
 }
 
 struct UpdateLock {
@@ -506,6 +619,7 @@ pub fn apply_verified_binary<F>(
     new_bytes: &[u8],
     from_version: &str,
     to_version: &str,
+    mode: SwapMode,
     health_probe: F,
 ) -> Result<UpdateRecord, String>
 where
@@ -555,26 +669,58 @@ where
         return Err(format!("update-rollback: {probe_err}"));
     }
 
+    // A stale backup may still be running in another session, which Windows
+    // refuses to delete. Moving it aside keeps the backup name free.
+    let prev = prev_binary_path(target_exe);
+    if std::fs::remove_file(&prev).is_err() && prev.exists() {
+        if let Err(e) = std::fs::rename(&prev, retired_binary_path(target_exe)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("update-backup {}: {e}", prev.display()));
+        }
+    }
+    if mode == SwapMode::Trial {
+        let opened =
+            crate::update_trial::open(target_exe, from_version, to_version, &sha256_hex(new_bytes));
+        if let Err(e) = opened {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    let undo_trial = || {
+        if mode == SwapMode::Trial {
+            crate::update_trial::abandon(target_exe);
+        }
+    };
+
     #[cfg(not(windows))]
     {
+        // A trial needs the old binary afterwards, so link it before the
+        // rename drops the last name for that inode.
+        if mode == SwapMode::Trial {
+            if let Err(e) = std::fs::hard_link(target_exe, &prev) {
+                let _ = std::fs::remove_file(&tmp);
+                undo_trial();
+                return Err(format!("update-backup {}: {e}", prev.display()));
+            }
+        }
         // Single atomic rename on Unix replaces the running inode cleanly with
         // zero window where target_exe is absent.
         if let Err(e) = std::fs::rename(&tmp, target_exe) {
             let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(&prev);
+            undo_trial();
             return Err(format!("update-swap {}: {e}", target_exe.display()));
         }
-        let _ = std::fs::remove_file(prev_binary_path(target_exe));
     }
     #[cfg(windows)]
     {
         // On Windows a running .exe cannot be overwritten directly, so move
         // target_exe -> .prev and then rename the already-probed tmp -> target_exe.
-        let prev = prev_binary_path(target_exe);
-        let _ = std::fs::remove_file(&prev);
         let had_prev = target_exe.exists();
         if had_prev {
             if let Err(e) = std::fs::rename(target_exe, &prev) {
                 let _ = std::fs::remove_file(&tmp);
+                undo_trial();
                 return Err(format!("update-backup {}: {e}", prev.display()));
             }
         }
@@ -583,8 +729,11 @@ where
             if had_prev {
                 let _ = std::fs::rename(&prev, target_exe);
             }
+            undo_trial();
             return Err(format!("update-swap {}: {e}", target_exe.display()));
         }
+    }
+    if mode == SwapMode::Immediate {
         let _ = std::fs::remove_file(&prev);
     }
 
@@ -813,6 +962,36 @@ pub fn check_and_apply(
     current_version: &str,
     timeout: Duration,
 ) -> Result<Option<UpdateRecord>, String> {
+    check_and_apply_with(
+        addr,
+        server_key,
+        release_keys,
+        token,
+        token_file,
+        target_exe,
+        record_dir,
+        current_version,
+        timeout,
+        SwapMode::Immediate,
+    )
+}
+
+/// [`check_and_apply`] with a choice of what happens to the old binary. A
+/// caller that passes [`SwapMode::Trial`] must run [`crate::update_trial`]'s
+/// startup check in the process its supervisor restarts.
+#[allow(clippy::too_many_arguments)]
+pub fn check_and_apply_with(
+    addr: &str,
+    server_key: &str,
+    release_keys: &[String],
+    token: &str,
+    token_file: &Path,
+    target_exe: &Path,
+    record_dir: &Path,
+    current_version: &str,
+    timeout: Duration,
+    mode: SwapMode,
+) -> Result<Option<UpdateRecord>, String> {
     if release_keys.is_empty() {
         return Err(
             "no-release-key: auto-update refused because no offline release-signing key is pinned"
@@ -824,7 +1003,9 @@ pub fn check_and_apply(
     let Some(entry) = manifest.releases.iter().find(|r| r.platform == platform) else {
         return Ok(None);
     };
-    if !is_newer(&entry.version, current_version) {
+    if !is_newer(&entry.version, current_version)
+        || crate::update_trial::is_refused(target_exe, &entry.version, entry.sha256.trim())
+    {
         return Ok(None);
     }
     let dl_timeout = timeout.max(Duration::from_secs(60));
@@ -835,6 +1016,7 @@ pub fn check_and_apply(
         &bytes,
         current_version,
         &entry.version,
+        mode,
         |new_exe| default_health_probe(new_exe, &entry.version, addr, server_key, token_file),
     )?;
     save_update_record(record_dir, &rec);
@@ -960,17 +1142,30 @@ mod tests {
         std::fs::write(&exe, b"old-binary").unwrap();
 
         // Failed probe -> rolls back cleanly to old-binary
-        let err = apply_verified_binary(&exe, b"bad-new-binary", "0.44.6", "0.45.0", |_| {
-            Err("probe failed".into())
-        })
+        let err = apply_verified_binary(
+            &exe,
+            b"bad-new-binary",
+            "0.44.6",
+            "0.45.0",
+            SwapMode::Trial,
+            |_| Err("probe failed".into()),
+        )
         .unwrap_err();
         assert!(err.contains("update-rollback:"), "{err}");
         assert_eq!(std::fs::read(&exe).unwrap(), b"old-binary");
         assert!(!prev_binary_path(&exe).exists());
+        assert!(!crate::update_trial::is_pending(&exe));
 
         // Passing probe -> swaps cleanly and removes .prev
-        let rec = apply_verified_binary(&exe, b"good-new-binary", "0.44.6", "0.45.0", |_| Ok(()))
-            .unwrap();
+        let rec = apply_verified_binary(
+            &exe,
+            b"good-new-binary",
+            "0.44.6",
+            "0.45.0",
+            SwapMode::Immediate,
+            |_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(rec.from_version, "0.44.6");
         assert_eq!(rec.to_version, "0.45.0");
         assert_eq!(std::fs::read(&exe).unwrap(), b"good-new-binary");
@@ -979,6 +1174,70 @@ mod tests {
         save_update_record(&dir, &rec);
         let loaded = load_recent_update_record(&dir, rec.updated_ms + 1000).unwrap();
         assert_eq!(loaded.to_version, "0.45.0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn platforms_keep_their_own_versions_across_signings() {
+        let dir = std::env::temp_dir().join(format!("farmd-cadence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("release.key");
+        let public = generate_release_key(&key).unwrap();
+        let releases = dir.join("releases");
+        std::fs::create_dir_all(&releases).unwrap();
+        let versions = |report: &serde_json::Value| {
+            let of = |p: &str| {
+                report["releases"][p]["version"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            };
+            (of("linux-x86_64"), of("windows-x86_64"))
+        };
+
+        std::fs::write(releases.join("farmd"), b"linux one").unwrap();
+        std::fs::write(releases.join("farmd.exe"), b"windows one").unwrap();
+        let first = sign_releases_dir(&key, &releases, "0.65.0", &[]).unwrap();
+        assert_eq!(versions(&first), ("0.65.0".into(), "0.65.0".into()));
+
+        // Only the Windows client changes, so only it moves.
+        std::fs::write(releases.join("farmd.exe"), b"windows two").unwrap();
+        let second = sign_releases_dir(&key, &releases, "0.65.1", &[]).unwrap();
+        assert_eq!(versions(&second), ("0.65.0".into(), "0.65.1".into()));
+        assert_eq!(second["signed"], serde_json::json!(["windows-x86_64"]));
+        for (platform, body) in [
+            ("linux-x86_64", &b"linux one"[..]),
+            ("windows-x86_64", &b"windows two"[..]),
+        ] {
+            let raw = &second["releases"][platform];
+            let entry = ReleaseEntry {
+                platform: platform.into(),
+                version: raw["version"].as_str().unwrap().into(),
+                sha256: raw["sha256"].as_str().unwrap().into(),
+                size: body.len() as u64,
+                signature: raw["signature"].as_str().unwrap().into(),
+                expires_ms: None,
+            };
+            verify_release(&entry, body, std::slice::from_ref(&public)).unwrap();
+        }
+        // Each side compares with its own entry: a Linux box on 0.65.0
+        // has nothing to do, and neither side ever goes back.
+        assert!(!is_newer("0.65.0", "0.65.0"));
+        assert!(is_newer("0.65.1", "0.65.0"));
+        assert!(!is_newer("0.65.0", "0.65.1"));
+
+        assert!(sign_releases_dir(&key, &releases, "0.66.0", &[])
+            .unwrap_err()
+            .starts_with("nothing-to-sign"));
+        // A damaged manifest is an error, not a fresh start that would
+        // withdraw the other platform.
+        std::fs::write(releases.join("releases.json"), b"{").unwrap();
+        std::fs::write(releases.join("farmd"), b"linux two").unwrap();
+        assert!(sign_releases_dir(&key, &releases, "0.66.0", &[])
+            .unwrap_err()
+            .starts_with("bad-release-manifest"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1394,6 +1394,139 @@ fn cli_json_doctor_and_wait_print_one_document_then_fail() {
 }
 
 #[test]
+fn categories_and_load_reach_the_operators_fleet_view_only() {
+    let mut f = Farm::new("fleet", &[]);
+    let nice = f.script("nice.sh", "nice > \"$2/out.txt\"");
+    f.worker("w1", 1, vec![("check", argv(&nice, "w1"))]);
+    f.wait_workers(1);
+    let tagged = |key: &str, category: &str| {
+        let mut s = spec(key, "check");
+        s["category"] = json!(category);
+        s
+    };
+    for bad in ["", "two words", "a/b", &"x".repeat(65)] {
+        let e = f.call("me", "submit", tagged("bad", bad), &[]).unwrap_err();
+        assert!(e.contains("category"), "{e}");
+    }
+    let mut ids = vec![];
+    for body in [
+        tagged("k1", "self-play"),
+        tagged("k2", "ci"),
+        spec("k3", "check"),
+    ] {
+        ids.push(
+            f.submit(body, &[])["job"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    for id in &ids {
+        f.wait_state(id, &["succeeded"]);
+    }
+    assert_eq!(f.status(&ids[0])["job"]["spec"]["category"], "self-play");
+
+    // Foreground work starts a little nicer than the worker itself, unless
+    // the worker is already nicer than that.
+    let out = f.dir.join("collected");
+    let collected = f.cli(&[
+        "collect",
+        "--job",
+        &ids[0],
+        "--out",
+        out.to_str().unwrap(),
+        "--server",
+        &f.addr,
+        "--server-key",
+        &f.key,
+        "--token-file",
+        f.dir.join("me.token").to_str().unwrap(),
+    ]);
+    assert!(collected.status.success(), "{collected:?}");
+    let ours = Command::new("nice").output().unwrap();
+    let ours: i32 = String::from_utf8_lossy(&ours.stdout)
+        .trim()
+        .parse()
+        .unwrap();
+    let ran: i32 = std::fs::read_to_string(out.join("out.txt"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(ran, ours.max(5));
+
+    // Admins only, over the wire.
+    let body =
+        |view: &str, category: Value| json!({"view": view, "hours": 24, "category": category});
+    for who in ["me", "w1"] {
+        let e = f
+            .call(who, "fleet", body("now", Value::Null), &[])
+            .unwrap_err();
+        assert!(e.starts_with("wrong-role"), "{e}");
+    }
+    assert!(f
+        .call(
+            "root",
+            "fleet",
+            json!({"view": "now", "hours": 5, "category": null}),
+            &[]
+        )
+        .is_err());
+    let now = f
+        .call("root", "fleet", body("now", Value::Null), &[])
+        .unwrap()
+        .0;
+    assert!(
+        now["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["id"] == "w1"),
+        "{now}"
+    );
+
+    let jobs = f
+        .call("root", "fleet", body("jobs", Value::Null), &[])
+        .unwrap()
+        .0;
+    assert_eq!(
+        jobs["overall"]["succeeded"], jobs["overall"]["total"],
+        "{jobs}"
+    );
+    assert!(jobs["overall"]["total"].as_u64().unwrap() >= 3);
+    let names: Vec<&str> = jobs["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["category"].as_str().unwrap())
+        .collect();
+    for name in ["self-play", "ci", "uncategorized"] {
+        assert!(names.contains(&name), "{names:?}");
+    }
+
+    // The operator's command reads the same thing on the server itself.
+    let state = f.dir.join("state");
+    let local = |args: &[&str]| {
+        let mut all = vec!["fleet"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--state", state.to_str().unwrap()]);
+        let out = f.cli(&all);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let one = local(&["jobs", "--window", "24h", "--category", "ci"]);
+    assert_eq!(one["overall"]["total"], 1, "{one}");
+    let recent = one["recent"].as_array().unwrap();
+    assert_eq!((recent.len(), &recent[0]["id"]), (1, &json!(ids[1])));
+    // The server records its first sample as it starts.
+    let load = wait_until("a load sample", || {
+        let load = local(&["load", "--window", "7d"]);
+        (!load["samples"].as_array()?.is_empty()).then_some(load)
+    });
+    assert!(load["samples"][0]["workers_online"].is_u64(), "{load}");
+}
+
+#[test]
 fn bound_desktop_sees_only_its_workers_job_metadata() {
     let mut f = Farm::new("worker-view", &[]);
     let state = f.dir.join("state");
@@ -1412,18 +1545,30 @@ fn bound_desktop_sees_only_its_workers_job_metadata() {
         "desktop".into(),
         String::from_utf8(client.stdout).unwrap().trim().into(),
     );
-    let local = f.submit(spec("local-batch", "check"), &[])["job"]["id"].clone();
+    let mut tagged = spec("local-batch", "check");
+    tagged["category"] = json!("self-play");
+    let local = f.submit(tagged, &[])["job"]["id"].clone();
     let remote = f.submit(spec("remote-batch", "check"), &[])["job"]["id"].clone();
-    assert_eq!(
-        f.call("w1", "claim", raw_ad(), &[]).unwrap().0["job"]["id"],
-        local
-    );
+    // The worker gets the job without its category: one that predates the
+    // field would refuse the whole claim.
+    let claim = f.call("w1", "claim", raw_ad(), &[]).unwrap().0;
+    assert_eq!(claim["job"]["id"], local);
+    assert!(!claim.to_string().contains("self-play"), "{claim}");
     assert_eq!(
         f.call("w2", "claim", raw_ad(), &[]).unwrap().0["job"]["id"],
         remote
     );
     let view = || f.call("desktop", "worker-jobs", json!({}), &[]).unwrap().0;
     assert!(view()["jobs"].as_array().unwrap().is_empty());
+    // Health names no machine to a client that isn't bound to one, and
+    // an operator still sees them all.
+    let health = |who: &str| f.call(who, "health", json!({}), &[]).unwrap().0;
+    assert_eq!(health("desktop")["workers"]["total"], 0);
+    assert_eq!(health("desktop")["jobs"]["by_state"]["running"], 0);
+    assert_eq!(health("root")["workers"]["total"], 2);
+    let own = health("w2");
+    assert_eq!(own["workers"]["total"], 1);
+    assert!(!own.to_string().contains("w1"), "{own}");
     let queue = || f.call("desktop", "queue", json!({}), &[]).unwrap().0;
     assert!(queue()["jobs"].as_array().unwrap().is_empty());
     let bound = f.cli(&[
@@ -1437,9 +1582,11 @@ fn bound_desktop_sees_only_its_workers_job_metadata() {
         "w1",
     ]);
     assert!(bound.status.success());
-    let health = f.call("desktop", "health", json!({}), &[]).unwrap().0;
-    assert_eq!(health["workers"]["allocated_fresh_cpu_millicores"], 2000);
-    assert_eq!(health["jobs"]["by_state"]["running"], 0);
+    let bound = health("desktop");
+    assert_eq!(bound["workers"]["total"], 1);
+    assert_eq!(bound["workers"]["allocated_fresh_cpu_millicores"], 1000);
+    assert_eq!(bound["jobs"]["by_state"]["running"], 1);
+    assert!(!bound.to_string().contains("w2"), "{bound}");
     let visible = view();
     assert_eq!(visible["worker_id"], "w1");
     let rows = visible["jobs"].as_array().unwrap();
@@ -1447,6 +1594,7 @@ fn bound_desktop_sees_only_its_workers_job_metadata() {
     assert_eq!(rows[0]["id"], local);
     assert_eq!(rows[0]["label"], "local-batch");
     assert_eq!(rows[0]["cpu_millicores"], 1000);
+    assert_eq!(rows[0]["category"], "self-play");
     let listed = queue();
     assert_eq!(listed["worker_id"], "w1");
     let listed = listed["jobs"].as_array().unwrap();

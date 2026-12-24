@@ -171,6 +171,20 @@ if len(args) >= 1 and args[0] == "ping":
         sys.exit(6)
     print(json.dumps({{"ok": True, "role": {ping_role!r}}}))
     sys.exit(0)
+if len(args) >= 1 and args[0] == "fleet":
+    with open(sys.argv[0] + ".calls", "a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\\n")
+    if "--state" not in args:
+        sys.exit(4)
+    if args[1] == "now":
+        workers = [{{"id": f"w{{i:02}}", "online": i < 28}} for i in range(30)]
+        print(json.dumps({{"now_ms": 1, "load": {{"workers_online": 28}}, "workers": workers}}))
+    elif "broken" in args:
+        print("corrupt-record: /secret/path", file=sys.stderr)
+        sys.exit(1)
+    else:
+        print(json.dumps({{"view": args[1], "args": args[2:-2]}}))
+    sys.exit(0)
 print(f"unexpected args: {{args}}", file=sys.stderr)
 sys.exit(9)
 """,
@@ -910,3 +924,78 @@ def test_high5_install_worker_sh_rejects_injection_chars(tmp_path: Path) -> None
             timeout=10,
         )
         assert proc.returncode == 2, f"expected rc=2 for {extra}, got {proc.returncode}: {proc.stderr}"
+
+
+def _get_json(env: PortalEnv, path: str) -> tuple[int, dict[str, object]]:
+    auth = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(env.priv_key, email="alice@example.com")}
+    status, _, body = _http_request(env.base_url, path, headers=auth)
+    reply: object = json.loads(body)
+    assert isinstance(reply, dict)
+    return status, cast("dict[str, object]", reply)
+
+
+def _fleet_calls(env: PortalEnv) -> list[str]:
+    log = Path(f"{env.fake_farmd}.calls")
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+@pytest.mark.parametrize("path", ["/farm", "/api/fleet/workers", "/api/fleet/load", "/api/fleet/jobs"])
+def test_fleet_pages_need_a_signed_in_user(portal_env: PortalEnv, path: str) -> None:
+    status, _, body = _http_request(portal_env.base_url, path)
+    assert status in (401, 403)
+    assert b"w00" not in body
+    assert _fleet_calls(portal_env) == [], "farmd ran for a stranger"
+
+
+def test_fleet_workers_are_paged(portal_env: PortalEnv) -> None:
+    def ids(reply: dict[str, object]) -> list[str]:
+        rows = reply["workers"]
+        assert isinstance(rows, list)
+        return [str(cast("dict[str, object]", row)["id"]) for row in cast("list[object]", rows)]
+
+    status, first = _get_json(portal_env, "/api/fleet/workers")
+    assert status == 200
+    assert ids(first) == [f"w{i:02}" for i in range(25)]
+    assert (first["page"], first["pages"], first["total"]) == (1, 2, 30)
+    assert first["load"] == {"workers_online": 28}
+    _, second = _get_json(portal_env, "/api/fleet/workers?page=2&page_size=25")
+    assert ids(second) == [f"w{i:02}" for i in range(25, 30)]
+    _, past = _get_json(portal_env, "/api/fleet/workers?page=99&page_size=7")
+    assert (past["page"], ids(past)) == (5, ["w28", "w29"])
+    # Three pages, one read of the farm's records.
+    assert len(_fleet_calls(portal_env)) == 1
+    for bad in ("page=0", "page=x", "page=-1", "page_size=101", "page_size=0"):
+        status, _ = _get_json(portal_env, f"/api/fleet/workers?{bad}")
+        assert status == 400, bad
+
+
+def test_fleet_history_and_category_reach_farmd_only_when_valid(portal_env: PortalEnv) -> None:
+    _, load = _get_json(portal_env, "/api/fleet/load?window=7d")
+    assert load == {"view": "load", "args": ["--window", "7d"]}
+    _, jobs = _get_json(portal_env, "/api/fleet/jobs?window=24h&category=self-play")
+    assert jobs["args"] == ["--window", "24h", "--category", "self-play"]
+    _, everything = _get_json(portal_env, "/api/fleet/jobs?category=")
+    assert everything["args"] == ["--window", "24h"]
+    calls = len(_fleet_calls(portal_env))
+    for bad in ("load?window=1y", "jobs?category=a%20b", "jobs?category=" + "x" * 65, "jobs?window=24h%0a"):
+        status, _ = _get_json(portal_env, f"/api/fleet/{bad}")
+        assert status == 400, bad
+    assert len(_fleet_calls(portal_env)) == calls, "a refused request still ran farmd"
+    assert _get_json(portal_env, "/api/fleet/secrets")[0] == 404
+    status, failed = _get_json(portal_env, "/api/fleet/jobs?category=broken")
+    assert status == 502
+    assert "secret" not in str(failed)
+
+
+def test_fleet_page_loads_nothing_from_elsewhere(portal_env: PortalEnv) -> None:
+    auth = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(portal_env.priv_key, email="alice@example.com")}
+    status, _, body = _http_request(portal_env.base_url, "/farm", headers=auth)
+    assert status == 200
+    page = body.decode("utf-8")
+    assert "alice@example.com" in page
+    assert "__USER_EMAIL__" not in page
+    assert "innerHTML" not in page, "farm data must reach the page as text"
+    for outside in ("src=", "@import", "url(", "https://"):
+        assert outside not in page, outside
+    _, _, home = _http_request(portal_env.base_url, "/", headers=auth)
+    assert b'href="/farm"' in home

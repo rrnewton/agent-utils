@@ -1757,6 +1757,7 @@ impl HtCondorScheduler {
                     data_tier: tier.map(String::from),
                     soak,
                     gpu_memory_bytes,
+                    gpu_tflops: None,
                     free_gpu_memory_bytes,
                     budget_percent,
                     budget_reason,
@@ -1819,6 +1820,7 @@ impl HtCondorScheduler {
         &self,
         deadline: Instant,
         now: u64,
+        only: Option<&str>,
     ) -> Result<health::BackendSections, String> {
         let state = &self.cfg.state_dir;
         if !state.join("records").is_dir()
@@ -1831,6 +1833,7 @@ impl HtCondorScheduler {
             .records_within(Some(deadline), HEALTH_RECORD_CAP)?
             .into_iter()
             .filter(|r| r.job.submitter == self.cfg.submitter)
+            .filter(|r| only.is_none_or(|w| r.job.attempts.iter().any(|a| a.worker == w)))
             .collect();
         // Spool excluded: quarantine in flight, not the store.
         let storage = health::storage_scan(
@@ -1844,7 +1847,9 @@ impl HtCondorScheduler {
         // Workers only: an ambiguous node drops out of the counts
         // without being named here. Naming it is a health-schema
         // change of its own; `queue` already carries the name.
-        let workers = self.workers_within(Some(deadline))?.workers;
+        let mut workers = self.workers_within(Some(deadline))?.workers;
+        // One worker's owner sees that worker, not the pool.
+        workers.retain(|w| only.is_none_or(|id| w.id == id));
         health::check_deadline(Some(deadline), "rolling up")?;
         let rows: Vec<(&Job, &str)> = records
             .iter()
@@ -3761,6 +3766,8 @@ impl HtCondorScheduler {
         job.progress = None;
         job.evictions = 0;
         job.givebacks = 0;
+        // The wrapper has no use for it, and one older than 0.65.0 refuses it.
+        job.spec.category = None;
         atomic_write(
             &spool.join("farmd-job.json"),
             serde_json::to_string_pretty(&Transfer {
@@ -6709,6 +6716,7 @@ mod tests {
             max_attempts: 1,
             outputs: outputs.iter().map(|s| s.to_string()).collect(),
             validate: None,
+            category: None,
         };
 
         let manifest = crate::dag::GraphManifest {
