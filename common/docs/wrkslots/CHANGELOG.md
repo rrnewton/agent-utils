@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.27.0] - 2026-12-23
+
+### Fixed
+
+- `clean-caches` and the audit cache census walk the configured
+  caches of nested linked worktrees (#3421 nested-worktree-caches).
+  The globs used to expand only at a checkout root, so a slot could
+  sit near its ceiling on mypy, pytest and unmarked cargo caches
+  inside `<checkout>/.muse/worktrees/*` while the report named
+  nothing reclaimable. Only a direct child Git lists as a linked
+  worktree of the checkout's own repository counts, and each listed
+  tree keeps the tracked-source, submodule, symlink, mount and
+  identity refusals a top checkout gets, with the path to the tree
+  judged too. The Rust audit mirrors the plan for registered,
+  unregistered and journaled slots, its de-duplication counts an
+  equal path once, and a gate inside a nested tree keeps the slot's
+  skip. Removal and abort don't expand nested trees, since they
+  judge fenced or missing trees.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

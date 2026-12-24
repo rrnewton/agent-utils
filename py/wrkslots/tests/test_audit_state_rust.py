@@ -327,6 +327,67 @@ def test_audit_nested_cargo_target_matches_python(
     assert row["cache_bytes"] == "counted"
 
 
+def _nested_worktree_cache(checkout: Path, branch: str, relative: str) -> Path:
+    """A listed linked worktree under ``.muse/worktrees/`` holding one
+    64 KiB cache at ``relative`` (#3421)."""
+
+    nested = checkout / ".Muse" / "worktrees" / "alpha"
+    _git(checkout, "worktree", "add", "-q", "-b", branch, str(nested), "HEAD")
+    cache = nested / relative
+    cache.mkdir(parents=True)
+    (cache / "artifact").write_bytes(b"x" * 65536)
+    return nested
+
+
+def _assert_cache_magnitude(
+    root: Path, tmp_path: Path, slot: str, low: int, high: int, label: str
+) -> None:
+    """Both editions' unscrubbed cache bytes for ``slot`` lie in range.
+
+    The scrubbed sentinel can't tell a counted cache from a zero, so
+    a case that claims bytes were seen has to read them first.
+    """
+
+    python_row = {str(item["slot"]): item for item in _rows(
+        _python(root, tmp_path, state_name=f"{label}-python.json")
+    )}[slot]
+    result = _rust(root, census_state=tmp_path / f"{label}-rust.json")
+    assert result.returncode == 0, result.stderr
+    rust_row = {str(item["slot"]): item for item in _rows(json.loads(result.stdout))}[slot]
+    for row in (python_row, rust_row):
+        assert row["cache_status"] == "complete", row
+        assert row["cache_error"] is None, row
+        assert low <= cast(int, row["cache_bytes"]) < high, row
+
+
+def test_audit_nested_linked_worktree_caches_match_python(tmp_path: Path) -> None:
+    """#3421 nested-worktree-caches: a configured cache inside a linked
+    worktree Git lists under ``.muse/worktrees/`` counts in both
+    editions, while the plain directory beside it doesn't. The byte
+    magnitudes are asserted before the scrub, since the scrubbed
+    sentinel can't tell a counted cache from a zero."""
+
+    root = _fixture(tmp_path)
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text() + "cache_globs:\n  - .mypy_cache\n  - rs/target\n"
+    )
+    checkout = root / "worktrees" / "slot-a" / "repo"
+    nested = _nested_worktree_cache(checkout, "suite/alpha", ".mypy_cache")
+    # A signed configured target, which the Rust signature walk also
+    # finds: the equal path must count once there, as it does in Python.
+    target = nested / "rs" / "target"
+    (target / "debug/build/tick-hub/0123456789abcdef/fingerprint").mkdir(parents=True)
+    (target / "CACHEDIR.TAG").write_bytes(wrkslots_cli._CACHEDIR_TAG_SIGNATURE + b"\n")
+    (target / "artifact").write_bytes(b"x" * 65536)
+    plain = checkout / ".Muse" / "worktrees" / "plain" / ".mypy_cache"
+    plain.mkdir(parents=True)
+    (plain / "artifact").write_bytes(b"x" * 65536)
+
+    _assert_cache_magnitude(root, tmp_path, "slot-a", 2 * 65536, 3 * 65536, "nested")
+    _check(root, tmp_path)
+
+
 # Unpinned: the real census path stays exercised in both editions.
 @pytest.mark.real_process_evidence
 @pytest.mark.load_quarantine  # #1267 wrkslots-load-robust
@@ -510,6 +571,10 @@ def test_audit_unregistered_cache_matches_python(tmp_path: Path) -> None:
     cache.mkdir(parents=True)
     for index in range(10):
         (cache / f"f{index}.bin").write_bytes(b"x" * 1024)
+    # #3421: the unregistered expansion in both editions, judged by
+    # the global globs with the root as the repository.
+    _nested_worktree_cache(checkout, "suite/ghost-alpha", "cache")
+    _assert_cache_magnitude(root, tmp_path, "ghost", 65536, 2 * 65536, "ghost-nested")
     actual = _check(root, tmp_path)
     row = {str(item["slot"]): item for item in _rows(actual)}["ghost"]
     assert row["cache_status"] == "complete"
@@ -1603,6 +1668,8 @@ def test_audit_scoped_journal_cache_matches_python(tmp_path: Path) -> None:
     cache.mkdir(parents=True)
     for index in range(5):
         (cache / f"f{index}.bin").write_bytes(b"x" * 1024)
+    # #3421: the journaled expansion in both editions.
+    _nested_worktree_cache(checkout, "suite/j-alpha", "cache")
     journal = _scoped_create_journal(tmp_path)
     journal["created"] = [
         {
@@ -1635,6 +1702,7 @@ def test_audit_scoped_journal_cache_matches_python(tmp_path: Path) -> None:
     assert by_slot["slot-j"]["cache_status"] == "complete"
     assert by_slot["slot-j"]["cache_error"] is None
     assert by_slot["slot-j"]["cache_bytes"] == "counted"
+    _assert_cache_magnitude(root, tmp_path, "slot-j", 65536, 2 * 65536, "journal-nested")
 
 
 def _slot_j_worktree(tmp_path: Path, root: Path) -> tuple[str, Path]:

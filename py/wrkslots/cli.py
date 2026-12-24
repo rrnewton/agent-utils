@@ -5205,7 +5205,18 @@ def _mountinfo_path(value: str) -> Path:
     return Path(decoded)
 
 
-def _assert_no_mountinfo_crossing(root: Path, path: Path, label: str) -> None:
+def _assert_no_mountinfo_crossing(
+    root: Path, path: Path, label: str, *, contains: bool = True
+) -> None:
+    """Refuse a mount covering ``path``, and by default one inside it.
+
+    A cache directory keeps both halves, since deleting it would
+    reach the mount. A directory the plan only walks through, such
+    as a nested linked worktree (#3421), takes ``contains=False``:
+    a bind-mounted build directory elsewhere in that tree says
+    nothing about the caches beside it, and each cache still gets
+    the full check.
+    """
     if not _path_is_within(path, root):
         raise Refusal(f"{label} escapes its managed root: {path}")
     mountinfo_path = Path("/proc/self/mountinfo")
@@ -5230,7 +5241,7 @@ def _assert_no_mountinfo_crossing(root: Path, path: Path, label: str) -> None:
             and _path_is_within(mount_point, root)
             and (
                 _path_is_within(path, mount_point)
-                or _path_is_within(mount_point, path)
+                or (contains and _path_is_within(mount_point, path))
             )
         ):
             raise Refusal(f"{label} crosses or contains a mount point: {mount_point}")
@@ -75556,6 +75567,117 @@ def _cache_directories_for_checkout(
     )
 
 
+def _nested_linked_worktree_cache_directories(
+    config: Config,
+    checkout_path: Path,
+    checkout_name: str,
+    vcs: _GitVcs,
+    cache_globs: Sequence[str],
+    source_repository: Path,
+    *,
+    budget: _CachePlanBudget | None = None,
+) -> tuple[CacheDirectory, ...]:
+    """Configured caches inside a checkout's nested linked worktrees (#3421).
+
+    Agents put linked worktrees at ``<checkout>/.muse/worktrees/*``,
+    and those trees build into caches at the same configured relative
+    paths as the checkout itself. Expanding the globs only at the
+    checkout root missed every one of them; the #1042 signature walk
+    recovered the cargo targets it could recognise, but a mypy or
+    pytest cache, and a configured cargo target whose signature is
+    incomplete, counted for nothing while the slot filled.
+
+    Directory shape authorises none of this. Only a direct child that
+    Git lists as a linked worktree of the checkout's own repository
+    counts, so a plain directory, another repository's clone and a
+    tree Git no longer lists all contribute nothing. Each listed tree
+    goes through ``_cache_directories_for_path``, which keeps the
+    tracked-source, submodule, symlink, mount and identity refusals a
+    top checkout gets, judged against the nested tree; the path from
+    the checkout to the tree gets the symlink and mount refusals too,
+    because a mounted tree could hold bytes outside the slot. The
+    container listing is debited from ``budget`` beside the glob walks
+    it leads to. Removal and abort deliberately don't come here:
+    they judge a fenced or missing tree through
+    ``_cache_directories_for_checkout``, where Git's list still names
+    the paths the slot had before it moved.
+    """
+
+    if not cache_globs:
+        return ()
+    container = checkout_path / ".Muse" / "worktrees"
+    if (
+        container.is_symlink()
+        or container.parent.is_symlink()
+        or not container.is_dir()
+    ):
+        return ()
+    if budget is not None:
+        budget.debit(0.0)
+    try:
+        entries = sorted(container.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return ()
+    listed = vcs.listed_worktrees(source_repository)
+    nested: list[CacheDirectory] = []
+    for entry in entries:
+        if entry.absolute() not in listed:
+            continue
+        _ensure_no_symlink_components(checkout_path, entry, "cache path")
+        _ensure_no_mount_components(checkout_path, entry, "cache path")
+        _assert_no_mountinfo_crossing(
+            checkout_path, entry, "cache path", contains=False
+        )
+        nested.extend(
+            _cache_directories_for_path(
+                config,
+                entry,
+                f"{checkout_name}+nested:{entry.name}",
+                vcs,
+                cache_globs,
+                source_repository,
+                budget=budget,
+            )
+        )
+    return tuple(nested)
+
+
+def _deduplicate_cache_directories(
+    caches: Sequence[CacheDirectory],
+) -> tuple[CacheDirectory, ...]:
+    """Drop a cache another selected cache already holds (#3421).
+
+    A glob written from the checkout root can name a nested tree's
+    cache, or part of one, beside the nested expansion that finds the
+    whole directory. The broader directory wins, since measuring or
+    deleting both would count the overlap twice, and the survivors
+    keep the order the plan found them in.
+    """
+
+    kept: list[CacheDirectory] = []
+    for cache in sorted(
+        caches,
+        key=lambda value: (
+            len(value.path.parts),
+            str(value.path),
+            -len(value.checkout_root.parts),
+        ),
+    ):
+        if any(_path_is_within(cache.path, parent.path) for parent in kept):
+            continue
+        kept.append(cache)
+    kept_paths = {cache.path for cache in kept}
+    seen: set[Path] = set()
+    ordered: list[CacheDirectory] = []
+    for cache in caches:
+        if cache.path in kept_paths and cache.path not in seen:
+            seen.add(cache.path)
+            ordered.append(
+                next(parent for parent in kept if parent.path == cache.path)
+            )
+    return tuple(ordered)
+
+
 def _unregistered_cache_roots(config: Config, slot: str) -> tuple[Path, ...]:
     slot_path = config.worktrees / slot
     if not slot_path.is_dir() or slot_path.is_symlink():
@@ -75585,13 +75707,36 @@ def _cache_directories(
     vcs: _GitVcs | None = None,
     budget: _CachePlanBudget | None = None,
 ) -> tuple[CacheDirectory, ...]:
-    return tuple(
-        path
-        for checkout in checkouts
-        for path in _cache_directories_for_checkout(
-            config, checkout, vcs=vcs, budget=budget
+    # The configured caches of each checkout and of the linked
+    # worktrees nested in it (#3421). This is the plan clean-caches
+    # and audit share, so the disk ladder's audit-then-clean-caches
+    # remedy names the same bytes at both ends; a checkout that isn't
+    # Git has no Git worktree list to trust and keeps its own globs.
+    selected_vcs = vcs or _GitVcs()
+    caches: list[CacheDirectory] = []
+    for checkout in checkouts:
+        caches.extend(
+            _cache_directories_for_checkout(
+                config, checkout, vcs=selected_vcs, budget=budget
+            )
         )
-    )
+        if checkout.vcs != "git":
+            continue
+        _relative, repository = _stored_repository_path(
+            config, checkout.repository
+        )
+        caches.extend(
+            _nested_linked_worktree_cache_directories(
+                config,
+                _stored_path(config, checkout.path, "checkout path"),
+                checkout.name,
+                selected_vcs,
+                _cache_globs_for(config, checkout.name),
+                repository,
+                budget=budget,
+            )
+        )
+    return _deduplicate_cache_directories(caches)
 
 
 def _cache_slot_directories(
@@ -75630,6 +75775,21 @@ def _cache_slot_directories(
                 budget=budget,
             )
         )
+        # The root itself is the repository Git lists worktrees for:
+        # an unregistered slot has no recorded repository name, and
+        # the global globs above are the only policy it may use.
+        unregistered.extend(
+            _nested_linked_worktree_cache_directories(
+                config,
+                root,
+                label,
+                selected_vcs,
+                config.cache_globs,
+                root,
+                budget=budget,
+            )
+        )
+    unregistered = list(_deduplicate_cache_directories(unregistered))
     # Every registered checkout's own <checkout>/target is covered by
     # default (#1042): the configured globs are the project's policy for
     # everything else, but a checkout's cargo target is regenerable by
@@ -75675,7 +75835,8 @@ def _cache_slot_directories(
             )
             selected_paths.append(target)
     # Nested cargo targets anywhere below the slot root (#1042): the
-    # configured globs only name targets at a checkout root, so a target
+    # configured globs name targets at a checkout root and in its
+    # nested linked worktrees (#3421), so a signed target
     # under <slot>/<repo>/temp/ or <slot>/temp/<x>/ stayed behind. The
     # slot root stands in as the checkout root for the safety checks;
     # targets already selected by a glob (or inside one) are not
@@ -81202,7 +81363,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                             # cargo-home checkout, say) must not veto
                             # cleaning the slot's other caches: skip that
                             # directory untouched and keep going. Any
-                            # other refusal still aborts.
+                            # other refusal blocks this slot alone.
                             skipped.append({"path": str(cache.path), "reason": str(exc)})
                             continue
                         measured_list.append((cache, size))
@@ -81229,10 +81390,20 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                     directories = tuple(cache for cache, _size in kept)
                     cache_bytes = sum(size for _cache, size in kept)
                 except (Refusal, OSError) as exc:
-                    if slot in selected:
+                    if slot in requested:
                         raise Refusal(
                             f"cannot clean selected slot {slot}: {exc}"
                         ) from exc
+                    # A slot nobody named can't veto the sweep (#3421).
+                    # Planning refusals used to be rare enough for one
+                    # checkout, but a slot can now hold dozens of
+                    # nested trees, and a symlinked cache or a prunable
+                    # tree in one of them shouldn't keep every other
+                    # slot full while an operator is freeing the disk.
+                    # The row says BLOCKED with the error, exactly as
+                    # the read-only report already did, and a gated
+                    # slot that would only be skipped can't abort the
+                    # run either.
                     directories = ()
                     skipped = []
                     cache_bytes = 0
@@ -81261,7 +81432,14 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                 cargo_bytes = _tree_allocated_bytes(build_root / "cargo")
                 buck_out_bytes = _tree_allocated_bytes(build_root / "buck-out")
                 build_bytes = cargo_bytes + buck_out_bytes
-                if build_bytes and slot in selected and slot not in gate_by_slot:
+                if (
+                    build_bytes
+                    and slot in selected
+                    and slot not in gate_by_slot
+                    and action != "BLOCKED"
+                ):
+                    # A blocked plan deletes nothing for the slot, its
+                    # derived build root included (#3421).
                     action = "REMOVED"
                     build_plans[slot] = build_root
             gate = gate_by_slot.get(slot)
@@ -133020,7 +133198,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
     clean_caches = subparsers.add_parser(
         "clean-caches",
         description=(
-            "report or remove configured regenerable cache directories without source/liveness "
+            "report or remove configured regenerable cache directories, including the "
+            "ones inside linked worktrees Git lists under a checkout's "
+            ".muse/worktrees/, without source/liveness "
             "gates. --only still replays global authority, checks every active record path, and "
             "validates the complete shape and append-only provenance of unselected scoped "
             "journals, but skips their checkout, Git, and cache traversal"

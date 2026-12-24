@@ -1,12 +1,13 @@
 ---
 title: 'nested-worktree-caches: clean-caches and audit walk the configured caches of nested linked worktrees'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-12-24T01:21:00+00:00
-updated_at: 2026-12-24T01:21:00+00:00
+updated_at: 2026-12-24T01:45:00+00:00
+closed_at: 2026-12-24T01:45:00+00:00
 ---
 
 # Description
@@ -60,7 +61,10 @@ it sits inside a worktree Git itself lists.
   contribute nothing, since none of them is a worktree of the
   repository whose policy would judge them. A linked worktree that
   Git does list but whose tree can't be verified keeps the ordinary
-  refusal, rather than being quietly dropped from the total.
+  refusal, rather than being quietly dropped from the total. The cold
+  review caught what that costs at this scale, though: a slot nobody
+  named now reports `BLOCKED` with the error under `--yes` instead of
+  vetoing every other slot's clean, while `--only` still refuses.
 - The signature walk stays, and the two discoveries have to agree
   about overlap. A configured cache already selected is never
   reported twice, and a signed cargo target inside a selected cache
@@ -114,3 +118,26 @@ two-week-old deployed copy caused the observed 0 in part, so landing
 this fix isn't the whole remedy for any host still running an old
 checkout; #3001 cargo-build-dir-layout already covers that half, and
 whoever operates such a host still has to move it forward.
+
+[galaxy-preview] Closed on this branch, with the heavy validation still
+owed whoever lands it. Five Python cases cover a dry run, audit and a
+real clean over signed and unmarked nested caches beside the plain,
+cloned and symlinked shapes, a gate inside a nested tree, an
+unregistered slot, a bulk sweep that blocks one bad tree and cleans
+the rest, and a symlinked container; the first three failed on the old
+code. Three differentials assert byte magnitudes in each edition
+before any scrub, for registered, unregistered and journaled slots,
+since the scrubbed sentinel can't tell a counted cache from a zero,
+and the registered one carries a signed target so an equal path has
+to count once. A cold review found no deletion-safety blocker, and
+its three blockers are fixed above: the bulk `BLOCKED` row, the mount
+check narrowed to mounts covering the tree, and those fixtures. The
+neighbouring cache, bulk and budget cases, cargo check, clippy, mypy
+and the light repository checkers are clean. Nobody ran the farm or a
+gate here, because the disk that produced this issue is still the
+constraint, so the whole-plan farm and a gate in position come next,
+and audit planning cost on a fleet with hundreds of nested trees is
+worth measuring there, since Git observations aren't charged to the
+allowance. Audit's registered rows still plan only the configured
+globs in Python while the Rust mirror adds the default target and the
+signature walk, which this change deliberately didn't move.

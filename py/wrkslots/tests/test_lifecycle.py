@@ -34016,7 +34016,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.26.1\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.27.0\ncommit ")
 
     repaired = _repair(project)
 
@@ -38256,6 +38256,218 @@ def test_clean_caches_covers_checkout_target_by_default_and_names_residuals(
     assert "REMOVED: slot02" not in residual.stdout
     assert f"RESIDUAL: slot02 path={kept}" in residual.stdout
     assert kept.is_dir()
+
+
+def _nested_cache(path: Path) -> Path:
+    path.mkdir(parents=True)
+    (path / "artifact").write_bytes(b"n" * 8192)
+    return path
+
+
+def test_clean_caches_and_audit_walk_nested_linked_worktree_caches(
+    tmp_path: Path,
+) -> None:
+    """#3421 nested-worktree-caches: the configured globs reach inside the
+    linked worktrees Git lists under ``.muse/worktrees/``, so a slot whose
+    own checkout built nothing still reports and reclaims their mypy,
+    pytest and unmarked cargo caches, and audit names the same bytes."""
+
+    project, _repository, remote = make_project(
+        tmp_path,
+        cache_globs=(
+            "rs/target",
+            ".mypy_cache",
+            "py/.pytest_cache",
+            "vendor/*/cache",
+        ),
+    )
+    assert create(project, slot="slot01", agent="codex-1", branch="codex/one").returncode == 0
+    tree = checkout(project, "slot01")
+    container = tree / ".Muse" / "worktrees"
+    alpha = container / "alpha"
+    beta = container / "beta"
+    git(tree, "worktree", "add", "-b", "codex/alpha", str(alpha), "HEAD")
+    git(tree, "worktree", "add", "-b", "codex/beta", str(beta), "HEAD")
+    # Alpha's cargo target is signed, so the #1042 walk finds it too and
+    # the plan still has to name it once. Beta's carries no signature,
+    # which is the shape a configured path has to cover on its own.
+    signed = cargo_target(alpha / "rs" / "target")
+    mypy = _nested_cache(alpha / ".mypy_cache")
+    pytest_cache = _nested_cache(alpha / "py" / ".pytest_cache")
+    unmarked = _nested_cache(beta / "rs" / "target")
+    residual = _nested_cache(alpha / "vendor" / "tool" / "cache")
+    # Shapes directory names alone would admit: a plain directory, a
+    # clone of another repository instance, and a symlink to a listed
+    # tree. Git lists none of them for this repository.
+    plain = _nested_cache(container / "plain" / ".mypy_cache")
+    clone = container / "clone"
+    subprocess.run(
+        ["git", "clone", "-q", str(remote), str(clone)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    cloned = _nested_cache(clone / ".mypy_cache")
+    (container / "linked").symlink_to(alpha, target_is_directory=True)
+
+    report = command(
+        project, "clean-caches", "--only", "slot01", "--dry-run", "--format", "json"
+    )
+    assert report.returncode == 0, report.stderr
+    row = json.loads(report.stdout)["slots"][0]
+    assert row["paths"].count(str(signed)) == 1
+    assert {str(mypy), str(pytest_cache), str(unmarked)} <= set(row["paths"])
+    assert str(plain) not in row["paths"]
+    assert str(cloned) not in row["paths"]
+    assert str(residual) not in row["paths"]
+    assert any(
+        entry["path"] == str(residual) and "wildcard" in entry["reason"]
+        for entry in row["skipped"]
+    )
+    assert row["cache_bytes"] >= 3 * 8192
+
+    audit = command(project, "audit", "--format", "json")
+    assert audit.returncode == 0, audit.stderr
+    audit_row = next(
+        item for item in json.loads(audit.stdout)["slots"] if item["slot"] == "slot01"
+    )
+    assert audit_row["cache_status"] == "complete"
+    assert audit_row["cache_bytes"] >= 3 * 8192
+
+    cleaned = command(project, "clean-caches", "--only", "slot01", "--format", "json")
+    assert cleaned.returncode == 0, cleaned.stderr
+    for gone in (signed, mypy, pytest_cache, unmarked):
+        assert not gone.exists(), gone
+    for kept in (residual, plain, cloned):
+        assert kept.is_dir(), kept
+    # The nested source and its Git registration stay where they were.
+    assert (alpha / "seed.txt").is_file()
+    listed = git(tree, "worktree", "list", "--porcelain").stdout
+    assert str(alpha) in listed
+    assert str(beta) in listed
+
+
+def test_clean_caches_skips_a_gate_in_a_nested_linked_worktree(
+    tmp_path: Path,
+) -> None:
+    """#3421 with #1029: a gate whose working directory is inside a nested
+    tree keeps the slot's skip and refusal, because the scan already
+    judges the slot root rather than the top checkout."""
+
+    project, _repository, _remote = make_project(
+        tmp_path, cache_globs=(".mypy_cache",)
+    )
+    assert create(project, slot="slot01", agent="codex-1", branch="codex/one").returncode == 0
+    tree = checkout(project, "slot01")
+    nested = tree / ".Muse" / "worktrees" / "alpha"
+    git(tree, "worktree", "add", "-b", "codex/alpha", str(nested), "HEAD")
+    cache = _nested_cache(nested / ".mypy_cache")
+    env, sleeper = fake_gate_admission(tmp_path, nested)
+    try:
+        sweep = command(project, "clean-caches", "--yes", "--format", "json", env=env)
+        assert sweep.returncode == 0, sweep.stderr
+        row = json.loads(sweep.stdout)["slots"][0]
+        assert row["action"] == "SKIPPED"
+        assert row["cache_bytes"] >= 8192
+        assert str(cache) in row["paths"]
+        assert cache.is_dir()
+        refused = command(project, "clean-caches", "--only", "slot01", env=env)
+        assert refused.returncode == 3, refused.stderr
+        assert cache.is_dir()
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_clean_caches_walks_an_unregistered_slots_nested_worktrees(
+    tmp_path: Path,
+) -> None:
+    """#3421: an unregistered slot's root is the repository Git lists
+    worktrees for, and only the global globs judge what it holds."""
+
+    project, repository, _remote = make_project(
+        tmp_path, cache_globs=(".mypy_cache",)
+    )
+    tree = checkout(project)
+    tree.parent.mkdir(exist_ok=True)
+    git(repository, "worktree", "add", "-b", "codex/leaked", str(tree), "origin/main")
+    nested = tree / ".Muse" / "worktrees" / "alpha"
+    git(tree, "worktree", "add", "-b", "codex/alpha", str(nested), "HEAD")
+    cache = _nested_cache(nested / ".mypy_cache")
+    plain = _nested_cache(tree / ".Muse" / "worktrees" / "plain" / ".mypy_cache")
+
+    report = command(project, "clean-caches", "--format", "json")
+    assert report.returncode == 0, report.stderr
+    row = json.loads(report.stdout)["slots"][0]
+    assert row["registered"] is False
+    assert str(cache) in row["paths"]
+    assert str(plain) not in row["paths"]
+
+    cleaned = command(project, "clean-caches", "--only", "slot01", "--format", "json")
+    assert cleaned.returncode == 0, cleaned.stderr
+    assert not cache.exists()
+    assert plain.is_dir()
+    assert (nested / "seed.txt").is_file()
+
+
+def test_clean_caches_bulk_blocks_one_bad_nested_tree_and_cleans_the_rest(
+    tmp_path: Path,
+) -> None:
+    """#3421: a slot nobody named can't veto the sweep. One nested tree's
+    symlinked cache blocks its own slot, build root included, while the
+    slot beside it still cleans and ``--only`` still refuses."""
+
+    project, _repository, _remote = make_project(
+        tmp_path, cache_globs=(".mypy_cache",)
+    )
+    assert create(project, slot="slot01", agent="codex-1", branch="codex/one").returncode == 0
+    assert create(project, slot="slot02", agent="codex-2", branch="codex/two").returncode == 0
+    first = checkout(project, "slot01")
+    second = checkout(project, "slot02")
+    nested = first / ".Muse" / "worktrees" / "alpha"
+    git(first, "worktree", "add", "-b", "codex/alpha", str(nested), "HEAD")
+    shared = _nested_cache(first / "shared-cache")
+    (nested / ".mypy_cache").symlink_to(shared, target_is_directory=True)
+    other = _nested_cache(second / ".mypy_cache")
+
+    sweep = command(project, "clean-caches", "--yes", "--format", "json")
+    assert sweep.returncode == 0, sweep.stderr
+    rows = {row["slot"]: row for row in json.loads(sweep.stdout)["slots"]}
+    assert rows["slot01"]["action"] == "BLOCKED"
+    assert "symlink" in rows["slot01"]["cache_error"]
+    assert rows["slot02"]["action"] == "REMOVED"
+    assert not other.exists()
+    assert shared.is_dir()
+
+    refused = command(project, "clean-caches", "--only", "slot01")
+    assert refused.returncode == 3, refused.stderr
+    assert shared.is_dir()
+
+
+def test_clean_caches_never_follows_a_symlinked_worktrees_container(
+    tmp_path: Path,
+) -> None:
+    """#3421: ``.muse/worktrees`` as a symlink admits nothing, whatever
+    cache shapes sit at the other end."""
+
+    project, _repository, _remote = make_project(
+        tmp_path, cache_globs=(".mypy_cache",)
+    )
+    assert create(project, slot="slot01", agent="codex-1", branch="codex/one").returncode == 0
+    tree = checkout(project, "slot01")
+    outside = tmp_path / "outside-worktrees"
+    cache = _nested_cache(outside / "alpha" / ".mypy_cache")
+    (tree / ".Muse").mkdir()
+    (tree / ".Muse" / "worktrees").symlink_to(outside, target_is_directory=True)
+
+    report = command(
+        project, "clean-caches", "--only", "slot01", "--dry-run", "--format", "json"
+    )
+    assert report.returncode == 0, report.stderr
+    row = json.loads(report.stdout)["slots"][0]
+    assert row["cache_bytes"] == 0
+    assert row["paths"] == []
+    assert cache.is_dir()
 
 
 def test_clean_caches_not_blocked_by_stranded_absent_batch(

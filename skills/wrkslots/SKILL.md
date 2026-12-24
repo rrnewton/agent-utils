@@ -200,7 +200,11 @@ inspection. An unregistered checkout has no trusted repository-name mapping, so 
 cache policy is never guessed from its directory name; import it before applying such a policy.
 When global globs are also configured, explicitly selected or confirmed unregistered slots can
 reclaim only those global paths and report that repository-specific paths were omitted. With only
-repository-specific policy, import is required first.
+repository-specific policy, import is required first. The configured globs also reach inside the
+linked worktrees Git lists under a checkout's `.muse/worktrees/` (#3421
+nested-worktree-caches), in `clean-caches` and the audit census alike, so a slot whose own
+checkout built nothing still reports what its nested trees built; a plain directory or a clone at
+the same shape contributes nothing, and a gate inside a nested tree keeps the slot's skip.
 
 ```sh
 worktrees/wrkslots clean-caches --only slot01

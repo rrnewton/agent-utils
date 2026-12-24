@@ -1364,6 +1364,22 @@ selected, unless a build tool marked it as a cache: a `CACHEDIR.TAG` with the st
 or Cargo's `.rustc_info.json`. A glob without wildcards names one path and keeps its plain meaning.
 JSON rows list each kept directory and its reason under `skipped`.
 
+The globs reach inside a checkout's nested linked worktrees as well. For each checkout, the plan
+takes the direct children of `<checkout>/.muse/worktrees/` that Git lists as linked worktrees of
+that checkout's own repository, and it expands the checkout's configured globs inside each one
+through the same checks a top checkout gets. Directory shape alone admits nothing: a plain
+directory, another repository's clone and a tree Git no longer lists all contribute nothing, and a
+symlinked container isn't followed, while a listed tree reached through a symlink or a mount keeps
+the ordinary refusal. `audit` plans those configured directories too, so the disk ladder's
+audit-then-clean remedy points at real reclaimable space, and a gate working inside a nested tree
+skips its slot exactly as one in the top checkout does. Audit's total still isn't the clean's:
+it counts wildcard residuals the clean keeps, and its default-target and signature coverage
+differs by edition, which this change deliberately didn't move. A planning refusal in one tree —
+a symlinked cache, say, or a tree Git marks prunable — blocks that slot alone under `--yes`,
+with the error in its `BLOCKED` row and nothing deleted for it, while `--only` on the slot
+still refuses outright. Removal and abort don't expand nested trees, because they
+judge a fenced or missing tree where Git's list still names the paths the slot had before it moved.
+
 Beyond the globs, `clean-caches` (and the audit cache census) also finds cargo target directories
 anywhere below a slot root, down to depth 6: a directory holding a `CACHEDIR.TAG` together with a
 cargo fingerprint, or a profile subdirectory (`debug`, `release`, ...) holding one. A fingerprint

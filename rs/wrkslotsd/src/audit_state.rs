@@ -584,6 +584,20 @@ fn judge_planned_candidate(
     candidate: &Path,
     mounts: &PlanMounts,
 ) -> Option<String> {
+    judge_planned_path(checkout_path, candidate, mounts, true)
+}
+
+/// `judge_planned_candidate`, with `contains` deciding whether a
+/// mount inside the path also refuses. A cache keeps both halves;
+/// a nested linked worktree the plan only walks through (#3421)
+/// takes `contains: false`, since each cache inside it still gets
+/// the full check.
+fn judge_planned_path(
+    checkout_path: &Path,
+    candidate: &Path,
+    mounts: &PlanMounts,
+    contains: bool,
+) -> Option<String> {
     let relative = candidate.strip_prefix(checkout_path).ok()?;
     let mut current = checkout_path.to_path_buf();
     for part in relative.components() {
@@ -621,7 +635,7 @@ fn judge_planned_candidate(
     for (_, point) in mounts {
         if point != checkout_path
             && point.starts_with(checkout_path)
-            && (candidate.starts_with(point) || point.starts_with(candidate))
+            && (candidate.starts_with(point) || (contains && point.starts_with(candidate)))
         {
             return Some(format!(
                 "cache path crosses or contains a mount point: {}",
@@ -1204,18 +1218,104 @@ pub(crate) fn nested_cargo_targets(slot_root: &Path) -> Vec<PathBuf> {
 }
 
 fn dedup_cache_roots(mut roots: Vec<CacheRoot>) -> Vec<CacheRoot> {
-    roots.sort_by(|a, b| a.path.cmp(&b.path));
+    // The broader directory wins (#3421): a glob from the checkout
+    // root can name a nested tree's cache beside the nested
+    // expansion, and the signature walk can find either again, so
+    // an equal path counts once too. One directory found from both
+    // roots keeps the deeper checkout, as the oracle's
+    // `_deduplicate_cache_directories` does.
+    roots.sort_by(|a, b| {
+        a.path
+            .components()
+            .count()
+            .cmp(&b.path.components().count())
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| {
+                b.checkout_root
+                    .components()
+                    .count()
+                    .cmp(&a.checkout_root.components().count())
+            })
+    });
     let mut deduped: Vec<CacheRoot> = Vec::new();
     for root in roots {
         if deduped
             .iter()
-            .any(|selected| root.path != selected.path && root.path.starts_with(&selected.path))
+            .any(|selected| root.path.starts_with(&selected.path))
         {
             continue;
         }
         deduped.push(root);
     }
+    deduped.sort_by(|a, b| a.path.cmp(&b.path));
     deduped
+}
+
+/// Configured caches inside a checkout's nested linked worktrees
+/// (#3421), mirroring `_nested_linked_worktree_cache_directories`:
+/// only a direct child of `<checkout>/.muse/worktrees/` that Git
+/// lists as a linked worktree of the checkout's own repository
+/// counts, each listed tree goes through `plan_one_checkout`, and
+/// the path from the checkout to the tree gets the symlink and
+/// mount refusals a cache path gets.
+fn nested_linked_worktree_cache_roots(
+    checkout_path: &Path,
+    name: &str,
+    globs: &[String],
+    repository: &Path,
+    validation_complete: bool,
+    budget: &mut PlanBudget,
+    mounts: &PlanMounts,
+) -> (Vec<CacheRoot>, Option<String>) {
+    if globs.is_empty() {
+        return (Vec::new(), None);
+    }
+    let container = checkout_path.join(".Muse").join("worktrees");
+    if container.is_symlink()
+        || container.parent().is_some_and(|parent| parent.is_symlink())
+        || !container.is_dir()
+    {
+        return (Vec::new(), None);
+    }
+    if let Err(error) = budget.debit(0.0) {
+        return (Vec::new(), Some(error));
+    }
+    let Ok(listing) = std::fs::read_dir(&container) else {
+        return (Vec::new(), None);
+    };
+    let mut entries: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
+    entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let listed = match listed_worktrees(repository) {
+        Ok(listed) => listed,
+        Err(error) => return (Vec::new(), Some(error)),
+    };
+    let mut roots: Vec<CacheRoot> = Vec::new();
+    for entry in entries {
+        if !listed.contains(&entry) {
+            continue;
+        }
+        if let Some(error) = judge_planned_path(checkout_path, &entry, mounts, false) {
+            return (Vec::new(), Some(error));
+        }
+        let label = format!(
+            "{name}+nested:{}",
+            entry.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let (candidates, error) =
+            plan_one_checkout(&entry, globs, &label, Some(repository), budget, mounts);
+        if let Some(error) = error {
+            return (Vec::new(), Some(error));
+        }
+        for candidate in candidates {
+            roots.push(planned_cache_root(
+                candidate,
+                &entry,
+                validation_complete,
+                mounts,
+            ));
+        }
+    }
+    (roots, None)
 }
 
 /// Every cache directory the configured globs name inside one
@@ -1274,6 +1374,21 @@ fn cache_roots(
                 validation_complete,
                 mounts,
             ));
+        }
+        if checkout.get("vcs").and_then(Value::as_str).unwrap_or("git") == "git" {
+            let (nested, error) = nested_linked_worktree_cache_roots(
+                &checkout_path,
+                name,
+                &globs,
+                &repository,
+                validation_complete,
+                budget,
+                mounts,
+            );
+            if let Some(error) = error {
+                return (Vec::new(), Some(error));
+            }
+            roots.extend(nested);
         }
         // Every registered checkout's own <checkout>/target is
         // covered by default (#1042).
@@ -1450,6 +1565,19 @@ fn unregistered_cache_subject(
         for candidate in candidates {
             planned.push(planned_cache_root(candidate, root, false, mounts));
         }
+        let (nested, error) = nested_linked_worktree_cache_roots(
+            root,
+            &label,
+            &global_globs,
+            root,
+            false,
+            budget,
+            mounts,
+        );
+        if let Some(error) = error {
+            return subject(Vec::new(), Some(error));
+        }
+        planned.extend(nested);
     }
     // Nested cargo targets anywhere below the slot root (#1042).
     let slot_root = cfg.worktrees.join(slot);
@@ -1699,6 +1827,19 @@ fn journal_cache_subject(
                 mounts,
             ));
         }
+        let (nested, error) = nested_linked_worktree_cache_roots(
+            &checkout.destination,
+            &checkout.name,
+            &globs,
+            &checkout.repository,
+            false,
+            budget,
+            mounts,
+        );
+        if let Some(error) = error {
+            return subject(Vec::new(), Some(error));
+        }
+        roots.extend(nested);
     }
     let _ = cfg;
     subject(dedup_cache_roots(roots), None)
