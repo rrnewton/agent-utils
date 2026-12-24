@@ -2,6 +2,7 @@
 # Run one tick-hub tick from the harness root and deliver what needs action.
 #
 # Usage: bin/tick-deliver [AGENT [CONFIG [STATE_DIR]]]
+#        bin/tick-deliver --help
 #        (defaults: coordinator, ops.yaml, .tick-hub)
 #
 # Give each manager its own config, state directory, and recipient, so a
@@ -19,22 +20,168 @@
 # requeueing it; no fresh tick spends cadence beside it. A delivered or
 # cancelled receipt, or a failed one that reached the pane, clears the
 # record and the tick runs. Only ACTION, ERROR, NO_RESULT, SKIPPED, and
-# stale or missing HEALTH lines are delivered,
-# under the reminder header each belongs to; NOTE, fresh HEALTH, and
-# SUPPRESSED lines stay in the state directory's last-tick.txt.
+# stale or missing HEALTH lines are delivered, under the reminder header
+# each belongs to; NOTE, CLEAN, SUPPRESSED, and fresh HEALTH lines stay
+# in the state directory's last-tick.txt. A line this script can't
+# classify is delivered as an error naming it, rather than dropped:
+# tick-hub may learn a line type this copy of the template hasn't.
+#
+# A flushed tick outlives the run that flushed it. The tick's id is
+# recorded before tick-hub runs and its output lands in
+# pending-tick.txt before anything reads it, so a run that dies or
+# fails between the flush and the send leaves the work where the next
+# run picks it up under the same id, instead of flushing a fresh tick
+# whose cadence no longer holds it. The pending tick is cleared only
+# when it held nothing to deliver, or when a later receipt proves its
+# recorded message terminal; it can also rebuild a message.txt that
+# went missing beside its record. One run per state directory at a
+# time, under a lock: a manual run beside the timer refuses instead of
+# interleaving two ticks through the same state files.
 set -u
-H=$(cd "$(dirname "$0")/.." && pwd)
+
+usage() {
+    cat <<'EOF'
+Usage: bin/tick-deliver [AGENT [CONFIG [STATE_DIR]]]
+       bin/tick-deliver --help
+
+Run one tick-hub tick from the harness root and queue what needs action
+to AGENT with agentctl. A user systemd timer (or cron) usually runs
+this every few minutes; tick-hub only prints lines, and this script is
+the delivery.
+
+  AGENT       agentctl recipient (default: coordinator)
+  CONFIG      tick-hub config, from the harness root (default: ops.yaml)
+  STATE_DIR   this delivery's state (default: .tick-hub)
+
+Give each manager its own config, state directory, and recipient, one
+timer each:
+
+  bin/tick-deliver
+  bin/tick-deliver manager ops-manager.yaml .tick-manager
+
+The script checks the last message's receipt before anything else, so
+it spends no cadence while a tick waits unread, and it resends a
+recorded message under its recorded id when the queue never held it or
+a failed filing wasn't proved to have reached the pane. A flushed
+tick stays in STATE_DIR/pending-tick.txt until it is delivered or
+proved quiet, so a failure after the flush doesn't lose it. One run
+per state directory at a time.
+
+Exit status is 0 when the tick was delivered, quiet, or still waiting
+unread, 2 for a usage or state error and for a run another
+tick-deliver already holds, and otherwise the failing tick-hub or
+agentctl command's own status. There's no --json: the message this
+queues is the output, and STATE_DIR/last-tick.txt holds the tick
+itself.
+EOF
+}
+
+# Judge the whole line before any state exists or any cadence moves.
+# Asking for help isn't an agent named --help, extra words aren't
+# quietly ignored, and an empty word isn't the default it resembles.
+case $# in
+    1)
+        case $1 in
+            -h|--help) usage; exit 0 ;;
+        esac
+        ;;
+    0|2|3) ;;
+    *)
+        echo "tick-deliver: at most AGENT, CONFIG and STATE_DIR" >&2
+        echo "tick-deliver: try bin/tick-deliver --help" >&2
+        exit 2
+        ;;
+esac
+for arg in "$@"; do
+    case $arg in
+        "")
+            echo "tick-deliver: an empty word isn't a usable AGENT, CONFIG or STATE_DIR" >&2
+            echo "tick-deliver: try bin/tick-deliver --help" >&2
+            exit 2
+            ;;
+        -*)
+            echo "tick-deliver: '$arg' isn't a usable AGENT, CONFIG or STATE_DIR" >&2
+            echo "tick-deliver: spell a path that starts with a dash as ./$arg; try bin/tick-deliver --help" >&2
+            exit 2
+            ;;
+    esac
+done
+
+H=$(cd "$(dirname "$0")/.." && pwd) || exit 2
 AU="$H/agent-utils/bin"
 AGENT="${1:-coordinator}"
 CONFIG="${2:-ops.yaml}"
 STATE="${3:-.tick-hub}"
 cd "$H" || exit 2
-mkdir -p "$STATE"
+if ! mkdir -p -- "$STATE"; then
+    echo "tick-deliver: can't create the state directory $STATE" >&2
+    exit 2
+fi
 out="$STATE/last-tick.txt"
 err="$STATE/last-tick.err"
 msg="$STATE/message.txt"
 lines="$STATE/deliver.txt"
 record="$STATE/last-message-id"
+pending="$STATE/pending-tick.txt"
+pending_id="$STATE/pending-tick-id"
+
+# A directory wearing a state file's name would take a rename into
+# itself and read as success, so the state is judged before it's used.
+for path in "$out" "$err" "$msg" "$lines" "$record" "$pending" "$pending_id" \
+        "$STATE/.tick-deliver.lock"; do
+    if [ -e "$path" ] && [ ! -f "$path" ]; then
+        echo "tick-deliver: $path isn't a regular file; tick not run" >&2
+        exit 2
+    fi
+done
+
+# One run per state directory. The timer's own unit can't overlap
+# itself, but a manual run or a second unit pointed at the same state
+# could otherwise check the same receipt and flush beside it. Refuse
+# rather than wait: the run that holds the lock is doing this work,
+# and a hung one should be visible, not queued behind.
+command -v flock >/dev/null 2>&1 || {
+    echo "tick-deliver: flock isn't on PATH, so one run per state can't be kept; tick not run" >&2
+    exit 2
+}
+exec 9>>"$STATE/.tick-deliver.lock" || exit 2
+if ! flock -n 9; then
+    echo "tick-deliver: another tick-deliver holds $STATE; tick not run" >&2
+    exit 2
+fi
+
+# A state error after cadence was flushed keeps the pending tick, so
+# the next run can finish the same work once the cause is fixed.
+state_error() {
+    echo "tick-deliver: $1" >&2
+    exit 2
+}
+
+# Publish $2 as $1 through a temporary in the same directory, checked
+# at each step. Fixed temporary names are safe here because the lock
+# admits one run, and a crash can't accumulate them.
+write_atomic() {
+    printf '%s\n' "$2" > "$1.tmp" || state_error "can't write $1.tmp; tick state kept"
+    mv -f -- "$1.tmp" "$1" || state_error "can't publish $1; tick state kept"
+}
+
+# The ids this script writes are one plain token. A record holding
+# anything else wasn't written here, and guessing at it could spend
+# cadence beside a live message, so it's refused by name instead.
+read_id() {
+    value=$(cat -- "$1") || return 1
+    case $value in
+        ""|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    printf '%s' "$value"
+}
+
+# The id in $1, or a refusal naming it. Callers can't fold this into a
+# test, because an exit inside a command substitution ends only the
+# subshell and the run would carry on with an empty id.
+require_id() {
+    read_id "$1" || state_error "$1 doesn't hold one message id; tick not run"
+}
 
 # Queue message.txt under the recorded id $1 and exit with the send's
 # outcome. The TTL covers one busy hour, and the supersede key is one per
@@ -59,20 +206,117 @@ deliver() {
     exit "$rc"
 }
 
+# The lines of the pending tick that need action, in deliver.txt.
+# A HEALTH name is free text from the config, so the status can't be
+# trusted to be the third word: "nightly build" pushed a stale check
+# out of the message entirely, while an ok check with "stale" in its
+# name was delivered. The line is judged from its fixed tail instead.
+# tick-hub escapes quotes in the detail, so the last ' detail="'
+# opens the real detail even when the name carries a lookalike, and
+# the three fields before it have to be the status, the age and the
+# threshold. A HEALTH line that doesn't end that way, and any line
+# type this copy doesn't know, goes out as an error naming it.
+extract_lines() {
+    awk '
+        function emit(line) {
+            if (header != "" && !shown) { print header; shown = 1 }
+            print line
+        }
+        function unknown(line) {
+            emit("ERROR: tick-deliver: unrecognised tick line: " line)
+        }
+        function health_status(line,    pos, rest, i, head, n, parts) {
+            if (substr(line, length(line), 1) != "\"") return ""
+            pos = 0; rest = line
+            while ((i = index(rest, " detail=\"")) > 0) {
+                pos += i
+                rest = substr(line, pos + 1)
+            }
+            if (pos == 0) return ""
+            head = substr(line, 1, pos - 1)
+            n = split(head, parts, " ")
+            if (n < 5 || parts[1] != "HEALTH:") return ""
+            if (parts[n] !~ /^threshold_secs=[0-9]+$/) return ""
+            if (parts[n - 1] !~ /^age_secs=(NA|[0-9]+)$/) return ""
+            if (parts[n - 2] != "ok" && parts[n - 2] != "stale" && \
+                    parts[n - 2] != "missing") return ""
+            return parts[n - 2]
+        }
+        /^\[tick-hub: .*\]$/ { header = $0; shown = 0; next }
+        /^$/ { next }
+        /^(ACTION|ERROR|NO_RESULT|SKIPPED): / { emit($0); next }
+        /^(NOTE|CLEAN|SUPPRESSED): / { next }
+        /^HEALTH: / {
+            status = health_status($0)
+            if (status == "stale" || status == "missing") emit($0)
+            else if (status == "") unknown($0)
+            next
+        }
+        { unknown($0) }
+    ' "$pending" > "$lines.tmp" ||
+        state_error "can't read $pending; the flushed tick is kept there"
+    mv -f -- "$lines.tmp" "$lines" ||
+        state_error "can't publish $lines; the flushed tick is kept in $pending"
+}
+
+# Finish the pending tick under its recorded id: prove it quiet, or
+# publish its message and record and send it. The pending tick stands
+# until a receipt proves the message terminal, which is what lets a
+# missing message.txt be rebuilt instead of lost.
+finish_pending() {
+    id=$1
+    ln -f -- "$pending" "$out" 2>/dev/null ||
+        cp -- "$pending" "$out" ||
+        state_error "can't publish $out; the flushed tick is kept in $pending"
+    extract_lines
+    if [ ! -s "$lines" ]; then
+        rm -f -- "$pending" "$pending_id" ||
+            state_error "can't clear the quiet tick in $pending"
+        exit 0
+    fi
+    { printf 'tick-hub (from %s-tick-hub.timer):\n' "$(basename "$H")" &&
+        cat -- "$lines"; } > "$msg.tmp" ||
+        state_error "can't write $msg.tmp; the flushed tick is kept in $pending"
+    mv -f -- "$msg.tmp" "$msg" ||
+        state_error "can't publish $msg; the flushed tick is kept in $pending"
+    write_atomic "$record" "$id"
+    deliver "$id"
+}
+
 # Send the recorded tick again under its recorded id, spending no
-# cadence. With no message left to send there is nothing to recover:
-# say so and clear the record, rather than wedge every later tick.
+# cadence. A message that went missing is rebuilt from its pending
+# tick when that still stands; with neither left there is nothing to
+# recover, so say so and clear the record rather than wedge every
+# later tick.
 resend_recorded() {
     if [ ! -s "$msg" ]; then
+        if [ -f "$pending" ] && [ -f "$pending_id" ]; then
+            held=$(require_id "$pending_id") || exit 2
+            [ "$held" = "$id" ] && finish_pending "$id"
+        fi
         echo "tick-deliver: recorded tick $id has no message to resend; clearing its record" >&2
-        rm -f "$record"
+        rm -f -- "$record" || state_error "can't clear $record"
         return
     fi
     deliver "$id"
 }
 
-if [ -s "$record" ]; then
-    id=$(cat "$record")
+# A terminal receipt clears the record, and the pending tick with it
+# when the pending tick is the one that produced the message. Any
+# other pending tick is distinct work and stands.
+clear_terminal() {
+    if [ -f "$pending" ] && [ -f "$pending_id" ]; then
+        held=$(require_id "$pending_id") || exit 2
+        if [ "$held" = "$id" ]; then
+            rm -f -- "$pending" "$pending_id" ||
+                state_error "can't clear the delivered tick in $pending"
+        fi
+    fi
+    rm -f -- "$record" || state_error "can't clear $record"
+}
+
+if [ -e "$record" ]; then
+    id=$(require_id "$record") || exit 2
     receipt=$("$AU/agentctl" receipt "$AGENT" "$id")
     rc=$?
     case "$rc" in
@@ -89,7 +333,7 @@ if [ -s "$record" ]; then
             case "$receipt" in
                 *'"state": "unknown"'*|*'"state":"unknown"'*)
                     # The queue never held it: its cadence was spent and
-                    # message.txt is the only copy, so send that copy
+                    # the recorded message is the work, so send that
                     # under the recorded id instead of a fresh tick.
                     resend_recorded
                     ;;
@@ -105,13 +349,13 @@ if [ -s "$record" ]; then
             # same id, which rechecks arrival before requeueing, and
             # the record stands while it still ends failed.
             case "$receipt" in
-                *'"reached_pane": "yes"'*|*'"reached_pane":"yes"'*) rm -f "$record" ;;
+                *'"reached_pane": "yes"'*|*'"reached_pane":"yes"'*) clear_terminal ;;
                 *) resend_recorded ;;
             esac
             ;;
         0|65)
             # Delivered or cancelled: nothing live waits.
-            rm -f "$record"
+            clear_terminal
             ;;
         *)
             echo "agentctl receipt failed (exit $rc); tick not run" >&2
@@ -122,30 +366,31 @@ fi
 
 "$AU/agentctl" drain "$AGENT" --ready-timeout 0 >/dev/null 2>&1
 
-"$AU/tick-hub" tick --config "$CONFIG" --fired-state "$STATE/state" \
-    --flush --no-header > "$out" 2> "$err"
-rc=$?
-if [ "$rc" -ne 0 ]; then
-    echo "tick-hub failed (exit $rc):" >&2
-    cat "$err" "$out" >&2
-    exit "$rc"
+# An earlier run flushed this tick and didn't finish it. Its cadence
+# is already spent, so it finishes here under its own id and no fresh
+# tick runs beside it.
+if [ -f "$pending" ]; then
+    [ -f "$pending_id" ] ||
+        state_error "$pending has no $pending_id beside it; tick not run"
+    id=$(require_id "$pending_id") || exit 2
+    finish_pending "$id"
 fi
 
-awk '
-    function emit(line) {
-        if (header != "" && !shown) { print header; shown = 1 }
-        print line
-    }
-    /^\[tick-hub: / { header = $0; shown = 0; next }
-    /^(ACTION|ERROR|NO_RESULT|SKIPPED):/ { emit($0); next }
-    /^HEALTH:/ && ($3 == "stale" || $3 == "missing") { emit($0) }
-' "$out" > "$lines"
-[ -s "$lines" ] || exit 0
-
-{
-    echo "tick-hub (from $(basename "$H")-tick-hub.timer):"
-    cat "$lines"
-} > "$msg"
+# Record the id before the flush, then land the tick in the pending
+# file before anything reads it. Only tick-hub's own failure leaves
+# no pending tick, with its output kept for diagnosis.
 id="tick-hub-$(date +%s)-$$"
-printf '%s\n' "$id" > "$record.$$" && mv "$record.$$" "$record"
-deliver "$id"
+write_atomic "$pending_id" "$id"
+"$AU/tick-hub" tick --config "$CONFIG" --fired-state "$STATE/state" \
+    --flush --no-header > "$pending.tmp" 2> "$err"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    mv -f -- "$pending.tmp" "$out" 2>/dev/null
+    rm -f -- "$pending_id"
+    echo "tick-hub failed (exit $rc):" >&2
+    cat -- "$err" "$out" >&2
+    exit "$rc"
+fi
+mv -f -- "$pending.tmp" "$pending" ||
+    state_error "can't publish $pending; the flushed tick is in $pending.tmp"
+finish_pending "$id"
