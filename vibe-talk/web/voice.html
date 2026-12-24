@@ -2855,6 +2855,14 @@
                         server never writes that file — it would otherwise come back on the next restart
                         — and the hidden list below offers it back.
                       -->
+                      <!--
+                        `#3418 hide-channel`. Hide beside Remove, and the two couldn't be more
+                        different underneath. Remove takes the channel off the server's list,
+                        so search and the command line lose it too. Hide is a synced setting
+                        about the picker alone: the channel leaves the picker's list for its
+                        Hidden submenu, and everything else keeps seeing it.
+                      -->
+                      <button id="hide-channel" class="secondary" type="button" hidden>Hide</button>
                       <button id="remove-channel" class="secondary" type="button" hidden>Remove</button>
                       <button id="open-add-channel" class="secondary" type="button" aria-expanded="false" aria-controls="add-channel-fields">Add a channel</button>
                       <!-- `#19 channel-browser`. Only offered when the server says the bridge can list its
@@ -3083,10 +3091,10 @@
                   -->
                   <section class="settings-group" id="hidden-channels" hidden>
                     <div class="group-head">
-                      <h3 title="Channels from this server's configuration that you took off your list."><button class="fold-toggle" id="fold-hidden-channels" type="button" aria-expanded="false" aria-controls="fold-hidden-channels-body">Hidden channels</button></h3>
+                      <h3 title="Channels from this server's configuration that you took off your list."><button class="fold-toggle" id="fold-hidden-channels" type="button" aria-expanded="false" aria-controls="fold-hidden-channels-body">Removed channels</button></h3>
                     </div>
                     <div class="fold-body" id="fold-hidden-channels-body" hidden="until-found">
-                      <ul id="hidden-channel-list" class="channel-directory" aria-label="Hidden channels"></ul>
+                      <ul id="hidden-channel-list" class="channel-directory" aria-label="Removed channels"></ul>
                     </div>
                   </section>
                 </div>
@@ -4156,7 +4164,7 @@
                 and the Channel Settings header defaults to it. Its choice shows the mode
                 they all have, or <em>Mixed</em> when they differ, and Save
                 sets the one chosen on every channel whose chat service can clear unread, saying how
-                many it reached. Rename and Remove name one channel, so they step aside; Add and
+                many it reached. Rename, Hide and Remove name one channel, so they step aside; Add and
                 Browse stay. Where this server reads several chat services it is all of the chosen
                 service's channels, <strong>All Slack channels</strong> for example, and never
                 reaches another service's. Who is who, at the foot of this group, lists one
@@ -4168,7 +4176,7 @@
                 channel you are reading. The channel picker under it lists only that service's
                 channels, the line under the Service says what it does here (how new messages
                 arrive, threads, adding by link, browsing, clearing unread), and Add, Browse and the
-                hidden channels are that service's. Once two or more services have channels, the
+                removed channels are that service's. Once two or more services have channels, the
                 channel picker on the bar groups them under their service's name.
               </p>
               <p class="hint">
@@ -4185,12 +4193,22 @@
                 is not somewhere the agent can be told to post.
               </p>
               <p class="hint">
-                Any channel can be <strong>removed</strong> from your list here. One added here is
-                forgotten. One that came from the server's configuration file is
-                <strong>hidden</strong> instead, because the server never writes that file: it stays
-                off your list across restarts, and <strong>Show again</strong> under
-                <strong>Hidden channels</strong>, folded at the foot of this group with how many there
-                are, puts it back. Adding it again from Browse or by its id does the same.
+                <strong>Hide</strong> takes a channel out of the channel picker and changes
+                nothing else. The server still reads it, so search finds its messages and the
+                command line still sees it. While any channels are hidden, the picker ends with
+                a <strong>Hidden</strong> entry; choosing that opens the hidden channels as a
+                submenu, where you pick one to read it. The choice is kept on the server, so
+                your other devices hide the same channels. <strong>Show in picker</strong>, in
+                the same place here, puts one back.
+              </p>
+              <p class="hint">
+                Any channel can be <strong>removed</strong> from your list here, and that one is
+                gone from the server: its cached messages go with it, so neither search nor the
+                command line can find it. One added here is forgotten. One that came from the
+                server's configuration file stays off the list across restarts, because the
+                server never writes that file, and <strong>Put back</strong> under
+                <strong>Removed channels</strong>, folded at the foot of this group with how many
+                there are, puts it back. Adding it again from Browse or by its id does the same.
               </p>
               <h2>What to call a channel</h2>
               <p class="hint">

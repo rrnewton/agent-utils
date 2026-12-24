@@ -137,3 +137,5 @@ export {
   withoutMenuLabels,
 } from "./labels.ts";
 export type { LabelNameCheck, LabelState, LabelledMessage } from "./labels.ts";
+export { PICKER_HIDDEN_KEY, PICKER_HIDDEN_KEPT, createPickerHidden, parsePickerHidden } from "./pickerhidden.ts";
+export type { PickerHidden, PickerHiddenStorage } from "./pickerhidden.ts";

@@ -31,7 +31,12 @@ export interface ChannelDirectoryViewDependencies {
   activeChannelKey: string;
   el(id: string): HTMLElement;
   selectedChannelId(): string;
-  selectionOwner(): { selectChannel(id: string): void };
+  selectionOwner(): {
+    selectChannel(id: string): void;
+    subscribe?(listener: (snapshot: { readonly channelId: string }) => void): () => void;
+  };
+  /** `#3418 hide-channel`. Which channels the owner hid from this picker. */
+  pickerHidden: { ids(): ReadonlySet<string>; hidden(id: unknown): boolean };
   renderLiveState(): void;
   keepWindowItem(key: string, value: string | null): void;
   windowItem(key: string): string | null;
@@ -42,6 +47,8 @@ export interface ChannelDirectoryViewDependencies {
   boxes(): ChannelBoxes;
   /** The bar's picker was rebuilt (`#3417`): Documents points it back at its scope where it's up. */
   pickerFilled?(): void;
+  /** Run `act` once the current task is done (`setTimeout(act, 0)`). */
+  afterThisTask(act: () => void): void;
 }
 
 /** A channel as anything the server calls one may be handed to `channelName`. */
@@ -65,6 +72,18 @@ export interface ChannelDirectoryView {
   storedActiveChannel(): string;
   rememberActiveChannel(chosen?: boolean): void;
   fillChannelSelect(id: string): void;
+  /**
+   * `#3418 hide-channel`. Take the picker's own submenu entry, where
+   * `value` is one: the picker redraws at the other level and opens
+   * again, and no channel was chosen. False for a channel.
+   */
+  choosePickerLevel(value: string): boolean;
+  /** `#3418`. Back to the level the channel being read is on, as the picker is left. */
+  resetPickerLevel(force?: boolean): void;
+  /** `#3418`. A key the picker itself heard, which means its list was closed. */
+  notePickerKey(key: string): void;
+  /** `#3418`. A pointer anywhere on the page: whatever key or dismissal grace stood is spent. */
+  notePickerPointer(): void;
   adoptChannelList(payload: { channels?: ChannelInfo[]; hidden_channels?: ChannelInfo[] } | null | undefined): void;
 }
 
@@ -111,7 +130,7 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
 
   const NO_CHANNEL_TO_READ =
     "no channel to read — your channel list is empty. " +
-    "Add one, or show a hidden one again, in Settings.";
+    "Add one, or put a removed one back, in Settings.";
 
   /** The chat service as a noun phrase: its configured name, or a generic one. */
   function chatServiceName(): string {
@@ -177,6 +196,85 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
     return channelGroups().length >= 2;
   }
 
+  // --- channels hidden from the picker -------------------------------------------------------------
+  //
+  // `#3418 hide-channel`. The owner: "if I simply hide it, it will stop polluting my channel
+  // picker in the app but will still be available to search. In order to find the previously
+  // hidden channels, I suggest that if there are a non-zero number of hidden channels that we
+  // [have a] hidden option in the channel picker and if you pick that it goes into a sub menu
+  // to actually pick which hidden channel".
+  //
+  // The picker is a native <select>, and it stays one: a custom menu would give up the phone's
+  // own picker, type-ahead and the keys. A native select has no submenu, though — an <optgroup>
+  // is only a heading, with every hidden channel still in the list it was hidden from. So the
+  // select carries one level at a time. The main level lists the channels that aren't hidden,
+  // and, only while some are, a last entry "Hidden (n) ›". Choosing that entry chooses no
+  // channel: the select redraws with "‹ Channels" and the hidden ones, and opens again. Where
+  // the platform won't reopen it from code, it stands at that level for the next tap, and
+  // leaving the picker puts it back on the level the channel being read is on.
+  //
+  // The channel being read is never lost in either level. Where it isn't in the level drawn,
+  // it rides as a hidden option of its own, which the closed picker shows and the open list
+  // doesn't, so the bar always names what you're reading. Choosing a channel any other way —
+  // a search hit, a link, Back — moves the picker to that channel's level, through the
+  // selection's own subscription below.
+
+  /** The picker's submenu entries: no id a chat service gives a channel starts with "*". */
+  const HIDDEN_LEVEL = "*hidden";
+  const CHANNELS_LEVEL = "*channels";
+
+  /** Which level the bar's picker is drawn at. */
+  let pickerLevel: "channels" | "hidden" = "channels";
+  /** While the picker is being drawn, its own choice of the showing channel moves no level. */
+  let drawingPicker = false;
+  /**
+   * Whether a key that moves a closed select just reached the picker, in this task only.
+   * An open native list swallows its keys, so a keydown the page hears proves the list was
+   * closed at that instant, where arrows and type-ahead step the value and fire change from
+   * that key's own default, inside its task. The submenu entries don't act on that change:
+   * a closed ArrowDown onto Hidden would otherwise pop the submenu open, and one from the
+   * standing option in a dismissed submenu would flip straight back before the reader
+   * reached any hidden channel (probed in Chromium 149). The guard expires with the task,
+   * because it doesn't prove a later change came from a closed list — Space and, on a Mac,
+   * the arrows open a focused picker rather than stepping it, and Ctrl/Cmd+K with the picker
+   * already focused lets the select hear "k" before `pickChannel()` opens the list, so a
+   * standing flag would refuse the Hidden entry the reader then picks from the open list.
+   */
+  let closedKey = false;
+  /** Which key the closed-key guard and its expiry belong to; a newer key supersedes both. */
+  let closedKeyToken = 0;
+  /**
+   * Whether a level choice is still waiting for its dismissal to settle. Dismissing a native
+   * picker may blur the select on some phones, and a blur that reset the level at once would
+   * make the submenu unreachable where showPicker() is refused, so the blur that arrives with
+   * the dismissal settles nothing. The grace is bounded to that dismissal, though, since
+   * where dismissal doesn't blur — Escape or a click outside an open desktop list, with focus
+   * staying on the select — the reader's real departure is the next blur there is. It ends
+   * when the picker reopened (a task later, so a blur already on its way still counts as the
+   * dismissal's), and any key the picker hears or pointer anywhere on the page spends it,
+   * because a departure the reader makes is always one of those first: Tab is a keydown on
+   * the select, and a click elsewhere is a pointerdown before focus moves.
+   */
+  let levelJustChosen = false;
+  /** Which level choice the grace belongs to; a newer choice supersedes its expiry. */
+  let levelChoiceToken = 0;
+
+  /** The server's channels split by the owner's hide choices, each in the server's order. */
+  function pickerSplit(): { visible: ChannelInfo[]; hidden: ChannelInfo[] } {
+    const ids = deps.pickerHidden.ids();
+    const visible: ChannelInfo[] = [];
+    const hidden: ChannelInfo[] = [];
+    for (const channel of deps.directory().channels()) {
+      (ids.has(String(channel.id)) ? hidden : visible).push(channel);
+    }
+    return { visible, hidden };
+  }
+
+  /** The level channel `id` is on, or the main one for no channel. */
+  function levelOf(id: string): "channels" | "hidden" {
+    return id && deps.pickerHidden.hidden(id) && deps.directory().known(id) ? "hidden" : "channels";
+  }
+
   /**
    * The channels in the order the bar's picker shows them: grouped by service when it is, else the
    * server's own order. Alt+↑ and Alt+↓ step through this order, and a picker with nothing to keep
@@ -186,10 +284,19 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
     return channelsAlphabetical(channels, (channel) => pickerName(channelName(channel)));
   }
 
+  function orderOf(channels: ChannelInfo[]): ChannelInfo[] {
+    return channelGroups(channels).length >= 2
+      ? channelGroups(channels).flatMap((group) => group.channels)
+      : alphabetical(channels);
+  }
+
+  /**
+   * The channels Alt+↑ and Alt+↓ step through: the main level's, in its order (`#3418`).
+   * A hidden channel is out of the picker, so stepping doesn't walk into one either;
+   * `stepChannel` leaves a hidden channel being read for the nearest end of this list.
+   */
   function channelsInPickerOrder(): ChannelInfo[] {
-    return channelsGrouped()
-      ? channelGroups().flatMap((group) => group.channels)
-      : alphabetical(deps.directory().channels());
+    return orderOf(pickerSplit().visible);
   }
 
 
@@ -267,11 +374,36 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
    */
   function fillChannelSelect(id: string): void {
     if (id === "settings-channel") return deps.boxes().fillSettingsSelect();
-    const select = deps.el(id);
+    const select = deps.el(id) as HTMLSelectElement;
     // Restore only an ID still present in the server's current channel list. Settings has its own
     // picker and must not change the remembered reading destination merely by editing a channel.
     // The bar's picker shows the selection (`navigation`), so its channel is the selection's.
     const chosen = deps.selectedChannelId() || storedActiveChannel();
+    const { visible, hidden } = pickerSplit();
+    // A level with nothing in it isn't a level: no hidden channels means no submenu, and
+    // every channel hidden means the submenu is the only list there is.
+    if (pickerLevel === "hidden" && hidden.length === 0) pickerLevel = "channels";
+    if (pickerLevel === "channels" && visible.length === 0 && hidden.length > 0) pickerLevel = "hidden";
+    // Which channel a fresh window opens on is still the server's first, as it always was,
+    // except that a hidden one isn't where a fresh window starts (`#3418`): the first channel
+    // still in the picker, and a hidden one only where they're all hidden. A channel this
+    // window or device remembers is kept even where it's hidden, because that's where the
+    // reader left off.
+    const groupedVisible = channelGroups(visible).length >= 2;
+    const opening = visible.length > 0 ? (groupedVisible ? orderOf(visible) : visible) : hidden;
+    const all = deps.directory().channels();
+    const showing = all.some((channel) => String(channel.id) === String(chosen))
+        ? chosen
+        : opening.length > 0
+          ? opening[0]!.id
+          : "";
+    // Opening on a remembered hidden channel opens at its level, rather than at a main
+    // level that doesn't list the channel being read. Only where nothing was chosen yet:
+    // a redraw while the reader browses the other level keeps that level.
+    if (!deps.selectedChannelId() && showing) {
+      pickerLevel = levelOf(String(showing));
+    }
+    const drawn = pickerLevel === "hidden" ? hidden : visible;
     select.replaceChildren();
     const optionFor = (channel: ChannelInfo): HTMLOptionElement => {
       const option = document.createElement("option");
@@ -279,11 +411,28 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
       option.textContent = pickerName(channelName(channel));
       return option;
     };
-    // `#355 provider-grouped-channels`. The bar's picker groups its channels by service once two or
-    // more have channels; each group is an <optgroup>, so the open list has a header per service.
-    const grouped = channelsGrouped();
-    if (grouped) {
-      for (const group of channelGroups()) {
+    const entryFor = (value: string, words: string): HTMLOptionElement => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = words;
+      return option;
+    };
+    // The channel being read, where this level doesn't list it: a hidden option, which the
+    // closed picker shows and the open list leaves out.
+    const current = all.find((channel) => String(channel.id) === String(showing));
+    if (current && !drawn.some((channel) => String(channel.id) === String(showing))) {
+      const standing = optionFor(current);
+      standing.hidden = true;
+      select.append(standing);
+    }
+    if (pickerLevel === "hidden" && visible.length > 0) {
+      select.append(entryFor(CHANNELS_LEVEL, "‹ Channels"));
+    }
+    // `#355 provider-grouped-channels`. Each level groups its channels by service once two or
+    // more have channels there; each group is an <optgroup>, so the open list has a header
+    // per service, and two hidden channels called "general" still say which is which.
+    if (channelGroups(drawn).length >= 2) {
+      for (const group of channelGroups(drawn)) {
         const header = document.createElement("optgroup");
         // The attribute, not the property of that name: reading or writing a `label` property is
         // what the server's `#39 channel-alias` guard counts, as a channel named past its alias.
@@ -292,21 +441,132 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
         select.append(header);
       }
     } else {
-      for (const channel of channelsInPickerOrder()) select.append(optionFor(channel));
+      for (const channel of orderOf(drawn)) select.append(optionFor(channel));
     }
-    // The list is alphabetical (#3208); which channel a fresh window opens
-    // on is still the server's first, as it always was.
-    const order = grouped ? channelsInPickerOrder() : deps.directory().channels();
-    const showing = order.some((channel) => String(channel.id) === String(chosen))
-        ? chosen
-        : order.length > 0
-          ? order[0]!.id
-          : "";
+    if (pickerLevel === "channels" && hidden.length > 0) {
+      select.append(entryFor(HIDDEN_LEVEL, `Hidden (${hidden.length}) ›`));
+    }
+    // The label stays "channel" at either level: the closed value is often a channel from
+    // the other one, and the entries themselves say where they go.
+    select.setAttribute("aria-label", "channel");
     // The bar's picker is redrawn onto the selection, which this keeps on its channel or moves to the
     // first: through its owner, whose picker then shows it.
-    deps.selectionOwner().selectChannel(String(showing));
+    drawingPicker = true;
+    try {
+      deps.selectionOwner().selectChannel(String(showing));
+    } finally {
+      drawingPicker = false;
+    }
+    select.value = String(showing);
     rememberActiveChannel();
     deps.pickerFilled?.();
+  }
+
+  /** `#3418`. The picker's submenu entry chooses no channel; it changes the level. */
+  function choosePickerLevel(value: string): boolean {
+    const closed = closedKey;
+    closedKey = false;
+    closedKeyToken += 1;
+    if (value !== HIDDEN_LEVEL && value !== CHANNELS_LEVEL) return false;
+    if (closed) {
+      // Arrows or type-ahead on the closed picker: the list stops where it stood, as it
+      // does at either end, rather than a menu popping open under a keystroke.
+      fillChannelSelect("discord-channel");
+      return true;
+    }
+    pickerLevel = value === HIDDEN_LEVEL ? "hidden" : "channels";
+    levelJustChosen = true;
+    const choice = ++levelChoiceToken;
+    fillChannelSelect("discord-channel");
+    // Open the level just drawn. The choice that asked for it was the reader's own gesture,
+    // so the platforms that gate showPicker() on one allow this; where one still refuses,
+    // the picker stands at the new level and the next tap opens it there. A frame later,
+    // because the list the reader chose from is still closing in this one.
+    const select = deps.el("discord-channel") as HTMLSelectElement & { showPicker?: () => void };
+    if (typeof select.focus === "function") select.focus();
+    const open = () => {
+      try {
+        // Only where the picker still holds the reader: a frame that opens a menu after
+        // focus moved on would take the screen from whatever they moved to. Focus elsewhere
+        // also means the reader has left, whatever blur the dismissal spared, so the level
+        // settles here rather than standing in the submenu.
+        const active = typeof document === "object" ? document.activeElement : null;
+        if (active && active !== select && active !== document.body) {
+          if (choice === levelChoiceToken) resetPickerLevel(true);
+          return;
+        }
+        if (typeof select.showPicker !== "function") return;
+        select.showPicker();
+        // The new level is open, so the dismissal this grace exists for is over. It ends a
+        // task later rather than at once, because that dismissal's blur may already be on
+        // its way, and it mustn't reset the level under the open list.
+        deps.afterThisTask(() => {
+          if (choice === levelChoiceToken) levelJustChosen = false;
+        });
+      } catch (_error) {
+        // Refused: the level stands for the next tap, and the grace stands with it until
+        // the dismissal's blur or the reader's next key or pointer spends it.
+      }
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(open);
+    else open();
+    return true;
+  }
+
+  /** `#3418`. Leaving the picker puts it back on the level the channel being read is on. */
+  function resetPickerLevel(force = false): void {
+    closedKey = false;
+    closedKeyToken += 1;
+    if (levelJustChosen && !force) {
+      levelJustChosen = false;
+      return;
+    }
+    levelJustChosen = false;
+    const wanted = levelOf(deps.selectedChannelId());
+    if (wanted === pickerLevel) return;
+    pickerLevel = wanted;
+    fillChannelSelect("discord-channel");
+  }
+
+  /**
+   * `#3418`. A key the picker heard: its list was closed, where the key moves the value, and
+   * the change that key's own default fires is the only one the guard covers. The key is also
+   * the reader acting again after a level choice, so it spends the dismissal grace: Tab away
+   * from a submenu Escape dismissed without a blur settles the level on the blur that follows.
+   */
+  function notePickerKey(key: string): void {
+    levelJustChosen = false;
+    closedKey = ["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End",
+      "PageDown", "PageUp"].includes(key) || key.length === 1;
+    const token = ++closedKeyToken;
+    if (!closedKey) return;
+    deps.afterThisTask(() => {
+      if (token === closedKeyToken) closedKey = false;
+    });
+  }
+
+  /**
+   * `#3418`. A pointer anywhere on the page, before focus moves: a tap on the picker itself,
+   * or the click elsewhere that takes focus away from it. Either way the reader is acting
+   * again, so neither a closed key nor a dismissal grace from before it still stands.
+   */
+  function notePickerPointer(): void {
+    closedKey = false;
+    closedKeyToken += 1;
+    levelJustChosen = false;
+  }
+
+  // A channel chosen any other way — a search hit in a hidden channel, a link, Back —
+  // moves the picker to that channel's level, so the bar can always name what's being read.
+  const owner = deps.selectionOwner();
+  if (typeof owner.subscribe === "function") {
+    owner.subscribe((snapshot) => {
+      if (drawingPicker) return;
+      const wanted = levelOf(snapshot.channelId);
+      if (wanted === pickerLevel) return;
+      pickerLevel = wanted;
+      fillChannelSelect("discord-channel");
+    });
   }
 
   /** Take the server's whole answer about the list: both pickers, the hidden list, the cache. */
@@ -325,6 +585,6 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
     NO_CHANNEL_TO_READ, UNDESCRIBED_SERVICE, channelName, chatServiceName, learnProviders,
     providerOfChannel, serviceLabel, channelGroups, channelsGrouped, channelsInPickerOrder,
     applyChannelProvider, pickerName, knownChannel, storedActiveChannel, rememberActiveChannel,
-    fillChannelSelect, adoptChannelList,
+    fillChannelSelect, choosePickerLevel, resetPickerLevel, notePickerKey, notePickerPointer, adoptChannelList,
   };
 }

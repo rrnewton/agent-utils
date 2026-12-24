@@ -3029,6 +3029,44 @@ test("`#607 server-side-search`: hits the page already holds are not repeated, a
   assert.equal(page.el("search-further").hidden, true, "Search further back is one channel's");
 });
 
+test("`#3418 hide-channel`: a channel hidden from the picker is still searched, and its hit is drawn", async () => {
+  // The owner's line: hidden "will still be available to search". The server's half is
+  // proved over a real cache in tests/message_cache_serve.rs; this is the page's, where
+  // a picker filter leaking into the channel list would drop the hit or its scope.
+  const hidden = { id: "2220000000000000002", label: "build noise", alias: null, writable: true };
+  const page = newPage(new Map([["vibe-talk.voice.picker-hidden-channels", JSON.stringify([hidden.id])]]));
+  page.messageCache = messageCacheStatus();
+  page.channels = [{ ...CHANNEL }, { ...hidden }];
+  const data = threadData();
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await pickThread(page, "flat");
+  assert.ok(page.el("discord-channel").children.some((option) => option.value === "*hidden"),
+    "the premise: the channel isn't hidden from the picker");
+  assert.ok(!page.el("discord-channel").children.some((option) => option.value === hidden.id && !option.hidden),
+    "the premise: the picker still lists it");
+  const held = page.messages.find((m) => m.id === "202");
+  const elsewhere = { ...message({ id: "990", content: "a kestrel in the hidden channel", timestamp: "2026-08-03T09:00:00Z" }),
+    channel_id: hidden.id };
+  page.serverSearch = async (path) => (path.startsWith("/api/v1/search?")
+    ? searchAnswer([elsewhere, held], [searchedScope(), searchedScope({ channel: { ...CHANNEL, id: hidden.id, label: "build noise" }, whole: true, expanding: false })])
+    : searchAnswer([held], [searchedScope()]));
+  await searchServer(page, "answer");
+  await expandServer(page);
+  await page.el("search-all-channels").setChecked(true);
+  await page.settle();
+  page.expireTimers(SERVER_SEARCH_DELAY_MS);
+  await page.settle();
+  const quoted = page.el("discord-log").children.filter((li) => li.getAttribute("data-server-hit"));
+  assert.deepStrictEqual(quoted.map((li) => li.getAttribute("data-id")), ["990"],
+    "search dropped a hidden channel's hit");
+  assert.ok(quoted[0].descendants().some((n) => n.textContent === "Show in channel"),
+    "a hidden channel's hit has no way to its channel");
+  assert.match(page.el("search-scope").textContent, / · server: 2 of 2 channels, /);
+});
+
 test("`#1797 vibe-talk-search-bucket-toggles`: in a thread, this thread's server hits are cards and the other thread's wait behind its bucket chip", async () => {
   const page = await serverSearchPage("thread:spaces/A/threads/one & two");
   const first = { id: "spaces/A/threads/one & two", root_message_id: "201", is_root: true,

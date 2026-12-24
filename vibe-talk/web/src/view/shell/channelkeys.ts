@@ -79,15 +79,21 @@ export function createChannelKeys(deps: ChannelKeysDependencies): ChannelKeys {
       const picker = deps.picker();
       if (picker.hidden || picker.disabled) return false;
       // In the order shown, across service groups. `#355 provider-grouped-channels`.
-      // Documents shows All channels at the head (`#3417`), so the keys
-      // step through it too; the channel view never offers it.
+      // The main level's channels only (`#3418 hide-channel`), so stepping never
+      // walks into a channel the owner hid. Documents shows All channels at the
+      // head (`#3417`), so the keys step through it too; the channel view never
+      // offers it. From a hidden channel being read, or a hidden Documents
+      // scope, which isn't in that order, a step leaves for the end it points
+      // at rather than doing nothing: down enters at the head (All, over
+      // Documents), and up at the last channel still in the picker.
       const all = deps.allChannels ?? "*";
       const order: readonly SteppedChannel[] = documents
         ? [{ id: all }, ...deps.channelsInPickerOrder()]
         : deps.channelsInPickerOrder();
       const standing = documents ? (deps.documentsScope?.() ?? all) : deps.selectedChannelId();
       const at = order.findIndex((channel) => String(channel.id) === String(standing));
-      const next = at < 0 ? null : order[at + (event.key === "ArrowDown" ? 1 : -1)];
+      const down = event.key === "ArrowDown";
+      const next = at < 0 ? (down ? order[0] : order[order.length - 1]) : order[at + (down ? 1 : -1)];
       // At either end the list stops, rather than wrapping round to a channel at the other end.
       if (!next) return true;
       if (documents) deps.chooseDocumentsScope?.(String(next.id));

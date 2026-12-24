@@ -64,7 +64,7 @@ function addChannelForm(byLink: boolean, anyId: boolean, service: string): {
 function emptyServiceWords(browse: boolean, hiddenHere: boolean, serviceName: string): string {
   const ways = ["Add one"];
   if (browse) ways.push("browse");
-  if (hiddenHere) ways.push("show a hidden one again below");
+  if (hiddenHere) ways.push("put a removed one back below");
   const last = ways.pop() as string;
   const said = ways.length ? `${ways.join(", ")}, or ${last}` : last;
   return `No ${serviceName} channels on your list yet. ${said}.`;

@@ -718,3 +718,189 @@ async fn taking_a_channel_off_the_list_deletes_its_summaries_and_keeps_its_threa
         "a channel still on the list lost its summaries"
     );
 }
+
+/// The synced setting the page keeps picker-hidden ids in (`#3418 hide-channel`).
+const PICKER_HIDDEN_KEY: &str = "vibe-talk.voice.picker-hidden-channels";
+
+#[tokio::test]
+async fn hiding_a_channel_from_the_picker_takes_nothing_off_the_server() {
+    // `#3418 hide-channel`, and the distinction the owner drew: "if I remove it, I assume
+    // it will be completely removed from the server and for example agents using the vibe
+    // talk CLI will no longer be able to find messages from that previous work channel that
+    // is now deprecated. Whereas if I simply hide it, it will stop polluting my channel
+    // picker in the app but will still be available to search."
+    //
+    // Hiding is a synced setting about the picker, so this test writes it exactly as a page
+    // does and then asks every surface the remove test above asks, expecting the opposite.
+    // One channel through a real cache, server search and the CLI, hidden and then
+    // removed, is tests/message_cache_serve.rs's.
+    let harness = harness();
+    harness
+        .discord
+        .seed(&ChannelId(WRITE_CHANNEL.to_owned()), "codex-eng", "hello");
+    for key in summary_rows(&ChannelId(WRITE_CHANNEL.to_owned())) {
+        harness
+            .store
+            .cache_summary(&key, "somebody else's words, shortened", None)
+            .await
+            .expect("file");
+    }
+    let (status, body) = call(
+        &harness,
+        "PUT",
+        "/api/v1/client-settings",
+        Some(WRITE_TOKEN),
+        Some(json!({
+            "set": [{ "key": PICKER_HIDDEN_KEY, "value": format!("[\"{WRITE_CHANNEL}\"]"), "updated_ms": 0 }],
+            "seed": [],
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the server refused the choice: {body}"
+    );
+    let (_, held) = call(
+        &harness,
+        "GET",
+        "/api/v1/client-settings",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert!(
+        held["settings"]
+            .as_array()
+            .expect("settings")
+            .iter()
+            .any(|entry| entry["key"] == PICKER_HIDDEN_KEY),
+        "another device cannot read the choice back: {held}"
+    );
+    assert!(
+        harness
+            .store
+            .hidden_channels()
+            .await
+            .expect("read back")
+            .is_empty(),
+        "hiding from the picker reused the removed-channel state"
+    );
+    assert_eq!(
+        filed(&harness, &ChannelId(WRITE_CHANNEL.to_owned())).await,
+        [true, true, true],
+        "hiding deleted a summary, which only removing may do"
+    );
+
+    let (_, listing) = call(&harness, "GET", "/api/v1/channels", Some(READ_TOKEN), None).await;
+    assert_eq!(ids(&listing["channels"]), [READ_CHANNEL, WRITE_CHANNEL]);
+    let (_, config) = call(
+        &harness,
+        "GET",
+        "/api/v1/client-config",
+        Some(WRITE_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(ids(&config["channels"]), [READ_CHANNEL, WRITE_CHANNEL]);
+    // Absent, not an empty list: the contract skips `hidden_channels` while none are
+    // removed, even for the write scope that may see them.
+    assert_eq!(
+        config.get("hidden_channels"),
+        None,
+        "a picker-hidden channel joined the removed list: {config}"
+    );
+
+    let (status, inbox) = call(&harness, "GET", "/api/v1/inbox", Some(READ_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{inbox}");
+    let inboxed: Vec<&str> = inbox["channels"]
+        .as_array()
+        .expect("inbox rows")
+        .iter()
+        .map(|row| row["channel"]["id"].as_str().expect("an id"))
+        .collect();
+    assert!(inboxed.contains(&WRITE_CHANNEL), "{inbox}");
+
+    let listed = mcp(
+        &harness,
+        READ_TOKEN,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "list_channels", "arguments": {} },
+        }),
+    )
+    .await;
+    let text = listed["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("list_channels answered no text: {listed}"));
+    assert!(
+        text.contains(WRITE_LABEL),
+        "the agent lost a hidden channel: {text}"
+    );
+
+    // Searchable, both ways in. This harness arms no message cache, so the scope says the
+    // copy wasn't searched and why; what hiding must not do is drop the channel from the
+    // scopes, and a removal below shows that difference. Searching a real copy is
+    // tests/message_cache_serve.rs's.
+    let scopes = |body: &Value| -> Vec<String> {
+        body["scopes"]
+            .as_array()
+            .expect("scopes")
+            .iter()
+            .map(|scope| scope["channel"]["id"].as_str().expect("an id").to_owned())
+            .collect()
+    };
+    let (status, searched) = call(
+        &harness,
+        "GET",
+        "/api/v1/search?q=hello&tz=UTC",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{searched}");
+    assert!(
+        scopes(&searched).contains(&WRITE_CHANNEL.to_owned()),
+        "{searched}"
+    );
+    for path in ["messages", "page", "search?q=hello&tz=UTC"] {
+        let (status, body) = call(
+            &harness,
+            "GET",
+            &format!("/api/v1/channels/{WRITE_CHANNEL}/{path}"),
+            Some(READ_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path} lost a hidden channel: {body}"
+        );
+    }
+
+    // The same channel, removed: gone from the server's list and from search's scopes.
+    let (status, body) = remove(&harness, WRITE_CHANNEL).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, searched) = call(
+        &harness,
+        "GET",
+        "/api/v1/search?q=hello&tz=UTC",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert!(
+        !scopes(&searched).contains(&WRITE_CHANNEL.to_owned()),
+        "{searched}"
+    );
+    let (status, _body) = call(
+        &harness,
+        "GET",
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/search?q=hello&tz=UTC"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
