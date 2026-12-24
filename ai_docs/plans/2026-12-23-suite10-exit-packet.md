@@ -13,8 +13,52 @@ dedicated validation steps run those walks. Real registries from three
 released binaries read in place, core work arrives unknown, and ten drills
 cover takeover, torn events, merges, rollback, interrupted recycling, and
 lock identity. Human issues stayed byte-identical through every cycle.
-Capacity counters carry denominators and windows, though a few days of
-prototype dispatch can't yet argue for a lead store.
+The counters carry denominators and windows, and what they say is below.
+
+## What the exit review found, and where each stands
+
+**The merge driver (fixed).** `mb merge-driver run` merged correctly and then
+exited 1 for every real `git merge`, so git left clean merges conflicted.
+Git passes the driver its working file as a bare temporary name
+(`.merge_file_a1`), and the directory sync after the rename tried to open that
+name's empty parent. A bare filename now lives in `.`. A regression test runs
+the driver with bare names (it failed with `Failed to write ...: No such file
+or directory` before the fix), the merge-driver end-to-end test passes all 35
+checks against real `git merge`s at the tip, and `mb sync --jsonl <bare name>`,
+which wrote through the same function, no longer fails. Three reviews called
+this failure pre-existing because it also fails at the parent commit, and the
+parent is on this branch: a red test in a touched subsystem is compared with
+the branch base.
+
+**A real out-of-set refusal (recorded).** The exit asked for dogfood, not only
+the layer eval. On assignment `suite10-exitfix`, a writable-set check named
+`ext/minibeads/CHANGELOG.md`, a real file outside the declared set, and was
+refused (exit 65, journal event 205, `passed: false`, the path named). A check
+of the files the change touches followed it and passed. The refusal is at the
+check, which is where slice 1 enforces; this lane didn't attempt a finish
+while the check was failing.
+
+**The crossed counter.** `duplicate-and-stale-claims` is crossed: 2 rejected
+claims of 31 attempts, over the 1% line, both in one week. `duplicate` is 0.
+Both refusals (journal events 48 and 74) are a worker passing
+`--claim-generation 1` on its first claim of an assignment still at
+generation 0, with the number copied from a dispatch brief. No two lanes ran
+one task. It argues for a better claim default, such as a first claim that
+takes no generation or a refusal that says "unclaimed: claim without one",
+and not for a lead store or a journal rewrite. The 31 attempts are about
+eleven hours of one team's dispatch, so the crossing starts a decision and
+doesn't settle one.
+
+## Counters need calendar time
+
+Four of the five counters report insufficient data, and they're right to. The
+journal spans about eleven hours. It holds 29 claimed dispatches of the 50 the
+ready-to-claim p90 needs, two capacity samples, and no coverage for handoffs
+or coordinator attention (0 of 1,209,600 seconds). Another lane can't produce
+two weeks of real dispatch, so this criterion waits for the calendar: two
+weeks of real use, at least 50 dispatches, and coverage someone vouches for.
+Shortening that bar is an owner decision about the design. No counter argues
+for a lead store or a journal rewrite today.
 
 ## Decisions
 
@@ -75,10 +119,10 @@ lands between the check and the removal still loses its lock. A mid-delete
 crash can leave an allocation only a person can clear. Naming a file's
 extents is still work the walk budget doesn't charge: it now stops at the
 first extent that takes a tree's total past the whole content limit, inside a
-file as well as between files, which bounds one tree (at most the limit's
-worth of extents, a filesystem block apiece at the least) and not a section of
-many fragmented ones. None of these blocks the exit review, and
-none should surprise it.
+file as well as between files, which bounds one tree (within a file every
+extent but the last is whole filesystem blocks, and the entry budget bounds
+how many files a tree has) and not a section of many fragmented ones. None
+of these blocks the exit review, and none should surprise it.
 
 No other team transitions before the exit review passes, and nothing here
 migrates a live registry.
