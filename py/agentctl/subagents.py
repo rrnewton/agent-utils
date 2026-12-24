@@ -17088,6 +17088,13 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
     possibly_submitted (#2838); an inflight item typing may already have
     reached is quarantined the same way. Nothing is filed processed and
     nothing is re-enqueued. Returns the raised items for the caller's notice.
+
+    Items go through the queue reader, as Rust's sweep reads them
+    with ``load_message``: what that reader won't read -- torn, a lone
+    surrogate, nesting past its bound, no text -- is skipped where
+    it stands, because the caller runs this after the rename has
+    already published the archive and a damaged file mustn't raise
+    out of it.
     """
     import datetime as _dt
     items: list[dict[str, str]] = []
@@ -17102,10 +17109,24 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
             sender = envelope.get("from", {}).get("team") if isinstance(envelope, dict) else None
         text = document.get("text")
         queued_at = document.get("queued_at")
-        stamp = _dt.datetime.fromtimestamp(
-            float(queued_at) if isinstance(queued_at, (int, float)) else time.time(),
-            tz=_dt.timezone.utc,
-        ).astimezone(_dt.timezone(_dt.timedelta(hours=-5))).strftime("%Y-%m-%d %H:%M ET")
+        # A readable stamp can still be no time at all -- an
+        # overflowing float, an integer no float holds, a year the
+        # calendar hasn't got -- and the notice isn't worth raising
+        # out of a published archive for.
+        seconds = time.time()
+        if isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool):
+            try:
+                candidate = float(queued_at)
+            except OverflowError:
+                candidate = math.nan
+            if math.isfinite(candidate):
+                seconds = candidate
+        try:
+            moment = _dt.datetime.fromtimestamp(seconds, tz=_dt.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            moment = _dt.datetime.fromtimestamp(time.time(), tz=_dt.timezone.utc)
+        stamp = moment.astimezone(
+            _dt.timezone(_dt.timedelta(hours=-5))).strftime("%Y-%m-%d %H:%M ET")
         return {"id": identifier, "sender": sender if isinstance(sender, str) else "unknown",
                 "first_line": (text.splitlines()[0][:80] if isinstance(text, str) and text else ""),
                 "queued_et": stamp, "outcome": outcome}
@@ -17132,10 +17153,8 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
             continue
         for path in sorted(directory.glob("*.json")):
             try:
-                document = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(document, dict):
+                document = agent._load(str(path))
+            except (AgentDeliveryError, OSError):
                 continue
             # #2838, before expiry: a slash command typing may have
             # reached is never stranded-archived/-expired "not delivered".
@@ -17145,7 +17164,7 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
                            "slash command, never replayed")
                 continue
             not_after = document.get("not_after")
-            expired = isinstance(not_after, (int, float)) and not isinstance(not_after, bool) and float(not_after) <= now_ms
+            expired = isinstance(not_after, (int, float)) and not isinstance(not_after, bool) and not_after <= now_ms
             reason = "stranded-expired" if expired else "stranded-archived"
             aside = dict(document)
             aside.update({"delivery_state": "cancelled", "cancel_reason": reason,
@@ -17162,10 +17181,8 @@ def _set_aside_archived_queue(queue: Path) -> list[dict[str, str]]:
             if (inflight / f"{path.name}.claim").exists():
                 continue
             try:
-                document = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(document, dict):
+                document = agent._load(str(path))
+            except (AgentDeliveryError, OSError):
                 continue
             if _typing_may_have_reached(document):
                 quarantine(path, document,

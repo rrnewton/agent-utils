@@ -1431,8 +1431,11 @@ def test_expiry_leaves_a_tombstoned_prompt_for_the_claim(tmp_path: Path) -> None
     assert (root / "inbox/dup-1.json").exists()
     for identifier in ("old-1", "dup-1"):
         path = root / "inbox" / f"{identifier}.json"
-        agent_api._set_aside_retired(
-            str(root), str(path), json.loads(path.read_text(encoding="utf-8")))
+        document = json.loads(path.read_text(encoding="utf-8"))
+        aside = agent_api._set_aside_reason(
+            str(root), path.name, document, agent_api._now_millis())
+        assert aside == ("cancelled", "lifted")
+        agent_api._set_aside(str(root), str(path), document, aside[0], aside[1])
     assert not (root / "cancel/old-1.json").exists()
     assert (root / "cancel/dup-1.json").exists()
 

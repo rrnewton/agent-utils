@@ -5,8 +5,8 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
-0.51.1 through 0.51.8 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.8 are one unlanded stack over 0.50.9, so nobody
+0.51.1 through 0.51.9 are breaking patches, which doesn't contradict that
+rule. 0.51.0 through 0.51.9 are one unlanded stack over 0.50.9, so nobody
 received an intermediate version, and the minor 0.51.0 earned already
 carries every break in the stack against the last landed version. Each
 review commit still takes its own patch and entry, because there's no
@@ -15,6 +15,68 @@ commit below it. Once 0.51 lands, a breaking change needs a new minor
 again.
 
 ## [Unreleased]
+
+## [0.51.9] - 2026-12-24
+
+### Fixed
+
+- **Breaking**, and the bullets below are what breaks. Python's revive
+  carry copies tombstones and failure sidecars as their exact bytes,
+  where a torn or deeply nested one used to crash the carry part-way
+  through the new queue, and its archived-queue sweep skips what the
+  queue reader won't read, in flight included, where a deeply nested
+  file raised out of an archive the rename had already published. No
+  crate code moved, so the internal `agent-queue` crate stays at its
+  unlanded 0.2.0 and agent-teams needs no new patch.
+
+- The damaged-file fix reaches the readers outside the drain (owner
+  358 review). 0.51.8 gave the carry's document reader the queue
+  reader's shape bound and stopped there, so `move()`'s fallback
+  still parsed a tombstone the new queue gave work and the sidecar
+  copy parsed a failed item's `.error`, with nothing catching either:
+  a 10,000-deep unknown tombstone or sidecar raised `RecursionError`
+  after later work had already landed, and a torn one had always
+  crashed the same sites. Neither file is the carry's to read, and
+  Rust copies both raw, so Python does now too — exact bytes through a
+  private temporary file and a no-replace link, a source that isn't a
+  readable regular file left in the archive rather than blocking the
+  carry. A cancelled copy still goes over as the document the reader
+  read, and an unreadable pending prompt still splits the editions,
+  since Rust files it raw in `failed/` with an invalid row where
+  Python leaves it in the archive. The archived sweep is the clearer
+  half: it skipped a torn file and raised on a deeply nested one, so
+  items now go through the queue reader, bound and `RecursionError`
+  included, as Rust reads them with `load_message`. A stamp no float
+  or calendar holds doesn't raise out of its notice, either, and a
+  deadline no float holds compares as the integer it is in both
+  places. The carried order takes the document reader's bound as
+  well, where a 10,000-deep or surrogate file used to keep a timed
+  place in an order whose reader then skipped it. Committed tests
+  drive deep, torn and surrogate tombstones and sidecars through a
+  real carry beside later work, and the same shapes plus in-flight
+  and huge stamps through the sweep.
+
+- The deadline and deadline-ending sentences take their real scope,
+  in the guide, the matrix, the queue README and Python's help. The
+  guide's hard-deadline paragraph is Rust's now, agent lock, exit 75
+  and `send_deadline_seconds` included, because Python's clock starts
+  only inside the agent's lifecycle lock, it doesn't read that
+  setting, its lock waits attempt before they check, and readiness
+  keeps a zero-length probe, so free locks and an idle pane can type
+  a send past the deadline too. A probe refusal isn't pending by
+  promise: the set-aside reading asks first, and a permanent block
+  can file ordinary work at its settled-pass bound, where busyness
+  stays pending. The standing sentences fold in the count parse — a
+  clean copy expiry reaches ends expired there, its count unparsed,
+  while typing evidence or a drain that doesn't run expiry leaves
+  the same deadline to a count parse that quarantines a count that
+  isn't a count — and the damaged ones fold in the torn duplicate,
+  since a lone standing prompt quarantines raw where a damaged copy
+  in a judged set errors with nothing moved, and an unreadable
+  tombstone says nothing only where a readable count and no cancelled
+  copy let the reading speak. The dead `_set_aside_retired` and the
+  internal comments that kept the old absolutes go with them, and the
+  0.51.7 and 0.51.8 entries are corrected below.
 
 ## [0.51.8] - 2026-12-24
 
@@ -114,7 +176,21 @@ again.
   naming an edition, which is what its standalone check wanted, with
   the gate order and the other selection refusals in the same paragraph.
   The 0.51.7 entry is corrected below where its sentences weren't true
-  of that commit.
+  of that commit. (Several claims weren't whole here either, and
+  0.51.9 answers them. The reader's bound didn't reach the revive
+  carry's tombstone and sidecar parses or the archived sweep, so a
+  torn or deeply nested file still crashed both, and the carried
+  order only gained a `RecursionError` catch, which left a damaged
+  file its timed place. A damaged document didn't simply quarantine
+  raw, either: a damaged duplicate errors with nothing moved, an
+  unreadable tombstone doesn't always settle its prompt with no
+  detail, and "no write could carry back" wasn't true of nesting
+  just past this reader's bound or an overflowing float. The guide
+  kept a hard-deadline paragraph eighteen lines from its scoped
+  sentence, the new help promised a probe refusal pending where a
+  permanent block can file it, the standing sentences didn't fold in
+  the count parse, and "as Rust asks twice" was true of the
+  not-staged count rather than its placement.)
 
 ## [0.51.7] - 2026-12-24
 
@@ -215,7 +291,7 @@ again.
   true of that commit. (Several claims weren't whole here, and 0.51.8
   answers them. The drain didn't ask the reading at the turn or the
   reload where a tombstone alone made the claim judgement answer
-  retired, so it hardcoded \"already retired\" and never quarantined an
+  retired, so it hardcoded "already retired" and never quarantined an
   invalid count there; a standing lone surrogate or deeply nested
   deadline crashed the drain rather than expiring as invalid, and the
   not-staged return filed at the permanent-block bound before asking.
@@ -228,10 +304,15 @@ again.
   `inbox/` `raw_slash` refuse too, and a future float is invalid — its
   `--deadline` help still promised an untyped prompt pending, and the
   queue README named an edition its standalone check refuses. The
-  handoff claims were prospective in a way \"one limit stays\" hid: an
+  handoff claims were prospective in a way "one limit stays" hid: an
   already-wedged registry still refuses in the old circle, a
-  same-operation copy wins only in `handoff`, and \"refuses by name\"
-  names no journal path.)
+  same-operation copy wins only in `handoff`, and "refuses by name"
+  names no journal path. The sentence above it wasn't true either,
+  as 0.51.9 records: the guide, matrix, queue docs and Rust CLI help
+  didn't carry all of it, since the queue README can't carry the
+  handoff or `--deadline` and Rust's only help change here carried
+  the handoff alone, whatever the quickstart, skills and Python help
+  already stated.)
 
 ## [0.51.6] - 2026-12-24
 
@@ -437,7 +518,7 @@ again.
 
 - Recovery judges before it rewrites (owner 358 review). Both
   editions stripped the claim's tracking stamps and only then merged,
-  so \"nothing moved\" wasn't the whole story: an operator who removed
+  so "nothing moved" wasn't the whole story: an operator who removed
   the wrong filing, as the error instructs, got a quarantine where the
   claim could have gone back as stranded. A readable claim's whole set
   now judges on its original bytes first, a torn or disagreeing set

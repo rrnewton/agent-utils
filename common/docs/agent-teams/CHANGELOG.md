@@ -11,10 +11,10 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 - The path constraint moves to `agent-queue` 0.2.0, whose delivery-order
   fields, duplicate settlement and claim judgement belong to agentctl
-  0.51.0 through 0.51.8. That minor is still unlanded in the same stack,
+  0.51.0 through 0.51.9. That minor is still unlanded in the same stack,
   so the claim judgement growing its public API in 0.51.5 earns neither
   the crate another bump nor this tool another patch, and 0.51.6
-  through 0.51.8 moved no crate code at all: the constraint
+  through 0.51.9 moved no crate code at all: the constraint
   didn't move again. Nothing here changes behaviour either. This tool's
   only queue cancel writes the short internal reason `retracted`, well
   inside the crate's new 2,400-byte bound, its queue work otherwise

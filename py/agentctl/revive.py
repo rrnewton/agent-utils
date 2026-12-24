@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator
@@ -2376,6 +2377,52 @@ def _prompt_first_line(text: str) -> str:
     return ""
 
 
+def _copy_carried_raw(source: Path, target: Path) -> None:
+    """Copy one carried artifact's exact bytes, privately, or leave it.
+
+    A tombstone and a failure sidecar aren't the carry's to read:
+    Rust copies both raw and ignores a copy it can't make, while
+    parsing them here let a torn, surrogate or deeply nested file
+    crash a carry part-way through populating the new queue. Only a
+    regular file is copied, so a directory or FIFO under the name
+    can't block the carry either, and an unreadable or vanished
+    source is left where it stands in the archive. The bytes land
+    through a private temporary file and a no-replace link, since
+    the caller has already seen no target standing.
+    """
+    temporary = ""
+    descriptor = -1
+    try:
+        descriptor = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return
+        with os.fdopen(descriptor, "rb") as source_handle:
+            descriptor = -1
+            with tempfile.NamedTemporaryFile(
+                    "wb", dir=target.parent, prefix=".message.", delete=False) as handle:
+                temporary = handle.name
+                os.fchmod(handle.fileno(), 0o600)
+                while chunk := source_handle.read(64 << 10):
+                    handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            return
+        agent._fsync_dir(str(target.parent))
+    except OSError:
+        return
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
 def _carry_over_queue(
         manager: ManagedAgents, name: str, archive: Path, *, fresh: bool = False,
         orientation_id: str | None = None, brief: tuple[str, int] | None = None,
@@ -2434,15 +2481,21 @@ def _carry_over_queue_locked(
         lane_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         target = lane_directory / path.name
         if not os.path.lexists(target):
-            agent._atomic_json(str(target), document if document is not None
-                               else json.loads(path.read_text(encoding="utf-8")))
+            if document is not None:
+                agent._atomic_json(str(target), document)
+            else:
+                # No document means this isn't the carry's to read --
+                # a tombstone, whose exact bytes come over as they
+                # stand, torn or deeply nested included.
+                _copy_carried_raw(path, target)
         return target
 
     def read(path: Path) -> dict[str, object] | None:
         try:
-            document = json.loads(path.read_text(encoding="utf-8"))
+            document = json.loads(path.read_text(encoding="utf-8"),
+                                  parse_constant=agent._reject_json_constant)
             # The queue reader's shape bound: a surrogate or a
-            # deeply nested deadline is a torn document here too,
+            # deeply nested deadline won't read here either,
             # where carrying it would crash the atomic write.
             agent._validate_json_depth(document, finite=False)
         except (OSError, ValueError, RecursionError):
@@ -2511,7 +2564,7 @@ def _carry_over_queue_locked(
                               ordered(document, identifier))
                 sidecar = Path(f"{path}.error")
                 if os.path.lexists(sidecar) and not os.path.lexists(f"{target}.error"):
-                    agent._atomic_json(f"{target}.error", json.loads(sidecar.read_text(encoding="utf-8")))
+                    _copy_carried_raw(sidecar, Path(f"{target}.error"))
             archived.append({**row(document, identifier, "failed"), "reason": "failed",
                              "detail": "already failed before revive; kept failed, never replayed"})
     for path in paths("inflight"):
@@ -2549,7 +2602,7 @@ def _carry_over_queue_locked(
             not_after = document.get("not_after")
             if os.path.lexists(tombstone):
                 reason, detail = "cancelled", "cancelled by a tombstone before revive"
-            elif isinstance(not_after, (int, float)) and not isinstance(not_after, bool) and float(not_after) <= time.time() * 1000:
+            elif isinstance(not_after, (int, float)) and not isinstance(not_after, bool) and not_after <= time.time() * 1000:
                 reason, detail = "expired", f"not_after {not_after} passed before revive"
             elif supersedes(document, identifier):
                 archived.append(supersede(document, identifier, lane))
@@ -2582,7 +2635,7 @@ def _carry_over_queue_locked(
         if document is None:
             continue
         if _standing_item(new_queue, path.stem) is None:
-            move(path, new_queue / "cancelled")
+            move(path, new_queue / "cancelled", document)
         archived.append({**row(document, path.stem, "cancelled"),
                          "reason": str(document.get("cancel_reason") or "cancelled"),
                          "detail": str(document.get("cancel_detail") or "set aside before revive")})
@@ -2620,11 +2673,22 @@ def _carry_over_queue_locked(
 
 def _carried_order(path: Path) -> tuple[bool, float, str]:
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(path.read_text(encoding="utf-8"),
+                              parse_constant=agent._reject_json_constant)
+        # The document reader's bound, or a surrogate or deeply
+        # nested file that reader is about to skip still took a
+        # timed place in the order here.
+        agent._validate_json_depth(document, finite=False)
         queued_at = document.get("queued_at") if isinstance(document, dict) else None
     except (OSError, ValueError, RecursionError):
         queued_at = None
-    numeric = float(queued_at) if isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool) else None
+    try:
+        numeric = (float(queued_at) if isinstance(queued_at, (int, float))
+                   and not isinstance(queued_at, bool) else None)
+    except OverflowError:
+        numeric = None
+    if numeric is not None and not math.isfinite(numeric):
+        numeric = None
     return (numeric is None, numeric if numeric is not None else 0.0, path.name)
 
 

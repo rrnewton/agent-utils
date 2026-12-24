@@ -137,3 +137,45 @@ def test_archive_notice_names_each_outcome_without_inviting_a_resend(tmp_path: P
     assert "[stranded-archived] plain" in text
     assert "possibly_submitted may have been delivered; do not re-send it under a new id" in text
     assert "undelivered" not in text and "not delivered" not in text
+
+
+def test_archive_sweep_skips_what_the_queue_reader_wont_read(tmp_path: Path) -> None:
+    # The sweep runs after the rename has published the archive, so a
+    # deeply nested file must get a torn file's answer -- skipped
+    # where it stands, in flight included -- rather than raising
+    # RecursionError out of an archive that already happened. A stamp
+    # no calendar holds isn't worth raising for either.
+    queue = _queue(tmp_path / "queue")
+    deep = "[" * 10000 + "]" * 10000
+    damaged = {
+        "inbox/a-deep.json": '{"id":"a-deep","text":"t","queued_at":1,"not_after":' + deep + "}",
+        "inbox/b-surrogate.json": r'{"id":"b-surrogate","text":"t","not_after":"bad \ud800"}',
+        "inbox/c-torn.json": "{ torn",
+        "inbox/d-notext.json": '{"id":"d-notext","queued_at":1}',
+        "inbox/e-nan.json": '{"id":"e-nan","text":"t","queued_at":NaN}',
+        "inflight/h-deep.json": '{"id":"h-deep","text":"t","paste_started_at":1,"x":' + deep + "}",
+    }
+    for relative, raw in damaged.items():
+        (queue / relative).write_text(raw, encoding="utf-8")
+    _put(queue, "inbox", "later", "later work")
+    # Readable, but no float or calendar holds the stamp and no float
+    # holds the deadline: the sweep still raises it.
+    (queue / "inbox/huge.json").write_text(json.dumps(
+        {"id": "huge", "text": "huge stamps", "queued_at": 10 ** 400,
+         "not_after": 10 ** 400}), encoding="utf-8")
+    (queue / "inbox/overflowing.json").write_text(
+        '{"id":"overflowing","text":"old","queued_at":1e999,"not_after":1}',
+        encoding="utf-8")
+    _put(queue, "inflight", "inflight-later", "never typed")
+
+    items = _set_aside_archived_queue(queue)
+
+    outcomes = {item["id"]: item["outcome"] for item in items}
+    assert outcomes == {"later": "stranded-archived", "huge": "stranded-archived",
+                        "overflowing": "stranded-expired",
+                        "inflight-later": "stranded-archived"}
+    for relative, raw in damaged.items():
+        assert (queue / relative).read_text(encoding="utf-8") == raw, relative
+        assert not (queue / "cancelled" / Path(relative).name).exists(), relative
+        assert not (queue / "failed" / Path(relative).name).exists(), relative
+    assert (queue / "cancelled/later.json").exists()

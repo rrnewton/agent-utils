@@ -1584,7 +1584,16 @@ every send and every drain into the new queue. A sweep under the new
 queue's delivery lock closes the carry, so a spent tombstone an older
 build left standing heals on the rerun; one whose identifier no
 directory holds survives, because nothing in the new queue can tell
-it from a tombstone for work that hasn't arrived.
+it from a tombstone for work that hasn't arrived. Tombstones and
+failure sidecars come over as their exact bytes in both editions,
+since neither is the carry's to read: a torn, surrogate or deeply
+nested one copies as it stands instead of crashing the carry
+part-way through the new queue, and in Python a source that isn't a
+readable regular file stays in the archive. The prompts themselves still go
+through the document reader, and the editions split on one that
+reader won't read: Rust copies a pending one raw into the new
+`failed/` with an invalid row in the report, while Python leaves it
+in the archive without a row.
 
 A fresh conversation doesn't inherit the old one's order. The carry
 supersedes old ordering items in every phase it would otherwise copy —
@@ -6610,14 +6619,16 @@ valid release ends the hold, with a different pending sequence 0
 still going before a failed sequence 1; a pending copy of the
 failed barrier itself ranks as the filing, so it can't type past it.
 
-`drain --deadline SECONDS` ends the waits before typing after that many
-seconds, and Rust starts no prompt past them; Python isn't quite
-that, since an idle pane's zero-length readiness probe still
-succeeds, so a drain whose deadline has already passed can type
-there (a prompt being typed is never interrupted either way); `--max-items
-N` types at most N prompts; `--lock-timeout SECONDS` gives up with exit 75 and
-nothing typed when the queue's delivery lock or the host-wide target lock stays
-held that long. Prompts left over stay pending.
+`drain --deadline SECONDS` bounds the waits before typing, and Rust
+starts no prompt past it. Python has no loop-head stop: its lock waits
+attempt before they check the deadline and readiness keeps a
+zero-length probe, so free locks and an idle pane can still type past
+it, a send included, as the deadline paragraphs below spell out. A
+prompt being typed is never interrupted either way. Rust's `--max-items
+N` types at most N prompts, and its `--lock-timeout SECONDS` gives up with
+exit 75 and nothing typed when the queue's delivery lock or the host-wide
+target lock stays held that long. Work a limit leaves unexamined stays
+pending.
 
 A prompt for an interactive agent is typed through one Herdr call, and the
 system refuses a single argument over 128 KiB, so `send` refuses a prompt over
@@ -6628,17 +6639,36 @@ and Muse caps it in its transcript, so for long material write it to a file and
 send a short prompt that names the file. Headless and agentcloud agents take
 their prompts another way and have neither limit.
 
-Every `send` and `drain` to an interactive agent has a hard deadline, counted
-from its start, that also bounds the wait for the agent's own lock: a send
-that has not typed its prompt by then exits 75, leaves the prompt pending (or,
-if the agent stayed locked the whole time, queues nothing) and releases every
-lock, so it is safe to send again. The deadline is `--deadline SECONDS` on the
-call, else `send_deadline_seconds` in the registry's `settings.json`, else 600
-seconds. `settings.json` is read tolerantly: keys a build does not know are
-ignored, and an unusable file or value falls back to 600 seconds with a warning.
-The same file holds `direct_report_cap`, with its own tolerant reading and
-fallback; see "The direct-report cap" above.
-While the pane is not ready, a send or drain holds no lock: it queues the
+Rust gives every `send` and `drain` to an interactive agent a hard
+deadline, counted from its start, that also bounds the wait for the agent's
+own lock: a send that has not typed its prompt by then exits 75, leaves the
+prompt pending (or, if the agent stayed locked the whole time, queues
+nothing) and releases every lock, so it is safe to send again, and a drain
+starts no further prompt past it. The deadline is `--deadline SECONDS` on
+the call, else `send_deadline_seconds` in the registry's `settings.json`,
+else 600 seconds. `settings.json` is read tolerantly: keys a build does not
+know are ignored, and an unusable file or value falls back to 600 seconds
+with a warning. The same file holds `direct_report_cap`, with its own
+tolerant reading and fallback; see "The direct-report cap" above.
+
+Python's `--deadline` is narrower, and it doesn't read
+`send_deadline_seconds` at all. The call's value, 600 seconds by default,
+starts its clock only inside the agent's lifecycle lock, so it doesn't
+bound that wait, which polls with no total bound while another operation
+holds the agent. Inside, a held delivery or pane lock gives up at the
+deadline and readiness is capped by what's left of it, but each lock wait
+attempts before it checks and the drain doesn't stop at its loop head.
+Free locks and an idle pane's zero-length probe can therefore type a send
+or a drain prompt past a deadline that has already passed. A probe refusal
+isn't pending by promise, either: the drain asks the set-aside reading
+first, so a tombstone, a cancelled copy or a deadline it had already read
+settles the prompt, and then a permanent block on ordinary work — a dialog
+on a blocked pane, say — can file it failed once the settled passes reach
+their bound. Busyness stays pending, as a refusal below that bound does.
+Don't treat a Python deadline as a promise that nothing types or files
+after it, and use Rust where that promise is the point.
+
+In Rust, while the pane is not ready, a send or drain holds no lock: it queues the
 prompt and checks readiness under the locks, then releases them and checks
 again every half second until the pane is ready or the smaller of
 `--ready-timeout` and the deadline has passed, so `stop`, the chat bridge and
@@ -6750,25 +6780,40 @@ keeps the operator's own reason, a cancelled copy outranks it, and a
 count that isn't a count quarantines the raw bytes before either
 words can settle the prompt. A passed or invalid `not_after` in
 `inbox/` doesn't refuse selection in Python any more. Where the claim
-judgement leaves it clear, a clean standing copy ends in the expiry
-pass where that pass runs, or at its turn where it doesn't, and one
-carrying typing evidence ends at its turn before the gate. Python's
+judgement leaves it clear, a clean standing copy the expiry pass
+reaches ends expired there, its count unparsed. A copy that reaches
+its turn instead — one carrying typing evidence, or any copy in a
+drain that doesn't run expiry, the slash start's brief drain included —
+meets the count parse before the reading, so a count that isn't a
+count quarantines the raw bytes and a readable count lets the deadline
+end expired before the gate. Python's
 other selection refusals stand, though: work in `inbox.v2/`, a waiting
 tombstone, an `inbox/` `raw_slash`, and a valid future hand edit in
 `inbox/` still refuse the queue whole, since writers put a real
 deadline in the second lane. Future means a whole number of unsigned
 milliseconds within 64 bits; a future float or a larger integer is
-invalid, not future. Once a deadline reaches the bound, it wins spent
-or clear — the prompt goes aside `expired` in Rust's words and work
-behind it goes on, a barrier set aside this way holding nothing,
-rather than filing possibly submitted, stopping pending under a
-smaller budget, or typing a clear prompt too late. A null or future
-deadline is no deadline, and equality has passed. A readable value
-that isn't whole unsigned milliseconds expires as invalid, while a
-document the reader won't read at all — a lone surrogate, or nesting
-past its bound — quarantines its raw bytes as a torn file, and a
-tombstone that won't read settles its prompt cancelled with no detail
-rather than stranding it in flight.
+invalid, not future. Once a readable count lets a deadline reach the
+attempt bound, it wins spent or clear — the prompt goes aside
+`expired` in the reading's words and work behind it goes on, a barrier
+set aside this way holding nothing, rather than filing possibly
+submitted, stopping pending under a smaller budget, or typing a clear
+prompt too late. A null or future deadline is no deadline, and equality
+has passed. A readable value that isn't whole unsigned milliseconds
+expires as invalid where the reading reaches it. A document the reader
+won't read at all — a lone surrogate, or nesting past its bound — gets
+the torn file's answer at its own site, which isn't one ending
+everywhere: a lone standing prompt quarantines its raw bytes intact at
+its turn with later work going on, a damaged copy in a judged duplicate
+set errors with nothing moved, and a scan that skips what it can't read
+skips this too. A tombstone that won't read says nothing in the reading,
+so a prompt with a readable count and no cancelled copy settles
+cancelled with no detail rather than stranding in flight; an invalid
+count quarantines first, and a cancelled copy answers "already retired"
+instead. Outside the drain the same care holds without parsing what
+isn't a prompt: a revive carry copies tombstones and failure sidecars
+as their exact bytes, and the archived-queue sweep skips what the queue
+reader won't read, in flight included, so neither raises on a torn or
+deeply nested file.
 
 A wait isn't a promise that every deadline ends expired, either. A
 readiness refusal judges the document the drain read before the wait,
@@ -6778,9 +6823,11 @@ the stale document's write-back can land over it. An occupied claim
 lock likewise returns a prompt with a deadline alone to its pending
 lane in both editions, for a later drain to judge; Python does settle
 a retirement there in the tombstone's words. The not-staged return
-does ask again, before it counts a permanent blocked pass and again
-after reading the settled screen, so a deadline that passed during
-typing ends expired rather than filing at that bound; a misroute that
+does ask again, before it counts a permanent blocked pass and, where
+that count didn't file, again after reading the settled screen -- Rust
+asks both times before the count -- so a deadline that passed during
+typing ends expired rather than filing at that bound, while one that
+lands during the screen read itself still loses to a filing there; a misroute that
 still has a retry left asks before it returns the prompt to pending. Two more `settings.json` keys
 bound the states that still wait for an ending, and transcript proof
 belongs beside them, since a filing the transcript proves arrived ends
@@ -7072,8 +7119,11 @@ spent, or an `inbox/` prompt that carries a valid future `not_after`
 `raw_slash`, and says to use the Rust edition. A passed or readable
 invalid `not_after` there blocks nothing at selection, because the
 drain judges it in Rust's order once the claim judgement leaves it
-clear, and a null one is no deadline at all; a document the reader
-won't read quarantines raw instead. agentctl's own internal items are
+clear — expiry where that pass reaches a clean copy, else the count
+parse and then the reading at its turn — and a null one is no deadline
+at all. A lone document the reader won't read quarantines raw at its
+turn instead, while a damaged copy in a judged duplicate set errors
+with nothing moved. agentctl's own internal items are
 the one queueing exception: a journal's teaching and brief, or a
 paused restart's notice, queue without that check, waiting tombstone
 included, because refusing them left a revive journal standing on the

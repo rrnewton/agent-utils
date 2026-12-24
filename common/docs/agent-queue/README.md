@@ -167,10 +167,22 @@ document gets no answer where the racing one does: a drainer that won't
 take the lane writers use, `inbox.v2/`, a waiting tombstone, an
 `inbox/` `raw_slash`, or a valid future hand edit in `inbox/` — a whole
 number of unsigned milliseconds within 64 bits, since a future float
-is invalid — still drains a readable passed or invalid deadline there
-expired once the claim judgement leaves it clear. A document its
-reader won't read at all, a lone surrogate or very deep nesting
-included, quarantines raw rather than expiring. The closing
+is invalid — still judges a readable passed or invalid deadline there
+once the claim judgement leaves it clear: a clean copy expiry reaches
+ends expired there, its count unparsed, while a copy that reaches its
+turn instead, carrying typing evidence or in a drain that doesn't run
+expiry, meets the count parse first and quarantines its raw bytes
+where the count isn't a count. A document its reader won't read at
+all, a lone surrogate or very deep nesting included, gets the torn
+file's answer at its site rather than expiring — a lone standing
+prompt quarantines raw at its turn, a damaged copy in a judged
+duplicate set errors with nothing moved, and a scan that skips what it
+can't read skips this too. An unreadable tombstone says nothing in the
+reading, where an invalid count still quarantines first and a
+cancelled copy answers "already retired". The readers outside a drain
+follow the same rule: a carry copies tombstones and failure sidecars
+as their exact bytes, and an archived-queue sweep skips what the queue
+reader won't read. The closing
 duplicate-hold rescan is the drainer's too, over the paths it selected,
 since only it knows what that drain was asked to take.
 

@@ -3090,13 +3090,20 @@ def test_retired_queue_item_is_set_aside_without_replacing_the_cancelled_copy(
     os.chmod(root / "cancel", 0o700)
     (root / "cancel" / "dup-1.json").write_text("{}", encoding="utf-8")
     assert agent._retired(str(root), "dup-1.json")
-    agent._set_aside_retired(str(root), str(source), dict(document))
+    # Through the one reading, as a drain asks it: a tombstone
+    # with no reason says nothing, and a cancelled copy beside the second
+    # copy answers "already retired" instead.
+    aside = agent._set_aside_reason(str(root), "dup-1.json", dict(document), 0)
+    assert aside == ("cancelled", "")
+    agent._set_aside(str(root), str(source), dict(document), aside[0], aside[1])
     assert not source.exists()
     moved = json.loads((root / "cancelled" / "dup-1.json").read_text(encoding="utf-8"))
     assert moved["delivery_state"] == "cancelled"
     # A second copy (a resurrection) is removed, never replacing the first.
     source.write_text(json.dumps(document), encoding="utf-8")
-    agent._set_aside_retired(str(root), str(source), dict(document))
+    aside = agent._set_aside_reason(str(root), "dup-1.json", dict(document), 0)
+    assert aside == ("cancelled", "already retired")
+    agent._set_aside(str(root), str(source), dict(document), aside[0], aside[1])
     assert not source.exists()
     kept = json.loads((root / "cancelled" / "dup-1.json").read_text(encoding="utf-8"))
     assert kept["delivery_state"] == "cancelled"

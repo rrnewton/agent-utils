@@ -995,21 +995,23 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, ob
 
 
 def _validate_json_depth(value: object, *, maximum: int = 64, finite: bool = True) -> None:
-    """Refuse JSON no queue reader could have written or read back.
+    """Refuse JSON past this reader's shape bound.
 
     Python's reader accepts a lone surrogate and nesting far past
-    any recursion limit, where serde refuses the whole document.
-    Letting either through only moved the refusal: a surrogate
-    deadline or tombstone reason raised ``UnicodeEncodeError``
-    out of the drain, and a deeply nested one raised
-    ``RecursionError`` in the atomic write, each leaving the item
-    where it stood. Refusing both here gives a damaged document
-    the answer a torn one already gets at every site — the raw
-    bytes quarantine at its turn, an unreadable tombstone says
-    nothing — because every caller already handles that error.
-    Only the bounded readers also refuse a non-finite number: the
-    generic queue has always typed a prompt whose ``queued_at``
-    overflows a float, taking it as untimed.
+    any recursion limit, where serde refuses a surrogate and stops
+    at its own, deeper nesting limit. Letting either through only
+    moved the refusal: a surrogate deadline or tombstone reason
+    raised ``UnicodeEncodeError`` out of the drain, and a deeply
+    nested one raised ``RecursionError`` in the atomic write, each
+    leaving the item where it stood. Refusing both here gives the
+    document the answer each site already gives a torn one, which
+    isn't one answer everywhere: a lone standing prompt quarantines
+    its raw bytes at its turn, a damaged duplicate errors with
+    nothing moved, an unreadable tombstone says nothing, and a scan
+    that skips what it can't read skips this too. Only the bounded
+    readers also refuse a non-finite number: the generic queue has
+    always typed a prompt whose ``queued_at`` overflows a float,
+    taking it as untimed.
     """
     pending: list[tuple[object, int]] = [(value, 0)]
     while pending:
@@ -3032,9 +3034,10 @@ def _acquire_flock_bounded(descriptor: int, *, deadline: float | None,
                            monotonic: Callable[[], float],
                            purpose: str) -> bool:
     """As :func:`_acquire_flock`, but give up at `deadline` (a monotonic
-    time) instead of blocking in the kernel indefinitely: a send waits
-    no longer than its deadline for a lock (#2036
-    agentctl-send-timeout-inotify-wait).
+    time) instead of blocking in the kernel indefinitely (#2036
+    agentctl-send-timeout-inotify-wait). The attempt comes before the
+    deadline check, so a free lock is still taken past the deadline;
+    only a held one ends the wait.
 
     With no deadline there is nothing to give up at, so the wait is the
     kernel's blocking flock, which wakes the moment the holder releases:
@@ -3300,9 +3303,10 @@ def _lock_target_bounded(
     """Lock one target like ``_lock_target``, giving up at `deadline`.
 
     With no deadline the wait is the kernel's blocking flock, as in
-    :func:`_acquire_flock_bounded`.  A drain's pre-typing pane waits
-    must not outlive its deadline, the first lock no more than a
-    retake after a yield while holding queue delivery (#2640).
+    :func:`_acquire_flock_bounded`. A held pane lock ends a drain's
+    pre-typing wait at its deadline, the first lock no more than a
+    retake after a yield while holding queue delivery (#2640), while
+    a free one is taken past it, since the attempt comes first.
     """
     if deadline is None:
         return _lock_target(name, purpose)
@@ -3742,9 +3746,11 @@ def queue_lane_refusal(root: str) -> str | None:
     ``raw_slash`` command, #2838), a waiting tombstone in ``cancel/``, or an inbox prompt
     that carries a future ``not_after`` or ``raw_slash`` holds prompts this edition
     would type without honouring their expiry, tombstone or sender proof. A passed
-    or invalid ``not_after`` in ``inbox/`` blocks nothing: the drain sets that prompt
-    aside expired in Rust's order and words, standing at its turn just as it does a
-    deadline that lands during a wait, and a null one is no deadline at all. Writers
+    or invalid ``not_after`` in ``inbox/`` blocks nothing at selection: the drain judges
+    that prompt in Rust's order once the claim judgement leaves it clear -- expiry where
+    that pass reaches a clean copy, else the count parse and then the reading at its
+    turn, which isn't quite the answer a deadline landing during a wait gets -- and a
+    null one is no deadline at all. Writers
     still put a real deadline in ``inbox.v2/``, so the future value this refuses is
     a hand edit, and typing it here would promise a deadline across a wait this
     edition never selected it for. Prompts already set aside
@@ -3852,16 +3858,22 @@ def _set_aside_reason(root: str, basename: str, document: dict[str, object],
                       now_millis: int) -> tuple[str, str] | None:
     """Why `basename` must not type at `now_millis`, or None.
 
-    The queue crate's ``set_aside_reason`` in its order and its words:
-    a copy already in ``cancelled/`` outranks a tombstone, which keeps
-    its own reason where it can be read, and both outrank the item's
-    ``not_after``. A null deadline is no deadline, equality has
-    passed, and anything that isn't whole unsigned milliseconds
-    expires as invalid, because typing on a guessed reading of a
-    damaged bound is the one answer its writer didn't allow. The drain
-    asks it of a document standing at its turn and of one a hand edit
-    landed during a wait alike; only a future ``not_after`` in
-    ``inbox/`` still refuses the queue whole at selection.
+    The queue crate's ``set_aside_reason`` in its order: a copy already
+    in ``cancelled/`` outranks a tombstone, which keeps its own reason
+    where it can be read and says nothing where it can't, and both
+    outrank the item's ``not_after``. A null deadline is no deadline,
+    equality has passed, and a readable value that isn't whole
+    unsigned milliseconds reads as invalid here, because typing on a
+    guessed reading of a damaged bound is the one answer its writer
+    didn't allow; a document the reader won't read at all never
+    reaches this reading. What a caller does with the answer is the
+    caller's, and the sites don't all ask in the same place: expiry
+    and the turn ask before the delivery-order gate, the reload runs
+    that gate before a deadline alone, and a count that isn't a count
+    quarantines a prompt at its turn before either words can settle
+    it. Selection still refuses the queue whole for ``inbox.v2/``, a
+    waiting tombstone, an ``inbox/`` ``raw_slash`` and a valid future
+    hand edit.
     """
     if os.path.lexists(os.path.join(root, "cancelled", basename)):
         return "cancelled", "already retired"
@@ -3939,13 +3951,6 @@ def _set_aside(root: str, source: str, document: dict[str, object],
     _remove_claim_lock(os.path.join(root, "inflight"), os.path.basename(source))
     _consume_spent_tombstone(root, os.path.basename(source))
     return os.path.basename(source).removesuffix(".json")
-
-
-def _set_aside_retired(root: str, source: str, document: dict[str, object], *,
-                       max_artifact_bytes: int | None = None) -> None:
-    """Set an untyped retired item aside, as this edition always has."""
-    _set_aside(root, source, document, "cancelled", "already retired",
-               max_artifact_bytes=max_artifact_bytes)
 
 
 def _failure_document(
@@ -6104,9 +6109,9 @@ def _expire_pending(
         if _ever_typed(document):
             continue
         # The one set-aside reading, as Rust's expiry asks it: a
-        # passed or invalid deadline ends here in the drain's own
-        # words, so a managed drain doesn't spell the same standing
-        # prompt differently from the turn behind it.
+        # clean copy this pass reaches ends here, count unparsed,
+        # where typing evidence above or a drain without this pass
+        # leaves the same deadline to the count parse at its turn.
         aside = _set_aside_reason(root, name, document, int(now_seconds * 1000))
         detail = aside[1] if aside is not None and aside[0] == "expired" else None
         queued_at = document.get("queued_at")
@@ -6734,10 +6739,13 @@ def _attempt_bound(
     A drain asks twice — at the item's turn, and again on the
     document the reload judgment left after the readiness wait, when
     a copy that arrived while the lock was dropped can have spent
-    the count — and both asks have to give the same answer, so they
-    share this one reading. Rust's ``attempt_bound`` gives the same
-    answer in the same words, though it asks about a clear count's
-    deadline at its last look before typing instead; asking here
+    the count — so the asks share this one bound reading. That isn't
+    the standing answer whole, because the reload has already run
+    the delivery-order gate before a deadline alone gets here, where
+    the turn asks the set-aside reading first. Rust's
+    ``attempt_bound`` answers the bound the same way, though it asks
+    about a clear count's deadline at its last look before typing
+    instead; asking here
     keeps a transcript baseline and the at-most-once stamps out of a
     record nothing typed. Returns ``clear``, ``filed``,
     ``cancelled`` with the identifier it went aside under, or
@@ -6812,10 +6820,16 @@ def drain(
     """Drain a queue, optionally sharing a bounded atomic staging domain.
 
     With `deadline` (seconds from the call), the delivery-lock,
-    pane-lock and readiness waits before typing end by then (#2036,
-    #2640), the first pane lock included.  A prompt already being
-    typed is typed to its end first, never cut mid-typing (#2874),
-    and its commit is not abandoned at the deadline.
+    pane-lock and readiness waits before typing give up by then
+    (#2036, #2640), the first pane lock included. It isn't a loop-head
+    stop, as Rust's is: a lock wait attempts before it checks the
+    deadline and readiness keeps a zero-length probe, so free locks
+    and an idle pane can still type past it. A refusal isn't pending
+    by promise either, since the set-aside reading asks first and a
+    permanent block can file at its bound; busyness stays pending.
+    A prompt already being typed is typed to its end first, never cut
+    mid-typing (#2874), and its commit is not abandoned at the
+    deadline.
 
     ``_probe_occupied_ending`` is internal: this zero-timeout probe serves a managed
     loop's real readiness budget, so a staged foreign draft earns #1775's
@@ -7396,11 +7410,13 @@ def _drain(
                                         max_artifact_bytes=max_artifact_bytes)
                     quarantined.append(identifier)
                     break
-                # The attempt bound again, on the reloaded count: a
-                # copy that arrived during the wait gets the answer
-                # that same document standing at its turn would have
-                # got, deadline included, rather than staying pending
-                # under a result that reads delivered.
+                # The attempt bound again, on the reloaded count, so a
+                # copy that arrived during the wait can't bypass it or
+                # stay pending under a result that reads delivered.
+                # The gate above has already spoken, so this isn't
+                # quite the standing answer: a spent, expired document
+                # the gate holds or files malformed here would have
+                # expired at its turn.
                 bound, detail = _attempt_bound(
                     root, path, failed, document, identifier, attempts,
                     max_attempts, max_artifact_bytes=max_artifact_bytes)
@@ -7568,10 +7584,15 @@ def _drain(
                         document["delivery_error"] = blocked
                         document["delivery_blocked_at"] = time.time()
                         _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
-                        # Asked again, as Rust asks again: reading the
-                        # settled screen above took a pane look, and a
-                        # tombstone or a deadline that landed in it
-                        # still wins over the return to inbox (#2022).
+                        # Asked again where the count didn't file, which
+                        # isn't quite Rust's twice -- Rust asks both
+                        # times before it counts a blocked pass, while
+                        # this one comes after the settled-screen read
+                        # above, so a tombstone or a deadline that
+                        # landed in that look still wins over the return
+                        # to inbox (#2022) below the bound. At the bound
+                        # the filing above has already spoken, in both
+                        # editions.
                         aside = _set_aside_reason(
                             root, os.path.basename(path), document, _now_millis())
                         if aside is not None:

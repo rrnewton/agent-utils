@@ -1132,6 +1132,76 @@ def test_a_revive_carry_copies_the_order_whole(
     assert fake.submitted == ["the teaching", "carried work"]
 
 
+def test_a_revive_carry_copies_tombstones_and_sidecars_raw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A tombstone and a failure sidecar aren't the carry's to read.
+    # Parsing them let a deeply nested unknown tombstone or sidecar
+    # crash the carry part-way through the new queue, and a torn one
+    # had always done the same; Rust copies both raw. The prompts
+    # themselves still go through the document reader, whose bound
+    # the carried order now shares.
+    from agentctl import revive
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    archive = tmp_path / "archive"
+    old = archive / "queue"
+    deep = "[" * 10000 + "]" * 10000
+    raw_artifacts = {
+        "cancel/ghost-deep.json": '{"id":"ghost-deep","reason":' + deep + "}",
+        "cancel/ghost-torn.json": "{ torn",
+        "cancel/ghost-surrogate.json": r'{"id":"ghost-surrogate","reason":"bad \ud800"}',
+        "failed/deep-1.json.error": '{"x":' + deep + "}",
+        "failed/torn-1.json.error": "{ torn",
+        "failed/surrogate-1.json.error": r'{"error":"bad \ud800"}',
+    }
+    for relative, raw in raw_artifacts.items():
+        path = old / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw, encoding="utf-8")
+        os.chmod(path, 0o644)
+    # A directory under a tombstone's name can't be copied or block
+    # the carry; it stays in the archive.
+    (old / "cancel/ghost-dir.json").mkdir()
+    for identifier in ("deep-1", "torn-1", "surrogate-1"):
+        (old / f"failed/{identifier}.json").write_text(json.dumps(
+            {"id": identifier, "text": "filed work", "queued_at": 1.0}), encoding="utf-8")
+    (old / "inbox").mkdir(parents=True, exist_ok=True)
+    (old / "inbox/damaged.json").write_text(
+        '{"id":"damaged","text":"t","queued_at":123.0,"not_after":' + deep + "}",
+        encoding="utf-8")
+    (old / "inbox/later.json").write_text(json.dumps(
+        {"id": "later", "text": "later work", "queued_at": 2.0}), encoding="utf-8")
+    (old / "cancelled").mkdir(parents=True, exist_ok=True)
+    (old / "cancelled/settled.json").write_text(json.dumps(
+        {"id": "settled", "text": "settled work", "queued_at": 1.0,
+         "cancel_reason": "expired", "cancel_detail": "too late"}), encoding="utf-8")
+
+    # The order gives a file the reader will skip no timed place, and
+    # a stamp no float holds is untimed rather than an overflow.
+    assert revive._carried_order(old / "inbox/damaged.json")[0] is True
+    huge = old / "huge.json"
+    huge.write_text(json.dumps({"queued_at": 10 ** 400}), encoding="utf-8")
+    assert revive._carried_order(huge)[0] is True
+    assert revive._carried_order(old / "inbox/later.json") == (False, 2.0, "later.json")
+
+    carried = revive._carry_over_queue(manager, "worker", archive)
+
+    new = Path(manager._queue("worker"))
+    for relative, raw in raw_artifacts.items():
+        copied = new / relative
+        assert copied.read_text(encoding="utf-8") == raw, relative
+        assert copied.stat().st_mode & 0o777 == 0o600, relative
+    assert not (new / "cancel/ghost-dir.json").exists()
+    assert (old / "cancel/ghost-dir.json").is_dir()
+    assert [row["id"] for row in carried["carried"]] == ["later"]
+    assert not (new / "inbox/damaged.json").exists()
+    assert json.loads((new / "cancelled/settled.json").read_text())["cancel_detail"] == "too late"
+    assert sorted(str(row["id"]) for row in carried["archived"]) == [
+        "deep-1", "settled", "surrogate-1", "torn-1"]
+
+
 def test_a_turn_runner_pair_that_cannot_queue_never_launches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

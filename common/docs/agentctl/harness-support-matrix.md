@@ -227,10 +227,20 @@ exact original in `raw_text` (else `text`).
   sites, so a tombstone keeps the operator's reason in Python too and
   a count that isn't a count quarantines the raw bytes; the
   not-staged return likewise asks before it counts a permanent
-  blocked pass. A readable standing `not_after` in `inbox/` that the
-  judgement leaves clear ends expired where expiry runs or at its
-  turn, while a document the reader won't read — a lone surrogate or
-  nesting past its bound — quarantines raw. Python's selection still
+  blocked pass, and again after the settled-screen read where that
+  count didn't file, which isn't quite Rust's two asks before the
+  count. A clean standing `not_after` in `inbox/` that the judgement
+  leaves clear and expiry reaches ends expired there, its count
+  unparsed; a copy that reaches its turn instead, carrying typing
+  evidence or in a drain that doesn't run expiry, meets the count
+  parse first, so a count that isn't a count quarantines the raw
+  bytes. A document the reader won't read — a lone surrogate or
+  nesting past its bound — gets the torn file's answer at its site:
+  a lone standing prompt quarantines raw at its turn, a damaged copy
+  in a judged duplicate set errors with nothing moved, and an
+  unreadable tombstone says nothing in the reading, where an invalid
+  count still quarantines first and a cancelled copy answers
+  "already retired". Python's selection still
   refuses `inbox.v2/`, a waiting tombstone, an `inbox/` `raw_slash`,
   and a valid future hand edit there, meaning a whole number of
   unsigned milliseconds within 64 bits, since writers put a real
@@ -239,9 +249,17 @@ exact original in `raw_text` (else `text`).
   land over a hand edit that arrived meanwhile, and an occupied claim
   lock returns a deadline alone to its pending lane in both editions.
   A drain's own
-  `--deadline` splits them too, since Rust stops at its loop head
-  where Python's idle pane still types once that deadline has
-  passed. Watch tells the
+  `--deadline` splits them too, and no harness cell diverges there
+  either. Rust's is hard, counted from the call's start over the
+  agent lock as well, read from `send_deadline_seconds` where the
+  call doesn't name one, and it starts no prompt past it. Python's
+  clock starts only inside the agent's lifecycle lock, it doesn't
+  read that setting, its lock waits attempt before they check, and
+  readiness keeps a zero-length probe, so free locks and an idle
+  pane can type a send or a drain prompt past it. A probe refusal
+  isn't pending by promise in Python: the set-aside reading asks
+  first and a permanent block can file ordinary work at its
+  settled-pass bound, where busyness stays pending. Watch tells the
   sender and the coordinator once each (`report_undelivered` in
   `rs/agentctl/src/agent_watch.rs`), and names the prompt a drain stops at
   by id, age and reason.
@@ -860,7 +878,11 @@ failed-barrier tombstone, either, and agentctl's own internal items
 queue there beside a waiting one while the drain still refuses. A revive
 carry copies a tombstone only when the new queue still gives it work or
 neither queue has seen its identifier, so it no longer manufactures the
-spent one that used to wedge every Python send and drain. Interactive
+spent one that used to wedge every Python send and drain. Tombstones
+and failure sidecars copy as their exact bytes in both editions, so a
+torn or deeply nested one doesn't crash the carry, and the
+archived-queue sweep skips what the queue reader won't read, in flight
+included, rather than raising after the archive has been published. Interactive
 agents of every harness and headless agents use the same queue
 message ID and tombstone (`cancel_message` in
 `rs/agentctl/src/subagents.rs`, `cancel` in
