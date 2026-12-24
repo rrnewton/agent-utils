@@ -3007,6 +3007,7 @@ MemAvailable: 1248 kB"
     fn a_canary_worker_id_stays_text() {
         let mut d = fixture_doc("busy");
         d.health.workers.as_mut().unwrap().items[0].id = "<script>alert(1)</script>".into();
+        d.jobs_worker = Some("<script>alert(1)</script>".into());
         d.health.problems.push(crate::health::Problem {
             code: "\"><img src=x onerror=alert(1)>".into(),
             severity: "degraded".into(),

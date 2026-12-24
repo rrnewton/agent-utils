@@ -882,13 +882,14 @@ fn settings_api_and_cli_mode_config_parity() {
     let (s0, _, _) = d.get("/api/settings", "");
     assert_eq!(s0, 401);
 
-    // Authenticated GET returns defaults (10 min away, 60 s grace, Full 12/48/14/100, Light 6/24/4/0).
+    // Authenticated GET returns defaults (10 min away, 60 s grace, Full all CPUs/48/14/100, Light 6/24/4/0).
     let (s1, _, b1) = d.authed("/api/settings");
     assert_eq!(s1, 200, "{b1}");
     let v1: Value = serde_json::from_str(&b1).unwrap();
     assert_eq!(v1["policy"]["away_after_mins"].as_u64(), Some(10));
     assert_eq!(v1["policy"]["downshift_grace_secs"].as_u64(), Some(60));
-    assert_eq!(v1["policy"]["full"]["cpus"].as_u64(), Some(12));
+    let machine = std::thread::available_parallelism().unwrap().get() as u64;
+    assert_eq!(v1["policy"]["full"]["cpus"].as_u64(), Some(machine));
     assert_eq!(
         v1["policy"]["light"]["gpu_compute_percent"].as_u64(),
         Some(0)
