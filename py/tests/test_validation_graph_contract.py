@@ -3322,14 +3322,27 @@ def test_a_registry_runs_its_checker_not_everything(
     assert set(known) <= {"version", "known-red"}, sorted(known)
     for entry in known.get("known-red", []):
         assert entry["step"] in steps, entry
+    hygiene = {tag for tag, step in steps.items()
+               if "validation-hygiene" in (step.get("labels") or [])}
     for path in ("validation/known-red.toml", "validation/signal-targets.toml"):
         monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
         monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
         assert validate.main(["--base", "pinned", "--list"]) == 0
         chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
                   if "  STEP  " in line}
-        assert len(chosen) == 42, (path, sorted(chosen))
+        # Hygiene-relative, like the PATH_STEPS count above, because
+        # hygiene is always-on and grows on purpose: #3101's wiki-schema
+        # has to run on every change (ai_docs/ selects nothing else, and
+        # a page may cite a path anywhere, so a rename elsewhere can
+        # break it), and an absolute count would red this registry test
+        # for every check added that way. What #3247 narrowed is the
+        # rest, so that stays pinned exactly.
+        assert hygiene <= chosen, (path, sorted(hygiene - chosen))
+        assert len(chosen - hygiene) == 13, (path, sorted(chosen - hygiene))
+        assert all(tag.startswith("python.repository-infrastructure.")
+                   for tag in chosen - hygiene), path
         assert "repository.hygiene.signal-targets" in chosen
+        assert "repository.hygiene.wiki-schema" in chosen
         assert "python.repository-infrastructure.test" in chosen
         assert "python.repository-infrastructure.validation-graph" in chosen
         assert not any(tag.startswith("vibe-talk.") for tag in chosen)
