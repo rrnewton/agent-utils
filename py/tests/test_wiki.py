@@ -306,6 +306,16 @@ def test_check_rejects_every_silent_schema_break(repo: Path) -> None:
         # The motivating case: a typo'd status enters the window but
         # vanishes from INDEX.md unless something refuses it.
         (good.replace("current", "currentt"), "status 'currentt'"),
+        # A blank field parses as an empty list. It isn't missing, so the
+        # scalar check has to refuse it or the page slips out of the index
+        # while search treats it as current. Lists are the same break.
+        (good.replace("status: current", "status:"), "status is a non-empty scalar"),
+        (good.replace("status: current", "status: [current]"),
+         "status is a non-empty scalar"),
+        (good.replace("updated: 2026-12-20", "updated:"),
+         "updated is a non-empty scalar"),
+        (good.replace("updated: 2026-12-20", "updated: [2026-12-20]"),
+         "updated is a non-empty scalar"),
         (good.replace("2026-12-20", "last week"), "isn't YYYY-MM-DD"),
         (good.replace("[AGENTS.md]", "[]"), "sources is empty"),
         (good.replace("AGENTS.md", "ai_docs/plans/nope.md"), "doesn't exist"),

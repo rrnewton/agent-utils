@@ -806,6 +806,14 @@ def check_wiki(root: Path) -> list[str]:
             errors.append(f"{rel}: front matter is missing {key}")
         for key in sorted(fields.keys() - _WIKI_FIELDS):
             errors.append(f"{rel}: unknown front-matter field {key}")
+        # A missing key already errored above. One that's present has to be
+        # a non-empty scalar, because a blank `status:` parses as an empty
+        # list and a list isn't a scalar either; without this the checks
+        # below see None, say nothing, and the page leaves the index while
+        # search's partition fallback still treats it as current.
+        for key in ("status", "updated"):
+            if key in fields and _field(fields, key) is None:
+                errors.append(f"{rel}: {key} is a non-empty scalar")
         status = _field(fields, "status")
         if status is not None and status not in WIKI_STATUSES:
             errors.append(f"{rel}: status {status!r} isn't one of "

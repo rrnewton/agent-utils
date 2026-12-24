@@ -143,10 +143,10 @@ The corpus and the code are separate checkouts, and the evaluator excludes
 the plan and this report from every arm, so running it at the tip doesn't
 let the report change the rows it explains:
 
-    git worktree add --detach /tmp/dream-base a1f7b93aad18
-    git worktree add --detach /tmp/dream-after a4689f76e8
-    python3 scripts/wiki_eval.py --root /tmp/dream-base --today 2026-12-23 --ripgrep
-    python3 scripts/wiki_eval.py --root /tmp/dream-after --today 2026-12-23 --wiki
+    git worktree add --detach ~/agent_scratch/dream-base a1f7b93aad18
+    git worktree add --detach ~/agent_scratch/dream-after a4689f76e8
+    python3 scripts/wiki_eval.py --root ~/agent_scratch/dream-base --today 2026-12-23 --ripgrep
+    python3 scripts/wiki_eval.py --root ~/agent_scratch/dream-after --today 2026-12-23 --wiki
 
 `scripts/wiki_eval.py` carries the gold map and the scorer and prints every
 arm as JSON, including misses, gold ranks past the top five, duplicate
