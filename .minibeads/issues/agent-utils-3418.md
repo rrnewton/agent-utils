@@ -30,3 +30,20 @@ The bar's picker stays a native select, because a custom menu would give up the 
 - The choice syncs: an open second device follows a hide and a show from the stream, and a corrupt or stale value hides nothing.
 - The distinction is proved on one channel rather than asserted. Hidden, the server's search finds its messages and the cache-only CLI reads them, and its summaries stay. Removed, neither surface can find it.
 - Channels taken off the server's list are called Removed in the interface, so the two verbs don't share a word.
+
+# Notes
+
+[galaxy-preview] Assembly with #3417 docs-channel-filter keeps one coherent picker,
+because the submenu makes a hidden Documents scope reachable. The directory owns the channel facts and every option, while
+the view on screen owns the subject: the Documents scope there, and the
+channel being read anywhere else. Scope validity comes from the server's
+channel list, never the level currently drawn, so browsing Hidden can't
+widen a visible scope and only a removed channel sends Documents back
+to All. All stands first at either level and includes hidden channels'
+documents. A hidden channel picked from the submenu scopes the list,
+leaving and Escape settle on that scope, another device's hide moves no
+list, and Alt+arrows walk All plus the shown channels, leaving a hidden
+scope for All going down or the last shown channel going up. iOS still
+hasn't been checked: whether its wheel leaves the standing hidden option
+out, and whether it reopens the submenu from code, remain unverified,
+and no farm result should be read as claiming either.

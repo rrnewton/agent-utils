@@ -37,6 +37,7 @@ function makeView() {
     device: new Map([["active-key", "3"]]),
     select: fakeElement("select"),
     pickerHidden: new Set(),
+    documents: null,
     listeners: [],
     tasks: [],
   };
@@ -79,6 +80,8 @@ function makeView() {
       fillSettingsSelect: () => calls.push("fillSettingsSelect"),
       renderHiddenChannels: () => calls.push("renderHiddenChannels"),
     }),
+    documentsPicker: () => state.documents,
+    allChannels: "*",
     // The tasks the view asks for, run by the test: a key's own task ends when it says so.
     afterThisTask: (act) => state.tasks.push(act),
   });
@@ -373,4 +376,120 @@ test("`#3418 hide-channel`: the dismissal grace covers the dismissal, and leavin
   }
   assert.ok(!inSubmenu(), "the picker stood in the submenu after focus moved on");
   runTasks(state);
+});
+
+test("`#3417` + `#3418`: the directory draws the current subject, and a level never loses it", () => {
+  const { view, state } = makeView();
+  state.channels = [
+    { id: "alpha", label: "alpha", provider: "slack" },
+    { id: "beta", label: "beta", provider: "slack" },
+    { id: "quiet", label: "quiet", provider: "slack" },
+  ];
+  state.selected = "alpha";
+  state.pickerHidden = new Set(["quiet"]);
+  state.select.title = "Which channel this view is reading.";
+  // Documents is scoped to a visible channel nobody is reading. All
+  // stands first, and the hidden channel is only under Hidden.
+  state.documents = { scope: "beta" };
+  view.settleChannelPicker();
+  assert.deepEqual(drawn(state.select), [
+    ["*", "All", false], ["alpha", "alpha", false],
+    ["beta", "beta", false], ["*hidden", "Hidden (1) ›", false],
+  ]);
+  assert.equal(state.select.value, "beta");
+  assert.equal(state.select["aria-label"], "documents channel");
+
+  // Looking through Hidden changes the level alone: beta rides as the
+  // standing option, All is still first, and alpha doesn't appear just
+  // because it's being read behind Documents.
+  view.choosePickerLevel("*hidden");
+  assert.deepEqual(drawn(state.select), [
+    ["*", "All", false], ["beta", "beta", true],
+    ["*channels", "‹ Channels", false], ["quiet", "quiet", false],
+  ], "browsing Hidden lost the visible scope, or drew the reading channel instead");
+  assert.equal(state.select.value, "beta");
+  assert.equal(state.selected, "alpha", "a level moved the channel being read");
+  assert.equal(state.select["aria-label"], "documents channel",
+    "the submenu contested Documents' label");
+  // The reading selection's own projection writes alpha in when it
+  // changes behind Documents; its subscription redraws the level being
+  // browsed rather than leaving that value standing.
+  state.select.value = "alpha";
+  state.listeners.forEach((one) => one({ channelId: "alpha" }));
+  assert.equal(state.select.value, "beta", "a reading change behind Documents took the picker");
+  assert.ok(drawn(state.select).some(([value]) => value === "*channels"));
+
+  // Leaving follows the scope in both directions, never alpha.
+  view.resetPickerLevel(true);
+  assert.ok(drawn(state.select).some(([value]) => value === "*hidden"));
+  state.documents = { scope: "quiet" };
+  view.settleChannelPicker();
+  assert.deepEqual(drawn(state.select), [
+    ["*", "All", false], ["*channels", "‹ Channels", false], ["quiet", "quiet", false],
+  ]);
+  view.choosePickerLevel("*channels");
+  assert.deepEqual(drawn(state.select).filter(([value]) => value === "quiet"),
+    [["quiet", "quiet", true]], "the main level lost the hidden scope");
+  view.resetPickerLevel(true);
+  assert.ok(drawn(state.select).some(([value]) => value === "*channels"),
+    "leaving settled on the reading channel's level, not the scope's");
+
+  // A view switch redraws outright. Keeping only the value would leave
+  // All and beta's standing option over a channel that isn't even drawn.
+  state.documents = null;
+  view.settleChannelPicker();
+  assert.deepEqual(drawn(state.select), [
+    ["alpha", "alpha", false], ["beta", "beta", false], ["*hidden", "Hidden (1) ›", false],
+  ]);
+  assert.equal(state.select.value, "alpha");
+  assert.equal(state.select.title, "Which channel this view is reading.");
+  assert.equal(state.select["aria-label"], "channel");
+
+  // Every channel hidden still has All over Documents, and no entry to
+  // an empty level. All is the global list, hidden channels included.
+  state.pickerHidden = new Set(["alpha", "beta", "quiet"]);
+  state.documents = { scope: null };
+  view.settleChannelPicker();
+  assert.deepEqual(drawn(state.select).map(([value]) => value), ["*", "alpha", "beta", "quiet"]);
+  assert.equal(state.select.value, "*");
+});
+
+test("`#3417` + `#3418`: Alt+arrows walk All and the main level, and leave a hidden scope", () => {
+  const visible = [{ id: "alpha" }, { id: "beta" }];
+  let scope = "quiet";
+  const keys = SHELL.createChannelKeys({
+    channelOnScreen: () => false,
+    picker: () => ({ hidden: false, disabled: false, focus: () => {} }),
+    channelsInPickerOrder: () => visible,
+    selectedChannelId: () => "alpha",
+    chooseChannel: () => assert.fail("Documents stepping chose a reading channel"),
+    changeChannel: () => assert.fail("Documents stepping read a channel"),
+    settleFocus: () => {},
+    documentsOnScreen: () => true,
+    documentsScope: () => scope,
+    chooseDocumentsScope: (value) => { scope = value === "*" ? null : value; },
+    allChannels: "*",
+  });
+  // From a scope the order doesn't contain, down enters at its head and
+  // up at its last channel, exactly as stepping from a hidden channel
+  // being read does. Neither direction sticks or walks into quiet again.
+  assert.equal(keys.stepChannel({ key: "ArrowDown" }), true);
+  assert.equal(scope, null, "Alt+down from a hidden scope didn't reach All");
+  scope = "quiet";
+  assert.equal(keys.stepChannel({ key: "ArrowUp" }), true);
+  assert.equal(scope, "beta", "Alt+up from a hidden scope didn't reach the last shown channel");
+  // All and the ends still stop rather than wrapping.
+  assert.equal(keys.stepChannel({ key: "ArrowDown" }), true);
+  assert.equal(scope, "beta");
+  scope = null;
+  assert.equal(keys.stepChannel({ key: "ArrowUp" }), true);
+  assert.equal(scope, null);
+  // With every channel hidden the order is All alone, so either key
+  // leaves a hidden scope for the one choice that widens the list.
+  visible.length = 0;
+  for (const key of ["ArrowDown", "ArrowUp"]) {
+    scope = "quiet";
+    assert.equal(keys.stepChannel({ key }), true);
+    assert.equal(scope, null, `${key} stranded a hidden scope with nothing shown`);
+  }
 });

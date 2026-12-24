@@ -8632,6 +8632,13 @@ moves the picker to its level, Alt+arrows skip what's hidden, and Settings' own 
 every channel, because that's where **Show in picker** puts one back. Removing a channel clears
 its hide choice, so putting it back later doesn't keep it out of the picker.
 
+Documents shares that picker (`#3417 docs-channel-filter`), so it shares the submenu too. **All**
+stands first at either level and still includes hidden channels' documents, while a hidden channel
+picked from the submenu scopes the list without moving the channel being read. Looking through
+Hidden, leaving it, another device's hide and Alt+arrows all follow the Documents scope there
+rather than the channel behind it, and only a channel removed from the server sends that scope
+back to All.
+
 **Getting a removed channel back.** Settings lists them under **Removed channels**, a fold at the foot of the
 Channels section headed with how many there are (`#401 hidden-channels-fold`), each with
 **Put back** (`DELETE /api/v1/channels/{id}/hidden`). Adding it again also works, by its id or

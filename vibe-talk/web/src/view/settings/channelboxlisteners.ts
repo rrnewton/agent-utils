@@ -15,7 +15,7 @@ export interface ChannelBoxListenersDependencies {
   selectChannel(): unknown;
   /** `#3418 hide-channel`. The picker's submenu entry, where its value is one: no channel was chosen. */
   choosePickerLevel(): boolean;
-  /** `#3418`. The picker left, or Escape on it: back to the level the channel being read is on. */
+  /** `#3418`. The picker left, or Escape on it: back to the level its current subject is on. */
   resetPickerLevel(force?: boolean): unknown;
   notePickerKey(key: string): unknown;
   notePickerPointer(): unknown;
@@ -90,7 +90,7 @@ export function mountChannelBoxListeners(deps: ChannelBoxListenersDependencies):
     deps.channelPicked();
   });
   // `#3418`. A submenu dismissed without a choice shouldn't leave the bar at that level: the
-  // picker goes back to the channel being read as it's left. Escape says the same where the
+  // picker goes back to its subject's level as it's left, the Documents scope included. Escape says the same where the
   // platform lets the page hear it; where the open list keeps it, blur still settles this,
   // because the key or pointer that takes focus away is heard first and spends the grace
   // that dismissal's own blur gets.

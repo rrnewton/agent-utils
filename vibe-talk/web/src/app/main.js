@@ -1575,6 +1575,12 @@ const documentsView = createDocumentsView({
   // and the bar's one selector carries the scope over Documents.
   selectedChannelId: () => String(selectedChannelId() ?? ""),
   allChannels: ALL_CHANNELS,
+  // Scope validity and the drawing both belong to the directory (`#3418`),
+  // made below and read on use here, as the channel being read is. Its
+  // ids are null until a list has been adopted, so a server that really
+  // lists none isn't mistaken for one that hasn't answered yet.
+  channelIds: () => channelDirectory.channelIds(),
+  redrawChannelPicker: () => directoryView.settleChannelPicker(),
   closeActionMenu: () => setActionMenuOpen(false),
   readDocument: (doc, from) => readAloudOwner().readDocument(doc, from),
   internalLinkHosts: () => serverFacts.internalLinkHosts(),
@@ -1980,7 +1986,11 @@ const directoryView = createChannelDirectoryView({
   saveCacheChannels: () => messageCache.saveCacheChannels(),
   learnProviderAccounts: (providers) => whoIsWho.learnProviderAccounts(providers),
   boxes: () => channelSettings,
-  pickerFilled: () => documentsView.syncChannelPicker(screens.view()),
+  pickerFilled: () => documentsView.channelPickerFilled(screens.view()),
+  // The view on screen owns the picker's subject (`#3417`, `#3418`): the
+  // Documents scope there, and the channel being read anywhere else.
+  documentsPicker: () => screens.view() === "docs" ? { scope: documentsView.channelScope() } : null,
+  allChannels: ALL_CHANNELS,
   pickerHidden,
   afterThisTask: (act) => { setTimeout(act, 0); },
 });

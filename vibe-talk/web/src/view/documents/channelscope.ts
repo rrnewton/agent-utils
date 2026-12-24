@@ -2,11 +2,14 @@
 // channel's documents the list and its full-text search show, or every
 // channel's. The bar keeps ONE channel selector (`#discord-channel`, in
 // its pack place): over the channel it chooses the channel being read,
-// and over Documents this module points that same control at the scope
+// and over Documents the directory draws that same control for the scope
 // below, with an All channels choice the channel view never offers,
-// because a channel view reads one channel. Choosing a scope moves
-// nothing else — the channel being read and the voice call, which hears
-// every watched channel, keep what they had.
+// because a channel view reads one channel. This module owns the scope
+// alone. The directory owns every option, so its Hidden submenu (`#3418
+// hide-channel`) can't make a scope look vanished merely because another
+// level is drawn. Choosing a scope moves nothing else — the channel being
+// read and the voice call, which hears every watched channel, keep what
+// they had.
 //
 // The first visit is All channels, which is what Documents showed before
 // this scope existed. After that, a switch from the channel stays in
@@ -20,8 +23,14 @@ export const DOCS_CHANNEL_KEY = "vibe-talk.voice.documents-channel";
 
 /** What the scope needs from the page. */
 export interface DocumentsChannelScopeDependencies {
-  /** An element of the page by id: `discord-channel`. */
-  byId(id: string): HTMLElement;
+  /**
+   * The server's channel ids, from the directory (`#3418 hide-channel`),
+   * or null until a list has been adopted at all. Scope validity comes
+   * from this list, never the options currently drawn: a visible scope
+   * isn't drawn while the reader browses Hidden, and a hidden scope is
+   * still a channel the server lists.
+   */
+  channelIds?(): readonly string[] | null;
   /** The channel being read (`selectedChannelId`); unwired, none is. */
   selectedChannelId?(): string;
   /** The picker's All channels value (`ALL_CHANNELS`), never a channel id. */
@@ -32,7 +41,13 @@ export interface DocumentsChannelScopeDependencies {
 
 /** The Documents channel scope, once created. */
 export interface DocumentsChannelScope {
-  /** The channel Documents shows, or null for every channel. */
+  /**
+   * The channel Documents shows, or null for every channel. A scope whose
+   * channel the server no longer lists falls back to All here, once the
+   * list is known; hiding a channel doesn't remove it from that list, so
+   * a hidden scope stands. All itself includes hidden channels, because
+   * hiding changes the picker and nothing else.
+   */
   scope(): string | null;
   /**
    * Documents is being shown, entered from `from` where a mode switch
@@ -46,28 +61,6 @@ export interface DocumentsChannelScope {
   enter(from?: string, meetingList?: boolean): boolean;
   /** A choice on the picker over Documents: the All value, or a channel. Says whether the scope changed. */
   choose(value: string): boolean;
-  /**
-   * Point the bar's selector at `view`: Documents gains All channels at
-   * its head and shows the scope; every other view gets the channel
-   * picker back exactly as it stood. A scope whose channel the picker
-   * no longer lists falls back to All channels, and the caller hears
-   * that as a change worth a refresh.
-   */
-  syncPicker(view: string): boolean;
-}
-
-/** The option values `element` holds, service groups included. */
-function optionValues(element: HTMLElement): string[] {
-  const values: string[] = [];
-  const walk = (node: HTMLElement): void => {
-    for (const kid of [...(node.children ?? [])] as HTMLElement[]) {
-      if (String(kid.tagName ?? "").toUpperCase() === "OPTION") {
-        values.push(String((kid as unknown as HTMLOptionElement).value ?? ""));
-      } else walk(kid);
-    }
-  };
-  walk(element);
-  return values;
 }
 
 /** Create the scope. Nothing is read or drawn until an explicit call. */
@@ -78,9 +71,6 @@ export function createDocumentsChannelScope(
   let loaded = false;
   let visited = false;
   let current: string | null = null;
-  // The channel picker's own words, taken before Documents first
-  // borrows the control, so giving it back needs no second copy of them.
-  let pickerWords: { title: string; label: string | null } | null = null;
 
   function load(): void {
     if (loaded) return;
@@ -115,17 +105,18 @@ export function createDocumentsChannelScope(
     return true;
   }
 
-  function picker(): HTMLSelectElement | null {
-    try {
-      return (deps.byId("discord-channel") as HTMLSelectElement) ?? null;
-    } catch {
-      return null;
-    }
-  }
-
   return {
     scope(): string | null {
       load();
+      if (current !== null) {
+        const ids = deps.channelIds?.();
+        // Null means no list has landed yet, so it proves nothing and
+        // the scope stands. An adopted list without the scope does
+        // prove it, empty included: the channel was removed — perhaps
+        // the last one there was, or an older server sent no channels —
+        // and an invisible filter helps nobody.
+        if (ids && !ids.includes(current)) set(null);
+      }
       return current;
     },
     enter(from?: string, meetingList = true): boolean {
@@ -147,57 +138,6 @@ export function createDocumentsChannelScope(
     choose(value: string): boolean {
       if (value === "") return false;
       return set(value === all ? null : value);
-    },
-    syncPicker(view: string): boolean {
-      load();
-      const select = picker();
-      if (!select) return false;
-      try {
-        if (pickerWords === null) {
-          pickerWords = {
-            title: String(select.title ?? ""),
-            label: typeof select.getAttribute === "function"
-              ? select.getAttribute("aria-label")
-              : null,
-          };
-        }
-        const standing = [...(select.children ?? [])] as HTMLElement[];
-        const allOption = standing.find((kid) =>
-          String(kid.tagName ?? "").toUpperCase() === "OPTION" &&
-          String((kid as unknown as HTMLOptionElement).value ?? "") === all);
-        if (view !== "docs") {
-          if (allOption) select.removeChild(allOption);
-          select.title = pickerWords.title;
-          if (pickerWords.label !== null) select.setAttribute?.("aria-label", pickerWords.label);
-          else select.removeAttribute?.("aria-label");
-          // The selection's own projection again: the channel being read,
-          // which a Documents choice never moved.
-          select.value = deps.selectedChannelId?.() ?? "";
-          return false;
-        }
-        let changed = false;
-        const channels = optionValues(select).filter((value) => value !== all && value !== "");
-        if (current !== null && channels.length > 0 && !channels.includes(current)) {
-          // The channel left the picker (removed, or another deployment's
-          // kept choice): an invisible filter helps nobody.
-          changed = set(null);
-        }
-        if (!allOption) {
-          const option = document.createElement("option");
-          option.value = all;
-          // Short, because the phone's selector is under 90px: the
-          // control's own name and the channel names under it say the rest.
-          option.textContent = "All";
-          select.insertBefore(option, select.firstChild);
-        }
-        select.title = "Which channel's documents to show, or all channels.";
-        select.setAttribute?.("aria-label", "documents channel");
-        select.value = current ?? all;
-        return changed;
-      } catch {
-        // A host without the bar's selector keeps the scope itself.
-        return false;
-      }
     },
   };
 }

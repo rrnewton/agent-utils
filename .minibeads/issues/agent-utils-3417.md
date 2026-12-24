@@ -144,3 +144,19 @@ subject there rather than the list. And the page fit test's other views
 still price the base rules rather than the phone's spacing, which this
 lane fixed for Documents alone; the browser walk is what proves the
 real fit.
+
+Assembly with #3418 hide-channel settles the picker the other way from
+the early note above, because the submenu does make a hidden scope
+reachable. The directory owns the channel facts and every option, while
+the view on screen owns the subject: the Documents scope there, and the
+channel being read anywhere else. Scope validity comes from the server's
+channel list, never the level currently drawn, so browsing Hidden can't
+widen a visible scope and only a removed channel sends Documents back
+to All. All stands first at either level and includes hidden channels'
+documents. A hidden channel picked from the submenu scopes the list,
+leaving and Escape settle on that scope, another device's hide moves no
+list, and Alt+arrows walk All plus the shown channels, leaving a hidden
+scope for All going down or the last shown channel going up. iOS still
+hasn't been checked: whether its wheel leaves the standing hidden option
+out, and whether it reopens the submenu from code, remain unverified,
+and no farm result should be read as claiming either.

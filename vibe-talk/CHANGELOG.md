@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.21.1 — 2026-12-23
+
+Documents and the picker's Hidden submenu now share the bar without losing each other. All stands first at either level and still includes hidden channels' documents, and a hidden channel picked from the submenu scopes the list while the channel you're reading stays put. Looking through Hidden can't quietly widen a visible scope, leaving it settles on the scope rather than the channel behind it, and another device hiding the scoped channel doesn't move the list at all; only removing that channel from the server sends Documents back to All. (#3417 docs-channel-filter, #3418 hide-channel)
+
 ## 0.21.0 — 2026-12-23
 
 Settings can hide a channel as well as remove it, and the two couldn't be more different underneath. Removing takes a channel off the server's list, so neither search nor the command line can find it. Hiding is a synced setting about the picker alone: the channel leaves the bar picker's list on every device, and everything else keeps seeing it. While any channels are hidden, the picker ends with a Hidden entry that opens them as a submenu, where you pick one to read it; the channel you're reading is never lost at either level. The fold of channels taken off the list is called Removed channels now, since "hidden" belongs to the picker. (#3418 hide-channel)
