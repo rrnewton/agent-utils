@@ -17,7 +17,7 @@ steps:
 
   # `#402 who-is-who-channel-box` and `#401 hidden-channels-fold` in the browser engine at 1280x800 and a
   # 393x852 phone: Settings' Channels section with two channels and three hidden ones. Who is who is in the
-  # channel box and follows its picker; the hidden channels are a fold headed "Hidden channels (3)", folded
+  # channel box and follows its picker; the hidden channels are a fold headed "Removed channels (3)", folded
   # and the last thing drawn in the section; opening it moves none of the boxes above it, a picker change
   # leaves it folded, and Show again works inside it. The fake-DOM suite lays nothing out, so only this
   # proves the fold is at the foot and moves nothing. Measured on 2026-10-21 outside dagrun at load 29:

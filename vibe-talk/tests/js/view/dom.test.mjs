@@ -1567,8 +1567,12 @@ test("`#624 voice-page-modularity`: Alt+↓ and Alt+↑ step through the channel
   assert.deepStrictEqual(run(() => keys.stepChannel({ key: "ArrowDown" })), [true], "Alt+↓ on the last channel wrapped round");
   state.selected = "a";
   assert.deepStrictEqual(run(() => keys.stepChannel({ key: "ArrowUp" })), [true], "Alt+↑ on the first channel wrapped round");
-  state.selected = "gone";
-  assert.deepStrictEqual(run(() => keys.stepChannel({ key: "ArrowDown" })), [true], "a channel not in the picker stepped somewhere");
+  // `#3418 hide-channel`: from a hidden channel being read, which isn't in the stepping
+  // order, a step leaves for the end it points at.
+  state.selected = "hidden-one";
+  assert.deepStrictEqual(run(() => keys.stepChannel({ key: "ArrowDown" })), [true, 'choose "a"', "change", "settled"], "Alt+↓ from a hidden channel went nowhere");
+  state.selected = "hidden-one";
+  assert.deepStrictEqual(run(() => keys.stepChannel({ key: "ArrowUp" })), [true, 'choose "3"', "change", "settled"], "Alt+↑ from a hidden channel went nowhere");
   picker.disabled = true;
   assert.deepStrictEqual([run(() => keys.stepChannel({ key: "ArrowDown" })), run(() => keys.pickChannel())], [[false], [false]], "a disabled picker was stepped or opened");
   picker.disabled = false;

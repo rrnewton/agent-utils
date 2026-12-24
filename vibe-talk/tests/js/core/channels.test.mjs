@@ -1324,3 +1324,48 @@ test("`#3208 vt-channel-alpha`: channels alphabetical by shown name, stable on t
   assert.ok(sorted.findIndex((r) => r.id === "7") < sorted.findIndex((r) => r.id === "9"), "éclair not with e");
   assert.equal(rows[0].id, "9", "the server's order was mutated");
 });
+
+test("`#3418 hide-channel`: picker-hidden ids parse, bound and persist as one synced value", () => {
+  const { PICKER_HIDDEN_KEY, PICKER_HIDDEN_KEPT, createPickerHidden, parsePickerHidden } = CHANNELS;
+  // Unreadable is nothing hidden, never a guess; entries that aren't ids go, and the
+  // picker's own submenu entries can never be hidden.
+  assert.deepStrictEqual(parsePickerHidden(null), []);
+  assert.deepStrictEqual(parsePickerHidden("not json"), []);
+  assert.deepStrictEqual(parsePickerHidden('{"a":1}'), []);
+  assert.deepStrictEqual(parsePickerHidden('["a", 2, "", " two words ", "*hidden", "*channels", "b", "a"]'),
+    ["two words", "b", "a"], "an id a service really gives was refused for its shape");
+  assert.equal(parsePickerHidden(JSON.stringify(Array.from({ length: PICKER_HIDDEN_KEPT + 9 }, (_, n) => `c${n}`))).length,
+    PICKER_HIDDEN_KEPT);
+
+  const kept = new Map();
+  const storage = {
+    getItem: (key) => kept.get(key) ?? null,
+    setItem: (key, value) => kept.set(key, value),
+    removeItem: (key) => kept.delete(key),
+  };
+  const hidden = createPickerHidden(storage);
+  hidden.set("a", true);
+  hidden.set("b", true);
+  assert.equal(kept.get(PICKER_HIDDEN_KEY), '["a","b"]');
+  assert.deepStrictEqual([...hidden.ids()], ["a", "b"]);
+  assert.equal(hidden.hidden("a"), true);
+  // Every read is the kept value, so a synced value from another device just stands.
+  kept.set(PICKER_HIDDEN_KEY, '["c"]');
+  assert.deepStrictEqual([...hidden.ids()], ["c"], "a synced hide needed a reload step");
+  // A choice that didn't change writes nothing, so a redraw pushes no setting.
+  kept.delete(PICKER_HIDDEN_KEY);
+  hidden.set("c", false);
+  assert.equal(kept.has(PICKER_HIDDEN_KEY), false);
+  // Nothing hidden is no value at all: the default, carried as a forget.
+  hidden.set("a", true);
+  hidden.set("a", false);
+  assert.equal(kept.has(PICKER_HIDDEN_KEY), false, "an empty list was kept instead of the default");
+  // Storage refused: the session still knows.
+  const refused = createPickerHidden({ getItem: () => { throw new Error("no"); }, setItem: () => { throw new Error("no"); }, removeItem: () => {} });
+  refused.set("x", true);
+  assert.equal(refused.hidden("x"), true);
+  // A full quota: reads work, writes throw, and Hide doesn't appear to do nothing.
+  const full = createPickerHidden({ getItem: () => null, setItem: () => { throw new Error("quota"); }, removeItem: () => {} });
+  full.set("y", true);
+  assert.equal(full.hidden("y"), true);
+});

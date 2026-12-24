@@ -6226,6 +6226,74 @@ def _after_settings_services(driver: Driver) -> None:
     driver.page.unroute("**/api/v1/client-config", _services_config)
 
 
+HIDE_CHANNEL_KEY = "vibe-talk.voice.picker-hidden-channels"
+
+
+def _clear_hidden_channels(driver: Driver) -> None:
+    """Forget the picker-hidden choice on the shared server (`#3418 hide-channel`).
+
+    The profiles share one real server, and Hide writes a synced setting to it, so a
+    stale value would greet the next profile and every later scene. Written directly,
+    as `_keep_summaries_setting` is, rather than left to the page's own sync.
+    """
+    body = json.dumps({"set": [{"key": HIDE_CHANNEL_KEY, "value": None, "updated_ms": 0}]}).encode()
+    request = Request(f"{driver.base_url}/api/v1/client-settings", data=body, method="PUT")
+    request.add_header("Authorization", f"Bearer {driver.token}")
+    request.add_header("Content-Type", "application/json")
+    try:
+        with urlopen(request, timeout=10):  # noqa: S310 - a loopback URL this script built
+            return
+    except HTTPError as error:
+        if error.code == 503:
+            return
+        raise Unreachable("165-hide-channel", "the hidden channels can be forgotten",
+                          f"PUT /api/v1/client-settings answered HTTP {error.code}") from error
+    except URLError as error:
+        raise Unreachable("165-hide-channel", "the hidden channels can be forgotten",
+                          f"could not reach {driver.base_url} ({error})") from error
+
+
+def _act_hide_channel(driver: Driver) -> None:
+    """`#3418 hide-channel`: the second channel hidden in Settings, Hide beside Remove.
+
+    The picture carries the box after the press — Show in picker where Hide was, the line
+    saying search and the command line still see it, and Settings still listing it. A
+    native picker's open list is drawn by the system and no screenshot can show it, so the
+    expectations read the bar picker's options for the Hidden entry instead.
+    """
+    _clear_hidden_channels(driver)
+    driver.page.route("**/api/v1/client-config", _all_channels_config)
+    driver.page.route("**/api/v1/channels/*/upstream-clear", _all_channels_clear)
+    driver.load(with_token=True)
+    driver.page.wait_for_function("() => window.__visible('control-pane')", timeout=10_000)
+    driver.js(f"(() => {{ localStorage.removeItem({HIDE_CHANNEL_KEY!r}); return true; }})()")
+    driver.click("open-settings")
+    driver.page.wait_for_function("() => window.__visible('close-settings')", timeout=5_000)
+    _unfold(driver, "channel-facts")
+    driver.page.select_option("#settings-channel", ALL_CHANNELS_SECOND["id"])
+    driver.page.wait_for_function("() => window.__visible('hide-channel')", timeout=5_000)
+    driver.click("hide-channel")
+    driver.page.wait_for_function(
+        "() => (document.getElementById('remove-channel-state').textContent || '').startsWith('Hidden.')",
+        timeout=5_000,
+    )
+    driver.js("(() => { if (window.__visible('status-line')) document.getElementById('dismiss-status').click(); return true; })()")
+    driver.js(
+        "(() => { document.getElementById('settings-channels').scrollIntoView({ block: 'start' }); return true; })()"
+    )
+    driver.settle(300)
+
+
+def _after_hide_channel(driver: Driver) -> None:
+    """Shown again through the page, forgotten on the server, and the routes put back."""
+    driver.js("(() => { const b = document.getElementById('hide-channel');"
+              " if (b && b.textContent === 'Show in picker') b.click(); return true; })()")
+    driver.settle(200)
+    _clear_hidden_channels(driver)
+    driver.page.unroute("**/api/v1/client-config", _all_channels_config)
+    driver.page.unroute("**/api/v1/channels/*/upstream-clear", _all_channels_clear)
+
+
 def _act_settings_folded(driver: Driver) -> None:
     """`#346 settings-collapsible`: Settings as it opens, every section folded to its title."""
     driver.load(with_token=True)
@@ -13726,6 +13794,52 @@ SCENES: tuple[Scene, ...] = (
                 "&& r.right <= document.documentElement.clientWidth "
                 "&& rows.every((one) => one.height >= 48 && one.top >= r.top && one.bottom <= r.bottom + 1) "
                 "&& rows.every((one, i) => i === 0 || rows[i - 1].bottom <= one.top + 1); })()",
+            ),
+            ("no error banner is up", "!window.__visible('error-wrap')"),
+        ),
+    ),
+    Scene(
+        name="165-hide-channel",
+        what="#3418 a channel hidden in Settings: Show in picker beside Remove, search and the command line still seeing it, and the bar picker's Hidden entry",
+        act=_act_hide_channel,
+        after=_after_hide_channel,
+        profiles=SETTINGS_PROFILES,
+        expect=(
+            ("the settings screen is up", "window.__visible('screen-settings')"),
+            (
+                # THE claim: Hide stands beside Remove, turned round after the press.
+                "Show in picker stands beside Remove in one row",
+                "(() => { const h = document.getElementById('hide-channel'); "
+                "const r = document.getElementById('remove-channel'); "
+                "return window.__visible('hide-channel') && window.__visible('remove-channel') "
+                "&& h.textContent === 'Show in picker' "
+                "&& h.parentElement === r.parentElement "
+                "&& (h.compareDocumentPosition(r) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0; })()",
+            ),
+            (
+                "the box says what hiding kept, and Settings still lists the channel",
+                "document.getElementById('channel-facts').textContent.includes("
+                "'Hidden from the channel picker; search and the command line still see it') "
+                "&& document.getElementById('settings-channel').value === '100000000000000002'",
+            ),
+            (
+                # A native picker's open list is the system's; its options are the page's.
+                "the bar's picker lost the channel and gained its Hidden entry",
+                "(() => { const s = document.getElementById('discord-channel'); "
+                "return [...s.options].map((o) => o.value).join('|') === '100000000000000001|*hidden' "
+                "&& s.options[1].textContent === 'Hidden (1) \u203a' && s.value === '100000000000000001'; })()",
+            ),
+            (
+                "the picker, the facts and both verbs are on the screen at once",
+                "['settings-channel', 'channel-facts', 'hide-channel', 'remove-channel'].every((id) => { "
+                "const b = document.getElementById(id).getBoundingClientRect(); "
+                "const s = document.getElementById('screen-settings').getBoundingClientRect(); "
+                "return window.__visible(id) && b.top >= s.top - 1 && b.bottom <= s.bottom + 1; })",
+            ),
+            (
+                "nothing on the settings screen is wider than it",
+                "(() => { const s = document.getElementById('screen-settings'); "
+                "return s.scrollWidth <= s.clientWidth + 1; })()",
             ),
             ("no error banner is up", "!window.__visible('error-wrap')"),
         ),

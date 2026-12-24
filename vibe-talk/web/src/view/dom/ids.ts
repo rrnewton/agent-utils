@@ -415,6 +415,7 @@ export interface ElementById {
   "help-voice-send": HTMLDetailsElement;
   "hidden-channel-list": HTMLUListElement;
   "hidden-channels": HTMLElement;
+  "hide-channel": HTMLButtonElement;
   "hide-empty-messages": HTMLInputElement;
   "identity-group": HTMLDivElement;
   "identity-list": HTMLDivElement;
