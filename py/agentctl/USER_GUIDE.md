@@ -1865,14 +1865,30 @@ profile, launch-spec, directory, and slot-policy checks, and a headless lane
 gets its wrapper state and wrapper preflight; a journal row judges the
 candidate and the recorded presentation, and a revive-debt row names the debts
 without settling them. The archived route is the Rust edition's, since Python
-has no `--archived` route, and an archived lane meets its journal fence before
-any row or rename: a rename journal or a switch, replace, or ordinary restart
-journal reserving the name, or a malformed departure marker or journal, is an
-error there, dry run included and with nothing changed, rather than a blocked
-row. A stranger wins over the lane's own journal as much as without one, which
-is a deliberate difference from a plain revive's dry run, where the same
-stranger comes back `blocked`. The lane's own pane journal isn't a stranger,
-and the two branches answer it differently. An archived headless lane is
+has no `--archived` route. Before that route fences strangers, it judges
+superseded switch and replace copies the way the other Rust owner routes do,
+below: a dry run plans any retirement and changes nothing, while a real run
+rejudges it under its locks and moves a strictly proved copy into
+`.restarts/custody/retired/`. What still reserves the name then fences the
+lane. A rename journal, an ordinary restart journal, a malformed departure
+marker or journal, and any switch or replace copy reserving the name that
+isn't the one owed case below are an error there rather than a blocked row,
+dry run included. A stranger wins over the lane's own journal as much as
+without one, which is a
+deliberate difference from a plain revive's dry run, where the same stranger
+comes back `blocked`.
+
+The owed case gets a rename, not a launch. When an archived interactive
+lane's only fence refusal is a switch or replace journal it still owes — a
+same-harness `exited` switch, say — a real revive renames the record back as
+`running` and then returns the custody refusal naming that operation and its
+standing prompts, because the switch or replace rerun needs a live record it
+can load. The revive doesn't rejudge the carried edge and doesn't clear a
+departure marker on that path, since the operation that owns the lane judges
+both on its own terms. The dry run errors on that journal, with the standing
+custody named, and renames nothing. A headless lane never renames back this
+way. The lane's own pane journal isn't a stranger, and the two branches
+answer it differently. An archived headless lane is
 judged where it sits in much the same way as a live one, that journal
 included, so its dry row comes back `blocked` naming the archive when one
 stands and the real command errors without renaming anything, since no wrapper
@@ -1888,27 +1904,50 @@ keeps the exact stopped archive it pinned, or errors with the journal retained
 when the archive or the candidate no longer proves itself. The real
 interactive branch asks again under its locks before any rename, too, since a
 journal can land while those locks are waited for. Beyond the fence, an
-archived interactive row with no journal of its own checks only that its
-sessions don't disagree and what its carried edge would become. It doesn't
-check the expected token, debts, death, pane, or launch plan, so its `revive`
-means only that an archive stands there to restore. No dry shape takes the
-binding, lifecycle, identity, queue, pane, or cap locks, runs the
+archived interactive lane with no journal of its own still has to answer for
+its sessions, its generation and its custody. Disagreeing sessions and an
+expected token naming another generation are errors rather than rows, and a
+replacement quotes none of the stored lane's prompts. Custody's fence and a
+strict reading of the carry then decide the row itself: standing queue
+custody, an owed copy that reserves nobody, or a damaged carry comes back
+`blocked`, with the sound prompts and any damage named beside the reason,
+while a sound set names its prompts without being spent. A retirement
+the dry run reports rides in either row, and a carried edge nobody can judge can
+still block one that would otherwise say `revive`. What the row doesn't check
+is debts, death, the pane, or the launch plan, so that `revive` still isn't a
+promise the real command will launch. No dry shape takes the binding,
+lifecycle, identity, queue, pane, or cap locks, runs the
 evicted-token transaction, or proves that the launch will work. A live
 interactive dry run does fence the journals it doesn't own, though, in both
-editions and after its skips: a lane that's still alive still reads `skip`,
-while a dead one under a rename journal or a switch, replace, or ordinary
-restart journal in `.restarts/` comes back `blocked` with that rerun named,
+editions and after its skips. A lane that's still alive still reads `skip`.
+A dead one under a rename journal, an ordinary restart journal, or a switch
+or replace journal it still owes comes back `blocked` with that rerun named,
 and a pending revive journal blocks the same way beside any neighbour its
-completion would refuse. Those reads hold no lock, so they're a snapshot
+completion would refuse. Rust plans the retirement of a strictly proved
+superseded copy first, so that copy alone doesn't block its plan and the plan
+reports it in `retired_switch_journals` with `dry_run` set. Python has no
+lineage to make that judgement, so the same copy still blocks there and the
+refusal names a Rust revive, restart, or switch rerun as the remedy. Those
+reads hold no lock, so they're a snapshot
 rather than the real command's judgement. The real command rejudges everything
 under its locks, and anything that moved, appeared, or became unreadable since
 the dry run can change its answer. Python's dry revive judges less again: a
 coordinated lane comes back blocked by name, with the Rust command, rather
 than carrying a `carried_edge` at all.
 
-A revive interrupted while launching can leave a candidate whose harness never
-came up, for example killed under load (#899 revive-abandon-dead-candidate).
-Before finishing such a revive, agentctl checks the candidate on its own:
+A revive interrupted while launching, or after its candidate verified and the
+journal reached `ready`, can leave a candidate whose harness isn't running
+any more, for example killed under load (#899 revive-abandon-dead-candidate,
+#3437 replace-custody). The two phases differ by one journal write, and the
+candidate had published nothing in either case, so both abandon on the same
+terms. A ready candidate has to prove more first, though: its staged bytes
+still hash to the ready digest, and the old generation stands exactly where
+the finish left it, whether that's under its name with the original, stopped
+or derived running bytes and no archive, or only in the exact stopped
+archive with no lane answering to the name. A queue-only directory a delivery
+recreated isn't absence, and a pinned process nobody can prove dead beside a
+gone pane is unproven rather than dead. Before finishing such a revive,
+agentctl checks the candidate on its own:
 - **Live:** its pinned harness process is alive, or Herdr sees an agent in its
   pane. The revive goes on to verify and publish it as above.
 - **Dead:** its pane is gone, or holds only an idle shell with no child
@@ -1932,10 +1971,21 @@ gets past an unproven candidate: the attempt is marked failed, the
 relaunch then refuses beside the journal, and the error names both.
 
 An abandoned attempt keeps its journal and operation directory under
-`REGISTRY/.revives/.abandoned/TOKEN-SECONDS/`, beside `abandoned.json`, which
-records the evidence and whether the operator asked. The revive's result
-carries the same record as `abandoned_candidate`. The old generation is
-untouched until the new launch, which archives its queue as any revive does.
+`REGISTRY/.revives/.abandoned/TOKEN-SECONDS-ID/`, beside `abandoned.json`,
+which records the evidence and whether the operator asked. The revive's result
+carries the same record as `abandoned_candidate`. A ready journal's old
+generation goes back under its name, running, before the journal moves — the
+archive renames back first and only then takes the running bytes — so the new
+launch archives its queue as any revive does. The journal rename is the
+abandonment's commit point, and a kill before the second rename doesn't strand
+the lane: the next minting revive finishes that exact move once the kept
+journal, its stopped record, the candidate and the standing old generation all
+agree, and it refuses by name when they're damaged, ambiguous, or the candidate
+is live now. A third generation beside the journal is a named residual rather
+than a route. Nothing here will choose between a candidate and a lane the
+journal didn't judge, so the refusal names the journal and the hand move an
+operator makes once they've accounted for both harnesses and their prompts,
+instead of naming a flag the fence would refuse.
 
 `agentctl revive NAME --fresh` (Rust edition) starts a new conversation instead
 of resuming the recorded one: the replay launches Claude Code with
@@ -2025,7 +2075,520 @@ stops its background items and discards its queued UI input. Force never
 answers an approval prompt. Prompts queued for the old task refuse until
 `--cancel-pending` sets them aside untyped or `--finish-pending-first`
 lets the old session drain its own queue, so nothing written for one task
-reaches another.
+reaches another. A replace that goes through keeps its cancellation, with
+the prompts in the archived generation's `cancelled/` and the reason
+recorded. One that refuses first — a dirty slot at the preflight, a
+composer draft, queued UI input, background items, a lane that won't go
+idle — puts every cancelled prompt's files back byte for byte, arrivals
+during the wait included, because those prompts are other senders' work
+and a refusal shouldn't cost them. The preservation is durable beside
+the journal before the first cancellation, so a process killed during
+the wait doesn't strand anything either: the rerun loads the set its
+journal claims and gives it back when it refuses, custody no replace
+journal claims goes back before any fresh replace or harness switch
+judges anything else, and a restore whose writes fail keeps the
+cancelled copies and the journal for the next attempt instead of
+starting past them. Before a rerun cancels a held id again it preserves
+whatever currently stands there, unless its own cancellation still stands
+on the prompt, so a withdrawn id somebody requeued under different bytes
+goes back as that new prompt rather than resurrecting the withdrawn one. A
+drain that gets there first, setting the new prompt aside under this set's own
+tombstone before any poll sees it pending, doesn't turn that into a later
+decision either: the tombstone is the only reason the prompt isn't pending, so
+the refusal puts it back pending in `inbox.v2/` without the cancellation
+stamps. Custody can't claim its original bytes there, because the drain
+reserialized the document and the cancelled copy doesn't record its lane.
+Arrivals after the exit commits stand in a custody set of their own, too.
+`queue_first` preserves each one before cancelling it and answers from the
+cancellation itself, so a prompt that didn't cancel refuses by name with the
+brief still unqueued, rather than reading as cancelled in the journal. A rerun
+that refuses gives those arrivals back, and the marker save is the set's commit
+point when a run reaches it. A
+plain restart and a bare revive refuse standing
+custody by name rather than minting a new generation past it, a
+pending revive and a restart journal beside the set included, because
+the replace or switch they name is what puts the prompts back under
+both locks; finishing that journal afterwards carries them. A prompt
+the settle couldn't restore, because a later decision had already
+settled it, isn't named only in the refusal that followed: the settle
+records it in a durable carry beside the custody (a switch journal
+records its own set), whether a restart journal, a pending revive or
+no journal at all stood beside that custody, so a kill before the
+settling run's own journal and a clean refusal that removes it both
+leave the set somewhere durable. The token alone identifies that
+generation in the custody and the carry alike, so renaming a live lane
+behind either file doesn't brick it. Switch journals answer the same way,
+not by the name recorded inside them: agentctl follows the token lineage
+(the record's token, the generation it revived from, and its former
+tokens), with a standing harness-switch marker's session identifying a
+journal whose filename has aged out of that lineage. A rename therefore
+can't hide a lane's own journal or let a restart write over it, while a
+stale journal from an earlier lane of the same name stays unattributed.
+Beside a pending revive, agentctl adopts only that journal's own
+generations into the carry. A route otherwise refuses every journal it
+doesn't own exactly, with the standing custody named in the refusal rather
+than adopted past it. That includes a same-harness `exited` switch, because
+clearing its prompts wouldn't leave nothing owed: the switch still owes its
+launch on the proved pane terms, the slot rebind, the handoff notice, session
+capture, marker removal and journal cleanup, so its rerun is the remedy. An
+archived interactive lane beside only that owed journal gets the rename back
+described above, not a bare revive.
+
+One copy doesn't fence a Rust owner route for ever, though. Before it fences
+strangers, the route retires a switch or replace copy it can prove strictly
+that a descendant has superseded. The filename token has to stand in the
+adoptable lineage but outside every current generation, and the document has
+to bind itself to that lineage through `starting_token`, which can't be
+current either. No adoptable marker session may match it, no queue custody
+may stand beside it, a replace's `new_name` can't name a live lane, and both
+the strict journal schema and custody's strict ids have to read it. A
+named-only copy, a third record's journal, a current or pending generation,
+and a stale journal from an earlier lane of the same name all stay where they
+are and keep fencing. So does a marker-matched copy, always: a marker is
+proof the operation is owed, and bare revive, restore and plain restart
+refuse it.
+
+The routes that make this judgement are the Rust owner routes, and a real
+run makes it under the locks that route already holds. Rust revive does,
+archived, dry and debt-prelude forms included,
+as do its profile refresh and fresh mark; plain restart does, a cloud restart
+included; and switch and replace do at entry, at their claim, and in their
+plans. A dry run or a plan reports the retirement it would make and moves
+nothing. A revive through a kept old name binds its judgement to the generation its alias
+named, so an alias repointed mid-operation refuses the new target by
+generation instead of retiring its loser or launching it for the old one's
+caller. The real run rejudges under its locks rather than trusting a plan,
+writes and syncs the carry first — an empty prompt set included, since an
+empty loser still pins the name — rechecks the journal byte for byte, and only
+then moves the exact file to `.restarts/custody/retired/<token>.<sha256>.json`,
+with a numbered copy if that name already stands. Results, rows, receipts and
+warnings report it in `retired_switch_journals`, masked paths, the judged
+bytes' digest, operation, phase, the prompts only it held and the dry flag
+included, so a journal recreated at the same path is a second retirement
+rather than the first one again. A restore report carries a real retirement
+between attempts, through its replay, its removed and unjudged entries and a
+forced run, because the mutation happened whether or not a later attempt can
+see the journal. A dry row is a plan rather than a mutation, so none of those
+routes unions or replays one, and its warning says so in a plan's tense: the
+journal still pins the lane until a real run moves it. Where a batch gets a
+real outcome back for a lane, that outcome's rows replace the dry plan whole,
+so custody landing between the plan and the effect can't leave a receipt
+promising the retirement the real run refused. The journal isn't
+deleted, because “not current and not marker-proved” doesn't prove the
+operation finished; it proves scope-based discovery can't finish it, and the
+brief shouldn't vanish silently.
+
+Two places let a marker-matched copy through without fencing its own
+operation, and a shared session string alone doesn't prove either of them. A
+switch or replace claim and its plans are the first, in Rust. `resume` is the
+second, in both editions, because a kill between the handoff copy and the
+original's removal leaves the pair standing and the rerun needs the lane
+unpaused to queue the notice that pair still owes. A handoff copy is the
+original document with its phase changed, so the proof asks for exactly that
+shape whole: a journal at `handoff` beside the original at a phase the copy
+can leave behind and standing under the starting token its document names,
+with the two documents equal apart from the phase, the claim's attempt stamp,
+the operation id, an owed brief and the unrestored set, which are the only
+things later writes may move. The operation id still has to agree where one
+stands on both sides, no queue custody may stand beside either file or under
+the starting token both documents name — two handoffs needn't have a file
+standing there at all — and no live or unreadable lane may hold its
+`new_name`, judged under the lane's current name alone. Rust carries a
+further file at `handoff` only where that clone proves itself whole on the
+same terms, and its cleanup fences the whole directory under its lock before
+it records or removes anything, with exactly the copies it re-judges plus the
+journal it carried exempted by their bytes. A clone disqualified during the
+tail, one with different terms, or even an exact clone no marker discovers
+therefore keeps the marker and every journal standing, with advice that says
+whether a rerun settles custody first or an operator has to judge the copy.
+Custody, a live `new_name` or a carry that no longer holds the prompts gets
+rechecked before each removal, and the directory syncs before the marker
+goes. They aren't retirements and don't go to `retired/`, while a
+same-session journal with different terms fences like any other stranger.
+Every later fence also rechecks the judged bytes, since a path alone would
+hide whatever replaced a proved copy between locks. Python makes the pair
+judgement itself, because it needs the two documents in hand and never a token
+lineage, but its limit stays strict at exactly one handoff: it deletes
+nothing, so a second handoff fences there until a Rust rerun finishes it, and
+everywhere the lineage is the question it still fails closed, as below.
+
+Queue custody no journal claims gets one settle-first remedy. Beside this
+lane's exact pending revive, an ordinary restart journal at its own path — a
+renamed lane's journal included, although it reserves nobody here — a
+handoff pair in the caller's own scope that the custody itself keeps from
+proving, custody under a standing journal's starting token, or the
+combinations an upgrade can leave, a Rust switch or replace rerun puts the
+cancelled prompts back where they stood and re-judges that exact shape under
+its locks. A copy the scope can't discover, or one with a live or unreadable
+`new_name`, settles nothing: the rerun a settle would name couldn't finish
+it, so the refusal leaves the custody standing and names an operator instead
+of promising that rerun. The
+refusal that follows names a route that can actually run: the restart where
+an ordinary journal stands, the revive where only the pending one does, and
+the same command again where settling the custody is what lets the pair prove
+whole. A pending revive beside a switch that isn't its own operation, or
+beside an ordinary journal that hasn't exited, may have no such route, and
+the refusal says so plainly — abandoning the candidate where that check
+allows it, an operator's decision where it doesn't — rather than naming a
+revive that would fence the switch. The dry plans share that sentence apart
+from its tense and settle nothing themselves, so they don't send you to a
+restart or revive that would refuse the custody and name the replace back. A
+rename journal, a stranger journal reserving a claimed name, a departure
+marker or damaged custody keeps the refusal exactly as it was, and bare
+revive and restart still refuse the custody itself. An archived interactive lane standing behind custody alone, or an
+owed copy that reserves nobody, likewise renames back as `running` with no
+edge rejudgement, so the replace or switch that owns it can load it.
+
+Python retires nothing here, by decision, and the issue records that decision
+against the fence call's request for strict ids in every edition. Strict
+attribution needs the same scope judgement retirement does, since attributing
+a copy by name alone is what the Rust scope refuses for third records and
+strangers, so Python names no custody ids for one either. Its fence fails
+closed and mutates nothing, which leaves the journal where a Rust owner route
+will report its prompts when it retires the copy. Its
+restart-journal refusals say conditionally that if the journal is a
+superseded copy no operation can finish, a Rust revive, restart, or switch
+rerun of the lane the journal names retires it into
+`.restarts/custody/retired/` and reports it, and that this edition won't.
+Naming that lane matters where the refused name stands only as a replace's
+`new_name`, since a revive of the refused name would find no record and no
+archive. A blocked lane in `revive --all` may name a retirement
+the batch never performs, because it only launches a revive or
+recover plan, and alive or non-running lanes keep their copies in both
+modes until a route that fences them actually runs.
+
+Damage under a proved token, a former token included, and an
+unlistable `.restarts` when a standing marker makes discovery necessary
+refuse a strict reading and warn as damage in a best-effort one, with the
+refusal naming the journal directory, how to pick the file out by its
+hashed marker, and moving it aside by hand as the remedy, since atomic
+writes make a torn journal corruption rather than a crash shape and
+agentctl won't remove it itself. Two residuals remain. A journal whose
+token has aged out once its marker is gone and no owed work remains to
+prove it can't be attributed, and a torn or piped aged-out journal stays
+silently unattributed even with the marker standing, because discovery
+needs a readable document to read the session from; blocking every
+marked lane on any unreadable file in the directory is the trade that
+declines. A plain restart also refuses an owed switch handoff under the
+live token and prints the switch rerun, because preserving the prompts
+wouldn't preserve the slot rebind or notice the handoff still owes. That
+check runs again under the lifecycle lock at every restart journal write
+where no revive is pending — beside a pending revive the journal itself
+is authoritative, so the owed-handoff check stands down there —
+and the switch writes its handoff copy under the same lock, so a handoff
+that lands after the restart judged the lane isn't journalled over. The restart or revive you finish
+afterwards names the set in `orphan_custody_unrestored` and its warnings
+instead of reporting a clean queue, and so does every row that revive
+can finish through: a team restart, a restore row, a `revive --all`
+row, a `team act` revive receipt and a coordinator handover, an
+abandoned candidate relaunched under a fresh journal included. The
+carry moves to the published generation before the revive journal goes
+and stays through the queue drain and whatever the finishing operation
+still has to do, so a kill or an error in that window leaves the set
+where the next operation looks for it. Nobody takes the prompts out of
+the carry lane by lane: a `revive --all` or a team restart does it only
+once its whole report is ready to return, a restore only after a final
+report it calls complete is written and synced, since an incomplete one
+is a report its own retry overwrites, and the team driver only after the
+revive's outcome stands saved in its state, because a green lane
+followed by a long revive of the next one is exactly the window where a
+reboot would otherwise lose a report nobody had seen yet. What the
+report didn't name stays, and consumption doesn't wait for a lane another
+operation is holding, so a busy lane's set can be named once more by the
+next operation rather than lost or left holding the whole batch up. A
+failure in or after a revive names the whole set its readings held,
+a prompt settled after the plan or after the run's entry reading included, in the structured fields
+of a batch error row or a driver receipt and in the sentence a plain
+restart or a switch refuses with. A dry-run plan and the revive's own
+early judgement read both generations a pending journal names, so a
+damaged copy on either side blocks the plan by name rather than planning
+clean and refusing only in the real run, and a journal left with only the
+new generation's copy still plans with its set. A standing journal doesn't
+waive `--expected-token`, either. Without a pending revive, a switch or
+replace rerun accepts either side of the mint — the generation its journal
+started from and the one the record now names — so the original command and
+the printed rerun both work; beside a pending revive, that journal is
+authoritative — its old token, and its candidate's only once the live
+record already names that candidate — while a third live lane vouches for
+nothing. Each cluster of writes by name proves that judged standing
+again under the lifecycle lock just before it writes, too, because a
+correct entry judgement wasn't a binding on its own: a slower dead-lane
+rerun carrying the old generation used to save its target over a
+competitor who had published meanwhile. That includes the tail after
+publication (the archived-queue carry and every drain probe, original
+run and published rerun alike, then slot rebind, clearing, notice,
+capture, rename and cleanup, removal failures surfaced before the marker
+goes), a plain restart's second drain and tail clusters, the forced
+interrupt at the front, and a handoff rerun, whose tail is its first proof
+since entry. Copies land whole through a synced temporary, and a carry
+or drain that didn't finish keeps the journal rather than cleaning up as
+success. The carry judges every id against the whole live queue before it
+copies anything under that id, so a prompt already processed there can't
+also land failed or cancelled; a partial document an older copy left under
+the prompt's own name goes back whole from the archive in its own phase,
+which lets a torn pending prompt drain while a torn processed one stays
+processed. Damage doesn't repair into a deliverable lane for a prompt no
+carry may replay, though: a torn pending or in-flight copy of an id the debt
+records as processed fails the carry and keeps the journal or debt standing,
+since repairing it whole would hand the drain a prompt it has already typed. A lane that won't list, a document that won't read, and an id
+standing in two phases all fail the carry by name instead of reading as an
+empty lane or a duplicate nobody judged. A stop during the archived-queue carry or its drain, after the
+revive journal is already gone, finishes on a rerun too: the rerun proves
+the published candidate from the marker session and lineage, carries the
+archive without replaying what crossed, and does the handoff work. This
+build's fence refuses a plain restart beside that switch journal, and the
+state an older build left by allowing one still finishes, since the rerun
+reads its processed proof from the debts of the whole lineage rather than
+from the generation that happens to stand. A candidate stopped at launching or ready that can't be proved
+alive or dead has a working exit in the replace itself — rerun the same
+replace with `--abandon-candidate` once you've checked it isn't running —
+since the standing journal fences a bare revive, and an error only names that
+flag when a fence would actually accept it. The flag is judged where
+the operation enters, against the candidate that actually stands, so a
+fresh replace carrying it refuses before anything is cancelled,
+interrupted, exited or recycled, and a handoff, published or cleanup
+rerun refuses it by name too rather than dropping it; each refusal names
+the rerun that works, and a handoff or published result says which route
+it took and what that run itself did. Dry runs read the same flags: a
+pending candidate plans what the rerun would do with it, an interrupted
+journal plans its resume, and an owed brief says whether
+`--brief-inspected` lets its journal close. Before the revive
+journal unlinks, every operation that publishes a generation — a bare
+revive, a plain restart, a switch and a replace alike — writes a queue
+debt keyed to the published token, naming the archive whose queue is
+owed, the processed and in-flight ids no carry may replay, the replace
+brief when there is one, and the cleanup still to do, with the tail's
+notes joining it when work stays owed. That record is what a rerun
+finishes from when a kill lands after the unlink: the carry copies what
+never crossed, a prompt an intermediate generation already typed
+doesn't cross again out of the older archive, and the marker goes only
+once the coordination amendment, the carry and the cleanup are all
+done. A published candidate that stops before its carry finishes keeps
+that route too: only a rerun proved alive carries the debt's archive on
+the published route, so an interrupted rerun collects it into the
+candidate's queue at entry and the ordinary revive archives the two
+halves together, with the new generation's debt naming the operation's
+own journal, brief and cleanup. `--brief-inspected` reaches that entry
+judge as well as the tail, dry runs included, so a brief left in flight
+doesn't strand a lane whose bare revive the journal fences; the brief
+stays quarantined rather than queueing again, and a foreign prompt
+under its id still refuses. A clean tail records its proved journal set and the marker's
+session in that debt before it removes anything — and removes nothing
+while a copy won't read — so a kill among the removals, between them
+and the marker-strip save, or just after that save finishes from the
+debt alone, renamed lane included, without cancelling, exiting or
+recycling the lane again. One fresh or restart operation runs on a lane at a time across
+both editions, held on a lock nobody waits for: the Rust switch, replace and
+plain restart take it, and Python's restart — the one fresh or restart route
+that edition has — takes the same file on the same terms. A concurrent
+operation or a second rerun of the same one therefore refuses before it
+settles, cancels, exits or recycles anything; the journals and the custody also carry an operation id that
+reruns keep and an attempt id each run claims, and every standing
+proof asks about that attempt, which is what catches a journal an
+older build rewrote during a wait. The persisted format changes are
+additive — an optional `queue` half and `coordination_amended` flag on
+`agentctl-revive-debt/v1`, plus `operation_id` and `attempt_id` on the
+restart journal, the revive journal and the replace custody — and
+readers take absence at face value rather than as a match: an old debt
+says nobody recorded its queue and settles on its old terms, an old
+journal's rerun carries with the source archive's own processed lane and
+the live queue's duplicate check as its only processed proof and adopts an identity at its claim after sameness
+has run, and the Python edition judges the queue half as strictly as
+Rust does before sending the lane there. Named residuals: a queue debt
+no live record answers to, after an operator stopped that generation
+and started a fresh lane, stands for `revive --all` to name and for a
+person to recover from its archive, since nothing can collect it; the
+long lock holds are real ones, and the recycle isn't the only one. The
+operation lock stands for a whole fresh or restart operation, so a
+process that hangs inside one refuses every rerun of that lane until it
+dies, although nobody waits behind it. The lifecycle lock stands across
+an exit's final proof through the bare shell, slot preflight included,
+across a whole slot recycle and a slot rebind's external bind, across a
+revive's launch and startup readiness (with the identity lock beside
+it, so other lanes' captures wait too), across an archived-queue carry,
+and across each drain probe that types, though never across the idle
+wait or the waits between probes. Waiting for a lock is another matter
+from holding one: most clusters wait as long as their holder takes,
+while an exit's polls and final proof count that wait against
+`--wait-idle` and refuse by name once it runs out, with the flap check
+and one last proof still able to run past the deadline for a lane that
+became idle in time. An absent or unreadable record and a name that
+doesn't parse all answer unbound, because the standing reading consults the
+revive journals first and only a record it can read, naming the generation it
+was asked about, can bound a set. A pending cancellation that can't make
+progress is reported without a finishing route, and a third generation beside
+a revive journal stays an operator's decision, as described above. None of those makes a
+prompt spendable that wasn't. The journal's recorded starting
+token counts only where the record's lineage or the filename proves it,
+so a hand-edited field vouches for nobody, and a handoff dry run accepts
+the original command and plans the owed work rather than judging the lane
+as a fresh operation. A real archived revive chooses its archive under
+the lifecycle lock and judges the archive's own generation where it sits,
+so a third generation beside a pending journal renames nothing back
+whatever the caller bound. The stop preflight judges a provably dead
+candidate and every stop guard without moving the journal, which the stop
+itself then abandons; a direct stop still abandons before its own guards,
+since its routes interleave those guards with locks and side effects a
+preflight-first pass would change. A dead headless wrapper blocks on a damaged carry or malformed
+switch set in its preflight, which means restore leaves it down rather than
+launching past damage its plan called blocked; an alive lane's skip isn't a
+strict custody judgement, though a row reporting standing custody still
+names what its best-effort reading found. Profile-refresh failures in the
+record half name the standing set too, and a pipe or other damage at the
+lane's own restart journal refuses a fresh mark, a refresh, and a
+launch-arguments change, clearing those arguments included. The four named
+revive modes (`--fresh`, `--archived`, `--abandon-candidate`, and
+`--refresh-profile`) conflict with each other and with `--all` when the
+command is parsed, rather than the sweep or one mode silently winning. Restart, revive and its fresh and refresh
+marks, and launch-arguments changes also resolve a kept old name before
+they look for a journal, so addressing the old name reaches the structured
+journal refusal instead of a bare incomplete-revive error. Damage a final row's
+reading couldn't get past warns in its own right, beside whatever ids
+survived and alone when none did, because prompts a settle couldn't put
+back may stand unnamed there. That covers a carry copy that won't read
+and the damage that kept the reading from reaching one: an unreadable
+revive journal list still falls back to the lane's record, but the list
+failure rides beside whatever the record found, a headless or cloud
+record included, and a record that stands there unreadable warns rather
+than answering like an absent one. A success that didn't judge custody
+names the set too. A headless wrapper takes no carry, and a best-effort
+capture can't judge a lane however cleanly its copies read, since a
+settle can land after it, so restore and `revive --all` keep the earlier
+ids beside the sound subset and the standing carry instead of dropping
+them because the lane came back fine. Naming isn't spending, though.
+Restore rows in the revived class carry `orphan_custody_consumable`, an
+explicit empty list included, for only the prompts a finished revive
+strict-judged, while the displayed field may still grow with a standing
+union between attempts; a second interruption therefore can't turn that
+union into something a third attempt spends. The subset is bound to its
+generation besides, in `orphan_custody_generation`, which holds the
+token's `sha256:` marker and never the token: a resumed attempt spends
+only where that marker matches the token its alive proof found, so a
+lane recreated between attempts doesn't spend its predecessor's prompts.
+The marker binds only what the row proved, though. Restore's one-token
+standing reader can name a pending journal's two generations and a third
+live record together, so an ordinary skipped or refused row takes no marker
+over that union, and `orphan_custody_display_unbound: true` records why a
+later single-token attempt mustn't stamp one over it either. A row in the
+revived class keeps the marker its consumable subset needs — empty for a
+promotion — and carries the flag when it couldn't bind the whole display
+to that generation; spending still follows the marker and subset alone,
+while a differing marker drops an old display only when that
+display wasn't marked unbound. Restore infers that flag from the plan's
+shape and asks the disk again at row time what stands past the token in
+hand, since revive doesn't yet say which copies a reading reached. That
+covers a sound journal under a former token, one that arrives during the
+sweep or the lock wait, and a successful promote, which has no plan at
+all, while the lane's own carry and journal stay bound. The residual is a
+source that contributed to an earlier reading and went away before the
+row-time probe, which can still take a bound marker; nothing about that
+makes its prompts spendable. Rows from before the marker spend nothing
+whatever they display, since nothing in them says whose prompts they
+were, and a double report beats a guess; where no token is in hand, an
+exclusion say, the display still follows the name alone, so a
+replacement can be shown beside prompts it can never spend. A promotion
+or an unjudged success spends nothing either. An incomplete report seeds
+only the registered lanes and the configured coordinator, once it
+knows the names, so a removed lane stops reappearing and a deconfigured
+coordinator doesn't become an agent row in the summaries; a pinned lane
+that lost its record isn't seeded either, however the configuration
+still names it. Their custody stands instead in
+`removed_lane_custody`, one entry per lane, through the complete report
+a later run replays. The entry stays when the lane comes back, beside
+its new row, because that row can't be trusted to carry the old set: a
+headless wrapper captures no carry, a damaged carry contributes damage
+without ids, and a replacement holding the name points at its own
+token's carry. Nothing spends the entry, and a lane gone again merges
+its last row into it instead of overwriting it. A lane that's still
+current gets the same protection until the attempt rows it:
+`unjudged_lane_custody` carries the display set an earlier report of
+this boot named from the first progress write, before the slot,
+certificate and Herdr waits, so a forced or second-epoch run killed in
+those waits, or one whose certificate never arrives or whose Herdr
+stays down, doesn't erase custody a damaged carry couldn't name again.
+The entry goes when the lane's row lands, a complete report rows every
+current lane, and nothing spends it either. Every reader of a boot
+report takes the same filter besides, the strict rows that resume
+lanes included: a recorded registry identity decides wherever the
+file stands, and an identity-less report inside the registry counts. A
+report naming another boot, no boot, or a disagreeing epoch counts for
+nobody. Outside the registry, the pre-identity name proof is deliberately
+only a subset test, since a registry's own report often names part of its
+lanes, so a smaller team whose lanes happen to sit inside a larger team's
+can still lend that team a pre-identity replay from a shared directory. It can't
+lend custody: custody fields came long after registry identity, so an
+identity-less outside report carrying any of them isn't a pre-identity report and
+counts for nobody, however well its names fit. Locations answer one
+lane at a time in read order, so an earlier report can't resurrect a
+candidate the current one retracted, while a lane an incomplete
+current report never reached still falls through to the earlier
+location. Read order isn't recency, though: a same-boot downgrade that
+writes an older location after a current report exists can leave the
+stale current row answering, since no field older builds wrote orders
+attempts durably. An abandoned
+candidate retracts the prompts only its copy held, so no saved plan, row
+or receipt quotes the dead candidate again, while the old generation's
+set stands beside any settle that landed after the abandonment — named
+without being spent when the relaunch was a headless wrapper, a
+coordinator handover's result and its later errors included. Rows carry
+that damage and those retractions structured, in `orphan_custody_damage`
+and `orphan_custody_retracted`, wherever they stand, so an incomplete
+restore report keeps a lane's whole custody when its row leaves the
+revived class and a deleted damaged copy still warns on the next attempt
+instead of reading clean. A candidate id somebody queued again and
+settled into the old copy during the abandonment is neither named nor
+spent by that operation, since the id alone can't tell the reuse from
+the dead candidate's prompt; the carry keeps it for whoever judges the
+lane next, which is the same rule every caller follows when it trims a
+sidecar to the ids its row actually names. That next judgement really
+does name it: an unjudged step still filters a retracted id, because it
+can't tell the reuse from the candidate, but a strict reading answers
+from the carry as it stands and the row stops carrying the retraction,
+rather than the id staying suppressed for a whole incomplete epoch. A
+driver receipt keeps its own retractions, since that receipt is one
+operation. A generation that moved
+during an operation doesn't lend or lose anything the caller can bind:
+`revive --all`, a team restart and a shutdown snapshot both the record
+and the journal per lane, so a replacement landing beside a standing
+journal lends the loser nothing. A team restart's snapshot fences the
+restart itself, not just its custody reading — its stale sweep proves the
+judged standing under the lifecycle lock before it deletes by recorded
+name, so a winner keeps its restart journal — while still letting a
+journal anchored to the snapshotted record finish; which lanes belong to
+the team still comes from the opening control view, so a membership change
+after that view is a residual the snapshot doesn't settle. A coordinator
+handover likewise proves the exact record, journal and custody files it
+judged again before designation, including under the target's lock,
+rather than designating a lane that moved or gained a carry or a readable
+journal meanwhile, an empty journal included. A plain `coordinator set`
+reads no custody, so it still proves only the record and journal it
+judged.
+Restore hasn't made that snapshot migration. It binds its standing readings
+to the one token its plan holds — a replacement beside a standing journal
+can still be named in that row, though nothing there becomes spendable —
+and rows nobody holds a token for answer by name.
+A restart or a replace
+whose lane answers under another generation at the end names its set
+without spending it. Two warnings can't be bound that way and stay: a
+journal list that won't list is registry-wide, because the journal it
+may be hiding could be this lane's, and an unreadable record names no
+token at all. The `exiting` journal is the commit point,
+so a failure past it leaves a replace a rerun finishes instead. A brief id the queue already knows,
+whether you supplied `--message-id` or the fresh session derived one,
+also refuses before anything is cancelled, and a prompt that takes that
+id during the wait, the recycle or a marker rerun is never adopted as
+the brief. That rerun treats a brief already delivered as success,
+queues an absent one again, and refuses a cancelled, failed or
+tombstoned brief by name with the journal still standing. It also
+finishes a replace interrupted during its own revive, judging the brief
+in the queue the old generation occupies — the active queue until the
+revive retires it, the archive's afterwards — and it queues an absent
+brief by the journal record's token alone, so a rename, a pane re-pin or
+a changed working directory doesn't brick the lane behind the old queue
+binding. A cancel
+that lands after that judge and before the revive's queue carry is
+named as owed work in the result and the journal, rather than leaving
+a fresh session with no brief and nothing recording it.
 
 `--profile` changes harness or model, `--model` and `--effort` set the new
 session's overrides, and `--handoff-file` carries a handoff you already
@@ -2377,7 +2940,11 @@ same pinned bytes, naming the owed handoff and the rerun. An explicit
 coordinator, are restored. The report and the coordinator's notice name the
 choice under `desired_state_source` (`registry-derived` or `pinned-list`).
 `restore --write-agents` materialises a pin from the live records; it is never
-a step a correct reboot requires. A dry run never completes; its
+a step a correct reboot requires. It re-reads `restore.json` before it writes,
+and a configuration it can't re-read then — a pipe, a dangling link, invalid
+JSON, or a file that disappeared during the census — refuses by name and
+writes nothing, rather than replacing `exclude`, the units and any other keys
+with a fallback; a valid concurrent edit survives beside the new list. A dry run never completes; its
 `would_complete` follows the certificate and the Herdr its readiness gate
 sampled once, so a Herdr down now reads false even though a real run might
 start its unit and succeed.
@@ -2714,8 +3281,14 @@ them never binds, picks, or revives one. It also carries unit
 active/held booleans, `lost` in-session work no restore can bring back, one
 `errors` line per failed fact, and a bounded projection of the verify
 report embedded (closed fields and evidence classes, alarm
-present/absent only; its `fix` lines remain bounded free text; run with
-check-only semantics: manifest never dismisses even the allowlisted
+present/absent only; the tab-hygiene row is classes and check names with a
+static fix, while the remaining `fix` lines and two count/state evidence
+lines stay bounded text generated from counts, names, and queue states. A
+watch configuration that won't load appears there only as `the watch
+configuration cannot be read; no live tabs judged`, because the loader can
+quote the file's own keys and values; standalone verify keeps the file and
+reason an operator needs. Checks run with check-only semantics: manifest
+never dismisses even the allowlisted
 dialog). Exit 0 means the manifest was built — its `ok` field mirrors team
 verify — and 1 means the registry could not be read at all. Manifest
 rewrites no record, driver state, or pane; it is not literally
@@ -2746,19 +3319,100 @@ the explicit lead/bridge/ack YES judgement), and `escalate TEXT`
 (1000 chars at most, through the usual routes, once per incident). A
 request is a create-only file bound to the incident, driver epoch, and
 the SHA-256 of its fields: repeating `--request-id` with identical
-fields returns the recorded receipt without re-running, different
-fields are refused, and a stale epoch never executes. `--dry-run`
-validates against a fresh manifest and runs nothing. `--wait-seconds`
-bounds the poll (default 600; 0 enqueues and kicks only). Prints schema
-`agentctl-team-act/v1`; exit 0 when done and verified (or delivered, or
-a dry run), 75 while queued/running or done with recovery still
-pending, 1 refused, failed, or unknown. The requester is proved from
+fields returns the recorded receipt and its exit without re-running or
+even kicking, `--enqueue-only` included, different fields are refused,
+and a stale epoch never executes. `--dry-run` validates against a fresh
+manifest and runs nothing, and a revive plan that comes back blocked
+refuses rather than reporting a validation it never got. `--wait-seconds`
+bounds the poll (default 600; 0 enqueues, kicks and checks once), which
+reads the driver state merged with the request file, its running marker
+and its receipt, so a driver that died after writing the receipt still
+answers terminal and `--enqueue-only` reports a request's actual queued
+or running status. Prints schema `agentctl-team-act/v1`; exit 0 when done
+and verified (or delivered, or a dry run whose plan isn't blocked), 75
+while queued/running or done with recovery still pending, 1 refused, a
+blocked dry run included, failed, or unknown. The requester is proved from
 process ancestry when an agent, never from an environment claim. The
 driver record gains the latest manifest and an actions ledger mirrored
 from the request files; older readers ignore both fields. A performed
 kill-pid action's evidence in that ledger and its request receipt is the
 matched comm plus a SHA-256 of the verified command line, never the
-command line itself. Its `expect_cmdline` match text stays in state and
+command line itself. A revive whose orphan queue custody couldn't go
+back whole names the prompts a later decision had settled in
+`orphan_custody_unrestored` and its warnings, in the printed report,
+the ledger, and the request receipt when that copy can land, and a report that's still
+pending when the wait runs out names whatever the driver has saved so
+far instead of answering with the status alone. The driver saves the
+plan's set in its state before the revive runs and the outcome there
+before the verify-after, with a second copy in the request file whose
+failure doesn't stop the action, and it takes the prompts out of the
+carry only once the state save has landed. A revive error with a prompt
+settled after the plan, a blocked dry run, a verify-after that couldn't
+run and a driver crash in either window therefore all leave a receipt
+naming them, and a state file that lost the entry rebuilds it from that
+request copy rather than empty, when that copy landed. Revives that
+finish early — a manifest failure, a validation refusal, a stale
+epoch, an expired request, or a running marker already standing —
+plan and save the custody they could read before their receipt, so
+the receipt is never its first durable copy; only an invalid action
+has no plan. An epoch closeout is no exception, and it prunes only what
+the ledger provably holds. A terminal entry whose request file is
+missing, unreadable or another request's stays in state, since state
+holds its only receipt — custody and kill evidence alike — and the
+closeout folds the files again after each pass, so a different request
+that was blocked beside live work under one id still gets its own
+receipt. A user-manager restart in the same boot closes stale work the
+same way a reboot does, although the incident itself is boot-scoped:
+queued work refuses for its stale epoch, and work that was running
+closes `unknown`, because nobody can prove its effect didn't fire. Status decides whether a request is terminal, with
+the exit recomputed from it, and the request's hash decides identity,
+so a different request that reuses an id after the old file was lost
+still runs beside the old terminal entry. Missing driver state
+doesn't kick the driver before the ledger is read, and unreadable
+state leaves the request file and its receipt to answer. A driver
+configuration that won't load doesn't stop the command reaching the
+ledger either, which matters most when that configuration is the thing
+that's broken: `--enqueue-only` still records the request, a terminal
+receipt still replays, and a waiting call says the preparation error
+on standard error and reports the request pending with its kick
+failed, rather than aborting with no JSON at all. A pipe where
+`restore.json`, `watch.json` or the escalation file belongs is a
+configuration that won't load in exactly that sense, not a hang, and a
+dangling link refuses by name instead of reading as absent; custody and
+its carry answer on the same terms, while the `alarm.json` a kick reads
+degrades to no usable alarm rather than making a waiting call wait on a
+pipe. A running marker counts whether or not its request file can be
+read, so marked work closes `unknown` instead of refusing for a stale
+epoch or expiry, while fresh rerunnable work still requeues and runs.
+Every driver run also closes work left under older incidents, and a
+waiting caller kicks again while no driver holds the lock, at most once
+every 2 seconds, which is how a request enqueued from state a transition
+had already moved past gets its receipt without depending on a run
+nobody scheduled, as long as the wait outlasts that cadence and a kick
+works — a very short wait or `--enqueue-only` still leaves it for the next
+driver run. A re-kick carries only the elapsed time the wait has left, on
+the same monotonic clock, so a backward wall-clock jump can't extend the
+foreground driver; that driver starts no closeout or queued action,
+effect, resident sleep or verify past that deadline, although the one
+unit already in flight — a restore, a queued revive with its
+verify-after, one ledger fold, an epoch prune, a verify, a detect, a
+wake arming, an escalation — can still overrun it, an epoch probe still
+takes its own short bound, a re-kick that starts the systemd unit hands
+off to a driver the wait doesn't bound, and the first kick stands
+outside the wait altogether. Work a bounded run leaves pending resumes
+on the next kick. Repeating it after the incident moved reads a
+terminal receipt back, unless the canonical request file stands there
+unreadable or naming another incident or id, when the report stays
+pending and names that file rather than printing an older receipt for
+its id. A readable file for this incident and id whose visible fields
+differ is a different request, though, not damage: retained state can
+still answer the repeat, but only when those visible fields name exactly
+one hash. An invalid request
+id and a descendant PID namespace still refuse before anything
+enqueues. Custody one poll proved stays in later reports, except a
+prompt an abandoned candidate retracted, which no stale copy quotes
+again, and damage a custody reading couldn't get past warns even when
+no ids remain beside it, since that lane isn't a clean queue. Its `expect_cmdline` match text stays in state and
 the request file, where a queued request needs it; the records kick,
 kick-all and restore-driver print omit it.
 
@@ -3263,7 +3917,15 @@ when the Herdr program agentctl calls is the one serving that socket (inside a
 Herdr pane, the program `HERDR_BIN_PATH` names; elsewhere, a compiled program
 rather than a script), so a stand-in Herdr never moves the real server's tabs.
 The move is best-effort: with no socket nothing happens, and a failure is
-reported on standard error and never fails the command.
+reported on standard error and never fails the command. A plain
+`restart` and a `replace` move their lane's tab the same way, once
+their report has printed, and they name the lane that actually stands
+rather than the word you typed. That distinction is the whole of the
+renaming case, because `replace --name` kept no alias for the old
+name, so looking the typed name up found no record and quietly moved
+nothing; a rename that's still owed keeps the old name, which is the
+tab that should move, and a name you typed through a kept alias
+follows that alias unless the command renamed the lane again.
 
 **Control edges (Rust edition).** Each agent record can carry two edges,
 each `{"agent", "registry", "token", "proof"}`:
@@ -3479,8 +4141,11 @@ Stops, retirements, and severing replaces prepare their departure before any
 route takes a lock, so a report never lands on a lane that's leaving. One pin
 rule covers the records those transactions mustn't touch. A pending revive,
 rename, or restart journal — `.restarts/` included, so a replace that crashed
-after its harness exited keeps the span it meant to keep — pins a record by
-digest, and a departure pins the exact bytes its own stop checked. A
+after its harness exited keeps the span it meant to keep — reserves the name.
+Only the revive journal pins exact record bytes by digest, though. A rename
+journal still owes the move it recorded, a restart, switch or replace journal
+still owes its target, queue policy, slot plan, departure and tail, and a
+departure marker owns the record for its exact current token. A
 transaction that sweeps a span therefore skips a pinned report with a named
 warning and moves the rest, while a command that named the pinned lane or its
 target refuses whole before it changes anything. An unreadable
@@ -3490,17 +4155,24 @@ knowing its price: every guarded record save — the ordinary form that
 refuses and the automatic form that skips alike — scans all the journals
 and departure markers, so one corrupt journal anywhere in the registry
 refuses named writes to lanes it never mentioned and makes every
-automatic write skip until an operator removes or repairs it. The owner
+automatic write skip until an operator removes or repairs it. A superseded
+switch or replace copy still pins an ordinary guarded save, too. The save
+retires nothing and judges no lineage, so a purpose change, a doctor repair
+or a session follow beside one refuses or skips until a Rust owner route — a
+revive, restart, or switch rerun, say — retires the copy and reports it. The
+owner
 form checks no pin and scans nothing, since the judgement that earned it
 — an owner route fencing the journals it doesn't own, or the resume
-below proving a handoff journal stands alone — already happened under
+below proving its exact handoff shapes — already happened under
 that route's locks. That's where a corrupt journal meets such a route,
 rather than at its save. Nothing is rewritten on a guess in the
-meantime, and the refusal says which journal or marker nobody could judge. An ordinary restart journal in its first phase, where
-nothing has been typed, pins nobody, and neither does one a newer generation
-has left stale, since its
-own route ignores or drops it; a switch or replace journal pins in every
-phase. Completion rejudges the carried edge when it resumes,
+meantime, and the refusal says which journal or marker nobody could judge. An
+ordinary restart journal in its first phase, where nothing has been typed,
+pins nobody, and neither does one a newer generation has left stale, since its
+own route ignores or drops it. A switch or replace journal pins in every
+phase while it stands in `.restarts/`; retirement into `custody/retired/` is
+what takes a strictly proved loser out of that set, and a marker-matched copy
+never goes there. Completion rejudges the carried edge when it resumes,
 which is what makes leaving the record alone safe rather than merely careful.
 Rewrites never refuse for the cap, because a finish and a stop happen whether
 or not the coordinator has room.
@@ -3514,10 +4186,16 @@ journal reserves or a departure marker pins for its current token, as
 `record write refused: {reason}; nothing was changed`. The reason names the
 journal kind and the rerun that finishes it, or the departure with its two
 exits — rerun its stop, or clear the marker with
-`agentctl org departure cancel NAME`. Commands that check the pin before their
+`agentctl org departure cancel NAME`. A restart-journal reason also names the
+loser remedy conditionally, since the save can't tell an owed journal from a
+superseded copy: if no operation can finish it, a Rust revive, restart, or
+switch rerun retires it and reports it, and Python's reason names the lane the
+journal itself names, since the refused name may stand only as its
+`new_name`. Commands that check the pin before their
 own side effects use a shorter form instead, `{what} refused: {reason};
 nothing was changed`, with the same reason inside it. Snapshot planners still
-have a generic form of their own, so not every pin refusal names the rerun. Apart from the resume
+have a generic form of their own, so not every pin refusal names the rerun.
+Apart from the resume
 below, a route writes without the check only for the pin it owns exactly —
 revive, rename, restart, stop, and departure preparation or settlement — and
 each of those fences the journals it doesn't own under the locks that exclude
@@ -3525,21 +4203,33 @@ the other claimants. Archived backfill and session transfer still write records
 directly under their own pin reads, so the save isn't quite the only writer.
 Loading a record knows only revive and rename journals, by design now that the
 save carries the pin: those two make the generation itself unsure, while a
-departing or restart-held lane still has to list, chart, and answer status. A cloud restart and a same-pane restart
-write no journal of their own, so neither is an owner, and both meet the pin
-before anything ends rather than half way through.
+departing or restart-held lane still has to list, chart, and answer status. A
+cloud restart and a same-pane restart write no journal of their own, so
+neither owns a standing journal and both meet the pin before anything ends
+rather than half way through. The Rust restart's prelude still retires a
+strictly proved loser before that check, a cloud lane included, because a
+cloud lane never reaches the locked journal block and its pin would otherwise
+refuse the loser for good; an owed journal still refuses.
 
-`resume` beside a handoff journal alone is the one exception, and it lives in
+`resume` beside a proved handoff pin is the one exception, and it lives in
 the pause command rather than in the save. A switch or replace whose handoff
 owes its notice because the lane was paused would otherwise be stuck in a
 circle, since the rerun can't queue the notice while the lane is paused and a
 guarded resume couldn't unpause it while the journal stands. By `handoff` the
 live harness is published and the journal owes only work beside it, none of
 which judges the live record by digest, so an explicit resume can clear the
-pause there. Every earlier phase that pins anybody still refuses, as do a
-revive or rename journal and a departure, however small the write looks, and
+pause there. A handoff qualifies alone or beside the one original the
+whole-document proof above proves, because a kill between the copy and the
+original's removal leaves that marker-matched pair standing and resume is the
+second place it doesn't fence its own operation. Rust also carries a further
+handoff that proves itself an exact clone, since its cleanup finishes that
+copy prompts-first, while Python deletes nothing and keeps its allowance at
+exactly one handoff. A clone with different terms, custody beside either
+file of a pair, and every unproved earlier journal refuse in both editions,
+as do a revive or rename journal and a departure, and
 pausing the lane again refuses too, because only resuming earns the exception.
-The Python edition mirrors that rule, its turn-runner pause included.
+Python's turn-runner pause takes the same rule, since two documents in hand
+need no token lineage.
 
 What a caller does with a pin depends on who asked. A command somebody typed
 refuses, since they need to know their change didn't land. An automatic pass
@@ -3562,7 +4252,7 @@ that stands when it asks, with the update owed, and a pin written between
 its check and its write isn't excluded. That window is that route's to
 close with the lock, not the save's to hide.
 
-A journal reserves names as well as bytes, so creation meets the same pin
+Creation meets the same name reservation, so it meets the same pin
 before any side effect, as `{what} refused: the name is reserved, because
 {reason}; nothing was created`. That covers a start, adopt, cloud start,
 attach-self, or registration under a replace's `new_name`, a rename's new
@@ -3581,32 +4271,49 @@ to converge its own marker. A rename refuses at both ends, the lane it would
 move and the name it would move to, and a rename rerun that finds a revive
 journal, a restart journal it doesn't own, or a departure standing beside
 its own journal stops rather than moving the record out from under any of
-them, in both editions.
+them, in both editions. Creation, stop and rename retire no loser either, so
+they still refuse beside one; the restart-journal reason names the Rust
+owner route that can clear it.
 
-The owner routes claim their journals rather than sampling them. A switch or
-replace takes chat-binding and then the sorted locks of every name its journal
-reserves, rejudges the record, the aliases, the bindings, and every journal it
-doesn't own there, and writes the journal's opening phase before it cancels a
-prompt or interrupts a turn; a clean refusal after that removes the journal it
-wrote. A plain restart claims its journal under the lifecycle lock, sweeps only
-ordinary journals a newer generation left stale, and fences strangers again in
-the exit's before-exit hook, since an ordinary journal still in that opening
-phase pins nobody across the idle wait. Departure preparation judges the
-subject's journals inside its own transaction, so a journal landing after a stop's preflight costs nobody
-their span. The handoff rename owns its replace journal's path and a crash copy of
-that same operation, where a boolean used to skip every restart journal. A bare revive refuses every journal
-it doesn't own in every phase — an ordinary `exiting`, a same-harness
-`handoff`, a malformed document, a second journal beside the first — in its
-pending, minting, and headless branches alike, so a lane a reboot left
-mid-restart now waits for that restart's rerun instead of coming back through
-restore. An explicit `--abandon-candidate` still abandons an unproven
-candidate beside an owning journal, since abandoning launches nothing and the
-mint after it fences again.
+The owner routes claim their journals rather than sampling them, and in Rust
+they judge strictly proved losers before they fence strangers, as described
+with replace custody above. A switch or replace does that at entry and again
+at its claim, and its plans report the retirement without making it; the claim
+and the plans also own the handoff copies the whole-document proof
+above proves, whose prompts its cleanup records before deleting exactly
+those copies. It takes chat-binding and then the sorted locks of
+every name its journal reserves, rejudges the record, the aliases, the
+bindings, and every journal it doesn't own there, and writes the journal's
+opening phase before it cancels a prompt or interrupts a turn. A clean refusal
+after that removes the journal it wrote. A plain restart retires losers in its
+prelude, before a revive debt can answer for the lane, claims its journal under
+the lifecycle lock, sweeps only ordinary journals a newer generation left
+stale, and fences strangers again in the exit's before-exit hook, since an
+ordinary journal still in that opening phase pins nobody across the idle wait.
+Departure preparation judges the subject's journals inside its own transaction,
+so a journal landing after a stop's preflight costs nobody their span. The
+handoff rename owns its replace journal's path and a crash copy of that same
+operation, where a boolean used to skip every restart journal. Custody beside
+either file, or under the starting token both documents name, is the one
+exception: the pair can't prove itself over prompts nobody put back, so the
+settle above runs first and the rerun it names finishes the pair. After
+retirement, a bare revive refuses every
+journal it doesn't own in every phase — an ordinary `exiting`, a same-harness
+`handoff`, a marker-matched copy, a malformed document, a second journal beside
+the first — in its pending, minting, headless and archived branches alike, the
+archived interactive rename-back for an owed switch or replace apart. A lane a
+reboot left mid-restart therefore waits for that restart's rerun instead of
+coming back through restore. An explicit `--abandon-candidate` still abandons
+an unproven candidate beside an owning journal, since abandoning launches
+nothing and the mint after it fences again.
 
 Departures divide by what the route is doing, and the code says so beside each
 one. Bringing a lane back from dead or archived deliberately supersedes its
-departure, with the rejudgement or the debt amendment clearing the old markers,
-and a severing replace owns its marker across a crash that fell before the
+departure, with the rejudgement or the debt amendment clearing the old markers.
+The archived rename-back beside an owed switch or replace is the exception: it
+launches nothing, rejudges no edge and clears no marker, because the owning
+operation judges the departure itself. A severing replace owns its marker
+across a crash that fell before the
 journal recorded the nonce. Keeping a live lane alive doesn't earn that: a
 plain restart, a switch, a replace that keeps its bindings, a fresh severing
 replace, and the gentle shutdown all refuse a standing marker, because a stop
@@ -3614,7 +4321,9 @@ already moved that lane's reports and relaunching it would say nothing about
 the span that's gone. Python writes no restart journal, so its restart holds
 the lifecycle lock from the final idle proof through the bare shell and the
 revive instead, and its pending revive fences a rename journal, a restart
-journal, and a departure it doesn't own.
+journal, and a departure it doesn't own. It also has no token lineage, so it
+retires no superseded copy and names no custody ids for one; its refusals name
+a Rust owner route on the lane the journal itself names.
 
 A lane doesn't lose its stamp for reading its own mail, and the accounting
 matches deliveries to turns one by one instead of counting notices against
@@ -4593,7 +5302,13 @@ be proven, and exits 0, 1, or 2; `--json` prints schema
 the same state as a `tab_hygiene` object (state on, off, pinned-off, or
 unknown; via watch, timer, foreground, or none) and print one stderr warning naming
 `agentctl tabs enable` while the state is off. `team verify` delegates its
-`tab-hygiene` check to the same evaluator, and `services turnover --report`
+`tab-hygiene` check to the same evaluator, a `watch.json` that stands
+there unreadable or damaged included, which fails that row by name and
+judges no live tab under defaults while the other checks still stand
+(standalone verify names the file and loader reason, while the manifest
+sharing the probe carries only the stable class `the watch configuration
+cannot be read; no live tabs judged` with a static fix; an absent
+`watch.json` defaults as it always has), and `services turnover --report`
 names a registry with no runner and no pin behind with the enable fix,
 without ever installing a keeper silently. Switching runners is safe at
 boot too: enabling one runner while the other is stopped but still

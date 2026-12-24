@@ -19,7 +19,7 @@
 
 use super::control::{
     control_nodes_at, current_grant, designated_record_from, effective_tree, resolve, ControlNode,
-    Designation, EffectiveTree, CREATED_BY, MANAGED_BY,
+    Designation, EffectiveTree, CONDITIONAL_RETIREMENT_REMEDY, CREATED_BY, MANAGED_BY,
 };
 use super::coordination::{
     Departures, ManagerRole, NodeChange, Simulation, TreeContext, TreeState,
@@ -420,15 +420,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // two named reads above don't. An org decision reads the
         // whole registry, so any journal at all refuses it, not
         // just one on a lane the plan happens to write: a restart
-        // that crashed after the harness exited still owns its
-        // record's exact bytes and the span it meant to keep.
+        // that crashed after the harness exited still reserves its
+        // name for the operation it owes and the span it meant to keep.
+        // The refusal carries the conditional retirement remedy as
+        // well, because the first name in a registry-wide set may
+        // be only a replace's `new_name`, or a loser no rerun of
+        // that operation can finish.
         let journals = self
             .pending_journal_names()
             .map_err(|e| refuse(e.to_string()))?;
         if let Some(name) = journals.first() {
             return Err(refuse(format!(
                 "restart of {name:?} is incomplete, so its record is still pinned by its \
-                 journal; finish it first"
+                 journal; finish it first; {CONDITIONAL_RETIREMENT_REMEDY}"
             )));
         }
         let departures = self.clean_departures().map_err(|e| refuse(e.to_string()))?;
@@ -1149,7 +1153,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // pin, and the previous coordinator's own edge under a new
         // root can all reach one, and a pin isn't optional: skipping
         // it would leave a tree the plan didn't promise, while
-        // writing it breaks the exact bytes a stop route pinned.
+        // writing it takes the record from the stop route that owns it.
         // Journals need no check here, because the snapshot refused
         // every one before planning began.
         let departing_writes: Vec<String> = writes

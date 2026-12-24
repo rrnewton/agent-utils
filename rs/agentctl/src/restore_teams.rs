@@ -17,6 +17,7 @@
 //! can be confined to one registry (its records, panes, and reports)
 //! without touching any other team.
 
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -79,10 +80,19 @@ pub struct TeamsConfig {
 }
 
 impl TeamsConfig {
-    /// Read and validate a teams file.
+    /// Read and validate a teams file. A pipe or a dangling link
+    /// where the file belongs refuses by name on the config
+    /// reader's terms (#3437 review), rather than hanging the boot
+    /// command in a plain read; nothing standing there is the
+    /// unreadable file it always was, since a teams file the
+    /// caller named has no empty default.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)
-            .map_err(|error| fail(format!("cannot read {}: {error}", path.display())))?;
+        let text = crate::restore::read_config_text(path)?.ok_or_else(|| {
+            fail(format!(
+                "cannot read {}: no such file or directory",
+                path.display()
+            ))
+        })?;
         Self::parse(&text, path)
     }
 
@@ -261,43 +271,19 @@ fn wait_for_certificate(host: &dyn Host, path: &Path, wait: Duration) -> bool {
     }
 }
 
-/// Where a registry's recorded report for `boot_id` may live, in read
-/// order (#1359): the configured `report_dir` or the per-registry
-/// `restore/reports/` subdirectory first, then the earlier locations
-/// (`restore-reports/`, `agents/restore-reports/`), then the shared
-/// state-directory default. The shared default is only ever a fallback for
-/// one registry's own recorded outcome, never the basis of a multi-registry
-/// decision on its own: it is tried last, after the registry's own locations.
-pub(crate) fn candidate_report_paths(
-    registry: &Path,
-    config: &RestoreConfig,
-    boot_id: &str,
-) -> Vec<PathBuf> {
-    crate::restore::candidate_report_paths(registry, config, boot_id)
-}
-
 /// The first recorded report for this boot that reads and counts for
-/// this registry (#2218: a foreign shared-directory report never does),
-/// with its path.
+/// this registry, with its path: restore's own reader, so the places
+/// a report may live (#1359, the shared state default last) and the
+/// filter (#2218, #3437 review: a foreign report never counts, in a
+/// shared explicit directory as much as the state one, and a report
+/// naming another boot counts for nobody) can't drift from the
+/// strict paths again.
 pub(crate) fn read_recorded_report(
     registry: &Path,
     config: &RestoreConfig,
     boot_id: &str,
 ) -> Option<(PathBuf, Value)> {
-    let shared = crate::restore::default_report_dir();
-    candidate_report_paths(registry, config, boot_id)
-        .into_iter()
-        .find_map(|path| {
-            let report = read_report(&path)?;
-            crate::restore::report_counts_for_registry(
-                registry,
-                config,
-                &path,
-                &report,
-                shared.as_deref(),
-            )
-            .then_some((path, report))
-        })
+    crate::restore::read_boot_report(registry, config, boot_id)
 }
 
 /// One table row per agent in a per-registry report: the coordinator
@@ -642,9 +628,16 @@ fn finish_registry(
     let has_rows = effective["agents"].is_array() || effective["coordinator"].is_object();
     if replayed && !has_rows {
         let recorded_boot = runner_report["boot_id"].as_str().unwrap_or(boot_id);
+        // The runner's own path answers on the same terms as the
+        // candidate locations (#3437 review): taking it bare let a
+        // foreign or misfiled report in through the fallback after
+        // every candidate had refused it.
         let recorded = read_recorded_report(registry, config, recorded_boot).or_else(|| {
             let path = report_path.clone()?;
-            read_report(&path).map(|report| (path, report))
+            let report = read_report(&path)?;
+            (crate::restore::report_names_boot(&report, recorded_boot)
+                && crate::restore::report_counts_for_registry(registry, config, &path, &report))
+            .then_some((path, report))
         });
         match recorded {
             Some((path, report))
@@ -835,6 +828,106 @@ mod tests {
     }
 
     #[test]
+    fn a_piped_teams_file_refuses_by_name() {
+        // #3437 review: the teams file was still a plain read, so
+        // a pipe where --config points hung the boot command. It
+        // takes the config reader's terms now, and a dangling link
+        // or a missing file refuses by name rather than reading as
+        // an empty team list.
+        let root = scratch("piped-teams");
+        let path = root.join("teams.json");
+        crate::restore::pipe_at(&path);
+        let piped = path.clone();
+        let error = crate::restore::without_hanging(
+            "teams file read",
+            std::slice::from_ref(&path),
+            move || TeamsConfig::load(&piped).unwrap_err().to_string(),
+        );
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(
+            error.contains(&path.display().to_string()),
+            "the refusal didn't name the file: {error}"
+        );
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), &path).unwrap();
+        assert!(
+            TeamsConfig::load(&path).is_err(),
+            "a dangling link read as absent"
+        );
+        fs::remove_file(&path).unwrap();
+        let error = TeamsConfig::load(&path).unwrap_err().to_string();
+        assert!(error.contains("cannot read"), "{error}");
+        // A link to a regular teams file still works, as it always did.
+        let real = root.join("real-teams.json");
+        fs::write(
+            &real,
+            json!({"schema": TEAMS_SCHEMA, "registries": ["/home/owner/one/.agentctl"]})
+                .to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert_eq!(TeamsConfig::load(&path).unwrap().entries.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_foreign_report_doesnt_replay_through_the_runners_path() {
+        // #3437 review: the candidate locations refused a foreign
+        // report in a shared explicit directory, and the runner's
+        // own path then took it bare. The aggregate counts the
+        // registry incomplete instead of replaying another team's
+        // rows as its own.
+        let root = scratch("foreign-replay");
+        let registry = root.join("registry");
+        let other = root.join("other");
+        let reports = root.join("reports");
+        fs::create_dir_all(&registry).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(
+            registry.join("restore.json"),
+            json!({"schema": "agentctl-restore/v1", "report_dir": reports}).to_string(),
+        )
+        .unwrap();
+        let recorded_path = reports.join(format!("{BOOT}.json"));
+        fs::write(
+            &recorded_path,
+            json!({
+                "schema": "agentctl-restore-report/v1", "boot_id": BOOT,
+                "registry_id": crate::restore::team_key(&other),
+                "complete": true, "refused": 0,
+                "agents": [{"name": "theirs", "action": "revived"}],
+                "report": recorded_path,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config = RestoreConfig::load(&registry).unwrap();
+        assert!(read_recorded_report(&registry, &config, BOOT).is_none());
+        let host = TestHost::new();
+        let entries = [RegistryEntry {
+            registry: registry.clone(),
+            herdr_bin: None,
+        }];
+        let runner_path = recorded_path.clone();
+        let outcome = restore_teams(&host, &entries, &options(), |_, _, _| {
+            Ok(json!({
+                "schema": "agentctl-restore-report/v1", "boot_id": BOOT,
+                "action": "already-restored", "report": runner_path.clone(),
+            }))
+        })
+        .unwrap();
+        assert_eq!(outcome.exit_code, 75, "{}", outcome.report);
+        assert_eq!(outcome.report["registries"][0]["status"], "incomplete");
+        assert!(
+            !outcome.report["rows"].to_string().contains("theirs"),
+            "another team's rows replayed: {}",
+            outcome.report
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn resolve_entries_needs_a_filter_and_only_limits_a_config() {
         let one = PathBuf::from("/home/owner/one/.agentctl");
         let two = PathBuf::from("/home/owner/two/.agentctl");
@@ -917,7 +1010,8 @@ mod tests {
         let config = RestoreConfig::load(&registry).unwrap();
         fs::write(
             reports.join(format!("{BOOT}.json")),
-            json!({"schema": "agentctl-restore-report/v1", "complete": true,
+            json!({"schema": "agentctl-restore-report/v1", "boot_id": BOOT,
+                   "registry_id": crate::restore::team_key(&registry), "complete": true,
                    "agents": [{"name": "shared", "action": "revived"}]})
             .to_string(),
         )
@@ -930,7 +1024,8 @@ mod tests {
             registry
                 .join("restore-reports")
                 .join(format!("{BOOT}.json")),
-            json!({"schema": "agentctl-restore-report/v1", "complete": true,
+            json!({"schema": "agentctl-restore-report/v1", "boot_id": BOOT,
+                   "registry_id": crate::restore::team_key(&registry), "complete": true,
                    "agents": [{"name": "own", "action": "revived"}]})
             .to_string(),
         )
@@ -956,7 +1051,8 @@ mod tests {
         fs::create_dir_all(&current).unwrap();
         fs::write(
             current.join(format!("{BOOT}.json")),
-            json!({"schema": "agentctl-restore-report/v1", "complete": true,
+            json!({"schema": "agentctl-restore-report/v1", "boot_id": BOOT,
+                   "registry_id": crate::restore::team_key(&registry), "complete": true,
                    "agents": [{"name": "current", "action": "revived"}]})
             .to_string(),
         )
@@ -984,6 +1080,7 @@ mod tests {
             &recorded_path,
             json!({
                 "schema": "agentctl-restore-report/v1", "boot_id": BOOT,
+                "registry_id": crate::restore::team_key(&registry),
                 "complete": true, "refused": 1,
                 "coordinator": {"name": "coordinator", "action": "revived"},
                 "agents": [

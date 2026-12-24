@@ -8,10 +8,13 @@
 //! session — never rewrite them), a queued census, unit booleans, and a
 //! bounded projection of the `agentctl-team-verify/v1` report. Raw status
 //! rows and raw verify free text are never passed through: they can carry
-//! record tokens, launch arguments, pane text, and bridge text that no
-//! recovery brief may contain. The embedded projection's `fix` fields and
-//! its two count/state evidence lines remain bounded free text (120/160
-//! chars), generated from counts, names, and queue states only.
+//! record tokens, launch arguments, pane text, bridge text, and — in a
+//! watch-configuration load error — the configuration file's own keys
+//! and values, none of which a recovery brief may contain. The
+//! tab-hygiene row is classes and check names only; the projection's
+//! remaining `fix` fields and its two count/state evidence lines remain
+//! bounded free text (120/160 chars), generated from counts, names, and
+//! queue states only.
 //!
 //! Landing 1 is facts only: nothing here rewrites a record, a driver
 //! state file, or a pane. It is not literally write-free — status probing
@@ -564,9 +567,10 @@ fn record_gaps(name: &str, status: &Value, fact: &ManifestRecordFacts) -> Option
 /// The embedded verify copy the manifest may carry: closed fields only.
 /// Standalone `team verify` keeps its detailed evidence contract; this
 /// projection drops alarm bodies and replaces check free text (pane
-/// questions, bridge health lines, pin reasons, probe errors) with stable
-/// classes or short generated lines, so no pane/chat/secret text can ride
-/// into a recovery brief.
+/// questions, bridge health lines, pin reasons, probe errors, and the
+/// watch-configuration loader's error, which quotes the file) with
+/// stable classes or short generated lines, so no pane/chat/secret text
+/// can ride into a recovery brief.
 fn bounded_verify(verify: &Value) -> Value {
     let checks: Vec<Value> = verify["checks"]
         .as_array()
@@ -604,14 +608,19 @@ fn bounded_check(row: &Value) -> Value {
         _ => "unknown-status",
     };
     let subject = row["subject"].as_str().map(|text| bounded_line(text, 80));
-    let evidence = bounded_evidence(
-        name,
-        status,
-        subject.as_deref(),
-        row["evidence"].as_str().unwrap_or_default(),
-    );
+    let raw_evidence = row["evidence"].as_str().unwrap_or_default();
+    let evidence = bounded_evidence(name, status, subject.as_deref(), raw_evidence);
     let fix = if name == "unknown-check" {
         Value::Null
+    } else if name == "tab-hygiene" {
+        // The tab row's fix comes from its class, not from the row
+        // (#3437 review): a projection that closed the evidence and
+        // then copied a free-text fix beside it would only have
+        // moved the leak one field over.
+        tab_hygiene_projection(status, raw_evidence)
+            .1
+            .map(|text| json!(text))
+            .unwrap_or(Value::Null)
     } else {
         row["fix"]
             .as_str()
@@ -692,17 +701,62 @@ fn bounded_evidence(name: &str, status: &str, subject: Option<&str>, evidence: &
                 "watcher reports not ok".to_owned()
             }
         }
-        // Generated from check names and runner words only; the pin
-        // reason rides the held evidence, so held is a class, not text.
-        "tab-hygiene" => match status {
-            "pass" => "tab gardening on; tab invariants hold".to_owned(),
-            "held" => "held by tab-hygiene pin".to_owned(),
-            _ => bounded_line(evidence, 160),
-        },
+        "tab-hygiene" => tab_hygiene_projection(status, evidence).0,
         // These two checks' evidence is generated from counts, names, and
         // queue states only; a short bound keeps it that way.
         "queued-not-archived" | "coordinator-ack" => bounded_line(evidence, 160),
         _ => "details omitted in manifest".to_owned(),
+    }
+}
+
+/// The `tab-hygiene` row as the manifest may carry it: evidence and
+/// fix, both from the row's class (#3437 review). A failing row
+/// isn't generated text throughout any more. When the watch
+/// configuration wouldn't load, `verify_row` copies the loader's
+/// whole error into the standalone row, and serde quotes the file in
+/// that error — an unknown key, a string where a boolean belongs —
+/// while an unknown resume-brief variable in `restore.json` arrives
+/// the same way, since the loader parses that file first. Bounding
+/// such a line to 160 characters only shortened the leak, so the
+/// configuration failure becomes a stable class here and the file
+/// and reason stay in standalone verify, where an operator acts on
+/// them. Its `; also ...` suffix goes with it, deliberately: a JSON
+/// key can contain that very delimiter, so no split could tell the
+/// runner names from text the file supplied.
+///
+/// The two invariant shapes can keep their bounded line because
+/// `verify_row` builds them from row names alone, and every producer
+/// writes those names as literals — `evaluate_check` for the check
+/// rows, the unchecked-journal note for `bridge-journal-unchecked`.
+/// The agent names, tab and pane ids, pin reasons and Herdr errors
+/// behind a broken invariant live in the standalone rows' evidence,
+/// which this row never copies; the pin reason does ride the held
+/// row, so held stays a class. A failure in none of these shapes
+/// fails closed to a class rather than passing bounded.
+fn tab_hygiene_projection(status: &str, evidence: &str) -> (String, Option<&'static str>) {
+    use crate::tab_gardening::{
+        CONFIG_UNREADABLE_EVIDENCE, CONFIG_UNREADABLE_FIX, TAB_INVARIANTS_BROKEN_EVIDENCE,
+        TAB_INVARIANTS_FIX, TAB_INVARIANTS_UNPROVEN_EVIDENCE,
+    };
+    match status {
+        "pass" => ("tab gardening on; tab invariants hold".to_owned(), None),
+        "held" => (
+            "tab hygiene held; standalone verify names what held it".to_owned(),
+            None,
+        ),
+        _ if evidence.starts_with(CONFIG_UNREADABLE_EVIDENCE) => (
+            "the watch configuration cannot be read; no live tabs judged".to_owned(),
+            Some(CONFIG_UNREADABLE_FIX),
+        ),
+        _ if evidence.starts_with(TAB_INVARIANTS_BROKEN_EVIDENCE)
+            || evidence.starts_with(TAB_INVARIANTS_UNPROVEN_EVIDENCE) =>
+        {
+            (bounded_line(evidence, 160), Some(TAB_INVARIANTS_FIX))
+        }
+        _ => (
+            "tab invariants cannot be proven".to_owned(),
+            Some(TAB_INVARIANTS_FIX),
+        ),
     }
 }
 
@@ -1057,6 +1111,22 @@ mod tests {
                  "fix": "read status"},
                 {"name": "future-check", "status": "weird", "subject": "lane",
                  "evidence": "FUTURE-SECRET", "fix": "FUTURE-FIX-SECRET with a very long tail that should still be bounded"},
+                // #3437 review: the loader quotes watch.json in its
+                // error, a key carrying the `; also` delimiter
+                // included, so neither the evidence nor a free-text
+                // fix beside it may ride the projection.
+                {"name": "tab-hygiene", "status": "fail", "subject": null,
+                 "evidence": "the watch configuration cannot be read: invalid /tmp/registry/watch.json: unknown field `TAB-CONFIG-SECRET; also hygiene-daemon-dead` at line 1 column 40; also hygiene-daemon-dead",
+                 "fix": "TAB-CONFIG-FIX-SECRET"},
+                {"name": "tab-hygiene", "status": "fail", "subject": null,
+                 "evidence": "tab invariants broken: tab-order-drift, dead-viewer",
+                 "fix": "TAB-BROKEN-FIX-SECRET"},
+                {"name": "tab-hygiene", "status": "fail", "subject": null,
+                 "evidence": "tab invariants cannot be proven: runner-unproven, bridge-journal-unchecked",
+                 "fix": "TAB-UNPROVEN-FIX-SECRET"},
+                {"name": "tab-hygiene", "status": "fail", "subject": null,
+                 "evidence": "the tabs look odd: TAB-UNKNOWN-SECRET",
+                 "fix": "TAB-UNKNOWN-FIX-SECRET"},
             ],
         });
         let bounded = bounded_verify(&verify);
@@ -1068,6 +1138,13 @@ mod tests {
             "PIN-SECRET",
             "PROBE-SECRET",
             "FUTURE-SECRET",
+            "FUTURE-FIX-SECRET",
+            "TAB-CONFIG-SECRET",
+            "TAB-CONFIG-FIX-SECRET",
+            "TAB-BROKEN-FIX-SECRET",
+            "TAB-UNPROVEN-FIX-SECRET",
+            "TAB-UNKNOWN-SECRET",
+            "TAB-UNKNOWN-FIX-SECRET",
         ] {
             assert!(!text.contains(marker), "{marker} leaked: {text}");
         }
@@ -1087,5 +1164,34 @@ mod tests {
             bounded["checks"][4]["evidence"],
             "details omitted in manifest"
         );
+        // The configuration failure is a class with its own static
+        // fix; the invariant shapes keep the check names they were
+        // built from; a shape nobody recognises fails closed.
+        assert_eq!(
+            bounded["checks"][5]["evidence"],
+            "the watch configuration cannot be read; no live tabs judged"
+        );
+        assert_eq!(
+            bounded["checks"][5]["fix"],
+            "fix watch.json or restore.json in the registry, then rerun agentctl tabs check"
+        );
+        assert_eq!(
+            bounded["checks"][6]["evidence"],
+            "tab invariants broken: tab-order-drift, dead-viewer"
+        );
+        assert_eq!(
+            bounded["checks"][7]["evidence"],
+            "tab invariants cannot be proven: runner-unproven, bridge-journal-unchecked"
+        );
+        assert_eq!(
+            bounded["checks"][8]["evidence"],
+            "tab invariants cannot be proven"
+        );
+        for index in 6..=8 {
+            assert_eq!(
+                bounded["checks"][index]["fix"],
+                "run agentctl tabs check and fix what it names"
+            );
+        }
     }
 }

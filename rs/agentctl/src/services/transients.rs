@@ -247,16 +247,16 @@ fn read_cgroup(host: &dyn Host, cgroup_root: &Path, transient: &mut Transient) {
     let Some(directory) = cgroup_dir(cgroup_root, &transient.control_group) else {
         return;
     };
-    // A file is read through the host only when it is a regular file, so a FIFO, device or
-    // directory where an accounting file belongs is unreadable evidence, never a hang. The
-    // real cgroup files are regular. A swap for a FIFO between this look and the host's open
-    // can still block, because the host read has no `O_NONBLOCK`.
+    // The host's checked reader judges the file it opened (#3437
+    // review), under this caller's degrading shape: a FIFO, device
+    // or directory where an accounting file belongs is unreadable
+    // evidence, never a hang, a swap after a stat included. The real
+    // cgroup files are regular.
     let read = |name: &str| {
         let path = directory.join(name);
-        if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-            return None;
-        }
-        host.read_file(&path)
+        host.read_file_checked(&path)
+            .ok()
+            .flatten()
             .and_then(|bytes| String::from_utf8(bytes).ok())
     };
     transient.populated = read("cgroup.events").and_then(|text| parse_populated(&text));

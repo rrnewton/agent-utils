@@ -10,8 +10,162 @@
 
 use super::super::*;
 
-/// Schema of one revive debt marker.
+/// Schema of one revive debt marker. The queue half and the
+/// coordination-amended flag are additive optional fields on this
+/// schema (#3437 replace-custody, class 2): a marker an older build
+/// wrote has neither, which reads honestly as "the amendment is
+/// owed and nobody recorded the queue", never as a queue that isn't
+/// owed, and the other edition's reader still recognizes the marker
+/// and sends the lane here.
 const DEBT_SCHEMA: &str = "agentctl-revive-debt/v1";
+
+/// The brief a queue debt names, when the operation queued one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct QueueDebtBrief {
+    pub(super) id: String,
+    /// The journal's brief digest, so a rerun can tell its own brief
+    /// from a foreign prompt reusing the id without the journal.
+    pub(super) digest: Option<String>,
+}
+
+/// A cleanup that proved its whole journal set and is ready to
+/// remove it, recorded in the debt before the first removal
+/// (#3437 review).
+///
+/// The tail's own work is done by the time this stands — the
+/// rebind, the notice, the capture, the rename and the severing
+/// all came back with no notes — so what remains is exactly the
+/// listed journal copies and the marker whose session this names.
+/// That distinction is the whole point. A kill between a removal
+/// and the marker-strip save used to leave a live marker with no
+/// journal, and no rerun could tell that shape from a tail that
+/// still owed work, so the debt stayed owed for ever; a kill just
+/// after the save, before the debt learned the cleanup was done,
+/// stranded the debt the same way with the marker already gone.
+/// The session binds the strip to this operation's marker rather
+/// than to whatever marker stands later, the journal list keeps a
+/// copy only the marker proved (one whose token aged out of the
+/// lineage) reachable once the marker goes, and the profile is
+/// what a switch rerun with no journal left is held to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct QueueDebtCleanupFinishing {
+    /// The harness-switch marker's session.
+    pub(super) session: String,
+    /// The target profile, when the operation named one.
+    pub(super) profile: Option<String>,
+    /// Every journal copy the cleanup removes, by file name.
+    pub(super) journals: Vec<String>,
+    /// The judged bytes' digest for each listed journal this build
+    /// recorded. A session string alone would let a settlement
+    /// delete whatever later stood at a listed name carrying that
+    /// session; a debt an older build wrote has no digests and
+    /// keeps its older terms.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) digests: BTreeMap<String, String>,
+}
+
+/// The cleanup a queue debt still owes after its carry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct QueueDebtCleanup {
+    /// `none` (a bare revive has no journal of its own), `owed`, or
+    /// `done`.
+    pub(super) state: String,
+    /// The restart journal file the cleanup removes, by file name.
+    /// A fresh operation's journal can move under the published
+    /// token at its handoff copy, so the tail rewrites this there.
+    pub(super) journal: Option<String>,
+    /// Why the cleanup is still owed, when a tail learned that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) notes: Vec<String>,
+    /// The finishing cleanup, once a clean tail recorded it and
+    /// until a rerun or the tail itself completes it. Additive on
+    /// this schema, with `state` staying `owed` throughout, so an
+    /// older build reads the debt honestly as cleanup still owed
+    /// rather than as damage; it just can't finish this shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) finishing: Option<QueueDebtCleanupFinishing>,
+}
+
+/// What a published generation's queue still owes, recorded before
+/// the revive journal unlinks (#3437 replace-custody, class 2).
+///
+/// This is the record the machine was missing: `finish_revive`
+/// proved a generation and then threw the proof away, and only
+/// afterwards did the wrapper carry the archive and drain, so a
+/// kill in that window left a live candidate with nothing saying
+/// which archive's queue was owed to it. The debt names that
+/// archive, the processed ids no rerun may replay, the brief if
+/// there is one, and the cleanup state, and it rides the
+/// coordination debt because that marker already has the right
+/// key, directory, atomic write and strict reader. The lifecycles
+/// stay separate inside the one file, though: the edge amendment
+/// used to remove the marker before the carry even ran, so the
+/// amendment now marks its half done and the file goes only once
+/// the carry and the cleanup are done too.
+/// The fresh-start facts a debt's carry needs when the journal is
+/// gone: which session's teaching orders the queue, and where the
+/// brief stands in that order. Recorded at debt time from
+/// `journal.fresh`, because a bare fresh revive's operation says
+/// only `revive` and nothing later can rebuild the sequence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct QueueDebtFresh {
+    pub(super) session: String,
+    /// The separate teaching barrier, when one stands in front of
+    /// the brief or beside no brief at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) orientation_id: Option<String>,
+    /// The brief's barrier sequence, when the operation queued one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) brief_sequence: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct QueueDebt {
+    /// The archive directory owed, by directory name under
+    /// `archive/` rather than by a path a file on disk spelled.
+    pub(super) archive: String,
+    /// `revive`, `restart`, `replace` or `harness-switch`.
+    pub(super) operation: String,
+    /// The operation's identity, when its journal carried one. A
+    /// journal from before operation identity existed has none, and
+    /// the debt says so instead of inventing one after the fact.
+    pub(super) operation_id: Option<String>,
+    /// Ids already processed when the debt was written, merged with
+    /// what the drain delivered before the carry marks itself done.
+    /// A carry never copies a pending item under one of these ids,
+    /// which is what stops a prompt an intermediate generation
+    /// typed from crossing again out of the older archive.
+    pub(super) processed_ids: Vec<String>,
+    /// Ids in flight in the archive: possibly typed, so a pending
+    /// copy of the same id doesn't cross either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) uncertain_ids: Vec<String>,
+    pub(super) brief: Option<QueueDebtBrief>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fresh: Option<QueueDebtFresh>,
+    /// `owed` or `done`. A drain error doesn't hold this open,
+    /// since whatever waits is already in the live queue; a carry
+    /// that couldn't copy does.
+    pub(super) carry: String,
+    pub(super) cleanup: QueueDebtCleanup,
+}
+
+impl QueueDebt {
+    pub(super) fn owed(&self) -> bool {
+        self.carry == "owed" || self.cleanup.state == "owed"
+    }
+
+    /// Every id a carry must not replay as a pending prompt.
+    pub(super) fn do_not_replay(&self) -> Vec<String> {
+        let mut ids = self.processed_ids.clone();
+        for id in &self.uncertain_ids {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+}
 
 /// The markers' own directory, beside `.revives` rather than inside it:
 /// the journal scan refuses an entry it can't judge, and a debt isn't a
@@ -44,6 +198,16 @@ pub(super) struct ReviveDebt {
     /// tokens in recorded order.
     pub(super) old_tokens: Vec<String>,
     pub(super) owed_at: f64,
+    /// Whether the edge and designation amendment already ran.
+    /// Absent on an older marker, which is exactly the owed shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) coordination_amended: bool,
+    /// The queue half, or `None` on a marker an older build wrote.
+    /// Absence isn't proof nothing is owed; it's proof nobody
+    /// recorded it, so the amendment settles an old marker the way
+    /// it always did and says the queue wasn't recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) queue: Option<QueueDebt>,
     #[serde(flatten)]
     unknown: crate::forward_compat::KeptKeys,
 }
@@ -55,6 +219,7 @@ impl ReviveDebt {
         published_token: &str,
         old: &AgentRecord,
         owed_at: f64,
+        queue: Option<QueueDebt>,
     ) -> Self {
         let mut old_tokens = vec![old.token.clone()];
         for token in old.former_tokens() {
@@ -70,8 +235,25 @@ impl ReviveDebt {
             archive_identity: old.token.clone(),
             old_tokens,
             owed_at,
+            coordination_amended: false,
+            queue,
             unknown: Default::default(),
         }
+    }
+
+    /// Whether the queue half still owes work. An old marker with
+    /// no queue half answers no here only because nobody recorded
+    /// one; callers that report it say that out loud.
+    pub(super) fn queue_owed(&self) -> bool {
+        self.queue.as_ref().is_some_and(QueueDebt::owed)
+    }
+
+    /// Whether nothing stands behind this marker any more: the
+    /// amendment ran and the queue isn't owed. This is the only
+    /// shape a removal may take, apart from a debt no live record
+    /// answers to whose queue was never recorded.
+    pub(super) fn settled(&self) -> bool {
+        self.coordination_amended && !self.queue_owed()
     }
 
     /// Whether two debts are the same debt: every identity field,
@@ -84,7 +266,10 @@ impl ReviveDebt {
     /// rerun refuse itself — "a different revive debt already
     /// stands" — and the journal then never unlinked. Keys a newer
     /// build added aren't identity either, since this build can't
-    /// judge what they mean.
+    /// judge what they mean, and neither is the progress either
+    /// half has made: the standing marker's carry and cleanup state
+    /// is the record, and a rerun rebuilding the debt from its
+    /// journal can't know what already crossed.
     pub(super) fn same_debt(&self, other: &Self) -> bool {
         self.schema == other.schema
             && self.name == other.name
@@ -95,14 +280,23 @@ impl ReviveDebt {
     }
 
     pub(super) fn document(&self) -> Value {
-        json!({
+        let mut document = json!({
             "name": self.name,
             "journal": self.journal,
             "published_token": self.published_token,
             "archive_identity": self.archive_identity,
             "old_tokens": self.old_tokens,
             "owed_at": self.owed_at,
-        })
+            "coordination_amended": self.coordination_amended,
+            // Null says nobody recorded the queue, which an old
+            // marker and a settled one don't share: the settled
+            // one names its carry and cleanup as done.
+            "queue": self.queue.as_ref().and_then(|queue| serde_json::to_value(queue).ok()),
+        });
+        if self.queue.is_none() {
+            document["queue_recorded"] = json!(false);
+        }
+        document
     }
 }
 
@@ -127,6 +321,17 @@ pub(super) fn write_revive_debt(registry: &Path, debt: &ReviveDebt) -> Result<()
     let path = debt_path(registry, &debt.published_token)?;
     if let Some(standing) = read_revive_debt(registry, &debt.published_token)? {
         if standing.same_debt(debt) {
+            // An older build died between its debt and the unlink,
+            // so this rerun is the first run that can record the
+            // queue and the journal still proves every field of
+            // it. Upgrading that one shape is safe; a standing
+            // queue half always wins, since it may already name
+            // what crossed.
+            if standing.queue.is_none() && debt.queue.is_some() {
+                let mut upgraded = standing;
+                upgraded.queue = debt.queue.clone();
+                return update_revive_debt(registry, &upgraded);
+            }
             return Ok(());
         }
         return Err(fail(format!(
@@ -180,6 +385,81 @@ fn parse_revive_debt(path: &Path, bytes: &[u8]) -> Result<ReviveDebt> {
             path.display()
         )));
     }
+    // The queue half judges as strictly as the identity does when
+    // it stands at all. A carry rebuilding its archive path from
+    // an unjudged directory name could be sent anywhere on disk,
+    // and a state this build doesn't know can't say whether work
+    // is owed, so either one refuses by name rather than reading
+    // as an old marker with no queue recorded.
+    if let Some(queue) = &debt.queue {
+        let message_id = |id: &String| agent_queue::queue::validate_message_id(id).is_ok();
+        let journal_name =
+            |journal: &String| journal.strip_suffix(".json").is_some_and(super::token);
+        let journal_ok = queue.cleanup.journal.as_ref().is_none_or(journal_name);
+        // A finishing cleanup is a licence to remove the journals
+        // it lists and strip the marker it names, so it judges as
+        // strictly as the archive does: token-shaped journal file
+        // names, no repeats, a session that can stand on one line,
+        // and only ever beside a fresh operation's owed cleanup,
+        // since a bare revive or a plain restart has no marker to
+        // strip and a done cleanup has nothing left to finish.
+        let finishing_ok = queue.cleanup.finishing.as_ref().is_none_or(|finishing| {
+            queue.cleanup.state == "owed"
+                && matches!(queue.operation.as_str(), "replace" | "harness-switch")
+                && !finishing.session.is_empty()
+                && !finishing.session.contains(['\0', '\n', '\r'])
+                && finishing
+                    .profile
+                    .as_ref()
+                    .is_none_or(|profile| !profile.is_empty() && !profile.contains('\0'))
+                && !finishing.journals.is_empty()
+                && finishing.journals.iter().all(journal_name)
+                && (1..finishing.journals.len())
+                    .all(|index| !finishing.journals[..index].contains(&finishing.journals[index]))
+                && finishing.digests.iter().all(|(journal, digest)| {
+                    finishing.journals.contains(journal) && super::valid_digest(digest)
+                })
+        });
+        if super::name(&debt.name).is_err()
+            || !super::token(&debt.archive_identity)
+            || queue.archive != format!("{}-{}", debt.name, debt.archive_identity)
+            || !matches!(
+                queue.operation.as_str(),
+                "revive" | "restart" | "replace" | "harness-switch"
+            )
+            || queue
+                .operation_id
+                .as_ref()
+                .is_some_and(|id| !super::operation_id(id))
+            || !queue.processed_ids.iter().all(message_id)
+            || !queue.uncertain_ids.iter().all(message_id)
+            || queue
+                .brief
+                .as_ref()
+                .is_some_and(|brief| !message_id(&brief.id))
+            || queue.fresh.as_ref().is_some_and(|fresh| {
+                fresh.session.is_empty()
+                    || fresh.session.contains(['\0', '\n', '\r'])
+                    || fresh
+                        .orientation_id
+                        .as_ref()
+                        .is_some_and(|id| !message_id(id))
+                    || fresh.brief_sequence.is_some_and(|sequence| sequence > 1)
+                    || (fresh.brief_sequence.is_some() && queue.brief.is_none())
+            })
+            || !matches!(queue.carry.as_str(), "owed" | "done")
+            || !matches!(queue.cleanup.state.as_str(), "none" | "owed" | "done")
+            || !journal_ok
+            || !finishing_ok
+            || (queue.cleanup.state == "owed" && queue.cleanup.journal.is_none())
+        {
+            return Err(fail(format!(
+                "malformed revive debt {}: its queue half doesn't name an archive, an \
+                 operation and carry and cleanup states this build can judge",
+                path.display()
+            )));
+        }
+    }
     Ok(debt)
 }
 
@@ -220,6 +500,37 @@ pub(super) fn revive_debts(registry: &Path) -> Result<Vec<ReviveDebt>> {
             .then_with(|| left.published_token.cmp(&right.published_token))
     });
     Ok(debts)
+}
+
+/// Rewrite a standing debt whole, atomically and synced, as one
+/// half makes progress. The caller holds the locks its judgement
+/// needs and hands back a debt it read there, so this never merges
+/// two runs' progress from memory.
+pub(super) fn update_revive_debt(registry: &Path, debt: &ReviveDebt) -> Result<()> {
+    let path = debt_path(registry, &debt.published_token)?;
+    agent::create_private_directory(
+        &debts_directory(registry),
+        "revive debt directory",
+        false,
+        false,
+    )?;
+    agent::atomic_json(
+        &path,
+        &serde_json::to_value(debt).map_err(|error| fail(error.to_string()))?,
+    )?;
+    agent::sync_directory(&debts_directory(registry))
+}
+
+/// Record one half's progress and take the marker out only once
+/// both halves are done. Answers whether the marker still stands.
+pub(super) fn settle_revive_debt(registry: &Path, debt: &ReviveDebt) -> Result<bool> {
+    if debt.settled() {
+        remove_revive_debt(registry, &debt.published_token)?;
+        Ok(false)
+    } else {
+        update_revive_debt(registry, debt)?;
+        Ok(true)
+    }
 }
 
 pub(super) fn remove_revive_debt(registry: &Path, published_token: &str) -> Result<()> {
@@ -869,6 +1180,8 @@ mod tests {
             archive_identity: "old-token".to_owned(),
             old_tokens: vec!["old-token".to_owned(), "older".to_owned()],
             owed_at: 1.5,
+            coordination_amended: false,
+            queue: None,
             unknown: Default::default(),
         };
         write_revive_debt(&directory, &debt).unwrap();
@@ -877,6 +1190,43 @@ mod tests {
         let mut different = debt.clone();
         different.old_tokens.pop();
         assert!(write_revive_debt(&directory, &different).is_err());
+        // The marker above is an older build's shape exactly, so
+        // its document says nobody recorded the queue rather than
+        // calling one settled. A rerun whose journal still stands
+        // upgrades it in place, and from there neither half can
+        // remove the file on its own.
+        assert_eq!(debt.document()["queue_recorded"], false);
+        let mut with_queue = debt.clone();
+        with_queue.queue = Some(QueueDebt {
+            archive: "lane-old-token".to_owned(),
+            operation: "restart".to_owned(),
+            operation_id: None,
+            processed_ids: vec!["done-1".to_owned()],
+            uncertain_ids: Vec::new(),
+            brief: None,
+            fresh: None,
+            carry: "owed".to_owned(),
+            cleanup: QueueDebtCleanup {
+                state: "owed".to_owned(),
+                journal: Some("old-token.json".to_owned()),
+                notes: Vec::new(),
+                finishing: None,
+            },
+        });
+        write_revive_debt(&directory, &with_queue).unwrap();
+        let mut standing = revive_debts(&directory).unwrap().remove(0);
+        assert!(standing.queue_owed());
+        standing.coordination_amended = true;
+        assert!(
+            settle_revive_debt(&directory, &standing).unwrap(),
+            "the amendment removed a marker whose queue was still owed"
+        );
+        standing.queue.as_mut().unwrap().carry = "done".to_owned();
+        assert!(settle_revive_debt(&directory, &standing).unwrap());
+        standing.queue.as_mut().unwrap().cleanup.state = "done".to_owned();
+        assert!(!settle_revive_debt(&directory, &standing).unwrap());
+        assert!(revive_debts(&directory).unwrap().is_empty());
+        write_revive_debt(&directory, &debt).unwrap();
         remove_revive_debt(&directory, "new-token").unwrap();
         remove_revive_debt(&directory, "new-token").unwrap();
         assert!(revive_debts(&directory).unwrap().is_empty());

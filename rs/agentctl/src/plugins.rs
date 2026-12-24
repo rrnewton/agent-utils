@@ -979,9 +979,15 @@ fn read_manifest(path: &Path, uid: u32) -> io::Result<Vec<u8>> {
     let before = fs::symlink_metadata(path)?;
     validate_file_metadata(&before, uid, false)?;
     manifest_capacity(before.len())?;
+    // Nonblocking, because the metadata above doesn't pin the
+    // name: a pipe swapped in between that check and a plain open
+    // would park discovery behind a writer that may never come.
+    // The flag changes no answer — a regular file ignores it, and
+    // the opened-descriptor check below refuses a pipe in the same
+    // words the first check would have.
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     let opened = file.metadata()?;
     validate_file_metadata(&opened, uid, false)?;
@@ -1021,9 +1027,12 @@ fn validate_executable(path: &Path, uid: u32) -> io::Result<fs::Metadata> {
 }
 
 fn open_validated_executable(path: &Path, uid: u32) -> io::Result<File> {
+    // Nonblocking for the manifest's reason, only plainer: nothing
+    // checks this name before the open, so an executable swapped
+    // for a pipe after discovery would hang the launch outright.
     let executable = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     validate_file_metadata(&executable.metadata()?, uid, true)?;
     Ok(executable)
@@ -1540,6 +1549,55 @@ mod tests {
         assert!(inventory.refused[0]
             .detail
             .contains("duplicate JSON object key"));
+    }
+
+    #[test]
+    fn a_pipe_where_a_manifest_or_executable_belongs_refuses_without_waiting() {
+        // #3437 review. A pipe already standing at `manifest.json`
+        // meets the metadata check, so this leg pins the refusal
+        // rather than the race behind it: `O_NONBLOCK` on the open
+        // covers a pipe swapped in between that check and the open,
+        // and no hook stands in that window to arrange the swap.
+        // The executable leg exercises the same flag for real, since
+        // a launch opens the executable with no check before it, and
+        // a pipe swapped in after discovery hung that open outright.
+        let fixture = Fixture::new();
+        fixture.plugin("piped-manifest", "chat-subscription.piped-manifest", "");
+        let manifest = fixture.path.join("plugins/piped-manifest/manifest.json");
+        fs::remove_file(&manifest).expect("remove fixture manifest");
+        crate::restore::pipe_at(&manifest);
+        let home = fixture.path.clone();
+        let inventory = crate::restore::without_hanging(
+            "discovery past a pipe manifest",
+            std::slice::from_ref(&manifest),
+            move || discover_at(home),
+        );
+        assert!(inventory.discovered.is_empty(), "{inventory:?}");
+        assert_eq!(inventory.refused.len(), 1, "{inventory:?}");
+        assert_eq!(inventory.refused[0].code, "invalid_manifest");
+        assert!(
+            inventory.refused[0].detail.contains("must be regular"),
+            "{:?}",
+            inventory.refused[0]
+        );
+
+        let fixture = Fixture::new();
+        fixture.plugin("piped-backend", "chat-subscription.piped-backend", "");
+        let inventory = discover_at(fixture.path.clone());
+        assert!(inventory.refused.is_empty(), "{:?}", inventory.refused);
+        let backend = fixture.path.join("plugins/piped-backend/backend");
+        fs::remove_file(&backend).expect("remove fixture executable");
+        crate::restore::pipe_at(&backend);
+        let refusal = crate::restore::without_hanging(
+            "a launch past a pipe executable",
+            std::slice::from_ref(&backend),
+            move || match inventory.launch_command("piped-backend") {
+                Ok(_) => ("launched", String::new()),
+                Err(refusal) => (refusal.code, refusal.detail),
+            },
+        );
+        assert_eq!(refusal.0, "unsafe_executable", "{refusal:?}");
+        assert!(refusal.1.contains("must be regular"), "{refusal:?}");
     }
 
     #[test]

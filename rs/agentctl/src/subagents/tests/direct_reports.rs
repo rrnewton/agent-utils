@@ -3044,18 +3044,49 @@ fn repair_reports_skips_pinned_lanes_in_the_audit_and_the_apply() {
     );
 
     // A pinned coordinator refuses the apply whole, and the audit
-    // says so rather than promising the repair.
+    // says so rather than promising the repair. The coordinator's
+    // own warning carries the conditional remedy too, because a
+    // superseded copy has no route that settles and this dry
+    // repair is where an operator looks first. Only that first
+    // warning proves it, since the skipped lanes beside it
+    // already carry the sentence in the plan's warnings.
     revive_journal(&fixture, "coord");
     let audit = manager.coordinator_repair_reports(None, false).unwrap();
     assert_eq!(audit["would_rewire"], json!([]), "{audit}");
+    let warning = audit["warnings"][0].as_str().unwrap_or_default();
     assert!(
-        audit["warnings"]
-            .to_string()
-            .contains("--apply would refuse whole"),
+        warning.contains("--apply would refuse whole")
+            && warning.contains(
+                "if it's a superseded switch or replace copy no operation can finish, \
+                 a Rust revive, restart, or switch rerun of its own lane retires it \
+                 into `.restarts/custody/retired/` and reports it; then audit again"
+            )
+            && !warning.contains("let that route settle"),
         "{audit}"
     );
     let error = manager.coordinator_repair_reports(None, true).unwrap_err();
     assert!(error.to_string().contains("journal"), "{error}");
+
+    // A departing coordinator keeps the plain sentence, because
+    // that route really does settle and no journal stands there
+    // for a rerun to retire.
+    let fixture = Fixture::new();
+    for name in ["coord", "lane"] {
+        put(&fixture, &template, name);
+    }
+    strand(&fixture, "lane", "coord");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    departure(&fixture, "coord");
+    let audit = manager.coordinator_repair_reports(None, false).unwrap();
+    assert_eq!(audit["would_rewire"], json!([]), "{audit}");
+    let warning = audit["warnings"][0].as_str().unwrap_or_default();
+    assert!(
+        warning.contains("is departing")
+            && warning.contains("let that route settle, then audit again")
+            && !warning.contains("superseded switch or replace copy"),
+        "{audit}"
+    );
 }
 
 #[test]
@@ -3110,7 +3141,8 @@ fn a_pinned_coordinator_target_refuses_and_keeps_its_stamp() {
             assert!(
                 text.contains(
                     "coordinator set refused: \"coord-new\" carries a pending revive, \
-                     rename, or restart journal, which pins its exact record bytes"
+                     rename, or restart journal, which reserves the name and still owes \
+                     its operation"
                 ) && text.contains("nothing was changed"),
                 "{pin}: {text}"
             );
@@ -3314,8 +3346,10 @@ fn named_subjects_refuse_a_restart_journal_and_a_departure() {
         // guarded record writes (pin and unpin, standing, purpose)
         // read the kinds fresh and name the restart journal and
         // the rerun that finishes it. Either wording still has to
-        // say the journal pins the exact bytes and that nothing
-        // changed, so a cap refusal can't slip through as a pin.
+        // say the journal reserves the name for the operation it
+        // owes — a restart journal pins no bytes by digest — and
+        // that nothing changed, so a cap refusal can't slip through
+        // as a pin.
         let refuses = |what: &str, error: &AgentError| {
             let text = error.to_string();
             let pinned = if pin == "departure" {
@@ -3324,9 +3358,14 @@ fn named_subjects_refuse_a_restart_journal_and_a_departure() {
                 (text.contains(&format!(
                     "{subject:?} carries a pending revive, rename, or restart journal"
                 )) || text.contains(&format!(
-                    "{subject:?} carries a pending restart journal (an interrupted \
-                     restart, harness switch, or replace)"
-                ))) && text.contains("which pins its exact record bytes")
+                    "{subject:?} carries a pending restart journal"
+                ))) && text.contains("which reserves the name and still owes its operation")
+                    // Both wordings carry the conditional retirement
+                    // remedy, since neither route judged whether
+                    // this copy is one a rerun can finish.
+                    && text.contains(
+                        "a Rust revive, restart, or switch rerun of its own lane retires it"
+                    )
                     && text.contains("nothing was changed")
             };
             assert!(

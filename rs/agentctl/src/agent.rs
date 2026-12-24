@@ -6122,6 +6122,191 @@ pub(crate) fn refuse_raw_slash_id_mismatch(
     )))
 }
 
+/// Whether the prompt standing under `message_id` is the one a caller
+/// asked to queue, judged by its document rather than by the id alone
+/// (#3437 replace-custody). A replace's brief queues only after the old
+/// harness exits, so anything that took its id meanwhile — a caller's
+/// `--message-id` and a derived id alike — would otherwise answer as a
+/// same-id resend, with somebody else's prompt standing where the brief
+/// should be and the brief text nowhere. The answer is `true` only for
+/// this prompt still pending under no tombstone, which is a rerun's own
+/// brief, and `false` only when the queue doesn't know the id at all.
+/// A different document, this document in another phase, or a tombstone
+/// refuses by name, because none of those is a brief a drain will type.
+///
+/// The comparison covers what an enqueue decides and nothing a drain
+/// stamps afterwards: the stored text and its exact original, the
+/// deferred send time, and the absence of the raw, expiry and supersede
+/// semantics this prompt was never queued with. A deferred opening is
+/// judged at the time it was written, so that opening doesn't make a
+/// rerun's own brief look foreign an hour later.
+// Test-only since the barrier replay: production judges a standing
+// brief through revive's `judge_standing_brief`, which carries these
+// document fields beside main's text and delivery order, while the
+// test-only `queue_first` door still asks here.
+#[cfg(test)]
+pub(crate) fn refuse_foreign_queued_prompt(
+    root: &Path,
+    message_id: &str,
+    text: &str,
+) -> AgentResult<bool> {
+    Ok(judge_queued_prompt(root, message_id, text, false, false)? == QueuedPrompt::Pending)
+}
+
+/// What [`judge_queued_prompt`] found standing under an id, once
+/// everything that isn't this prompt in a usable phase has refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueuedPrompt {
+    /// The queue doesn't know the id, and no tombstone names it
+    /// either, so the prompt can queue under it.
+    Absent,
+    /// This prompt, still pending under no tombstone.
+    Pending,
+    /// This prompt, already processed. Only a caller that asked for
+    /// it gets this answer; the rest refuse it by name.
+    Delivered,
+    /// This prompt in a phase no drain will type — in flight,
+    /// failed, cancelled or tombstoned — which the caller says it
+    /// inspected. It isn't delivered and it mustn't queue again,
+    /// since the pane may already hold it; the operation may
+    /// simply go on and close over it.
+    Inspected,
+}
+
+/// The same document judgement for a rerun whose brief may
+/// already have gone in (#3437 replace-custody). The marker a
+/// replace saves after queueing its brief means a drain may have
+/// typed that brief before the rerun arrived, so this prompt
+/// processed is success here rather than the refusal the exit's
+/// polls owe — a tombstone that raced the typing doesn't un-deliver
+/// it. An absent id with no tombstone can queue again. This
+/// brief cancelled, failed or in flight, or a tombstone over
+/// anything that hasn't been delivered, refuses by name unless
+/// `inspected` says the operator already looked at the pane
+/// (#3437 replace-custody, class 4): `--brief-inspected` used to
+/// reach only the tail, and a rerun whose candidate had died
+/// never got that far, because this judge stopped it at entry
+/// with a bare revive fenced beside it. A foreign document and a
+/// document that won't read refuse either way, since inspecting
+/// a pane can't turn somebody else's prompt, or damage, into
+/// this brief.
+pub(crate) fn judge_queued_brief(
+    root: &Path,
+    message_id: &str,
+    text: &str,
+    inspected: bool,
+) -> AgentResult<QueuedPrompt> {
+    judge_queued_prompt(root, message_id, text, true, inspected)
+}
+
+fn judge_queued_prompt(
+    root: &Path,
+    message_id: &str,
+    text: &str,
+    delivered_is_success: bool,
+    inspected: bool,
+) -> AgentResult<QueuedPrompt> {
+    use agent_queue::queue::MessageState;
+    let tombstone = QueueDirectories::new(root)
+        .cancel
+        .join(format!("{message_id}.json"));
+    let tombstoned = fs::symlink_metadata(&tombstone).is_ok();
+    let standing = agent_queue::queue::settled_message(root, message_id).map_err(|error| {
+        AgentError::delivery(format!(
+            "message {message_id} in queue {} couldn't be judged against the prompt \
+                 this replace was asked to queue ({error}), so nothing was queued or \
+                 adopted under that id",
+            root.display()
+        ))
+    })?;
+    let Some((state, document)) = standing else {
+        if tombstoned {
+            if inspected {
+                return Ok(QueuedPrompt::Inspected);
+            }
+            return Err(AgentError::delivery(format!(
+                "a cancellation tombstone already stands for message {message_id} in queue \
+                 {}, so a brief queued under that id would be set aside untyped; nothing \
+                 was queued under it{}",
+                root.display(),
+                if delivered_is_success {
+                    "; inspect the pane and rerun with --brief-inspected if the brief \
+                     doesn't still have to go in"
+                } else {
+                    ""
+                }
+            )));
+        }
+        return Ok(QueuedPrompt::Absent);
+    };
+    let expected = enqueued_item(message_id, text, false);
+    let ours = document.get("id").and_then(Value::as_str) == Some(message_id)
+        && [
+            "raw",
+            "raw_slash",
+            agent_queue::queue::NOT_AFTER,
+            agent_queue::queue::SUPERSEDE_KEY,
+        ]
+        .iter()
+        .all(|key| !document.contains_key(*key))
+        && document.get("sent_at") == expected.get("sent_at")
+        && ["text", agent_queue::text::RAW_TEXT].iter().all(|key| {
+            let retime = |value: Option<&Value>| {
+                value.and_then(Value::as_str).map(|value| {
+                    match (
+                        document.get("opening").and_then(Value::as_str),
+                        expected.get("opening").and_then(Value::as_str),
+                    ) {
+                        (Some(then), Some(now)) if then != now => value.replacen(then, now, 1),
+                        _ => value.to_owned(),
+                    }
+                })
+            };
+            retime(document.get(*key)) == retime(expected.get(*key))
+        });
+    let phase = match state {
+        MessageState::Pending => "pending",
+        MessageState::Inflight => "in flight",
+        MessageState::Processed => "already delivered",
+        MessageState::Failed => "filed failed",
+        MessageState::Cancelled => "set aside untyped",
+    };
+    if !ours {
+        return Err(AgentError::delivery(format!(
+            "message {message_id} already stands in queue {} as a different prompt \
+             ({phase}), not the brief this replace was asked to queue, so the replace \
+             won't adopt it; nothing was queued under that id",
+            root.display()
+        )));
+    }
+    if state == MessageState::Processed && delivered_is_success {
+        return Ok(QueuedPrompt::Delivered);
+    }
+    if state != MessageState::Pending || tombstoned {
+        if inspected {
+            return Ok(QueuedPrompt::Inspected);
+        }
+        return Err(AgentError::delivery(format!(
+            "the brief this replace was asked to queue already stands in queue {} as \
+             message {message_id}, but it's {phase}{}, so no drain will type it as the \
+             new task's first prompt; inspect that item before rerunning the replace{}",
+            root.display(),
+            if tombstoned && state == MessageState::Pending {
+                " under a cancellation tombstone"
+            } else {
+                ""
+            },
+            if delivered_is_success {
+                ", and rerun with --brief-inspected once you've seen whether it \
+                 crossed the submission boundary"
+            } else {
+                ""
+            }
+        )));
+    }
+    Ok(QueuedPrompt::Pending)
+}
+
 /// A delivered [`QueueResult`] for an id a same-id resend found already delivered.
 pub(crate) fn delivered_result(message_id: &str) -> QueueResult {
     QueueResult {

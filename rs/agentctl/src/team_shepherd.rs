@@ -1106,11 +1106,30 @@ pub fn enqueue_shepherd_act(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The routes one page delivers through: the named file, else
+/// the default one, else no routes. No existence guard stands in
+/// front of the loader (#3437 review), because `exists()` answers
+/// false for a dangling symlink and the loader already treats
+/// true absence as an empty configuration — the guard only ever
+/// disarmed paging in silence.
+fn escalation_config_for_page(
+    explicit: Option<&Path>,
+    default: Option<PathBuf>,
+) -> Result<crate::team_escalate::EscalationConfig> {
+    match explicit {
+        Some(path) => crate::team_escalate::load_escalation_config(path),
+        None => match default {
+            Some(path) => crate::team_escalate::load_escalation_config(&path),
+            None => Ok(crate::team_escalate::EscalationConfig::default()),
+        },
+    }
+}
+
 /// Page the humans through the escalation routes, delivered by the
 /// shepherd itself (never through the team driver or lead). At most
 /// one delivered page per verdict kind per incident; retries only
 /// follow failures. Returns the stamp status string.
+#[allow(clippy::too_many_arguments)]
 pub fn page(
     host: &dyn Host,
     options: &ShepherdOptions,
@@ -1133,13 +1152,10 @@ pub fn page(
         );
         return "unconfigured-refused-default".to_owned();
     }
-    let config = match &options.escalation_config {
-        Some(path) => crate::team_escalate::load_escalation_config(path),
-        None => match crate::team_escalate::default_escalation_config_path() {
-            Some(path) if path.exists() => crate::team_escalate::load_escalation_config(&path),
-            _ => Ok(crate::team_escalate::EscalationConfig::default()),
-        },
-    };
+    let config = escalation_config_for_page(
+        options.escalation_config.as_deref(),
+        crate::team_escalate::default_escalation_config_path(),
+    );
     let config = match config {
         Ok(config) => config,
         Err(error) => return format!("failed:config {error}"),
@@ -2190,7 +2206,14 @@ pub fn judgement_allowed(
     let Some(dir) = recovery_dir(state_dir, registry) else {
         return false;
     };
-    let Ok(text) = std::fs::read_to_string(dir.join("install-smoke.json")) else {
+    // The smoke record is state, not the profile file outside the
+    // pipe claim: unreadable leaves judgement unavailable (#3437
+    // review), where a plain read of a pipe would hang the round.
+    let Some(text) = crate::subagents::read_regular_file(&dir.join("install-smoke.json"))
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    else {
         return false;
     };
     let Ok(record) = serde_json::from_str::<Value>(&text) else {
@@ -2650,7 +2673,11 @@ pub fn smoke_profiles(
     // A single-profile smoke refreshes that profile's row in the
     // existing record instead of discarding the others (N8).
     if only.is_some() {
-        if let Ok(text) = std::fs::read_to_string(dir.join("install-smoke.json")) {
+        if let Some(text) = crate::subagents::read_regular_file(&dir.join("install-smoke.json"))
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        {
             if let Ok(mut existing) = serde_json::from_str::<Value>(&text) {
                 if existing["config_hash"] == record["config_hash"] {
                     let mut merged: Vec<Value> = existing["profiles"]
@@ -4035,6 +4062,49 @@ mod incident_state_tests {
         proved.restore_settle = false;
         record_no_progress(&mut proved, false, false, hash);
         assert_eq!(proved.no_progress, u32::MAX);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dangling_default_escalation_link_refuses_instead_of_disarming_paging() {
+        // #3437 review: `exists()` answers false for a dangling
+        // symlink, so the guard in front of the strict loader
+        // turned a broken default route file into no routes at
+        // all. The loader already treats true absence as empty,
+        // which is the only case that stays quiet. The default
+        // path is named here rather than derived, so no test
+        // touches the host's own configuration.
+        let dir = scratch("escalation-default");
+        let default = dir.join("escalation.toml");
+        assert!(
+            escalation_config_for_page(None, Some(default.clone()))
+                .unwrap()
+                .routes
+                .is_empty(),
+            "true absence stopped being an empty configuration"
+        );
+        std::os::unix::fs::symlink(dir.join("gone"), &default).unwrap();
+        let error = escalation_config_for_page(None, Some(default.clone()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("escalation.toml"), "{error}");
+        std::fs::remove_file(&default).unwrap();
+        crate::restore::pipe_at(&default);
+        let piped = default.clone();
+        let error = crate::restore::without_hanging(
+            "shepherd escalation config",
+            std::slice::from_ref(&default),
+            move || {
+                escalation_config_for_page(None, Some(piped))
+                    .unwrap_err()
+                    .to_string()
+            },
+        );
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(escalation_config_for_page(None, None)
+            .unwrap()
+            .routes
+            .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

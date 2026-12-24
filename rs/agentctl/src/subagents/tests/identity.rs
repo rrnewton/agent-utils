@@ -1249,13 +1249,13 @@ fn a_crash_after_the_journal_blocks_both_names_and_a_rerun_completes() {
         .expect_err("start of the reserved name");
     // The journal-pin guard refuses first now, and more
     // precisely than the old incomplete-rename path: the name is
-    // reserved, the journal pins the exact bytes, and the rerun
+    // reserved, the journal still owes its rename, and the rerun
     // is the remedy.
     let error = error.to_string();
     assert!(
         error.contains("the name is reserved")
             && error.contains("pending rename journal ('worker' to 'reviewer')")
-            && error.contains("pins its exact record bytes")
+            && error.contains("which reserves both names and still owes its rename")
             && error.contains("rerun `agentctl rename worker reviewer`")
             && error.contains("nothing was created"),
         "{error}"

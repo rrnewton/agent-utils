@@ -532,7 +532,7 @@ class Sessions(ManagedAgents):
             record = self._load(name)
             # The base pause's one exception stands here too, since
             # this override is the CLI's: an explicit resume beside
-            # a handoff journal alone, judged before the worker is
+            # a proved handoff pin alone, judged before the worker is
             # told anything.
             handoff = not paused and self._only_handoff_pin(record.name, record.token)
             if not handoff:

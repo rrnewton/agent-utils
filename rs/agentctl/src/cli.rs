@@ -326,12 +326,12 @@ enum Commands {
     KillPid(KillPid),
     /// Relaunch a dead local agent by replaying its recorded launch spec and conversation, carrying its queued prompts into the new generation
     #[command(
-        after_help = "Examples:\n  agentctl revive reviewer\n  agentctl revive --all --dry-run\n  agentctl revive reviewer --expected-token TOKEN\n  agentctl revive reviewer --abandon-candidate\n\nA live or unverifiable harness is never relaunched. Recovery opens a fresh tab, verifies the\nresumed runtime, archives the complete old generation, then closes only its proved stale pane.\nThe launch spec (`launch_spec` in status) is what ran: start writes it, adopt and anchor read it\nfrom the pinned process's command line. A record without one is rebuilt from its launch policy\nand profile. An adopted agent needs a spec, and its old pane is left open; the replacement is\nowned. An interrupted revive reserves the name until the same command finishes publication or\ncleanup. When its candidate is proved dead (its pane gone, or holding only an idle shell), the next\nrevive marks the attempt failed, keeps it under REGISTRY/.revives/.abandoned/ with the evidence, and\nlaunches again; --abandon-candidate does so for a candidate that cannot be proved either way, never\nfor one whose harness runs. Beside a standing switch or replace journal the pending revive belongs to that\njournal's rerun, so a bare revive neither finishes it nor abandons its candidate on its\nown judgement: the dry plan answers blocked, restore's row is refused, and the real run\njudges the candidate and its failed pane before anything mutates, so no pane closes and\nno attempt ends. An explicit --abandon-candidate keeps its exception, since nothing else\ngets past an unproven candidate: it marks the attempt failed, launches nothing, and the\nminting round fences the journal again. The journal's own rerun still abandons its own\ndead candidate, and it also finishes the revive its own handoff started where a crash\ninterrupted that revive — the journal standing in handoff at the revive's old token is\nthe proof, marker, crash copy or re-prepared departure notwithstanding, since the rerun puts the journal in handoff form at the record's token before it revives anything, the copy a crash left in exited included — while a bare\nrevive before any target was saved stays a stranger's. The recovery ladder's restart\nmeets the same fence before it ends anything. A headless (run-headless) lane revives in place (#3328): its wrapper is the liveness, so a lane in harness-restart backoff is alive and a silent socket under a held lock is blocked rather than dead, and the relaunch keeps the token, session, queue and any recorded slot, which the wrapper re-proves before it spawns. Turn-runner workers and remote agentcloud sessions are refused."
+        after_help = "Examples:\n  agentctl revive reviewer\n  agentctl revive --all --dry-run\n  agentctl revive reviewer --expected-token TOKEN\n  agentctl revive reviewer --abandon-candidate\n\nA live or unverifiable harness is never relaunched. Recovery opens a fresh tab, verifies the\nresumed runtime, archives the complete old generation, then closes only its proved stale pane.\nThe launch spec (`launch_spec` in status) is what ran: start writes it, adopt and anchor read it\nfrom the pinned process's command line. A record without one is rebuilt from its launch policy\nand profile. An adopted agent needs a spec, and its old pane is left open; the replacement is\nowned. An interrupted revive reserves the name until the same command finishes publication or\ncleanup. When its candidate is proved dead (its pane gone, or holding only an idle shell), the next\nrevive marks the attempt failed, keeps it under REGISTRY/.revives/.abandoned/ with the evidence, and\nlaunches again; --abandon-candidate does so for a candidate that cannot be proved either way, never\nfor one whose harness runs. Beside a standing switch or replace journal the pending revive belongs to that\njournal's rerun, so a bare revive neither finishes it nor abandons its candidate on its\nown judgement: the dry plan answers blocked, restore's row is refused, and the real run\njudges the candidate and its failed pane before anything mutates, so no pane closes and\nno attempt ends. An explicit --abandon-candidate keeps its exception, since nothing else\ngets past an unproven candidate: it marks the attempt failed, launches nothing, and the\nminting round fences the journal again. The journal's own rerun still abandons its own\ndead candidate, and it also finishes the revive its own handoff started where a crash\ninterrupted that revive — the journal standing in handoff at the revive's old token is\nthe proof, marker, crash copy or re-prepared departure notwithstanding, since the rerun puts the journal in handoff form at the record's token before it revives anything, the copy a crash left in exited included — while a bare\nrevive before any target was saved stays a stranger's. The recovery ladder's restart\nmeets the same fence before it ends anything. A headless (run-headless) lane revives in place (#3328): its wrapper is the liveness, so a lane in harness-restart backoff is alive and a silent socket under a held lock is blocked rather than dead, and the relaunch keeps the token, session, queue and any recorded slot, which the wrapper re-proves before it spawns. Turn-runner workers and remote agentcloud sessions are refused. A dead wrapper blocks on damaged queue custody in its preflight, while an alive lane's skip isn't a strict custody judgement. --fresh, --archived, --abandon-candidate and --refresh-profile conflict with each other and with --all, a real archived pane revive judges --expected-token under its lifecycle lock before renaming anything back, and a kept old name resolves before any journal refusal."
     )]
     Revive(Revive),
     /// Restart a live agent in its own pane with its recorded session
     #[command(
-        after_help = "Example: agentctl restart reviewer --when-idle\n\nExits the harness gracefully at an idle turn boundary, relaunches it in the same pane/tab resuming its recorded session, re-pins it, restores its Herdr name, transfers its wrkslots slot ownership, and queues a re-arm notice (background shells, monitors and session crons do not survive a restart). Refuses with nothing changed when the session is unknown or contradicts the running argv, when input is queued, when Muse's panel lists background items (a running shell, a watching monitor, a live sub-agent, or an unrecognised non-finished row; each is named, and --stop-background-tasks, whose consent covers the items listed at the moment of exit, stops them recorded in the report and re-arm notice), or when Claude Code, whose screen counts background work without naming it, shows its background-task exit dialog."
+        after_help = "Example: agentctl restart reviewer --when-idle\n\nExits the harness gracefully at an idle turn boundary, relaunches it in the same pane/tab resuming its recorded session, re-pins it, restores its Herdr name, transfers its wrkslots slot ownership, and queues a re-arm notice (background shells, monitors and session crons do not survive a restart). Refuses with nothing changed when the session is unknown or contradicts the running argv, when input is queued, when Muse's panel lists background items (a running shell, a watching monitor, a live sub-agent, or an unrecognised non-finished row; each is named, and --stop-background-tasks, whose consent covers the items listed at the moment of exit, stops them recorded in the report and re-arm notice), or when Claude Code, whose screen counts background work without naming it, shows its background-task exit dialog. A plain restart also refuses an owed harness-switch handoff under the live token and names the switch rerun, rather than journalling over its slot rebind or notice; switch journals follow token lineage and a standing marker, not their recorded name, so a rename can't hide one. --team snapshots each lane's record and journal and fences the restart itself to that snapshot, although team membership still comes from the opening control view. A kept old name resolves before any journal refusal."
     )]
     Restart(Restart),
     /// Give a finished lane a new task in a fresh session: end its old session and relaunch it in
@@ -450,7 +450,9 @@ enum Commands {
     )]
     Handback(HandbackArgs),
     /// Atomically hand the coordinator designation from OLD to NEW: judge whether OLD can stop, verify NEW is alive (reviving it when dead), rewire OLD's reports to NEW and designate NEW, then stop OLD, keeping its slot when it holds one (#747, #3129, #3328)
-    #[command(after_help = "Example: agentctl handover coord-old coord-new")]
+    #[command(
+        after_help = "Example: agentctl handover coord-old coord-new\n\nA revive of NEW that finished orphan queue custody which couldn't go back whole names the prompts a later decision had settled in orphan_custody_unrestored and its warnings (#3437), beside a warning for any custody damage its reading couldn't get past, which stands alone when no ids remain — an abandoned candidate's retracted prompts included; a designation or a stop that then fails names the same set and warning in its error. The handover proves the exact record and journal it judged again before designation, including under the target's lock, so a replacement or a readable journal that arrived meanwhile refuses it with nothing designated."
+    )]
     Handover(HandoverArgs),
     /// Internal: the pane command of a takeover (holds the headless lock and runs the interactive Claude Code)
     #[command(hide = true)]
@@ -910,7 +912,7 @@ struct SetArgs {
     /// Clear the agent's named viewer tab, restoring the default unmanaged ranking for it
     #[arg(long)]
     no_viewer_tab: bool,
-    /// Replace the agent's launch arguments (everything after the program), given after a `--` separator, e.g. set NAME --args -- --strict-mcp-config --mcp-config /path/empty.json; takes effect at the next launch or restart, never forces one (#2558)
+    /// Replace the agent's launch arguments (everything after the program), given after a `--` separator, e.g. set NAME --args -- --strict-mcp-config --mcp-config /path/empty.json; takes effect at the next launch or restart, never forces one (#2558). Launch-argument changes resolve a kept old name first and refuse damage at the lane's own restart journal
     #[arg(long, value_name = "ARG", num_args = 1.., allow_hyphen_values = true)]
     args: Option<Vec<String>>,
     /// Append one argument to the agent's launch arguments, or one flag with its value as --flag=value (#2558). Only the strict-MCP pin and the harness effort form may change; an effort form becomes the agent's declared reasoning effort, and the result reports previous_effort and declared_effort. The record is stamped: an agentctl build without #2558 refuses commands for that agent and skips it in every registry scan (coordinator and caller lookups, the control tree), so set refuses the designated coordinator unless --allow-coordinator is given; run set only when every agentctl reading this registry has #2558
@@ -1025,17 +1027,17 @@ struct Team {
 enum TeamCommand {
     /// Check whether this registry's team really came back: every desired agent live with its declared profile and no drift, every unit active and every bridge healthy with its target present, no queued prompt archived undelivered, the watcher fresh this boot, every pane at an input prompt, and the coordinator's outage notice delivered. Read-only apart from dismissing an allowlisted dialog. Prints schema agentctl-team-verify/v1; exit 0 only when no check failed
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team verify\n  agentctl --registry ~/project/.agentctl team verify --check-only\n\nChecks, each reported by name with subject, evidence, and fix: desired-live (the restore desired set: coordinator plus the pinned agents list when restore.json has one, else every record running at shutdown; exclude always wins), units-bridges (systemctl --user is-active per restore.json early or late unit, once each, plus chat health per REGISTRY/bridges state directory and per bridge discovery proves for the registry (index-only included, so a missing bridges/ skips nothing), target agent included, with any deregistration journal an unchecked failure; a unit held by a turnover pin — REGISTRY/turnover.pin, REGISTRY/turnover-pins/<unit>.pin, or the services global.pin — reports held with its reason, never unhealthy), queued-not-archived (status queued_archived_undelivered plus this boot's restore-report queued counts; anything archived undelivered fails), watcher-dead-agents (watch health.json fresh, this boot, and ok), tab-hygiene (the agentctl tabs check verdict delegated whole: pass when tab gardening is on and every tab invariant holds, held with the pin reason under an opt-out pin, fail when a runner is dead, a tab invariant is broken, or cleanliness cannot be proven; run agentctl tabs enable to turn gardening on), pane-at-prompt (an allowlisted dialog is dismissed and re-read, anything else blocking fails; --check-only reports instead; agentcloud and headless agents are skipped by record backend, viewer pane or not), coordinator-ack (this epoch's restore notice processed in the coordinator's queue). A check that cannot apply is skipped and says why; missing evidence fails. An active driver alarm is reported under alarm."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team verify\n  agentctl --registry ~/project/.agentctl team verify --check-only\n\nChecks, each reported by name with subject, evidence, and fix: desired-live (the restore desired set: coordinator plus the pinned agents list when restore.json has one, else every record running at shutdown; exclude always wins), units-bridges (systemctl --user is-active per restore.json early or late unit, once each, plus chat health per REGISTRY/bridges state directory and per bridge discovery proves for the registry (index-only included, so a missing bridges/ skips nothing), target agent included, with any deregistration journal an unchecked failure; a unit held by a turnover pin — REGISTRY/turnover.pin, REGISTRY/turnover-pins/<unit>.pin, or the services global.pin — reports held with its reason, never unhealthy), queued-not-archived (status queued_archived_undelivered plus this boot's restore-report queued counts; anything archived undelivered fails), watcher-dead-agents (watch health.json fresh, this boot, and ok), tab-hygiene (the agentctl tabs check verdict delegated whole: pass when tab gardening is on and every tab invariant holds, held with the pin reason under an opt-out pin, fail when a runner is dead, a tab invariant is broken, or cleanliness cannot be proven, a watch.json that stands there unreadable, damaged or in conflict included, which fails that row with the loader's reason and judges no live tab under defaults while the other checks still stand; an absent watch.json defaults as it always has; run agentctl tabs enable to turn gardening on), pane-at-prompt (an allowlisted dialog is dismissed and re-read, anything else blocking fails; --check-only reports instead; agentcloud and headless agents are skipped by record backend, viewer pane or not), coordinator-ack (this epoch's restore notice processed in the coordinator's queue). A check that cannot apply is skipped and says why; missing evidence fails. An active driver alarm is reported under alarm."
     )]
     Verify(TeamVerify),
     /// Print this registry's recovery facts as schema agentctl-team-manifest/v1: the desired set with an allowlist projection per agent (never record tokens or launch arguments), record_gaps naming every record missing profile, bypass flag, declared effort or recorded session (report-only — recovery never rewrites records), a queued census, unit booleans, lost work, fact-gathering errors, and a bounded projection of the team verify report. Never dismisses dialogs or rewrites records/driver state; status probing may tighten queue subdirectory permissions and profile reading may run git. Exit 0 when the manifest was built (its ok field mirrors team verify), 1 when it could not be built
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team manifest\n  agentctl --registry ~/project/.agentctl team manifest --state-dir ~/.local/state/agentctl\n\nThe manifest is the facts contract the recovery shepherd and team act share (#1559 restore-recovery-agent-plan): desired_state_source (pinned-list when restore.json has an agents list, else registry-derived), agents[] (harness, profile, declared/effective model and effort, lifecycle, liveness, pane, slot, native_session_present, queued pending/inflight/archived_undelivered, and for a session-less interactive record session_candidates/session_candidate_count: the newest 16 report-only store matches with id, cwd, bounded first_prompt, last_activity), record_gaps[] per deficient record (a session gap also carries candidate_count/candidate_ids), units[] active/held booleans, lost[] for in-session work no restore can bring back, errors[] with one line per failed fact, and verify (a bounded projection of agentctl-team-verify/v1: closed fields and evidence classes, fix lines bounded free text, alarm present/absent only; checks run with check-only semantics)."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team manifest\n  agentctl --registry ~/project/.agentctl team manifest --state-dir ~/.local/state/agentctl\n\nThe manifest is the facts contract the recovery shepherd and team act share (#1559 restore-recovery-agent-plan): desired_state_source (pinned-list when restore.json has an agents list, else registry-derived), agents[] (harness, profile, declared/effective model and effort, lifecycle, liveness, pane, slot, native_session_present, queued pending/inflight/archived_undelivered, and for a session-less interactive record session_candidates/session_candidate_count: the newest 16 report-only store matches with id, cwd, bounded first_prompt, last_activity), record_gaps[] per deficient record (a session gap also carries candidate_count/candidate_ids), units[] active/held booleans, lost[] for in-session work no restore can bring back, errors[] with one line per failed fact, and verify (a bounded projection of agentctl-team-verify/v1: closed fields and evidence classes, alarm present/absent only, the tab-hygiene row as classes and check names with a static fix while the remaining fix lines and two count/state evidence lines stay bounded generated text; checks run with check-only semantics; a watch configuration that won't load fails its tab-hygiene row there only as 'the watch configuration cannot be read; no live tabs judged', because the loader can quote the file, while standalone verify keeps the file and reason, and the recovery facts themselves still build)."
     )]
     Manifest(TeamManifest),
-    /// Queue one allowlisted recovery action for the team driver to execute: facts, revive, start-unit, reset-unit, drain, kill-pid, declare-done, escalate. The driver is the sole effect owner: it validates against a fresh manifest, persists the receipt, and re-verifies. Prints schema agentctl-team-act/v1; exit 0 done and verified (or delivered/dry-run), 75 queued/running or done with recovery still pending, 1 refused/failed/unknown. Refuses outside the host PID namespace
+    /// Queue one allowlisted recovery action for the team driver to execute: facts, revive, start-unit, reset-unit, drain, kill-pid, declare-done, escalate. The driver is the sole effect owner: it validates against a fresh manifest, persists the receipt, and re-verifies. Prints schema agentctl-team-act/v1; exit 0 done and verified (or delivered, or a dry run whose plan isn't blocked), 75 queued/running or done with recovery still pending, 1 refused/failed/unknown, a dry run whose revive plan is blocked included. Refuses outside the host PID namespace
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team act --incident 0123abcd4567 --request-id shepherd-1 facts\n  agentctl --registry ~/project/.agentctl team act --incident 0123abcd4567 --request-id r2 revive lane\n  agentctl --registry ~/project/.agentctl team act --incident 0123abcd4567 --request-id k1 kill-pid 4242 --expect-cmdline 'sleep 99' --expect-start 12345 --boot-id BOOT\n\nA request is a durable create-only file under the driver's actions/ directory, bound to the incident and driver epoch at enqueue and to the SHA-256 of its canonical fields (typed action, --dry-run, requester). Repeating the same --request-id with identical fields returns the recorded receipt without re-running; the same id with different fields is refused. The requester is proved from process ancestry when an agent (never from an environment claim), else named human/unknown. The command kicks the driver, then polls the persisted receipt for --wait-seconds (default 600; 0 only enqueues and kicks). A session gap's candidates are report-only: revive runs only with a recorded native session, and no action binds a session or rewrites a record. Human operators may drive the same protocol by hand."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team act --incident 0123abcd4567 --request-id shepherd-1 facts\n  agentctl --registry ~/project/.agentctl team act --incident 0123abcd4567 --request-id r2 revive lane\n  agentctl --registry ~/project/.agentctl team act --incident 0123abcd4567 --request-id k1 kill-pid 4242 --expect-cmdline 'sleep 99' --expect-start 12345 --boot-id BOOT\n\nA request is a durable create-only file under the driver's actions/ directory, bound to the incident and driver epoch at enqueue and to the SHA-256 of its canonical fields (typed action, --dry-run, requester). Repeating the same --request-id with identical fields returns the recorded receipt and its exit without re-running or even kicking, --enqueue-only included; the same id with different fields is refused. The requester is proved from process ancestry when an agent (never from an environment claim), else named human/unknown. Otherwise the command kicks the driver, then polls the driver state merged with the persisted request file and receipt for --wait-seconds (default 600; 0 enqueues, kicks and checks once), so a wait that runs out still reports the action's actual queued or running status. The command always enqueues and reads that ledger before it considers a kick, even when no driver state stands, since a missing record can be derived from the current epoch, and a driver configuration that won't load — a broken restore.json, watch.json or escalation file — doesn't stop it either: --enqueue-only still records the request and a terminal receipt still replays, while a waiting call says the preparation error on standard error, reports the kick failed and leaves the request pending in its JSON. An invalid request id and a descendant PID namespace still refuse before anything enqueues. A driver state that can't be read doesn't stop the command or get overwritten either: the request file and its receipt answer on their own, a pending report says the state is unreadable, and custody one poll proved stays in later reports even when a later poll can't read state, except a prompt an abandoned candidate retracted, which no stale copy quotes again; damage a custody reading couldn't get past warns even when no ids remain beside it. A session gap's candidates are report-only: revive runs only with a recorded native session, and no action binds a session or rewrites a record. A revive names the prompts a later decision had settled, as far as the driver could read them, in orphan_custody_unrestored and its warnings, in the persisted receipt and, once the driver has saved them, in this report — a still-pending one included — on a revive error or a driver crash as well as on success. The driver saves the set its plan and the lane's standing carry held in state before the revive, names that set even when the manifest itself fails or validation refuses — a live or non-running lane, whose plan only skips, included — and saves the outcome in state before the verify-after, with the request file's progress following each save as far as it can, so an unwritable ledger doesn't stop the revive, and the carry consumed only once that outcome is durable. A revive that finishes before the manifest because its epoch is stale, it has expired, or a running marker already stands still runs the plan and saves the custody it could read before it finishes, as a manifest failure and a validation refusal do; only an invalid action can't be planned, since there's no typed revive to plan with, so its receipt names only the custody the action already carried. A dry run whose revive plan is blocked refuses at exit 1 and still names the set it could read, while standing custody alone doesn't block a live lane's skip. An epoch closeout prunes only what the ledger provably holds, so a terminal entry whose request file is missing, unreadable or another request's stays in state with its only receipt, and the closeout folds the files again after each pass so a different request blocked beside live work under one id still gets its own receipt. A request that lands after a closeout has already moved the incident still gets its receipt, since every reconcile closes work stranded under older incidents too and a waiting caller kicks again while no driver holds the lock, every 2 seconds at first and backing off while kicks fail, so the wait has to outlast that cadence. A re-kick carries only the elapsed time the wait has left on the same monotonic clock, so a backward wall-clock jump can't extend it: the driver it runs in the foreground starts no closeout or queued action, effect, resident sleep or verify past that deadline, and its manager start probes take only what remains, although the one unit already in flight — a restore, a queued revive with its verify-after, one ledger fold, an epoch prune, a verify, a detect, a wake arming, an escalation — can still overrun it, an epoch probe still takes its own short bound, a re-kick that starts the systemd unit hands off to a driver the wait doesn't bound, and the first kick stands outside the wait altogether. Work a bounded run leaves pending resumes on the next kick. A repeat after the incident has moved reads a terminal receipt back, unless the canonical request file stands there unreadable or naming another incident or id, when the report stays pending and names that file rather than printing an older receipt for its id. A readable file for this incident and id whose visible fields differ is a different request, though, and retained state answers the repeat only when those fields name exactly one hash. A user-manager restart in the same boot closes stale work as a reboot does, although the incident is boot-scoped: queued work refuses for its stale epoch, and work that was running closes unknown, since nobody can prove its effect didn't fire. Human operators may drive the same protocol by hand."
     )]
     Act(TeamAct),
     /// Run this registry's deterministic restore driver until its next exit point: DETECT, restore when something is missing, VERIFY with the same checks as team verify, then HANDOFF or ESCALATE with armed deadlines. One driver per team under its state flock; a second invocation only reports state. Prints the persisted agentctl-team-driver/v1 record; exit 0 verified healthy or escalation delivered, 75 recovery pending, 1 refused. Refuses outside the host PID namespace
@@ -1088,13 +1090,13 @@ struct TeamAct {
     /// Idempotence key for this action in this incident: same id + same fields replays the receipt, different fields are refused
     #[arg(long, value_name = "ID")]
     request_id: String,
-    /// Validate and record only; run no effect
+    /// Validate and record only; run no effect. A revive whose plan is blocked refuses (1) rather than reporting validated, and a revive receipt still names any unrestored custody the plan or the lane's standing carry held, an early finish included; only an invalid action has no typed revive to plan with
     #[arg(long)]
     dry_run: bool,
-    /// Seconds to poll for the terminal receipt after kicking, from 0 to 3600 (default: 600; 0 enqueues and kicks only)
+    /// Seconds to poll for the terminal receipt after kicking, from 0 to 3600 (default: 600; 0 enqueues, kicks and checks once). A wait that runs out reports the actual queued or running status (75) with any custody the driver has already saved
     #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(0..=3600), value_name = "SECONDS")]
     wait_seconds: u64,
-    /// Enqueue only: record the request and return queued (75) without kicking or running the driver. The recovery shepherd uses this so its acts can never start a driver or a unit; the driver runs from its own paths
+    /// Enqueue only: record the request without kicking or running the driver. An identical repeat of a terminal request returns its recorded receipt and exit, and anything else reports its actual queued or running status (75) with any custody already saved. The recovery shepherd uses this so its acts can never start a driver or a unit; the driver runs from its own paths
     #[arg(long)]
     enqueue_only: bool,
     #[command(subcommand)]
@@ -2411,6 +2413,12 @@ struct Promote {
     expected_token: Option<String>,
 }
 
+// The four named modes below conflict with each other and with
+// `--all` in clap (#3437 review). The dispatch judges them in
+// order, the sweep first, so a pair clap let through would run
+// whichever branch it met first and drop the requested mode
+// without a word. `requires = "name"` doesn't cover the sweep,
+// since clap waives that requirement when `--all` stands.
 #[derive(Args)]
 struct Revive {
     /// Registered name to recover; required unless --all
@@ -2421,7 +2429,7 @@ struct Revive {
     )]
     name: Option<String>,
     /// Inspect every registered generation and continue through independent recovery refusals
-    #[arg(long, conflicts_with_all = ["name", "expected_token"])]
+    #[arg(long, conflicts_with_all = ["name", "expected_token", "fresh", "archived", "abandon_candidate", "refresh_profile"])]
     all: bool,
     /// Print safe recovery plans without changing records, tabs, queues, or lock files
     #[arg(long)]
@@ -2429,17 +2437,17 @@ struct Revive {
     /// Require this exact old generation: raw token or its sha256:<12 hex> marker as printed by default; applies only to a named revive
     #[arg(long, requires = "name", value_name = "TOKEN")]
     expected_token: Option<String>,
-    /// Start a fresh conversation instead of resuming the recorded one (Claude Code only: agentctl chooses the new session ID); for an agent whose conversation is lost or no longer wanted. Applies only to a named revive
+    /// Start a fresh conversation instead of resuming the recorded one (Claude Code only: agentctl chooses the new session ID); for an agent whose conversation is lost or no longer wanted. Damage at the lane's own restart journal refuses the mark. Applies only to a named revive
     #[arg(long, requires = "name", conflicts_with = "dry_run")]
     fresh: bool,
     /// Revive a record that `stop` archived: restore the newest archived generation, then revive it. Applies only to a named revive
-    #[arg(long, requires = "name")]
+    #[arg(long, requires = "name", conflicts_with = "fresh")]
     archived: bool,
     /// Mark an interrupted revive's candidate failed even when agentctl cannot prove it dead, then launch again; refused while a harness process runs for the candidate. A candidate proved dead (its pane gone, or holding only an idle shell) is abandoned without this flag. The attempt is kept under REGISTRY/.revives/.abandoned/ with the evidence. Beside a standing switch or replace journal this explicit flag still marks the attempt failed and launches nothing, since nothing else gets past an unproven candidate; the relaunch then refuses beside that journal, and the error names both. Automatic abandonment of a dead or not-ours candidate refuses before anything mutates instead. Applies only to a named revive
     #[arg(long, requires = "name", conflicts_with_all = ["archived", "fresh"])]
     abandon_candidate: bool,
-    /// Relaunch from the launch profile's current definition (argv, environment, model, reasoning effort), keeping the conversation, queue and token; for a profile edited since the agent started. A plain revive already rebuilds this way (#1928); this flag additionally rewrites the recorded launch first and reports the changed fields. Refused when the profile now names another harness or mode. Applies only to a named revive
-    #[arg(long, requires = "name", conflicts_with_all = ["dry_run", "archived", "abandon_candidate"])]
+    /// Relaunch from the launch profile's current definition (argv, environment, model, reasoning effort), keeping the conversation, queue and token; for a profile edited since the agent started. A plain revive already rebuilds this way (#1928); this flag additionally rewrites the recorded launch first and reports the changed fields. Refused when the profile now names another harness or mode or the lane's own restart journal won't read, with the standing custody set named either way. Applies only to a named revive
+    #[arg(long, requires = "name", conflicts_with_all = ["dry_run", "fresh", "archived", "abandon_candidate"])]
     refresh_profile: bool,
     /// Startup-readiness deadline in seconds, greater than 0 and at most 300 (default: 30)
     #[arg(long, default_value = "30", value_parser = startup_seconds, value_name = "SECONDS")]
@@ -2476,7 +2484,7 @@ struct Restart {
     /// Print the harness-switch plan without exiting or changing anything (default: perform the restart)
     #[arg(long, requires = "switch_profile")]
     dry_run: bool,
-    /// Require this exact record generation for a harness-switch plan: raw token or its sha256 marker
+    /// Require this exact record generation for a harness switch: raw token or its sha256 marker. A standing journal doesn't waive it; without a pending revive either side of the mint binds, and beside one that journal is authoritative
     #[arg(long, value_name = "TOKEN", requires = "switch_profile")]
     expected_token: Option<String>,
     /// You inspected the pane after a switch's teaching was cancelled, failed or lost, or its handoff notice was filed cancelled or failed, so an interrupted switch's journal may close. A notice that couldn't be queued at all still keeps the journal, because there's no filing anyone inspected, and so does a pending, held or in-flight item, because a drain can land it
@@ -2512,7 +2520,7 @@ struct Replace {
     /// What the lane is for now (default: the brief's first meaningful line)
     #[arg(long, value_name = "TEXT")]
     purpose: Option<String>,
-    /// Set prompts queued for the old task aside untyped in cancelled/, with the reason recorded. Without this or --finish-pending-first, a replace refuses while any prompt waits and lists them
+    /// Set prompts queued for the old task aside untyped in cancelled/, with the reason recorded; a replace that then refuses before its exit commits puts every prompt it cancelled back exactly as it stood. Without this or --finish-pending-first, a replace refuses while any prompt waits and lists them
     #[arg(long, conflicts_with = "finish_pending_first")]
     cancel_pending: bool,
     /// Let the old session drain its own queue before it ends, so those prompts go to the context they were written for and never to the new one
@@ -2557,13 +2565,16 @@ struct Replace {
     /// You inspected the pane after the teaching or the brief was cancelled, failed or lost, so an interrupted replace's journal may close; one inspection covers the pair, and a pending, held or in-flight item still keeps the journal
     #[arg(long)]
     brief_inspected: bool,
+    /// An interrupted replace left a launching or ready candidate that can't be proved alive or dead, and you checked it isn't running: mark it failed as evidence and launch again inside this replace, since its journal fences a bare revive (refused while a harness runs for the candidate, and when no such candidate stands)
+    #[arg(long)]
+    abandon_candidate: bool,
     /// Print what would survive, what the fresh session would launch as, and what still waits for the old task, changing nothing
     #[arg(long)]
     dry_run: bool,
-    /// Require this exact record generation: raw token or its sha256 marker (default: the generation the command reads, bound in its journal)
+    /// Require this exact record generation: raw token or its sha256 marker (default: the generation the command reads, bound in its journal). A standing journal doesn't waive it; without a pending revive either side of the mint binds, and beside one that journal is authoritative
     #[arg(long, value_name = "TOKEN")]
     expected_token: Option<String>,
-    /// Stable caller-supplied ID for the brief (default: derived from the fresh session, so a rerun queues nothing twice)
+    /// Stable caller-supplied ID for the brief (default: derived from the fresh session, so a rerun queues nothing twice); an id the queue already knows refuses before anything is cancelled, and a different prompt that takes the id during the operation is never adopted as the brief
     #[arg(long, value_name = "ID")]
     message_id: Option<String>,
     /// How long --when-idle or --finish-pending-first may wait in seconds, greater than 0 and at most 3600 (default: 3600)
@@ -2725,7 +2736,7 @@ struct RetireStaleRegistration {
 struct Stop {
     #[command(flatten)]
     agent: Named,
-    /// Require this exact current registry generation (raw token or its sha256:<12 hex> marker as printed by default); mandatory for dead managed, adopted, or headless turn-runner recovery
+    /// Require this exact current registry generation (raw token or its sha256:<12 hex> marker as printed by default); mandatory for dead managed, adopted, or headless turn-runner recovery, and judged before a provably dead revive candidate is abandoned
     #[arg(long, value_name = "TOKEN")]
     expected_token: Option<String>,
     /// Recover an identity-less dead adopted row without changing its pane; requires --expected-token and --expected-record-sha256
@@ -6481,7 +6492,86 @@ pub(crate) fn render_json(value: &impl Serialize, show_tokens: bool) -> io::Resu
 
 fn write_json(value: &impl Serialize) -> io::Result<()> {
     let mut output = io::stdout().lock();
-    output.write_all(render_json(value, tokens_shown())?.as_bytes())
+    output.write_all(render_json(value, tokens_shown())?.as_bytes())?;
+    // The document ends in a newline, but a custody-spending
+    // command's guarantee that its report left before any tab work
+    // shouldn't rest on how stdout happens to buffer.
+    output.flush()
+}
+
+/// Coordinator tab work a custody-spending command owes, registered
+/// as data rather than done on the spot. Restart and replace return
+/// through the shared tail, which still has to add the rename alias
+/// and capabilities to their reports, so neither arm can print
+/// early for itself without dropping fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeferredTabMove {
+    /// Bring one named agent's coordinator tab forward.
+    One(String),
+    /// Bring every coordinator tab forward.
+    EveryCoordinator,
+}
+
+/// The tab move one finished lane owes, named by the lane that
+/// actually stands once the command returns. The result's own name
+/// wins over the typed one, since a replace with `--name` renamed
+/// the lane and kept no alias for the old name, so moving the typed
+/// name's tab finds no record and quietly does nothing; a rename
+/// that's still owed keeps the old name there, which is exactly the
+/// tab that should move. The rename alias the command came through
+/// remaps the target only while it still equals the alias's old
+/// name, because a restart result carries the typed name and the
+/// shared tail rewrites aliases later, while a replace that entered
+/// through an alias and then renamed again has to keep its final
+/// effective name.
+fn deferred_tab_move_for(result: &Value, typed: &str, alias: Option<&Value>) -> DeferredTabMove {
+    let target = result["name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(typed);
+    let target = match alias {
+        Some(alias) if alias["old"].as_str() == Some(target) => {
+            alias["new"].as_str().unwrap_or(target)
+        }
+        _ => target,
+    };
+    DeferredTabMove::One(target.to_owned())
+}
+
+/// Print one JSON report before moving any tabs it deferred
+/// (#3437 review). The one place that knows the rule, since revive,
+/// restart and replace all spend the custody their reports name
+/// before they return, and a kill or a hang in Herdr shouldn't take
+/// the caller's only copy with it. The tab work returns nothing and
+/// can't change the result or the exit code, and holding an output
+/// error until after it keeps a broken pipe from costing the tab
+/// move as well.
+fn print_json_before_tab_move(
+    result: &Value,
+    tab_move: Option<DeferredTabMove>,
+    print: impl FnOnce(&Value) -> io::Result<()>,
+    move_tabs: impl FnOnce(DeferredTabMove),
+) -> io::Result<()> {
+    let printed = print(result);
+    if let Some(tab_move) = tab_move {
+        move_tabs(tab_move);
+    }
+    printed
+}
+
+/// Do the tab work [`DeferredTabMove`] registered, through the
+/// manager every command already holds.
+fn move_deferred_tabs<A: crate::subagents::ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    tab_socket: Option<&Path>,
+    tab_move: DeferredTabMove,
+) {
+    match tab_move {
+        DeferredTabMove::One(name) => manager.bring_coordinator_tab_forward(&name, tab_socket),
+        DeferredTabMove::EveryCoordinator => {
+            manager.bring_every_coordinator_tab_forward(tab_socket)
+        }
+    }
 }
 
 fn write_text(text: &str) -> io::Result<()> {
@@ -6800,9 +6890,17 @@ fn run_history(registry: &Path, value: &History) -> Result<i32, Failure> {
 
 /// Whether an agent's record says it is headless, so an event log can still
 /// appear. Anything else — an interactive mode, a foreign adoption, or a
-/// record that cannot be read — will never write one.
+/// record that cannot be read — will never write one. The checked
+/// reader keeps a pipe at the record in that last class (#3437
+/// review) instead of waiting for a writer.
 fn tail_record_is_headless(directory: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(directory.join("agent.json")) else {
+    let Some(bytes) = crate::subagents::read_regular_file(&directory.join("agent.json"))
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
         return false;
     };
     let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -8060,188 +8158,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 return Ok(0);
             }
             TeamCommand::Act(act) => {
-                let (client, inputs, options, designation_problem) =
-                    team_driver_prep(&args.registry, &args.herdr_bin, &act.driver)?;
-                let host = crate::restore::SystemHost;
-                let directory = crate::team_driver::prepare_driver_dir(
+                let (report, code) = run_team_act_command(
                     &args.registry,
-                    options.state_dir.as_deref(),
+                    &args.herdr_bin,
+                    act,
+                    &crate::restore::SystemHost,
                 )?;
-                let typed = to_team_action(&act.action);
-                let refusal = |detail: &str| {
-                    let mut report = json!({
-                        "schema": "agentctl-team-act/v1",
-                        "registry": args.registry,
-                        "incident": act.incident,
-                        "request_id": act.request_id,
-                        "action_name": typed.name(),
-                        "status": "refused",
-                        "detail": detail,
-                        "exit_code": 1,
-                    });
-                    if designation_problem.is_some() {
-                        report["designation_problem"] = json!(
-                            "coordinator designation unreadable or disagrees with restore.json"
-                        );
-                    }
-                    report
-                };
-                if !crate::team_driver::valid_request_id(&act.request_id) {
-                    write_json(&refusal("invalid request id")).map_err(Failure::Output)?;
-                    return Ok(1);
-                }
-                if crate::team_driver::require_host_namespace(&host).is_err() {
-                    write_json(&refusal("host namespace required")).map_err(Failure::Output)?;
-                    return Ok(1);
-                }
-                let mut record = crate::team_driver::load_record(&directory, &args.registry)?;
-                if record.is_none() && !act.enqueue_only {
-                    // Enqueue-only never kicks or runs a driver, not
-                    // even to create the record: the incident is
-                    // derived from the current epoch instead.
-                    let _ = crate::team_driver::kick(
-                        &client,
-                        &args.registry,
-                        &host,
-                        &inputs,
-                        &options,
-                    )?;
-                    record = crate::team_driver::load_record(&directory, &args.registry)?;
-                }
-                let current = match record {
-                    Some(current) => current,
-                    None if act.enqueue_only => {
-                        let epoch = crate::restore::RestoreEpoch {
-                            boot_id: <crate::restore::SystemHost as crate::restore::Host>::boot_id(&host)?,
-                            user_manager: <crate::restore::SystemHost as crate::restore::Host>::user_manager_id(&host),
-                        };
-                        crate::team_driver::DriverRecord::new(&args.registry, &epoch, 0.0)
-                    }
-                    None => {
-                        write_json(&refusal("driver state unavailable"))
-                            .map_err(Failure::Output)?;
-                        return Ok(1);
-                    }
-                };
-                if current.incident != act.incident {
-                    write_json(&refusal("stale incident")).map_err(Failure::Output)?;
-                    return Ok(1);
-                }
-                let manager = ManagedAgents::new(&client, &args.registry)?;
-                // Only an ancestry-proved registered caller is "proved";
-                // every fallback label (including a tty human) is claimed.
-                let (sender, proof) = match manager.proved_caller() {
-                    Ok(name) => (crate::sender_header::Sender::Agent(name), "proved"),
-                    Err(_) => (crate::sender_header::resolve_current(None, None), "claimed"),
-                };
-                let requester = crate::team_driver::RequesterRecord {
-                    kind: match &sender {
-                        crate::sender_header::Sender::Agent(_) => "agent".to_owned(),
-                        crate::sender_header::Sender::Other(_) => "other".to_owned(),
-                    },
-                    label: sender.label().to_owned(),
-                    proof: proof.to_owned(),
-                };
-                let request = match crate::team_driver::new_action_request(
-                    &act.incident,
-                    current.epoch.clone(),
-                    &act.request_id,
-                    &typed,
-                    act.dry_run,
-                    requester,
-                    crate::restore::Host::now(&host),
-                ) {
-                    Ok(request) => request,
-                    Err(_) => {
-                        write_json(&refusal("invalid action")).map_err(Failure::Output)?;
-                        return Ok(1);
-                    }
-                };
-                if crate::team_driver::enqueue_action(&directory, &request).is_err() {
-                    write_json(&refusal("request refused or hash conflict"))
-                        .map_err(Failure::Output)?;
-                    return Ok(1);
-                }
-                if act.enqueue_only {
-                    let mut report = json!({
-                        "schema": "agentctl-team-act/v1",
-                        "registry": args.registry,
-                        "incident": act.incident,
-                        "request_id": act.request_id,
-                        "action_name": typed.name(),
-                        "status": "queued",
-                        "detail": "enqueued without kick",
-                        "exit_code": 75,
-                    });
-                    if designation_problem.is_some() {
-                        report["designation_problem"] = json!(
-                            "coordinator designation unreadable or disagrees with restore.json"
-                        );
-                    }
-                    write_json(&report).map_err(Failure::Output)?;
-                    return Ok(75);
-                }
-                let kick_failed =
-                    crate::team_driver::kick(&client, &args.registry, &host, &inputs, &options)
-                        .is_err();
-                let deadline = std::time::Instant::now() + Duration::from_secs(act.wait_seconds);
-                let mut latest = "queued".to_owned();
-                loop {
-                    if let Some(current) =
-                        crate::team_driver::load_record(&directory, &args.registry)?
-                    {
-                        if let Some(action) = current
-                            .actions
-                            .iter()
-                            .find(|action| action.request_id == act.request_id)
-                        {
-                            latest = action.status.clone();
-                            if let Some(code) = action.exit_code {
-                                let mut report = json!({
-                                    "schema": "agentctl-team-act/v1",
-                                    "registry": args.registry,
-                                    "incident": act.incident,
-                                    "request_id": act.request_id,
-                                    "action_name": typed.name(),
-                                    "status": action.status,
-                                    "detail": action.detail,
-                                    "verify_ok": action.verify_ok,
-                                    "explicit_yes": action.explicit_yes,
-                                    "dry_run": action.dry_run,
-                                    "requester": action.requester,
-                                    "exit_code": code,
-                                });
-                                if designation_problem.is_some() {
-                                    report["designation_problem"] = json!(
-                                        "coordinator designation unreadable or disagrees with restore.json"
-                                    );
-                                }
-                                write_json(&report).map_err(Failure::Output)?;
-                                return Ok(code);
-                            }
-                        }
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                let mut report = json!({
-                    "schema": "agentctl-team-act/v1",
-                    "registry": args.registry,
-                    "incident": act.incident,
-                    "request_id": act.request_id,
-                    "action_name": typed.name(),
-                    "status": latest,
-                    "detail": if kick_failed { "driver kick failed; request remains queued" } else { "still pending" },
-                    "exit_code": 75,
-                });
-                if designation_problem.is_some() {
-                    report["designation_problem"] =
-                        json!("coordinator designation unreadable or disagrees with restore.json");
-                }
                 write_json(&report).map_err(Failure::Output)?;
-                return Ok(75);
+                return Ok(code);
             }
             TeamCommand::RestoreDriver(driver) => {
                 let (client, inputs, options, designation_problem) =
@@ -9426,6 +9350,10 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         hostname: from_environment.hostname,
     });
     let mut send_waiting: Option<(Value, String)> = None;
+    // Tab work a custody-spending arm registered instead of doing:
+    // the shared tail below finishes that arm's report, prints it,
+    // and only then moves a tab (#3437 review).
+    let mut deferred_tab_move: Option<DeferredTabMove> = None;
     // A printed refusal document (`repair` with no viewer, or an
     // unproven one, #2791) still exits nonzero.
     let mut refused = false;
@@ -10411,19 +10339,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     .name
                     .as_deref()
                     .expect("clap requires NAME with --fresh");
-                manager
-                    .mark_fresh_revive(name, "the operator asked for a fresh revive (--fresh)")?;
-                manager.revive(name, false, value.expected_token.as_deref(), timeout)?
+                manager.revive_fresh(name, value.expected_token.as_deref(), timeout)?
             } else if value.refresh_profile {
                 let name = value
                     .name
                     .as_deref()
                     .expect("clap requires NAME with --refresh-profile");
-                let refreshed = manager.refresh_profile(name)?;
-                let mut result =
-                    manager.revive(name, false, value.expected_token.as_deref(), timeout)?;
-                result["profile_refresh"] = refreshed["changed"].clone();
-                result
+                manager.revive_refreshing_profile(name, value.expected_token.as_deref(), timeout)?
             } else {
                 manager.revive_with(
                     value.name.as_deref().expect("clap requires NAME or --all"),
@@ -10433,14 +10355,6 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     value.abandon_candidate,
                 )?
             };
-            if !value.dry_run {
-                match value.name.as_deref() {
-                    Some(name) if !value.all => {
-                        manager.bring_coordinator_tab_forward(name, tab_socket);
-                    }
-                    _ => manager.bring_every_coordinator_tab_forward(tab_socket),
-                }
-            }
             add_capabilities(&mut result);
             if let Some(agents) = result.get_mut("agents") {
                 add_capabilities(agents);
@@ -10451,7 +10365,30 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 } else {
                     0
                 };
-            write_json(&result).map_err(Failure::Output)?;
+            // The report prints before the tabs move, through the
+            // helper restart and replace share (#3437 review). A
+            // real revive, named or `--all`, has already consumed
+            // the custody its report names by the time it returns.
+            // A named revive moves the lane its result names, not
+            // necessarily the word that was typed for it.
+            let alias = manager.alias_use();
+            let tab_move = if value.dry_run {
+                None
+            } else {
+                Some(match value.name.as_deref() {
+                    Some(name) if !value.all => {
+                        deferred_tab_move_for(&result, name, alias.as_ref())
+                    }
+                    _ => DeferredTabMove::EveryCoordinator,
+                })
+            };
+            print_json_before_tab_move(
+                &result,
+                tab_move,
+                write_json,
+                |tab_move: DeferredTabMove| move_deferred_tabs(&manager, tab_socket, tab_move),
+            )
+            .map_err(Failure::Output)?;
             return Ok(code);
         }
         Commands::Restart(value) => {
@@ -10509,7 +10446,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         value.refresh_profile,
                         value.discard_queued_input,
                     )?;
-                    manager.bring_coordinator_tab_forward(name, tab_socket);
+                    // The custody is spent, so the tab waits for the
+                    // shared tail to finish and print this report.
+                    // The result names the lane, through the alias
+                    // the command came through when it still carries
+                    // the typed name, since the tail rewrites aliases
+                    // only later.
+                    let alias = manager.alias_use();
+                    deferred_tab_move = Some(deferred_tab_move_for(&result, name, alias.as_ref()));
                     result
                 }
             }
@@ -10584,6 +10528,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     crate::subagents::RenameBindings::Refuse
                 },
                 brief_inspected: value.brief_inspected,
+                abandon_candidate: value.abandon_candidate,
                 keep_checkout: value.keep_checkout,
                 task: value.task.clone(),
                 bases: value.base.clone(),
@@ -10604,7 +10549,15 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 manager.replace_plan(&value.name, &options)?
             } else {
                 let result = manager.replace(&value.name, &options)?;
-                manager.bring_coordinator_tab_forward(&value.name, tab_socket);
+                // As restart: the report names custody the replace
+                // already spent, so its tab waits for the shared
+                // tail. It's the effective lane's tab, since a
+                // replace with `--name` renamed it without keeping
+                // an alias, and the typed name no longer finds a
+                // record at all.
+                let alias = manager.alias_use();
+                deferred_tab_move =
+                    Some(deferred_tab_move_for(&result, &value.name, alias.as_ref()));
                 result
             }
         }
@@ -11486,7 +11439,16 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
     } else {
         with_schema(result, "agentctl-status/v1", status_json)
     };
-    write_json(&result).map_err(Failure::Output)?;
+    // The alias and capabilities are on now, so restart and replace
+    // keep their whole reports and still get them out before any
+    // Herdr call. Every other command deferred nothing.
+    print_json_before_tab_move(
+        &result,
+        deferred_tab_move,
+        write_json,
+        |tab_move: DeferredTabMove| move_deferred_tabs(&manager, tab_socket, tab_move),
+    )
+    .map_err(Failure::Output)?;
     if let Some((_, line)) = &send_waiting {
         eprintln!("agentctl send: {line}");
     }
@@ -11785,6 +11747,778 @@ fn value_run_agent_prompt(value: &Recovery) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("run-agent-prompt"))
 }
 
+/// The short `team act` report for a terminal action: what the
+/// caller who queued it actually reads, as opposed to the ledger
+/// and the request receipt a later inspection finds. The
+/// unrestored custody a revive finished rides here as well as in
+/// both of those (#3437), an `unknown` revive included, since the
+/// driver saved the plan's set before the effect ran; a queue that
+/// went back whole adds no field.
+fn team_act_terminal_report(
+    registry: &Path,
+    incident: &str,
+    request_id: &str,
+    action_name: &str,
+    action: &crate::team_driver::ActionRecord,
+    code: i32,
+    designation_problem: bool,
+) -> Value {
+    let mut report = json!({
+        "schema": "agentctl-team-act/v1",
+        "registry": registry,
+        "incident": incident,
+        "request_id": request_id,
+        "action_name": action_name,
+        "status": action.status,
+        "detail": action.detail,
+        "verify_ok": action.verify_ok,
+        "explicit_yes": action.explicit_yes,
+        "dry_run": action.dry_run,
+        "requester": action.requester,
+        "exit_code": code,
+    });
+    add_custody_fields(&mut report, action);
+    if designation_problem {
+        report["designation_problem"] =
+            json!("coordinator designation unreadable or disagrees with restore.json");
+    }
+    report
+}
+
+/// The unrestored custody an action already names, for whichever
+/// `team act` report carries it (#3437 review). The fields stand
+/// or fall on their own: damage that kept a copy from being read
+/// can leave a warning with no ids beside it, and folding the
+/// warnings under the ids read that report as a clean queue. A
+/// queue that went back whole still adds neither field, so an
+/// ordinary report keeps its shape.
+fn add_custody_fields(report: &mut Value, action: &crate::team_driver::ActionRecord) {
+    if !action.orphan_custody_unrestored.is_empty() {
+        report["orphan_custody_unrestored"] = json!(action.orphan_custody_unrestored);
+    }
+    if !action.retired_switch_journals.is_empty() {
+        report["retired_switch_journals"] = json!(action.retired_switch_journals);
+    }
+    if !action.warnings.is_empty() {
+        report["warnings"] = json!(action.warnings);
+    }
+}
+
+/// The short `team act` report for an action that hasn't finished:
+/// a caller whose wait ran out, and `--enqueue-only` alike (#3437
+/// review). The poll used to keep only the status string from the
+/// entry it had just read, so a short `--wait-seconds` or a driver
+/// that died mid-drain answered "still pending" with no custody in
+/// it, even though the driver had saved the set before the revive
+/// and again after it. The status is the action's actual one, so a
+/// running repeat doesn't call itself queued either; exit 75 either
+/// way, since recovery is still pending.
+fn team_act_pending_report(
+    registry: &Path,
+    incident: &str,
+    request_id: &str,
+    action_name: &str,
+    action: Option<&crate::team_driver::ActionRecord>,
+    detail: &str,
+    designation_problem: bool,
+) -> Value {
+    let mut report = json!({
+        "schema": "agentctl-team-act/v1",
+        "registry": registry,
+        "incident": incident,
+        "request_id": request_id,
+        "action_name": action_name,
+        "status": action.map(|action| action.status.as_str()).unwrap_or("queued"),
+        "detail": detail,
+        "exit_code": 75,
+    });
+    if let Some(action) = action {
+        add_custody_fields(&mut report, action);
+    }
+    if designation_problem {
+        report["designation_problem"] =
+            json!("coordinator designation unreadable or disagrees with restore.json");
+    }
+    report
+}
+
+/// What a `team act` caller does with an action that hasn't
+/// finished: carry on, or stop and report why it stopped.
+enum TeamActPending<'a> {
+    /// Kick the driver and poll, or keep polling.
+    Continue,
+    /// Answer pending now, with this closed detail.
+    Report(&'a str),
+}
+
+/// One `team act` snapshot's decision: a report to print with its
+/// exit, or the action to carry into the kick and the poll.
+#[derive(Debug, PartialEq)]
+enum TeamActDecision {
+    /// Print this report and exit with this code.
+    Return(Value, i32),
+    /// Nothing terminal yet; this is the latest the caller has seen.
+    Continue(Option<Box<crate::team_driver::ActionRecord>>),
+}
+
+/// Decide what one `team act` snapshot means (#3437 review). The
+/// reports had their tests while this wiring didn't, so deleting the
+/// terminal branch after enqueue — or handing the pending report
+/// nothing instead of the latest action — would have left the suite
+/// green with `--enqueue-only` calling a terminal repeat queued
+/// again. One pure decision for the snapshot after enqueue, each
+/// poll and the wait that ran out is what keeps those three from
+/// drifting apart: a terminal action always answers its recorded
+/// receipt and its own exit, whatever the caller was about to do, so
+/// no path kicks a driver for work that's already finished, and a
+/// pending one either carries the whole action onward or reports it.
+/// Status alone says which is which, through the driver's own
+/// `terminal_exit`. The presence of a code used to decide, which
+/// left a codeless `done` pending at 75 and let a queued entry
+/// carrying a stale code answer as finished work nobody had run;
+/// the exit is recomputed from the status either way, so this
+/// doesn't depend on a snapshot having normalised the entry first.
+fn team_act_decision(
+    registry: &Path,
+    incident: &str,
+    request_id: &str,
+    action_name: &str,
+    found: Option<crate::team_driver::ActionRecord>,
+    pending: TeamActPending<'_>,
+    designation_problem: bool,
+) -> TeamActDecision {
+    if let Some((action, code)) = found
+        .as_ref()
+        .and_then(|action| crate::team_driver::terminal_exit(action).map(|code| (action, code)))
+    {
+        return TeamActDecision::Return(
+            team_act_terminal_report(
+                registry,
+                incident,
+                request_id,
+                action_name,
+                action,
+                code,
+                designation_problem,
+            ),
+            code,
+        );
+    }
+    match pending {
+        TeamActPending::Continue => TeamActDecision::Continue(found.map(Box::new)),
+        TeamActPending::Report(detail) => TeamActDecision::Return(
+            team_act_pending_report(
+                registry,
+                incident,
+                request_id,
+                action_name,
+                found.as_ref(),
+                detail,
+                designation_problem,
+            ),
+            75,
+        ),
+    }
+}
+
+/// One `team act` call, as [`run_team_act`] needs it. The command
+/// around it keeps driver preparation, the request-id and
+/// namespace checks and the requester proof, since those want the
+/// client and the host; everything that touches the ledger lives
+/// in the flow.
+struct TeamActCall<'a> {
+    /// Registry the driver drives.
+    registry: &'a Path,
+    /// The driver's prepared state directory.
+    directory: &'a Path,
+    /// Incident the caller bound the request to.
+    incident: &'a str,
+    /// Caller-chosen idempotence key.
+    request_id: &'a str,
+    /// The typed action.
+    typed: &'a crate::team_driver::TeamAction,
+    /// Validate and record only.
+    dry_run: bool,
+    /// Record the request without kicking or running the driver.
+    enqueue_only: bool,
+    /// Poll bound after the kick; 0 still checks once.
+    wait_seconds: u64,
+    /// Whether reports carry the designation problem.
+    designation_problem: bool,
+}
+
+/// The `team act` refusal report and its exit, for every closed
+/// detail the arm and the flow refuse with.
+fn team_act_refusal(call: &TeamActCall<'_>, detail: &str) -> (Value, i32) {
+    let mut report = json!({
+        "schema": "agentctl-team-act/v1",
+        "registry": call.registry,
+        "incident": call.incident,
+        "request_id": call.request_id,
+        "action_name": call.typed.name(),
+        "status": "refused",
+        "detail": detail,
+        "exit_code": 1,
+    });
+    if call.designation_problem {
+        report["designation_problem"] =
+            json!("coordinator designation unreadable or disagrees with restore.json");
+    }
+    (report, 1)
+}
+
+/// The driver record when one can be read, beside whether a record
+/// stood there unreadable. A missing state file isn't unreadable:
+/// nothing has run yet, and the caller derives the record from the
+/// epoch. A damaged one doesn't abort the command either, because
+/// the request file and its receipt can still answer, and nothing
+/// here overwrites it — the CLI only ever enqueues a request file,
+/// and the driver refuses such state rather than replacing it.
+fn load_team_act_state(call: &TeamActCall<'_>) -> (Option<crate::team_driver::DriverRecord>, bool) {
+    // Targeted at this poll key: the record still validates whole,
+    // but only this request's entries merge their bound files.
+    match crate::team_driver::load_record_targeted(
+        call.directory,
+        call.registry,
+        call.incident,
+        call.request_id,
+    ) {
+        Ok(record) => (record, false),
+        Err(_) => (None, true),
+    }
+}
+
+/// Fold one poll into what the caller already proved. Custody
+/// unions across polls rather than the newest reading replacing
+/// the whole record, which lost prompts whenever a rewritten state
+/// or the request file alone held only part of the set. The
+/// union is the driver's own merge rather than a second rule here,
+/// because an id an abandonment retracted mustn't reappear from a
+/// stale copy a later poll reads, and damage a reading couldn't
+/// get past has to survive even when no ids remain beside it; the
+/// warnings come back rebuilt for the set that actually stands.
+/// A dry-run retirement is the one part no union may keep past its
+/// answer (#3437 loser retirement): each reading carries the
+/// driver's word on whether a real outcome answered for the lane,
+/// so a poll that saw the plan early loses it the moment a later
+/// poll carries that outcome, even where the outcome retired
+/// nothing and no row identity could have cleared the plan. The
+/// word only moves one way, which is what keeps a stale copy a
+/// later poll reads from handing the plan back.
+/// The union never crosses identities: a standing set under
+/// another incident, request id or hash doesn't belong to this
+/// request, however the snapshot was asked. Otherwise the newest
+/// fields win when state itself answered for this request, a
+/// requeue included. A ledger-only non-terminal answer — state
+/// missing, unreadable, or holding no entry for this hash —
+/// doesn't demote what a previous poll proved, though a running
+/// marker still promotes a queued action, and a receipt is
+/// terminal authority even standing on its own.
+fn absorb_team_act_poll(
+    latest: Option<crate::team_driver::ActionRecord>,
+    mut found: crate::team_driver::ActionRecord,
+    state_answered: bool,
+) -> crate::team_driver::ActionRecord {
+    // One reading's custody, taken out so the merge can replay it
+    // onto a bare action in the order the polls proved it.
+    fn take_custody(
+        action: &mut crate::team_driver::ActionRecord,
+    ) -> (
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<crate::subagents::RetiredJournal>,
+        bool,
+    ) {
+        (
+            std::mem::take(&mut action.orphan_custody_unrestored),
+            std::mem::take(&mut action.orphan_custody_damage),
+            std::mem::take(&mut action.orphan_custody_retracted),
+            std::mem::take(&mut action.retired_switch_journals),
+            // With the rows, not with the fields a winner supplies:
+            // state answering for the newest reading mustn't drop
+            // an outcome an earlier poll already proved.
+            std::mem::take(&mut action.retirement_outcome_known),
+        )
+    }
+    let found_custody = take_custody(&mut found);
+    let Some(mut previous) = latest.filter(|previous| {
+        previous.incident == found.incident
+            && previous.request_id == found.request_id
+            && previous.action_sha256 == found.action_sha256
+    }) else {
+        // Nothing earlier belongs to this request, but this reading
+        // still goes through the merge: a copy can quote an id its
+        // own record retracted, and its warnings may predate the
+        // damage standing beside them.
+        crate::team_driver::fold_retired_into_action(&mut found, &found_custody.3, found_custody.4);
+        crate::team_driver::merge_custody_into_action(
+            &mut found,
+            &found_custody.0,
+            &found_custody.1,
+            &found_custody.2,
+        );
+        return found;
+    };
+    let previous_custody = take_custody(&mut previous);
+    let mut action = if state_answered || crate::team_driver::terminal_exit(&found).is_some() {
+        found
+    } else {
+        if previous.status == "queued" && found.status == "running" {
+            previous.status = "running".to_owned();
+        }
+        previous
+    };
+    // Chronological order either way: what earlier polls proved
+    // first, then whatever this one added. Replaying both readings
+    // onto the bare fields is what keeps that order when the
+    // newest record supplied the other fields, and a retraction in
+    // either reading still takes its id out of the union.
+    for (ids, damage, retracted, retired, outcome_known) in [previous_custody, found_custody] {
+        crate::team_driver::fold_retired_into_action(&mut action, &retired, outcome_known);
+        crate::team_driver::merge_custody_into_action(&mut action, &ids, &damage, &retracted);
+    }
+    action
+}
+
+/// Put back the request fields a bound-file reading proved.
+/// Status and custody still come from the newest reading, but the
+/// epoch, action, dry-run flag, requester and request time don't
+/// revert to damaged state just because the file became unreadable
+/// between polls (#3437 review). The exit is derived from those
+/// fields, so it comes back with them.
+fn keep_canonical_fields(
+    action: &mut crate::team_driver::ActionRecord,
+    canonical: &crate::team_driver::ActionRecord,
+) {
+    if action.incident != canonical.incident
+        || action.request_id != canonical.request_id
+        || action.action_sha256 != canonical.action_sha256
+    {
+        return;
+    }
+    action.epoch = canonical.epoch.clone();
+    action.action = canonical.action.clone();
+    action.dry_run = canonical.dry_run;
+    action.requester = canonical.requester.clone();
+    action.requested_at = canonical.requested_at;
+    action.exit_code = crate::team_driver::terminal_exit(action);
+}
+
+/// One ledger reading for [`run_team_act`]: the snapshot under the
+/// enqueued hash, whether state itself held an entry for that exact
+/// request, and whether state stood unreadable. State is loaded
+/// fresh every time, since a driver may have moved the action on
+/// since the last look, and an unreadable file simply leaves the
+/// request file and its receipt to answer.
+fn snapshot_team_act(
+    call: &TeamActCall<'_>,
+    action_sha256: &str,
+) -> (Option<crate::team_driver::ActionRecord>, bool, bool, bool) {
+    let (loaded, unreadable) = load_team_act_state(call);
+    let state_answered = loaded.as_ref().is_some_and(|record| {
+        record.actions.iter().any(|action| {
+            action.incident == call.incident
+                && action.request_id == call.request_id
+                && action.action_sha256 == action_sha256
+        })
+    });
+    let (found, bound) = crate::team_driver::action_snapshot_bound(
+        call.directory,
+        loaded.as_ref(),
+        call.incident,
+        call.request_id,
+        action_sha256,
+    );
+    (found, state_answered, unreadable, bound)
+}
+
+/// The whole `team act` ledger flow, from the first load through
+/// the wait that ran out (#3437 review). It lived inline in the arm,
+/// where no test could reach the wiring, and the wiring was where
+/// the losses were: missing state kicked a driver before anyone
+/// read a standing terminal receipt, a corrupt state aborted with
+/// no JSON at all, and each poll replaced the last one's custody.
+/// Every exit here is a report and its code, so no path can answer
+/// without JSON. The epoch arrives as a closure because reading
+/// the user-manager identity isn't free and a readable state
+/// doesn't need it; the kick closure takes the time a re-kick has
+/// left, or nothing for the first kick the wait doesn't cover, and
+/// answers whether the kick failed. The flow kicks first only after
+/// enqueue and a snapshot have proved there's work worth kicking
+/// for, then kicks again on a bounded cadence while a waiting poll
+/// still reads pending and no driver holds the lock. The clock and
+/// sleep arrive as closures too, so tests drive that cadence
+/// without waiting for it.
+fn run_team_act(
+    call: &TeamActCall<'_>,
+    requester: crate::team_driver::RequesterRecord,
+    now: f64,
+    epoch: &mut dyn FnMut() -> Option<crate::restore::RestoreEpoch>,
+    kick: &mut dyn FnMut(Option<Duration>) -> bool,
+    clock: &mut dyn FnMut() -> Duration,
+    sleep: &mut dyn FnMut(Duration),
+) -> (Value, i32) {
+    // A readable state wins, since its epoch can predate the host's
+    // after a user-manager restart and requests bind to it. Missing
+    // or unreadable state derives the same deterministic record the
+    // enqueue-only path always built, rather than kicking a driver
+    // into existence just to create one: the incident hashes only
+    // the canonical registry and the boot, so a terminal receipt
+    // standing beside no state is readable before any kick. When
+    // the manager has changed since that receipt, the hash differs
+    // and enqueue refuses the conflict, exactly where a kicked
+    // driver under the new epoch used to land.
+    let (loaded, _) = load_team_act_state(call);
+    let current = match loaded {
+        Some(current) => current,
+        None => {
+            let Some(epoch) = epoch() else {
+                return team_act_refusal(call, "driver state unavailable");
+            };
+            crate::team_driver::DriverRecord::new(call.registry, &epoch, 0.0)
+        }
+    };
+    if current.incident != call.incident {
+        // A repeat can still read a terminal receipt back (#3437
+        // review). The caller can't rebuild the old hash, since the
+        // old epoch left with the incident, so the driver finds the
+        // request by the fields the repeat knows and answers only
+        // when it's finished. Pending stale work refuses as before,
+        // and nothing here enqueues or kicks.
+        match crate::team_driver::terminal_action_by_request(
+            call.directory,
+            Some(&current),
+            call.incident,
+            call.request_id,
+            call.typed,
+            call.dry_run,
+            &requester,
+        ) {
+            crate::team_driver::StaleActionReplay::Terminal(found) => {
+                let TeamActDecision::Return(report, code) = team_act_decision(
+                    call.registry,
+                    call.incident,
+                    call.request_id,
+                    call.typed.name(),
+                    Some(*found),
+                    TeamActPending::Report("stale incident"),
+                    call.designation_problem,
+                ) else {
+                    unreachable!("a terminal snapshot always answers")
+                };
+                return (report, code);
+            }
+            crate::team_driver::StaleActionReplay::UnreadableCanonical(path) => {
+                // Pending, not refused and never the older receipt
+                // (#3437 review): nobody can prove whether the
+                // request that file stands for finished, so the
+                // report names the file an operator has to repair.
+                let detail = format!(
+                    "stale incident; canonical request file {} is unreadable, so no older receipt can answer for it",
+                    path.display()
+                );
+                return (
+                    team_act_pending_report(
+                        call.registry,
+                        call.incident,
+                        call.request_id,
+                        call.typed.name(),
+                        None,
+                        &detail,
+                        call.designation_problem,
+                    ),
+                    75,
+                );
+            }
+            crate::team_driver::StaleActionReplay::Nothing => {}
+        }
+        return team_act_refusal(call, "stale incident");
+    }
+    let request = match crate::team_driver::new_action_request(
+        call.incident,
+        current.epoch.clone(),
+        call.request_id,
+        call.typed,
+        call.dry_run,
+        requester,
+        now,
+    ) {
+        Ok(request) => request,
+        Err(_) => return team_act_refusal(call, "invalid action"),
+    };
+    // Enqueue first, because enqueue is what proves the standing
+    // file is this request or a conflict; only then snapshot under
+    // the hash it proved.
+    if crate::team_driver::enqueue_action(call.directory, &request).is_err() {
+        return team_act_refusal(call, "request refused or hash conflict");
+    }
+    let (found, state_answered, mut state_unreadable, bound) =
+        snapshot_team_act(call, &request.action_sha256);
+    let mut canonical = bound.then(|| found.clone()).flatten();
+    let found = found.map(|found| absorb_team_act_poll(None, found, state_answered));
+    let mut latest = match team_act_decision(
+        call.registry,
+        call.incident,
+        call.request_id,
+        call.typed.name(),
+        found,
+        if call.enqueue_only {
+            TeamActPending::Report(if state_unreadable {
+                "driver state unreadable; enqueued without kick"
+            } else {
+                "enqueued without kick"
+            })
+        } else {
+            TeamActPending::Continue
+        },
+        call.designation_problem,
+    ) {
+        TeamActDecision::Return(report, code) => return (report, code),
+        TeamActDecision::Continue(found) => found.map(|found| *found),
+    };
+    // The first kick stands outside the wait, as the help says:
+    // `--wait-seconds` is how long the caller polls after kicking.
+    let mut kick_failed = kick(None);
+    let started = clock();
+    let deadline = started + Duration::from_secs(call.wait_seconds);
+    let mut last_kick = started;
+    let mut kick_interval = Duration::from_secs(2);
+    // The whole action, not a status string: a wait that runs out
+    // mid-drain still owes the caller the custody the driver has
+    // already saved. Polling continues to the deadline through an
+    // unreadable state or a failed kick alike, because a receipt or
+    // a repair can still appear, and each reading merges into what
+    // earlier polls proved before the decision sees it — a terminal
+    // poll holding only part of the set mustn't print the smaller
+    // one. A reading that finds nothing preserves the latest.
+    //
+    // A pending poll also kicks again when no driver holds the lock
+    // (#3437 review). One kick can't cover a request that lands
+    // during a driver's final reconcile: `systemctl start` against
+    // an active unit does nothing, the foreground path only reports
+    // the running driver, and a healthy driver can then exit with
+    // no wake armed and nobody scheduled to sweep the request. The
+    // waiting caller is the one participant who knows work is still
+    // pending, so it asks again. Attempts start two seconds apart
+    // and back off after consecutive failures, so a broken kick or
+    // a starting unit doesn't spin hot over a default wait, while a
+    // held lock means a driver is already on it and no kick is spent
+    // at all. A wait of two seconds or less never gets a second kick,
+    // and enqueue-only schedules nothing.
+    //
+    // A re-kick carries the time the wait has left (#3437 review),
+    // because the foreground path runs the driver in this very
+    // call: unbounded, it could sit in a resident wait for hours
+    // past a deadline the caller named. The driver starts nothing
+    // new past that deadline and its manager probes take only what
+    // remains, so the loop comes back by the deadline plus at most
+    // the one unit already in flight — a restore, a queued revive
+    // with its verify-after, one ledger fold — and one last poll.
+    loop {
+        let (found, state_answered, unreadable, bound) =
+            snapshot_team_act(call, &request.action_sha256);
+        state_unreadable = unreadable;
+        if bound && found.is_some() {
+            canonical = found.clone();
+        }
+        if let Some(found) = found {
+            let mut merged = absorb_team_act_poll(latest.take(), found, state_answered);
+            if let Some(canonical) = &canonical {
+                keep_canonical_fields(&mut merged, canonical);
+            }
+            match team_act_decision(
+                call.registry,
+                call.incident,
+                call.request_id,
+                call.typed.name(),
+                Some(merged),
+                TeamActPending::Continue,
+                call.designation_problem,
+            ) {
+                TeamActDecision::Return(report, code) => return (report, code),
+                TeamActDecision::Continue(action) => latest = action.map(|action| *action),
+            }
+        }
+        let now = clock();
+        if now >= deadline {
+            break;
+        }
+        if now.saturating_sub(last_kick) >= kick_interval
+            && crate::team_driver::try_acquire_lock(call.directory)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            // The probe's lock drops with the check itself, before
+            // the kick asks a driver to take it for real. The
+            // remaining time is read after the probe, and none left
+            // means no kick starts at all.
+            let remaining = deadline.saturating_sub(clock());
+            if remaining.is_zero() {
+                break;
+            }
+            kick_failed = kick(Some(remaining));
+            kick_interval = if kick_failed {
+                (kick_interval * 2).min(Duration::from_secs(30))
+            } else {
+                Duration::from_secs(2)
+            };
+            last_kick = clock();
+            continue;
+        }
+        sleep(Duration::from_millis(250).min(deadline - now));
+    }
+    // The flag is the most recent load's, so a repaired state
+    // doesn't leave a stale complaint; unreadable outranks a failed
+    // kick, since it's why the driver couldn't answer.
+    let TeamActDecision::Return(report, code) = team_act_decision(
+        call.registry,
+        call.incident,
+        call.request_id,
+        call.typed.name(),
+        latest,
+        TeamActPending::Report(if state_unreadable {
+            "driver state unreadable; request remains pending"
+        } else if kick_failed {
+            "driver kick failed; request remains pending"
+        } else {
+            "still pending"
+        }),
+        call.designation_problem,
+    ) else {
+        unreachable!("a pending report always answers")
+    };
+    (report, code)
+}
+
+/// The whole `team act` command short of printing, so a test can
+/// drive the wiring the ledger flow alone can't prove (#3437
+/// review). Driver preparation is a result held for the kick rather
+/// than a gate in front of the ledger: it loads `restore.json`,
+/// `watch.json` and the escalation routes — each through the
+/// nonblocking regular-file reader, since holding an error back
+/// does nothing while a plain read of a pipe waits for a writer —
+/// and none of those should
+/// stop an `--enqueue-only` request from being recorded or a
+/// terminal receipt from replaying, since neither one runs a
+/// driver. The driver directory therefore comes from the flags
+/// themselves — the prepared options only ever cloned them — and
+/// only the designation problem needs preparation to have
+/// succeeded, because a configuration that wouldn't load can't say
+/// the designation disagrees with it. An invalid request id and a
+/// descendant PID namespace still refuse before anything enqueues,
+/// since neither names a request the ledger should accept, and the
+/// ledger directory itself stays fatal: without it there's nowhere
+/// for a request to go.
+fn run_team_act_command(
+    registry: &Path,
+    herdr_bin: &Path,
+    act: &TeamAct,
+    host: &dyn crate::restore::Host,
+) -> Result<(Value, i32), Failure> {
+    let prepared = team_driver_prep(registry, herdr_bin, &act.driver);
+    let directory =
+        crate::team_driver::prepare_driver_dir(registry, act.driver.state_dir.as_deref())?;
+    let typed = to_team_action(&act.action);
+    let call = TeamActCall {
+        registry,
+        directory: &directory,
+        incident: &act.incident,
+        request_id: &act.request_id,
+        typed: &typed,
+        dry_run: act.dry_run,
+        enqueue_only: act.enqueue_only,
+        wait_seconds: act.wait_seconds,
+        designation_problem: match &prepared {
+            Ok((_, _, _, problem)) => problem.is_some(),
+            Err(_) => false,
+        },
+    };
+    if !crate::team_driver::valid_request_id(&act.request_id) {
+        return Ok(team_act_refusal(&call, "invalid request id"));
+    }
+    if crate::team_driver::require_host_namespace(host).is_err() {
+        return Ok(team_act_refusal(&call, "host namespace required"));
+    }
+    // The requester is proved best-effort, for the same reason
+    // preparation doesn't gate the ledger: a manager that won't
+    // open degrades to the claimed fallback instead of losing the
+    // request. A failed preparation still gets a client of its
+    // own, since ancestry has nothing to do with the configuration
+    // that wouldn't load, and a repeat after the repair shouldn't
+    // meet a hash conflict over a requester only the broken
+    // configuration had demoted. Only an ancestry-proved registered
+    // caller is "proved"; every fallback label (a tty human
+    // included) is claimed.
+    let proved = {
+        let fallback_client;
+        let client = match &prepared {
+            Ok((client, _, _, _)) => Some(client),
+            Err(_) => {
+                fallback_client =
+                    HerdrClient::with_executable("direct", &resolve_herdr_bin(registry, herdr_bin))
+                        .ok();
+                fallback_client.as_ref()
+            }
+        };
+        client
+            .and_then(|client| ManagedAgents::new(client, registry).ok())
+            .and_then(|manager| manager.proved_caller().ok())
+    };
+    let (sender, proof) = match proved {
+        Some(name) => (crate::sender_header::Sender::Agent(name), "proved"),
+        None => (crate::sender_header::resolve_current(None, None), "claimed"),
+    };
+    let requester = crate::team_driver::RequesterRecord {
+        kind: match &sender {
+            crate::sender_header::Sender::Agent(_) => "agent".to_owned(),
+            crate::sender_header::Sender::Other(_) => "other".to_owned(),
+        },
+        label: sender.label().to_owned(),
+        proof: proof.to_owned(),
+    };
+    // The ledger flow owns ordering from here: it never kicks
+    // before enqueue and a snapshot have read what already stands,
+    // whatever state looks like. The kick is where preparation
+    // becomes necessary, so its error surfaces there — said on
+    // standard error, with the request left pending in the JSON
+    // the caller still gets.
+    let now = crate::restore::Host::now(host);
+    let mut epoch = || crate::restore::Host::epoch(host).ok();
+    let mut preparation_reported = false;
+    let mut kick = |remaining: Option<Duration>| -> bool {
+        match &prepared {
+            Ok((client, inputs, options, _)) => {
+                // What crosses between the wait and the driver is
+                // the time left, as a deadline on the same monotonic
+                // clock the wait counts (#3437 review). Adding it to
+                // the host's wall time, as this used to, let a
+                // backward clock jump during one action hand the
+                // foreground driver that time over again.
+                let mut bounded = options.clone();
+                bounded.run_deadline = remaining.map(crate::team_driver::RunDeadline::after);
+                crate::team_driver::kick(client, registry, host, inputs, &bounded).is_err()
+            }
+            Err(error) => {
+                // A waiting caller kicks again on a cadence, and the
+                // same broken configuration shouldn't print each time.
+                if !preparation_reported {
+                    preparation_reported = true;
+                    eprintln!("agentctl team act: {}", failure_message(error));
+                }
+                true
+            }
+        }
+    };
+    let started = std::time::Instant::now();
+    let mut clock = move || started.elapsed();
+    let mut sleep = |duration: Duration| std::thread::sleep(duration);
+    Ok(run_team_act(
+        &call, requester, now, &mut epoch, &mut kick, &mut clock, &mut sleep,
+    ))
+}
+
 fn team_driver_prep(
     registry: &Path,
     herdr_global: &Path,
@@ -11841,6 +12575,7 @@ fn team_driver_prep(
         lead: config.coordinator.clone(),
         hostname: crate::subagents::local_hostname().unwrap_or_else(|| "unknown".to_owned()),
         wake_argv,
+        run_deadline: None,
     };
     let inputs = crate::team_driver::ProductionInputs {
         config,
@@ -15053,6 +15788,68 @@ mod tests {
         ] {
             assert_eq!(Cli::try_parse_from(arguments).err().unwrap().exit_code(), 2);
         }
+        // The whole mode matrix (#3437 review), rather than the two
+        // pairs that were missing. `--archived --fresh` and
+        // `--fresh --refresh-profile` weren't conflicts, so the
+        // dispatch's order ran the first mode it judged and dropped
+        // the requested one silently; every other pair already
+        // refused, and a fifth mode added to this list has to
+        // bring its conflicts with it. `--dry-run` and `--all` ride
+        // along, since they're the combinations a mode still has to
+        // answer for: the archived and pending-revive modes keep
+        // their dry runs, a fresh mark and a profile rewrite aren't
+        // plans at all, and no mode belongs to a sweep.
+        let modes = [
+            "--fresh",
+            "--archived",
+            "--abandon-candidate",
+            "--refresh-profile",
+        ];
+        for mode in modes {
+            assert!(
+                Cli::try_parse_from([
+                    "agentctl",
+                    "revive",
+                    "worker",
+                    mode,
+                    "--expected-token",
+                    "generation",
+                ])
+                .is_ok(),
+                "{mode} alone didn't parse"
+            );
+            for pair in [["--all", mode], [mode, "--all"]] {
+                let error = Cli::try_parse_from(["agentctl", "revive", pair[0], pair[1]])
+                    .err()
+                    .unwrap_or_else(|| panic!("{pair:?} parsed"));
+                assert_eq!(error.exit_code(), 2, "{pair:?}: {error}");
+            }
+        }
+        for (index, first) in modes.iter().enumerate() {
+            for second in &modes[index + 1..] {
+                for pair in [[*first, *second], [*second, *first]] {
+                    let error =
+                        Cli::try_parse_from(["agentctl", "revive", "worker", pair[0], pair[1]])
+                            .err()
+                            .unwrap_or_else(|| panic!("{pair:?} parsed"));
+                    assert_eq!(error.exit_code(), 2, "{pair:?}: {error}");
+                }
+            }
+        }
+        for mode in ["--archived", "--abandon-candidate"] {
+            assert!(
+                Cli::try_parse_from(["agentctl", "revive", "worker", mode, "--dry-run"]).is_ok(),
+                "{mode} --dry-run didn't parse"
+            );
+        }
+        for mode in ["--fresh", "--refresh-profile"] {
+            for pair in [[mode, "--dry-run"], ["--dry-run", mode]] {
+                let error = Cli::try_parse_from(["agentctl", "revive", "worker", pair[0], pair[1]])
+                    .err()
+                    .unwrap_or_else(|| panic!("{pair:?} parsed"));
+                assert_eq!(error.exit_code(), 2, "{pair:?}: {error}");
+            }
+        }
         let parsed = Cli::try_parse_from([
             "agentctl",
             "revive",
@@ -15297,6 +16094,3081 @@ mod tests {
         ] {
             assert!(kill_help.contains(option), "{option} missing from help");
         }
+    }
+
+    #[test]
+    fn the_short_team_act_report_names_unrestored_custody() {
+        // #3437 review. The ledger and the request receipt had their
+        // tests, but this short report is what the caller who queued
+        // the revive actually reads, and nothing pinned the fields
+        // it would otherwise drop — an unknown revive included,
+        // where the driver saved the plan's set before the effect.
+        let action = |status: &str, detail: &str, unrestored: Value| {
+            // The warnings follow the ids in this fixture, as the
+            // driver's merge leaves them; damage standing alone
+            // gets its own case below.
+            let warnings = if unrestored.as_array().is_some_and(|ids| !ids.is_empty()) {
+                json!(["queue custody settled first, except old-1"])
+            } else {
+                json!([])
+            };
+            serde_json::from_value::<crate::team_driver::ActionRecord>(json!({
+                "request_id": "shepherd-1",
+                "incident": "0123abcd4567",
+                "epoch": {"boot_id": "boot-a"},
+                "action": {"action": "revive", "agent": "lane"},
+                "action_sha256": "0".repeat(64),
+                "dry_run": false,
+                "requester": {"kind": "agent", "label": "test", "proof": "claimed"},
+                "status": status,
+                "requested_at": 100.0,
+                "detail": detail,
+                "verify_ok": true,
+                "explicit_yes": false,
+                "orphan_custody_unrestored": unrestored,
+                "warnings": warnings,
+            }))
+            .unwrap()
+        };
+        for (status, detail, code) in [
+            ("unknown", "revive outcome unknown", 1),
+            ("done", "revive completed", 0),
+        ] {
+            let report = team_act_terminal_report(
+                Path::new("/home/owner/project/.agentctl"),
+                "0123abcd4567",
+                "shepherd-1",
+                "revive",
+                &action(status, detail, json!(["old-1"])),
+                code,
+                false,
+            );
+            assert_eq!(report["schema"], "agentctl-team-act/v1", "{report}");
+            assert_eq!(report["status"], status, "{report}");
+            assert_eq!(report["detail"], detail, "{report}");
+            assert_eq!(report["action_name"], "revive", "{report}");
+            assert_eq!(report["request_id"], "shepherd-1", "{report}");
+            assert_eq!(report["incident"], "0123abcd4567", "{report}");
+            assert_eq!(report["exit_code"], code, "{report}");
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1"]),
+                "{report}"
+            );
+            assert!(
+                report["warnings"].to_string().contains("except old-1"),
+                "{report}"
+            );
+            assert!(report.get("designation_problem").is_none(), "{report}");
+        }
+        // A queue that went back whole adds no field, and the
+        // designation problem still rides beside the report.
+        let report = team_act_terminal_report(
+            Path::new("/home/owner/project/.agentctl"),
+            "0123abcd4567",
+            "shepherd-1",
+            "revive",
+            &action("done", "revive completed", json!([])),
+            0,
+            true,
+        );
+        assert!(
+            report.get("orphan_custody_unrestored").is_none(),
+            "{report}"
+        );
+        assert!(report.get("warnings").is_none(), "{report}");
+        assert!(
+            report["designation_problem"]
+                .as_str()
+                .unwrap()
+                .contains("designation unreadable"),
+            "{report}"
+        );
+
+        // The pending report owes the caller the same names (#3437
+        // review). The poll kept only a status string from the entry
+        // it had just read, so a short wait or a driver that died
+        // mid-drain answered "still pending" with no custody in it,
+        // and `--enqueue-only` called a running repeat queued.
+        for (status, detail) in [
+            ("running", "still pending"),
+            ("running", "enqueued without kick"),
+            ("queued", "enqueued without kick"),
+        ] {
+            let report = team_act_pending_report(
+                Path::new("/home/owner/project/.agentctl"),
+                "0123abcd4567",
+                "shepherd-1",
+                "revive",
+                Some(&action(status, "", json!(["old-1"]))),
+                detail,
+                false,
+            );
+            assert_eq!(report["schema"], "agentctl-team-act/v1", "{report}");
+            assert_eq!(report["status"], status, "{report}");
+            assert_eq!(report["detail"], detail, "{report}");
+            assert_eq!(report["exit_code"], 75, "{report}");
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1"]),
+                "{report}"
+            );
+            assert!(
+                report["warnings"].to_string().contains("except old-1"),
+                "{report}"
+            );
+            assert!(report.get("designation_problem").is_none(), "{report}");
+        }
+        // Nothing saved yet adds no field, whether an entry stands or
+        // nothing answered at all, and the report otherwise keeps the
+        // shape it always had.
+        for found in [Some(action("queued", "", json!([]))), None] {
+            let report = team_act_pending_report(
+                Path::new("/home/owner/project/.agentctl"),
+                "0123abcd4567",
+                "shepherd-1",
+                "revive",
+                found.as_ref(),
+                "still pending",
+                true,
+            );
+            assert_eq!(report["status"], "queued", "{report}");
+            assert_eq!(report["exit_code"], 75, "{report}");
+            assert!(
+                report.get("orphan_custody_unrestored").is_none(),
+                "{report}"
+            );
+            assert!(report.get("warnings").is_none(), "{report}");
+            assert!(report.get("designation_problem").is_some(), "{report}");
+        }
+        // The wiring around those reports (#3437 review, second
+        // pass). The helper tests above couldn't tell whether the
+        // caller ever reached them: deleting the terminal branch
+        // after enqueue, or handing the pending report nothing
+        // instead of the latest action, left `--enqueue-only`
+        // calling a terminal repeat queued with the suite green. The
+        // snapshot after enqueue, each poll and the wait that ran out
+        // all answer through this one decision now.
+        let decide = |found: Option<crate::team_driver::ActionRecord>,
+                      pending: TeamActPending<'static>| {
+            team_act_decision(
+                Path::new("/home/owner/project/.agentctl"),
+                "0123abcd4567",
+                "shepherd-1",
+                "revive",
+                found,
+                pending,
+                false,
+            )
+        };
+        let returned = |decision: TeamActDecision| match decision {
+            TeamActDecision::Return(report, code) => (report, code),
+            other => panic!("expected a report, got {other:?}"),
+        };
+        let mut terminal = action("done", "revive completed", json!(["old-1"]));
+        terminal.exit_code = Some(0);
+        // Terminal answers its receipt and its own exit whatever the
+        // caller was about to do, so neither the ordinary path nor
+        // `--enqueue-only` decides to kick a driver for finished work.
+        for pending in [
+            TeamActPending::Continue,
+            TeamActPending::Report("enqueued without kick"),
+            TeamActPending::Report("still pending"),
+        ] {
+            let (report, code) = returned(decide(Some(terminal.clone()), pending));
+            assert_eq!(code, 0, "{report}");
+            assert_eq!(report["status"], "done", "{report}");
+            assert_eq!(report["detail"], "revive completed", "{report}");
+            assert_eq!(report["exit_code"], 0, "{report}");
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1"]),
+                "{report}"
+            );
+        }
+        let mut unknown = action("unknown", "revive outcome unknown", json!(["old-1"]));
+        unknown.exit_code = Some(1);
+        let (report, code) = returned(decide(
+            Some(unknown),
+            TeamActPending::Report("enqueued without kick"),
+        ));
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(report["status"], "unknown", "{report}");
+
+        // Status decides, never the presence of a code (#3437
+        // review). The snapshot may normalise these entries before
+        // the flow sees them, so the decision gets the raw shapes
+        // here: a codeless finish answers its own terminal report
+        // under either pending instruction, with the exit the
+        // driver recomputes, and a stored code that disagrees with
+        // the status doesn't get reported.
+        let mut unverified = action("done", "revive completed", json!(["old-1"]));
+        unverified.verify_ok = Some(false);
+        let mut failed_at_zero = action("failed", "revive failed", json!(["old-1"]));
+        failed_at_zero.exit_code = Some(0);
+        for (found, status, detail, expected) in [
+            (
+                action("done", "revive completed", json!(["old-1"])),
+                "done",
+                "revive completed",
+                0,
+            ),
+            (unverified, "done", "revive completed", 75),
+            (
+                action("failed", "revive failed", json!(["old-1"])),
+                "failed",
+                "revive failed",
+                1,
+            ),
+            (
+                action("refused", "revive refused", json!(["old-1"])),
+                "refused",
+                "revive refused",
+                1,
+            ),
+            (
+                action("unknown", "revive outcome unknown", json!(["old-1"])),
+                "unknown",
+                "revive outcome unknown",
+                1,
+            ),
+            (failed_at_zero, "failed", "revive failed", 1),
+        ] {
+            for pending in [
+                TeamActPending::Continue,
+                TeamActPending::Report("still pending"),
+            ] {
+                let (report, code) = returned(decide(Some(found.clone()), pending));
+                assert_eq!(code, expected, "{report}");
+                assert_eq!(report["status"], status, "{report}");
+                // The recorded detail, not "still pending": a done
+                // revive at 75 is a terminal report, and the code
+                // alone can't tell the two apart.
+                assert_eq!(report["detail"], detail, "{report}");
+                assert_eq!(report["exit_code"], expected, "{report}");
+                assert_eq!(
+                    report["orphan_custody_unrestored"],
+                    json!(["old-1"]),
+                    "{report}"
+                );
+            }
+        }
+        // The mirror shape is worse: queued or running work carrying
+        // a stale code used to answer as finished before any kick,
+        // so work the driver would happily run never started.
+        for status in ["queued", "running"] {
+            let mut stale = action(status, "", json!(["old-1"]));
+            stale.exit_code = Some(0);
+            assert_eq!(
+                decide(Some(stale.clone()), TeamActPending::Continue),
+                TeamActDecision::Continue(Some(Box::new(stale.clone())))
+            );
+            let (report, code) =
+                returned(decide(Some(stale), TeamActPending::Report("still pending")));
+            assert_eq!(code, 75, "{report}");
+            assert_eq!(report["status"], status, "{report}");
+            assert_eq!(report["detail"], "still pending", "{report}");
+        }
+
+        // A running action carries on whole, custody included, and
+        // an absent one carries on as nothing — the two answers the
+        // kick and the next poll start from.
+        let running = action("running", "", json!(["old-1"]));
+        assert_eq!(
+            decide(Some(running.clone()), TeamActPending::Continue),
+            TeamActDecision::Continue(Some(Box::new(running.clone())))
+        );
+        assert_eq!(
+            decide(None, TeamActPending::Continue),
+            TeamActDecision::Continue(None)
+        );
+        // The wait that ran out reports the latest action it was
+        // handed, which is the whole point of keeping it: handed
+        // nothing instead, this same report reads queued and bare.
+        let (report, code) = returned(decide(
+            Some(running),
+            TeamActPending::Report("still pending"),
+        ));
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "running", "{report}");
+        assert_eq!(report["detail"], "still pending", "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "{report}"
+        );
+        assert!(
+            report["warnings"].to_string().contains("except old-1"),
+            "{report}"
+        );
+        let (report, code) = returned(decide(None, TeamActPending::Report("still pending")));
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "queued", "{report}");
+        assert!(
+            report.get("orphan_custody_unrestored").is_none(),
+            "{report}"
+        );
+
+        // Damage with no ids beside it still warns (#3437 review).
+        // A copy the reading couldn't use leaves prompts that may
+        // stand unnamed, and gating the warnings on the ids made
+        // that pending or finished report read as a clean queue.
+        let damage = vec![
+            "the custody carry couldn't be read".to_owned(),
+            "the revive journal list couldn't be read".to_owned(),
+        ];
+        let warning =
+            crate::subagents::custody_damage_warning(&damage).expect("damage always warns");
+        for (status, detail, pending, code) in [
+            ("running", "", TeamActPending::Report("still pending"), 75),
+            (
+                "done",
+                "revive completed",
+                TeamActPending::Report("still pending"),
+                0,
+            ),
+            (
+                "unknown",
+                "revive outcome unknown",
+                TeamActPending::Continue,
+                1,
+            ),
+        ] {
+            let mut damaged = action(status, detail, json!([]));
+            damaged.orphan_custody_damage = damage.clone();
+            damaged.warnings = vec![warning.clone()];
+            let (report, reported) = returned(decide(Some(damaged), pending));
+            assert_eq!(reported, code, "{status} {report}");
+            assert_eq!(report["status"], status, "{report}");
+            assert!(
+                report.get("orphan_custody_unrestored").is_none(),
+                "{report}"
+            );
+            assert_eq!(report["warnings"], json!([warning]), "{report}");
+            for sentence in &damage {
+                assert!(
+                    report["warnings"].to_string().contains(sentence.as_str()),
+                    "{report}"
+                );
+            }
+        }
+    }
+
+    // The loser planter and its expected row, copied here for the
+    // reason `team_driver`'s tests copy them: the originals are
+    // private to `subagents::tests::launch_spec` and
+    // `tests::restore`, and a sibling module can't reach either.
+    // The journal document copies `loser_journal_for` exactly — an
+    // `exited` replace journal whose filename and document token
+    // are both the former generation, no marker naming its session,
+    // no queue custody beside it — and `former_switch_doc` is the
+    // same shape for a second journal planted as a file alone,
+    // since rewriting the record between the two halves would move
+    // the lineage a judgement already read. Only the record access
+    // differs, the raw flat `agent.json` standing in for
+    // `read_record` and `rewrite_record_raw`. Dedupe into a
+    // `pub(crate)` helper beside `unrestored_carry` when somebody
+    // owns that file; this is now the third copy.
+    fn loser_record_path(fixture: &crate::subagents::tests::Fixture, name: &str) -> PathBuf {
+        fixture
+            .root
+            .join(format!("registry/agents/{name}/agent.json"))
+    }
+
+    fn loser_json(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn loser_record_document(fixture: &crate::subagents::tests::Fixture, name: &str) -> Value {
+        let document = loser_json(&loser_record_path(fixture, name));
+        assert!(
+            document["token"].is_string(),
+            "the fixture record isn't the flat document this planter edits: {document}"
+        );
+        document
+    }
+
+    fn add_former_token(fixture: &crate::subagents::tests::Fixture, name: &str, former: &str) {
+        let mut document = loser_record_document(fixture, name);
+        let mut tokens: Vec<String> = document["former_tokens"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|token| token.as_str().map(str::to_owned))
+            .collect();
+        if !tokens.iter().any(|held| held == former) {
+            tokens.push(former.to_owned());
+        }
+        document["former_tokens"] = json!(tokens);
+        agent::atomic_json(&loser_record_path(fixture, name), &document).unwrap();
+        assert!(
+            loser_record_document(fixture, name)["former_tokens"]
+                .as_array()
+                .is_some_and(|tokens| tokens.iter().any(|held| held == former)),
+            "the lineage didn't stand"
+        );
+    }
+
+    fn clear_switch_marker(fixture: &crate::subagents::tests::Fixture, name: &str) {
+        let mut document = loser_record_document(fixture, name);
+        document.as_object_mut().unwrap().remove("harness_switch");
+        agent::atomic_json(&loser_record_path(fixture, name), &document).unwrap();
+        assert!(
+            loser_record_document(fixture, name)
+                .get("harness_switch")
+                .is_none(),
+            "the marker still stands"
+        );
+    }
+
+    fn loser_journal_for(
+        fixture: &crate::subagents::tests::Fixture,
+        name: &str,
+        former: &str,
+        ids: &[&str],
+    ) -> PathBuf {
+        add_former_token(fixture, name, former);
+        clear_switch_marker(fixture, name);
+        let record = loser_record_document(fixture, name);
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{former}.json"));
+        agent::create_private_directory(
+            journal.parent().unwrap(),
+            "test restart journals",
+            false,
+            false,
+        )
+        .unwrap();
+        agent::atomic_json(
+            &journal,
+            &json!({
+                "schema": "agentctl-restart/v1", "name": name,
+                "token": former, "session": "superseded-session", "phase": "exited",
+                "discarded_queued_input": [], "stopped_background_items": [],
+                "harness_switch": {"from": "muse", "from_session": "old-session",
+                    "harness": "codex", "profile": "codex-fast",
+                    "session": "superseded-session"},
+                "replace": {"brief": "the superseded brief", "digest": "0".repeat(64)},
+                "old_record": record,
+                "orphan_custody_unrestored": ids,
+            }),
+        )
+        .unwrap();
+        journal
+    }
+
+    /// A former-token switch document no marker names, for a journal
+    /// landing while a route runs: both former tokens go in the
+    /// lineage up front and only this file lands later, exactly as
+    /// the archived second-loser template does it.
+    fn former_switch_doc(name: &str, token: &str, ids: &[&str]) -> Value {
+        json!({
+            "schema": "agentctl-restart/v1", "name": name,
+            "token": token, "session": "superseded-session", "phase": "exited",
+            "discarded_queued_input": [], "stopped_background_items": [],
+            "harness_switch": {"from": "muse", "from_session": "old-session",
+                "harness": "codex", "profile": "codex-fast",
+                "session": "superseded-session"},
+            "replace": {"brief": "the superseded brief", "digest": "0".repeat(64)},
+            "old_record": {"name": name, "token": token},
+            "orphan_custody_unrestored": ids,
+        })
+    }
+
+    fn plant_switch_doc(path: &Path, doc: &Value) {
+        agent::create_private_directory(
+            path.parent().unwrap(),
+            "test restart journals",
+            false,
+            false,
+        )
+        .unwrap();
+        agent::atomic_json(path, doc).unwrap();
+    }
+
+    /// The exact `retired_switch_journals` row for that journal,
+    /// digest and masked quarantine included. The replace brief
+    /// makes the operation an interrupted replace, and the whole
+    /// row is the assertion, since the digest is the identity the
+    /// folds key on.
+    fn expected_retirement(
+        registry: &Path,
+        token: &str,
+        bytes: &[u8],
+        ids: &[&str],
+        dry_run: bool,
+    ) -> Value {
+        use sha2::Digest;
+        let digest = format!("{:x}", sha2::Sha256::digest(bytes));
+        json!({
+            "journal": format!(
+                "{}/{}.json",
+                registry.join(".restarts").display(),
+                crate::subagents::token_marker(token),
+            ),
+            "journal_sha256": digest,
+            "quarantine": format!(
+                "{}/{}.json",
+                registry.join(".restarts/custody/retired").display(),
+                crate::subagents::token_marker(&format!("{token}.{digest}")),
+            ),
+            "operation": "interrupted replace",
+            "phase": "exited",
+            "unrestored": ids,
+            "dry_run": dry_run,
+        })
+    }
+
+    fn quarantine_at(registry: &Path, token: &str, bytes: &[u8]) -> PathBuf {
+        use sha2::Digest;
+        registry.join(format!(
+            ".restarts/custody/retired/{token}.{:x}.json",
+            sha2::Sha256::digest(bytes)
+        ))
+    }
+
+    /// Kill the lane the fixture just started, through the public
+    /// census row this sibling module can reach.
+    fn kill_loser_lane(fixture: &crate::subagents::tests::Fixture, name: &str) -> String {
+        let old = fixture.manager().census_record(name).unwrap();
+        fixture
+            .client
+            .dead_panes
+            .lock()
+            .unwrap()
+            .insert(old["pane_id"].as_str().unwrap().to_owned());
+        fixture
+            .client
+            .started
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        old["token"].as_str().unwrap().to_owned()
+    }
+
+    /// A dead Claude `worker` with a recorded session, for the fresh
+    /// fold: Claude takes the conversation id the mark chooses, so
+    /// the result can be checked against it where a Muse lane's
+    /// couldn't. `recoverable` in `tests::revive` is the original.
+    fn dead_claude_worker() -> (crate::subagents::tests::Fixture, String) {
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture
+            .client
+            .fresh_presentations
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        fixture
+            .manager()
+            .start(
+                "worker",
+                &fixture.root,
+                StartOptions {
+                    harness: "claude".to_owned(),
+                    harness_args: vec!["--dangerously-skip-permissions".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        let token = kill_loser_lane(&fixture, "worker");
+        (fixture, token)
+    }
+
+    /// A dead Claude `worker` on profile `claude-recovery`, copied
+    /// from `profile_fixture` in `tests::revive` for the same
+    /// visibility reason, beside the profile file a test edits to
+    /// give it real drift.
+    fn dead_profile_worker() -> (crate::subagents::tests::Fixture, String, PathBuf) {
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture
+            .client
+            .fresh_presentations
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let output = std::process::Command::new("/usr/bin/git")
+            .args(["init", "--quiet"])
+            .current_dir(&fixture.root)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        fs::write(fixture.root.join(".gitignore"), ".agentctl/\n").unwrap();
+        let directory = fixture.root.join(".agentctl");
+        agent::create_private_directory(&directory, "test profile config", false, false).unwrap();
+        let path = directory.join("profiles.json");
+        let argv: Vec<String> = ["--allowedTools", "Read", "--dangerously-skip-permissions"]
+            .iter()
+            .map(|item| (*item).to_owned())
+            .collect();
+        agent::atomic_json(
+            &path,
+            &json!({"schema":"agentctl-profiles/v1","profiles":{
+                "claude-recovery": {"harness":"claude","mode":"interactive","model":"opus",
+                    "reasoning_effort":"high", "argv": argv.clone(),
+                    "env":{"RECOVERY_MODE":"profile-private-value"}}
+            }}),
+        )
+        .unwrap();
+        fixture
+            .manager()
+            .start_with_reasoning_effort(
+                "worker",
+                &fixture.root,
+                "high",
+                StartOptions {
+                    harness: "claude".to_owned(),
+                    profile: Some("claude-recovery".to_owned()),
+                    model: Some("opus".to_owned()),
+                    harness_args: argv,
+                    environment: vec!["RECOVERY_MODE=profile-private-value".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        let token = kill_loser_lane(&fixture, "worker");
+        (fixture, token, path)
+    }
+
+    /// What a lane holding both losers settles into, whichever fold
+    /// ran it: both rows whole, all three ids once, one retirement
+    /// warning naming both journals' prompts once each, both
+    /// quarantines holding the planted bytes, and no carry or raw
+    /// former token left in the result.
+    #[allow(clippy::too_many_arguments)]
+    fn assert_both_losers_reported(
+        result: &Value,
+        registry: &Path,
+        first: (&Path, &[u8]),
+        second: (&Path, &[u8]),
+        carry: &Path,
+        published_token: &str,
+    ) {
+        let first_row =
+            expected_retirement(registry, "older-generation", first.1, &["journal-1"], false);
+        let second_row = expected_retirement(
+            registry,
+            "second-generation",
+            second.1,
+            &["journal-2"],
+            false,
+        );
+        // The revive's own rows stand first and the earlier half's
+        // join them, since `fold_retirement_into_outcome` unions
+        // the earlier rows into the outcome rather than the other
+        // way round. Nothing here promises chronological order;
+        // what matters is that neither half replaced the other.
+        assert_eq!(
+            result["retired_switch_journals"],
+            json!([second_row, first_row]),
+            "{result}"
+        );
+        assert_eq!(
+            result["orphan_custody_unrestored"],
+            json!(["old-1", "journal-1", "journal-2"]),
+            "{result}"
+        );
+        let warnings = result["warnings"].as_array().unwrap();
+        let retirement: Vec<&str> = warnings
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|warning| warning.starts_with("superseded switch journal retirement:"))
+            .collect();
+        assert_eq!(retirement.len(), 1, "a half named its own note: {result}");
+        assert_eq!(retirement[0].matches("(journal-1)").count(), 1, "{result}");
+        assert_eq!(retirement[0].matches("(journal-2)").count(), 1, "{result}");
+        assert!(
+            warnings.iter().any(|warning| warning
+                .as_str()
+                .is_some_and(|warning| warning.contains("except old-1, journal-1, journal-2"))),
+            "{result}"
+        );
+        for (journal, bytes, token) in [
+            (first.0, first.1, "older-generation"),
+            (second.0, second.1, "second-generation"),
+        ] {
+            assert!(
+                !journal.exists(),
+                "a loser still pins the lane: {journal:?}"
+            );
+            assert_eq!(
+                fs::read(quarantine_at(registry, token, bytes)).unwrap(),
+                bytes
+            );
+        }
+        assert!(!carry.exists(), "the old token's carry stood: {result}");
+        assert!(
+            !registry
+                .join(format!(
+                    ".restarts/custody/{published_token}.unrestored.json"
+                ))
+                .exists(),
+            "consumption left the published carry"
+        );
+        // Only the retirement fields, since the result is a whole
+        // status row and its lineage names the former tokens on
+        // purpose.
+        let text = format!(
+            "{} {}",
+            result["retired_switch_journals"], result["warnings"]
+        );
+        assert!(
+            !text.contains("older-generation") && !text.contains("second-generation"),
+            "a raw former token reached a retirement field: {result}"
+        );
+    }
+
+    #[test]
+    fn the_fresh_fold_names_a_loser_from_each_half_and_its_error_does_too() {
+        // #3437 loser retirement, second review: the `--fresh` fold
+        // changed in production without a loser in any of its tests,
+        // let alone a second one landing between the two halves.
+        // What this test can't do is call the dispatch itself, and
+        // it's worth saying plainly rather than implying otherwise.
+        // `run` builds a genuine `HerdrClient` from `--herdr-bin`,
+        // so no test here can revive a dead interactive lane through
+        // it, and the in-process checkpoints that could land a
+        // journal at `revive-before-first-capture` are `pub(super)`
+        // to `subagents`. So this spells the `--fresh` arm out in
+        // its exact order and arguments — the reason string, the
+        // expectation on both calls, `marked?` before the revive —
+        // and plants the second loser as a file alone once the mark
+        // has returned. The revive's prelude is what retires that
+        // one, not the locked minting fence behind the checkpoint,
+        // and clap's own matrix above covers the flags parsing.
+        // The dispatch calls `revive_fresh` whole now, and the
+        // launch_spec fold test lands a second loser at that
+        // method's own checkpoint; this test keeps the halves'
+        // exact rows and the error prose.
+        let (fixture, token) = dead_claude_worker();
+        let registry = fixture.root.join("registry");
+        let carry =
+            crate::subagents::tests::unrestored_carry(&registry, "worker", &token, &["old-1"]);
+        add_former_token(&fixture, "worker", "older-generation");
+        add_former_token(&fixture, "worker", "second-generation");
+        let first = loser_journal_for(&fixture, "worker", "older-generation", &["journal-1"]);
+        let first_bytes = fs::read(&first).unwrap();
+        let manager = fixture.manager();
+        let (marked, retired) = manager.mark_fresh_revive_expected_custody(
+            "worker",
+            "the operator asked for a fresh revive (--fresh)",
+            Some(&token),
+        );
+        let fresh = marked.unwrap();
+        assert_eq!(
+            serde_json::to_value(&retired).unwrap(),
+            json!([expected_retirement(
+                &registry,
+                "older-generation",
+                &first_bytes,
+                &["journal-1"],
+                false
+            )]),
+            "the mark didn't answer its retirement"
+        );
+        assert!(!first.exists(), "the mark left the loser standing");
+        assert_eq!(
+            fs::read(quarantine_at(&registry, "older-generation", &first_bytes)).unwrap(),
+            first_bytes
+        );
+        assert_eq!(
+            loser_json(&carry)["orphan_custody_unrestored"],
+            json!(["old-1", "journal-1"]),
+            "the loser's prompts didn't reach the carry"
+        );
+        let record = loser_record_document(&fixture, "worker");
+        assert_eq!(record["fresh_revive"]["session"], fresh, "{record}");
+        assert_eq!(
+            record["fresh_revive"]["reason"],
+            "the operator asked for a fresh revive (--fresh)"
+        );
+
+        // The second loser lands between the halves.
+        let second = registry.join(".restarts/second-generation.json");
+        plant_switch_doc(
+            &second,
+            &former_switch_doc("worker", "second-generation", &["journal-2"]),
+        );
+        let second_bytes = fs::read(&second).unwrap();
+        let result = manager
+            .revive_after_retirement("worker", Some(&token), Duration::from_secs(30), &retired)
+            .unwrap();
+        assert_eq!(result["revived"], true, "{result}");
+        let record = loser_record_document(&fixture, "worker");
+        let published = record["token"].as_str().unwrap().to_owned();
+        assert_ne!(published, token);
+        assert_eq!(
+            record["native_session"]["value"], fresh,
+            "the fresh conversation the mark chose didn't launch: {record}"
+        );
+        assert!(record.get("fresh_revive").is_none(), "{record}");
+        assert_both_losers_reported(
+            &result,
+            &registry,
+            (&first, &first_bytes),
+            (&second, &second_bytes),
+            &carry,
+            &published,
+        );
+
+        // The error leg, because prose is where a half gets lost: an
+        // error holds a sentence rather than rows, so naming one
+        // route's half replaces the other's unless the structured
+        // union forms first. The launch itself fails here, after
+        // both retirements, and nothing is consumed.
+        let (fixture, token) = dead_claude_worker();
+        let registry = fixture.root.join("registry");
+        let carry =
+            crate::subagents::tests::unrestored_carry(&registry, "worker", &token, &["old-1"]);
+        add_former_token(&fixture, "worker", "older-generation");
+        add_former_token(&fixture, "worker", "second-generation");
+        let first = loser_journal_for(&fixture, "worker", "older-generation", &["journal-1"]);
+        let first_bytes = fs::read(&first).unwrap();
+        let manager = fixture.manager();
+        let (marked, retired) = manager.mark_fresh_revive_expected_custody(
+            "worker",
+            "the operator asked for a fresh revive (--fresh)",
+            Some(&token),
+        );
+        marked.unwrap();
+        let second = registry.join(".restarts/second-generation.json");
+        plant_switch_doc(
+            &second,
+            &former_switch_doc("worker", "second-generation", &["journal-2"]),
+        );
+        let second_bytes = fs::read(&second).unwrap();
+        fixture
+            .client
+            .fail_start_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = manager
+            .revive_after_retirement("worker", Some(&token), Duration::from_secs(30), &retired)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error
+                .matches("superseded switch journal retirement:")
+                .count(),
+            1,
+            "{error}"
+        );
+        assert_eq!(error.matches("(journal-1)").count(), 1, "{error}");
+        assert_eq!(error.matches("(journal-2)").count(), 1, "{error}");
+        assert!(
+            error.contains("except old-1, journal-1, journal-2"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("older-generation") && !error.contains("second-generation"),
+            "a raw former token reached the error: {error}"
+        );
+        for (journal, bytes, former) in [
+            (&first, &first_bytes, "older-generation"),
+            (&second, &second_bytes, "second-generation"),
+        ] {
+            assert!(!journal.exists(), "{error}");
+            assert_eq!(
+                fs::read(quarantine_at(&registry, former, bytes)).unwrap(),
+                *bytes
+            );
+        }
+        assert_eq!(
+            loser_json(&carry)["orphan_custody_unrestored"],
+            json!(["old-1", "journal-1", "journal-2"]),
+            "an error consumed or trimmed the carry: {error}"
+        );
+    }
+
+    #[test]
+    fn the_refresh_profile_fold_keeps_both_losers_beside_the_refresh() {
+        // The other fold, on the fresh test's terms: the dispatch
+        // calls `revive_refreshing_profile` whole, and this mirrors
+        // its halves rather
+        // than calling the dispatch, which no test here can revive a
+        // dead lane through, and the second loser lands as a file
+        // alone once the refresh has returned, so the revive's
+        // prelude retires it. A fold that rebuilt the result would
+        // lose the refresh or a retirement, which is why both stand
+        // in the same assertions.
+        let (fixture, token, path) = dead_profile_worker();
+        let registry = fixture.root.join("registry");
+        let manager = fixture.manager();
+        assert!(manager.status("worker").unwrap()["profile_drift"].is_null());
+        // Real drift, as an operator editing profiles.json makes it.
+        let mut config = loser_json(&path);
+        let profile = &mut config["profiles"]["claude-recovery"];
+        profile["argv"] = json!([
+            "--allowedTools",
+            "Read,Write",
+            "--dangerously-skip-permissions"
+        ]);
+        profile["env"] = json!({"RECOVERY_MODE": "profile-private-value", "ULTRA_MODE": "on"});
+        agent::atomic_json(&path, &config).unwrap();
+        let drift = &manager.status("worker").unwrap()["profile_drift"];
+        assert_eq!(
+            drift["fields"],
+            json!(["environment_names", "argv"]),
+            "{drift}"
+        );
+        let carry =
+            crate::subagents::tests::unrestored_carry(&registry, "worker", &token, &["old-1"]);
+        add_former_token(&fixture, "worker", "older-generation");
+        add_former_token(&fixture, "worker", "second-generation");
+        let first = loser_journal_for(&fixture, "worker", "older-generation", &["journal-1"]);
+        let first_bytes = fs::read(&first).unwrap();
+        let session = loser_record_document(&fixture, "worker")["native_session"]["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let refreshed = manager.refresh_profile_custody("worker", Some(&token), None);
+        let retired = refreshed.retired;
+        let refreshed = refreshed.result.unwrap();
+        assert_eq!(
+            refreshed["changed"],
+            json!(["environment_names", "argv"]),
+            "{refreshed}"
+        );
+        assert!(
+            !refreshed.to_string().contains("profile-private-value"),
+            "{refreshed}"
+        );
+        assert_eq!(
+            serde_json::to_value(&retired).unwrap(),
+            json!([expected_retirement(
+                &registry,
+                "older-generation",
+                &first_bytes,
+                &["journal-1"],
+                false
+            )]),
+            "the refresh didn't answer its retirement"
+        );
+        assert!(!first.exists(), "the refresh left the loser standing");
+        assert_eq!(
+            loser_json(&carry)["orphan_custody_unrestored"],
+            json!(["old-1", "journal-1"])
+        );
+
+        let second = registry.join(".restarts/second-generation.json");
+        plant_switch_doc(
+            &second,
+            &former_switch_doc("worker", "second-generation", &["journal-2"]),
+        );
+        let second_bytes = fs::read(&second).unwrap();
+        let mut result = manager
+            .revive_after_retirement("worker", Some(&token), Duration::from_secs(30), &retired)
+            .unwrap();
+        result["profile_refresh"] = refreshed["changed"].clone();
+        assert_eq!(result["revived"], true, "{result}");
+        assert_eq!(
+            result["profile_refresh"],
+            json!(["environment_names", "argv"]),
+            "{result}"
+        );
+        assert!(
+            !result.to_string().contains("profile-private-value"),
+            "{result}"
+        );
+        let record = loser_record_document(&fixture, "worker");
+        let published = record["token"].as_str().unwrap().to_owned();
+        assert_ne!(published, token);
+        // The same conversation, on the profile's new definition.
+        // The fake's launched environments are private to
+        // `subagents`, so the record the launch published is what
+        // says the refresh reached it here.
+        assert_eq!(record["native_session"]["value"], session, "{record}");
+        assert_eq!(
+            record["environment_names"],
+            json!(["RECOVERY_MODE", "ULTRA_MODE"]),
+            "{record}"
+        );
+        assert!(
+            record["arguments"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|pair| pair == [json!("--allowedTools"), json!("Read,Write")]),
+            "{record}"
+        );
+        assert!(manager.status("worker").unwrap()["profile_drift"].is_null());
+        assert_both_losers_reported(
+            &result,
+            &registry,
+            (&first, &first_bytes),
+            (&second, &second_bytes),
+            &carry,
+            &published,
+        );
+    }
+
+    /// One prepared driver directory and the record its epoch
+    /// derives, for driving [`run_team_act`] and the command around
+    /// it against the real ledger. The driver's own helpers are private to its test
+    /// module, so this uses the same public API the CLI does.
+    struct TeamActFixture {
+        registry: PathBuf,
+        /// The state root the flags name, for the command-level case.
+        state: PathBuf,
+        directory: PathBuf,
+        epoch: crate::restore::RestoreEpoch,
+        record: crate::team_driver::DriverRecord,
+    }
+
+    impl TeamActFixture {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "agentctl-team-act-{tag}-{}-{}",
+                std::process::id(),
+                crate::headless::claude::random_uuid().unwrap()
+            ));
+            let registry = root.join("registry");
+            fs::create_dir_all(&registry).unwrap();
+            let state = root.join("state");
+            let directory =
+                crate::team_driver::prepare_driver_dir(&registry, Some(&state)).unwrap();
+            let epoch = crate::restore::RestoreEpoch {
+                boot_id: "boot-a".to_owned(),
+                user_manager: Some("invocation:m1".to_owned()),
+            };
+            let record = crate::team_driver::DriverRecord::new(&registry, &epoch, 100.0);
+            Self {
+                registry,
+                state,
+                directory,
+                epoch,
+                record,
+            }
+        }
+
+        fn requester() -> crate::team_driver::RequesterRecord {
+            crate::team_driver::RequesterRecord {
+                kind: "agent".to_owned(),
+                label: "test".to_owned(),
+                proof: "claimed".to_owned(),
+            }
+        }
+
+        /// The revive every case asks for, so a repeat is identical.
+        fn revive_action() -> crate::team_driver::TeamAction {
+            crate::team_driver::TeamAction::Revive {
+                agent: "lane".to_owned(),
+            }
+        }
+
+        /// Enqueue that revive and answer its file beside its hash.
+        fn enqueue(&self, request_id: &str) -> (PathBuf, String) {
+            let request = crate::team_driver::new_action_request(
+                &self.record.incident,
+                self.record.epoch.clone(),
+                request_id,
+                &Self::revive_action(),
+                false,
+                Self::requester(),
+                100.0,
+            )
+            .unwrap();
+            let hash = request.action_sha256.clone();
+            let path = crate::team_driver::enqueue_action(&self.directory, &request).unwrap();
+            (path, hash)
+        }
+
+        /// The entry the request file alone describes, as a base a
+        /// case can mutate into the state it wants to seed.
+        fn entry(&self, request_id: &str, hash: &str) -> crate::team_driver::ActionRecord {
+            crate::team_driver::action_snapshot(
+                &self.directory,
+                None,
+                &self.record.incident,
+                request_id,
+                hash,
+            )
+            .unwrap()
+        }
+
+        /// Save state holding exactly these actions.
+        fn save(&self, actions: Vec<crate::team_driver::ActionRecord>) {
+            let mut record = self.record.clone();
+            record.actions = actions;
+            crate::team_driver::save_record(&self.directory, &mut record, 150.0).unwrap();
+        }
+
+        /// Write a verified terminal receipt into a request file by
+        /// hand. The receipt sits outside the request hash, and its
+        /// other fields default, so this is the document a driver's
+        /// own finish leaves.
+        fn add_receipt(path: &Path, detail: &str, custody: Value) {
+            let mut document: Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            document["receipt"] = json!({
+                "status": "done",
+                "detail": detail,
+                "verify_ok": true,
+                "finished_at": 180.0,
+                "exit_code": 0,
+                "orphan_custody_unrestored": custody,
+            });
+            fs::write(path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+        }
+
+        fn act(
+            &self,
+            incident: &str,
+            request_id: &str,
+            typed: &crate::team_driver::TeamAction,
+            enqueue_only: bool,
+            kick: &mut dyn FnMut() -> bool,
+        ) -> (Value, i32) {
+            self.act_with_wait(incident, request_id, typed, enqueue_only, 0, kick)
+        }
+
+        fn act_with_wait(
+            &self,
+            incident: &str,
+            request_id: &str,
+            typed: &crate::team_driver::TeamAction,
+            enqueue_only: bool,
+            wait_seconds: u64,
+            kick: &mut dyn FnMut() -> bool,
+        ) -> (Value, i32) {
+            let elapsed = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+            self.act_bounded(
+                incident,
+                request_id,
+                typed,
+                enqueue_only,
+                wait_seconds,
+                &elapsed,
+                &mut |_| kick(),
+            )
+        }
+
+        /// The same call with the fake clock and each kick's bound
+        /// in the test's hands, so a kick can advance time the way
+        /// an in-flight driver unit does.
+        #[allow(clippy::too_many_arguments)]
+        fn act_bounded(
+            &self,
+            incident: &str,
+            request_id: &str,
+            typed: &crate::team_driver::TeamAction,
+            enqueue_only: bool,
+            wait_seconds: u64,
+            elapsed: &std::rc::Rc<std::cell::Cell<Duration>>,
+            kick: &mut dyn FnMut(Option<Duration>) -> bool,
+        ) -> (Value, i32) {
+            let call = TeamActCall {
+                registry: &self.registry,
+                directory: &self.directory,
+                incident,
+                request_id,
+                typed,
+                dry_run: false,
+                enqueue_only,
+                // A wait of 0 still polls once, which is the poll
+                // these cases script through the kick closure.
+                wait_seconds,
+                designation_problem: false,
+            };
+            let epoch = self.epoch.clone();
+            let mut current_epoch = move || Some(epoch.clone());
+            // A fake clock sleep advances, so cadence cases don't
+            // depend on how long the test machine takes.
+            let clock_elapsed = elapsed.clone();
+            let mut clock = move || clock_elapsed.get();
+            let sleep_elapsed = elapsed.clone();
+            let mut sleep =
+                move |duration: Duration| sleep_elapsed.set(sleep_elapsed.get() + duration);
+            run_team_act(
+                &call,
+                Self::requester(),
+                200.0,
+                &mut current_epoch,
+                kick,
+                &mut clock,
+                &mut sleep,
+            )
+        }
+
+        fn revive(
+            &self,
+            request_id: &str,
+            enqueue_only: bool,
+            kick: &mut dyn FnMut() -> bool,
+        ) -> (Value, i32) {
+            self.act(
+                &self.record.incident,
+                request_id,
+                &Self::revive_action(),
+                enqueue_only,
+                kick,
+            )
+        }
+
+        fn revive_with_wait(
+            &self,
+            request_id: &str,
+            wait_seconds: u64,
+            kick: &mut dyn FnMut() -> bool,
+        ) -> (Value, i32) {
+            self.act_with_wait(
+                &self.record.incident,
+                request_id,
+                &Self::revive_action(),
+                false,
+                wait_seconds,
+                kick,
+            )
+        }
+
+        fn revive_bounded(
+            &self,
+            request_id: &str,
+            wait_seconds: u64,
+            elapsed: &std::rc::Rc<std::cell::Cell<Duration>>,
+            kick: &mut dyn FnMut(Option<Duration>) -> bool,
+        ) -> (Value, i32) {
+            self.act_bounded(
+                &self.record.incident,
+                request_id,
+                &Self::revive_action(),
+                false,
+                wait_seconds,
+                elapsed,
+                kick,
+            )
+        }
+    }
+
+    #[test]
+    fn team_act_reads_the_ledger_before_it_kicks_anything() {
+        // #3437 review. The decision test couldn't tell whether the
+        // caller kicked first, and it did: missing state started a
+        // driver — or ran one in the foreground — before anyone
+        // read the receipt standing beside it, and a kick failure
+        // became a bare error with no JSON.
+        let fixture = TeamActFixture::new("receipt");
+        let (path, _) = fixture.enqueue("shepherd-1");
+        TeamActFixture::add_receipt(&path, "revive completed", json!(["old-1"]));
+        // State missing, then the same ledger beside a corrupt
+        // state: the receipt answers identically either way, the
+        // damaged file stays byte for byte as it was, and neither
+        // call kicks.
+        let mut terminal = None;
+        for corrupt in [false, true] {
+            if corrupt {
+                fs::write(fixture.directory.join("state.json"), "{not json").unwrap();
+            }
+            let kicks = std::cell::Cell::new(0_usize);
+            let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+                kicks.set(kicks.get() + 1);
+                false
+            });
+            assert_eq!(kicks.get(), 0, "corrupt={corrupt} {report}");
+            assert_eq!(code, 0, "{report}");
+            assert_eq!(report["schema"], "agentctl-team-act/v1", "{report}");
+            assert_eq!(report["status"], "done", "{report}");
+            assert_eq!(report["detail"], "revive completed", "{report}");
+            assert_eq!(report["exit_code"], 0, "{report}");
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1"]),
+                "{report}"
+            );
+            assert!(
+                report["warnings"].to_string().contains("except old-1"),
+                "{report}"
+            );
+            if let Some(first) = &terminal {
+                assert_eq!(&report, first);
+            } else {
+                terminal = Some(report);
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.directory.join("state.json")).unwrap(),
+            "{not json",
+            "the command overwrote damaged state"
+        );
+
+        // Nothing standing at all is the case the old kick claimed
+        // to serve. Deriving the record from the epoch enqueues the
+        // request just as well, and exactly one kick follows it.
+        let fixture = TeamActFixture::new("empty");
+        let kicks = std::cell::Cell::new(0_usize);
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            kicks.set(kicks.get() + 1);
+            false
+        });
+        assert_eq!(kicks.get(), 1, "{report}");
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "queued", "{report}");
+        assert_eq!(report["detail"], "still pending", "{report}");
+
+        // A corrupt state with only the request file to answer
+        // still gets JSON, and its detail says why the driver
+        // couldn't.
+        fs::write(fixture.directory.join("state.json"), "{not json").unwrap();
+        let kicks = std::cell::Cell::new(0_usize);
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            kicks.set(kicks.get() + 1);
+            true
+        });
+        assert_eq!(kicks.get(), 1, "{report}");
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "queued", "{report}");
+        assert_eq!(
+            report["detail"], "driver state unreadable; request remains pending",
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn team_act_judges_seeded_state_by_status_not_by_code() {
+        // #3437 review, through the flow rather than the pure
+        // decision: state entries with no receipt beside them,
+        // which is where a codeless finish used to get kicked again
+        // and a queued entry with a stale code never got kicked at
+        // all.
+        let fixture = TeamActFixture::new("status");
+        for (request_id, status, detail, verify_ok, expected, expected_kicks) in [
+            ("done", "done", "revive completed", Some(true), 0, 0),
+            ("unverified", "done", "revive completed", Some(false), 75, 0),
+            ("failed", "failed", "revive failed", None, 1, 0),
+            ("refused", "refused", "revive refused", None, 1, 0),
+        ] {
+            let (_, hash) = fixture.enqueue(request_id);
+            let mut entry = fixture.entry(request_id, &hash);
+            entry.status = status.to_owned();
+            entry.detail = detail.to_owned();
+            entry.verify_ok = verify_ok;
+            entry.exit_code = None;
+            entry.orphan_custody_unrestored = vec!["old-1".to_owned()];
+            fixture.save(vec![entry]);
+            let kicks = std::cell::Cell::new(0_usize);
+            let (report, code) = fixture.revive(request_id, false, &mut || {
+                kicks.set(kicks.get() + 1);
+                false
+            });
+            assert_eq!(kicks.get(), expected_kicks, "{request_id} {report}");
+            assert_eq!(code, expected, "{request_id} {report}");
+            assert_eq!(report["status"], status, "{report}");
+            assert_eq!(report["detail"], detail, "{report}");
+            assert_eq!(report["exit_code"], expected, "{report}");
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1"]),
+                "{report}"
+            );
+        }
+        for status in ["queued", "running"] {
+            let (_, hash) = fixture.enqueue(status);
+            let mut entry = fixture.entry(status, &hash);
+            entry.status = status.to_owned();
+            entry.exit_code = Some(0);
+            entry.orphan_custody_unrestored = vec!["old-1".to_owned()];
+            fixture.save(vec![entry]);
+            let kicks = std::cell::Cell::new(0_usize);
+            let (report, code) = fixture.revive(status, false, &mut || {
+                kicks.set(kicks.get() + 1);
+                false
+            });
+            assert_eq!(kicks.get(), 1, "{status} {report}");
+            assert_eq!(code, 75, "{report}");
+            assert_eq!(report["status"], status, "{report}");
+            assert_eq!(report["detail"], "still pending", "{report}");
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1"]),
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn team_act_reads_a_receipt_written_after_the_incident_moved() {
+        // #3437 review. A concurrent closeout can move the incident
+        // between the CLI's first load and its enqueue, and the
+        // driver's sweep then receipts the stranded request under
+        // the old incident. The poll has to answer by the caller's
+        // incident and hash rather than filtering to the state that
+        // stands now, or that receipt would still reach nobody. The
+        // kick closure scripts exactly what the sweep leaves behind.
+        let fixture = TeamActFixture::new("incident-moved");
+        fixture.save(Vec::new());
+        let path = fixture
+            .directory
+            .join("actions")
+            .join(format!("{}-shepherd-1.json", fixture.record.incident));
+        let kicks = std::cell::Cell::new(0_usize);
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            kicks.set(kicks.get() + 1);
+            let epoch = crate::restore::RestoreEpoch {
+                boot_id: "boot-b".to_owned(),
+                user_manager: None,
+            };
+            let mut moved = crate::team_driver::DriverRecord::new(&fixture.registry, &epoch, 200.0);
+            assert_ne!(moved.incident, fixture.record.incident);
+            crate::team_driver::save_record(&fixture.directory, &mut moved, 200.0).unwrap();
+            let mut document: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            document["orphan_custody_unrestored"] = json!(["old-1"]);
+            document["receipt"] = json!({
+                "status": "refused",
+                "detail": "stale epoch",
+                "finished_at": 200.0,
+                "exit_code": 1,
+                "orphan_custody_unrestored": ["old-1"],
+            });
+            fs::write(&path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+            false
+        });
+        assert_eq!(kicks.get(), 1, "{report}");
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(
+            report["incident"],
+            json!(fixture.record.incident),
+            "{report}"
+        );
+        assert_eq!(report["status"], "refused", "{report}");
+        assert_eq!(report["detail"], "stale epoch", "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "{report}"
+        );
+        assert!(
+            report["warnings"].to_string().contains("except old-1"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_waiting_team_act_kicks_again_only_when_no_driver_holds_the_lock() {
+        // #3437 review, round 2. One kick can't cover a request
+        // landing during a driver's final reconcile, because that
+        // driver can exit with no wake armed and nobody scheduled to
+        // sweep it. A fake clock drives the cadence, so none of this
+        // depends on how long the test machine takes.
+        let fixture = TeamActFixture::new("rekick-free");
+        fixture.save(Vec::new());
+        let path = fixture
+            .directory
+            .join("actions")
+            .join(format!("{}-shepherd-1.json", fixture.record.incident));
+        let kicks = std::cell::Cell::new(0_usize);
+        let (report, code) = fixture.revive_with_wait("shepherd-1", 10, &mut || {
+            kicks.set(kicks.get() + 1);
+            if kicks.get() == 2 {
+                // The driver the first kick found running has exited;
+                // the second one's sweep receipts the request.
+                TeamActFixture::add_receipt(&path, "revive completed", json!(["old-1"]));
+            }
+            false
+        });
+        assert_eq!(kicks.get(), 2, "{report}");
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["status"], "done", "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "{report}"
+        );
+
+        // A held lock means a driver is already on it, so the poll
+        // spends no second kick however long it waits.
+        let fixture = TeamActFixture::new("rekick-held");
+        fixture.save(Vec::new());
+        let held = crate::team_driver::try_acquire_lock(&fixture.directory)
+            .unwrap()
+            .expect("the lock is free to hold");
+        let kicks = std::cell::Cell::new(0_usize);
+        let (report, code) = fixture.revive_with_wait("shepherd-1", 10, &mut || {
+            kicks.set(kicks.get() + 1);
+            false
+        });
+        drop(held);
+        assert_eq!(kicks.get(), 1, "{report}");
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["detail"], "still pending", "{report}");
+
+        // A failing kick backs off rather than spinning, and its
+        // failure still names the report.
+        let fixture = TeamActFixture::new("rekick-failed");
+        fixture.save(Vec::new());
+        let kicks = std::cell::Cell::new(0_usize);
+        let (report, code) = fixture.revive_with_wait("shepherd-1", 10, &mut || {
+            kicks.set(kicks.get() + 1);
+            true
+        });
+        assert_eq!(
+            kicks.get(),
+            3,
+            "one kick, then failures at two and six seconds as the interval backs off: {report}"
+        );
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(
+            report["detail"], "driver kick failed; request remains pending",
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_re_kick_carries_only_the_time_the_wait_has_left() {
+        // #3437 review: the foreground kick runs the driver in the
+        // waiting call itself, so an unbounded re-kick could sit in
+        // a resident wait far past `--wait-seconds`. The first kick
+        // stands outside the wait and carries no bound; each re-kick
+        // carries exactly what remains when it starts, and a unit
+        // already in flight is the only thing that may overrun, with
+        // one last poll after it rather than another kick. The fake
+        // clock moves only where the test moves it.
+        let fixture = TeamActFixture::new("rekick-bounded");
+        fixture.save(Vec::new());
+        let elapsed = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let bounds = std::cell::RefCell::new(Vec::new());
+        let kick_elapsed = elapsed.clone();
+        let (report, code) = fixture.revive_bounded("shepherd-1", 10, &elapsed, &mut |bound| {
+            bounds.borrow_mut().push(bound);
+            if bound.is_some() {
+                // One in-flight revive taking twenty seconds of a
+                // wait that had eight left.
+                kick_elapsed.set(kick_elapsed.get() + Duration::from_secs(20));
+            }
+            false
+        });
+        assert_eq!(
+            *bounds.borrow(),
+            [None, Some(Duration::from_secs(8))],
+            "{report}"
+        );
+        assert_eq!(elapsed.get(), Duration::from_secs(22), "{report}");
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["detail"], "still pending", "{report}");
+
+        // A receipt that in-flight unit saved still answers on the
+        // last poll, so bounding the kick doesn't lose its result.
+        let fixture = TeamActFixture::new("rekick-bounded-done");
+        fixture.save(Vec::new());
+        let path = fixture
+            .directory
+            .join("actions")
+            .join(format!("{}-shepherd-1.json", fixture.record.incident));
+        let elapsed = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let kick_elapsed = elapsed.clone();
+        let (report, code) = fixture.revive_bounded("shepherd-1", 3, &elapsed, &mut |bound| {
+            if bound.is_some() {
+                assert_eq!(bound, Some(Duration::from_secs(1)));
+                kick_elapsed.set(kick_elapsed.get() + Duration::from_secs(20));
+                TeamActFixture::add_receipt(&path, "revive completed", json!([]));
+            }
+            false
+        });
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["status"], "done", "{report}");
+
+        // A wait the cadence can't outlast never starts a re-kick.
+        let fixture = TeamActFixture::new("rekick-short");
+        fixture.save(Vec::new());
+        let elapsed = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let bounds = std::cell::RefCell::new(Vec::new());
+        let (report, code) = fixture.revive_bounded("shepherd-1", 2, &elapsed, &mut |bound| {
+            bounds.borrow_mut().push(bound);
+            false
+        });
+        assert_eq!(*bounds.borrow(), [None], "{report}");
+        assert_eq!(code, 75, "{report}");
+    }
+
+    #[test]
+    fn team_act_keeps_canonical_fields_and_reads_a_stale_receipt_back() {
+        // #3437 review, round 2. Fields one bound-file poll proved
+        // shouldn't revert to damaged state when the file becomes
+        // unreadable, and a repeat after the incident moved should
+        // still read a terminal receipt instead of refusing before
+        // any snapshot runs.
+        let fixture = TeamActFixture::new("canonical-poll");
+        let (path, hash) = fixture.enqueue("shepherd-1");
+        let entry = fixture.entry("shepherd-1", &hash);
+        fixture.save(vec![entry.clone()]);
+        let mut damaged = entry;
+        damaged.status = "done".to_owned();
+        damaged.detail = "revive completed".to_owned();
+        damaged.verify_ok = Some(false);
+        damaged.action = json!({"action": "declare-done"});
+        damaged.dry_run = true;
+        damaged.requester.label = "human@host".to_owned();
+        damaged.requested_at = 9999.0;
+        damaged.orphan_custody_unrestored = vec!["old-1".to_owned()];
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            fs::write(&path, "{not json").unwrap();
+            fixture.save(vec![damaged.clone()]);
+            false
+        });
+        // The damaged dry declare-done would exit 0; the canonical
+        // unverified revive the first poll proved exits 75.
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "done", "{report}");
+        assert_eq!(report["dry_run"], false, "{report}");
+        assert_eq!(report["requester"]["label"], "test", "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "{report}"
+        );
+
+        let fixture = TeamActFixture::new("stale-readback");
+        let (path, _) = fixture.enqueue("shepherd-1");
+        TeamActFixture::add_receipt(&path, "revive completed", json!(["old-1"]));
+        fixture.enqueue("shepherd-pending");
+        let epoch = crate::restore::RestoreEpoch {
+            boot_id: "boot-b".to_owned(),
+            user_manager: None,
+        };
+        let mut moved = crate::team_driver::DriverRecord::new(&fixture.registry, &epoch, 200.0);
+        assert_ne!(moved.incident, fixture.record.incident);
+        crate::team_driver::save_record(&fixture.directory, &mut moved, 200.0).unwrap();
+        let kicks = std::cell::Cell::new(0_usize);
+        let mut kick = || {
+            kicks.set(kicks.get() + 1);
+            false
+        };
+        let (report, code) = fixture.revive("shepherd-1", false, &mut kick);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(
+            report["incident"],
+            json!(fixture.record.incident),
+            "{report}"
+        );
+        assert_eq!(report["status"], "done", "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "{report}"
+        );
+        // Pending stale work still refuses, and neither repeat kicks.
+        let (report, code) = fixture.revive("shepherd-pending", false, &mut kick);
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(report["status"], "refused", "{report}");
+        assert_eq!(report["detail"], "stale incident", "{report}");
+        assert_eq!(kicks.get(), 0, "a stale repeat kicked");
+
+        // A pending replacement that reused an id isn't the older
+        // terminal entry, even though only the epoch inside its hash
+        // tells them apart. The canonical file is the only candidate
+        // while it matches; state alone answers only for one hash.
+        let fixture = TeamActFixture::new("stale-reused");
+        let (_, old_hash) = fixture.enqueue("shepherd-1");
+        let mut older = fixture.entry("shepherd-1", &old_hash);
+        older.status = "done".to_owned();
+        older.detail = "revive completed".to_owned();
+        older.verify_ok = Some(true);
+        older.orphan_custody_unrestored = vec!["old-1".to_owned()];
+        let replacement = crate::team_driver::new_action_request(
+            &fixture.record.incident,
+            json!({"boot_id": "boot-a", "user_manager": "invocation:m2"}),
+            "shepherd-1",
+            &TeamActFixture::revive_action(),
+            false,
+            TeamActFixture::requester(),
+            150.0,
+        )
+        .unwrap();
+        assert_ne!(replacement.action_sha256, old_hash);
+        let path = fixture
+            .directory
+            .join("actions")
+            .join(format!("{}-shepherd-1.json", fixture.record.incident));
+        fs::remove_file(&path).unwrap();
+        crate::team_driver::enqueue_action(&fixture.directory, &replacement).unwrap();
+        let epoch = crate::restore::RestoreEpoch {
+            boot_id: "boot-b".to_owned(),
+            user_manager: None,
+        };
+        let mut moved = crate::team_driver::DriverRecord::new(&fixture.registry, &epoch, 200.0);
+        moved.actions = vec![older.clone()];
+        crate::team_driver::save_record(&fixture.directory, &mut moved, 200.0).unwrap();
+        let (report, code) = fixture.revive("shepherd-1", false, &mut kick);
+        assert_eq!(
+            code, 1,
+            "a pending replacement took an old receipt: {report}"
+        );
+        assert_eq!(report["detail"], "stale incident", "{report}");
+        // The same replacement unreadable can't borrow that receipt
+        // either (#3437 review). The reader folded damage into
+        // absence, so state answered for an id whose canonical file
+        // may have been a pending replacement nobody could prove.
+        // The report stays pending and names the file, for damaged
+        // JSON and a dangling leaf alike.
+        for damaged in ["json", "dangling", "another-id"] {
+            fs::remove_file(&path).unwrap();
+            match damaged {
+                "json" => fs::write(&path, "{not json").unwrap(),
+                "dangling" => {
+                    std::os::unix::fs::symlink(fixture.directory.join("gone"), &path).unwrap()
+                }
+                _ => {
+                    // A sound document for another id at this
+                    // canonical name isn't this request, however
+                    // cleanly it parses.
+                    let other = crate::team_driver::new_action_request(
+                        &fixture.record.incident,
+                        json!({"boot_id": "boot-a", "user_manager": "invocation:m2"}),
+                        "shepherd-2",
+                        &TeamActFixture::revive_action(),
+                        false,
+                        TeamActFixture::requester(),
+                        150.0,
+                    )
+                    .unwrap();
+                    fs::write(&path, serde_json::to_string_pretty(&other).unwrap()).unwrap();
+                }
+            }
+            let (report, code) = fixture.revive("shepherd-1", false, &mut kick);
+            assert_eq!(code, 75, "{damaged}: {report}");
+            assert_eq!(report["status"], "queued", "{damaged}: {report}");
+            assert!(
+                report["detail"].as_str().unwrap().contains(&format!(
+                    "canonical request file {} is unreadable, so no older receipt can answer for it",
+                    path.display()
+                )),
+                "{damaged}: {report}"
+            );
+            assert!(
+                report.get("orphan_custody_unrestored").is_none(),
+                "{damaged} borrowed the older custody: {report}"
+            );
+        }
+        // A pipe at the canonical name answers the same way without
+        // waiting for a writer; the budget wraps the replay alone.
+        fs::remove_file(&path).unwrap();
+        crate::restore::pipe_at(&path);
+        let replay_directory = fixture.directory.clone();
+        let replay_incident = fixture.record.incident.clone();
+        let replay_record = moved.clone();
+        let unreadable = crate::restore::without_hanging(
+            "stale replay pipe",
+            std::slice::from_ref(&path),
+            move || {
+                matches!(
+                    crate::team_driver::terminal_action_by_request(
+                        &replay_directory,
+                        Some(&replay_record),
+                        &replay_incident,
+                        "shepherd-1",
+                        &TeamActFixture::revive_action(),
+                        false,
+                        &TeamActFixture::requester(),
+                    ),
+                    crate::team_driver::StaleActionReplay::UnreadableCanonical(_)
+                )
+            },
+        );
+        assert!(unreadable, "a piped replacement borrowed an older receipt");
+        // A readable canonical file for this id whose visible fields
+        // differ doesn't block that fallback (#3437 review). Damage
+        // blocks it because the file may be a pending replacement
+        // nobody can prove, while a sound document proves itself a
+        // different request the repeat didn't name, whichever field
+        // tells them apart. Retained state therefore still answers,
+        // on exactly the one hash its visible fields name, and the
+        // report carries that entry's fields rather than the file's.
+        fs::remove_file(&path).unwrap();
+        let mut other_kind = TeamActFixture::requester();
+        other_kind.kind = "other".to_owned();
+        let mut other_label = TeamActFixture::requester();
+        other_label.label = "someone-else".to_owned();
+        for (different, action, dry_run, requester) in [
+            (
+                "another lane",
+                crate::team_driver::TeamAction::Revive {
+                    agent: "other-lane".to_owned(),
+                },
+                false,
+                TeamActFixture::requester(),
+            ),
+            (
+                "a dry run",
+                TeamActFixture::revive_action(),
+                true,
+                TeamActFixture::requester(),
+            ),
+            (
+                "another requester kind",
+                TeamActFixture::revive_action(),
+                false,
+                other_kind,
+            ),
+            (
+                "another requester label",
+                TeamActFixture::revive_action(),
+                false,
+                other_label,
+            ),
+        ] {
+            let request = crate::team_driver::new_action_request(
+                &fixture.record.incident,
+                json!({"boot_id": "boot-a", "user_manager": "invocation:m2"}),
+                "shepherd-1",
+                &action,
+                dry_run,
+                requester,
+                150.0,
+            )
+            .unwrap();
+            assert_ne!(request.action_sha256, older.action_sha256, "{different}");
+            let document = serde_json::to_string_pretty(&request).unwrap();
+            fs::write(&path, &document).unwrap();
+            let (report, code) = fixture.revive("shepherd-1", false, &mut kick);
+            assert_eq!(code, 0, "{different}: {report}");
+            assert_eq!(report["status"], "done", "{different}: {report}");
+            assert_eq!(report["dry_run"], false, "{different}: {report}");
+            assert_eq!(
+                report["requester"]["kind"], "agent",
+                "{different}: {report}"
+            );
+            assert_eq!(
+                report["requester"]["label"], "test",
+                "{different}: {report}"
+            );
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1"]),
+                "{different}: {report}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                document,
+                "{different}: the replay rewrote another request's file"
+            );
+        }
+        // With no matching file, exactly one state hash reads back.
+        fs::remove_file(&path).unwrap();
+        let (report, code) = fixture.revive("shepherd-1", false, &mut kick);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "{report}"
+        );
+        // Two state hashes with the same visible fields don't.
+        let mut ambiguous = older;
+        ambiguous.action_sha256 = replacement.action_sha256.clone();
+        moved.actions.push(ambiguous);
+        crate::team_driver::save_record(&fixture.directory, &mut moved, 200.0).unwrap();
+        let (report, code) = fixture.revive("shepherd-1", false, &mut kick);
+        assert_eq!(code, 1, "ambiguous state hashes answered: {report}");
+        assert_eq!(kicks.get(), 0, "a stale repeat kicked");
+    }
+
+    #[test]
+    fn team_act_polls_keep_every_prompt_any_poll_proved() {
+        // #3437 review. Each poll used to replace the latest action
+        // wholesale, so custody one reading held vanished when the
+        // next read a rewritten state, and a state that turned
+        // corrupt mid-poll discarded the lot with no JSON. The kick
+        // closure scripts the poll that follows it, since a wait of
+        // 0 still checks once.
+        for terminal in [false, true] {
+            let fixture = TeamActFixture::new(if terminal { "poll-done" } else { "poll" });
+            let (_, hash) = fixture.enqueue("shepherd-1");
+            let mut entry = fixture.entry("shepherd-1", &hash);
+            entry.status = "running".to_owned();
+            entry.orphan_custody_unrestored = vec!["old-1".to_owned()];
+            fixture.save(vec![entry.clone()]);
+            let mut rewritten = entry;
+            rewritten.orphan_custody_unrestored = vec!["old-2".to_owned()];
+            if terminal {
+                rewritten.status = "done".to_owned();
+                rewritten.detail = "revive completed".to_owned();
+                rewritten.verify_ok = Some(true);
+                rewritten.exit_code = None;
+            }
+            let kicks = std::cell::Cell::new(0_usize);
+            let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+                kicks.set(kicks.get() + 1);
+                fixture.save(vec![rewritten.clone()]);
+                false
+            });
+            assert_eq!(kicks.get(), 1, "terminal={terminal} {report}");
+            assert_eq!(code, if terminal { 0 } else { 75 }, "{report}");
+            assert_eq!(
+                report["status"],
+                if terminal { "done" } else { "running" },
+                "{report}"
+            );
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1", "old-2"]),
+                "{report}"
+            );
+            assert!(
+                report["warnings"]
+                    .to_string()
+                    .contains("except old-1, old-2"),
+                "{report}"
+            );
+        }
+
+        // State turning corrupt between the kick and the poll: the
+        // request file alone reads queued, but that doesn't demote
+        // the running action the first reading proved, and the
+        // unreadable state outranks the failed kick in the detail.
+        let fixture = TeamActFixture::new("corrupt-poll");
+        let (_, hash) = fixture.enqueue("shepherd-1");
+        let mut entry = fixture.entry("shepherd-1", &hash);
+        entry.status = "running".to_owned();
+        entry.orphan_custody_unrestored = vec!["old-1".to_owned()];
+        fixture.save(vec![entry]);
+        let kicks = std::cell::Cell::new(0_usize);
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            kicks.set(kicks.get() + 1);
+            fs::write(fixture.directory.join("state.json"), "{not json").unwrap();
+            true
+        });
+        assert_eq!(kicks.get(), 1, "{report}");
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "running", "{report}");
+        assert_eq!(
+            report["detail"], "driver state unreadable; request remains pending",
+            "{report}"
+        );
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "{report}"
+        );
+
+        // A receipt is terminal authority even when state can't be
+        // read, and it still absorbs what the earlier poll proved.
+        let fixture = TeamActFixture::new("corrupt-receipt");
+        let (path, hash) = fixture.enqueue("shepherd-1");
+        let mut entry = fixture.entry("shepherd-1", &hash);
+        entry.status = "running".to_owned();
+        entry.orphan_custody_unrestored = vec!["old-1".to_owned()];
+        fixture.save(vec![entry]);
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            fs::write(fixture.directory.join("state.json"), "{not json").unwrap();
+            TeamActFixture::add_receipt(&path, "revive completed", json!(["old-2"]));
+            true
+        });
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["status"], "done", "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1", "old-2"]),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn team_act_polls_keep_a_retirement_any_poll_proved() {
+        // The poll merge and the short report (#3437 loser
+        // retirement), and the one leg here with a constructed row,
+        // labelled as such: `TeamActFixture` is a document-level
+        // fixture with no lane in it, so nothing in this test claims
+        // a journal really moved. The driver tests are that proof.
+        // What this pins is the merge — a rewritten state that never
+        // saw the retirement mustn't take it out of what the caller
+        // already proved, a receipt standing alone has to carry it
+        // in, and a retirement with no ids left still reaches both
+        // short reports.
+        let row_for = |fixture: &TeamActFixture, ids: &[&str]| {
+            expected_retirement(
+                &fixture.registry,
+                "older-generation",
+                b"constructed journal bytes, not a retired file",
+                ids,
+                false,
+            )
+        };
+        let assert_report = |report: &Value, row: &Value| {
+            assert_eq!(
+                report["retired_switch_journals"],
+                json!([row.clone()]),
+                "{report}"
+            );
+            let warnings = report["warnings"].as_array().unwrap();
+            assert_eq!(
+                warnings
+                    .iter()
+                    .filter(|warning| warning
+                        .as_str()
+                        .is_some_and(|w| w.starts_with("superseded switch journal retirement:")))
+                    .count(),
+                1,
+                "{report}"
+            );
+            assert!(
+                !report.to_string().contains("older-generation"),
+                "a raw former token reached the report: {report}"
+            );
+        };
+        for terminal in [false, true] {
+            let fixture = TeamActFixture::new(if terminal {
+                "poll-retired-done"
+            } else {
+                "poll-retired"
+            });
+            let row = row_for(&fixture, &["journal-1"]);
+            let (_, hash) = fixture.enqueue("shepherd-1");
+            let mut entry = fixture.entry("shepherd-1", &hash);
+            entry.status = "running".to_owned();
+            entry.orphan_custody_unrestored = vec!["old-1".to_owned(), "journal-1".to_owned()];
+            entry.retired_switch_journals = vec![serde_json::from_value(row.clone()).unwrap()];
+            fixture.save(vec![entry.clone()]);
+            // The rewritten state holds only part of the set and no
+            // retirement at all, as an older writer's rewrite does.
+            let mut rewritten = entry;
+            rewritten.orphan_custody_unrestored = vec!["old-2".to_owned()];
+            rewritten.retired_switch_journals = Vec::new();
+            rewritten.warnings = Vec::new();
+            if terminal {
+                rewritten.status = "done".to_owned();
+                rewritten.detail = "revive completed".to_owned();
+                rewritten.verify_ok = Some(true);
+                rewritten.exit_code = None;
+            }
+            let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+                fixture.save(vec![rewritten.clone()]);
+                false
+            });
+            assert_eq!(code, if terminal { 0 } else { 75 }, "{report}");
+            assert_eq!(
+                report["status"],
+                if terminal { "done" } else { "running" },
+                "{report}"
+            );
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1", "journal-1", "old-2"]),
+                "{report}"
+            );
+            assert_report(&report, &row);
+            assert_eq!(
+                report["warnings"]
+                    .to_string()
+                    .matches("(journal-1)")
+                    .count(),
+                1,
+                "{report}"
+            );
+        }
+
+        // A receipt is terminal authority even when state can't be
+        // read, and the retirement it holds joins what the earlier
+        // poll proved rather than replacing it.
+        let fixture = TeamActFixture::new("poll-retired-receipt");
+        let row = row_for(&fixture, &["journal-1"]);
+        let (path, hash) = fixture.enqueue("shepherd-1");
+        let mut entry = fixture.entry("shepherd-1", &hash);
+        entry.status = "running".to_owned();
+        entry.orphan_custody_unrestored = vec!["old-1".to_owned()];
+        fixture.save(vec![entry]);
+        let receipt_row = row.clone();
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            fs::write(fixture.directory.join("state.json"), "{not json").unwrap();
+            let mut document: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            document["receipt"] = json!({
+                "status": "done",
+                "detail": "revive completed",
+                "verify_ok": true,
+                "finished_at": 180.0,
+                "exit_code": 0,
+                "orphan_custody_unrestored": ["old-2", "journal-1"],
+                "retired_switch_journals": [receipt_row.clone()],
+            });
+            fs::write(&path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+            true
+        });
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["status"], "done", "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1", "old-2", "journal-1"]),
+            "{report}"
+        );
+        assert_report(&report, &row);
+
+        // A retirement that named no prompts still reaches the
+        // terminal and pending reports, with no ids field beside it:
+        // folding the row under the ids would read that lane as a
+        // clean queue that never moved a file.
+        let fixture = TeamActFixture::new("poll-retired-empty");
+        let empty = row_for(&fixture, &[]);
+        let (_, hash) = fixture.enqueue("shepherd-1");
+        let mut action = fixture.entry("shepherd-1", &hash);
+        action.retired_switch_journals = vec![serde_json::from_value(empty.clone()).unwrap()];
+        crate::team_driver::merge_custody_into_action(&mut action, &[], &[], &[]);
+        action.status = "done".to_owned();
+        action.detail = "revive completed".to_owned();
+        let terminal = team_act_terminal_report(
+            &fixture.registry,
+            &fixture.record.incident,
+            "shepherd-1",
+            "revive",
+            &action,
+            0,
+            false,
+        );
+        action.status = "running".to_owned();
+        let pending = team_act_pending_report(
+            &fixture.registry,
+            &fixture.record.incident,
+            "shepherd-1",
+            "revive",
+            Some(&action),
+            "still pending",
+            false,
+        );
+        for report in [&terminal, &pending] {
+            assert_report(report, &empty);
+            assert!(
+                report.get("orphan_custody_unrestored").is_none(),
+                "{report}"
+            );
+            assert_eq!(report["warnings"].as_array().unwrap().len(), 1, "{report}");
+        }
+    }
+
+    #[test]
+    fn team_act_polls_drop_a_plan_once_a_real_outcome_answers() {
+        // #3437 loser retirement, third review blocker 3, the
+        // polling half, with constructed rows on the same terms as
+        // the test above: the driver tests prove a journal really
+        // moved, and this pins the merge that unions custody across
+        // polls. A poll that saw the plan early mustn't keep it once
+        // a later poll carries the real outcome, least of all where
+        // that outcome retired nothing and no row identity exists
+        // to clear the plan with.
+        let rows_for = |fixture: &TeamActFixture| {
+            (
+                expected_retirement(
+                    &fixture.registry,
+                    "older-generation",
+                    b"constructed journal bytes, not a retired file",
+                    &["journal-1"],
+                    true,
+                ),
+                expected_retirement(
+                    &fixture.registry,
+                    "older-generation",
+                    b"constructed journal bytes, not a retired file",
+                    &["journal-1"],
+                    false,
+                ),
+            )
+        };
+        let assert_no_plan = |report: &Value| {
+            assert!(
+                !report.to_string().contains("would retire")
+                    && !report.to_string().contains("\"dry_run\":true"),
+                "a poll kept the plan past its outcome: {report}"
+            );
+        };
+
+        // State answers the later poll: running with the plan first,
+        // then a finished revive that retired nothing.
+        let fixture = TeamActFixture::new("poll-plan-answered");
+        let (dry, _real) = rows_for(&fixture);
+        let (_, hash) = fixture.enqueue("shepherd-1");
+        let mut entry = fixture.entry("shepherd-1", &hash);
+        entry.status = "running".to_owned();
+        entry.orphan_custody_unrestored = vec!["old-1".to_owned(), "journal-1".to_owned()];
+        entry.retired_switch_journals = vec![serde_json::from_value(dry.clone()).unwrap()];
+        fixture.save(vec![entry.clone()]);
+        let mut finished = entry;
+        finished.status = "done".to_owned();
+        finished.detail = "revive completed".to_owned();
+        finished.verify_ok = Some(true);
+        finished.retired_switch_journals = Vec::new();
+        finished.retirement_outcome_known = true;
+        finished.warnings = Vec::new();
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            fixture.save(vec![finished.clone()]);
+            false
+        });
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["status"], "done", "{report}");
+        assert_no_plan(&report);
+        assert!(report.get("retired_switch_journals").is_none(), "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1", "journal-1"]),
+            "dropping the plan took the custody ids with it: {report}"
+        );
+
+        // The receipt alone answers, beside corrupt state and
+        // progress that still quotes the plan: the flag in the
+        // receipt has to clear both the file's copy and the one the
+        // early poll proved.
+        let fixture = TeamActFixture::new("poll-plan-receipt");
+        let (dry, _real) = rows_for(&fixture);
+        let (path, hash) = fixture.enqueue("shepherd-1");
+        let mut entry = fixture.entry("shepherd-1", &hash);
+        entry.status = "running".to_owned();
+        entry.orphan_custody_unrestored = vec!["old-1".to_owned()];
+        entry.retired_switch_journals = vec![serde_json::from_value(dry.clone()).unwrap()];
+        fixture.save(vec![entry]);
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            fs::write(fixture.directory.join("state.json"), "{not json").unwrap();
+            let mut document: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            document["retired_switch_journals"] = json!([dry.clone()]);
+            document["receipt"] = json!({
+                "status": "done",
+                "detail": "revive completed",
+                "verify_ok": true,
+                "finished_at": 180.0,
+                "exit_code": 0,
+                "orphan_custody_unrestored": ["old-1", "journal-1"],
+                "retirement_outcome_known": true,
+            });
+            fs::write(&path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+            true
+        });
+        assert_eq!(code, 0, "{report}");
+        assert_no_plan(&report);
+        assert!(report.get("retired_switch_journals").is_none(), "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1", "journal-1"]),
+            "{report}"
+        );
+
+        // The other direction is the stale copy: an early poll
+        // proves the outcome and its real row while the action is
+        // still running, then an older writer's state quotes the
+        // plan again. The flag doesn't move backwards, so the
+        // pending report keeps the real retirement alone.
+        let fixture = TeamActFixture::new("poll-plan-stale");
+        let (dry, real) = rows_for(&fixture);
+        let (_, hash) = fixture.enqueue("shepherd-1");
+        let mut entry = fixture.entry("shepherd-1", &hash);
+        entry.status = "running".to_owned();
+        entry.orphan_custody_unrestored = vec!["old-1".to_owned(), "journal-1".to_owned()];
+        entry.retired_switch_journals = vec![serde_json::from_value(real.clone()).unwrap()];
+        entry.retirement_outcome_known = true;
+        fixture.save(vec![entry.clone()]);
+        let mut stale = entry;
+        stale.retired_switch_journals = vec![serde_json::from_value(dry).unwrap()];
+        stale.retirement_outcome_known = false;
+        stale.warnings = Vec::new();
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            fixture.save(vec![stale.clone()]);
+            false
+        });
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "running", "{report}");
+        assert_no_plan(&report);
+        assert_eq!(
+            report["retired_switch_journals"],
+            json!([real]),
+            "the stale copy lost the real retirement: {report}"
+        );
+    }
+
+    #[test]
+    fn team_act_polls_keep_damage_and_never_revive_a_retracted_id() {
+        // #3437 review. The polling union here used to be its own
+        // rule over the ids alone, which had two ways to lie: it
+        // quoted a dead candidate's prompt again from whichever
+        // stale copy a later poll read, and it dropped the damage
+        // a reading couldn't get past, warnings included, whenever
+        // the newest record supplied the fields.
+        let carry_damage = "the custody carry couldn't be read";
+        let journal_damage = "the revive journal list couldn't be read";
+        let fixture = TeamActFixture::new("retracted-poll");
+        let (_, hash) = fixture.enqueue("shepherd-1");
+        let mut previous = fixture.entry("shepherd-1", &hash);
+        previous.status = "running".to_owned();
+        previous.orphan_custody_unrestored = vec!["old-1".to_owned(), "candidate-9".to_owned()];
+        previous.orphan_custody_damage = vec![carry_damage.to_owned()];
+        let mut found = previous.clone();
+        found.orphan_custody_unrestored = vec!["candidate-9".to_owned(), "old-2".to_owned()];
+        found.orphan_custody_damage = vec![journal_damage.to_owned(), carry_damage.to_owned()];
+        found.orphan_custody_retracted = vec!["candidate-9".to_owned()];
+        // A retraction in the newest reading takes the id out of
+        // what earlier polls proved too, and the damage unions in
+        // the order the polls met it, once each.
+        let merged = absorb_team_act_poll(Some(previous), found.clone(), true);
+        assert_eq!(
+            merged.orphan_custody_unrestored,
+            ["old-1", "old-2"],
+            "{merged:?}"
+        );
+        assert_eq!(
+            merged.orphan_custody_damage,
+            [carry_damage, journal_damage],
+            "{merged:?}"
+        );
+        assert_eq!(
+            merged.orphan_custody_retracted,
+            ["candidate-9"],
+            "{merged:?}"
+        );
+        let warnings = merged.warnings.join("\n");
+        assert!(warnings.contains("except old-1, old-2"), "{merged:?}");
+        assert!(warnings.contains(carry_damage), "{merged:?}");
+        assert!(warnings.contains(journal_damage), "{merged:?}");
+        assert!(!warnings.contains("candidate-9"), "{merged:?}");
+
+        // The other direction is the stale copy: a later poll that
+        // never saw the abandonment quotes the candidate again,
+        // and the retraction the caller already proved still wins,
+        // whether state answered for that reading or only the
+        // request file did.
+        let mut stale = found;
+        stale.orphan_custody_unrestored = vec!["candidate-9".to_owned(), "old-3".to_owned()];
+        stale.orphan_custody_damage = Vec::new();
+        stale.orphan_custody_retracted = Vec::new();
+        for state_answered in [true, false] {
+            let merged = absorb_team_act_poll(Some(merged.clone()), stale.clone(), state_answered);
+            assert_eq!(
+                merged.orphan_custody_unrestored,
+                ["old-1", "old-2", "old-3"],
+                "state_answered={state_answered} {merged:?}"
+            );
+            assert_eq!(
+                merged.orphan_custody_damage,
+                [carry_damage, journal_damage],
+                "{merged:?}"
+            );
+            assert!(
+                !merged.warnings.join("\n").contains("candidate-9"),
+                "{merged:?}"
+            );
+        }
+
+        // Damage alone survives a poll that found nothing at all,
+        // and a first reading gets the same merge rather than its
+        // stored warnings trusted as they stand.
+        let mut damaged = stale.clone();
+        damaged.orphan_custody_unrestored = vec!["candidate-9".to_owned()];
+        damaged.orphan_custody_damage = vec![carry_damage.to_owned()];
+        damaged.orphan_custody_retracted = vec!["candidate-9".to_owned()];
+        damaged.warnings = vec!["a warning from before the damage".to_owned()];
+        let first = absorb_team_act_poll(None, damaged, true);
+        assert!(first.orphan_custody_unrestored.is_empty(), "{first:?}");
+        assert_eq!(first.orphan_custody_damage, [carry_damage], "{first:?}");
+        assert!(
+            first.warnings.join("\n").contains(carry_damage),
+            "{first:?}"
+        );
+        assert!(
+            !first.warnings.join("\n").contains("before the damage"),
+            "{first:?}"
+        );
+        let mut bare = stale;
+        bare.orphan_custody_unrestored = Vec::new();
+        let merged = absorb_team_act_poll(Some(first), bare, true);
+        assert!(merged.orphan_custody_unrestored.is_empty(), "{merged:?}");
+        assert_eq!(merged.orphan_custody_damage, [carry_damage], "{merged:?}");
+        assert_eq!(
+            merged.orphan_custody_retracted,
+            ["candidate-9"],
+            "{merged:?}"
+        );
+        assert!(
+            merged.warnings.join("\n").contains(carry_damage),
+            "{merged:?}"
+        );
+
+        // Through the flow, with the kick scripting the rewritten
+        // state the one poll reads: the snapshot may already have
+        // taken the candidate out of the newest record, and the
+        // report still has to lose it from the set the first
+        // reading proved, beside both damage sentences.
+        let fixture = TeamActFixture::new("retracted-flow");
+        let (_, hash) = fixture.enqueue("shepherd-1");
+        let mut entry = fixture.entry("shepherd-1", &hash);
+        entry.status = "running".to_owned();
+        entry.orphan_custody_unrestored = vec!["old-1".to_owned(), "candidate-9".to_owned()];
+        entry.orphan_custody_damage = vec![carry_damage.to_owned()];
+        fixture.save(vec![entry.clone()]);
+        let mut rewritten = entry;
+        rewritten.orphan_custody_unrestored = vec!["candidate-9".to_owned(), "old-2".to_owned()];
+        rewritten.orphan_custody_damage = vec![journal_damage.to_owned()];
+        rewritten.orphan_custody_retracted = vec!["candidate-9".to_owned()];
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || {
+            fixture.save(vec![rewritten.clone()]);
+            false
+        });
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "running", "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1", "old-2"]),
+            "{report}"
+        );
+        let warnings = report["warnings"].to_string();
+        assert!(warnings.contains(carry_damage), "{report}");
+        assert!(warnings.contains(journal_damage), "{report}");
+        assert!(!warnings.contains("candidate-9"), "{report}");
+        assert!(!report.to_string().contains("candidate-9"), "{report}");
+
+        // A pending report whose only custody is damage says so
+        // rather than answering with the status alone.
+        let fixture = TeamActFixture::new("damage-flow");
+        let (_, hash) = fixture.enqueue("shepherd-1");
+        let mut entry = fixture.entry("shepherd-1", &hash);
+        entry.status = "running".to_owned();
+        entry.orphan_custody_damage = vec![carry_damage.to_owned()];
+        fixture.save(vec![entry]);
+        let (report, code) = fixture.revive("shepherd-1", false, &mut || false);
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "running", "{report}");
+        assert!(
+            report.get("orphan_custody_unrestored").is_none(),
+            "{report}"
+        );
+        assert!(
+            report["warnings"].to_string().contains(carry_damage),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_team_act_poll_never_unions_across_requests() {
+        // The flow can't produce a mismatched reading now that the
+        // snapshot answers under the enqueued hash, so the identity
+        // guard gets its shapes directly, beside the two demotion
+        // rules the flow cases don't separate.
+        let fixture = TeamActFixture::new("identity");
+        let (_, hash) = fixture.enqueue("shepherd-1");
+        let mut previous = fixture.entry("shepherd-1", &hash);
+        previous.status = "running".to_owned();
+        previous.orphan_custody_unrestored = vec!["old-1".to_owned()];
+        let mut found = previous.clone();
+        found.orphan_custody_unrestored = vec!["old-2".to_owned()];
+        for mutate in [
+            (|action: &mut crate::team_driver::ActionRecord| {
+                action.incident = "000000000000".to_owned();
+            }) as fn(&mut crate::team_driver::ActionRecord),
+            |action: &mut crate::team_driver::ActionRecord| {
+                action.request_id = "other".to_owned();
+            },
+            |action: &mut crate::team_driver::ActionRecord| {
+                action.action_sha256 = "0".repeat(64);
+            },
+        ] {
+            let mut other = found.clone();
+            mutate(&mut other);
+            let merged = absorb_team_act_poll(Some(previous.clone()), other, true);
+            assert_eq!(merged.orphan_custody_unrestored, ["old-2"], "{merged:?}");
+        }
+        // State itself answering keeps the newest fields, a requeue
+        // after recovery included; a ledger-only reading only
+        // promotes, through the running marker.
+        let mut requeued = found.clone();
+        requeued.status = "queued".to_owned();
+        let merged = absorb_team_act_poll(Some(previous.clone()), requeued.clone(), true);
+        assert_eq!(merged.status, "queued", "{merged:?}");
+        assert_eq!(
+            merged.orphan_custody_unrestored,
+            ["old-1", "old-2"],
+            "{merged:?}"
+        );
+        let merged = absorb_team_act_poll(Some(previous.clone()), requeued, false);
+        assert_eq!(merged.status, "running", "{merged:?}");
+        let mut queued = previous;
+        queued.status = "queued".to_owned();
+        let merged = absorb_team_act_poll(Some(queued), found, false);
+        assert_eq!(merged.status, "running", "{merged:?}");
+        assert_eq!(
+            merged.orphan_custody_unrestored,
+            ["old-1", "old-2"],
+            "{merged:?}"
+        );
+        assert!(
+            merged.warnings[0].contains("except old-1, old-2"),
+            "{merged:?}"
+        );
+    }
+
+    #[test]
+    fn team_act_enqueue_only_and_refusals_never_kick() {
+        let fixture = TeamActFixture::new("enqueue-only");
+        let kicks = std::cell::Cell::new(0_usize);
+        let (report, code) = fixture.revive("pending", true, &mut || {
+            kicks.set(kicks.get() + 1);
+            false
+        });
+        assert_eq!(kicks.get(), 0, "{report}");
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "queued", "{report}");
+        assert_eq!(report["detail"], "enqueued without kick", "{report}");
+
+        let (path, _) = fixture.enqueue("finished");
+        TeamActFixture::add_receipt(&path, "revive completed", json!(["old-1"]));
+        let (report, code) = fixture.revive("finished", true, &mut || {
+            kicks.set(kicks.get() + 1);
+            false
+        });
+        assert_eq!(kicks.get(), 0, "{report}");
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["status"], "done", "{report}");
+        assert_eq!(
+            report["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "{report}"
+        );
+
+        // A corrupt state doesn't turn enqueue-only into an abort
+        // either, and the pending report says so.
+        fs::write(fixture.directory.join("state.json"), "{not json").unwrap();
+        let (report, code) = fixture.revive("pending", true, &mut || {
+            kicks.set(kicks.get() + 1);
+            false
+        });
+        assert_eq!(kicks.get(), 0, "{report}");
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(
+            report["detail"], "driver state unreadable; enqueued without kick",
+            "{report}"
+        );
+        fs::remove_file(fixture.directory.join("state.json")).unwrap();
+
+        // Refusals answer JSON before any kick is even considered,
+        // and a stale incident enqueues nothing.
+        let (report, code) = fixture.act(
+            "000000000000",
+            "stale",
+            &TeamActFixture::revive_action(),
+            false,
+            &mut || {
+                kicks.set(kicks.get() + 1);
+                false
+            },
+        );
+        assert_eq!(kicks.get(), 0, "{report}");
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(report["status"], "refused", "{report}");
+        assert_eq!(report["detail"], "stale incident", "{report}");
+        assert!(
+            !fixture
+                .directory
+                .join("actions")
+                .join("000000000000-stale.json")
+                .exists(),
+            "a stale incident enqueued a request"
+        );
+        let (report, code) = fixture.act(
+            &fixture.record.incident,
+            "finished",
+            &crate::team_driver::TeamAction::Facts,
+            false,
+            &mut || {
+                kicks.set(kicks.get() + 1);
+                false
+            },
+        );
+        assert_eq!(kicks.get(), 0, "{report}");
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(report["status"], "refused", "{report}");
+        assert_eq!(
+            report["detail"], "request refused or hash conflict",
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_broken_driver_configuration_doesnt_stop_team_act_reaching_the_ledger() {
+        // #3437 review. The ledger flow had its tests, but the arm
+        // around it put `?` on driver preparation first, so a
+        // broken `restore.json` killed an `--enqueue-only` request
+        // and a terminal receipt replay before anyone read the
+        // ledger — the opposite of what the help promises, and
+        // neither of those runs a driver at all. This drives the
+        // command itself, with a host that only pins the epoch the
+        // fixture derived its record from.
+        struct TeamActHost {
+            initial_namespace: bool,
+        }
+        impl crate::restore::Host for TeamActHost {
+            fn boot_id(&self) -> crate::agent::AgentResult<String> {
+                Ok("boot-a".to_owned())
+            }
+            fn user_manager_id(&self) -> Option<String> {
+                Some("invocation:m1".to_owned())
+            }
+            fn boot_time(&self) -> Option<u64> {
+                Some(0)
+            }
+            fn now(&self) -> f64 {
+                200.0
+            }
+            fn sleep(&self, _duration: Duration) {}
+            fn in_initial_pid_namespace(&self) -> bool {
+                self.initial_namespace
+            }
+            fn run(
+                &self,
+                _argv: &[String],
+                _cwd: Option<&Path>,
+                _timeout: Duration,
+            ) -> crate::restore::CommandOutcome {
+                crate::restore::CommandOutcome::default()
+            }
+        }
+        let fixture = TeamActFixture::new("broken-config");
+        fs::write(fixture.registry.join("restore.json"), "{not json").unwrap();
+        let herdr = fixture.registry.join("missing-herdr");
+        let host = TeamActHost {
+            initial_namespace: true,
+        };
+        let act = |request_id: &str, enqueue_only: bool| TeamAct {
+            driver: TeamDriverFlags {
+                state_dir: Some(fixture.state.clone()),
+                startup_timeout: 30.0,
+                handoff_timeout_seconds: 1800,
+                ack_timeout_seconds: 1800,
+                // Named and absent, so no configuration on the
+                // machine running the test can join in.
+                escalation_config: Some(fixture.registry.join("missing-escalation.toml")),
+            },
+            incident: fixture.record.incident.clone(),
+            request_id: request_id.to_owned(),
+            dry_run: false,
+            // A wait of 0 still polls once, so nothing here sleeps.
+            wait_seconds: 0,
+            enqueue_only,
+            action: TeamActAction::Revive {
+                agent: "lane".to_owned(),
+            },
+        };
+        let run = |act: &TeamAct, host: &TeamActHost| match run_team_act_command(
+            &fixture.registry,
+            &herdr,
+            act,
+            host,
+        ) {
+            Ok(answer) => answer,
+            Err(error) => panic!("team act aborted: {}", failure_message(&error)),
+        };
+
+        // The checks that belong before the ledger stay there: an
+        // invalid id and a descendant namespace name no request
+        // it should accept, broken configuration or not, and
+        // neither one creates the actions directory.
+        let (report, code) = run(&act("../escape", false), &host);
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(report["status"], "refused", "{report}");
+        assert_eq!(report["detail"], "invalid request id", "{report}");
+        let (report, code) = run(
+            &act("namespaced", false),
+            &TeamActHost {
+                initial_namespace: false,
+            },
+        );
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(report["status"], "refused", "{report}");
+        assert_eq!(report["detail"], "host namespace required", "{report}");
+        assert!(
+            !fixture.directory.join("actions").exists(),
+            "a refusal before the ledger enqueued something"
+        );
+
+        // Enqueueing through the command first is what makes the
+        // repeats below identical, since the requester hash then
+        // matches whatever this process proves.
+        let (report, code) = run(&act("shepherd-1", true), &host);
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["schema"], "agentctl-team-act/v1", "{report}");
+        assert_eq!(report["status"], "queued", "{report}");
+        assert_eq!(report["detail"], "enqueued without kick", "{report}");
+        let path = fixture
+            .directory
+            .join("actions")
+            .join(format!("{}-shepherd-1.json", fixture.record.incident));
+        assert!(path.is_file(), "enqueue-only recorded no request");
+
+        // A waiting call is where preparation becomes necessary,
+        // so that's where its error surfaces: the kick fails, the
+        // command still polls, and the caller gets the pending
+        // request as JSON instead of a bare abort.
+        let (report, code) = run(&act("shepherd-1", false), &host);
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "queued", "{report}");
+        assert_eq!(
+            report["detail"], "driver kick failed; request remains pending",
+            "{report}"
+        );
+
+        // The same request, once a driver has finished it, replays
+        // its receipt and custody under the broken configuration,
+        // waiting or enqueue-only alike.
+        TeamActFixture::add_receipt(&path, "revive completed", json!(["old-1"]));
+        for enqueue_only in [false, true] {
+            let (report, code) = run(&act("shepherd-1", enqueue_only), &host);
+            assert_eq!(code, 0, "enqueue_only={enqueue_only} {report}");
+            assert_eq!(report["status"], "done", "{report}");
+            assert_eq!(report["detail"], "revive completed", "{report}");
+            assert_eq!(
+                report["orphan_custody_unrestored"],
+                json!(["old-1"]),
+                "{report}"
+            );
+            assert!(
+                report["warnings"].to_string().contains("except old-1"),
+                "{report}"
+            );
+        }
+
+        // A pipe at any file preparation reads is a broken
+        // configuration, not a hang (#3437 review): holding only
+        // the error back did nothing while the plain read itself
+        // waited for a writer, so the invalid-id refusal, the
+        // enqueue and the replay all blocked here.
+        let pipe = |path: &Path| {
+            let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: the name is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        };
+        fs::remove_file(fixture.registry.join("restore.json")).unwrap();
+        pipe(&fixture.registry.join("restore.json"));
+        let (report, code) = run(&act("../escape", false), &host);
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(report["detail"], "invalid request id", "{report}");
+        let (report, code) = run(&act("shepherd-1", true), &host);
+        assert_eq!(code, 0, "a pipe blocked the replay: {report}");
+        assert_eq!(report["status"], "done", "{report}");
+        let (report, code) = run(&act("shepherd-2", true), &host);
+        assert_eq!(code, 75, "a pipe blocked the enqueue: {report}");
+        assert_eq!(report["status"], "queued", "{report}");
+        fs::remove_file(fixture.registry.join("restore.json")).unwrap();
+        fs::write(
+            fixture.registry.join("restore.json"),
+            r#"{"schema":"agentctl-restore/v1"}"#,
+        )
+        .unwrap();
+        pipe(&fixture.registry.join("watch.json"));
+        let (report, code) = run(&act("shepherd-3", true), &host);
+        assert_eq!(code, 75, "a watch pipe blocked the enqueue: {report}");
+        assert_eq!(report["status"], "queued", "{report}");
+        fs::remove_file(fixture.registry.join("watch.json")).unwrap();
+        pipe(&fixture.registry.join("missing-escalation.toml"));
+        let (report, code) = run(&act("shepherd-3", false), &host);
+        assert_eq!(code, 75, "an escalation pipe hung the wait: {report}");
+        assert_eq!(
+            report["detail"], "driver kick failed; request remains pending",
+            "{report}"
+        );
+
+        // The ledger directory itself is the prerequisite rather
+        // than driver preparation, so a state root that can't hold
+        // one still fails outright.
+        let blocked = fixture.registry.join("blocked-state");
+        fs::write(&blocked, "a file where the state root should be").unwrap();
+        let mut unreachable = act("other", true);
+        unreachable.driver.state_dir = Some(blocked);
+        assert!(
+            run_team_act_command(&fixture.registry, &herdr, &unreachable, &host).is_err(),
+            "an unusable ledger directory answered as though a request stood"
+        );
+    }
+
+    #[test]
+    fn a_waiting_team_act_doesnt_hang_on_a_piped_alarm() {
+        // #3437 review: preparation already refused pipes by name,
+        // but a waiting call then kicked, and every kick report
+        // reads `alarm.json` through the report reader — even the
+        // started-unit one, which runs no driver at all. That read
+        // blocked, so the command hung behind a file none of the
+        // configuration tests reached.
+        struct AnsweringHost;
+        impl crate::restore::Host for AnsweringHost {
+            fn boot_id(&self) -> crate::agent::AgentResult<String> {
+                Ok("boot-a".to_owned())
+            }
+            fn user_manager_id(&self) -> Option<String> {
+                Some("invocation:m1".to_owned())
+            }
+            fn boot_time(&self) -> Option<u64> {
+                Some(0)
+            }
+            fn now(&self) -> f64 {
+                200.0
+            }
+            fn sleep(&self, _duration: Duration) {}
+            fn in_initial_pid_namespace(&self) -> bool {
+                true
+            }
+            fn run(
+                &self,
+                _argv: &[String],
+                _cwd: Option<&Path>,
+                _timeout: Duration,
+            ) -> crate::restore::CommandOutcome {
+                // The manager answers and starts the driver unit,
+                // which is the kick that only builds a report.
+                crate::restore::CommandOutcome {
+                    status: Some(0),
+                    ..crate::restore::CommandOutcome::default()
+                }
+            }
+        }
+        let fixture = TeamActFixture::new("piped-alarm");
+        fs::write(
+            fixture.registry.join("restore.json"),
+            r#"{"schema":"agentctl-restore/v1"}"#,
+        )
+        .unwrap();
+        let alarm = fixture.directory.join("alarm.json");
+        crate::restore::pipe_at(&alarm);
+        let registry = fixture.registry.clone();
+        let herdr = fixture.registry.join("missing-herdr");
+        let act = TeamAct {
+            driver: TeamDriverFlags {
+                state_dir: Some(fixture.state.clone()),
+                startup_timeout: 30.0,
+                handoff_timeout_seconds: 1800,
+                ack_timeout_seconds: 1800,
+                escalation_config: Some(fixture.registry.join("missing-escalation.toml")),
+            },
+            incident: fixture.record.incident.clone(),
+            request_id: "shepherd-1".to_owned(),
+            dry_run: false,
+            wait_seconds: 0,
+            enqueue_only: false,
+            action: TeamActAction::Revive {
+                agent: "lane".to_owned(),
+            },
+        };
+        let (report, code) = crate::restore::without_hanging(
+            "a waiting team act",
+            std::slice::from_ref(&alarm),
+            move || {
+                run_team_act_command(&registry, &herdr, &act, &AnsweringHost)
+                    .unwrap_or_else(|error| panic!("team act aborted: {}", failure_message(&error)))
+            },
+        );
+        assert_eq!(code, 75, "{report}");
+        assert_eq!(report["status"], "queued", "{report}");
+        assert_eq!(
+            report["detail"], "still pending",
+            "the kick didn't succeed through its report: {report}"
+        );
+        assert!(
+            fixture
+                .directory
+                .join("actions")
+                .join(format!("{}-shepherd-1.json", fixture.record.incident))
+                .is_file(),
+            "the waiting call recorded no request"
+        );
+    }
+
+    #[test]
+    fn a_custody_report_prints_before_any_tab_moves() {
+        // #3437 review. Plain restart consumed its custody and then
+        // called Herdr, and replace did the same, so a kill or a
+        // hang in either move took the report with it; only revive
+        // printed first. The arms register data now and hold no tab
+        // call at all, which the source scan below pins, while this
+        // case pins the helper's ordering — a subprocess case would
+        // need a fake Herdr and a blocking socket before `restart`
+        // got anywhere near a tab.
+        let log = std::cell::RefCell::new(Vec::new());
+        print_json_before_tab_move(
+            &json!({"name": "lane", "orphan_custody_unrestored": ["old-1"]}),
+            Some(DeferredTabMove::One("lane".to_owned())),
+            |value: &Value| {
+                log.borrow_mut()
+                    .push(format!("print {}", value["name"].as_str().unwrap()));
+                Ok(())
+            },
+            |tab_move: DeferredTabMove| {
+                log.borrow_mut().push(format!("move {tab_move:?}"));
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *log.borrow(),
+            vec!["print lane".to_owned(), "move One(\"lane\")".to_owned()]
+        );
+
+        // A broken pipe still moves the tab before the error
+        // propagates, and the caller sees the original failure.
+        let log = std::cell::RefCell::new(Vec::new());
+        let error = print_json_before_tab_move(
+            &json!({"agents": []}),
+            Some(DeferredTabMove::EveryCoordinator),
+            |_value: &Value| {
+                log.borrow_mut().push("print".to_owned());
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            },
+            |tab_move: DeferredTabMove| {
+                log.borrow_mut().push(format!("move {tab_move:?}"));
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            *log.borrow(),
+            vec!["print".to_owned(), "move EveryCoordinator".to_owned()]
+        );
+
+        // Every other command in the shared tail deferred nothing,
+        // so nothing moves.
+        let log = std::cell::RefCell::new(Vec::new());
+        print_json_before_tab_move(
+            &json!({"name": "lane"}),
+            None,
+            |_value: &Value| {
+                log.borrow_mut().push("print".to_owned());
+                Ok(())
+            },
+            |tab_move: DeferredTabMove| {
+                log.borrow_mut().push(format!("move {tab_move:?}"));
+            },
+        )
+        .unwrap();
+        assert_eq!(*log.borrow(), vec!["print".to_owned()]);
+    }
+
+    #[test]
+    fn a_deferred_tab_move_names_the_lane_that_actually_stands() {
+        // #3437 review. Replace registered the typed name, but a
+        // replace with `--name` renamed the lane and kept no alias
+        // for the old one, so the control-side lookup found no
+        // record and the coordinator's tab stayed wherever the
+        // launch had left it. Resolving aliases there wouldn't
+        // have fixed `--name`, since there's no alias to resolve;
+        // the result already carries the effective name.
+        let alias = json!({"old": "old-coord", "new": "coord"});
+        for (case, result, typed, alias_used, expected) in [
+            // The rename landed, so the new lane's tab moves.
+            (
+                "renamed",
+                json!({"name": "mu-parser"}),
+                "coord",
+                None,
+                "mu-parser",
+            ),
+            // The rename is still owed, which leaves the effective
+            // name the old one — the tab that should move.
+            (
+                "owed rename",
+                json!({"name": "coord", "warnings": ["rename to mu-parser owed: locked"]}),
+                "coord",
+                None,
+                "coord",
+            ),
+            // A restart result carries the typed name, and the
+            // shared tail rewrites aliases only later.
+            (
+                "typed alias",
+                json!({"name": "old-coord"}),
+                "old-coord",
+                Some(&alias),
+                "coord",
+            ),
+            // Entering through an alias and then renaming again
+            // keeps the final name: the alias remaps only a target
+            // that still equals its old name.
+            (
+                "alias, then renamed",
+                json!({"name": "mu-parser"}),
+                "old-coord",
+                Some(&alias),
+                "mu-parser",
+            ),
+            // No name in the result falls back to what was typed,
+            // and that word still goes through the alias.
+            ("missing name", json!({}), "coord", None, "coord"),
+            (
+                "missing name, typed alias",
+                json!({"name": Value::Null}),
+                "old-coord",
+                Some(&alias),
+                "coord",
+            ),
+            ("empty name", json!({"name": ""}), "coord", None, "coord"),
+        ] {
+            assert_eq!(
+                deferred_tab_move_for(&result, typed, alias_used),
+                DeferredTabMove::One(expected.to_owned()),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_and_replace_register_a_tab_move_instead_of_calling_herdr() {
+        // #3437 review, the structural half of the ordering above.
+        // No in-process fixture can reach these arms, since `run`
+        // builds its concrete client with no injection point, so
+        // this follows the crate's other source scans: read the
+        // production source from the manifest, drop the tests, and
+        // judge the arms between their own markers. A renamed arm
+        // fails the marker lookup loudly rather than scanning the
+        // wrong text, and a new tab call in either shared-tail arm
+        // fails here until someone reviews whose report it stands
+        // in front of. Each arm also has to name its tab through
+        // the effective-name helper, since registering the typed
+        // name again is exactly what lost a renamed coordinator's
+        // tab, and the helper's own cases can't tell whether an
+        // arm still calls it.
+        let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli.rs"))
+            .expect("read cli.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap_or("");
+        let revive_at = production
+            .find("        Commands::Revive(value) => {")
+            .expect("revive arm marker; update this scan");
+        let restart_at = production
+            .find("        Commands::Restart(value) => {")
+            .expect("restart arm marker; update this scan");
+        let replace_at = production
+            .find("        Commands::Replace(value) => {")
+            .expect("replace arm marker; update this scan");
+        let shutdown_at = production
+            .find("        Commands::Shutdown(value) => {")
+            .expect("shutdown arm marker; update this scan");
+        assert!(
+            revive_at < restart_at && restart_at < replace_at && replace_at < shutdown_at,
+            "the arms aren't in the order this scan slices"
+        );
+        for (name, arm) in [
+            ("restart", &production[restart_at..replace_at]),
+            ("replace", &production[replace_at..shutdown_at]),
+        ] {
+            assert_eq!(
+                arm.matches("deferred_tab_move =").count(),
+                1,
+                "{name} should register exactly one deferred tab move"
+            );
+            assert_eq!(
+                arm.matches("deferred_tab_move_for(&result,").count(),
+                1,
+                "{name} should name that move from its result"
+            );
+            assert!(
+                !arm.contains("DeferredTabMove::One("),
+                "{name} names a tab itself instead of asking the helper"
+            );
+            for call in [
+                ".bring_coordinator_tab_forward(",
+                ".bring_every_coordinator_tab_forward(",
+                "move_deferred_tabs(",
+                "print_json_before_tab_move(",
+            ] {
+                assert!(
+                    !arm.contains(call),
+                    "{name} calls {call} itself instead of leaving the \
+                     finished report to the shared tail"
+                );
+            }
+        }
+        // A named revive prints for itself, so it may call the tab
+        // helpers, but it names the lane the same way. `--all`
+        // beside it still moves every coordinator.
+        let revive = &production[revive_at..restart_at];
+        assert_eq!(
+            revive.matches("deferred_tab_move_for(&result,").count(),
+            1,
+            "a named revive should name its tab from its result"
+        );
+        assert!(
+            !revive.contains("DeferredTabMove::One("),
+            "revive names a tab itself instead of asking the helper"
+        );
+        assert!(revive.contains("DeferredTabMove::EveryCoordinator"));
     }
 
     #[test]

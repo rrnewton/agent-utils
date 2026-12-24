@@ -29,7 +29,7 @@
 //! what is still missing. The configuration is `<registry>/restore.json`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -44,7 +44,10 @@ use sha2::{Digest, Sha256};
 use crate::agent::{AgentError, DrainOptions, SendKind};
 use crate::profiles::UnknownKeys;
 use crate::subagents::{
-    queue_drain_row_ok, AdoptOptions, ManagedAgents, ManagedApi, StopOptions,
+    composed_custody_from_row, merge_retired, name_composed_in_error, name_custody_in_result,
+    queue_drain_row_ok, read_regular_file, read_regular_file_up_to, token_marker,
+    trim_reported_orphan_custody, unrestored_ids, AdoptOptions, ComposedCustody, CustodyJudgement,
+    ManagedAgents, ManagedApi, ReportedOrphanCustody, RetiredJournal, StopOptions,
     INFLIGHT_BOUND_SECONDS,
 };
 use crate::team_verify::{pin_for, Pin};
@@ -526,6 +529,25 @@ pub struct RestoreConfig {
     pub(crate) unknown: UnknownKeys,
 }
 
+/// One configuration file's text, or `None` when nothing stands
+/// there (#3437 review). The custody reader's terms, since these
+/// files are reached by commands that run no restore at all: a
+/// pipe at `restore.json` used to block `team act --enqueue-only`,
+/// a terminal replay and even the invalid-id refusal, because the
+/// preparation that loads it runs before the ledger and only its
+/// error is held back. A dangling link refuses by name too, rather
+/// than reading as an empty configuration.
+pub(crate) fn read_config_text(path: &Path) -> Result<Option<String>> {
+    let bytes = read_regular_file(path)
+        .map_err(|error| fail(format!("cannot read {}: {error}", path.display())))?;
+    bytes
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|error| fail(format!("cannot read {}: {error}", path.display())))
+        })
+        .transpose()
+}
+
 impl RestoreConfig {
     /// Every configured team unit, early units first and a name kept
     /// only once (#1975). Restore starts each list as written; every
@@ -557,16 +579,10 @@ impl RestoreConfig {
 
     fn load_inner(registry: &Path, warn_unknown: bool) -> Result<Self> {
         let path = registry.join(CONFIG_FILE);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::empty());
-            }
-            Err(error) => {
-                return Err(fail(format!("cannot read {}: {error}", path.display())));
-            }
-        };
-        Self::parse(&text, &path, warn_unknown)
+        match read_config_text(&path)? {
+            Some(text) => Self::parse(&text, &path, warn_unknown),
+            None => Ok(Self::empty()),
+        }
     }
 
     /// Parse and validate one `restore.json` document already read.
@@ -661,11 +677,12 @@ impl RestoreConfig {
     fn load_for_watch_warnings(registry: &Path, warn: bool) -> Result<Self> {
         let restore_path = registry.join(CONFIG_FILE);
         let watch_path = registry.join(WATCH_CONFIG_FILE);
-        let keys_in = |path: &Path| -> Vec<&'static str> {
-            let Ok(text) = fs::read_to_string(path) else {
-                return Vec::new();
-            };
-            let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        // Each file is read once, on the config reader's terms
+        // (#3437 review): asking which watch keys a file holds used
+        // to be a second plain read of both files, so fixing the
+        // loaders alone would have left the pipe hanging here.
+        let keys_in = |text: Option<&str>| -> Vec<&'static str> {
+            let Some(Ok(doc)) = text.map(serde_json::from_str::<Value>) else {
                 return Vec::new();
             };
             WATCH_KEYS
@@ -674,24 +691,20 @@ impl RestoreConfig {
                 .filter(|k| doc.get(*k).is_some())
                 .collect()
         };
-        let restore_keys = keys_in(&restore_path);
-        let mut config = if warn {
-            Self::load(registry)?
-        } else {
-            Self::load_quiet(registry)?
+        let restore_text = read_config_text(&restore_path)?;
+        let restore_keys = keys_in(restore_text.as_deref());
+        let mut config = match &restore_text {
+            Some(text) => Self::parse(text, &restore_path, warn)?,
+            None => Self::empty(),
         };
-        let watch_text = match fs::read_to_string(&watch_path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(fail(format!("cannot read {}: {e}", watch_path.display()))),
-        };
+        let watch_text = read_config_text(&watch_path)?;
         let Some(watch_text) = watch_text else {
             if warn && !restore_keys.is_empty() {
                 eprintln!("agentctl: warning: watch settings ({}) are in {}; their home is now {} (schema {WATCH_CONFIG_SCHEMA}); agentctl restore --migrate-watch-settings previews the move for this registry, and --apply makes it", restore_keys.join(", "), restore_path.display(), watch_path.display());
             }
             return Ok(config);
         };
-        let watch_keys = keys_in(&watch_path);
+        let watch_keys = keys_in(Some(&watch_text));
         for key in &watch_keys {
             if restore_keys.contains(key) {
                 return Err(fail(format!("{key} is set in both {} and {}; keep it in one file ({WATCH_CONFIG_FILE} is its home; agentctl restore --migrate-watch-settings drops an identical copy and refuses differing values)", watch_path.display(), restore_path.display())));
@@ -1912,6 +1925,34 @@ fn report_path(registry: &Path, config: &RestoreConfig, boot_id: &str) -> PathBu
 /// Every path a report for this boot may live at, in read order: the
 /// configured or current default location first, then each earlier one
 /// (#1359). `restore-teams` reads the same order.
+///
+/// Read order is location precedence, not recency, and every reader
+/// shares that assumption (#3437 review): `read_boot_report` takes
+/// the first report that counts, `boot_report_state` keeps the first
+/// completed and incomplete picks it meets, and display custody lets
+/// the first document answer each lane. That is right for the move
+/// these locations exist for, where an older build wrote the older
+/// directory and a newer one writes the current directory afterwards.
+/// It isn't right for a downgrade in the same boot: a build old enough
+/// to write an older location again, after a current report already
+/// exists, leaves the stale current report answering first, so its
+/// rows can shadow the downgrade's and a lane the downgrade retracted
+/// can come back in display custody.
+///
+/// Sorting the candidates by `started_at` doesn't soundly repair
+/// that, which is why this order still stands. `started_at` is the
+/// wall clock, and boot is exactly when that clock gets corrected:
+/// a pre-identity report written before a backward correction can carry a
+/// later stamp than the current report written after it, so sorting
+/// would break the ordinary upgrade to fix the rarer downgrade. A
+/// report whose stamp is missing or hand-edited has nothing sound
+/// to sort by either. The completed pick also isn't a
+/// recency question at all, since an incomplete newer attempt
+/// deliberately doesn't shadow a completed older one, and giving
+/// display custody its own order would let the strict rows and the
+/// rows beside them come from different attempts. Repairing the
+/// downgrade needs a durable per-boot attempt order that older
+/// builds already wrote, and no field in the report is one.
 pub fn candidate_report_paths(
     registry: &Path,
     config: &RestoreConfig,
@@ -1973,28 +2014,127 @@ fn report_agent_names(report: &Value) -> Vec<String> {
     names
 }
 
-/// Whether a report found at `path` may count for `registry` (#2218).
-/// A report inside the registry (its current or own earlier locations,
-/// or an explicit `report_dir`) counts as today. Only a report from the
-/// SHARED state directory — one
-/// host directory every registry's older builds wrote to — must prove it
-/// belongs to this registry; an unprovable one counts for nobody, so a
-/// registry never reads another registry's restore outcome as its own.
+/// Whether a report found at `path` may count for `registry`
+/// (#2218), in one fixed order: a recorded identity decides first,
+/// wherever the file stands; an identity-less report inside the
+/// registry counts; anything else must prove itself by names.
+///
+/// Identity first is what stops a report stamped for another team
+/// counting just because somebody left it in this registry's
+/// current, older or explicit-inside directory (#3437 review).
+/// Inside second is what the documentation always promised, and
+/// the old `report_dir.is_none()` condition didn't deliver it: an
+/// explicit directory under the registry is still the registry's
+/// own, so a pre-identity partial there — no rows yet, so no names
+/// to prove anything by — still counts. The shared state directory
+/// and an explicit directory outside the registry prove nothing by
+/// location either way, since registries can name the same one and
+/// the boot-keyed file then belongs to whichever team wrote last.
+/// The explicit case used to count outright here while the
+/// display-custody reader demanded the proof, so the strict rows —
+/// the ones that resume lanes and mint consumable sidecars — were
+/// exactly the rows a shared explicit directory could lend another
+/// team.
+///
+/// The residual is bounded and deliberate. Reports gained
+/// `registry_id` on 2026-11-24, so a same-boot upgrade from a build
+/// before that date can lose an explicit-outside report that also
+/// can't prove itself by names: a partial with no rows, or one
+/// naming a coordinator the configuration no longer knows. The
+/// restore reruns rather than replaying a report nobody can
+/// attribute, which costs a second pass instead of lending one
+/// team another's outcome. Inside pre-identity reports keep the
+/// terms they always had.
+///
+/// The name proof outside stays a subset test, and it has to: a
+/// registry's own report often names only part of its lanes, so
+/// demanding equality would refuse the genuine article. A smaller
+/// team whose lanes happen to form a subset of a larger one's can
+/// therefore still lend that team a replay from a shared
+/// directory. What it can't lend is custody. Custody fields arrived
+/// long after `registry_id`, so an identity-less report carrying
+/// any of them isn't a pre-identity report at all — it's a newer document
+/// with its identity stripped or hand-edited away — and outside the
+/// registry it counts for nobody, however well its names fit. The
+/// guard lives here rather than in a reader because every disk
+/// reader of boot reports already shares this filter.
 pub(crate) fn report_counts_for_registry(
     registry: &Path,
     config: &RestoreConfig,
     path: &Path,
     report: &Value,
-    shared: Option<&Path>,
 ) -> bool {
-    if config.report_dir.is_some() {
-        return true;
+    if let Some(recorded) = recorded_report_identity(registry, report) {
+        return recorded;
     }
-    let from_shared = shared.is_some_and(|directory| path.parent() == Some(directory));
-    if !from_shared {
-        return true;
+    // Canonical where both sides resolve, so a symlinked spelling
+    // of the registry still reads as inside and a symlink inside
+    // the registry pointing at a shared directory doesn't. The
+    // lexical answer only covers a path that won't resolve, which
+    // a report somebody just read ordinarily isn't.
+    let inside = match (fs::canonicalize(registry), fs::canonicalize(path)) {
+        (Ok(registry), Ok(path)) => path.starts_with(registry),
+        _ => path.starts_with(registry),
+    };
+    inside
+        || (!report_carries_custody(report)
+            && shared_report_belongs_to_registry(registry, config, report))
+}
+
+/// Whether `report` carries custody anywhere in it (#3437 review):
+/// an `orphan_custody_*` key in any row, or one of the two custody
+/// collections beside the rows. The walk doesn't stop at the shapes
+/// today's writer emits, since the point is recognising a document
+/// no pre-identity build could have written, and a hand-edited one
+/// can put the field where it likes. Keys decide rather than values,
+/// so an empty consumable subset counts exactly as a full one does.
+fn report_carries_custody(report: &Value) -> bool {
+    match report {
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            key.starts_with("orphan_custody_")
+                || matches!(
+                    key.as_str(),
+                    "removed_lane_custody" | "unjudged_lane_custody" | "retired_switch_journals"
+                )
+                || report_carries_custody(value)
+        }),
+        Value::Array(rows) => rows.iter().any(report_carries_custody),
+        _ => false,
     }
-    shared_report_belongs_to_registry(registry, config, report)
+}
+
+/// What a report's own recorded identity says about `registry`, or
+/// `None` where it records none (#2218). `registry_id` answers
+/// before `registry_path`, as it always has: the id is the stable
+/// per-team key, while the path is its plain spelling for a reader.
+/// A path alone compares canonically where it resolves, so a report
+/// naming this registry through a symlink still counts, and one
+/// naming a directory that's gone compares as written rather than
+/// borrowing whatever stands there now.
+fn recorded_report_identity(registry: &Path, report: &Value) -> Option<bool> {
+    if let Some(recorded) = report["registry_id"].as_str() {
+        return Some(recorded == team_key(registry));
+    }
+    let recorded = report["registry_path"].as_str()?;
+    let recorded_path = Path::new(recorded);
+    let recorded_canonical =
+        fs::canonicalize(recorded_path).unwrap_or_else(|_| recorded_path.to_path_buf());
+    let own_canonical = fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf());
+    Some(recorded_canonical == own_canonical)
+}
+
+/// Whether `report` names `boot_id` itself, wherever the file stands.
+/// Every real report names its boot, in the partial and final
+/// documents alike, and a recorded epoch that names one has to agree
+/// with it; a report naming no boot, or another one, counts for
+/// nobody (#3437 review). The strict readers take the same terms as
+/// the display one, so a misfiled report can't resume a lane the
+/// display reader wouldn't even name.
+pub(crate) fn report_names_boot(report: &Value, boot_id: &str) -> bool {
+    report["boot_id"].as_str() == Some(boot_id)
+        && report["epoch"]["boot_id"]
+            .as_str()
+            .is_none_or(|boot| boot == boot_id)
 }
 
 /// The proof a shared-directory report belongs to `registry` (#2218): a
@@ -2007,15 +2147,8 @@ fn shared_report_belongs_to_registry(
     config: &RestoreConfig,
     report: &Value,
 ) -> bool {
-    if let Some(recorded) = report["registry_id"].as_str() {
-        return recorded == team_key(registry);
-    }
-    if let Some(recorded) = report["registry_path"].as_str() {
-        let recorded_path = Path::new(recorded);
-        let recorded_canonical =
-            fs::canonicalize(recorded_path).unwrap_or_else(|_| recorded_path.to_path_buf());
-        let own_canonical = fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf());
-        return recorded_canonical == own_canonical;
+    if let Some(recorded) = recorded_report_identity(registry, report) {
+        return recorded;
     }
     let names = report_agent_names(report);
     if names.is_empty() {
@@ -2063,25 +2196,437 @@ fn foreign_shared_report_in(
     }
     let path = shared?.join(format!("{boot_id}.json"));
     let report = read_report(&path)?;
-    (!shared_report_belongs_to_registry(registry, config, &report)).then_some(path)
+    // The readers' own filter, so this notice can't call a report
+    // foreign that one of them counted — a shared directory that
+    // happens to stand inside the registry included.
+    (report_names_boot(&report, boot_id)
+        && !report_counts_for_registry(registry, config, &path, &report))
+    .then_some(path)
 }
 
 /// This boot's existing report and where it was found: the current location
 /// first, then the earlier ones, so a same-boot report from an older build
-/// still satisfies the already-restored and watch checks.
-fn read_boot_report(
+/// still satisfies the already-restored and watch checks. Every reader
+/// of a boot report goes through here (#3437 review) — restore,
+/// restore-teams, team verify's probe and the driver's ack deadline —
+/// because the copies that didn't were exactly the ones missing half
+/// the filter, judging live lanes or naming a notice from a misfiled
+/// or foreign report in a shared explicit directory.
+pub(crate) fn read_boot_report(
     registry: &Path,
     config: &RestoreConfig,
     boot_id: &str,
 ) -> Option<(PathBuf, Value)> {
-    let shared = default_report_dir();
     candidate_report_paths(registry, config, boot_id)
         .into_iter()
         .find_map(|path| {
             let report = read_report(&path)?;
-            report_counts_for_registry(registry, config, &path, &report, shared.as_deref())
-                .then_some((path, report))
+            (report_names_boot(&report, boot_id)
+                && report_counts_for_registry(registry, config, &path, &report))
+            .then_some((path, report))
         })
+}
+
+/// Whether two readings hold the same custody set: the same ids
+/// and the same retractions, in whatever order either reading
+/// happened to write them (#3437 review). Damage doesn't answer
+/// here, because a carry that broke between attempts adds a
+/// sentence to a set nobody changed — comparing the whole reading
+/// made an excluded row that gained damage indistinguishable from
+/// a different set, order of the sentences included, and dropped
+/// the generation marker the damage was the reason to keep. A set
+/// with neither ids nor retractions matches nothing: damage alone
+/// doesn't say whose prompts went unnamed, so an earlier clean
+/// row's marker mustn't bind it. A replacement, whose ids are
+/// `None`, matches nothing either.
+fn same_custody_set(one: &ComposedCustody, other: &ComposedCustody) -> bool {
+    one.ids
+        .as_deref()
+        .is_some_and(|ids| !(ids.is_empty() && one.retracted.is_empty()))
+        && custody_ids_and_retractions_match(one, other)
+}
+
+/// Whether two readings hold the same ids and retractions, empty
+/// ones included. The display closure asks this rather than
+/// [`same_custody_set`], because narrowing a claim isn't binding
+/// one: a damage-only row still has to hear a document that called
+/// its damage unbound, bound it elsewhere, or saw no damage at all,
+/// while no marker may ride in for it from any of them.
+fn custody_ids_and_retractions_match(one: &ComposedCustody, other: &ComposedCustody) -> bool {
+    fn sorted(values: &[String]) -> Vec<&str> {
+        let mut sorted: Vec<&str> = values.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted
+    }
+    let (Some(one_ids), Some(other_ids)) = (&one.ids, &other.ids) else {
+        return false;
+    };
+    sorted(one_ids) == sorted(other_ids) && sorted(&one.retracted) == sorted(&other.retracted)
+}
+
+/// Every removed-lane entry and display row this boot's reports
+/// recorded, from every candidate location that provably belongs
+/// to this registry (#3437 review). Seeding keeps its strict
+/// filter — only an incomplete report from this exact epoch
+/// resumes anything — but custody is display-only here, so
+/// neither a second user-manager restart nor a forced run after
+/// completion may erase it when the new attempt's first progress
+/// write replaces the boot-keyed file. The driver forces every
+/// restore it launches, which makes that the ordinary path
+/// rather than an operator's corner, and a lane still sitting in
+/// a completed row needs the row map as plainly as a lane an
+/// earlier attempt already converted to an entry: removed before
+/// the forced run it keeps its ids apart, and returning behind a
+/// damaged carry its row names them beside the damage. Nothing in
+/// the map can spend anything, since a sidecar comes only from
+/// the strict revived rows or a revive this run judged.
+///
+/// The filter is the strict readers' own ([`report_counts_for_registry`]
+/// beside [`report_names_boot`]), so the strict report is always one
+/// of the documents below and its rows don't join again at the end:
+/// joining them was what let an unproved explicit directory lend
+/// another team's custody on the real path, after this reader had
+/// refused that same report. What differs here is only the epoch and
+/// completion, which display custody doesn't care about.
+///
+/// Locations answer in read order, one lane at a time, and the first
+/// document that rows a lane wins for that lane whole (#3437
+/// review). Unioning every location let a stale report resurrect a
+/// candidate a newer attempt had retracted, and it kept quoting ids
+/// a judged row had cleared. Per lane rather than per document is
+/// what keeps an incomplete current report from shadowing a lane it
+/// never reached: that lane falls through to the earlier location,
+/// while a lane the current report did row — clean, retracted or
+/// damaged alike — is answered by that row alone. An
+/// `unjudged_lane_custody` entry counts as the document's answer
+/// where it has no row, since that's the custody a killed or gated
+/// attempt seeded for a lane it never decided, already chosen on
+/// these terms. Removed entries are a separate channel, because a
+/// returning lane's entry stands beside its new row on purpose, but
+/// they take the same precedence among themselves.
+///
+/// A generation marker is the winning document's where it has one
+/// and no same-set document contradicts it, and a skip or refusal
+/// that held a token stamps its own now. The closure below runs
+/// whether or not the winner has a marker (#3437 review): read
+/// order isn't recency, since a same-boot downgrade can write a
+/// older location after the current report, so a bound winner
+/// can't outrank another document holding the same set that called
+/// it unbound, bound it to another generation, or doesn't hold
+/// exactly the winner's damage — a sentence either side saw alone
+/// counts, document by document rather than against their union,
+/// since damage dropping out of a newer account says as much as
+/// damage arriving in one. Damage-only rows go through the closure
+/// too, clean same-set documents included; that only ever narrows
+/// what the winner claimed, and no marker rides in for one.
+/// Consulting them only ever narrows
+/// the claim — a contradicted marker goes, and the flag rides in —
+/// and a display row holds no consumable subset, so nothing
+/// becomes spendable that wasn't.
+/// Where the winner has none — an exclusion, an undecidable record,
+/// a row from a build that stamped nothing — one unmarked row no
+/// longer drops the marker entirely, but the marker only rides in
+/// from an earlier document holding the same custody set
+/// ([`same_custody_set`]: ids and retractions, damage apart), and
+/// only where every such document agrees on it. Anything looser
+/// would bind ids to a generation nothing proved judged them, and
+/// the marker is what a later row drops a replacement's inheritance
+/// by. A registry with one location has no earlier document to ride
+/// in from, so the rows themselves keep the marker where they can:
+/// a token in hand stamps one, and a row with no token keeps the
+/// prior row's where its set didn't move. What stays unmarked is
+/// the row whose set did move with no token in hand, since nobody
+/// can say which generation the new prompts belong to. An unbound
+/// display rides on the winning document's terms beside the marker,
+/// and a marker that rides in from an unbound earlier document
+/// brings the flag with it, since the flag is part of what that
+/// marker was allowed to claim. The flag doesn't need a marker to
+/// ride on (#3437 review): a row that spends nothing deliberately
+/// takes no marker when it's unbound, so markerless-and-unbound is
+/// the ordinary spelling, a contradicted marker is two generations
+/// by the documents' own account, and damage no same-set document
+/// agrees on exactly is damage nobody bound.
+fn prior_display_custody(
+    registry: &Path,
+    config: &RestoreConfig,
+    boot_id: &str,
+) -> (Vec<Value>, BTreeMap<String, Value>) {
+    prior_display_custody_in(registry, config, boot_id, default_report_dir())
+}
+
+/// [`prior_display_custody`] with the shared directory named (tests).
+fn prior_display_custody_in(
+    registry: &Path,
+    config: &RestoreConfig,
+    boot_id: &str,
+    shared: Option<PathBuf>,
+) -> (Vec<Value>, BTreeMap<String, Value>) {
+    fn by_lane<'a>(rows: impl Iterator<Item = &'a Value>) -> BTreeMap<String, Vec<&'a Value>> {
+        let mut lanes: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+        for row in rows {
+            if let Some(name) = row["name"].as_str() {
+                lanes.entry(name.to_owned()).or_default().push(row);
+            }
+        }
+        lanes
+    }
+    // One document's answer for one lane. A real report rows a lane
+    // once, so duplicates are hand-edited; they merge with the
+    // retractions winning, as a single row's own retractions do, and
+    // a marker survives only where the document doesn't contradict
+    // itself about the generation. The union is unbound where any row
+    // that contributed said so, and where the document contradicts
+    // itself outright, since two markers over one merged set is two
+    // generations by the document's own account.
+    fn document_custody(rows: &[&Value]) -> (ComposedCustody, Option<String>, bool) {
+        let mut custody = ComposedCustody::earlier(&[]);
+        let mut ids: Vec<String> = Vec::new();
+        let mut markers: Vec<String> = Vec::new();
+        let mut unbound = false;
+        for row in rows {
+            let found = saved_custody_from_row(row);
+            unbound |= display_unbound(row) && custody_display_needs_binding(&found);
+            for id in found.ids.unwrap_or_default() {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            for sentence in found.damage {
+                if !custody.damage.contains(&sentence) {
+                    custody.damage.push(sentence);
+                }
+            }
+            for id in found.retracted {
+                if !custody.retracted.contains(&id) {
+                    custody.retracted.push(id);
+                }
+            }
+            // A real retirement is a mutation record, not a
+            // reading a later one supersedes, so it unions here
+            // and across documents below. A planned one already
+            // went with the saved reading above, because this
+            // document can't say whether that plan ever happened.
+            merge_real_retired(&mut custody.retired, &found.retired);
+            if let Some(marker) = row["orphan_custody_generation"].as_str() {
+                if !markers.iter().any(|known| known == marker) {
+                    markers.push(marker.to_owned());
+                }
+            }
+        }
+        ids.retain(|id| !custody.retracted.contains(id));
+        custody.ids = Some(ids);
+        let marker = match markers.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        };
+        let unbound = custody_display_needs_binding(&custody) && (unbound || markers.len() > 1);
+        (custody, marker, unbound)
+    }
+
+    let reports: Vec<Value> = candidate_report_paths_in(registry, config, boot_id, shared)
+        .into_iter()
+        .filter_map(|path| {
+            let report = read_report(&path)?;
+            (report_names_boot(&report, boot_id)
+                && report_counts_for_registry(registry, config, &path, &report))
+            .then_some(report)
+        })
+        .collect();
+    // Every document's answer per lane, in read order: the first is
+    // the answer, and the rest stay only for the marker rule above.
+    let mut candidates: BTreeMap<String, Vec<(ComposedCustody, Option<String>, bool)>> =
+        BTreeMap::new();
+    let mut removed: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for report in &reports {
+        let rows = by_lane(
+            std::iter::once(&report["coordinator"])
+                .chain(report["agents"].as_array().into_iter().flatten()),
+        );
+        let unjudged = by_lane(
+            report["unjudged_lane_custody"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        );
+        for (name, entries) in &rows {
+            candidates
+                .entry(name.clone())
+                .or_default()
+                .push(document_custody(entries));
+        }
+        for (name, entries) in &unjudged {
+            if !rows.contains_key(name) {
+                candidates
+                    .entry(name.clone())
+                    .or_default()
+                    .push(document_custody(entries));
+            }
+        }
+        for (name, entries) in by_lane(
+            report["removed_lane_custody"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        ) {
+            // An entry holding nothing that stands doesn't shadow
+            // an earlier location's entry for the lane. A hand-edited
+            // empty entry and an entry standing only on a dry plan
+            // both read that way, while an empty loser a run really
+            // retired still answers for the lane.
+            if !removed.contains_key(&name)
+                && entries
+                    .iter()
+                    .any(|entry| custody_anything_stands(&saved_custody_from_row(entry)))
+            {
+                removed.insert(
+                    name,
+                    entries
+                        .into_iter()
+                        .map(|entry| {
+                            let mut entry = entry.clone();
+                            scrub_planned_retirements(&mut entry);
+                            entry
+                        })
+                        .filter(|entry| custody_anything_stands(&saved_custody_from_row(entry)))
+                        .collect(),
+                );
+            } else if let Some(held) = removed.get_mut(&name) {
+                // Read order isn't recency, so a later document may
+                // hold a real retirement the first one never saw.
+                // Only that mutation rides in; the first entry still
+                // answers for the ids, and a later plan rides nowhere.
+                let mut retired = Vec::new();
+                for entry in &entries {
+                    merge_real_retired(&mut retired, &saved_custody_from_row(entry).retired);
+                }
+                if !retired.is_empty() {
+                    let mut row = json!({"name": name});
+                    name_custody_in_result(
+                        &mut row,
+                        &ComposedCustody::earlier(&[]).then_retirement(&retired),
+                    );
+                    held.push(row);
+                }
+            }
+        }
+    }
+    let rows = candidates
+        .into_iter()
+        .filter_map(|(name, answers)| {
+            let (winner, marker, unbound) = answers.first()?;
+            // The first document answers for ids, damage and
+            // markers, but real retirements union over every
+            // document: a replay that only copied the winner lost
+            // a mutation an earlier attempt made and another
+            // location recorded. Plans union nowhere, in any
+            // digest, so a lane whose only custody was a dry plan
+            // has no display row here at all.
+            let mut custody_owned = winner.clone();
+            for (answer, _, _) in &answers[1..] {
+                merge_real_retired(&mut custody_owned.retired, &answer.retired);
+            }
+            let custody = &custody_owned;
+            if !custody_anything_stands(custody) {
+                return None;
+            }
+            let mut unbound = *unbound;
+            // The closure runs for a bound winner too (#3437
+            // review), with the winner's own marker in the set it
+            // judges: an `or_else` here meant a winner with a marker
+            // never consulted the same-set documents behind it, and
+            // read order isn't recency, so one of those may be the
+            // newer account of this set.
+            let marker = {
+                let mut markers: Vec<(&String, bool)> = Vec::new();
+                if let Some(marker) = marker {
+                    markers.push((marker, unbound));
+                }
+                let mut damage_disagrees = false;
+                for (earlier, marker, earlier_unbound) in answers[1..]
+                    .iter()
+                    .filter(|(earlier, _, _)| custody_ids_and_retractions_match(earlier, custody))
+                {
+                    // Each document answers for its own damage, in
+                    // both directions. A union let two documents
+                    // cover a winner's sentences between them when
+                    // neither held them all, and damage only an
+                    // earlier document saw passed entirely, although
+                    // that document may be the newer account and the
+                    // winner's clean claim is then the stale one.
+                    damage_disagrees |= custody
+                        .damage
+                        .iter()
+                        .any(|sentence| !earlier.damage.contains(sentence))
+                        || earlier
+                            .damage
+                            .iter()
+                            .any(|sentence| !custody.damage.contains(sentence));
+                    // The flag rides whether or not a marker does
+                    // (#3437 review): looking only at earlier
+                    // documents that carry one missed the ordinary
+                    // unbound row, which takes no marker on purpose.
+                    unbound |= *earlier_unbound;
+                    if let Some(marker) = marker {
+                        if !markers.iter().any(|(known, _)| known == &marker) {
+                            markers.push((marker, *earlier_unbound));
+                        } else if *earlier_unbound {
+                            // The same marker, claimed unbound by one
+                            // document and bound by another: the
+                            // narrower claim is the one that rides.
+                            for (known, claimed) in &mut markers {
+                                if known == &marker {
+                                    *claimed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Damage the documents that held this set don't
+                // agree on, and markers that contradict each other,
+                // each leave the display unbound (#3437 review):
+                // dropping a contradicted marker while keeping the
+                // winner's silence let a later single-token row stamp
+                // that token over the union. A winner that bound its
+                // own damage gets the same treatment, because a
+                // same-set document that never saw the sentence may
+                // be the newer one.
+                unbound |= damage_disagrees;
+                match markers.as_slice() {
+                    [(only, claimed)] => {
+                        unbound |= *claimed;
+                        // Narrowing a damage-only row isn't binding
+                        // it: where the winner brought no marker of
+                        // its own, an earlier document's doesn't ride
+                        // in, however exactly the damage agrees.
+                        (marker.is_some()
+                            || custody.ids.as_deref().is_some_and(|ids| {
+                                !(ids.is_empty() && custody.retracted.is_empty())
+                            }))
+                        .then(|| (*only).clone())
+                    }
+                    [] => None,
+                    _ => {
+                        unbound = true;
+                        None
+                    }
+                }
+            };
+            let mut row = json!({"name": name});
+            name_custody_in_result(&mut row, custody);
+            if let Some(marker) = marker {
+                row["orphan_custody_generation"] = json!(marker);
+            }
+            // The closure may only narrow a display, and a row
+            // holding a retirement alone displays no prompt for
+            // it to narrow: contradicted markers or damage only
+            // an earlier document saw drop the marker above, but
+            // they manufacture no unbound flag here.
+            stamp_display_unbound(&mut row, unbound && custody_display_needs_binding(custody));
+            Some((name, row))
+        })
+        .collect();
+    (removed.into_values().flatten().collect(), rows)
 }
 
 /// The completed report for `epoch`, scanning every candidate location in
@@ -2179,11 +2724,13 @@ fn boot_report_state_in(
     let mut predating: Option<PathBuf> = None;
     let mut incomplete: Option<(PathBuf, Value)> = None;
     let mut incomplete_predating: Option<(PathBuf, Value)> = None;
-    for path in candidate_report_paths_in(registry, config, &epoch.boot_id, shared.clone()) {
+    for path in candidate_report_paths_in(registry, config, &epoch.boot_id, shared) {
         let Some(report) = read_report(&path) else {
             continue;
         };
-        if !report_counts_for_registry(registry, config, &path, &report, shared.as_deref()) {
+        if !report_names_boot(&report, &epoch.boot_id)
+            || !report_counts_for_registry(registry, config, &path, &report)
+        {
             continue;
         }
         if report["complete"] != true {
@@ -2291,13 +2838,13 @@ pub fn migrate_reports(registry: &Path, config: &RestoreConfig, apply: bool) -> 
     Ok(report)
 }
 
-/// One configuration file's bytes, or `None` when it is not there.
-fn read_config_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(fail(format!("cannot read {}: {error}", path.display()))),
-    }
+/// One configuration file's bytes, or `None` when it is not there,
+/// on the config reader's terms (#3437 review): the migration
+/// judges both files whole, so a pipe or a dangling link at either
+/// one refuses by name instead of hanging or reading as absent.
+pub(crate) fn read_config_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    read_regular_file(path)
+        .map_err(|error| fail(format!("cannot read {}: {error}", path.display())))
 }
 
 /// One configuration file's text and the raw object the migration
@@ -2575,20 +3122,378 @@ pub fn migrate_watch_settings(registry: &Path, apply: bool) -> Result<Value> {
 }
 
 /// Read a previous report for this boot, if one exists and parses.
+///
+/// Unreadable stays unreadable (#3437 review): boot candidates,
+/// the driver alarm, watch and tab health all already treat a
+/// damaged report as no usable report, and refusing here would
+/// break that fallback. What changes is the wait — a pipe or a
+/// dangling link at a report or at `alarm.json` answers at once
+/// instead of hanging a waiting `team act` in its kick. The
+/// 1 MiB stop is the one this reader always had.
 pub fn read_report(path: &Path) -> Option<Value> {
-    let mut text = String::new();
-    File::open(path)
-        .ok()?
-        .take(1 << 20)
-        .read_to_string(&mut text)
-        .ok()?;
-    serde_json::from_str(&text).ok()
+    let bytes = read_regular_file_up_to(path, 1 << 20).ok().flatten()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// A FIFO at `path`, for a test that proves a reader doesn't wait
+/// for a writer that may never come.
+#[cfg(test)]
+pub(crate) fn pipe_at(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path; mkfifo only
+    // creates the node.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+}
+
+/// `work` on a thread, so a pipe regression fails a test instead
+/// of hanging the suite in an open (#3437 review).
+///
+/// Time alone can't judge it, because callers wrap whole fixtures
+/// here — a team verify, a waiting team act, a turnover — where
+/// the sibling helpers in `build_info` and `landing_queue` wrap one
+/// read and can afford their five seconds. A 30-second budget
+/// around a fixture turns a hot machine into a red test for the
+/// wrong reason, which the owner's test rules refuse outright. So
+/// the pipes answer instead, one at a time. After a generous
+/// interval with no result, each named FIFO gets a nonblocking
+/// writer: that open fails outright where no reader stands, so slow
+/// work that hasn't reached its read feels nothing, and where a
+/// reader does stand the writer stays open for another generous
+/// interval. A plain read released from its open by the writer
+/// blocks in the read itself, with no data and no end of file
+/// coming, while a checked reader refuses at once and goes.
+///
+/// The writer has to ask whether its reader is still there, because
+/// attaching isn't the verdict (#3437 review). A checked reader
+/// opens the FIFO before it judges the metadata, so a probe landing
+/// in that window — a preemption makes it wide — attaches to a
+/// reader that's about to refuse, and a fixture then running
+/// another minute used to fail for hanging on a pipe it had already
+/// refused. Polling the write end answers it: a FIFO writer with no
+/// readers reads `POLLERR`, so a reader that's gone detaches its
+/// writer, the clock for that pipe goes with it, and probing resumes
+/// for the read the fixture may not have reached yet. Only a reader
+/// still standing at the end of a whole grace interval has provably
+/// waited on the pipe.
+///
+/// A proven hang doesn't stop the probing either. Closing that
+/// pipe's writer is the end of file the read was waiting for, and
+/// the work then walks on into whatever it was going to hang on
+/// next; the earlier version disarmed every probe at the first
+/// verdict, so a second pipe spent the whole backstop before the
+/// test could fail. Each pipe keeps its own writer and its own
+/// clock instead, the verdict stays "hung on a pipe" however many
+/// pipes it took, and the failure waits for the thread rather than
+/// panicking over a fixture still mutating. A released pipe isn't
+/// probed again for a grace interval, since a writer reopening
+/// before the reader has taken its end of file can put that reader
+/// straight back to sleep; a fixture that reads the same pipe
+/// plainly twice still gets released the second time, just a grace
+/// interval later.
+///
+/// The last interval is a backstop, not a budget: work that names
+/// no pipes, or hangs somewhere else entirely, gets ten minutes
+/// before this helper names it rather than leaving the step's own
+/// timeout to guess. Callers should still name every pipe they
+/// plant, since an unnamed one can only meet that backstop.
+#[cfg(test)]
+pub(crate) fn without_hanging<T: Send + 'static>(
+    what: &str,
+    pipes: &[PathBuf],
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    without_hanging_within(
+        what,
+        pipes,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Duration::from_secs(600),
+        work,
+    )
+}
+
+/// What the pipe probe has done, for the helper's own test (#3437
+/// review). A checked-reader leg can't prove itself with a clock:
+/// the reader has to notice a writer and go before the grace runs
+/// out, so any grace short enough to keep the test honest is one a
+/// hot machine can spend on scheduling alone, and a generous one
+/// makes the test wait it out. These events take the clock out of
+/// it. The probe pauses after it attaches until the test releases
+/// it, the reader drops its end in between, and the work then waits
+/// for the detachment itself rather than returning on the drop —
+/// returning there would pass even where the helper never asked
+/// again, since a finished thread meets no verdict.
+#[cfg(test)]
+#[derive(Default)]
+struct PipeProbeEvents {
+    state: std::sync::Mutex<PipeProbeState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct PipeProbeState {
+    attached: usize,
+    detached: usize,
+    released: bool,
+}
+
+#[cfg(test)]
+impl PipeProbeEvents {
+    fn wait(&self, ready: impl Fn(&PipeProbeState) -> bool) {
+        let mut state = self.state.lock().unwrap();
+        while !ready(&state) {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    /// Record a writer standing on a pipe, then hold the probe there
+    /// until the test says the reader has gone.
+    fn attached(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.attached += 1;
+        }
+        self.changed.notify_all();
+        self.wait(|state| state.released);
+    }
+
+    fn detached(&self) {
+        self.state.lock().unwrap().detached += 1;
+        self.changed.notify_all();
+    }
+
+    fn wait_attached(&self) {
+        self.wait(|state| state.attached > 0);
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().released = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_detached(&self) {
+        self.wait(|state| state.detached > 0);
+    }
+}
+
+/// [`without_hanging`] with its intervals named, so its own test
+/// doesn't wait the generous ones out. Shortening them there is
+/// sound in a way a wall-clock budget isn't: a plain pipe read
+/// blocks however long the machine takes to schedule it, and the
+/// checked-reader leg synchronises on [`PipeProbeEvents`] instead
+/// of asking a grace interval to be long enough.
+#[cfg(test)]
+fn without_hanging_within<T: Send + 'static>(
+    what: &str,
+    pipes: &[PathBuf],
+    probe_after: Duration,
+    pipe_grace: Duration,
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    without_hanging_observed(what, pipes, probe_after, pipe_grace, limit, None, work)
+}
+
+/// [`without_hanging_within`], with the probe reporting what it does
+/// where a test asks it to.
+#[cfg(test)]
+fn without_hanging_observed<T: Send + 'static>(
+    what: &str,
+    pipes: &[PathBuf],
+    probe_after: Duration,
+    pipe_grace: Duration,
+    limit: Duration,
+    events: Option<std::sync::Arc<PipeProbeEvents>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileTypeExt;
+
+    /// Whether a reader still stands behind `writer`. A FIFO write
+    /// end whose readers have all gone polls `POLLERR`; a poll that
+    /// won't answer at all — interrupted, say — says nothing, so the
+    /// writer stays and the next pass asks again.
+    fn reader_stands(writer: &fs::File) -> bool {
+        let mut descriptor = libc::pollfd {
+            fd: writer.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd, retained for the call, and
+        // the descriptor belongs to `writer` for as long as it lasts.
+        let answered = unsafe { libc::poll(&raw mut descriptor, 1, 0) };
+        answered <= 0 || descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0
+    }
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    let started = Instant::now();
+    // One slot per named pipe: the writer standing on it and when
+    // that writer attached, beside the earliest the pipe gets probed
+    // again. Sharing a clock across pipes is what let one pipe's
+    // reader answer for another's.
+    let mut writers: Vec<Option<(fs::File, Duration)>> = pipes.iter().map(|_| None).collect();
+    let mut probe_from = vec![probe_after; pipes.len()];
+    let mut waited_on_a_pipe = false;
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(25)) {
+            Ok(value) => {
+                assert!(
+                    !waited_on_a_pipe,
+                    "{what} must not hang on a pipe: a reader stood on one of its pipes \
+                     for a whole grace interval, and the work only ended when the \
+                     writers closed"
+                );
+                return value;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if waited_on_a_pipe {
+                    panic!("{what} must not hang on a pipe, and its thread panicked once released");
+                }
+                panic!("{what} panicked on its thread");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let elapsed = started.elapsed();
+        for (index, writer) in writers.iter_mut().enumerate() {
+            let Some((standing, attached)) = writer.as_ref() else {
+                continue;
+            };
+            if !reader_stands(standing) {
+                // The reader went, so whatever it was doing it
+                // wasn't waiting for data. Detaching here rather
+                // than at the verdict is what keeps a replacement
+                // reader from inheriting the old one's clock.
+                *writer = None;
+                if let Some(events) = &events {
+                    events.detached();
+                }
+            } else if elapsed.saturating_sub(*attached) >= pipe_grace {
+                // Proven, so let that read end: closing the writer
+                // is its end of file, and this pipe rests for a
+                // grace interval so the reader can take it.
+                waited_on_a_pipe = true;
+                *writer = None;
+                probe_from[index] = elapsed + pipe_grace;
+            }
+        }
+        for (index, pipe) in pipes.iter().enumerate() {
+            if writers[index].is_some() || elapsed < probe_from[index] {
+                continue;
+            }
+            let Some(writer) = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(pipe)
+                .ok()
+            else {
+                continue;
+            };
+            // A fixture may have swapped the pipe for a regular
+            // file meanwhile, and a writer on that proves nothing
+            // about a reader.
+            if writer
+                .metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_fifo())
+            {
+                writers[index] = Some((writer, elapsed));
+                if let Some(events) = &events {
+                    events.attached();
+                }
+            }
+        }
+        if elapsed >= limit {
+            writers.clear();
+            if waited_on_a_pipe {
+                panic!("{what} must not hang on a pipe, and it didn't end once released either");
+            }
+            panic!(
+                "{what} didn't finish within {limit:?}, and no reader stood on \
+                 its named pipes for a whole grace interval, so it hung \
+                 somewhere else or named none"
+            );
+        }
+    }
+}
+
+/// The directories one report write syncs: the report directory,
+/// its parent and grandparent, plus the parent of every deeper
+/// level this write created (#3437 review).
+///
+/// Two ancestors on every write is the chain this program creates
+/// for itself in every default layout — `registry/restore/reports`
+/// and `state/agentctl/watch` alike, with the tab-hygiene state
+/// standing in the registry itself. Syncing them only when this
+/// write created them wasn't enough, because a kill after a
+/// progress write created the levels but before its syncs left the
+/// final write treating them as pre-existing, and nothing later can
+/// know who made them. An explicit `report_dir` can stand deeper
+/// than that, so the levels this write created add their parents
+/// too; the residual is a deeper explicit directory killed between
+/// its creation and its syncs, where the next write still covers
+/// the last two levels. The root never joins the chain, since a
+/// report directory just below it isn't a reason to sync `/`, and
+/// a relative directory's empty parent is `.` rather than a sync
+/// that can't even open its path.
+fn report_directory_chain(directory: &Path, created: &[PathBuf]) -> Vec<PathBuf> {
+    let parent = |level: &Path| match level.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Some(PathBuf::from(".")),
+        Some(parent) if parent == Path::new("/") => None,
+        Some(parent) => Some(parent.to_path_buf()),
+        None => None,
+    };
+    let mut chain = vec![directory.to_path_buf()];
+    let mut level = directory.to_path_buf();
+    for _ in 0..2 {
+        let Some(next) = parent(&level) else { break };
+        if chain.contains(&next) {
+            break;
+        }
+        chain.push(next.clone());
+        level = next;
+    }
+    for level in created {
+        if let Some(parent) = parent(level) {
+            if !chain.contains(&parent) {
+                chain.push(parent);
+            }
+        }
+    }
+    chain
 }
 
 fn write_report(path: &Path, report: &Value) -> Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| fail("report path has no directory"))?;
+    // A bare filename's directory is the empty path in Rust, which
+    // is `.` in every sense that matters here and unopenable as
+    // written.
+    let directory = match path.parent() {
+        Some(directory) if !directory.as_os_str().is_empty() => directory.to_path_buf(),
+        Some(_) => PathBuf::from("."),
+        None => return Err(fail("report path has no directory")),
+    };
+    let directory = directory.as_path();
+    // Which ancestors this write is about to create (#3437 review),
+    // for the deeper levels [`report_directory_chain`] doesn't cover
+    // on every write. Syncing the report directory alone doesn't
+    // make a directory this write just created durable, because its
+    // entry lives in its parent.
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut ancestor = Some(directory);
+    while let Some(level) = ancestor {
+        if fs::symlink_metadata(level).is_ok() {
+            break;
+        }
+        created.push(level.to_path_buf());
+        ancestor = level.parent();
+    }
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -2613,7 +3518,32 @@ fn write_report(path: &Path, report: &Value) -> Result<()> {
         .and_then(|()| file.sync_all())
         .map_err(|error| fail(format!("cannot write {}: {error}", temporary.display())))?;
     fs::rename(&temporary, path)
-        .map_err(|error| fail(format!("cannot publish {}: {error}", path.display())))
+        .map_err(|error| fail(format!("cannot publish {}: {error}", path.display())))?;
+    // The directory too (#3437 review), as `atomic_json` already
+    // does for the driver. Consumption now spends a custody carry
+    // on the strength of this write, and carry removal syncs its
+    // own directory, so syncing only the temporary file left a
+    // power loss able to persist the deletion while losing the
+    // rename that justified it. The writer itself stays, since it
+    // also creates the report directory and its errors name the
+    // report; a sync that won't land is a failed write, which is
+    // what keeps the carries standing.
+    // The whole chain, on every write and on the same terms: a sync
+    // that won't land is a failed write, which is what keeps the
+    // carries standing when consumption was waiting on it. The
+    // heartbeat pays two extra directory syncs every five seconds
+    // for this, which is the cheap side of a report a power loss
+    // can't find.
+    for level in report_directory_chain(directory, &created) {
+        crate::agent::sync_directory(&level).map_err(|error| {
+            fail(format!(
+                "cannot sync {} after publishing {}: {error}",
+                level.display(),
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Best-effort progress for a restore still running (#1934): the same
@@ -4036,7 +4966,1091 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
     (rows, None)
 }
 
+/// Stamp the generation a row's consumable custody belongs to, as
+/// the token's SHA-256 marker and never the token (#3437 review).
+/// Prior custody used to be keyed by name alone, so a lane an
+/// operator recreated between attempts could spend prompts the
+/// old generation's revive judged, from a carry that generation
+/// never held. The marker is the per-record one printed output
+/// already uses — 48 bits distinguish generations of one record,
+/// and this comparison is always per lane — and it's minted where
+/// a sidecar or a consumable set is stamped: a finished revive's
+/// row, a promotion's explicit empty set, and a resumed row. A
+/// row stamped with no token in hand drops any marker it carried,
+/// since keeping one would assert a binding nobody checked.
+fn stamp_custody_generation(row: &mut Value, token: Option<&str>) {
+    match token.filter(|token| !token.is_empty()) {
+        Some(token) => row["orphan_custody_generation"] = json!(token_marker(token)),
+        None => {
+            if let Some(object) = row.as_object_mut() {
+                object.remove("orphan_custody_generation");
+            }
+        }
+    }
+}
+
+/// Whether `row` says its displayed union isn't bound to the
+/// generation its marker names (#3437 review). The one-token
+/// standing reader deliberately names every copy a pending journal
+/// reaches — the journal's two generations, a third-token record's
+/// carry, the switch set beside them — while the row could only
+/// stamp the one token its plan documented, usually the journal's
+/// old one. The marker then claimed more than the row had proved:
+/// once the journal went and the winner's carry broke, the next
+/// attempt read the marker against the winner's token, dropped the
+/// prior row whole, and lost ids an unmarked row would have kept by
+/// name. Rows that spend nothing now take no marker in that shape
+/// at all, and this additive flag carries the reason forward so a
+/// later row doesn't stamp one over the same union again. A revived
+/// or resumed row keeps its marker, because the consumable subset
+/// needs it, and takes the flag where the display reaches past that
+/// subset. Only `true` answers: anything else in a hand-edited
+/// report is no statement at all.
+fn display_unbound(row: &Value) -> bool {
+    row["orphan_custody_display_unbound"] == true
+}
+
+/// Put the display binding `unbound` states onto `row`, or take a
+/// stale one off. A resumed row clones the killed attempt's row, so
+/// leaving the field alone where the new row proved its display
+/// would keep a reason that no longer stands.
+fn stamp_display_unbound(row: &mut Value, unbound: bool) {
+    if unbound {
+        row["orphan_custody_display_unbound"] = json!(true);
+    } else if let Some(object) = row.as_object_mut() {
+        object.remove("orphan_custody_display_unbound");
+    }
+}
+
+/// Whether `composed` displays anything `consumable` doesn't answer
+/// for (#3437 review): an id outside the subset, or damage and
+/// retractions, which no subset of ids can bind to a generation.
+/// This is the half of the unbound judgement a row can make from its
+/// own fields, without knowing which copies its readings reached.
+fn display_reaches_past_subset(composed: &ComposedCustody, consumable: &[String]) -> bool {
+    composed
+        .ids
+        .as_deref()
+        .is_some_and(|ids| ids.iter().any(|id| !consumable.contains(id)))
+        || !composed.damage.is_empty()
+        || !composed.retracted.is_empty()
+}
+
+/// Whether a reading's own damage says a source's identity couldn't
+/// be established at all (#3437 review). The revive journal list is
+/// only one of those sentences: a `.restarts` directory that won't
+/// list hides the journal a standing marker names, and a record
+/// that won't read, won't be inspected or names another lane names
+/// no token for its carry, so none of them can be bound to the
+/// token in hand either. Damage under a proved token — a torn
+/// journal, a malformed switch set — isn't in this list, since the
+/// sentence alone can't tell the lane's own file from a former
+/// token's; the standing probe at row time is what tells those
+/// apart while the file still stands. The sentences are revive's,
+/// and restore reads them the way it already reads the alive
+/// proof's reason word for word.
+fn custody_identity_unknown(composed: &ComposedCustody) -> bool {
+    composed.damage.iter().any(|sentence| {
+        sentence.contains("revive journal list couldn't be read")
+            || (sentence.contains("restart journal directory")
+                && sentence.contains("couldn't be listed"))
+            || sentence.contains("so its carry couldn't be checked")
+    })
+}
+
+/// Whether `row`'s custody provably belongs to another generation
+/// than `current`: a marker on the row, a token in hand, and the
+/// two disagreeing. Anything weaker proves nothing — a marker-less row
+/// has no marker, and a caller with no token would only bind the
+/// row to whatever record it read first — so display inheritance
+/// stays by name there, while spending takes the stricter rule in
+/// [`consumable_custody_ids`]. A row whose display is unbound
+/// proves nothing either, whatever its marker says: that marker was
+/// minted for the consumable subset, and the union beside it may
+/// hold the current generation's own prompts, so dropping the row
+/// by the marker is exactly the loss the flag exists to stop.
+fn custody_generation_differs(row: &Value, current: Option<&str>) -> bool {
+    if display_unbound(row) {
+        return false;
+    }
+    match (row["orphan_custody_generation"].as_str(), current) {
+        (Some(marker), Some(token)) if !token.is_empty() => marker != token_marker(token),
+        _ => false,
+    }
+}
+
+/// Whether a display holds anything a generation could bind:
+/// prompt ids, damage sentences or retractions (#3437 loser
+/// retirement). A retirement deliberately isn't in this set,
+/// because it's a record that a file moved rather than a prompt
+/// some generation owes. Counting one used to leave a
+/// replacement holding only its predecessor's retirement
+/// unmarked and unbound, and prompts that settled later then
+/// inherited that flag through the prior row, so every caller
+/// deciding a marker or the unbound flag asks here.
+fn custody_display_needs_binding(custody: &ComposedCustody) -> bool {
+    custody.ids.as_deref().is_some_and(|ids| !ids.is_empty())
+        || !custody.damage.is_empty()
+        || !custody.retracted.is_empty()
+}
+
+/// Whether a display, unjudged or removed entry has anything to
+/// stand for at all, a real retirement included. This is the
+/// wider question beside [`custody_display_needs_binding`]: an
+/// empty loser a run really retired keeps its entry standing,
+/// while a dry-run retirement keeps nothing standing, since a
+/// plan says only what its own run would have done.
+fn custody_anything_stands(custody: &ComposedCustody) -> bool {
+    custody_display_needs_binding(custody) || custody.retired.iter().any(|row| !row.dry_run)
+}
+
+/// `custody` with every dry-run retirement gone. A dry row is
+/// one plan's judgement at the moment it ran, and nothing may
+/// carry it past that plan: a saved report can't know whether
+/// the switch rerun later retired the file, custody landed
+/// beside it, or another journal took its path under a
+/// different digest.
+fn without_planned_retirements(mut custody: ComposedCustody) -> ComposedCustody {
+    custody.retired.retain(|row| !row.dry_run);
+    custody
+}
+
+/// The custody a saved row may lend a later run. Ids, damage
+/// and retractions stand on the readers' own terms, but only a
+/// retirement that really happened joins them, because the
+/// internal dry plan of a real restore writes its dry-run rows
+/// into the persisted report beside the real outcome.
+fn saved_custody_from_row(row: &Value) -> ComposedCustody {
+    without_planned_retirements(composed_custody_from_row(row))
+}
+
+/// Union the retirements that really happened, and only those.
+/// [`merge_retired`] itself knows how a real row replaces a plan
+/// for the same bytes, which a live operation needs; the
+/// carry-forward readers mustn't ask it to keep a plan at all.
+fn merge_real_retired(held: &mut Vec<RetiredJournal>, more: &[RetiredJournal]) {
+    merge_retired(
+        held,
+        &more
+            .iter()
+            .filter(|row| !row.dry_run)
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+}
+
+/// Take every dry-run retirement out of one saved row, its
+/// warnings and its reason's retirement segment included. The
+/// field can't simply lose its dry entries, and the composed
+/// set can't go through [`name_custody_in_result`] while the
+/// field still stands, because that helper merges a document's
+/// own retirements back in for an inner route's sake. The row
+/// is touched only where a plan stands in it or a flag claims
+/// a display that names no prompt, damage or retraction, so an
+/// ordinary recorded outcome replays exactly as written.
+fn scrub_planned_retirements(row: &mut Value) {
+    if !row.is_object() {
+        return;
+    }
+    let raw = composed_custody_from_row(row);
+    if raw.retired.iter().any(|retired| retired.dry_run) {
+        let custody = without_planned_retirements(raw);
+        if let Some(object) = row.as_object_mut() {
+            object.remove("retired_switch_journals");
+        }
+        // Only a reason an error helper built can carry the
+        // segment, and only such a reason gets rebuilt, so a
+        // blocked plan's bare fence sentence keeps its words.
+        if let Some(reason) = row["reason"]
+            .as_str()
+            .filter(|reason| reason.contains("; [superseded journal retirement "))
+            .map(str::to_owned)
+        {
+            row["reason"] = json!(name_composed_in_error(fail(reason), &custody).to_string());
+        }
+        name_custody_in_result(row, &custody);
+        if !custody_display_needs_binding(&custody) {
+            stamp_display_unbound(row, false);
+        }
+    } else if !custody_display_needs_binding(&raw) {
+        // A retirement alone may have earned this flag under the
+        // older, wider test. Nothing in the display needs a
+        // generation, so the flag goes with the claim it made.
+        stamp_display_unbound(row, false);
+    }
+}
+
+/// One saved report with no dry-run retirement left in it, for
+/// the replay that returns the recorded document. Lane rows
+/// keep their recorded outcomes, because a refused or skipped
+/// lane is still what that attempt decided, while an unjudged
+/// or removed entry that stood only on a dry plan drops out
+/// whole rather than standing empty.
+fn scrub_planned_retirements_in_report(report: &mut Value) {
+    if let Some(row) = report.get_mut("coordinator") {
+        scrub_planned_retirements(row);
+    }
+    if let Some(rows) = report.get_mut("agents").and_then(Value::as_array_mut) {
+        for row in rows {
+            scrub_planned_retirements(row);
+        }
+    }
+    for field in ["removed_lane_custody", "unjudged_lane_custody"] {
+        let empty = match report.get_mut(field).and_then(Value::as_array_mut) {
+            Some(entries) => {
+                for entry in entries.iter_mut() {
+                    scrub_planned_retirements(entry);
+                }
+                entries.retain(|entry| custody_anything_stands(&saved_custody_from_row(entry)));
+                entries.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            if let Some(object) = report.as_object_mut() {
+                object.remove(field);
+            }
+        }
+    }
+}
+
+/// Whether a plan's own shape leaves its union unbound (#3437
+/// review). Restore can't see which copies a reading reached —
+/// revive returns ids and damage, not sources, and it owns the
+/// journal list — so this takes the signals the plan does
+/// document, and takes them conservatively. A transaction phase
+/// means a pending pane journal stood there, whose two generations
+/// and any third-token record the readings name together. A plan
+/// token that isn't the status token, or no status at all, means
+/// the record and the plan aren't talking about one generation. A
+/// blocked headless plan may be blocked by that journal, which
+/// headless plans don't phase. A prior union that contributed
+/// unbound, or under a marker naming another generation, stays
+/// unbound; a judged plan superseded the prior whole, so it
+/// doesn't. What's left — a plan with no journal, agreeing with
+/// the status — keeps its marker, which is the ordinary alive,
+/// stopped and blocked-carry shape the marker was added for. The
+/// plan's shape isn't the whole answer, though (#3437 review): a
+/// journal that arrives after the plan, and a sound switch journal
+/// under a former token beside a journal-free plan, both stand in
+/// the union a row reads next, so the rows no revive reached also
+/// ask the disk what stands past the plan's token at row time. The
+/// residual is a source that contributed to an earlier reading and
+/// went away before that probe, which only source-aware readings
+/// could close. Standing alone, the clauses can be tested one at a
+/// time, which an integration row can't do: beside a pending
+/// journal several clauses fire at once, and a real revive's error
+/// unbinds outright without asking any of them.
+#[allow(clippy::too_many_arguments)]
+fn plan_shape_unbound(
+    plan: &Value,
+    status_token: Option<&str>,
+    headless: bool,
+    judgement: CustodyJudgement,
+    prior: &ComposedCustody,
+    prior_unbound: bool,
+    prior_row: Option<&Value>,
+) -> bool {
+    plan["transaction_phase"].is_string()
+        || status_token.is_none()
+        || status_token != plan["token"].as_str()
+        || (headless && plan["action"] == "blocked")
+        || (judgement == CustodyJudgement::NotJudged
+            && custody_display_needs_binding(prior)
+            && (prior_unbound
+                || prior_row
+                    .is_some_and(|row| custody_generation_differs(row, plan["token"].as_str()))))
+}
+
+/// Stamp the generation a row no revive judged displays its custody
+/// for, where the caller genuinely holds that generation's token
+/// (#3437 review). A skip or a refusal used to carry no marker at
+/// all, so a registry with one report location had nothing for a
+/// later row to drop a replacement's inheritance by, and the
+/// ride-in across locations couldn't help it. The token has to be
+/// the one the row's readings were bound to — the status at the top
+/// of a recovery, or the plan that documented it — and a caller
+/// passes `None` where it isn't: no token in hand, or a prior row
+/// whose marker provably names another generation still contributing
+/// ids. An unmarked prior row stays the display-by-name case it
+/// always was, on the terms a resumed and a promoted row already
+/// stamp it, since nothing in such a row can be spent.
+///
+/// Nothing here becomes spendable. The consumable subset stays
+/// absent, and [`consumable_custody_ids`] admits only a revived row
+/// with a matching marker and a subset a judged revive minted, so
+/// this marker only ever decides whose display a later row may
+/// inherit. A clean row gets no marker, since it displays nothing
+/// to bind, and neither does a row holding a retirement alone,
+/// since a moved file isn't a prompt a generation could owe. A
+/// replacement gets none either: its retractions
+/// have to outlive the generation that made them, and a marker
+/// naming the old token would let the next attempt drop them whole.
+///
+/// `unbound` is the caller saying the union reaches past the token
+/// in hand, and then the row takes no marker at all (#3437 review).
+/// There's no subset here needing one, so keeping it beside the
+/// flag would only leave a claim every display reader has to
+/// remember to discount. The flag stays, because the next attempt
+/// may meet a plain single-token shape and would otherwise stamp
+/// that token over prompts this row already knew weren't its alone.
+/// Damage that leaves a source's identity unknown counts the same
+/// way, since the journal a list may be hiding could be this
+/// lane's and a record nobody could read names no token at all.
+fn stamp_display_generation(
+    row: &mut Value,
+    composed: &ComposedCustody,
+    token: Option<&str>,
+    unbound: bool,
+) {
+    if composed.ids.is_some() && custody_display_needs_binding(composed) {
+        let unbound = unbound || custody_identity_unknown(composed);
+        stamp_custody_generation(row, (!unbound).then_some(token).flatten());
+        stamp_display_unbound(row, unbound);
+    } else {
+        stamp_custody_generation(row, None);
+        stamp_display_unbound(row, false);
+    }
+}
+
+/// Keep `source`'s generation marker on a row nobody holds a token
+/// for, where the standing reading didn't move the custody set
+/// (#3437 review). This is [`same_custody_set`] applied in memory
+/// rather than across report locations, which is the only version
+/// a single-location registry can use: an excluded lane whose carry
+/// broke between attempts gains a damage sentence and nothing else,
+/// so its marker survives the row that replaces the revived one. A
+/// settle that added prompts moves the set, and then nobody can say
+/// which generation the new ones belong to, so the row stays
+/// unmarked and a later replacement may still be shown beside them.
+/// It can't spend them either way.
+///
+/// The unbound flag doesn't take the marker's terms. A set that
+/// moved still holds whatever the source couldn't bind, and the
+/// reading that moved it answered by name, so nobody can say the
+/// new prompts are one generation's either; the flag rides in both
+/// shapes, and a slot-bind refusal over a resumed row whose set
+/// didn't move keeps marker and flag together. Damage gained past
+/// the source counts too (#3437 review), since
+/// [`same_custody_set`] ignores damage on purpose: the marker
+/// survives for the ids it was minted for, but a name-only reading
+/// can't say whose copy broke, and keeping the marker with no flag
+/// beside that damage claimed a binding nobody made.
+fn keep_custody_marker(
+    row: &mut Value,
+    source: Option<&Value>,
+    already: &ComposedCustody,
+    composed: &ComposedCustody,
+) {
+    if let Some(marker) = source
+        .and_then(|source| source["orphan_custody_generation"].as_str())
+        .filter(|_| same_custody_set(already, composed))
+    {
+        row["orphan_custody_generation"] = json!(marker);
+    }
+    stamp_display_unbound(
+        row,
+        composed.ids.is_some()
+            && custody_display_needs_binding(composed)
+            && (custody_identity_unknown(composed)
+                || !same_custody_set(already, composed)
+                || composed
+                    .damage
+                    .iter()
+                    .any(|sentence| !already.damage.contains(sentence))
+                || (custody_display_needs_binding(already) && source.is_some_and(display_unbound))),
+    );
+}
+
+/// Name a finished revive's composed custody in its restore row,
+/// beside the subset a later attempt may spend (#3437 review).
+/// The row displays the whole union, because that's what the
+/// caller is owed, but only the revive's own sidecar is
+/// consumable, so the subset rides in `orphan_custody_consumable`
+/// with an explicit empty list when there's no sidecar. Without
+/// that field a resumed row couldn't tell the prompts its revive
+/// judged from the ones a standing reading unioned in afterwards,
+/// and a second interruption turned the union into a sidecar. The
+/// sidecar itself is trimmed to the displayed ids first, since a
+/// retracted candidate prompt mustn't be spent either. The
+/// generation marker goes on beside the subset — the sidecar's
+/// published token where there is one, the result's own otherwise —
+/// because the subset needs it, and an unjudged success still
+/// published a generation. What the marker no longer does is bind
+/// the whole display (#3437 review): where the union reaches past
+/// the subset, or the caller knows the readings reached more than
+/// one generation, the row says its display is unbound and a later
+/// attempt inherits it by name. Spending doesn't move, since
+/// [`consumable_custody_ids`] never consults the flag. Unrelated
+/// result warnings survive; the subset's custody note doesn't.
+fn name_revived_custody(
+    row: &mut Value,
+    result: &Value,
+    composed: &ComposedCustody,
+    reported: &mut Option<ReportedOrphanCustody>,
+    unbound: bool,
+) {
+    if let Some(warnings) = result.get("warnings") {
+        row["warnings"] = warnings.clone();
+    }
+    name_custody_in_result(row, composed);
+    let generation = reported
+        .as_ref()
+        .map(|sidecar| sidecar.token.clone())
+        .or_else(|| result["token"].as_str().map(str::to_owned));
+    stamp_custody_generation(row, generation.as_deref());
+    *reported = trim_reported_orphan_custody(reported.take(), composed);
+    let consumable = reported
+        .as_ref()
+        .map(|sidecar| sidecar.unrestored.clone())
+        .unwrap_or_default();
+    stamp_display_unbound(
+        row,
+        custody_display_needs_binding(composed)
+            && (unbound
+                || custody_identity_unknown(composed)
+                || display_reaches_past_subset(composed, &consumable)),
+    );
+    row["orphan_custody_consumable"] = json!(consumable);
+}
+
+/// Which of a prior row's displayed ids a finished revive actually
+/// judged for the generation `current` names, and therefore which
+/// ones a resumed attempt may spend (#3437 review). A promotion
+/// gets nothing, since no revive published a generation for it.
+/// The row's generation marker has to match the alive proof's
+/// token exactly: a replacement that took the name between
+/// attempts spends nothing of the old generation's, and a proof
+/// that documented no token spends nothing either. Marker-less rows
+/// carry no marker, so they spend nothing whatever they display —
+/// the earlier rule trusted a non-resumed marker-less row's displayed
+/// ids, but nothing in such a row says which generation judged
+/// them, and a double report beats spending a replacement's
+/// prompts. A bound row answers with its subset field intersected
+/// with what it displayed, so a hand-edited row can't spend a
+/// prompt the report never named, and a missing subset is empty
+/// rather than the display. No schema bump is needed, since the
+/// document is untyped and both fields are additive.
+fn consumable_custody_ids(row: &Value, current: Option<&str>) -> Vec<String> {
+    if !matches!(row["action"].as_str(), Some("revived" | "revived-fresh")) {
+        return Vec::new();
+    }
+    let bound = match (row["orphan_custody_generation"].as_str(), current) {
+        (Some(marker), Some(token)) if !token.is_empty() => marker == token_marker(token),
+        _ => false,
+    };
+    if !bound {
+        return Vec::new();
+    }
+    // The displayed set through the row's own retractions, so a
+    // hand-edited row can't make a retracted prompt consumable by
+    // listing it in both fields.
+    let displayed = saved_custody_from_row(row).ids.unwrap_or_default();
+    match row.get("orphan_custody_consumable") {
+        Some(consumable) => unrestored_ids(consumable)
+            .into_iter()
+            .filter(|id| displayed.contains(id))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Name `already` — the whole custody an earlier reading held,
+/// damage and retractions included — beside whatever stands in
+/// `name`'s carry now, in a row no revive judged (#3437 review). A
+/// skip plan names nothing however much the carry holds, and a
+/// prompt settled after the earlier reading stands in the carry
+/// alone, so the row has to read the carry itself; the earlier set
+/// goes in first, because a carry damaged since then contributes
+/// no ids and shouldn't pass for a clean queue, and a copy deleted
+/// since then reads exactly like one that was never damaged, which
+/// is why the prior damage sentences ride in structured rather
+/// than as a warning this helper might keep or drop. Nothing here
+/// is consumable: consumption takes only a finished revive's own
+/// sidecar, never a standing union, so every prompt named here
+/// stays for whoever finishes the lane. A caller holding the lane's
+/// token binds the standing reading to it; one with no token in
+/// hand — an exclusion, an undecidable record — would only bind
+/// the reading to whatever record it read first, so it says so
+/// with `None` instead of pretending to a check it didn't make.
+fn name_standing_custody<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    name: &str,
+    row: &mut Value,
+    already: &ComposedCustody,
+    expected: Option<&str>,
+) -> ComposedCustody {
+    let composed = manager.with_standing_custody_bound(name, already, expected);
+    name_custody_in_result(row, &composed);
+    composed
+}
+
+/// The whole custody the killed attempt's row for `name` held, when
+/// it left one, whatever class that row was in (#3437 review). A
+/// lane this run decides before any revive — an exclusion, an
+/// undecidable record, a coordinator nobody registered — replaces
+/// that row by name, so its ids, damage and retractions have to
+/// ride into the new row or they go with it. Reading only the
+/// revived class lost all three on the attempt after a row left
+/// that class: a lane revived beside a damaged carry, then excluded
+/// while a ghost coordinator kept the report incomplete, showed
+/// its prompts once and never again.
+///
+/// This is the name-only reading, and display inheritance stays
+/// that way wherever no current token is already in hand (#3437
+/// review): an exclusion or an undecidable record would only bind
+/// the row to whatever record it read first. Such a row keeps the
+/// prior marker only where its set didn't move
+/// ([`keep_custody_marker`]), so a replacement can
+/// therefore still be shown beside the old generation's prompts
+/// in those shapes. It can't spend them, since only a bound
+/// revived row is consumable, and the callers that do hold a token
+/// — the alive proof, a recovery's status — drop a row whose
+/// marker provably differs.
+fn prior_custody(prior: &BTreeMap<String, Value>, name: &str) -> ComposedCustody {
+    prior
+        .get(name)
+        .map(saved_custody_from_row)
+        .unwrap_or_else(|| ComposedCustody::earlier(&[]))
+}
+
+/// [`name_standing_custody`] for the rows this run decides before
+/// any revive, where nobody holds a token (#3437 review): the
+/// display row's custody beside whatever stands now, and its
+/// generation marker where that reading didn't move the set. The
+/// exclusion, the unlisted lane, the undecidable record, the
+/// derived lifecycle skip and the unregistered coordinator all ask
+/// here, so none of them can quietly drop a marker the others keep.
+fn name_prior_and_standing_custody<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    name: &str,
+    row: &mut Value,
+    display: &BTreeMap<String, Value>,
+) {
+    let already = prior_custody(display, name);
+    let composed = name_standing_custody(manager, name, row, &already, None);
+    keep_custody_marker(row, display.get(name), &already, &composed);
+}
+
+/// The row a refused slot bind leaves, for a lane this run would
+/// have revived and for one it had just re-proved alive alike
+/// (#3437 review). No revive runs past the refusal and the alive
+/// proof publishes nothing, so the row names the custody itself
+/// and consumes none of it: the standing reading catches a settle
+/// between attempts, while the earlier set keeps a carry damaged
+/// since the killed attempt from reading as a clean queue. That
+/// set can't come from the resumed row alone, because a lane whose
+/// proof failed — dead now, or no longer running — has no resumed
+/// row, although the killed attempt left it one. Where there is a
+/// resumed row it answers on its own, since it already holds the
+/// prior set beside the standing reading, and unioning the raw
+/// prior back in would resurrect exactly the custody its alive
+/// proof dropped for belonging to another generation. The row carries no
+/// `resumed` mark either way, since a lane whose slot isn't
+/// mounted isn't back, however plainly its harness answers. No
+/// token is in hand here — the bind check runs before any plan —
+/// so the standing reading answers by name, and the source row's
+/// marker rides only where that reading didn't move the set.
+fn slot_bind_refusal<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    name: &str,
+    reason: &str,
+    resumed: Option<&Value>,
+    prior: Option<&Value>,
+) -> Value {
+    let mut row = json!({
+        "name": name,
+        "action": "refused",
+        "reason": reason,
+        "slot_bind": {"action": "refused"},
+    });
+    let source = resumed.or(prior);
+    let already = source
+        .map(saved_custody_from_row)
+        .unwrap_or_else(|| ComposedCustody::earlier(&[]));
+    let composed = name_standing_custody(manager, name, &mut row, &already, None);
+    keep_custody_marker(&mut row, source, &already, &composed);
+    row
+}
+
+/// `report` with the killed attempt's rows standing in for
+/// every lane this run hasn't decided yet (#3437 review). Progress
+/// used to start from an empty report, so the initial write erased
+/// the prior rows before the loop rebuilt them, and a second kill
+/// during the slot checks destroyed the only resume evidence there
+/// was; a partial report on an early error, and an incomplete final
+/// report whose certificate or Herdr gate left lanes unrowed, did
+/// the same thing more slowly. Seeding the document that goes to
+/// disk closes all three without holding progress back, which would
+/// have lost the lanes this attempt revives instead.
+///
+/// Only the written document is seeded. The report in memory stays
+/// this run's own, so a lane the loop decides replaces its prior
+/// row by name, an unreached lane keeps the row the killed attempt
+/// left, and a complete final report's rows are exactly what this
+/// run proved. The configured coordinator takes the coordinator row
+/// whichever half the prior report kept it in.
+///
+/// `current` is every registered lane plus the configured
+/// coordinator, once the names are known (#3437 review). A pinned
+/// lane that lost its record isn't in it, however the configuration
+/// still names it. Seeding without
+/// it kept a removed lane reappearing in every progress write and
+/// incomplete final, and a deconfigured ghost coordinator became
+/// an agent row whose re-summary polluted the refusals, the fresh
+/// starts and the resumed lanes. An early error before the names
+/// are known passes `None` and keeps everything, since nothing yet
+/// says which lanes are gone. A removed lane's custody doesn't
+/// vanish with its row, though: [`removed_lane_custody`] names it
+/// once in the report itself. A seeded row loses any dry-run
+/// retirement its internal dry plan wrote into it, though: the
+/// row is evidence of what that attempt decided, and a plan is
+/// no evidence that a file ever moved.
+fn report_with_prior_rows(
+    report: &Value,
+    prior: &BTreeMap<String, Value>,
+    coordinator: Option<&str>,
+    current: Option<&[String]>,
+) -> Value {
+    if prior.is_empty() {
+        return report.clone();
+    }
+    let stands = |name: &str| current.is_none_or(|lanes| lanes.iter().any(|lane| lane == name));
+    let mut seeded = report.clone();
+    if !seeded["coordinator"].is_object() {
+        if let Some(row) = coordinator
+            .filter(|name| stands(name))
+            .and_then(|name| prior.get(name))
+        {
+            let mut row = row.clone();
+            scrub_planned_retirements(&mut row);
+            seeded["coordinator"] = row;
+        }
+    }
+    let mut decided: Vec<String> = seeded["coordinator"]["name"]
+        .as_str()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    let mut agents = seeded["agents"].as_array().cloned().unwrap_or_default();
+    decided.extend(
+        agents
+            .iter()
+            .filter_map(|row| row["name"].as_str().map(str::to_owned)),
+    );
+    for (name, row) in prior {
+        if Some(name.as_str()) != coordinator && stands(name) && !decided.contains(name) {
+            let mut row = row.clone();
+            scrub_planned_retirements(&mut row);
+            agents.push(row);
+        }
+    }
+    seeded["agents"] = json!(agents);
+    seeded
+}
+
+/// [`report_with_prior_rows`], with the display custody of every
+/// lane this run hasn't decided yet standing beside the seeded
+/// rows (#3437 review). The strict rows alone weren't enough,
+/// because they only cover an incomplete report from this exact
+/// epoch: a forced run after completion, or a second user-manager
+/// epoch, read a live lane's `old-2` into the display map and then
+/// overwrote the boot-keyed file without it at the first progress
+/// write, so a kill during the slot or certificate waits, a
+/// certificate failure or Herdr staying down left nothing behind
+/// exactly where the carry had since broken. Removed lanes already
+/// survived that write in `removed_lane_custody`; a current lane
+/// wasn't removed, so nothing carried it until its own row landed.
+///
+/// The entries ride in `unjudged_lane_custody` rather than as agent
+/// rows, since a synthetic row would feed the summaries and the
+/// next attempt's strict resume a lane nobody judged. Each entry
+/// is rebuilt from the display row, so no consumable subset rides
+/// along and nothing here can spend a carry; the generation marker
+/// does ride, because it's what lets the attempt that finally rows
+/// the lane tell a replacement's inheritance from its own, and the
+/// unbound flag rides with it, since a gated attempt that dropped
+/// the flag would hand that lane back a claim its row never made. A lane
+/// this run has rowed drops out — its row answers for the custody
+/// on the judged terms, retractions included — and a lane outside
+/// `current` isn't seeded either, since `removed_lane_custody`
+/// already names it. An early error before the names are known
+/// passes `None` and keeps every lane, as the row seeding does.
+fn report_with_prior_custody(
+    report: &Value,
+    prior: &BTreeMap<String, Value>,
+    display: &BTreeMap<String, Value>,
+    coordinator: Option<&str>,
+    current: Option<&[String]>,
+) -> Value {
+    // What this run decided, read before the seeding puts prior
+    // rows back: a seeded row is evidence, not a judgement.
+    let decided: Vec<String> = std::iter::once(&report["coordinator"])
+        .chain(report["agents"].as_array().into_iter().flatten())
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+    let mut seeded = report_with_prior_rows(report, prior, coordinator, current);
+    let stands = |name: &str| current.is_none_or(|lanes| lanes.iter().any(|lane| lane == name));
+    let unjudged: Vec<Value> = display
+        .iter()
+        .filter(|(name, row)| {
+            stands(name)
+                && !decided.contains(name)
+                // A display row standing only on a dry plan seeds
+                // nothing, however it reached the map.
+                && custody_anything_stands(&saved_custody_from_row(row))
+        })
+        .map(|(name, row)| {
+            let mut entry = json!({
+                "name": name,
+                "detail": "this attempt hasn't rowed the lane yet, so the custody an \
+                           earlier report of this boot named stands here until its \
+                           row does; nothing spends this entry",
+            });
+            let custody = saved_custody_from_row(row);
+            name_custody_in_result(&mut entry, &custody);
+            if let Some(marker) = row["orphan_custody_generation"].as_str() {
+                entry["orphan_custody_generation"] = json!(marker);
+            }
+            stamp_display_unbound(
+                &mut entry,
+                display_unbound(row) && custody_display_needs_binding(&custody),
+            );
+            entry
+        })
+        .collect();
+    if unjudged.is_empty() {
+        if let Some(object) = seeded.as_object_mut() {
+            object.remove("unjudged_lane_custody");
+        }
+    } else {
+        seeded["unjudged_lane_custody"] = json!(unjudged);
+    }
+    seeded
+}
+
+/// The custody of lanes an attempt of this boot found neither
+/// registered nor configured as coordinator, one entry per lane for the
+/// report's `removed_lane_custody` (#3437 review). The report has
+/// no warnings list of its own, so this additive field is where a
+/// removed lane — a deconfigured ghost coordinator included —
+/// gets named, instead of the first complete report dropping its
+/// prompts in silence or an incomplete one keeping it as an
+/// agent. Entries an earlier attempt already recorded ride along
+/// whether or not the lane is back, because its row isn't there
+/// to be read again and a new row can't be trusted to carry the
+/// set: a headless wrapper captures no carry, a damaged carry
+/// contributes damage without ids, and a replacement holding the
+/// name points at its own token's carry. The entry therefore
+/// stands beside a returning lane's new row through completion
+/// and replay, naming the prompts without spending them, since
+/// consumption takes only the in-memory sidecars a judged revive
+/// reported. A lane gone again merges its last row into the
+/// entry instead of overwriting it, and an empty newer row can't
+/// erase it either. Nothing here is consumable: every entry is
+/// rebuilt, so the subset and the generation marker don't ride
+/// along even from a hand-edited report.
+fn removed_lane_custody(
+    prior: &BTreeMap<String, Value>,
+    carried: &[Value],
+    current: &[String],
+) -> Vec<Value> {
+    fn add(entries: &mut BTreeMap<String, ComposedCustody>, name: &str, custody: ComposedCustody) {
+        // A real retirement alone stands; a planned one alone
+        // doesn't, and the saved readings already dropped it.
+        if !custody_anything_stands(&custody) {
+            return;
+        }
+        let held = entries
+            .entry(name.to_owned())
+            .or_insert_with(|| ComposedCustody::earlier(&[]));
+        let mut ids = held.ids.take().unwrap_or_default();
+        for id in custody.ids.unwrap_or_default() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        for sentence in custody.damage {
+            if !held.damage.contains(&sentence) {
+                held.damage.push(sentence);
+            }
+        }
+        for id in custody.retracted {
+            if !held.retracted.contains(&id) {
+                held.retracted.push(id);
+            }
+        }
+        // Displayed historical ids win over a retraction for the
+        // same id: one global retraction list can't tell an old
+        // prompt from a newer lane's reuse of its id, and the
+        // entry exists to name prompts, not to judge them.
+        held.retracted.retain(|id| !ids.contains(id));
+        held.ids = Some(ids);
+        merge_real_retired(&mut held.retired, &custody.retired);
+    }
+
+    let mut entries: BTreeMap<String, ComposedCustody> = BTreeMap::new();
+    for entry in carried {
+        if let Some(name) = entry["name"].as_str() {
+            add(&mut entries, name, saved_custody_from_row(entry));
+        }
+    }
+    for (name, row) in prior {
+        // A current lane's row stands on its own, so it joins the
+        // entry only once the lane is gone again.
+        if !current.iter().any(|lane| lane == name) {
+            add(&mut entries, name, saved_custody_from_row(row));
+        }
+    }
+    entries
+        .into_iter()
+        .map(|(name, custody)| {
+            let mut entry = json!({
+                "name": name,
+                "detail": "the lane was neither registered nor the configured coordinator \
+                           during an attempt of this boot, so custody no row can be \
+                           trusted to carry is named here; nothing spends this entry",
+            });
+            name_custody_in_result(&mut entry, &custody);
+            entry
+        })
+        .collect()
+}
+
+/// The lane summaries one report document carries beside its rows:
+/// the refusals, the fresh-start warnings, the replaced dead tabs
+/// and the resumed lanes, answered with the refusal count
+/// `would_complete` still needs. Restore computes these once over
+/// the rows it decided, before the briefs and the notice render
+/// them, and again over an incomplete report after
+/// [`report_with_prior_rows`] seeds the lanes its gates never
+/// reached (#3437 review), so the document that goes to disk and
+/// back to the caller never holds rows its own counts don't
+/// mention.
+fn summarize_lane_rows(report: &mut Value) -> usize {
+    // #1130: a refused slot-owner transfer counts as a named
+    // refusal too, the coordinator's included, even though the
+    // lane itself revived.
+    let transfer_refused =
+        |row: &Value| row["action"] == "refused" || row["slot_owner"]["action"] == "refused";
+    let mut refused_lanes: Vec<Value> = Vec::new();
+    if transfer_refused(&report["coordinator"]) && report["coordinator"]["action"] != "refused" {
+        if let Some(name) = report["coordinator"]["name"].as_str() {
+            refused_lanes.push(json!(name));
+        }
+    }
+    refused_lanes.extend(
+        report["agents"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| transfer_refused(row))
+                    .filter_map(|row| row["name"].as_str().map(|name| json!(name)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    );
+    let refused = refused_lanes.len();
+    report["refused"] = json!(refused);
+    // The summary names every refused lane, so a boot log shows at
+    // a glance which lanes still need a hand-bound session (#948).
+    report["refused_lanes"] = json!(refused_lanes);
+    // Loud: every agent that lost its conversation, the
+    // coordinator included.
+    let fresh_starts: Vec<Value> = std::iter::once(&report["coordinator"])
+        .chain(report["agents"].as_array().into_iter().flatten())
+        .filter(|row| row["action"] == "revived-fresh")
+        .map(|row| row["warning"].clone())
+        .collect();
+    report["fresh_starts"] = json!(fresh_starts);
+    // #2882: the summary counts the dead same-named tabs the sweep
+    // replaced (closed before launch or reused for the launch).
+    // Dry-run preview rows replaced nothing and never count; a
+    // reused row whose launch left its candidate standing was
+    // already rewritten to kept in `recover_agent`.
+    report["replaced_dead_tabs"] = json!(std::iter::once(&report["coordinator"])
+        .chain(report["agents"].as_array().into_iter().flatten())
+        .flat_map(|row| row["dead_named_tabs"].as_array().into_iter().flatten())
+        .filter(|row| {
+            row["dry_run"] != true && matches!(row["action"].as_str(), Some("closed" | "reused"))
+        })
+        .count());
+    // Lanes carried forward from the killed attempt's partial
+    // report (#1934), the coordinator included, named so the boot
+    // log shows the restart resumed.
+    report["resumed_lanes"] = json!(std::iter::once(&report["coordinator"])
+        .chain(report["agents"].as_array().into_iter().flatten())
+        .filter(|row| row["resumed"] == true)
+        .filter_map(|row| row["name"].as_str().map(|name| json!(name)))
+        .collect::<Vec<_>>());
+    refused
+}
+
+/// The row a killed attempt left for `name`, when this run can prove
+/// the lane still alive, beside the custody set that row named
+/// (#1934, #3437 review). The coordinator and the agents both ask
+/// here, and both ask before the slot-bind check: only the agents
+/// loop consulted the prior rows before, although they were
+/// collected coordinator-first, so a revived coordinator read as a
+/// live skip in its plan, skips don't read the carry, and the report the
+/// owner reads stayed silent about its set. Proof first isn't an
+/// exemption, though: both callers run the bind check right after
+/// this returns, and a bind that disappeared between attempts
+/// refuses the lane with this row's ids in the refusal, rather
+/// than the check going first and refusing a lane nobody had
+/// re-proved or going nowhere and completing in silence.
+///
+/// The dry-run plan is the proof, and only its alive skip proves
+/// life: a lifecycle skip proves nothing, so such a lane is
+/// recovered normally, never carried forward (#1934 D3). A dry run
+/// resumes nobody, since its prior rows are empty.
+fn resumed_lane<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    name: &str,
+    prior_revived: &BTreeMap<String, Value>,
+    display_rows: &BTreeMap<String, Value>,
+    options: &RestoreOptions,
+) -> Option<(Value, Option<ReportedOrphanCustody>)> {
+    let prior = prior_revived.get(name)?;
+    let proof = manager
+        .revive_deferring_custody(name, true, None, options.startup_timeout)
+        .result
+        .ok()
+        .filter(|plan| {
+            plan["action"] == "skip" && plan["reason"] == "recorded harness process is alive"
+        })?;
+    let proof_token = proof["token"].as_str();
+    let consumable = consumable_custody_ids(prior, proof_token);
+    let mut row = prior.clone();
+    // The naming helper below merges a document's own retirements
+    // back in, so the clone has to lose its plans before it can
+    // carry the real ones the display union adds.
+    scrub_planned_retirements(&mut row);
+    row["resumed"] = json!(true);
+    // The killed attempt revived this lane and died before its
+    // report was final, so its carry still stands under the
+    // published token and nothing else would ever consume it. The
+    // alive proof carries the record's token as it stands now, and
+    // the row's consumable subset is the sidecar only where its
+    // generation marker matches that token (#3437 review): minting
+    // the sidecar under whatever token the proof happened to find
+    // let a lane recreated between attempts spend the old
+    // generation's prompts, and a legacy row with no marker can't
+    // prove whose they were, so it spends nothing and costs a
+    // double report at worst. A marker that provably differs drops
+    // the displayed inheritance with the subset, since the standing
+    // reading below then names what this generation actually
+    // holds; no marker, no token in the proof, or a display the
+    // prior row already said it couldn't bind leaves the display by
+    // name, while the subset above stays bound by the marker alone.
+    // A promoted row isn't that sidecar either:
+    // no revive published a generation for it, and the set its row
+    // names stands for whoever finishes the lane.
+    let already = if custody_generation_differs(prior, proof_token) {
+        // The ids aren't this generation's, but a real retirement
+        // the killed attempt made still happened.
+        ComposedCustody::earlier(&[]).then_retirement(&saved_custody_from_row(prior).retired)
+    } else {
+        saved_custody_from_row(prior)
+    };
+    // Only the display union's real retirements ride in: another
+    // location may record a mutation the strict first report never
+    // saw, while its ids and damage aren't this row's.
+    let already = match display_rows.get(name) {
+        Some(display) => already.then_retirement(&saved_custody_from_row(display).retired),
+        None => already,
+    };
+    let reported = if !consumable.is_empty() {
+        proof_token.map(|token| ReportedOrphanCustody {
+            name: name.to_owned(),
+            token: token.to_owned(),
+            unrestored: consumable.clone(),
+        })
+    } else {
+        None
+    };
+    // The row itself names more than the sidecar spends (#3437
+    // review): a prompt settled into this token's carry between
+    // attempts stood in nobody's report, and the complete report
+    // this row lands in is replayed from then on. The consumable
+    // subset stays exactly as the prior row held it while the
+    // standing union grows only the displayed field, which is what
+    // keeps a second interruption honest — progress, an incomplete
+    // final and a replay all clone the row, so a third attempt
+    // still can't mint a sidecar from a reading nobody judged, and
+    // a clean prior row keeps its explicit empty subset. The prior
+    // damage unions with this reading's sentences rather than
+    // standing or falling on whether the new reading was clean,
+    // and the standing reading is bound to the token the alive
+    // proof just documented, so a winner landing after that proof
+    // can't lend its carry to this row.
+    let composed = name_standing_custody(manager, name, &mut row, &already, proof_token);
+    let reported = trim_reported_orphan_custody(reported, &composed);
+    let displayed = composed.ids.as_deref().unwrap_or_default();
+    // The proof's generation, whatever the prior row claimed, since
+    // the subset needs a marker a later proof can match. The display
+    // takes the narrower claim beside it (#3437 review): a standing
+    // settle, a legacy row's ids, damage, or a prior union already
+    // known to reach past one generation all leave the union unbound,
+    // so a later replacement is shown the prompts again rather than
+    // the report losing them where the carry has since broken. A row
+    // whose display is exactly its subset keeps the old terms, and a
+    // replacement's standing display beside an empty subset doesn't,
+    // which costs a double report and spends nothing.
+    stamp_custody_generation(&mut row, proof_token);
+    let consumable: Vec<String> = consumable
+        .iter()
+        .filter(|id| displayed.contains(id))
+        .cloned()
+        .collect();
+    stamp_display_unbound(
+        &mut row,
+        custody_display_needs_binding(&composed)
+            && ((display_unbound(prior) && custody_display_needs_binding(&already))
+                || custody_identity_unknown(&composed)
+                || display_reaches_past_subset(&composed, &consumable)),
+    );
+    row["orphan_custody_consumable"] = json!(consumable);
+    Some((row, reported))
+}
+
+/// Name the custody a revive-debt refusal leaves standing, in the
+/// row that refuses the lane. Nothing launched, so this is another
+/// row no revive judged for the report (#3437 review): the composed
+/// plan set honors whatever judgement the debt plan carried, and
+/// the standing union catches a settle that landed while the debt
+/// was being amended. A replacement comes back from that reader
+/// exactly as it stood, since the winner's carry isn't this row's.
+/// Unbound outright, on the plan error's terms: a debt plan
+/// documents no token and no shape the row could bind its union to,
+/// and the amendment may have rewritten the record since the status
+/// at the top, so the flag keeps a later single-token row from
+/// stamping its marker over prompts this one couldn't prove.
+fn name_revive_debt_refusal<A: ManagedApi + ?Sized>(
+    manager: &ManagedAgents<'_, A>,
+    name: &str,
+    mut row: Value,
+    composed_plan: &ComposedCustody,
+    token: Option<&str>,
+) -> Value {
+    let composed = manager.with_standing_custody_bound(name, composed_plan, token);
+    name_custody_in_result(&mut row, &composed);
+    stamp_display_generation(&mut row, &composed, token, true);
+    row
+}
+
 /// Bring one agent back: revive it when dead, promote it when its failed launch runs.
+/// The row travels beside the custody set it named, when it named
+/// one consumably, because the report isn't durable until the whole
+/// restore writes it (#3437 review) and a row drops the published
+/// token a later reader would need. `prior_row` is what the killed
+/// attempt left, for the rows no revive judges here: that row
+/// doesn't survive this lane's decision, and a carry gone or
+/// damaged since can't answer for it. A revive that judged, or
+/// cleared its set for a generation that moved, never quotes it.
+/// The row itself travels rather than its custody alone, because
+/// the status below holds the current token and a marker that
+/// provably differs drops the old generation's display here too.
 fn recover_agent<A: ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
     client: &A,
@@ -4044,11 +6058,28 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     names: &[String],
     name: &str,
     options: &RestoreOptions,
-) -> Value {
+    prior_row: Option<&Value>,
+) -> (Value, Option<ReportedOrphanCustody>) {
     let status = manager.status(name).ok();
     let lifecycle = status
         .as_ref()
         .and_then(|value| value["lifecycle"].as_str().map(str::to_owned));
+    let status_token = status
+        .as_ref()
+        .and_then(|value| value["token"].as_str().map(str::to_owned));
+    let prior_custody = match prior_row {
+        Some(row) if custody_generation_differs(row, status_token.as_deref()) => {
+            ComposedCustody::earlier(&[]).then_retirement(&saved_custody_from_row(row).retired)
+        }
+        Some(row) => saved_custody_from_row(row),
+        None => ComposedCustody::earlier(&[]),
+    };
+    let prior = &prior_custody;
+    // The prior union already reached past one generation, and it
+    // contributed here: no shape this attempt meets can bind it
+    // again, although a judged reading can supersede it whole.
+    let prior_unbound =
+        prior_row.is_some_and(display_unbound) && custody_display_needs_binding(prior);
     // A headless lane comes back through the same revive plan as every
     // other lane (#3328), and the plan is where the resemblance ends:
     // nothing below that exists for a pane — the promote of a launch
@@ -4060,11 +6091,23 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     if headless && lifecycle.as_deref() == Some("launch_failed") {
         // No headless launch writes this lifecycle, and promote proves
         // a harness in a recorded pane. Naming it beats a skipped row
-        // nobody would look at twice.
-        return json!({"name": name, "action": "refused", "headless": true,
+        // nobody would look at twice. The row names the standing set
+        // too (#3437 review): a wrapper takes no carry of its own, so
+        // only a pane journal beside the record could hold one, and
+        // that journal is exactly what the standing reading answers
+        // for first.
+        let mut row = json!({"name": name, "action": "refused", "headless": true,
             "reason": "the headless record stands launch_failed, which no wrapper launch \
                        writes and no promote can prove without a pane; inspect it with \
                        `agentctl status` and stop or start it by hand"});
+        let composed =
+            name_standing_custody(manager, name, &mut row, prior, status_token.as_deref());
+        // Unbound outright: the comment above is the reason, since a
+        // pane journal beside the record is exactly the shape whose
+        // union no one token answers for, and nothing here can tell
+        // whether one stands.
+        stamp_display_generation(&mut row, &composed, status_token.as_deref(), true);
+        return (row, None);
     }
     if lifecycle.as_deref() == Some("launch_failed") {
         // This row is judged before the revive plan, which is where
@@ -4078,43 +6121,102 @@ fn recover_agent<A: ManagedApi + ?Sized>(
         // nothing. The strict journal set decides whether
         // anything stands, malformed journals included; the
         // switch wording then names the rerun and its inspected
-        // escape where a switch or replace is what stands.
-        match manager.pending_journal_names() {
-            Ok(names) if names.contains(name) => {
-                let reason =
-                    match manager.switch_journal_refusal_for(name, "promoting it in a restore") {
-                        Ok(Some(reason)) => reason,
+        // escape where an owed switch or replace is what stands.
+        // A proved loser takes the journal pin instead, on the
+        // real promote's terms: restore mayn't retire a copy it
+        // doesn't own, and the pin names the Rust route that does.
+        let fence_refusal = match manager.pending_journal_names() {
+            Ok(names) if names.contains(name) => Some(
+                match manager.switch_journal_refusal_for(name, "promoting it in a restore") {
+                    Ok(Some(reason)) => reason,
+                    Ok(None) => match manager.journal_write_pin_for(name) {
+                        Ok(Some(reason)) => {
+                            format!("promote refused: {reason}; nothing was changed")
+                        }
                         Ok(None) => format!(
                             "promote refused: {name:?} carries a pending revive, rename, or \
-                         restart journal, which pins its exact record bytes; rerun that \
-                         operation to finish it first; nothing was changed"
+                             restart journal, which pins its exact record bytes; rerun that \
+                             operation to finish it first; nothing was changed"
                         ),
                         Err(error) => error.to_string(),
-                    };
-                return json!({"name": name, "action": "refused", "reason": reason});
-            }
-            Ok(_) => {}
-            Err(error) => {
-                return json!({"name": name, "action": "refused", "reason": error.to_string()});
-            }
-        }
-        if options.dry_run {
-            return json!({"name": name, "action": "promote", "dry_run": true});
-        }
-        let token = status
-            .as_ref()
-            .and_then(|value| value["token"].as_str().map(str::to_owned));
-        return match manager.promote(name, token.as_deref()) {
-            Ok(result) => json!({"name": name, "action": "promoted", "pane_id": result["pane_id"]}),
-            Err(error) => json!({"name": name, "action": "refused", "reason": error.to_string()}),
+                    },
+                    Err(error) => error.to_string(),
+                },
+            ),
+            Ok(_) => None,
+            Err(error) => Some(error.to_string()),
         };
-    }
-    let mut plan = match manager.revive(name, true, None, options.startup_timeout) {
-        Ok(plan) => plan,
-        Err(error) => {
-            return json!({"name": name, "action": "refused", "reason": error.to_string()});
+        if let Some(reason) = fence_refusal {
+            let mut row = json!({"name": name, "action": "refused", "reason": reason});
+            // The fence runs no revive either, so this row reads
+            // the standing set on the refused promote's terms
+            // below (#3437 review). Naming it spends nothing, and
+            // the journal that fenced the row may be a switch
+            // under a former token whose union no one token
+            // answers for, so the row takes no marker.
+            let composed =
+                name_standing_custody(manager, name, &mut row, prior, status_token.as_deref());
+            stamp_display_generation(&mut row, &composed, status_token.as_deref(), true);
+            return (row, None);
         }
-    };
+        // A promote runs no revive, so nothing else in this restore
+        // would read the lane's carry (#3437 review). The row names
+        // the standing set from the best-effort reading, in a dry
+        // run and a refused promote as much as a promotion, and it
+        // consumes nothing: no generation was published here, so
+        // the carry stands for whoever finishes the lane. The real
+        // row reads after the promote rather than before it, since
+        // a settle during the promote belongs in the row too.
+        if options.dry_run {
+            let mut row = json!({"name": name, "action": "promote", "dry_run": true});
+            name_standing_custody(manager, name, &mut row, prior, status_token.as_deref());
+            return (row, None);
+        }
+        let mut row = match manager.promote(name, status_token.as_deref()) {
+            Ok(result) => {
+                json!({"name": name, "action": "promoted", "pane_id": result["pane_id"]})
+            }
+            Err(error) => {
+                json!({"name": name, "action": "refused", "reason": error.to_string()})
+            }
+        };
+        let composed =
+            name_standing_custody(manager, name, &mut row, prior, status_token.as_deref());
+        if row["action"] == "promoted" {
+            // In the revived class, so a later attempt resumes it,
+            // but no revive judged anything for it. The marker is
+            // the token the promote was bound to, and the empty
+            // subset — empty by construction, since no revive
+            // judged the lane — isn't evidence the display reaches
+            // past that token. A successful promote refused a
+            // pending revive under its locks, but it has no plan
+            // whose shape could answer for the rest (#3437 review):
+            // a sound switch journal under a former token, or a
+            // journal that arrived after the promote, stands in the
+            // union above all the same, so the row asks the disk
+            // what stands past its token now. A prior union already
+            // known to reach past one generation, and damage that
+            // leaves a source's identity unknown, count beside it.
+            stamp_custody_generation(&mut row, status_token.as_deref());
+            stamp_display_unbound(
+                &mut row,
+                custody_display_needs_binding(&composed)
+                    && (prior_unbound
+                        || custody_identity_unknown(&composed)
+                        || status_token.as_deref().is_none_or(|token| {
+                            manager.standing_custody_reaches_past(name, token)
+                        })),
+            );
+            row["orphan_custody_consumable"] = json!(Vec::<String>::new());
+        } else {
+            // A refused promote proved no such shape: the pending
+            // journal may be the very reason it refused, and restore
+            // can't tell that refusal from a pane that changed. The
+            // row takes no marker and says why.
+            stamp_display_generation(&mut row, &composed, status_token.as_deref(), true);
+        }
+        return (row, None);
+    }
     // A crash-left revive debt is exactly what a boot restore meets,
     // and it isn't a refusal: the revive already published, so the
     // lane owes its edge and designation amendment and may still need
@@ -4125,18 +6227,167 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     // Bounded, because a debt that stays standing — an unreadable
     // record, a journal that appeared — would answer the same way for
     // ever, and that lane is refused with the finding named.
+    //
+    // Custody composes through the loop in the order the readings
+    // happened (#3437 review), prior first, then each plan: a judged
+    // plan supersedes what came before it, an unjudged one keeps the
+    // earlier set beside its sound subset, and nothing below rebuilds
+    // the set from the raw prior ids again. Discarding a debt plan's
+    // reading when the settlement replans would lose whatever only
+    // that plan saw, and a settlement failure is a row of its own, so
+    // every refusal here names the composed set beside the debt.
+    // A planned retirement doesn't compose that way, though. It
+    // belongs to the plan that judged it, so each new plan
+    // replaces the last plan's dry rows whole rather than keeping
+    // two plans for one journal under different digests, and a
+    // real retirement or revive below drops the plan before it
+    // composes what it judged under its own locks.
     let mut settled_debts: Vec<Value> = Vec::new();
-    for _ in 0..3 {
+    let mut settlements = 0;
+    let mut earlier = prior.clone();
+    let (plan, plan_judgement, composed_plan) = loop {
+        let outcome = manager.revive_deferring_custody(name, true, None, options.startup_timeout);
+        let plan_judgement = outcome.judgement;
+        let mut composed_plan = without_planned_retirements(earlier.clone())
+            .then(
+                &outcome.unrestored,
+                outcome.judgement,
+                &outcome.damage,
+                &outcome.retracted,
+            )
+            .then_retirement(&outcome.retired);
+        let plan = match outcome.result {
+            Ok(plan) => plan,
+            Err(error) => {
+                // A plan that failed before its first capture judged
+                // nothing, so the row reads the carry itself, and a
+                // judged one unions what's standing too (#3437 review):
+                // no real revive reached this row, and a settle can land
+                // between the strict reading and the check that refused.
+                // Only a replacement stops that read. The plan errored
+                // before it could document a token, but the status at
+                // the top already captured one (#3437 review), so the
+                // reading binds to it rather than answering by name and
+                // lending a winner's carry to this row.
+                let composed = if plan_judgement != CustodyJudgement::Replaced {
+                    manager.with_standing_custody_bound(
+                        name,
+                        &composed_plan,
+                        status_token.as_deref(),
+                    )
+                } else {
+                    composed_plan
+                };
+                let reason = name_composed_in_error(error, &composed);
+                let mut row =
+                    json!({"name": name, "action": "refused", "reason": reason.to_string()});
+                // A replan that fails after a settlement still names
+                // what the settlement did, since the debt is gone and
+                // this row is the only record that it ever stood.
+                if settlements > 0 {
+                    row["revive_debts"] = json!(settled_debts);
+                }
+                name_custody_in_result(&mut row, &composed);
+                // No marker, and the flag says why (#3437 review). A plan
+                // that errored documented no token and no shape: it may
+                // have stopped on the journal list, on a stopped artifact
+                // beside a third-token record, or before its first
+                // capture, and the standing reading bound to the status
+                // token names every copy a journal matching either
+                // generation reaches. Reading the record again to prove
+                // the status token still answers — what this row used to
+                // do — never proved the union was that token's alone.
+                stamp_display_generation(&mut row, &composed, status_token.as_deref(), true);
+                return (row, None);
+            }
+        };
         if plan["action"] != "revive-debt" || options.dry_run {
-            break;
+            break (plan, plan_judgement, composed_plan);
+        }
+        // The debt plan documents no token, so the standing reading
+        // a refusal takes binds to the status at the top, exactly as
+        // the plan error above does. A token the plan did document
+        // would win, since it's the later reading.
+        let debt_token = plan["token"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| status_token.clone());
+        if settlements >= 3 {
+            return (
+                name_revive_debt_refusal(
+                    manager,
+                    name,
+                    json!({"name": name, "action": "refused",
+                        "reason": "a revive debt kept standing through three settlements, so restore \
+                                   launched nothing beside it",
+                        "revive_debts": settled_debts}),
+                    &composed_plan,
+                    debt_token.as_deref(),
+                ),
+                None,
+            );
+        }
+        settlements += 1;
+        // Losers retire before the settlement (#3437 loser
+        // retirement), which otherwise answers `journal-standing`
+        // on every attempt. The real judgement replaces the plan
+        // whole, not just where a real row happens to share the
+        // plan's identity: custody landing beside the loser, or a
+        // journal recreated under another digest, means the run
+        // just proved it mustn't make the retirement the plan
+        // promised, and a refusal or settlement behind it can't
+        // go on quoting that plan.
+        let (retired_result, retired) =
+            manager.retire_losers_before_revive_debt(name, debt_token.as_deref());
+        composed_plan = without_planned_retirements(composed_plan.then_retirement(&retired));
+        if let Err(error) = retired_result {
+            return (
+                name_revive_debt_refusal(
+                    manager,
+                    name,
+                    json!({"name": name, "action": "refused",
+                        "reason": format!("its superseded journals couldn't retire: {error}"),
+                        "revive_debts": plan["debts"]}),
+                    &composed_plan,
+                    debt_token.as_deref(),
+                ),
+                None,
+            );
         }
         let settled = match manager.settle_revive_debts_for(name) {
             Ok(Some(settled)) => settled,
-            Ok(None) => break,
+            // The debt went between the plan and the settlement.
+            // Restore refuses rather than planning on a lane that
+            // moved under it, which is the answer the bounded loop
+            // has always given a debt that wouldn't clear.
+            Ok(None) => {
+                return (
+                    name_revive_debt_refusal(
+                        manager,
+                        name,
+                        json!({"name": name, "action": "refused",
+                            "reason": "a revive debt kept standing through three settlements, so restore \
+                                       launched nothing beside it",
+                            "revive_debts": settled_debts}),
+                        &composed_plan,
+                        debt_token.as_deref(),
+                    ),
+                    None,
+                );
+            }
             Err(error) => {
-                return json!({"name": name, "action": "refused",
-                    "reason": format!("its revive debt couldn't settle: {error}"),
-                    "revive_debts": plan["debts"]});
+                return (
+                    name_revive_debt_refusal(
+                        manager,
+                        name,
+                        json!({"name": name, "action": "refused",
+                            "reason": format!("its revive debt couldn't settle: {error}"),
+                            "revive_debts": plan["debts"]}),
+                        &composed_plan,
+                        debt_token.as_deref(),
+                    ),
+                    None,
+                );
             }
         };
         let standing = settled["revive_debt_standing"] == true;
@@ -4147,24 +6398,47 @@ fn recover_agent<A: ManagedApi + ?Sized>(
                 .unwrap_or_default(),
         );
         if standing {
-            return json!({"name": name, "action": "refused",
-                "reason": "a revive debt still stands, so restore launched nothing beside it",
-                "revive_debts": settled_debts});
+            return (
+                name_revive_debt_refusal(
+                    manager,
+                    name,
+                    json!({"name": name, "action": "refused",
+                        "reason": "a revive debt still stands, so restore launched nothing beside it",
+                        "revive_debts": settled_debts}),
+                    &composed_plan,
+                    debt_token.as_deref(),
+                ),
+                None,
+            );
         }
-        plan = match manager.revive(name, true, None, options.startup_timeout) {
-            Ok(plan) => plan,
-            Err(error) => {
-                return json!({"name": name, "action": "refused",
-                    "reason": error.to_string(), "revive_debts": settled_debts});
-            }
-        };
-    }
-    if plan["action"] == "revive-debt" && !options.dry_run {
-        return json!({"name": name, "action": "refused",
-            "reason": "a revive debt kept standing through three settlements, so restore \
-                       launched nothing beside it",
-            "revive_debts": settled_debts});
-    }
+        earlier = composed_plan;
+    };
+    // The token a row no real revive reached may stamp (#3437
+    // review): the one the plan documented, since the standing
+    // reading below binds to it. A judged plan superseded the prior
+    // row whole, and an empty prior contributed nothing, so neither
+    // can lend another generation's ids to this marker. An unjudged
+    // plan beside a prior row whose marker provably names another
+    // generation — the status couldn't filter it, or the lane moved
+    // between the status and the plan — stamps nothing, because the
+    // display really is two generations' prompts under one name.
+    let plan_display_token = plan["token"]
+        .as_str()
+        .filter(|token| {
+            plan_judgement == CustodyJudgement::Judged
+                || !custody_display_needs_binding(prior)
+                || !prior_row.is_some_and(|row| custody_generation_differs(row, Some(*token)))
+        })
+        .map(str::to_owned);
+    let plan_unbound = plan_shape_unbound(
+        &plan,
+        status_token.as_deref(),
+        headless,
+        plan_judgement,
+        prior,
+        prior_unbound,
+        prior_row,
+    );
     // A conversation that cannot be resumed never blocks a restore: the agent starts fresh,
     // and the report, the coordinator's notice and the agent's first prompt say so loudly
     // (owner decision, #686 agent-turnover). A pending revive journal finishes as it began.
@@ -4198,6 +6472,14 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     } else {
         None
     };
+    let mut reported = None;
+    // Whether the row below already answers for the custody
+    // (#3437 review): a real revive met the lane, whatever its
+    // judgement says, and `revive_fresh` names its rows itself,
+    // the fresh mark's refusal included. Only a row no revive
+    // reached — a skip, a blocked plan, a dry run — takes the
+    // standing reading further down.
+    let mut custody_judged = false;
     let mut row = match plan["action"].as_str().unwrap_or_default() {
         "revive" if options.dry_run && unresumable.is_some() => json!({
             "name": name, "action": "revive-fresh", "dry_run": true, "reason": unresumable,
@@ -4214,23 +6496,92 @@ fn recover_agent<A: ManagedApi + ?Sized>(
             row
         }
         "revive" if unresumable.is_some() => {
+            custody_judged = true;
             let reason = unresumable.unwrap_or_default();
-            revive_fresh(manager, name, &plan, &reason, options)
+            let (row, fresh) = revive_fresh(
+                manager,
+                name,
+                &plan,
+                &reason,
+                options,
+                &composed_plan,
+                plan_display_token.as_deref(),
+                plan_unbound,
+            );
+            reported = fresh;
+            row
         }
         "revive" | "recover" => {
+            custody_judged = true;
             let token = plan["token"].as_str().map(str::to_owned);
-            match manager.revive(name, false, token.as_deref(), options.startup_timeout) {
+            let outcome = manager.revive_deferring_custody(
+                name,
+                false,
+                token.as_deref(),
+                options.startup_timeout,
+            );
+            reported = (outcome.judgement == CustodyJudgement::Judged)
+                .then_some(outcome.reported)
+                .flatten();
+            // The judgement decides, on a success as much as an
+            // error (#3437 review). A judged revive stands alone,
+            // a replaced one names nothing, and an unjudged one —
+            // a relaunched wrapper, a failure before the strict
+            // reading — keeps the composed earlier set beside its
+            // sound subset and whatever stands now. Copying only
+            // the result's own ids used to drop a headless lane's
+            // prior prompts from a complete, replayed report. The
+            // plan's dry retirements go first, in every judgement:
+            // `then` clones retirements through a judged step,
+            // because a mutation still happened there, but the
+            // real revive has just rejudged the lane under its
+            // locks. Custody landing beside a loser between the
+            // plan and this revive proves the retirement mustn't
+            // happen, and a journal recreated under another
+            // digest isn't the file the plan judged either, so
+            // only real rows from before and from this outcome
+            // can stand in the row.
+            let composed = without_planned_retirements(
+                without_planned_retirements(composed_plan.clone())
+                    .then(
+                        &outcome.unrestored,
+                        outcome.judgement,
+                        &outcome.damage,
+                        &outcome.retracted,
+                    )
+                    .then_retirement(&outcome.retired),
+            );
+            let composed = if outcome.judgement == CustodyJudgement::NotJudged {
+                manager.with_standing_custody_bound(name, &composed, token.as_deref())
+            } else {
+                composed
+            };
+            match outcome.result {
                 // A debt that appeared between the plan and the launch
                 // settles in the revive and launches nothing, so this
                 // mustn't count as a lane brought back. It queued no
                 // teaching either, since only a fresh launch that
                 // actually published does that, inside its journal.
-                Ok(result) if result["action"] == "revive-debt" => json!({
-                    "name": name, "action": "refused",
-                    "reason": "a revive debt appeared between the plan and the launch and \
-                               settled instead, so nothing launched; rerun the restore",
-                    "revive_debts": result["debt_outcomes"],
-                }),
+                // The shortcut runs ahead of the expected-token check, which is why
+                // the row takes no marker and spends nothing (#3437
+                // review): the debt's own revive may be the one that
+                // published the generation standing now, and the
+                // plan's token would let the next attempt drop prompts
+                // nobody here judged for that generation. The composed
+                // set rides on the error's terms beside it, standing
+                // union included where the outcome judged nothing.
+                Ok(result) if result["action"] == "revive-debt" => {
+                    reported = None;
+                    let mut row = json!({
+                        "name": name, "action": "refused",
+                        "reason": "a revive debt appeared between the plan and the launch and \
+                                   settled instead, so nothing launched; rerun the restore",
+                        "revive_debts": result["debt_outcomes"],
+                    });
+                    name_custody_in_result(&mut row, &composed);
+                    stamp_display_unbound(&mut row, custody_display_needs_binding(&composed));
+                    row
+                }
                 Ok(result) => {
                     let mut row = json!({
                         "name": name,
@@ -4252,6 +6603,19 @@ fn recover_agent<A: ManagedApi + ?Sized>(
                         // by name, rather than a clean row over them.
                         "notes": result.get("notes").cloned().unwrap_or_else(|| json!([])),
                     });
+                    // A judged revive superseded the earlier set and
+                    // moved what it judged, so a journal at the plan
+                    // doesn't unbind its row; the subset comparison
+                    // inside still can. An unjudged success kept the
+                    // composed set beside a standing reading, on the
+                    // plan's terms.
+                    name_revived_custody(
+                        &mut row,
+                        &result,
+                        &composed,
+                        &mut reported,
+                        outcome.judgement == CustodyJudgement::NotJudged && plan_unbound,
+                    );
                     // Finishing a journal is what amends the debt
                     // beside it, and an amendment that couldn't run
                     // leaves the lane up with its edge unrejudged.
@@ -4264,22 +6628,38 @@ fn recover_agent<A: ManagedApi + ?Sized>(
                     row
                 }
                 Err(error) => {
-                    json!({"name": name, "action": "refused", "reason": error.to_string()})
+                    reported = None;
+                    let reason = name_composed_in_error(error, &composed);
+                    let mut row =
+                        json!({"name": name, "action": "refused", "reason": reason.to_string()});
+                    name_custody_in_result(&mut row, &composed);
+                    // Deliberately no marker (#3437 review). A real
+                    // revive mints a generation, and an error can
+                    // land on either side of the candidate being
+                    // published, while the outcome documents no
+                    // token for the side it stopped on. The plan's
+                    // token would let the next attempt, meeting the
+                    // published generation, drop custody the revive
+                    // had judged for it; a token read back now could
+                    // as easily be a replacement's. The row stays
+                    // unmarked and its prompts stay named by name, with
+                    // the flag keeping a later single-token row from
+                    // stamping that token over them.
+                    stamp_display_unbound(&mut row, custody_display_needs_binding(&composed));
+                    row
                 }
             }
         }
         "skip" => json!({"name": name, "action": "skipped", "reason": plan["reason"]}),
         // Only a dry run reaches here, since a real one settled the
-        // debts and planned again above.
+        // debts and planned again above. It takes the standing
+        // custody reading below like every other row no revive
+        // reached, and no marker, as a dry preview doesn't.
         "revive-debt" => json!({"name": name, "action": "revive-debt", "dry_run": true,
             "debts": plan["debts"], "reason": plan["detail"]}),
         _ => json!({"name": name, "action": "refused",
             "reason": plan["reason"].as_str().unwrap_or("the revive plan refused")}),
     };
-    // A live slotted lane's plan already read who owns its slot
-    // (#1130), and dropping that here left the report saying a lane
-    // was skipped with nothing about the slot it stands in — including
-    // when the answer was owed, with the rebind remedy in it.
     if !settled_debts.is_empty() && row.get("revive_debts").is_none() {
         row["revive_debts"] = json!(settled_debts);
     }
@@ -4293,9 +6673,71 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     if let Some(carried) = plan.get("carried_edge") {
         row["carried_edge"] = carried.clone();
     }
+    // A debt beside an owed journal plans blocked now, and the
+    // refused row shouldn't be the place its structured debt
+    // disappears: the reason names the journal, while these fields
+    // are what say a settlement is still owed behind it.
+    if row["action"] == "refused" {
+        for field in ["debts", "revive_debt_standing"] {
+            if row.get(field).is_none() {
+                if let Some(value) = plan.get(field) {
+                    row[field] = value.clone();
+                }
+            }
+        }
+    }
+    // A live slotted lane's plan already read who owns its slot
+    // (#1130), and dropping that here left the report saying a lane
+    // was skipped with nothing about the slot it stands in — including
+    // when the answer was owed, with the rebind remedy in it.
     if row["action"] == "skipped" {
         if let Some(owner) = plan.get("slot_owner") {
             row["slot_owner"] = owner.clone();
+        }
+    }
+    // A row no real revive reached honors the plan's judgement and
+    // then reads what's standing (#3437 review). A judged blocked
+    // plan therefore drops prior ids another operation consumed,
+    // while the standing reading still catches a settle that
+    // landed during preflight or the dead-tab sweep; a skip plan
+    // names nothing itself, so its row keeps the prior ids beside
+    // the carry. Always unioning the raw prior ids back in used to
+    // requote a consumed carry in the first case. A replaced plan
+    // names nothing and never reads the replacement's carry.
+    if !custody_judged {
+        // Bound to the token the plan documented, where it
+        // documented one, so a replacement during the sweep can't
+        // lend the winner's carry to this row. A debt plan and the
+        // blocked shape beside it document none, and answering those
+        // by name would lend exactly that carry, so they bind to the
+        // status at the top on the plan error's terms; an archived
+        // plan has no status either, and stays by name.
+        let composed = manager.with_standing_custody_bound(
+            name,
+            &composed_plan,
+            plan["token"].as_str().or(status_token.as_deref()),
+        );
+        name_custody_in_result(&mut row, &composed);
+        // Skips and blocked refusals carry the plan's marker where
+        // the plan's shape proved one generation, and the unbound
+        // flag instead where it didn't, with no consumable subset
+        // either way. The standing probe answers beside the shape
+        // (#3437 review), since the union above was read after the
+        // plan and a former-token switch journal or a journal that
+        // arrived since stands in it without the plan saying so. A
+        // dry revive preview doesn't: the generation it previews
+        // hasn't been minted, and a dry run writes no report for a
+        // later row to inherit from anyway.
+        if matches!(row["action"].as_str(), Some("skipped" | "refused")) {
+            stamp_display_generation(
+                &mut row,
+                &composed,
+                plan_display_token.as_deref(),
+                plan_unbound
+                    || plan["token"]
+                        .as_str()
+                        .is_some_and(|token| manager.standing_custody_reaches_past(name, token)),
+            );
         }
     }
     if headless {
@@ -4339,38 +6781,131 @@ fn recover_agent<A: ManagedApi + ?Sized>(
             row["dead_named_tabs_reason"] = json!(reason);
         }
     }
-    row
+    (row, reported)
 }
 
 /// Revive `name` on a fresh conversation because `reason` says its own cannot be resumed; warn
-/// the agent in its first prompt and record the lineage.
+/// the agent in its first prompt and record the lineage. The row
+/// keeps [`recover_agent`]'s terms, sidecar included. It takes the
+/// composed plan set rather than the raw prior ids, so a refusal
+/// before the revive honors the plan's judgement beside whatever
+/// stands now, and the revive itself composes onto that set. The
+/// plan's dry retirements aren't part of it: the fresh mark is a
+/// real operation that rejudges losers under its locks before it
+/// writes, so its refusal and the revive behind it name only
+/// retirements that really happened.
+#[allow(clippy::too_many_arguments)]
 fn revive_fresh<A: ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
     name: &str,
     plan: &Value,
     reason: &str,
     options: &RestoreOptions,
-) -> Value {
+    earlier: &ComposedCustody,
+    display_token: Option<&str>,
+    unbound: bool,
+) -> (Value, Option<ReportedOrphanCustody>) {
+    let earlier_owned = without_planned_retirements(earlier.clone());
+    let earlier = &earlier_owned;
     let old = manager.status(name).ok();
-    let session = match manager.mark_fresh_revive(name, reason) {
+    // The plan's token binds the mark (#3437 review): a lane
+    // replaced during the sweep would otherwise take a fresh mark
+    // meant for its predecessor, and the revive behind it refusing
+    // the generation wouldn't take the mark back off.
+    let (marked, retired) =
+        manager.mark_fresh_revive_expected_custody(name, reason, plan["token"].as_str());
+    let session = match marked {
         Ok(session) => session,
         Err(error) => {
-            return json!({"name": name, "action": "refused",
+            // The plan predates the sweep's Herdr closes and the
+            // mark's wait for the lifecycle lock (#3437 review), so
+            // a prompt settled in either window stands in the carry
+            // alone. This is another row no real revive reached: the
+            // composed plan set honors its judgement, and the
+            // standing union catches either window.
+            let composed = without_planned_retirements(
+                manager
+                    .with_standing_custody_bound(name, earlier, plan["token"].as_str())
+                    .then_retirement(&retired),
+            );
+            let error = name_composed_in_error(error, &composed);
+            let mut row = json!({"name": name, "action": "refused",
                           "reason": format!("{reason}; a fresh start was refused: {error}")});
+            name_custody_in_result(&mut row, &composed);
+            // No revive ran, so the plan's shape is still the one
+            // this row displays on the caller's terms, unbound
+            // included — beside the standing probe (#3437 review),
+            // since the sweep and the lock wait this union exists to
+            // catch are exactly the windows where a journal can
+            // arrive after the plan documented its shape.
+            stamp_display_generation(
+                &mut row,
+                &composed,
+                display_token,
+                unbound
+                    || plan["token"]
+                        .as_str()
+                        .is_some_and(|token| manager.standing_custody_reaches_past(name, token)),
+            );
+            return (row, None);
         }
     };
     let token = plan["token"].as_str().map(str::to_owned);
-    let result = match manager.revive(name, false, token.as_deref(), options.startup_timeout) {
+    let outcome =
+        manager.revive_deferring_custody(name, false, token.as_deref(), options.startup_timeout);
+    let mut reported = (outcome.judgement == CustodyJudgement::Judged)
+        .then_some(outcome.reported)
+        .flatten();
+    let judgement = outcome.judgement;
+    let composed = without_planned_retirements(
+        earlier
+            .then(
+                &outcome.unrestored,
+                outcome.judgement,
+                &outcome.damage,
+                &outcome.retracted,
+            )
+            .then_retirement(&retired)
+            .then_retirement(&outcome.retired),
+    );
+    let result = match outcome.result {
+        // The debt shortcut runs ahead of the expected-token check,
+        // so a debt that appeared after the fresh mark settles here
+        // and launches no fresh session. It mustn't read as one, and
+        // the row spends nothing and takes no marker (#3437 review),
+        // since the generation standing now may be the one that
+        // debt's revive published rather than the one the plan read.
         Ok(result) if result["action"] == "revive-debt" => {
-            return json!({"name": name, "action": "refused",
+            let composed = if judgement == CustodyJudgement::NotJudged {
+                manager.with_standing_custody_bound(name, &composed, token.as_deref())
+            } else {
+                composed
+            };
+            let mut row = json!({"name": name, "action": "refused",
                 "reason": format!("{reason}; a revive debt appeared and settled instead, \
                                    so no fresh session launched; rerun the restore"),
                 "revive_debts": result["debt_outcomes"]});
+            name_custody_in_result(&mut row, &composed);
+            stamp_display_unbound(&mut row, custody_display_needs_binding(&composed));
+            return (row, None);
         }
         Ok(result) => result,
         Err(error) => {
-            return json!({"name": name, "action": "refused",
+            let composed = if judgement == CustodyJudgement::NotJudged {
+                manager.with_standing_custody_bound(name, &composed, token.as_deref())
+            } else {
+                composed
+            };
+            let error = name_composed_in_error(error, &composed);
+            let mut row = json!({"name": name, "action": "refused",
                           "reason": format!("{reason}; the fresh start failed: {error}")});
+            name_custody_in_result(&mut row, &composed);
+            // No marker, on the real revive's terms in
+            // [`recover_agent`]: the error can stand on either side
+            // of a generation being published, so the display is
+            // unbound whatever the plan proved.
+            stamp_display_unbound(&mut row, custody_display_needs_binding(&composed));
+            return (row, None);
         }
     };
     let old_session = old.as_ref().and_then(crate::lineage::session_of);
@@ -4538,7 +7073,21 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
         row["revive_debt_standing"] = standing.clone();
         row["revive_debts"] = result["revive_debts"].clone();
     }
-    row
+    // Read standing only now, after the first prompt, so an
+    // unjudged fresh start catches a settle from that window too.
+    let composed = if judgement == CustodyJudgement::NotJudged {
+        manager.with_standing_custody_bound(name, &composed, plan["token"].as_str())
+    } else {
+        composed
+    };
+    name_revived_custody(
+        &mut row,
+        &result,
+        &composed,
+        &mut reported,
+        judgement == CustodyJudgement::NotJudged && unbound,
+    );
+    (row, reported)
 }
 
 /// Point another registry's record for the coordinator at the coordinator's live pane.
@@ -4560,9 +7109,8 @@ fn register_elsewhere<A: ManagedApi + ?Sized>(
         let manager = ManagedAgents::new(client, &other.registry)?;
         let record_path =
             agent_queue::registry::directory(&other.registry, &other.name)?.join("agent.json");
-        let existing = match fs::read(&record_path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        let existing = match record_bytes(&record_path) {
+            Ok(bytes) => bytes,
             Err(error) => {
                 return Err(fail(format!(
                     "cannot read {}: {error}",
@@ -4681,7 +7229,7 @@ fn slot_agents(
                     .is_none_or(|desired| desired.iter().any(|wanted| wanted == *name))
         })
         .filter_map(|name| {
-            let bytes = fs::read(record_path(registry, name)?).ok()?;
+            let bytes = record_bytes(&record_path(registry, name)?).ok().flatten()?;
             let record: Value = serde_json::from_slice(&bytes).ok()?;
             let lifecycle = record["lifecycle"].as_str()?;
             matches!(lifecycle, "running" | "launch_failed").then_some(())?;
@@ -5206,11 +7754,12 @@ fn record_slot_owner<A: ManagedApi + ?Sized>(
 /// would ever drop. Only restore's own reason is released: a hold
 /// somebody else placed, for a reason this run can't judge, stands.
 ///
-/// A successful bind drops the hold wherever it happens, but a lane
-/// that's already back has no bind coming, and the bind check can
-/// refuse such a lane before its row ever says skipped. That row is
-/// asked about directly here, so the short-circuit doesn't strand the
-/// hold the skipped row would have lost.
+/// A successful bind drops the hold wherever it happens, but a
+/// lane the plan merely skips as alive has no bind coming, a
+/// resumed lane's transfer can refuse, and the bind check can
+/// refuse either before its row says anything else. Those rows are
+/// asked about directly here, so no short-circuit strands the hold
+/// a plainer row would have lost.
 ///
 /// Being back means owning the slot, though (#3328 review). Asking
 /// only whether something answered let a wrapper in harness backoff
@@ -5339,7 +7888,8 @@ fn release_reboot_hold<A: ManagedApi + ?Sized>(
     };
 }
 
-/// The bind check one lane is owed before its revive, or `None`
+/// The bind check one lane is owed before restore revives it or
+/// counts a killed attempt's revive as back, or `None`
 /// when none is: a dry run, a lane with no slot, and a lane that
 /// settled on no manager at all, which restore has always left to
 /// the revive's own judgement. A refused pin isn't that last case,
@@ -5542,6 +8092,16 @@ fn record_path(registry: &Path, name: &str) -> Option<PathBuf> {
         .map(|directory| directory.join("agent.json"))
 }
 
+/// One agent record's bytes on the regular-file reader's terms
+/// (#3437 review). `registered_names` hides most pipes behind its
+/// `is_file` filter, but the configured coordinator reaches these
+/// readers without it, and a record swapped for a FIFO after that
+/// filter would hang a plain read either way. Absence is `None`
+/// alone; each caller keeps what damage already meant there.
+fn record_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    read_regular_file(path)
+}
+
 /// Whether the record of `name` names the headless wrapper, read from
 /// the record file alone: restore asks it before Herdr is up and for
 /// lanes whose status won't read, where the answer still decides
@@ -5549,7 +8109,7 @@ fn record_path(registry: &Path, name: &str) -> Option<PathBuf> {
 /// headless here, so a down Herdr leaves it exactly as it always has.
 fn record_is_headless(registry: &Path, name: &str) -> bool {
     record_path(registry, name)
-        .and_then(|path| fs::read(path).ok())
+        .and_then(|path| record_bytes(&path).ok().flatten())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .is_some_and(|record| record["adapter"] == crate::headless::ADAPTER)
 }
@@ -5562,7 +8122,7 @@ fn anchored_boots(registry: &Path, names: &[String]) -> Vec<String> {
     let mut boots = names
         .iter()
         .filter_map(|name| {
-            let bytes = fs::read(record_path(registry, name)?).ok()?;
+            let bytes = record_bytes(&record_path(registry, name)?).ok().flatten()?;
             let record: Value = serde_json::from_slice(&bytes).ok()?;
             (record["lifecycle"] == "running").then_some(())?;
             ["harness_identity", "custom_process_identity"]
@@ -5586,8 +8146,13 @@ pub(crate) fn derived_lifecycle(
 ) -> std::result::Result<String, String> {
     let path = record_path(registry, name)
         .ok_or_else(|| format!("{name} has no readable record path in either layout"))?;
-    let bytes =
-        fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let bytes = record_bytes(&path)
+        .and_then(|bytes| {
+            bytes.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no record stands there")
+            })
+        })
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let record: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))?;
     record["lifecycle"]
@@ -5947,6 +8512,41 @@ fn notice_text(report: &Value, boot_time: Option<u64>, path: &Path) -> String {
     lines.join("\n")
 }
 
+/// The restore document `--write-agents` edits, re-read after the
+/// census so a valid concurrent edit survives (#3437 review). A
+/// file this run couldn't judge refuses by name instead of
+/// becoming the minimal document: the initial load was strict,
+/// so a pipe, a dangling link or invalid JSON here arrived
+/// during the census, and overwriting any of them would drop
+/// `exclude`, units, timers and keys this build doesn't know.
+/// A file that disappeared refuses too, for the same reason. The
+/// minimal document is only for a file absent at both readings.
+fn restore_document_for_agents(
+    path: &Path,
+    existed: bool,
+    coordinator: Option<&str>,
+) -> Result<Value> {
+    match read_config_text(path)? {
+        Some(text) => {
+            RestoreConfig::parse(&text, path, false)?;
+            serde_json::from_str(&text)
+                .map_err(|error| fail(format!("invalid {}: {error}", path.display())))
+        }
+        None if existed => Err(fail(format!(
+            "{} disappeared while the desired agents were being judged; nothing \
+             was written, so rerun restore --write-agents --apply",
+            path.display()
+        ))),
+        None => {
+            let mut document = json!({"schema": CONFIG_SCHEMA});
+            if let Some(name) = coordinator {
+                document["coordinator"] = json!(name);
+            }
+            Ok(document)
+        }
+    }
+}
+
 /// Run the restore and return its report; the report is also written unless `dry_run`.
 /// Refresh the desired-state `agents` list in `<registry>/restore.json` from the live,
 /// non-coordinator records (#742 spec slice, #810). Membership follows live state, not
@@ -5959,7 +8559,12 @@ pub fn spec_write_agents<A: ManagedApi + ?Sized>(
     registry: &Path,
     apply: bool,
 ) -> Result<Value> {
-    let config = RestoreConfig::load(registry)?;
+    let path = registry.join(CONFIG_FILE);
+    let initial = read_config_text(&path)?;
+    let config = match &initial {
+        Some(text) => RestoreConfig::parse(text, &path, true)?,
+        None => RestoreConfig::empty(),
+    };
     // The designation follows the agent by token, so resolve it the way the
     // restore itself does rather than reading the file's (possibly old) name.
     // A configured coordinator kept as a rename alias resolves the same way.
@@ -5985,10 +8590,10 @@ pub fn spec_write_agents<A: ManagedApi + ?Sized>(
         }
         let directory = agent_queue::registry::directory(registry, &name)
             .map_err(|error| fail(error.to_string()))?;
-        let Ok(text) = fs::read_to_string(directory.join("agent.json")) else {
+        let Some(bytes) = record_bytes(&directory.join("agent.json")).ok().flatten() else {
             continue;
         };
-        let Ok(record) = serde_json::from_str::<Value>(&text) else {
+        let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
         let recorded_running = record["lifecycle"] == "running";
@@ -6045,17 +8650,8 @@ pub fn spec_write_agents<A: ManagedApi + ?Sized>(
     let added: Vec<&String> = desired.iter().filter(|n| !before.contains(n)).collect();
     let removed: Vec<&String> = before.iter().filter(|n| !desired.contains(n)).collect();
     if apply {
-        let path = registry.join(CONFIG_FILE);
-        let mut document: Value = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| {
-                let mut document = json!({"schema": CONFIG_SCHEMA});
-                if let Some(name) = coordinator.as_ref() {
-                    document["coordinator"] = json!(name);
-                }
-                document
-            });
+        let mut document =
+            restore_document_for_agents(&path, initial.is_some(), coordinator.as_deref())?;
         document["agents"] = json!(desired);
         crate::agent::atomic_json(&path, &document)?;
     }
@@ -6171,20 +8767,28 @@ fn stale_wrapper_refresh(host: &dyn Host, registry: &Path, agent_name: &str) -> 
 /// Name a viewer recreation the record-pin guard refused as
 /// `pinned`, rather than as a plain failure.
 ///
-/// A journalled or departing lane's exact record bytes belong to
-/// the route that pinned them, so recording a viewer tab would make
-/// that route refuse bytes it can no longer prove. Nothing is wrong
-/// with the restore and nothing needs an operator: the viewer heals
-/// on a later pass, once the journal finishes or the departure
-/// settles, and the row should say that instead of joining the
-/// failures somebody has to triage. The row is the only interface
-/// here, so the guard's own two refusal phrases carry the fact.
+/// A journalled or departing lane's record belongs to the route
+/// that pinned it. Only a revive journal pins exact bytes by
+/// digest, so recording a viewer tab there would make completion
+/// refuse bytes it can no longer prove; a rename, restart, switch
+/// or replace journal reserves the name and still owes its
+/// operation, and a departure marker owns the record. Nothing is
+/// wrong with the restore and nothing needs an operator: the viewer
+/// heals on a later pass, once the journal finishes or the
+/// departure settles, and the row should say that instead of joining
+/// the failures somebody has to triage. The row is the only
+/// interface here, so the guard's own refusal phrases carry the
+/// fact. Keep them in step with `journal_write_pin` and
+/// `record_write_pin`: the revive journal's exact-bytes phrase, the
+/// rename and restart or mixed reservations, and the departure.
 fn name_pinned_viewer(row: &mut Value) {
     let Some(reason) = row["reason"].as_str() else {
         return;
     };
     let pinned = row["state"] == "failed"
         && (reason.contains("which pins its exact record bytes")
+            || reason.contains("which reserves both names and still owes its rename")
+            || reason.contains("which reserves the name and still owes its operation")
             || reason.contains("so its record is the one a stop route pinned"));
     if pinned {
         let reason = reason.to_owned();
@@ -6320,35 +8924,68 @@ pub fn restore<A: ManagedApi + ?Sized>(
     let epoch_changed = previous_epoch
         .as_ref()
         .is_some_and(|recorded| *recorded != epoch);
-    // Lanes a killed attempt already revived this boot (#1934): a partial
-    // report from this same epoch names them, and the restarted run
-    // carries those rows forward after re-proving each lane alive,
-    // instead of reviving it again. Only the revived class resumes;
-    // refused, excluded and skipped rows are decided afresh.
-    let prior_revived: std::collections::BTreeMap<String, Value> = if options.dry_run {
-        Default::default()
-    } else if let Some((_, prior)) = &previous {
-        if prior["complete"] != true && RestoreEpoch::from_report(prior).as_ref() == Some(&epoch) {
+    // Every row a killed attempt left this boot, and the revived
+    // class inside it (#1934, #3437 review). Only the revived class
+    // resumes — refused, excluded and skipped rows are decided
+    // afresh — but custody doesn't follow that line. A row that
+    // leaves the revived class still holds the only record of its
+    // prompts once the carry is damaged, so the custody map covers
+    // all rows and the seeding below does too: an incomplete attempt
+    // that never reached a lane would otherwise erase the excluded
+    // row its predecessor left, exactly as it used to erase a
+    // revived one. A complete final report's rows are still exactly
+    // what this run proved, with a gone lane's custody named apart.
+    let prior_report = if options.dry_run {
+        None
+    } else {
+        previous.as_ref().map(|(_, prior)| prior).filter(|prior| {
+            prior["complete"] != true && RestoreEpoch::from_report(prior).as_ref() == Some(&epoch)
+        })
+    };
+    let prior_rows: std::collections::BTreeMap<String, Value> = prior_report
+        .map(|prior| {
             std::iter::once(&prior["coordinator"])
                 .chain(prior["agents"].as_array().into_iter().flatten())
-                .filter(|row| {
-                    matches!(
-                        row["action"].as_str(),
-                        Some("revived" | "promoted" | "revived-fresh")
-                    )
-                })
                 .filter_map(|row| {
-                    row["name"]
-                        .as_str()
-                        .map(|name| (name.to_owned(), row.clone()))
+                    row["name"].as_str().map(|name| {
+                        // The strict rows resume and seed lanes, so
+                        // a plan the killed attempt's internal dry
+                        // revive wrote into one goes here, before
+                        // any clone of the row can carry it onward.
+                        let mut row = row.clone();
+                        scrub_planned_retirements(&mut row);
+                        (name.to_owned(), row)
+                    })
                 })
                 .collect()
-        } else {
-            Default::default()
-        }
+        })
+        .unwrap_or_default();
+    // Lanes an earlier attempt of this boot already found gone
+    // (#3437 review): their rows aren't in that report any more,
+    // so the entries themselves carry their custody onward. The
+    // source is wider than `prior_report` on purpose — epoch and
+    // completion don't matter for a display-only entry — while a
+    // dry run still seeds nothing, since it resumes nobody and
+    // writes no report of its own. A complete replay returns the
+    // recorded outcomes below, entries included, with planned
+    // retirements taken out: a replay judged nothing, so it
+    // can't go on promising a file another route may already
+    // have retired, or proved it mustn't retire.
+    let (prior_removed, display_rows) = if options.dry_run {
+        (Vec::new(), BTreeMap::new())
     } else {
-        Default::default()
+        prior_display_custody(registry, config, &boot_id)
     };
+    let prior_revived: std::collections::BTreeMap<String, Value> = prior_rows
+        .iter()
+        .filter(|(_, row)| {
+            matches!(
+                row["action"].as_str(),
+                Some("revived" | "promoted" | "revived-fresh")
+            )
+        })
+        .map(|(name, row)| (name.clone(), row.clone()))
+        .collect();
     if !options.force && !options.dry_run {
         // The replay candidate is the shared completed pick, not merely
         // the first readable report: a partial report at the current
@@ -6362,7 +8999,11 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 // completion fields) labelled as a replay, so a rerun can
                 // never read as a fresh success for a boot that refused
                 // lanes. The caller maps this to the recorded exit class.
+                // Real retirements replay exactly as recorded, while
+                // a dry plan doesn't replay as a mutation and an entry
+                // standing only on one drops out whole.
                 let mut replayed = previous.clone();
+                scrub_planned_retirements_in_report(&mut replayed);
                 if let Some(object) = replayed.as_object_mut() {
                     object.entry("coordinator").or_insert(Value::Null);
                     object.entry("agents").or_insert_with(|| json!([]));
@@ -6416,18 +9057,40 @@ pub fn restore<A: ManagedApi + ?Sized>(
         Ok(names) => names,
         Err(error) => {
             if !options.dry_run {
+                // No names yet, so nothing says which lanes are
+                // gone: every prior row stands, and the removed
+                // entries an earlier attempt recorded stand beside
+                // them rather than going with this partial write.
+                let mut partial = json!({
+                    "schema": REPORT_SCHEMA,
+                    "registry_id": registry_id,
+                    "registry_path": registry_path,
+                    "boot_id": boot_id,
+                    "epoch": epoch.as_json(),
+                    "started_at": host.now(),
+                    "dry_run": false,
+                    "report": path,
+                });
+                // Rebuilt here too, so a hand-edited consumable
+                // subset can't ride an early partial either. Only
+                // the entries an earlier attempt recorded, though:
+                // nothing yet says a lane is gone, and converting
+                // every display row into a removed entry here left
+                // that entry standing beside the lane for good. The
+                // unjudged seeding below carries those lanes.
+                let prior_removed = removed_lane_custody(&BTreeMap::new(), &prior_removed, &[]);
+                if !prior_removed.is_empty() {
+                    partial["removed_lane_custody"] = json!(prior_removed);
+                }
                 write_partial_report(
                     &path,
-                    &json!({
-                        "schema": REPORT_SCHEMA,
-                        "registry_id": registry_id,
-                        "registry_path": registry_path,
-                        "boot_id": boot_id,
-                        "epoch": epoch.as_json(),
-                        "started_at": host.now(),
-                        "dry_run": false,
-                        "report": path,
-                    }),
+                    &report_with_prior_custody(
+                        &partial,
+                        &prior_rows,
+                        &display_rows,
+                        config.coordinator.as_deref(),
+                        None,
+                    ),
                     host.now(),
                     &error.to_string(),
                 );
@@ -6435,6 +9098,17 @@ pub fn restore<A: ManagedApi + ?Sized>(
             return Err(error);
         }
     };
+    // Every lane this run can row (#3437 review): the registered
+    // names, and the configured
+    // coordinator whether or not anyone registered it, since that
+    // lane gets a refusal row of its own. Seeding and the removed
+    // entries both answer from this set from here on.
+    let mut current_lanes = names.clone();
+    if let Some(coordinator) = &config.coordinator {
+        if !current_lanes.contains(coordinator) {
+            current_lanes.push(coordinator.clone());
+        }
+    }
     let boots = anchored_boots(registry, &names);
     let mut report = json!({
         "schema": REPORT_SCHEMA,
@@ -6455,12 +9129,34 @@ pub fn restore<A: ManagedApi + ?Sized>(
         "desired_state_source": if config.agents.is_some() { "pinned-list" } else { "registry-derived" },
         "report": path,
     });
+    // Gone lanes keep their custody in the report itself, progress
+    // and complete final alike, so the document a later run replays
+    // still names those prompts.
+    let removed = removed_lane_custody(&display_rows, &prior_removed, &current_lanes);
+    if !removed.is_empty() {
+        report["removed_lane_custody"] = json!(removed);
+    }
     // Progress is durable from the start (#1934): a killed attempt leaves
     // the lanes it finished in the boot's report, and the restart resumes
-    // from them. Best-effort, and never written for a dry run.
+    // from them. Best-effort, and never written for a dry run. Every
+    // write carries the prior rows for the current lanes this run
+    // hasn't decided yet, and their display custody beside them
+    // (#3437 review), so no kill in this attempt can erase the
+    // evidence it resumed from, a forced or second-epoch run's
+    // included.
     let write_progress = |report: &Value| {
         if !options.dry_run {
-            write_progress_report(&path, report, host.now());
+            write_progress_report(
+                &path,
+                &report_with_prior_custody(
+                    report,
+                    &prior_rows,
+                    &display_rows,
+                    config.coordinator.as_deref(),
+                    Some(&current_lanes),
+                ),
+                host.now(),
+            );
         }
     };
     write_progress(&report);
@@ -6531,7 +9227,18 @@ pub fn restore<A: ManagedApi + ?Sized>(
         Ok(manager) => manager,
         Err(error) => {
             if !options.dry_run {
-                write_partial_report(&path, &report, host.now(), &error.to_string());
+                write_partial_report(
+                    &path,
+                    &report_with_prior_custody(
+                        &report,
+                        &prior_rows,
+                        &display_rows,
+                        config.coordinator.as_deref(),
+                        Some(&current_lanes),
+                    ),
+                    host.now(),
+                    &error.to_string(),
+                );
             }
             return Err(error);
         }
@@ -6540,8 +9247,9 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // has no ordering against restore and may have relaunched its
     // wrapper already, and a user-manager restart leaves panes and
     // wrappers alike standing. Holding a lane that's back strands the
-    // hold, since the transfer runs for lanes this run revived, while
-    // the release below only drops one it's proved the owner of.
+    // hold, since the transfer runs only for lanes a revive — this
+    // run's or a killed attempt's — brought back, while the release
+    // below only drops one it's proved the owner of.
     //
     // Back is a strong claim, so it takes all three halves (#3328
     // review): a live harness, the slot's bind verified where the
@@ -6666,6 +9374,13 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // failure earlier still starts nothing here, as does a replay.
     report["early_units"] = json!(start_units(host, &config.early_units, options.dry_run));
     write_progress(&report);
+    // The custody sets this report will name, collected as each lane
+    // finishes and spent only once a complete final report is on
+    // disk (#3437 review).
+    // The per-lane progress writes don't count as durable for this,
+    // since they discard their errors, and a lane revived early used
+    // to lose its whole report to a kill during any later lane.
+    let mut reported_custody: Vec<ReportedOrphanCustody> = Vec::new();
     let mut coordinator_ok = config.coordinator.is_none();
     // The certificate gates every lane, since every harness needs it;
     // Herdr gates only the lanes that live in it (#3328). A headless
@@ -6681,19 +9396,86 @@ pub fn restore<A: ManagedApi + ?Sized>(
             .as_deref()
             .filter(|name| herdr_up || record_is_headless(registry, name))
         {
+            // A coordinator a killed attempt revived gets its row
+            // back on the agents' terms (#3437 review), proof first
+            // and bind check after. The order matters, but it isn't
+            // an exemption: the proof lets a refusal name the row's
+            // custody beside the slot, and then the check itself
+            // still decides whether the lane counts as back.
+            let resumed = names
+                .iter()
+                .any(|known| known == name)
+                .then(|| resumed_lane(&manager, name, &prior_revived, &display_rows, options))
+                .flatten();
             // #1130 D3: a slotted coordinator gets the same bind check and
-            // slot-owner transfer as every other lane.
+            // slot-owner transfer as every other lane, resumed or not.
             let bind = slot_bind_check(host, &boxed, name, &image_checks, options.dry_run);
-            let mut row = if !names.iter().any(|known| known == name) {
-                json!({"name": name, "action": "refused", "reason": "the coordinator is not registered"})
+            let (mut row, custody) = if !names.iter().any(|known| known == name) {
+                // No revive judges this row either (#3437 review), and
+                // it replaces any row the killed attempt left, so it
+                // names that row's ids beside whatever a journal
+                // still holds. A record nothing can load contributes
+                // nothing more than that, deliberately.
+                let mut row = json!({"name": name, "action": "refused", "reason": "the coordinator is not registered"});
+                name_prior_and_standing_custody(&manager, name, &mut row, &display_rows);
+                (row, None)
             } else if let Some(Err(reason)) = &bind {
-                json!({"name": name, "action": "refused", "reason": reason, "slot_bind": {"action": "refused"}})
+                // The refusal drops the resumed sidecar with the
+                // row, so the carry stands for the attempt that can
+                // finish the lane (#3437 review).
+                (
+                    slot_bind_refusal(
+                        &manager,
+                        name,
+                        reason,
+                        resumed.as_ref().map(|(row, _)| row),
+                        display_rows.get(name),
+                    ),
+                    None,
+                )
+            } else if let Some(resumed) = resumed {
+                resumed
             } else {
-                recover_agent(&manager, client, config, &names, name, options)
+                recover_agent(
+                    &manager,
+                    client,
+                    config,
+                    &names,
+                    name,
+                    options,
+                    display_rows.get(name),
+                )
             };
+            reported_custody.extend(custody);
             if let Some(Ok(verified)) = &bind {
                 row["slot_bind"] = verified.clone();
             }
+            // Progress before the slow slot work, for a lane that's
+            // back (#3437 review): the transfer runs up to three
+            // 120-second attempts, and a kill in there used to leave
+            // a live lane, a carry under the published token and no
+            // row at all, so the retry saw a live skip and the
+            // transfer never reran. The decided row on disk is what
+            // makes the retry resume the lane and ask again. Only a
+            // revived row goes early — publishing a refusal before
+            // its hold release would drop the prior row the seeding
+            // still holds. Progress stays best-effort, so a write
+            // that fails here still leaves a kill in the transfer
+            // with a live skip on the retry, custody named but the
+            // transfer not reran; refusing the transfer instead
+            // would strand every lane whose report directory hiccuped
+            // once, and the final write at the same path is what
+            // judges a directory that really won't take a report.
+            if lane_revived(&row) {
+                report["coordinator"] = row.clone();
+                write_progress(&report);
+            }
+            // A resumed lane meets the transfer again too, rather
+            // than keeping whatever the killed attempt recorded:
+            // `transfer-owner` treats the identity that already
+            // owns the slot as already owned, so asking again
+            // changes nothing when nothing moved, and it puts the
+            // slot right when ownership drifted between attempts.
             record_slot_owner(
                 &mut row,
                 &manager,
@@ -6705,11 +9487,23 @@ pub fn restore<A: ManagedApi + ?Sized>(
             if !options.dry_run {
                 release_reboot_hold(&mut row, &manager, host, &boxed);
             }
-            coordinator_ok = matches!(
-                row["action"].as_str(),
-                Some("revived" | "promoted" | "skipped" | "revive" | "promote" | "revive-debt")
-            );
+            // A resumed coordinator is back however it came back. A
+            // fresh start keeps its own attempt incomplete, as it
+            // always has, and the retry that re-proves it alive —
+            // which used to see a live skip here — has to be able to
+            // complete, or the row it just regained would keep every
+            // later attempt incomplete too.
+            coordinator_ok = row["resumed"] == true
+                || matches!(
+                    row["action"].as_str(),
+                    Some("revived" | "promoted" | "skipped" | "revive" | "promote" | "revive-debt")
+                );
             report["coordinator"] = row;
+            // On disk with its transfer outcome before the other
+            // registries are asked, for the same reason: registering
+            // elsewhere can hang or die, and the retry shouldn't
+            // have to redo a transfer this run already finished.
+            write_progress(&report);
             if coordinator_ok {
                 let live = manager.status(name).unwrap_or(Value::Null);
                 // Another registry's record points at a live pane, so a
@@ -6747,15 +9541,28 @@ pub fn restore<A: ManagedApi + ?Sized>(
             if !herdr_up && !record_is_headless(registry, name) {
                 continue;
             }
+            // The rows this loop decides before any revive name the
+            // lane's custody themselves (#3437 review): a refused or
+            // excluded agent doesn't block `complete`, so each of
+            // these lands in a complete, replayed report, and the
+            // row replaces the killed attempt's by name. The prior
+            // ids go in beside the standing reading, which is also
+            // all an undecidable record can offer — a pending
+            // journal answers for it, and parsing a token out of a
+            // record nothing else trusts wouldn't be honest.
             if config.exclude.contains(name) {
-                agents.push(json!({"name": name, "action": "excluded", "reason": "listed in restore.json exclude"}));
+                let mut row = json!({"name": name, "action": "excluded", "reason": "listed in restore.json exclude"});
+                name_prior_and_standing_custody(&manager, name, &mut row, &display_rows);
+                agents.push(row);
                 report["agents"] = json!(agents.clone());
                 write_progress(&report);
                 continue;
             }
             if let Some(desired) = config.agents.as_ref() {
                 if !desired.iter().any(|wanted| wanted == name) {
-                    agents.push(json!({"name": name, "action": "excluded", "reason": "not listed in restore.json agents (desired state)"}));
+                    let mut row = json!({"name": name, "action": "excluded", "reason": "not listed in restore.json agents (desired state)"});
+                    name_prior_and_standing_custody(&manager, name, &mut row, &display_rows);
+                    agents.push(row);
                     report["agents"] = json!(agents.clone());
                     write_progress(&report);
                     continue;
@@ -6768,23 +9575,27 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 // refused with its evidence, never silently excluded.
                 match derived_lifecycle(registry, name) {
                     Err(evidence) => {
-                        agents.push(json!({
+                        let mut row = json!({
                             "name": name,
                             "action": "refused",
                             "reason": format!("cannot derive desired state for {name}: {evidence}"),
-                        }));
+                        });
+                        name_prior_and_standing_custody(&manager, name, &mut row, &display_rows);
+                        agents.push(row);
                         report["agents"] = json!(agents.clone());
                         write_progress(&report);
                         continue;
                     }
                     Ok(lifecycle) if lifecycle != "running" && lifecycle != "launch_failed" => {
-                        agents.push(json!({
+                        let mut row = json!({
                             "name": name,
                             "action": "skipped",
                             "reason": format!(
                                 "lifecycle is {lifecycle}, not running at shutdown; registry-derived restore leaves it down"
                             ),
-                        }));
+                        });
+                        name_prior_and_standing_custody(&manager, name, &mut row, &display_rows);
+                        agents.push(row);
                         report["agents"] = json!(agents.clone());
                         write_progress(&report);
                         continue;
@@ -6792,19 +9603,37 @@ pub fn restore<A: ManagedApi + ?Sized>(
                     Ok(_) => {}
                 }
             }
+            // Resume (#1934): a lane the killed attempt already
+            // revived this boot, still provably alive, is carried
+            // forward, not revived again. The proof runs before the
+            // bind check below (#3437 review), as the coordinator's
+            // does, so a refusal can name the carried row's custody;
+            // it doesn't skip the check, since a bind that
+            // disappeared between attempts used to refuse the lane
+            // and shouldn't now complete in silence. What the loop
+            // decided above this point still wins: an excluded lane,
+            // or one no longer running at shutdown, isn't this run's
+            // to carry forward.
+            let resumed = resumed_lane(&manager, name, &prior_revived, &display_rows, options);
             // #1130 D3: never revive a slot lane into a slot whose bind
-            // mount is missing; refuse that lane and carry on with the rest.
-            // A headless lane keeps the whole order (#3328) — remount,
-            // Eden restart, this proof, then the wrapper launch — even
-            // though `run-headless` asks the slot manager again itself.
+            // mount is missing, and never count a resumed one as back
+            // in such a slot either; refuse that lane and carry on with
+            // the rest. A headless lane keeps the whole order (#3328) —
+            // remount, Eden restart, this proof, then the wrapper
+            // launch — even though `run-headless` asks the slot manager
+            // again itself.
             let bind = slot_bind_check(host, &boxed, name, &image_checks, options.dry_run);
             if let Some(Err(reason)) = &bind {
-                let mut row = json!({
-                    "name": name,
-                    "action": "refused",
-                    "reason": reason,
-                    "slot_bind": {"action": "refused"},
-                });
+                // The refusal drops a resumed sidecar with its row,
+                // so the carry stands for the attempt that can finish
+                // the lane (#3437 review).
+                let mut row = slot_bind_refusal(
+                    &manager,
+                    name,
+                    reason,
+                    resumed.as_ref().map(|(row, _)| row),
+                    display_rows.get(name),
+                );
                 // A lane that came back on its own has no bind coming,
                 // so refusing it here mustn't strand the hold (#3328).
                 release_reboot_hold(&mut row, &manager, host, &boxed);
@@ -6813,38 +9642,65 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 write_progress(&report);
                 continue;
             }
-            // Resume (#1934): a lane the killed attempt already revived
-            // this boot, still provably alive, is carried forward, not
-            // revived again. The dry-run plan is the proof, and only
-            // its alive skip proves life: a lifecycle skip ("record
-            // lifecycle is not running") proves nothing, so such a lane
-            // is recovered normally, never carried forward (#1934 D3).
-            if let Some(prior) = prior_revived.get(name.as_str()) {
-                let alive = manager
-                    .revive(name, true, None, options.startup_timeout)
-                    .is_ok_and(|plan| {
-                        plan["action"] == "skip"
-                            && plan["reason"] == "recorded harness process is alive"
-                    });
-                if alive {
-                    let mut row = prior.clone();
-                    row["resumed"] = json!(true);
-                    // This run may have held the slot before it knew the
-                    // lane was back, and a carried row meets no transfer
-                    // to drop it (#3328).
-                    release_reboot_hold(&mut row, &manager, host, &boxed);
-                    agents.push(row);
-                    report["agents"] = json!(agents.clone());
-                    write_progress(&report);
-                    continue;
+            if let Some((mut row, custody)) = resumed {
+                reported_custody.extend(custody);
+                if let Some(Ok(verified)) = &bind {
+                    row["slot_bind"] = verified.clone();
                 }
+                // The decided row goes to disk before the transfer,
+                // on the coordinator's terms above: a resumed row is
+                // back by construction, and it now carries the
+                // standing union the killed attempt's row didn't.
+                let mut decided = agents.clone();
+                decided.push(row.clone());
+                report["agents"] = json!(decided);
+                write_progress(&report);
+                // The transfer runs again, on the coordinator's
+                // terms above: already-owned changes nothing, and
+                // ownership that drifted between attempts gets put
+                // right instead of standing in the killed attempt's
+                // row. This run may also have held the slot before it
+                // knew the lane was back, and a transfer that refuses
+                // still leaves that hold to the release (#3328).
+                record_slot_owner(
+                    &mut row,
+                    &manager,
+                    host,
+                    &boxed,
+                    &boot_id,
+                    options.startup_timeout,
+                );
+                release_reboot_hold(&mut row, &manager, host, &boxed);
+                agents.push(row);
+                report["agents"] = json!(agents.clone());
+                write_progress(&report);
+                continue;
             }
             eprintln!("agentctl restore: restoring {name}");
-            let mut row = recover_agent(&manager, client, config, &names, name, options);
+            let (mut row, custody) = recover_agent(
+                &manager,
+                client,
+                config,
+                &names,
+                name,
+                options,
+                display_rows.get(name),
+            );
+            reported_custody.extend(custody);
             if let Some(Ok(verified)) = &bind {
                 row["slot_bind"] = verified.clone();
             }
             let launched = matches!(row["action"].as_str(), Some("revived"));
+            // As above: a lane that's back is on disk before its
+            // slot transfer can hang, so a kill in there resumes it
+            // and asks for the transfer again instead of meeting a
+            // live skip that transfers nothing.
+            if lane_revived(&row) {
+                let mut decided = agents.clone();
+                decided.push(row.clone());
+                report["agents"] = json!(decided);
+                write_progress(&report);
+            }
             record_slot_owner(
                 &mut row,
                 &manager,
@@ -7504,62 +10360,12 @@ pub fn restore<A: ManagedApi + ?Sized>(
                     None, "tab_hygiene", error.to_string())]}),
         }
     };
-    // #1130: a refused slot-owner transfer counts as a named refusal too,
-    // the coordinator's included, even though the lane itself revived.
-    let transfer_refused =
-        |row: &Value| row["action"] == "refused" || row["slot_owner"]["action"] == "refused";
-    let mut refused_lanes: Vec<Value> = Vec::new();
-    if transfer_refused(&report["coordinator"]) && report["coordinator"]["action"] != "refused" {
-        if let Some(name) = report["coordinator"]["name"].as_str() {
-            refused_lanes.push(json!(name));
-        }
-    }
-    refused_lanes.extend(
-        report["agents"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .filter(|row| transfer_refused(row))
-                    .filter_map(|row| row["name"].as_str().map(|name| json!(name)))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
-    );
-    let refused = refused_lanes.len();
-    report["refused"] = json!(refused);
-    // The summary names every refused lane, so a boot log shows at a
-    // glance which lanes still need a hand-bound session (#948).
-    report["refused_lanes"] = json!(refused_lanes);
-    // Loud: every agent that lost its conversation, the coordinator included.
-    let fresh_starts: Vec<Value> = std::iter::once(&report["coordinator"])
-        .chain(report["agents"].as_array().into_iter().flatten())
-        .filter(|row| row["action"] == "revived-fresh")
-        .map(|row| row["warning"].clone())
-        .collect();
-    report["fresh_starts"] = json!(fresh_starts);
-    // #2882: the summary counts the dead same-named tabs the sweep
-    // replaced (closed before launch or reused for the launch).
-    // Dry-run preview rows replaced nothing and never count; a
-    // reused row whose launch left its candidate standing was
-    // already rewritten to kept in `recover_agent`.
-    report["replaced_dead_tabs"] = json!(std::iter::once(&report["coordinator"])
-        .chain(report["agents"].as_array().into_iter().flatten())
-        .flat_map(|row| row["dead_named_tabs"].as_array().into_iter().flatten())
-        .filter(|row| {
-            row["dry_run"] != true && matches!(row["action"].as_str(), Some("closed" | "reused"))
-        })
-        .count());
-    // Lanes carried forward from the killed attempt's partial report
-    // (#1934), named so the boot log shows the restart resumed.
-    report["resumed_lanes"] = json!(report["agents"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter(|row| row["resumed"] == true)
-                .filter_map(|row| row["name"].as_str().map(|name| json!(name)))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default());
+    // The summaries of the rows this run decided. The briefs and
+    // the notice below render them, and those prompts belong to
+    // the lanes this run proved, so an incomplete report seeds its
+    // unreached prior rows only after they've gone out and then
+    // summarizes the written document again (#3437 review).
+    let refused = summarize_lane_rows(&mut report);
     // #2214: prove every headless agent's recorded viewer tab, and
     // recreate a dead one through the #1973 ensure path. Report-only:
     // viewers change neither completion nor the exit class.
@@ -7658,7 +10464,55 @@ pub fn restore<A: ManagedApi + ?Sized>(
         }
     }
     if !options.dry_run {
+        // An incomplete report keeps the prior rows for the lanes
+        // its gates never reached, and their display custody beside
+        // them (#3437 review), as its progress
+        // writes did, so the retry still has the evidence it resumes
+        // from. A complete one's rows are exactly what this run proved.
+        // Seeding comes after the briefs, the notice and the
+        // catch-ups on purpose, because a lane this run never
+        // reached is owed no prompt, and the summaries then run
+        // again over the seeded document: its counts and
+        // `fresh_starts` warnings have to mention every row the
+        // caller and the disk receive, while `resume_briefs`,
+        // `notice` and `im_back` stay this run's own record of what
+        // it sent. Neither completion nor the exit class can move
+        // here, since an incomplete report already exits 75
+        // whatever its refusal count says. Current lanes only: a
+        // removed lane's custody already stands in
+        // `removed_lane_custody`, and seeding its row as well would
+        // put its refusals and fresh starts back in the summaries.
+        if report["complete"] != true {
+            report = report_with_prior_custody(
+                &report,
+                &prior_rows,
+                &display_rows,
+                config.coordinator.as_deref(),
+                Some(&current_lanes),
+            );
+            summarize_lane_rows(&mut report);
+        }
         write_report(&path, &report)?;
+        // Only now, only on a real run, and only against a complete
+        // report (#3437 review). The report is durable, so a kill
+        // between the write and the consumption costs a double
+        // report at worst; consuming first would have let a failed
+        // write lose every set outright. An incomplete report isn't
+        // the report its retry leaves behind, though: the retry
+        // doesn't resume a `died-after-launch` row, so it revives
+        // that lane clean and overwrites the document that named its
+        // prompts, and a lane that dies between a clean recheck and
+        // the retry has the same shape. Spending the carry here
+        // would therefore lose the set to the very retry the
+        // incomplete report exists to invite, while a retry that
+        // never comes merely leaves it standing. This also settles
+        // the batches around restore, since each registry's report
+        // is on disk before its carries go. The restore lock still
+        // stands, which keeps the order the revives already took
+        // their lifecycle locks in.
+        if report["complete"] == true {
+            manager.consume_orphan_custody_reports(&reported_custody);
+        }
     }
     drop(lock);
     Ok(report)
@@ -8329,9 +11183,16 @@ fn fragment_text(
         return None;
     }
     let path = state.get("FragmentPath").filter(|path| !path.is_empty())?;
+    // The config reader's terms (#3437 review): systemd names this
+    // path, and a pipe somebody left there hung the watch pass
+    // rather than failing its row. Nothing standing there is a
+    // fragment that cannot be read, as a plain read had it.
     Some(
-        fs::read_to_string(path)
-            .map_err(|error| format!("{unit} fragment {path} cannot be read: {error}")),
+        read_config_text(Path::new(path))
+            .map_err(|error| format!("{unit} fragment {path} cannot be read: {error}"))
+            .and_then(|text| {
+                text.ok_or_else(|| format!("{unit} fragment {path} cannot be read: it is gone"))
+            }),
     )
 }
 
@@ -12868,6 +15729,2814 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn only_a_bound_judged_subset_is_consumable_from_a_prior_row() {
+        // The subset rules in one pure test (#3437 review), since
+        // the restore tests can only plant so many prior shapes.
+        // The generation marker decides first: prior custody was
+        // keyed by name alone, so a lane recreated between attempts
+        // could spend prompts its predecessor's revive judged.
+        let marker = token_marker("published-token");
+        assert!(marker.starts_with("sha256:"), "{marker}");
+        assert!(!marker.contains("published-token"), "{marker}");
+        let row = |value: Value| consumable_custody_ids(&value, Some("published-token"));
+        assert_eq!(
+            row(json!({"action": "revived", "resumed": true,
+                       "orphan_custody_generation": marker,
+                       "orphan_custody_unrestored": ["old-1", "old-9"],
+                       "orphan_custody_consumable": ["old-1"]})),
+            ["old-1"]
+        );
+        assert!(row(json!({"action": "revived", "resumed": true,
+                            "orphan_custody_generation": marker,
+                            "orphan_custody_unrestored": ["old-9"],
+                            "orphan_custody_consumable": []}))
+        .is_empty());
+        // A hand-edited subset can't spend what the row never named,
+        // and a bound row with no subset spends nothing either.
+        assert_eq!(
+            row(json!({"action": "revived-fresh",
+                       "orphan_custody_generation": marker,
+                       "orphan_custody_unrestored": ["old-1"],
+                       "orphan_custody_consumable": ["old-1", "old-9"]})),
+            ["old-1"]
+        );
+        assert!(row(json!({"action": "revived",
+                            "orphan_custody_generation": marker,
+                            "orphan_custody_unrestored": ["old-1"]}))
+        .is_empty());
+
+        // Another generation, no token in the proof, and every
+        // legacy shape spend nothing. A non-resumed legacy row used
+        // to be trusted for its displayed ids, but nothing in it
+        // says whose they were, and a double report beats spending
+        // a replacement's prompts. A promotion gets nothing
+        // whatever it displays, marker included.
+        let bound = json!({"action": "revived",
+                           "orphan_custody_generation": marker,
+                           "orphan_custody_unrestored": ["old-1"],
+                           "orphan_custody_consumable": ["old-1"]});
+        assert!(consumable_custody_ids(&bound, Some("replacement-token")).is_empty());
+        assert!(consumable_custody_ids(&bound, None).is_empty());
+        assert!(custody_generation_differs(
+            &bound,
+            Some("replacement-token")
+        ));
+        assert!(!custody_generation_differs(&bound, Some("published-token")));
+        assert!(!custody_generation_differs(&bound, None));
+        for legacy in [
+            json!({"action": "revived", "orphan_custody_unrestored": ["old-1"]}),
+            json!({"action": "revived", "resumed": true,
+                   "orphan_custody_unrestored": ["old-1", "old-9"]}),
+            json!({"action": "revived",
+                   "orphan_custody_unrestored": ["old-1"],
+                   "orphan_custody_consumable": ["old-1"]}),
+        ] {
+            assert!(row(legacy.clone()).is_empty(), "{legacy}");
+            // No marker proves nothing, so the display stays by name.
+            assert!(!custody_generation_differs(
+                &legacy,
+                Some("published-token")
+            ));
+        }
+        assert!(row(json!({"action": "promoted",
+                            "orphan_custody_generation": marker,
+                            "orphan_custody_unrestored": ["old-1"],
+                            "orphan_custody_consumable": ["old-1"]}))
+        .is_empty());
+
+        // Stamping mints the marker and never the token, and a row
+        // stamped with no token drops a marker nobody checked.
+        let mut stamped = json!({"name": "lane"});
+        stamp_custody_generation(&mut stamped, Some("published-token"));
+        assert_eq!(stamped["orphan_custody_generation"], json!(marker));
+        assert!(
+            !stamped.to_string().contains("published-token"),
+            "{stamped}"
+        );
+        stamp_custody_generation(&mut stamped, None);
+        assert!(stamped.get("orphan_custody_generation").is_none());
+    }
+
+    #[test]
+    fn a_display_marker_binds_nothing_spendable() {
+        // #3437 review: a skip or a refusal now carries the marker
+        // of the generation it displays, so a later row can drop a
+        // replacement's inheritance even where the registry has one
+        // report location. The marker mustn't make anything
+        // spendable on the way, and the shapes nobody can bind —
+        // clean, replaced, no token, a set that moved — stay
+        // unmarked.
+        let ids = |values: &[&str]| values.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let custody = |unrestored: &[&str], damage: &[&str], retracted: &[&str]| {
+            ComposedCustody::prior(&ids(unrestored), &ids(damage), &ids(retracted))
+        };
+        let mut row = json!({"name": "lane", "action": "skipped",
+                             "orphan_custody_unrestored": ["old-1"]});
+        stamp_display_generation(
+            &mut row,
+            &custody(&["old-1"], &[], &[]),
+            Some("lane-token"),
+            false,
+        );
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(token_marker("lane-token"))
+        );
+        assert!(
+            row.get("orphan_custody_consumable").is_none(),
+            "an unjudged row gained a subset: {row}"
+        );
+        assert!(consumable_custody_ids(&row, Some("lane-token")).is_empty());
+        // Even a hand-edited subset spends nothing outside the
+        // revived class, whatever marker the row carries.
+        row["orphan_custody_consumable"] = json!(["old-1"]);
+        assert!(consumable_custody_ids(&row, Some("lane-token")).is_empty());
+        row["action"] = json!("refused");
+        assert!(consumable_custody_ids(&row, Some("lane-token")).is_empty());
+
+        // Damage alone still belongs to the generation whose carry
+        // wouldn't read, where a token is genuinely in hand.
+        let mut row = json!({"name": "lane", "action": "refused"});
+        stamp_display_generation(
+            &mut row,
+            &custody(&[], &["the carry isn't JSON"], &[]),
+            Some("lane-token"),
+            false,
+        );
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(token_marker("lane-token"))
+        );
+        for (composed, token) in [
+            (custody(&[], &[], &[]), Some("lane-token")),
+            (custody(&["old-1"], &[], &[]), None),
+            // A replacement's retractions have to outlive the
+            // generation that made them, so no marker may name it.
+            (
+                ComposedCustody {
+                    ids: None,
+                    damage: Vec::new(),
+                    retracted: ids(&["old-9"]),
+                    retired: Vec::new(),
+                },
+                Some("lane-token"),
+            ),
+        ] {
+            let mut row = json!({"name": "lane", "action": "refused"});
+            stamp_display_generation(&mut row, &composed, token, false);
+            assert!(
+                row.get("orphan_custody_generation").is_none(),
+                "{composed:?} gained a marker: {row}"
+            );
+        }
+
+        // With no token in hand the prior marker survives only
+        // where the set didn't move: damage gained and order
+        // changed keep it, prompts added or retractions changed
+        // don't, and damage alone matches nothing.
+        let source = json!({"name": "lane", "action": "revived",
+                            "orphan_custody_generation": token_marker("lane-token")});
+        let already = custody(&["old-1", "old-2"], &[], &["old-9"]);
+        for (composed, kept) in [
+            (
+                custody(&["old-2", "old-1"], &["the carry isn't JSON"], &["old-9"]),
+                true,
+            ),
+            (
+                custody(&["old-1", "old-2", "new-3"], &[], &["old-9"]),
+                false,
+            ),
+            (custody(&["old-1", "old-2"], &[], &[]), false),
+            (custody(&[], &["the carry isn't JSON"], &[]), false),
+        ] {
+            let mut row = json!({"name": "lane", "action": "excluded"});
+            keep_custody_marker(&mut row, Some(&source), &already, &composed);
+            assert_eq!(
+                row.get("orphan_custody_generation").is_some(),
+                kept,
+                "{composed:?}: {row}"
+            );
+            assert!(row.get("orphan_custody_consumable").is_none(), "{row}");
+        }
+        // Damage gained past the source keeps the marker and gains
+        // the flag (#3437 review): the set didn't move, but a
+        // name-only reading can't say whose copy broke. Damage the
+        // source already carried changes neither half.
+        let mut row = json!({"name": "lane", "action": "excluded"});
+        keep_custody_marker(
+            &mut row,
+            Some(&source),
+            &already,
+            &custody(&["old-1", "old-2"], &["the carry isn't JSON"], &["old-9"]),
+        );
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(token_marker("lane-token")),
+            "{row}"
+        );
+        assert_eq!(
+            row["orphan_custody_display_unbound"], true,
+            "new damage rode beside a bound marker: {row}"
+        );
+        assert!(!custody_generation_differs(&row, Some("winner-token")));
+        let damaged_source = custody(&["old-1"], &["the carry isn't JSON"], &[]);
+        let mut row = json!({"name": "lane", "action": "excluded"});
+        keep_custody_marker(&mut row, Some(&source), &damaged_source, &damaged_source);
+        assert!(
+            row.get("orphan_custody_display_unbound").is_none(),
+            "damage the source already carried unbound the row: {row}"
+        );
+        // A union that reaches past the token in hand takes no
+        // marker at all, and the flag is what stops the next
+        // attempt stamping a plain token over it. Damage that
+        // leaves a source's identity unknown says the same thing
+        // in its sentence, in every spelling revive produces, not
+        // only the revive journal list (#3437 review).
+        for composed in [
+            custody(&["old-1", "winner-1"], &[], &[]),
+            custody(
+                &["old-1"],
+                &[
+                    "the revive journal list couldn't be read (stray), so a pending \
+                   journal's copies couldn't be checked",
+                ],
+                &[],
+            ),
+            custody(
+                &["old-1"],
+                &[
+                    "the restart journal directory /r/.restarts couldn't be listed \
+                   (Permission denied), so a switch journal only the standing \
+                   marker names couldn't be checked",
+                ],
+                &[],
+            ),
+            custody(
+                &["old-1"],
+                &["the record for \"lane\" stands there and couldn't be read \
+                   (bad), so its carry couldn't be checked"],
+                &[],
+            ),
+            custody(
+                &["old-1"],
+                &[
+                    "the record for \"lane\" couldn't be inspected (bad), so its \
+                   carry couldn't be checked",
+                ],
+                &[],
+            ),
+            custody(
+                &["old-1"],
+                &[
+                    "the record under \"lane\" names another lane, so its carry \
+                   couldn't be checked",
+                ],
+                &[],
+            ),
+        ] {
+            let mut row = json!({"name": "lane", "action": "refused",
+                                 "orphan_custody_generation": token_marker("stale")});
+            let known = composed.damage.is_empty();
+            stamp_display_generation(&mut row, &composed, Some("lane-token"), known);
+            assert!(
+                row.get("orphan_custody_generation").is_none()
+                    && row["orphan_custody_display_unbound"] == true
+                    && row.get("orphan_custody_consumable").is_none(),
+                "an unbound union kept a claim: {composed:?} {row}"
+            );
+            assert!(!custody_generation_differs(&row, Some("winner-token")));
+        }
+        // Damage under a proved token isn't identity damage: the
+        // sentence can't tell the lane's own journal from a former
+        // token's, which is the standing probe's question, so a
+        // caller that proved one generation keeps its marker.
+        let mut row = json!({"name": "lane", "action": "refused"});
+        stamp_display_generation(
+            &mut row,
+            &custody(
+                &["old-1"],
+                &["the journal /r/.restarts/sha256:abc.json stands there and \
+                   couldn't be read, so any prompts only it holds couldn't be checked"],
+                &[],
+            ),
+            Some("lane-token"),
+            false,
+        );
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(token_marker("lane-token")),
+            "{row}"
+        );
+        assert!(row.get("orphan_custody_display_unbound").is_none(), "{row}");
+        // Only `true` is a statement, and a clean row carries none.
+        assert!(!display_unbound(
+            &json!({"orphan_custody_display_unbound": "yes"})
+        ));
+        let mut row = json!({"name": "lane", "action": "skipped",
+                             "orphan_custody_display_unbound": true});
+        stamp_display_generation(&mut row, &custody(&[], &[], &[]), Some("lane-token"), true);
+        assert!(row.get("orphan_custody_display_unbound").is_none(), "{row}");
+
+        // A revived row keeps the marker its subset needs, whatever
+        // the display does. Exactly the subset stays bound; an id
+        // past it, damage, retractions, or a caller that knows the
+        // readings reached two generations each unbind the display.
+        // Spending never consults the flag, in either direction.
+        let revived = |composed: &ComposedCustody, subset: &[&str], unbound: bool| {
+            let mut row = json!({"name": "lane", "action": "revived"});
+            let mut reported = (!subset.is_empty()).then(|| ReportedOrphanCustody {
+                name: "lane".to_owned(),
+                token: "published-token".to_owned(),
+                unrestored: ids(subset),
+            });
+            name_revived_custody(
+                &mut row,
+                &json!({"token": "published-token"}),
+                composed,
+                &mut reported,
+                unbound,
+            );
+            row
+        };
+        let exact = revived(&custody(&["old-1"], &[], &[]), &["old-1"], false);
+        assert_eq!(
+            exact["orphan_custody_generation"],
+            json!(token_marker("published-token"))
+        );
+        assert!(
+            exact.get("orphan_custody_display_unbound").is_none(),
+            "{exact}"
+        );
+        assert!(custody_generation_differs(&exact, Some("winner-token")));
+        for row in [
+            revived(
+                &custody(&["old-1", "winner-1"], &[], &[]),
+                &["old-1"],
+                false,
+            ),
+            revived(
+                &custody(&["old-1"], &["a copy isn't JSON"], &[]),
+                &["old-1"],
+                false,
+            ),
+            revived(&custody(&["old-1"], &[], &["old-9"]), &["old-1"], false),
+            revived(&custody(&["old-1"], &[], &[]), &["old-1"], true),
+            revived(&custody(&["old-1"], &[], &[]), &[], false),
+        ] {
+            assert_eq!(
+                row["orphan_custody_generation"],
+                json!(token_marker("published-token")),
+                "the subset lost its marker: {row}"
+            );
+            assert_eq!(row["orphan_custody_display_unbound"], true, "{row}");
+            // The display inherits by name, and the subset doesn't.
+            assert!(
+                !custody_generation_differs(&row, Some("winner-token")),
+                "{row}"
+            );
+            assert!(
+                consumable_custody_ids(&row, Some("winner-token")).is_empty(),
+                "the flag lent a subset to another generation: {row}"
+            );
+        }
+        let wider = revived(
+            &custody(&["old-1", "winner-1"], &[], &[]),
+            &["old-1"],
+            false,
+        );
+        assert_eq!(
+            consumable_custody_ids(&wider, Some("published-token")),
+            ["old-1"],
+            "the flag took a judged subset away: {wider}"
+        );
+        let clean = revived(&custody(&[], &[], &[]), &[], true);
+        assert!(
+            clean.get("orphan_custody_display_unbound").is_none(),
+            "{clean}"
+        );
+
+        // The flag doesn't take the marker's terms where nobody
+        // holds a token: a set that didn't move keeps both, a set a
+        // name-only reading moved keeps the flag alone, and a moved
+        // set with no flag behind it gains one.
+        let unbound_source = json!({"name": "lane", "action": "revived",
+                                    "orphan_custody_generation": token_marker("lane-token"),
+                                    "orphan_custody_display_unbound": true});
+        for (source, composed, marker) in [
+            (
+                &unbound_source,
+                custody(&["old-1", "old-2"], &[], &["old-9"]),
+                true,
+            ),
+            (
+                &unbound_source,
+                custody(&["old-1", "old-2", "new-3"], &[], &["old-9"]),
+                false,
+            ),
+            (
+                &source,
+                custody(&["old-1", "old-2", "new-3"], &[], &["old-9"]),
+                false,
+            ),
+        ] {
+            let mut row = json!({"name": "lane", "action": "excluded"});
+            keep_custody_marker(&mut row, Some(source), &already, &composed);
+            assert_eq!(
+                row.get("orphan_custody_generation").is_some(),
+                marker,
+                "{row}"
+            );
+            assert_eq!(row["orphan_custody_display_unbound"], true, "{row}");
+        }
+        assert!(!same_custody_set(
+            &custody(&[], &["damage"], &[]),
+            &custody(&[], &[], &[])
+        ));
+        assert!(same_custody_set(
+            &custody(&[], &["damage"], &["old-9"]),
+            &custody(&[], &[], &["old-9"])
+        ));
+    }
+
+    #[test]
+    fn a_plans_shape_unbinds_its_union_clause_by_clause() {
+        // #3437 review: the one integration row meant to exercise
+        // this inference came from a real revive error, which
+        // unbinds outright without asking it. Beside a pending
+        // journal several clauses fire at once anyway — the status
+        // can't load, so its token is missing as well as the phase
+        // standing — so each clause answers alone here, with every
+        // other signal held at the bound shape.
+        let ids = |values: &[&str]| values.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let prior = ComposedCustody::prior(&ids(&["old-1"]), &[], &[]);
+        let empty = ComposedCustody::prior(&[], &[], &[]);
+        let bound = json!({"action": "blocked", "token": "lane-token"});
+        let shape = |plan: &Value,
+                     status: Option<&str>,
+                     headless: bool,
+                     judgement: CustodyJudgement,
+                     prior: &ComposedCustody,
+                     prior_unbound: bool,
+                     row: Option<&Value>| {
+            plan_shape_unbound(plan, status, headless, judgement, prior, prior_unbound, row)
+        };
+        // The ordinary blocked-carry shape the marker was added for.
+        assert!(!shape(
+            &bound,
+            Some("lane-token"),
+            false,
+            CustodyJudgement::Judged,
+            &empty,
+            false,
+            None
+        ));
+        // A transaction phase alone: the status agrees, the lane is
+        // a pane lane, and nothing prior contributed.
+        let phased = json!({"action": "blocked", "token": "lane-token",
+                            "transaction_phase": "ready"});
+        assert!(shape(
+            &phased,
+            Some("lane-token"),
+            false,
+            CustodyJudgement::Judged,
+            &empty,
+            false,
+            None
+        ));
+        // No status, and a status naming another generation.
+        assert!(shape(
+            &bound,
+            None,
+            false,
+            CustodyJudgement::Judged,
+            &empty,
+            false,
+            None
+        ));
+        assert!(shape(
+            &bound,
+            Some("winner-token"),
+            false,
+            CustodyJudgement::Judged,
+            &empty,
+            false,
+            None
+        ));
+        // A blocked headless plan, which headless plans don't phase;
+        // a headless skip in the same shape stays bound.
+        assert!(shape(
+            &bound,
+            Some("lane-token"),
+            true,
+            CustodyJudgement::Judged,
+            &empty,
+            false,
+            None
+        ));
+        assert!(!shape(
+            &json!({"action": "skip", "token": "lane-token"}),
+            Some("lane-token"),
+            true,
+            CustodyJudgement::NotJudged,
+            &empty,
+            false,
+            None
+        ));
+        // A prior union that contributed unbound, or under another
+        // generation's marker, beside an unjudged plan. A judged
+        // plan superseded the prior whole, and an empty prior
+        // contributed nothing, so neither unbinds.
+        let foreign = json!({"name": "lane", "action": "revived",
+                             "orphan_custody_generation": token_marker("winner-token")});
+        assert!(shape(
+            &bound,
+            Some("lane-token"),
+            false,
+            CustodyJudgement::NotJudged,
+            &prior,
+            true,
+            None
+        ));
+        assert!(shape(
+            &bound,
+            Some("lane-token"),
+            false,
+            CustodyJudgement::NotJudged,
+            &prior,
+            false,
+            Some(&foreign)
+        ));
+        assert!(!shape(
+            &bound,
+            Some("lane-token"),
+            false,
+            CustodyJudgement::Judged,
+            &prior,
+            true,
+            Some(&foreign)
+        ));
+        assert!(!shape(
+            &bound,
+            Some("lane-token"),
+            false,
+            CustodyJudgement::NotJudged,
+            &empty,
+            true,
+            Some(&foreign)
+        ));
+    }
+
+    #[test]
+    fn prior_rows_stand_in_only_for_the_lanes_a_run_hasnt_decided() {
+        // #3437 review: progress, a partial report and an
+        // incomplete final report all seed through here, so the
+        // shapes that could drop or duplicate a row belong in one
+        // pure test. A decided lane keeps this run's row, an
+        // unreached one keeps the killed attempt's, and the
+        // configured coordinator takes the coordinator row whichever
+        // half the prior report kept it in.
+        let prior: BTreeMap<String, Value> = [
+            (
+                "lead".to_owned(),
+                json!({"name": "lead", "action": "revived"}),
+            ),
+            (
+                "lane-b".to_owned(),
+                json!({"name": "lane-b", "action": "revived"}),
+            ),
+            (
+                "lane-c".to_owned(),
+                json!({"name": "lane-c", "action": "promoted"}),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let current = vec!["lead".to_owned(), "lane-b".to_owned(), "lane-c".to_owned()];
+        let seeded = report_with_prior_rows(
+            &json!({"agents": [{"name": "lane-b", "action": "refused"}]}),
+            &prior,
+            Some("lead"),
+            Some(&current),
+        );
+        assert_eq!(seeded["coordinator"]["name"], "lead", "{seeded}");
+        assert_eq!(
+            seeded["agents"],
+            json!([
+                {"name": "lane-b", "action": "refused"},
+                {"name": "lane-c", "action": "promoted"},
+            ]),
+            "{seeded}"
+        );
+        // A coordinator this run already decided isn't replaced, and
+        // its prior row doesn't reappear among the agents either.
+        let seeded = report_with_prior_rows(
+            &json!({"coordinator": {"name": "lead", "action": "skipped"}, "agents": []}),
+            &prior,
+            Some("lead"),
+            Some(&current),
+        );
+        assert_eq!(seeded["coordinator"]["action"], "skipped", "{seeded}");
+        assert_eq!(
+            seeded["agents"].as_array().map(Vec::len),
+            Some(2),
+            "{seeded}"
+        );
+        // The configuration moved on: lane-c coordinates now, so its
+        // prior agent row becomes the coordinator row and the old
+        // coordinator, still registered, stands among the agents.
+        let seeded = report_with_prior_rows(&json!({}), &prior, Some("lane-c"), Some(&current));
+        assert_eq!(seeded["coordinator"]["name"], "lane-c", "{seeded}");
+        assert_eq!(
+            seeded["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["name"].as_str())
+                .collect::<Vec<_>>(),
+            vec!["lane-b", "lead"],
+            "{seeded}"
+        );
+        // Nothing prior, nothing seeded — a dry run's shape included.
+        let report = json!({"agents": []});
+        assert_eq!(
+            report_with_prior_rows(&report, &BTreeMap::new(), Some("lead"), Some(&current)),
+            report
+        );
+
+        // Lanes nothing names now don't seed at all (#3437 review):
+        // a removed lane kept reappearing in every incomplete
+        // final, and a deconfigured ghost coordinator became an
+        // agent row whose re-summary polluted the counts. Their
+        // custody is named once apart instead, and an early error
+        // before the names are known keeps everything.
+        let gone: BTreeMap<String, Value> = [
+            (
+                "ghost-lead".to_owned(),
+                json!({"name": "ghost-lead", "action": "revived-fresh",
+                       "warning": "ghost-lead was started FRESH",
+                       "orphan_custody_unrestored": ["old-6"],
+                       "orphan_custody_consumable": ["old-6"],
+                       "orphan_custody_generation": token_marker("ghost-token")}),
+            ),
+            (
+                "removed-lane".to_owned(),
+                json!({"name": "removed-lane", "action": "refused",
+                       "orphan_custody_unrestored": ["old-2"],
+                       "orphan_custody_damage": ["a copy couldn't be read"],
+                       "orphan_custody_retracted": ["old-9"]}),
+            ),
+            (
+                "quiet-lane".to_owned(),
+                json!({"name": "quiet-lane", "action": "revived"}),
+            ),
+            (
+                "lane-b".to_owned(),
+                json!({"name": "lane-b", "action": "revived"}),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let current = vec!["lane-b".to_owned()];
+        let seeded = report_with_prior_rows(&json!({}), &gone, None, Some(&current));
+        assert!(seeded["coordinator"].is_null(), "{seeded}");
+        assert_eq!(
+            seeded["agents"],
+            json!([{"name": "lane-b", "action": "revived"}]),
+            "a gone lane seeded as an agent: {seeded}"
+        );
+        let early = report_with_prior_rows(&json!({}), &gone, None, None);
+        assert_eq!(
+            early["agents"].as_array().map(Vec::len),
+            Some(4),
+            "an early error dropped rows before the names were known: {early}"
+        );
+
+        let removed = removed_lane_custody(&gone, &[], &current);
+        assert_eq!(
+            removed
+                .iter()
+                .filter_map(|entry| entry["name"].as_str())
+                .collect::<Vec<_>>(),
+            vec!["ghost-lead", "removed-lane"],
+            "{removed:?}"
+        );
+        assert_eq!(removed[0]["orphan_custody_unrestored"], json!(["old-6"]));
+        assert!(
+            removed[0].get("orphan_custody_consumable").is_none()
+                && removed[0].get("orphan_custody_generation").is_none(),
+            "a removed entry looked spendable: {removed:?}"
+        );
+        assert_eq!(removed[1]["orphan_custody_unrestored"], json!(["old-2"]));
+        assert_eq!(
+            removed[1]["orphan_custody_damage"],
+            json!(["a copy couldn't be read"])
+        );
+        assert_eq!(removed[1]["orphan_custody_retracted"], json!(["old-9"]));
+        assert!(
+            removed[1]["warnings"].to_string().contains("except old-2"),
+            "{removed:?}"
+        );
+        // The next attempt has no rows for these lanes, so the
+        // entries themselves carry the custody — a lane that's
+        // back included, since nothing rowed it in between.
+        assert_eq!(
+            removed_lane_custody(&BTreeMap::new(), &removed, &current),
+            removed
+        );
+        let back = vec!["lane-b".to_owned(), "removed-lane".to_owned()];
+        assert_eq!(
+            removed_lane_custody(&BTreeMap::new(), &removed, &back),
+            removed,
+            "a returning lane dropped the only record of its prompts"
+        );
+    }
+
+    #[test]
+    fn removed_custody_survives_a_return_and_a_second_removal() {
+        // #3437 review: an entry outlives every later shape of its
+        // lane. While the lane stands, its row stays separate;
+        // gone again, an empty row can't erase the entry and a
+        // row with other custody merges into it instead of
+        // overwriting it. Duplicate and hand-edited carried
+        // entries rebuild into one unspendable entry, and a
+        // displayed id wins over a retraction of the same id.
+        let carried = vec![
+            json!({"name": "lane", "orphan_custody_unrestored": ["old-2"],
+                   "orphan_custody_damage": ["a copy couldn't be read"],
+                   "orphan_custody_retracted": ["old-9"],
+                   "orphan_custody_consumable": ["old-2"],
+                   "orphan_custody_generation": token_marker("old-token")}),
+            json!({"name": "lane", "orphan_custody_unrestored": ["old-3"]}),
+            json!({"name": "quiet"}),
+        ];
+        let current = vec!["lane".to_owned()];
+        let row = |value: Value| BTreeMap::from([("lane".to_owned(), value)]);
+        let ids = |entries: &[Value]| {
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0]["name"], "lane");
+            assert!(
+                entries[0].get("orphan_custody_consumable").is_none()
+                    && entries[0].get("orphan_custody_generation").is_none(),
+                "a removed entry looked spendable: {entries:?}"
+            );
+            entries[0]["orphan_custody_unrestored"].clone()
+        };
+        // Back, with a row naming other prompts: the row stands
+        // on its own and the entry keeps only its own set.
+        let standing = row(json!({"name": "lane", "action": "revived",
+                                  "orphan_custody_unrestored": ["new-1"]}));
+        assert_eq!(
+            ids(&removed_lane_custody(&standing, &carried, &current)),
+            json!(["old-2", "old-3"])
+        );
+        // Gone again behind an empty row — a headless revive's
+        // shape — and behind no row at all.
+        let empty = row(json!({"name": "lane", "action": "revived"}));
+        assert_eq!(
+            ids(&removed_lane_custody(&empty, &carried, &[])),
+            json!(["old-2", "old-3"])
+        );
+        assert_eq!(
+            ids(&removed_lane_custody(&BTreeMap::new(), &carried, &[])),
+            json!(["old-2", "old-3"])
+        );
+        // Gone again with other custody, damage, a reused id and
+        // a retraction of a displayed one: the union stands, and
+        // only the retraction naming nothing displayed survives.
+        let newer = row(json!({"name": "lane", "action": "refused",
+                               "orphan_custody_unrestored": ["new-1", "old-9"],
+                               "orphan_custody_damage": ["another copy couldn't be read"],
+                               "orphan_custody_retracted": ["old-2", "old-7"]}));
+        let merged = removed_lane_custody(&newer, &carried, &[]);
+        assert_eq!(ids(&merged), json!(["old-2", "old-3", "new-1", "old-9"]));
+        assert_eq!(
+            merged[0]["orphan_custody_damage"],
+            json!(["a copy couldn't be read", "another copy couldn't be read"])
+        );
+        assert_eq!(merged[0]["orphan_custody_retracted"], json!(["old-7"]));
+        // The merged entry is what the next attempt carries, so
+        // carrying it again changes nothing.
+        assert_eq!(removed_lane_custody(&BTreeMap::new(), &merged, &[]), merged);
+        assert_eq!(
+            removed_lane_custody(&BTreeMap::new(), &merged, &current),
+            merged
+        );
+    }
+
+    #[test]
+    fn a_pipe_where_a_report_belongs_is_unreadable_without_hanging() {
+        // #3437 review: reports and the driver alarm keep their
+        // unreadable-means-no-report fallback, cap included; only
+        // the wait goes.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-report-pipe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let pipe = base.join("boot.json");
+        pipe_at(&pipe);
+        let link = base.join("link.json");
+        std::os::unix::fs::symlink(&pipe, &link).unwrap();
+        let dangling = base.join("dangling.json");
+        std::os::unix::fs::symlink(base.join("gone"), &dangling).unwrap();
+        let directory = base.join("directory.json");
+        fs::create_dir_all(&directory).unwrap();
+        let regular = base.join("regular.json");
+        fs::write(&regular, "{\"complete\": true}").unwrap();
+        let regular_link = base.join("regular-link.json");
+        std::os::unix::fs::symlink(&regular, &regular_link).unwrap();
+        // The cap is a stop, not a rejection: a document cut in
+        // the middle doesn't parse, while one whole inside the
+        // first mebibyte still does.
+        let cut = base.join("cut.json");
+        fs::write(&cut, format!("{{\"x\": \"{}\"}}", "y".repeat(1 << 20))).unwrap();
+        let padded = base.join("padded.json");
+        fs::write(
+            &padded,
+            format!("{{\"complete\": true}}{}", " ".repeat(1 << 20)),
+        )
+        .unwrap();
+        let paths = [
+            pipe.clone(),
+            link,
+            dangling,
+            directory,
+            regular_link,
+            cut,
+            padded,
+            base.join("absent.json"),
+        ];
+        let read = without_hanging("read_report", std::slice::from_ref(&pipe), move || {
+            paths
+                .iter()
+                .map(|path| read_report(path))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            read,
+            vec![
+                None,
+                None,
+                None,
+                None,
+                Some(json!({"complete": true})),
+                None,
+                Some(json!({"complete": true})),
+                None,
+            ]
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_agents_refuses_a_restore_config_that_became_a_pipe() {
+        // #3437 review, the document leg: every shape the initial
+        // strict load couldn't have left behind refuses by name,
+        // a valid concurrent edit survives whole, and only a file
+        // absent at both readings becomes the minimal document.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-write-agents-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join(CONFIG_FILE);
+        pipe_at(&path);
+        let piped = path.clone();
+        let error = without_hanging(
+            "restore_document_for_agents",
+            std::slice::from_ref(&path),
+            move || {
+                restore_document_for_agents(&piped, true, Some("lead"))
+                    .unwrap_err()
+                    .to_string()
+            },
+        );
+        assert!(error.contains("not a regular file"), "{error}");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(base.join("gone"), &path).unwrap();
+        assert!(restore_document_for_agents(&path, true, Some("lead")).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "{ not json").unwrap();
+        assert!(restore_document_for_agents(&path, true, Some("lead")).is_err());
+        fs::write(&path, "[1, 2]").unwrap();
+        assert!(restore_document_for_agents(&path, true, Some("lead")).is_err());
+        fs::remove_file(&path).unwrap();
+        let error = restore_document_for_agents(&path, true, Some("lead"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("disappeared"), "{error}");
+        assert_eq!(
+            restore_document_for_agents(&path, false, Some("lead")).unwrap(),
+            json!({"schema": CONFIG_SCHEMA, "coordinator": "lead"})
+        );
+        let edited = json!({"schema": CONFIG_SCHEMA, "coordinator": "lead",
+                            "exclude": ["held"], "units": ["bridge.service"],
+                            "future_key": {"kept": true}});
+        fs::write(&path, edited.to_string()).unwrap();
+        assert_eq!(
+            restore_document_for_agents(&path, true, Some("lead")).unwrap(),
+            edited
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn removed_custody_seeds_only_from_this_boots_reports() {
+        // #3437 review: the wider source stops at the boot and at
+        // the registry. A report naming another boot, or none at
+        // all, counts for nobody whatever file it stands in — every
+        // real report names its boot — and an explicit report
+        // directory two registries share can't lend one team's
+        // entries or rows to the other. A hand-edited entry still
+        // rebuilds unspendable, and a completed row's custody
+        // stands in the display map beside it.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-removed-boot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = base.join("registry");
+        let other = base.join("other");
+        let reports = base.join("reports");
+        fs::create_dir_all(&registry).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(&reports).unwrap();
+        let config = RestoreConfig {
+            report_dir: Some(reports.clone()),
+            ..RestoreConfig::empty()
+        };
+        let entry = |name: &str, id: &str| {
+            json!({"name": name, "orphan_custody_unrestored": [id],
+                   "orphan_custody_consumable": [id],
+                   "orphan_custody_generation": token_marker("hand-edited")})
+        };
+        let seeded = |registry: &Path| prior_display_custody(registry, &config, "boot-a");
+        fs::write(
+            reports.join("boot-b.json"),
+            json!({"boot_id": "boot-b", "complete": true,
+                   "registry_id": team_key(&registry),
+                   "removed_lane_custody": [entry("other-boot", "old-9")]})
+            .to_string(),
+        )
+        .unwrap();
+        for document in [
+            // This boot's file, naming another boot inside it.
+            json!({"boot_id": "boot-b", "complete": true,
+                   "epoch": {"boot_id": "boot-b"},
+                   "registry_id": team_key(&registry),
+                   "removed_lane_custody": [entry("misfiled", "old-8")]}),
+            // No boot at all, which no real report writes.
+            json!({"complete": true, "registry_id": team_key(&registry),
+                   "removed_lane_custody": [entry("bootless", "old-7")]}),
+            // The other registry's report, in the shared directory.
+            json!({"boot_id": "boot-a", "complete": true,
+                   "registry_id": team_key(&other),
+                   "agents": [{"name": "theirs", "action": "revived",
+                               "orphan_custody_unrestored": ["old-6"]}],
+                   "removed_lane_custody": [entry("theirs", "old-6")]}),
+            // No identity at all, so nothing can prove whose it is.
+            json!({"boot_id": "boot-a", "complete": true,
+                   "removed_lane_custody": [entry("anonymous", "old-5")]}),
+        ] {
+            fs::write(reports.join("boot-a.json"), document.to_string()).unwrap();
+            let (entries, rows) = seeded(&registry);
+            assert!(
+                entries.is_empty() && rows.is_empty(),
+                "an unproved report seeded custody: {entries:?} {rows:?}"
+            );
+        }
+        fs::write(
+            reports.join("boot-a.json"),
+            json!({"boot_id": "boot-a", "complete": true,
+                   "epoch": {"boot_id": "boot-a", "user_manager": "invocation:m1"},
+                   "registry_id": team_key(&registry),
+                   "agents": [{"name": "rowed", "action": "revived",
+                               "orphan_custody_unrestored": ["old-3"],
+                               "orphan_custody_consumable": ["old-3"],
+                               "orphan_custody_generation": token_marker("token-a")}],
+                   "removed_lane_custody": [entry("lane", "old-2")]})
+            .to_string(),
+        )
+        .unwrap();
+        let (entries, rows) = seeded(&registry);
+        assert_eq!(rows["rowed"]["orphan_custody_unrestored"], json!(["old-3"]));
+        assert!(
+            rows["rowed"].get("orphan_custody_consumable").is_none(),
+            "a display row looked spendable: {rows:?}"
+        );
+        assert_eq!(
+            rows["rowed"]["orphan_custody_generation"],
+            json!(token_marker("token-a"))
+        );
+        let rebuilt = removed_lane_custody(&BTreeMap::new(), &entries, &[]);
+        assert_eq!(rebuilt.len(), 1, "{rebuilt:?}");
+        assert_eq!(rebuilt[0]["orphan_custody_unrestored"], json!(["old-2"]));
+        assert!(
+            rebuilt[0].get("orphan_custody_consumable").is_none()
+                && rebuilt[0].get("orphan_custody_generation").is_none(),
+            "a hand-edited entry looked spendable: {rebuilt:?}"
+        );
+        // The other registry, reading the same directory, gets
+        // nothing from this registry's report either.
+        let (entries, rows) = seeded(&other);
+        assert!(
+            entries.is_empty() && rows.is_empty(),
+            "{entries:?} {rows:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_current_location_answers_each_lane_whole() {
+        // #3437 review: unioning every report location let a stale
+        // report resurrect a candidate a newer attempt had
+        // retracted, kept quoting ids a judged row had cleared, and
+        // dropped a generation marker entirely wherever one row
+        // carried none. Locations answer in read order now, one
+        // lane at a time, so an incomplete current report still
+        // doesn't shadow a lane it never reached.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-report-precedence-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = base.join("registry");
+        let shared = base.join("shared");
+        for directory in [
+            reports_directory(&registry),
+            registry.join("restore-reports"),
+            registry.join("agents/restore-reports"),
+            shared.clone(),
+        ] {
+            fs::create_dir_all(&directory).unwrap();
+        }
+        let config = RestoreConfig::empty();
+        let own = team_key(&registry);
+        let write = |directory: &Path, document: Value| {
+            let mut document = document;
+            document["boot_id"] = json!("boot-a");
+            document["registry_id"] = json!(own);
+            fs::write(directory.join("boot-a.json"), document.to_string()).unwrap();
+        };
+        write(
+            &reports_directory(&registry),
+            json!({"complete": false, "agents": [
+                {"name": "retracted-lane", "action": "refused",
+                 "orphan_custody_unrestored": ["new-1"],
+                 "orphan_custody_retracted": ["old-2"]},
+                {"name": "clean-lane", "action": "revived",
+                 "orphan_custody_consumable": [],
+                 "orphan_custody_generation": token_marker("clean-token")},
+                {"name": "unmarked-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-3", "winner-3"]},
+                {"name": "changed-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-4", "new-4"]},
+                {"name": "conflict-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-5"]},
+                // The same set the legacy report holds, written in
+                // another order beside a carry that has since
+                // broken, and a lane with damage where its set was.
+                {"name": "damaged-lane", "action": "excluded",
+                 "orphan_custody_unrestored": ["old-11", "old-10"],
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_retracted": ["old-13", "old-12"]},
+                {"name": "unnamed-lane", "action": "excluded",
+                 "orphan_custody_damage": ["the carry isn't JSON"]},
+                {"name": "unbound-lane", "action": "refused",
+                 "orphan_custody_unrestored": ["old-14", "winner-14"],
+                 "orphan_custody_display_unbound": true},
+                // Markerless winners whose only same-set earlier
+                // documents spell the flag without a marker, or
+                // beside somebody else's marker (#3437 review).
+                {"name": "flag-only-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-15", "winner-15"]},
+                {"name": "flag-and-marker-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-16", "winner-16"]},
+                // Bound winners (#3437 review): the closure used to
+                // run only where the winner had no marker, so these
+                // never consulted the same-set documents below.
+                {"name": "bound-flag-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-17", "winner-17"],
+                 "orphan_custody_generation": token_marker("bound-flag-token")},
+                {"name": "bound-conflict-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-18"],
+                 "orphan_custody_generation": token_marker("bound-conflict-a")},
+                {"name": "bound-damage-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-19"],
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_generation": token_marker("bound-damage-token")},
+                {"name": "bound-agreeing-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-20"],
+                 "orphan_custody_damage": ["a shared sentence"],
+                 "orphan_custody_generation": token_marker("bound-agreeing-token")},
+                // Damage in the other direction, damage two
+                // documents cover only between them, and rows with
+                // no set behind their damage at all.
+                {"name": "reverse-damage-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-21"],
+                 "orphan_custody_generation": token_marker("reverse-damage-token")},
+                {"name": "split-damage-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["old-22"],
+                 "orphan_custody_damage": ["one sentence", "another sentence"],
+                 "orphan_custody_generation": token_marker("split-damage-token")},
+                {"name": "damage-conflict-lane", "action": "refused",
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_generation": token_marker("damage-conflict-a")},
+                {"name": "damage-flag-lane", "action": "refused",
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_generation": token_marker("damage-flag-token")},
+                {"name": "damage-agreeing-lane", "action": "refused",
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_generation": token_marker("damage-agreeing-token")},
+                {"name": "damage-unmarked-lane", "action": "excluded",
+                 "orphan_custody_damage": ["the carry isn't JSON"]},
+            ],
+            "unjudged_lane_custody": [
+                {"name": "gated-lane", "orphan_custody_unrestored": ["old-7"],
+                 "orphan_custody_consumable": ["old-7"],
+                 "orphan_custody_generation": token_marker("gated-token")},
+            ],
+            "removed_lane_custody": [
+                {"name": "gone-lane", "orphan_custody_unrestored": ["new-gone"]},
+            ]}),
+        );
+        write(
+            &registry.join("restore-reports"),
+            json!({"complete": true, "agents": [
+                {"name": "retracted-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-2"]},
+                {"name": "clean-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-9"]},
+                {"name": "unmarked-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-3", "winner-3"],
+                 "orphan_custody_consumable": ["old-3"],
+                 "orphan_custody_display_unbound": true,
+                 "orphan_custody_generation": token_marker("unmarked-token")},
+                {"name": "changed-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-4"],
+                 "orphan_custody_generation": token_marker("changed-token")},
+                {"name": "conflict-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-5"],
+                 "orphan_custody_generation": token_marker("conflict-a")},
+                {"name": "gated-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["stale-gated"]},
+                {"name": "fallback-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-8"],
+                 "orphan_custody_generation": token_marker("fallback-token")},
+                {"name": "damaged-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-10", "old-11"],
+                 "orphan_custody_damage": ["an older sentence"],
+                 "orphan_custody_retracted": ["old-12", "old-13"],
+                 "orphan_custody_generation": token_marker("damaged-token")},
+                {"name": "unnamed-lane", "action": "revived",
+                 "orphan_custody_consumable": [],
+                 "orphan_custody_generation": token_marker("unnamed-token")},
+                {"name": "flag-only-lane", "action": "refused",
+                 "orphan_custody_unrestored": ["old-15", "winner-15"],
+                 "orphan_custody_display_unbound": true},
+                {"name": "flag-and-marker-lane", "action": "refused",
+                 "orphan_custody_unrestored": ["old-16", "winner-16"],
+                 "orphan_custody_display_unbound": true},
+                {"name": "bound-flag-lane", "action": "refused",
+                 "orphan_custody_unrestored": ["old-17", "winner-17"],
+                 "orphan_custody_display_unbound": true},
+                {"name": "bound-conflict-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-18"],
+                 "orphan_custody_consumable": ["old-18"],
+                 "orphan_custody_generation": token_marker("bound-conflict-b")},
+                {"name": "bound-damage-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-19"],
+                 "orphan_custody_generation": token_marker("bound-damage-token")},
+                {"name": "bound-agreeing-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-20"],
+                 "orphan_custody_damage": ["a shared sentence"],
+                 "orphan_custody_generation": token_marker("bound-agreeing-token")},
+                {"name": "reverse-damage-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-21"],
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_generation": token_marker("reverse-damage-token")},
+                {"name": "split-damage-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-22"],
+                 "orphan_custody_damage": ["one sentence"],
+                 "orphan_custody_generation": token_marker("split-damage-token")},
+                {"name": "damage-conflict-lane", "action": "refused",
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_generation": token_marker("damage-conflict-b")},
+                {"name": "damage-flag-lane", "action": "refused",
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_display_unbound": true},
+                {"name": "damage-agreeing-lane", "action": "refused",
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_generation": token_marker("damage-agreeing-token")},
+                {"name": "damage-unmarked-lane", "action": "refused",
+                 "orphan_custody_damage": ["the carry isn't JSON"],
+                 "orphan_custody_generation": token_marker("damage-unmarked-token")},
+            ],
+            "removed_lane_custody": [
+                {"name": "gone-lane", "orphan_custody_unrestored": ["old-gone"]},
+                {"name": "legacy-gone", "orphan_custody_unrestored": ["old-6"]},
+            ]}),
+        );
+        write(
+            &registry.join("agents/restore-reports"),
+            json!({"complete": true, "agents": [
+                {"name": "conflict-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-5"],
+                 "orphan_custody_generation": token_marker("conflict-b")},
+                {"name": "fallback-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["stale-fallback"]},
+                {"name": "flag-and-marker-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-16", "winner-16"],
+                 "orphan_custody_generation": token_marker("flagged-token")},
+                {"name": "split-damage-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-22"],
+                 "orphan_custody_damage": ["another sentence"],
+                 "orphan_custody_generation": token_marker("split-damage-token")},
+            ]}),
+        );
+        write(
+            &shared,
+            json!({"complete": true, "agents": [
+                {"name": "shared-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-1"]},
+                {"name": "fallback-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["stale-shared"]},
+            ]}),
+        );
+        let (entries, rows) = prior_display_custody_in(&registry, &config, "boot-a", Some(shared));
+        // A retraction in the newer report isn't undone by the
+        // older one, and a clean judged row clears its lane.
+        assert_eq!(
+            rows["retracted-lane"]["orphan_custody_unrestored"],
+            json!(["new-1"]),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["retracted-lane"]["orphan_custody_retracted"],
+            json!(["old-2"])
+        );
+        assert!(
+            !rows.contains_key("clean-lane"),
+            "a clean row didn't clear the stale ids: {rows:?}"
+        );
+        // The marker rides in only where an earlier document holds
+        // the same custody set and every such document agrees:
+        // a changed set and a contradicted one bind nothing, while
+        // damage gained since — sentences and their order apart —
+        // doesn't make the set a different one. Damage with no set
+        // behind it binds nothing either.
+        assert_eq!(
+            rows["unmarked-lane"]["orphan_custody_generation"],
+            json!(token_marker("unmarked-token")),
+            "an unmarked row dropped the marker: {rows:?}"
+        );
+        // The flag is part of what a marker was allowed to claim,
+        // so it rides in with one; the winning document's own
+        // unbound row keeps its flag and gains no marker, and a
+        // bound lane gains no flag.
+        assert_eq!(
+            rows["unmarked-lane"]["orphan_custody_display_unbound"], true,
+            "a marker rode in without its limit: {rows:?}"
+        );
+        assert_eq!(rows["unbound-lane"]["orphan_custody_display_unbound"], true);
+        assert!(
+            rows["unbound-lane"]
+                .get("orphan_custody_generation")
+                .is_none(),
+            "{rows:?}"
+        );
+        assert!(
+            rows["fallback-lane"]
+                .get("orphan_custody_display_unbound")
+                .is_none(),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["damaged-lane"]["orphan_custody_generation"],
+            json!(token_marker("damaged-token")),
+            "damage gained between attempts dropped the marker: {rows:?}"
+        );
+        assert_eq!(
+            rows["damaged-lane"]["orphan_custody_damage"],
+            json!(["the carry isn't JSON"]),
+            "the winning row's damage didn't stand: {rows:?}"
+        );
+        // A contradicted marker, a markerless unbound earlier
+        // document, and damage gained past the same-set documents
+        // each leave the display unbound (#3437 review), while a
+        // marker beside a markerless flag keeps both halves.
+        assert_eq!(
+            rows["conflict-lane"]["orphan_custody_display_unbound"], true,
+            "a contradicted marker left the winner's silence: {rows:?}"
+        );
+        assert_eq!(
+            rows["flag-only-lane"]["orphan_custody_display_unbound"], true,
+            "the ordinary markerless flag didn't ride: {rows:?}"
+        );
+        assert!(
+            rows["flag-only-lane"]
+                .get("orphan_custody_generation")
+                .is_none(),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["flag-and-marker-lane"]["orphan_custody_generation"],
+            json!(token_marker("flagged-token")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["flag-and-marker-lane"]["orphan_custody_display_unbound"], true,
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["damaged-lane"]["orphan_custody_display_unbound"], true,
+            "damage nobody bound rode beside a bound marker: {rows:?}"
+        );
+        // A bound winner consults the same-set documents behind
+        // it (#3437 review): read order isn't recency, so their
+        // flag and their contradiction narrow its claim, and
+        // damage none of them saw leaves the display unbound.
+        // Agreement leaves a bound winner exactly as bound.
+        assert_eq!(
+            rows["bound-flag-lane"]["orphan_custody_generation"],
+            json!(token_marker("bound-flag-token")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["bound-flag-lane"]["orphan_custody_display_unbound"], true,
+            "a bound winner outranked a same-set flag: {rows:?}"
+        );
+        assert!(
+            rows["bound-conflict-lane"]
+                .get("orphan_custody_generation")
+                .is_none(),
+            "a contradicted winner kept its marker: {rows:?}"
+        );
+        assert_eq!(
+            rows["bound-conflict-lane"]["orphan_custody_display_unbound"], true,
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["bound-damage-lane"]["orphan_custody_generation"],
+            json!(token_marker("bound-damage-token")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["bound-damage-lane"]["orphan_custody_display_unbound"], true,
+            "damage no same-set document saw stayed bound: {rows:?}"
+        );
+        assert_eq!(
+            rows["bound-agreeing-lane"]["orphan_custody_generation"],
+            json!(token_marker("bound-agreeing-token")),
+            "{rows:?}"
+        );
+        assert!(
+            rows["bound-agreeing-lane"]
+                .get("orphan_custody_display_unbound")
+                .is_none(),
+            "agreeing documents unbound the winner: {rows:?}"
+        );
+        // Each same-set document answers for its own damage, in
+        // both directions: damage only an earlier document saw
+        // unbinds a clean winner, and two documents holding one
+        // sentence each don't cover a winner that holds both.
+        for lane in ["reverse-damage-lane", "split-damage-lane"] {
+            assert_eq!(
+                rows[lane]["orphan_custody_display_unbound"], true,
+                "{lane} stayed bound past damage nobody agreed on: {rows:?}"
+            );
+            assert!(
+                rows[lane].get("orphan_custody_generation").is_some(),
+                "{lane} lost the marker its ids were bound by: {rows:?}"
+            );
+        }
+        // A damage-only row goes through the closure as well,
+        // although no marker may ride in for it. A contradiction
+        // drops the winner's own marker, a flag and a clean
+        // same-set document each unbind it, and exact agreement
+        // leaves a marked winner bound while binding no unmarked
+        // one.
+        assert!(
+            rows["damage-conflict-lane"]
+                .get("orphan_custody_generation")
+                .is_none(),
+            "a contradicted damage-only winner kept its marker: {rows:?}"
+        );
+        for lane in ["damage-conflict-lane", "damage-flag-lane", "unnamed-lane"] {
+            assert_eq!(
+                rows[lane]["orphan_custody_display_unbound"], true,
+                "{lane} wasn't narrowed by the documents behind it: {rows:?}"
+            );
+        }
+        assert_eq!(
+            rows["damage-agreeing-lane"]["orphan_custody_generation"],
+            json!(token_marker("damage-agreeing-token")),
+            "{rows:?}"
+        );
+        assert!(
+            rows["damage-agreeing-lane"]
+                .get("orphan_custody_display_unbound")
+                .is_none(),
+            "agreeing damage-only documents unbound the winner: {rows:?}"
+        );
+        assert!(
+            rows["damage-unmarked-lane"]
+                .get("orphan_custody_generation")
+                .is_none(),
+            "a marker rode in for damage with no set behind it: {rows:?}"
+        );
+        for lane in ["changed-lane", "conflict-lane", "unnamed-lane"] {
+            assert!(
+                rows[lane].get("orphan_custody_generation").is_none(),
+                "{lane} bound ids to an unproved generation: {rows:?}"
+            );
+        }
+        assert_eq!(
+            rows["changed-lane"]["orphan_custody_unrestored"],
+            json!(["old-4", "new-4"])
+        );
+        // A seeded entry is the current document's answer where it
+        // has no row, a lane it never reached falls through one
+        // location at a time, and nothing here is spendable.
+        assert_eq!(
+            rows["gated-lane"]["orphan_custody_unrestored"],
+            json!(["old-7"])
+        );
+        assert_eq!(
+            rows["gated-lane"]["orphan_custody_generation"],
+            json!(token_marker("gated-token"))
+        );
+        assert_eq!(
+            rows["fallback-lane"]["orphan_custody_unrestored"],
+            json!(["old-8"])
+        );
+        assert_eq!(
+            rows["shared-lane"]["orphan_custody_unrestored"],
+            json!(["old-1"])
+        );
+        assert!(
+            rows.values()
+                .all(|row| row.get("orphan_custody_consumable").is_none()),
+            "a display row looked spendable: {rows:?}"
+        );
+        // Removed entries take the same precedence among themselves.
+        let gone: BTreeMap<&str, &Value> = entries
+            .iter()
+            .filter_map(|entry| Some((entry["name"].as_str()?, entry)))
+            .collect();
+        assert_eq!(
+            gone["gone-lane"]["orphan_custody_unrestored"],
+            json!(["new-gone"]),
+            "{entries:?}"
+        );
+        assert_eq!(
+            gone["legacy-gone"]["orphan_custody_unrestored"],
+            json!(["old-6"])
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn retirements_union_across_report_locations_and_stand_without_ids() {
+        // #3437 loser retirement, review blocker 5. The first
+        // document still answers for a lane's ids, damage and
+        // marker, since a stale report mustn't resurrect what a
+        // newer attempt retracted. A real retirement isn't a
+        // reading another one supersedes, though: it's a mutation
+        // an attempt made, so every location's real retirements union by
+        // journal and digest, an exact duplicate stands once, and
+        // a lane or removed entry holding nothing else still
+        // stands.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-report-retirements-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = base.join("registry");
+        let shared = base.join("shared");
+        for directory in [
+            reports_directory(&registry),
+            registry.join("restore-reports"),
+            registry.join("agents/restore-reports"),
+            shared.clone(),
+        ] {
+            fs::create_dir_all(&directory).unwrap();
+        }
+        let config = RestoreConfig::empty();
+        let own = team_key(&registry);
+        let write = |directory: &Path, document: Value| {
+            let mut document = document;
+            document["boot_id"] = json!("boot-a");
+            document["registry_id"] = json!(own);
+            fs::write(directory.join("boot-a.json"), document.to_string()).unwrap();
+        };
+        let retired = |journal: &str, digest: char, ids: &[&str]| {
+            json!({
+                "journal": format!("/registry/.restarts/sha256:{journal}.json"),
+                "journal_sha256": digest.to_string().repeat(64),
+                "quarantine": format!(
+                    "/registry/.restarts/custody/retired/sha256:{}.json",
+                    digest.to_string().repeat(12)
+                ),
+                "operation": "interrupted harness switch",
+                "phase": "exited",
+                "unrestored": ids,
+                "dry_run": false,
+            })
+        };
+        // The winner's journal was recreated and retired again
+        // under another digest, so a journal-only key would hide
+        // the second mutation.
+        let first = retired("111111111111", 'a', &["journal-1"]);
+        let recreated = retired("111111111111", 'b', &["journal-2"]);
+        let third = retired("333333333333", 'c', &[]);
+        let shared_only = retired("444444444444", '9', &["journal-4"]);
+        let clean = retired("555555555555", 'd', &[]);
+        let only = retired("666666666666", 'e', &[]);
+        let gated = retired("777777777777", 'f', &[]);
+        let duplicate_one = retired("888888888888", '1', &["dup-journal"]);
+        let duplicate_two = retired("999999999999", '2', &[]);
+        let gone_one = retired("aaaaaaaaaaaa", '3', &["gone-journal"]);
+        let gone_two = retired("bbbbbbbbbbbb", '4', &[]);
+        let gone_three = retired("cccccccccccc", '5', &[]);
+        let retired_gone_one = retired("dddddddddddd", '6', &[]);
+        let retired_gone_two = retired("eeeeeeeeeeee", '7', &[]);
+        let legacy_gone = retired("ffffffffffff", '8', &[]);
+        write(
+            &reports_directory(&registry),
+            json!({"complete": false, "agents": [
+                {"name": "winner-lane", "action": "refused",
+                 "orphan_custody_unrestored": ["new-1"],
+                 "orphan_custody_retracted": ["old-2"],
+                 "retired_switch_journals": [first.clone()]},
+                {"name": "clean-lane", "action": "revived",
+                 "orphan_custody_consumable": [],
+                 "orphan_custody_generation": token_marker("clean-token")},
+            ],
+            "unjudged_lane_custody": [
+                {"name": "gated-lane", "orphan_custody_consumable": ["hand-edited"],
+                 "retired_switch_journals": [gated.clone()]},
+            ],
+            "removed_lane_custody": [
+                {"name": "gone-lane", "orphan_custody_unrestored": ["new-gone"],
+                 "retired_switch_journals": [gone_one.clone()]},
+                {"name": "retired-gone",
+                 "retired_switch_journals": [retired_gone_one.clone()]},
+            ]}),
+        );
+        write(
+            &registry.join("restore-reports"),
+            json!({"complete": false, "agents": [
+                {"name": "winner-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["old-2", "stale-1"],
+                 "retired_switch_journals": [first.clone(), recreated.clone()]},
+                {"name": "clean-lane", "action": "revived",
+                 "orphan_custody_unrestored": ["stale-clean"],
+                 "retired_switch_journals": [clean.clone()]},
+                {"name": "only-lane", "action": "revived",
+                 "retired_switch_journals": [only.clone()]},
+                // Duplicate rows are hand-edited, and the document
+                // still answers for both mutations.
+                {"name": "duplicate-lane", "action": "refused",
+                 "orphan_custody_unrestored": ["dup-1"],
+                 "retired_switch_journals": [duplicate_one.clone()]},
+                {"name": "duplicate-lane", "action": "refused",
+                 "retired_switch_journals": [duplicate_two.clone()]},
+            ],
+            "removed_lane_custody": [
+                {"name": "gone-lane", "orphan_custody_unrestored": ["old-gone"],
+                 "retired_switch_journals": [gone_one.clone(), gone_two.clone()]},
+                {"name": "retired-gone", "orphan_custody_unrestored": ["stale-gone"],
+                 "retired_switch_journals": [retired_gone_two.clone()]},
+                {"name": "legacy-retired-gone",
+                 "retired_switch_journals": [legacy_gone.clone()]},
+            ]}),
+        );
+        write(
+            &registry.join("agents/restore-reports"),
+            json!({"complete": false, "agents": [
+                {"name": "winner-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["staler-1"],
+                 "retired_switch_journals": [third.clone()]},
+            ],
+            "removed_lane_custody": [
+                {"name": "gone-lane", "orphan_custody_unrestored": ["staler-gone"],
+                 "retired_switch_journals": [gone_three.clone()]},
+            ]}),
+        );
+        write(
+            &shared,
+            json!({"complete": false, "agents": [
+                {"name": "winner-lane", "action": "skipped",
+                 "orphan_custody_unrestored": ["shared-stale"],
+                 "retired_switch_journals": [third.clone(), shared_only.clone()]},
+            ]}),
+        );
+        let (entries, rows) = prior_display_custody_in(&registry, &config, "boot-a", Some(shared));
+
+        // The winner's ids and retraction stand exactly, while
+        // all four locations answer for the mutations between
+        // them. The duplicates of the first and third stand once.
+        assert_eq!(
+            rows["winner-lane"]["orphan_custody_unrestored"],
+            json!(["new-1"]),
+            "a stale location resurrected ids: {rows:?}"
+        );
+        assert_eq!(
+            rows["winner-lane"]["orphan_custody_retracted"],
+            json!(["old-2"]),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["winner-lane"]["retired_switch_journals"],
+            json!([first, recreated, third, shared_only]),
+            "the winner lost a retirement another location recorded: {rows:?}"
+        );
+        // A clean winner doesn't clear a retirement behind it,
+        // and neither does a row or a seeded entry whose only
+        // custody is the empty loser it retired.
+        for (lane, mutation) in [
+            ("clean-lane", &clean),
+            ("only-lane", &only),
+            ("gated-lane", &gated),
+        ] {
+            assert_eq!(
+                rows[lane]["retired_switch_journals"],
+                json!([mutation]),
+                "{lane} read as though it held nothing: {rows:?}"
+            );
+            assert!(
+                rows[lane].get("orphan_custody_unrestored").is_none(),
+                "{lane} gained stale ids beside its retirement: {rows:?}"
+            );
+        }
+        assert_eq!(
+            rows["clean-lane"]["orphan_custody_generation"],
+            json!(token_marker("clean-token")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["duplicate-lane"]["orphan_custody_unrestored"],
+            json!(["dup-1"]),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows["duplicate-lane"]["retired_switch_journals"],
+            json!([duplicate_one, duplicate_two]),
+            "one document's duplicate rows dropped a mutation: {rows:?}"
+        );
+        assert!(
+            rows.values()
+                .all(|row| row.get("orphan_custody_consumable").is_none()),
+            "a display row looked spendable: {rows:?}"
+        );
+
+        // Progress seeding is where a gated attempt would erase
+        // these lanes, so the unjudged entries carry the exact
+        // mutations and nothing spendable.
+        let current = vec![
+            "winner-lane".to_owned(),
+            "clean-lane".to_owned(),
+            "only-lane".to_owned(),
+            "gated-lane".to_owned(),
+            "duplicate-lane".to_owned(),
+        ];
+        let seeded = report_with_prior_custody(
+            &json!({"agents": []}),
+            &BTreeMap::new(),
+            &rows,
+            None,
+            Some(&current),
+        );
+        let unjudged: BTreeMap<&str, &Value> = seeded["unjudged_lane_custody"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| Some((entry["name"].as_str()?, entry)))
+            .collect();
+        assert_eq!(
+            unjudged.keys().copied().collect::<Vec<_>>(),
+            vec![
+                "clean-lane",
+                "duplicate-lane",
+                "gated-lane",
+                "only-lane",
+                "winner-lane"
+            ],
+            "{seeded}"
+        );
+        for lane in current.iter().map(String::as_str) {
+            assert_eq!(
+                unjudged[lane]["retired_switch_journals"], rows[lane]["retired_switch_journals"],
+                "seeding dropped {lane}'s retirement: {seeded}"
+            );
+            assert!(
+                unjudged[lane].get("orphan_custody_consumable").is_none(),
+                "{seeded}"
+            );
+        }
+        // Removed entries take the first location's ids and
+        // every location's mutations. The retirement-only lane
+        // joins them once it's gone, a retirement-only entry in
+        // the current report isn't shadowed by stale ids behind
+        // it, and one only a legacy report recorded stands too.
+        let still_current: Vec<String> = current
+            .iter()
+            .filter(|name| name.as_str() != "only-lane")
+            .cloned()
+            .collect();
+        let removed = removed_lane_custody(&rows, &entries, &still_current);
+        let gone: BTreeMap<&str, &Value> = removed
+            .iter()
+            .filter_map(|entry| Some((entry["name"].as_str()?, entry)))
+            .collect();
+        assert_eq!(
+            gone.keys().copied().collect::<Vec<_>>(),
+            vec![
+                "gone-lane",
+                "legacy-retired-gone",
+                "only-lane",
+                "retired-gone"
+            ],
+            "{removed:?}"
+        );
+        assert_eq!(
+            gone["gone-lane"]["orphan_custody_unrestored"],
+            json!(["new-gone"]),
+            "a stale removed entry resurrected ids: {removed:?}"
+        );
+        assert_eq!(
+            gone["gone-lane"]["retired_switch_journals"],
+            json!([gone_one, gone_two.clone(), gone_three.clone()]),
+            "the removed entry lost a retirement: {removed:?}"
+        );
+        for (lane, mutations) in [
+            ("legacy-retired-gone", json!([legacy_gone])),
+            ("only-lane", json!([only])),
+            ("retired-gone", json!([retired_gone_one, retired_gone_two])),
+        ] {
+            assert_eq!(
+                gone[lane]["retired_switch_journals"], mutations,
+                "{lane} didn't stand on its retirement alone: {removed:?}"
+            );
+            assert!(
+                gone[lane].get("orphan_custody_unrestored").is_none(),
+                "{lane} gained stale ids: {removed:?}"
+            );
+        }
+        assert!(
+            removed.iter().all(|entry| {
+                entry.get("orphan_custody_consumable").is_none()
+                    && entry.get("orphan_custody_generation").is_none()
+            }),
+            "a removed entry looked spendable: {removed:?}"
+        );
+        // The entries themselves are what the next attempt reads,
+        // whether the lanes are still gone or back beside new
+        // rows, so carrying them again changes nothing at all.
+        assert_eq!(
+            removed_lane_custody(&BTreeMap::new(), &removed, &[]),
+            removed
+        );
+        let back: Vec<String> = gone.keys().map(|name| (*name).to_owned()).collect();
+        assert_eq!(
+            removed_lane_custody(&BTreeMap::new(), &removed, &back),
+            removed,
+            "a returning lane dropped its retirement"
+        );
+        // Gone again behind a later row, the entry merges that
+        // row's new mutation in and keeps the duplicate once.
+        let later = retired("121212121212", '0', &[]);
+        let newer = BTreeMap::from([(
+            "gone-lane".to_owned(),
+            json!({"name": "gone-lane", "action": "refused",
+                   "orphan_custody_unrestored": ["later-1"],
+                   "retired_switch_journals": [gone_two, later.clone()]}),
+        )]);
+        let merged = removed_lane_custody(&newer, &removed, &[]);
+        let merged_gone = merged
+            .iter()
+            .find(|entry| entry["name"] == "gone-lane")
+            .unwrap();
+        assert_eq!(
+            merged_gone["orphan_custody_unrestored"],
+            json!(["new-gone", "later-1"]),
+            "{merged:?}"
+        );
+        assert_eq!(
+            merged_gone["retired_switch_journals"],
+            json!([
+                retired("aaaaaaaaaaaa", '3', &["gone-journal"]),
+                retired("bbbbbbbbbbbb", '4', &[]),
+                gone_three,
+                later
+            ]),
+            "a second removal overwrote the entry's mutations: {merged:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn planned_retirements_keep_nothing_standing_across_locations() {
+        // #3437 loser retirement, second review blocker 4. A real
+        // restore's internal dry revive writes planned rows into
+        // the persisted report, and every saved retirement in the
+        // test above was real, so nothing there could tell a plan
+        // from a mutation. Here plans stand in every place a later
+        // run reads — a row beside a real retirement, an empty-id
+        // row and unjudged entry standing on a plan alone, removed
+        // entries, and a second plan for one journal under another
+        // digest in a legacy location — and none of them may ride
+        // into a display, an unjudged seeding, a removed entry or
+        // a replay.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-report-planned-retirements-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = base.join("registry");
+        for directory in [
+            reports_directory(&registry),
+            registry.join("restore-reports"),
+        ] {
+            fs::create_dir_all(&directory).unwrap();
+        }
+        let config = RestoreConfig::empty();
+        let own = team_key(&registry);
+        let write = |directory: &Path, document: Value| {
+            let mut document = document;
+            document["boot_id"] = json!("boot-a");
+            document["registry_id"] = json!(own);
+            fs::write(directory.join("boot-a.json"), document.to_string()).unwrap();
+        };
+        let retired = |journal: &str, digest: char, ids: &[&str], dry_run: bool| {
+            json!({
+                "journal": format!("/registry/.restarts/sha256:{journal}.json"),
+                "journal_sha256": digest.to_string().repeat(64),
+                "quarantine": format!(
+                    "/registry/.restarts/custody/retired/sha256:{}.json",
+                    digest.to_string().repeat(12)
+                ),
+                "operation": "interrupted harness switch",
+                "phase": "exited",
+                "unrestored": ids,
+                "dry_run": dry_run,
+            })
+        };
+        let real = retired("111111111111", 'a', &["journal-1"], false);
+        let plan_one = retired("222222222222", 'b', &["planned-1"], true);
+        let plan_two = retired("222222222222", 'c', &["planned-2"], true);
+        let conflict = retired("333333333333", 'd', &[], false);
+        let gone_real = retired("555555555555", 'f', &[], false);
+        let shadow_real = retired("999999999999", '3', &[], false);
+        write(
+            &reports_directory(&registry),
+            json!({"complete": false, "agents": [
+                {"name": "planned-lane", "action": "refused",
+                 "orphan_custody_unrestored": ["new-1"],
+                 "retired_switch_journals": [real.clone(), plan_one.clone()]},
+                {"name": "empty-planned", "action": "refused",
+                 "orphan_custody_display_unbound": true,
+                 "retired_switch_journals": [retired("444444444444", 'e', &[], true)]},
+                {"name": "conflict-lane", "action": "skipped",
+                 "orphan_custody_generation": token_marker("conflict-a"),
+                 "retired_switch_journals": [conflict.clone()]},
+            ],
+            "unjudged_lane_custody": [
+                {"name": "gated-planned",
+                 "retired_switch_journals": [retired("666666666666", '0', &[], true)]},
+            ],
+            "removed_lane_custody": [
+                {"name": "gone-lane", "orphan_custody_unrestored": ["new-gone"],
+                 "retired_switch_journals": [gone_real.clone(),
+                     retired("777777777777", '1', &[], true)]},
+                {"name": "dry-gone",
+                 "retired_switch_journals": [retired("888888888888", '2', &[], true)]},
+                {"name": "shadow-gone",
+                 "retired_switch_journals": [retired("aaaaaaaaaaaa", '4', &[], true)]},
+            ]}),
+        );
+        write(
+            &registry.join("restore-reports"),
+            json!({"complete": false, "agents": [
+                {"name": "planned-lane", "action": "refused",
+                 "orphan_custody_unrestored": ["stale-1"],
+                 "retired_switch_journals": [plan_two]},
+                // The same empty set under another marker, with
+                // damage only this document saw. The closure drops
+                // the marker, but a retirement alone earns no flag.
+                {"name": "conflict-lane", "action": "skipped",
+                 "orphan_custody_generation": token_marker("conflict-b"),
+                 "orphan_custody_damage": ["a copy isn't JSON"],
+                 "retired_switch_journals": [conflict.clone()]},
+            ],
+            "removed_lane_custody": [
+                {"name": "gone-lane",
+                 "retired_switch_journals": [retired("bbbbbbbbbbbb", '5', &[], true)]},
+                {"name": "shadow-gone", "retired_switch_journals": [shadow_real.clone()]},
+            ]}),
+        );
+        let (entries, rows) = prior_display_custody_in(&registry, &config, "boot-a", None);
+        assert_eq!(
+            rows.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["conflict-lane", "planned-lane"],
+            "a plan alone kept a display standing: {rows:?}"
+        );
+        assert_eq!(
+            rows["planned-lane"]["retired_switch_journals"],
+            json!([real])
+        );
+        assert_eq!(
+            rows["planned-lane"]["orphan_custody_unrestored"],
+            json!(["new-1"]),
+            "the winner's ids went with its plans: {rows:?}"
+        );
+        assert_eq!(
+            rows["conflict-lane"]["retired_switch_journals"],
+            json!([conflict])
+        );
+        assert!(
+            rows["conflict-lane"]
+                .get("orphan_custody_generation")
+                .is_none()
+                && rows["conflict-lane"]
+                    .get("orphan_custody_display_unbound")
+                    .is_none(),
+            "contradicted markers manufactured a flag over no prompt: {rows:?}"
+        );
+        // Seeding and the removed entries take the same answer.
+        // The dry removed entry didn't shadow the legacy real one,
+        // and a display map handed a plan directly seeds nothing
+        // for it either, so the guarantee doesn't rest on which
+        // reader built the map.
+        let current = vec![
+            "planned-lane".to_owned(),
+            "empty-planned".to_owned(),
+            "gated-planned".to_owned(),
+            "conflict-lane".to_owned(),
+        ];
+        let seeded = report_with_prior_custody(
+            &json!({"agents": []}),
+            &BTreeMap::new(),
+            &rows,
+            None,
+            Some(&current),
+        );
+        assert_eq!(
+            seeded["unjudged_lane_custody"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry["name"].as_str())
+                .collect::<Vec<_>>(),
+            vec!["conflict-lane", "planned-lane"],
+            "{seeded}"
+        );
+        assert!(!seeded.to_string().contains("\"dry_run\":true"), "{seeded}");
+        let dry_display = BTreeMap::from([(
+            "empty-planned".to_owned(),
+            json!({"name": "empty-planned",
+                   "retired_switch_journals": [retired("444444444444", 'e', &[], true)]}),
+        )]);
+        assert!(
+            report_with_prior_custody(
+                &json!({"agents": []}),
+                &BTreeMap::new(),
+                &dry_display,
+                None,
+                Some(&current),
+            )
+            .get("unjudged_lane_custody")
+            .is_none(),
+            "a dry display seeded an unjudged entry"
+        );
+        let removed = removed_lane_custody(&rows, &entries, &current);
+        let gone: BTreeMap<&str, &Value> = removed
+            .iter()
+            .filter_map(|entry| Some((entry["name"].as_str()?, entry)))
+            .collect();
+        assert_eq!(
+            gone.keys().copied().collect::<Vec<_>>(),
+            vec!["gone-lane", "shadow-gone"],
+            "{removed:?}"
+        );
+        assert_eq!(
+            gone["gone-lane"]["retired_switch_journals"],
+            json!([gone_real])
+        );
+        assert_eq!(
+            gone["shadow-gone"]["retired_switch_journals"],
+            json!([shadow_real]),
+            "the dry entry shadowed the real one: {removed:?}"
+        );
+
+        // A replay keeps recorded outcomes and real mutations,
+        // warnings included, while entries standing only on a
+        // plan drop out whole.
+        let mut replayed = json!({
+            "coordinator": {"name": "lead", "action": "refused",
+                "orphan_custody_unrestored": ["new-1"],
+                "retired_switch_journals": [real.clone(), plan_one],
+                "warnings": ["an unrelated warning",
+                    "superseded switch journal retirement: a real run would retire a copy"]},
+            "agents": [{"name": "empty-planned", "action": "refused",
+                "orphan_custody_display_unbound": true,
+                "retired_switch_journals": [retired("444444444444", 'e', &[], true)]}],
+            "removed_lane_custody": [
+                {"name": "dry-gone",
+                 "retired_switch_journals": [retired("888888888888", '2', &[], true)]},
+                {"name": "gone-lane", "retired_switch_journals": [gone_real]}],
+            "unjudged_lane_custody": [
+                {"name": "gated-planned",
+                 "retired_switch_journals": [retired("666666666666", '0', &[], true)]}],
+        });
+        scrub_planned_retirements_in_report(&mut replayed);
+        assert_eq!(
+            replayed["coordinator"]["retired_switch_journals"],
+            json!([real])
+        );
+        assert!(
+            replayed["coordinator"]["warnings"]
+                .to_string()
+                .contains("an unrelated warning")
+                && !replayed.to_string().contains("would retire"),
+            "{replayed}"
+        );
+        assert!(
+            replayed["agents"][0]
+                .get("retired_switch_journals")
+                .is_none()
+                && replayed["agents"][0]
+                    .get("orphan_custody_display_unbound")
+                    .is_none()
+                && replayed["agents"][0]["action"] == "refused",
+            "{replayed}"
+        );
+        assert_eq!(
+            replayed["removed_lane_custody"].as_array().unwrap().len(),
+            1,
+            "{replayed}"
+        );
+        assert!(
+            replayed.get("unjudged_lane_custody").is_none(),
+            "{replayed}"
+        );
+
+        // The binding split itself: a retirement alone takes no
+        // marker and no flag however unbound its caller calls the
+        // union, a name-only reading over it manufactures neither,
+        // and a plan beside it stays bound even where the prior
+        // row claimed another generation.
+        let only = saved_custody_from_row(&json!({"retired_switch_journals": [conflict]}));
+        assert!(!custody_display_needs_binding(&only) && custody_anything_stands(&only));
+        let mut row = json!({"name": "lane", "action": "skipped",
+                             "orphan_custody_generation": token_marker("stale"),
+                             "orphan_custody_display_unbound": true});
+        stamp_display_generation(&mut row, &only, Some("lane-token"), true);
+        assert!(
+            row.get("orphan_custody_generation").is_none()
+                && row.get("orphan_custody_display_unbound").is_none(),
+            "{row}"
+        );
+        let source = json!({"name": "lane",
+                            "orphan_custody_generation": token_marker("stale"),
+                            "orphan_custody_display_unbound": true});
+        let mut row = json!({"name": "lane", "action": "excluded"});
+        keep_custody_marker(&mut row, Some(&source), &only, &only);
+        assert!(
+            row.get("orphan_custody_generation").is_none()
+                && row.get("orphan_custody_display_unbound").is_none(),
+            "{row}"
+        );
+        assert!(!plan_shape_unbound(
+            &json!({"action": "skip", "token": "lane-token"}),
+            Some("lane-token"),
+            false,
+            CustodyJudgement::NotJudged,
+            &only,
+            true,
+            Some(&source),
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unjudged_custody_stands_until_the_lane_is_rowed() {
+        // #3437 review, the pure shapes: a current lane nobody has
+        // rowed keeps its display custody beside whatever strict
+        // row stands, a rowed lane answers for itself, a gone lane
+        // stays with the removed entries, and an early error before
+        // the names are known keeps everyone.
+        let display: BTreeMap<String, Value> = [
+            (
+                "lane-b".to_owned(),
+                json!({"name": "lane-b", "orphan_custody_unrestored": ["old-2"],
+                       "orphan_custody_consumable": ["old-2"],
+                       "orphan_custody_display_unbound": true,
+                       "orphan_custody_generation": token_marker("lane-token")}),
+            ),
+            (
+                "lead".to_owned(),
+                json!({"name": "lead", "orphan_custody_unrestored": ["old-1"]}),
+            ),
+            (
+                "gone".to_owned(),
+                json!({"name": "gone", "orphan_custody_unrestored": ["old-9"]}),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let current = vec!["lead".to_owned(), "lane-b".to_owned()];
+        let names = |document: &Value| {
+            document["unjudged_lane_custody"]
+                .as_array()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        // No strict rows at all — the forced and second-epoch shape.
+        let seeded = report_with_prior_custody(
+            &json!({"agents": []}),
+            &BTreeMap::new(),
+            &display,
+            Some("lead"),
+            Some(&current),
+        );
+        assert_eq!(names(&seeded), vec!["lane-b", "lead"], "{seeded}");
+        let entry = &seeded["unjudged_lane_custody"][0];
+        assert_eq!(entry["orphan_custody_unrestored"], json!(["old-2"]));
+        assert_eq!(
+            entry["orphan_custody_generation"],
+            json!(token_marker("lane-token")),
+            "the marker didn't ride: {seeded}"
+        );
+        assert_eq!(
+            entry["orphan_custody_display_unbound"], true,
+            "a gated attempt handed the lane back a claim its row never made: {seeded}"
+        );
+        assert!(
+            entry.get("orphan_custody_consumable").is_none() && entry.get("action").is_none(),
+            "a seeded entry looked judged or spendable: {seeded}"
+        );
+        assert_eq!(
+            seeded["agents"],
+            json!([]),
+            "a synthetic row fed the summaries: {seeded}"
+        );
+        // A strict row is evidence rather than a judgement, so the
+        // entry stands beside it; this run's own row replaces both.
+        let prior: BTreeMap<String, Value> = [(
+            "lane-b".to_owned(),
+            json!({"name": "lane-b", "action": "revived",
+                   "orphan_custody_unrestored": ["old-2"]}),
+        )]
+        .into_iter()
+        .collect();
+        let seeded = report_with_prior_custody(
+            &json!({"agents": []}),
+            &prior,
+            &display,
+            Some("lead"),
+            Some(&current),
+        );
+        assert_eq!(names(&seeded), vec!["lane-b", "lead"], "{seeded}");
+        assert_eq!(seeded["agents"][0]["action"], "revived", "{seeded}");
+        let seeded = report_with_prior_custody(
+            &json!({"coordinator": {"name": "lead", "action": "skipped"},
+                    "agents": [{"name": "lane-b", "action": "refused",
+                                "orphan_custody_retracted": ["old-2"]}]}),
+            &prior,
+            &display,
+            Some("lead"),
+            Some(&current),
+        );
+        assert!(
+            seeded.get("unjudged_lane_custody").is_none(),
+            "a rowed lane kept its seeded entry: {seeded}"
+        );
+        let early =
+            report_with_prior_custody(&json!({}), &BTreeMap::new(), &display, Some("lead"), None);
+        assert_eq!(names(&early), vec!["gone", "lane-b", "lead"], "{early}");
+    }
+
+    #[test]
+    fn a_shared_explicit_directory_lends_no_strict_report() {
+        // #3437 review: the strict readers counted an explicit
+        // report_dir outright while the display reader demanded the
+        // proof, so a directory two registries share could resume
+        // one team's lanes from the other's rows. Foreign,
+        // anonymous and misfiled reports are all missing here, and
+        // the registry's own report in that same directory reads.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-explicit-foreign-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = base.join("registry");
+        let other = base.join("other");
+        let reports = base.join("reports");
+        fs::create_dir_all(&registry).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(&reports).unwrap();
+        let config = RestoreConfig {
+            report_dir: Some(reports.clone()),
+            ..RestoreConfig::empty()
+        };
+        let epoch = RestoreEpoch {
+            boot_id: "boot-a".to_owned(),
+            user_manager: Some("invocation:m1".to_owned()),
+        };
+        let document = |extra: Value| {
+            let mut document = json!({
+                "boot_id": "boot-a", "epoch": epoch.as_json(), "complete": false,
+                "agents": [{"name": "lane", "action": "revived",
+                            "orphan_custody_unrestored": ["old-6"],
+                            "orphan_custody_consumable": ["old-6"]}],
+            });
+            document
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            document
+        };
+        for planted in [
+            document(json!({"registry_id": team_key(&other)})),
+            document(json!({})),
+            // This boot's file and epoch, naming another boot itself.
+            document(json!({"registry_id": team_key(&registry), "boot_id": "boot-b"})),
+        ] {
+            fs::write(reports.join("boot-a.json"), planted.to_string()).unwrap();
+            assert!(
+                read_boot_report(&registry, &config, "boot-a").is_none(),
+                "an unproved report resumed lanes: {planted}"
+            );
+            assert_eq!(
+                boot_report_state_in(&registry, &config, &epoch, None, None),
+                BootReportState::Missing,
+                "{planted}"
+            );
+            let (entries, rows) = prior_display_custody_in(&registry, &config, "boot-a", None);
+            assert!(entries.is_empty() && rows.is_empty(), "{planted}");
+        }
+        fs::write(
+            reports.join("boot-a.json"),
+            document(json!({"registry_id": team_key(&registry)})).to_string(),
+        )
+        .unwrap();
+        let (_, report) = read_boot_report(&registry, &config, "boot-a").unwrap();
+        assert_eq!(report["agents"][0]["name"], "lane");
+        assert!(matches!(
+            boot_report_state_in(&registry, &config, &epoch, None, None),
+            BootReportState::Incomplete(_)
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_recorded_identity_decides_before_the_location() {
+        // #3437 review: the filter required `report_dir.is_none()`
+        // before a report inside the registry could count, so an
+        // explicit directory under the registry never got the terms
+        // the documentation promises, while a report stamped for
+        // another team counted from a legacy location just for
+        // standing there. Identity decides first now, inside
+        // second, and names only after that — the shared name proof
+        // itself stays with its own tests below.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-identity-location-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = base.join("registry");
+        let other = base.join("other");
+        let inside = registry.join("explicit-reports");
+        let outside = base.join("reports");
+        let legacy = registry.join("restore-reports");
+        for directory in [&registry, &other, &inside, &outside, &legacy] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        // A boot nobody else's shared directory can hold, since
+        // `read_boot_report` reads the host's real one.
+        let boot = format!("boot-{}", std::process::id());
+        let file = format!("{boot}.json");
+        let epoch = RestoreEpoch {
+            boot_id: boot.clone(),
+            user_manager: Some("invocation:m1".to_owned()),
+        };
+        // A pre-identity partial with no rows yet: nothing names a
+        // lane, so no name proof could ever attribute it.
+        let partial = json!({
+            "boot_id": boot, "epoch": epoch.as_json(), "complete": false,
+            "in_progress": true, "agents": [],
+        });
+        let rowed = |extra: Value| {
+            let mut document = json!({
+                "boot_id": boot, "epoch": epoch.as_json(), "complete": false,
+                "agents": [{"name": "lane", "action": "revived",
+                            "orphan_custody_unrestored": ["old-6"],
+                            "orphan_custody_consumable": ["old-6"]}],
+            });
+            document
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            document
+        };
+        let explicit = |directory: &Path| RestoreConfig {
+            report_dir: Some(directory.to_path_buf()),
+            ..RestoreConfig::empty()
+        };
+        let missing = |config: &RestoreConfig, what: &str| {
+            assert!(
+                read_boot_report(&registry, config, &boot).is_none(),
+                "{what} resumed lanes"
+            );
+            assert_eq!(
+                boot_report_state_in(&registry, config, &epoch, None, None),
+                BootReportState::Missing,
+                "{what}"
+            );
+            let (entries, rows) = prior_display_custody_in(&registry, config, &boot, None);
+            assert!(entries.is_empty() && rows.is_empty(), "{what}: {rows:?}");
+        };
+
+        // Explicit and inside, the partial counts on every reader.
+        fs::write(inside.join(&file), partial.to_string()).unwrap();
+        let config = explicit(&inside);
+        let (path, _) = read_boot_report(&registry, &config, &boot)
+            .expect("an explicit directory inside the registry isn't its own");
+        assert_eq!(path, inside.join(&file));
+        assert!(matches!(
+            boot_report_state_in(&registry, &config, &epoch, None, None),
+            BootReportState::Incomplete(_)
+        ));
+        // The same partial outside still counts for nobody, and a
+        // symlink inside the registry doesn't make it inside.
+        fs::write(outside.join(&file), partial.to_string()).unwrap();
+        missing(&explicit(&outside), "an unproved explicit-outside partial");
+        let linked = registry.join("linked-reports");
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+        missing(&explicit(&linked), "a shared directory behind a symlink");
+
+        // A recorded identity outranks every location, by id and by
+        // path alike: another team's report doesn't count from the
+        // explicit-inside directory or from a legacy one.
+        for planted in [
+            rowed(json!({"registry_id": team_key(&other)})),
+            rowed(json!({"registry_path": other.display().to_string()})),
+            // The id answers before the path, as it always has.
+            rowed(json!({"registry_id": team_key(&other),
+                         "registry_path": registry.display().to_string()})),
+        ] {
+            fs::write(inside.join(&file), planted.to_string()).unwrap();
+            missing(&config, "a foreign report in an explicit-inside directory");
+            fs::write(legacy.join(&file), planted.to_string()).unwrap();
+            missing(
+                &RestoreConfig::empty(),
+                "a foreign report in a legacy location",
+            );
+            fs::remove_file(legacy.join(&file)).unwrap();
+        }
+        // And this registry's own path alone proves a report
+        // outside it, rows and display custody included.
+        fs::write(
+            outside.join(&file),
+            rowed(json!({"registry_path": registry.display().to_string()})).to_string(),
+        )
+        .unwrap();
+        let config = explicit(&outside);
+        let (_, report) = read_boot_report(&registry, &config, &boot).unwrap();
+        assert_eq!(report["agents"][0]["name"], "lane");
+        let (_, rows) = prior_display_custody_in(&registry, &config, &boot, None);
+        assert_eq!(rows["lane"]["orphan_custody_unrestored"], json!(["old-6"]));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn without_hanging_judges_the_pipe_rather_than_the_clock() {
+        // #3437 review: a wall-clock budget around a whole fixture
+        // reds a hot machine for the wrong reason, so the helper
+        // probes its pipes instead. Slow work that reaches a checked
+        // read late answers normally, however long it took to get
+        // there; a plain read of the same pipe is the regression,
+        // and it fails by name once closing the writers lets its
+        // thread end.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-without-hanging-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let pipe = base.join("config.json");
+        pipe_at(&pipe);
+        let checked = pipe.clone();
+        let error = without_hanging_within(
+            "a slow checked read",
+            std::slice::from_ref(&pipe),
+            Duration::from_millis(20),
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                read_config_text(&checked).unwrap_err().to_string()
+            },
+        );
+        assert!(error.contains("not a regular file"), "{error}");
+        // Work that names no pipes still gets its generous backstop
+        // rather than a budget, and a unit fragment on a pipe
+        // refuses through the same checked reader.
+        assert_eq!(
+            without_hanging_within(
+                "slow work with no pipes",
+                &[],
+                Duration::from_millis(20),
+                Duration::from_secs(30),
+                Duration::from_secs(120),
+                || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    7
+                },
+            ),
+            7
+        );
+        let state: BTreeMap<String, String> = [
+            ("LoadState".to_owned(), "loaded".to_owned()),
+            ("FragmentPath".to_owned(), pipe.display().to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let fragment = without_hanging(
+            "a piped unit fragment",
+            std::slice::from_ref(&pipe),
+            move || {
+                fragment_text("turnover.service", &state)
+                    .unwrap()
+                    .unwrap_err()
+            },
+        );
+        assert!(fragment.contains("not a regular file"), "{fragment}");
+        let plain = pipe.clone();
+        let verdict = std::panic::catch_unwind(move || {
+            without_hanging_within(
+                "a plain pipe read",
+                std::slice::from_ref(&plain),
+                Duration::from_millis(20),
+                Duration::from_millis(300),
+                Duration::from_secs(120),
+                {
+                    let plain = plain.clone();
+                    move || fs::read(&plain).map(|bytes| bytes.len())
+                },
+            )
+        });
+        let verdict = verdict.expect_err("a plain pipe read passed as slow work");
+        let message = verdict
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| verdict.downcast_ref::<&str>().map(|text| text.to_string()))
+            .unwrap_or_default();
+        assert!(
+            message.contains("a plain pipe read must not hang on a pipe"),
+            "{message}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn without_hanging_asks_whether_the_reader_still_stands() {
+        // #3437 review: attaching a writer used to be the verdict,
+        // because nothing asked again. A checked reader opens the
+        // FIFO before it judges the metadata, so a probe landing in
+        // that window attached to a reader about to refuse, and a
+        // fixture then running another minute failed for hanging.
+        // The first verdict also disarmed every probe, so work that
+        // walked on into a second pipe spent the whole backstop.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-hanging-reader-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let first = base.join("first.json");
+        let second = base.join("second.json");
+        pipe_at(&first);
+        pipe_at(&second);
+
+        // The checked reader's window, with the probe provably in
+        // it and no clock deciding anything (#3437 review). This
+        // leg used to poll its own FIFO for a writer and then sleep
+        // past a two-second grace, which still gave the reader
+        // thread two seconds to notice the writer: a hot machine
+        // could spend that on scheduling and read a reader about to
+        // refuse as a hang. The probe's events replace both halves.
+        // It pauses once a writer stands, the reader drops its end
+        // and releases it, and the work waits for the detachment
+        // before it returns — returning on the drop would pass even
+        // where the helper never asked again, since a finished
+        // thread meets no verdict. The grace is a millisecond, which
+        // is the point: the helper asks whether the reader stands
+        // before it asks how long it has stood, so no interval is
+        // short enough to convict a reader that's already gone.
+        // Production keeps its minute.
+        let checked = first.clone();
+        let events = std::sync::Arc::new(PipeProbeEvents::default());
+        let probe = std::sync::Arc::clone(&events);
+        let answer = without_hanging_observed(
+            "slow work after a checked refusal",
+            std::slice::from_ref(&first),
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            Duration::from_secs(120),
+            Some(events),
+            move || {
+                let reader = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&checked)
+                    .unwrap();
+                probe.wait_attached();
+                drop(reader);
+                probe.release();
+                probe.wait_detached();
+                7
+            },
+        );
+        assert_eq!(answer, 7, "a refused pipe failed the slow fixture");
+
+        // Two plain reads in a row, and the same pipe read plainly
+        // twice. Each hang gets its own writer and its own clock, so
+        // the thread ends on the releases and the verdict is the
+        // pipe one — meeting the backstop instead would say the work
+        // didn't end once released.
+        let verdict = |what: &'static str, pipes: Vec<PathBuf>, reads: Vec<PathBuf>| {
+            let outcome = std::panic::catch_unwind(move || {
+                without_hanging_within(
+                    what,
+                    &pipes,
+                    Duration::from_millis(20),
+                    Duration::from_millis(300),
+                    Duration::from_secs(60),
+                    move || {
+                        reads
+                            .iter()
+                            .map(|pipe| fs::read(pipe).map(|bytes| bytes.len()))
+                            .collect::<Vec<_>>()
+                    },
+                )
+            });
+            let outcome = outcome.expect_err("plain pipe reads passed as slow work");
+            outcome
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| outcome.downcast_ref::<&str>().map(|text| text.to_string()))
+                .unwrap_or_default()
+        };
+        for (what, pipes, reads) in [
+            (
+                "two plain pipes in a row",
+                vec![first.clone(), second.clone()],
+                vec![first.clone(), second.clone()],
+            ),
+            (
+                "the same plain pipe twice",
+                vec![first.clone()],
+                vec![first.clone(), first.clone()],
+            ),
+        ] {
+            let message = verdict(what, pipes, reads);
+            assert!(
+                message.contains("must not hang on a pipe")
+                    && message.contains("the work only ended when the writers closed"),
+                "{what} didn't end on the releases: {message}"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_piped_coordinator_record_doesnt_hang_the_record_readers() {
+        // #3437 review: `registered_names` hides most pipes behind
+        // its file filter, but the configured coordinator reaches
+        // `record_is_headless` without it, so a piped record hung
+        // a restore with Herdr down. Damage keeps each caller's
+        // terms — the headless question answers no, the lifecycle
+        // stays undecidable — and neither waits.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-record-pipe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let directory = base.join("agents/lead");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("agent.json");
+        pipe_at(&path);
+        let registry = base.clone();
+        let (headless, lifecycle) = without_hanging(
+            "coordinator record reads",
+            std::slice::from_ref(&path),
+            move || {
+                (
+                    record_is_headless(&registry, "lead"),
+                    derived_lifecycle(&registry, "lead").unwrap_err(),
+                )
+            },
+        );
+        assert!(!headless);
+        assert!(lifecycle.contains("not a regular file"), "{lifecycle}");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(directory.join("gone"), &path).unwrap();
+        assert!(!record_is_headless(&base, "lead"));
+        assert!(derived_lifecycle(&base, "lead").is_err());
+        fs::remove_file(&path).unwrap();
+        fs::write(
+            &path,
+            json!({"adapter": crate::headless::ADAPTER, "lifecycle": "running"}).to_string(),
+        )
+        .unwrap();
+        assert!(record_is_headless(&base, "lead"));
+        assert_eq!(derived_lifecycle(&base, "lead").unwrap(), "running");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_report_syncs_the_parent_of_every_directory_it_created() {
+        // #3437 review: syncing the report directory doesn't make a
+        // directory the write just created durable, because its
+        // entry lives in its parent — and the default path stands
+        // two new levels below the registry on a first restore.
+        // Consumption spends a carry on the strength of this write,
+        // so a parent sync that won't land has to fail it. Created
+        // levels alone weren't the bound either: a kill after a
+        // progress write created the levels but before its syncs
+        // left the final write treating them as pre-existing, so the
+        // second write below is the leg that matters most.
+        let base = std::env::temp_dir().join(format!(
+            "agentctl-report-parents-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let synced = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&synced);
+        crate::agent::DIRECTORY_SYNC_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path| {
+                recorded.lock().unwrap().push(path.to_path_buf());
+                Ok(())
+            }));
+        });
+        let path = base.join("restore/reports/boot.json");
+        let levels = [
+            base.join("restore/reports"),
+            base.join("restore"),
+            base.clone(),
+        ];
+        // The creating write, then a write that creates nothing at
+        // all: the chain has to be the same, because nothing about
+        // the second write can tell who made the levels or whether
+        // their syncs ever landed.
+        for attempt in ["creating", "pre-existing"] {
+            synced.lock().unwrap().clear();
+            write_report(&path, &json!({"complete": true})).unwrap();
+            let seen = synced.lock().unwrap().clone();
+            for level in &levels {
+                assert!(
+                    seen.contains(level),
+                    "the {attempt} write didn't sync {}: {seen:?}",
+                    level.display()
+                );
+            }
+        }
+        assert_eq!(read_report(&path).unwrap()["complete"], true);
+
+        // An explicit directory deeper than any default layout adds
+        // the parents of the levels this write created, past the two
+        // ancestors every write covers.
+        synced.lock().unwrap().clear();
+        write_report(
+            &base.join("a/b/c/reports/boot.json"),
+            &json!({"complete": true}),
+        )
+        .unwrap();
+        let seen = synced.lock().unwrap().clone();
+        for level in [
+            base.join("a/b/c/reports"),
+            base.join("a/b/c"),
+            base.join("a/b"),
+            base.join("a"),
+            base.clone(),
+        ] {
+            assert!(
+                seen.contains(&level),
+                "a deeper explicit directory didn't sync {}: {seen:?}",
+                level.display()
+            );
+        }
+        crate::agent::DIRECTORY_SYNC_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+        // The chain itself, for the paths a test can't write without
+        // moving the whole process: a relative directory's empty
+        // parent is `.`, a bare `.` stands alone rather than
+        // repeating, and the root never joins.
+        assert_eq!(
+            report_directory_chain(Path::new("reports"), &[]),
+            vec![PathBuf::from("reports"), PathBuf::from(".")]
+        );
+        assert_eq!(
+            report_directory_chain(
+                Path::new("a/b"),
+                &[PathBuf::from("a/b"), PathBuf::from("a")]
+            ),
+            vec![PathBuf::from("a/b"), PathBuf::from("a"), PathBuf::from(".")]
+        );
+        assert_eq!(
+            report_directory_chain(Path::new("."), &[]),
+            vec![PathBuf::from(".")]
+        );
+        assert_eq!(
+            report_directory_chain(Path::new("/reports"), &[PathBuf::from("/reports")]),
+            vec![PathBuf::from("/reports")]
+        );
+        assert_eq!(
+            report_directory_chain(Path::new("/a/b/c/d"), &[]),
+            vec![
+                PathBuf::from("/a/b/c/d"),
+                PathBuf::from("/a/b/c"),
+                PathBuf::from("/a/b")
+            ]
+        );
+
+        // The pre-existing ancestor itself refuses: the write fails
+        // rather than letting consumption trust a report whose
+        // directory a power loss could still lose.
+        let refused = base.clone();
+        crate::agent::DIRECTORY_SYNC_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path| {
+                if path == refused {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected parent sync failure",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }));
+        });
+        let outcome = write_report(
+            &base.join("fresh/reports/boot.json"),
+            &json!({"complete": true}),
+        );
+        crate::agent::DIRECTORY_SYNC_HOOK.with(|hook| *hook.borrow_mut() = None);
+        let error = outcome.unwrap_err().to_string();
+        assert!(
+            error.contains("cannot sync") && error.contains("injected parent sync failure"),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn eden_rows_salvage_complete_objects_from_truncated_output() {
         // #2758: the verb writes each row as its slot finishes; a
         // verb killed mid-run leaves a truncated document whose
@@ -13990,14 +19659,22 @@ mod tests {
         let legacy = registry
             .join("restore-reports")
             .join(format!("{boot}.json"));
-        fs::write(&legacy, "{\"complete\": true, \"where\": \"legacy\"}").unwrap();
+        fs::write(
+            &legacy,
+            format!("{{\"boot_id\": \"{boot}\", \"complete\": true, \"where\": \"legacy\"}}"),
+        )
+        .unwrap();
         let (path, report) = read_boot_report(&registry, &config, boot).unwrap();
         assert_eq!(path, legacy);
         assert_eq!(report["where"], "legacy");
         let current = reports_directory(&registry);
         fs::create_dir_all(&current).unwrap();
         let primary = current.join(format!("{boot}.json"));
-        fs::write(&primary, "{\"complete\": false, \"where\": \"primary\"}").unwrap();
+        fs::write(
+            &primary,
+            format!("{{\"boot_id\": \"{boot}\", \"complete\": false, \"where\": \"primary\"}}"),
+        )
+        .unwrap();
         let (path, report) = read_boot_report(&registry, &config, boot).unwrap();
         assert_eq!(path, primary);
         assert_eq!(report["where"], "primary");
@@ -14081,9 +19758,13 @@ mod tests {
             boot_id: boot.to_owned(),
             user_manager: Some("invocation:m1".to_owned()),
         };
+        // The registry identity every real report carries, which
+        // the explicit-directory leg below has to prove itself by.
         let incomplete = format!(
-            "{{\"boot_id\": \"{boot}\", \"epoch\": {}, \"complete\": false, \
+            "{{\"boot_id\": \"{boot}\", \"registry_id\": \"{}\", \"epoch\": {}, \
+             \"complete\": false, \
              \"coordinator\": {{\"action\": \"refused\", \"reason\": \"no pane\"}}}}",
+            team_key(&registry),
             epoch.as_json()
         );
         let file = format!("{boot}.json");
@@ -14254,6 +19935,121 @@ mod tests {
             boot_report_state_in(&registry, &other, &epoch, None, Some(shared.clone())),
             BootReportState::Missing
         );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_subset_legacy_report_replays_but_custody_counts_for_nobody() {
+        // #3437 review, the residual in the name proof. The proof is
+        // a subset test because a registry's own report often names
+        // only part of its lanes, so a smaller team sharing a
+        // directory — the usual `coordinator` included — can still
+        // lend the larger one a replay, and this test says so rather
+        // than leaving the message to claim otherwise. Custody is
+        // where it stops: those fields arrived long after
+        // `registry_id`, so the same report carrying any of them
+        // isn't legacy at all, and outside the registry it counts
+        // for nobody. Every reader shares the one filter, so the
+        // strict state, the display custody and the foreign notice
+        // all answer together here.
+        let (directory, registry) =
+            registry_with_agents("subset", &["coordinator", "worker-a", "worker-b"]);
+        let mut config = RestoreConfig::load(&registry).unwrap();
+        config.coordinator = Some("coordinator".to_owned());
+        let boot = "11111111-2222-3333-4444-555555555555";
+        let epoch = RestoreEpoch {
+            boot_id: boot.to_owned(),
+            user_manager: Some("invocation:m1".to_owned()),
+        };
+        let shared = directory.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let file = shared.join(format!("{boot}.json"));
+        let subset = json!({
+            "boot_id": boot, "epoch": epoch.as_json(), "complete": false,
+            "coordinator": {"name": "coordinator", "action": "refused",
+                            "reason": "no pane"},
+            "agents": [{"name": "worker-a", "action": "refused"}],
+            "refused_lanes": ["worker-a"],
+        });
+        fs::write(&file, subset.to_string()).unwrap();
+        match boot_report_state_in(&registry, &config, &epoch, None, Some(shared.clone())) {
+            BootReportState::Incomplete((path, _)) => assert_eq!(path, file),
+            other => panic!("a subset legacy report stopped counting: {other:?}"),
+        }
+
+        // The same names, once for every place custody can stand,
+        // an empty subset and a hand-edited nesting included: keys
+        // decide, since no pre-identity build wrote any of them.
+        let custody_shapes = [
+            ("orphan_custody_unrestored", json!(["old-1"])),
+            ("orphan_custody_consumable", json!([])),
+            (
+                "orphan_custody_generation",
+                json!(token_marker("lane-token")),
+            ),
+            ("orphan_custody_display_unbound", json!(true)),
+            ("orphan_custody_damage", json!(["a copy isn't JSON"])),
+            ("orphan_custody_retracted", json!(["old-9"])),
+        ];
+        let mut documents: Vec<Value> = custody_shapes
+            .into_iter()
+            .map(|(key, value)| {
+                let mut document = subset.clone();
+                document["agents"][0][key] = value;
+                document
+            })
+            .collect();
+        for key in ["removed_lane_custody", "unjudged_lane_custody"] {
+            let mut document = subset.clone();
+            document[key] = json!([{"name": "worker-a",
+                                    "orphan_custody_unrestored": ["old-1"]}]);
+            documents.push(document);
+        }
+        let mut nested = subset.clone();
+        nested["coordinator"]["slot_bind"] = json!({"orphan_custody_unrestored": ["old-1"]});
+        documents.push(nested);
+        for document in documents {
+            fs::write(&file, document.to_string()).unwrap();
+            assert_eq!(
+                boot_report_state_in(&registry, &config, &epoch, None, Some(shared.clone())),
+                BootReportState::Missing,
+                "custody outside the registry counted: {document}"
+            );
+            let (entries, rows) =
+                prior_display_custody_in(&registry, &config, boot, Some(shared.clone()));
+            assert!(
+                entries.is_empty() && rows.is_empty(),
+                "the display reader took what the strict one refused: {document}"
+            );
+            assert_eq!(
+                foreign_shared_report_in(&registry, &config, boot, Some(shared.clone())),
+                Some(file.clone()),
+                "{document}"
+            );
+        }
+
+        // Inside keeps its terms, and a stamped report outside keeps
+        // its identity's: the guard answers only for a document
+        // claiming to predate the identity.
+        fs::remove_file(&file).unwrap();
+        let mut carrying = subset.clone();
+        carrying["agents"][0]["orphan_custody_unrestored"] = json!(["old-1"]);
+        let own = registry.join("restore-reports");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join(format!("{boot}.json")), carrying.to_string()).unwrap();
+        match boot_report_state_in(&registry, &config, &epoch, None, Some(shared.clone())) {
+            BootReportState::Incomplete((path, _)) => {
+                assert_eq!(path, own.join(format!("{boot}.json")))
+            }
+            other => panic!("an inside report lost its terms: {other:?}"),
+        }
+        fs::remove_dir_all(&own).unwrap();
+        carrying["registry_id"] = json!(team_key(&registry));
+        fs::write(&file, carrying.to_string()).unwrap();
+        match boot_report_state_in(&registry, &config, &epoch, None, Some(shared.clone())) {
+            BootReportState::Incomplete((path, _)) => assert_eq!(path, file),
+            other => panic!("a stamped report met the legacy guard: {other:?}"),
+        }
         fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -16410,6 +22206,74 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_pipe_or_a_dangling_link_at_a_config_file_refuses_instead_of_hanging() {
+        // The driver's preparation loads these files before `team
+        // act` reads its ledger, and only the error is held back
+        // (#3437 review), so a plain read of a pipe at restore.json
+        // blocked an enqueue, a terminal replay and even the
+        // invalid-id refusal. Asking which watch keys a file held
+        // was a second plain read of both, which is why the loader
+        // reads each file once now. Absence alone stays empty, and
+        // a link to a regular file still works, as it always has.
+        let dir = std::env::temp_dir().join(format!(
+            "config-pipe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(RestoreConfig::load(&dir).unwrap().coordinator.is_none());
+        let pipe = |path: &Path| {
+            let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: the name is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        };
+        for file in [CONFIG_FILE, WATCH_CONFIG_FILE] {
+            let path = dir.join(file);
+            pipe(&path);
+            let error = RestoreConfig::load_for_watch(&dir)
+                .err()
+                .unwrap_or_else(|| panic!("a pipe at {file} loaded"))
+                .to_string();
+            assert!(
+                error.contains(file) && error.contains("not a regular file"),
+                "{file}: {error}"
+            );
+            assert!(
+                migrate_watch_settings(&dir, false).is_err(),
+                "the migration hung or guessed past a pipe at {file}"
+            );
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(dir.join("gone"), &path).unwrap();
+            assert!(
+                RestoreConfig::load_for_watch(&dir).is_err(),
+                "a dangling link at {file} read as absent"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+        // The plain load answers on the same terms, and a regular
+        // file behind a link is still a configuration.
+        let path = dir.join(CONFIG_FILE);
+        pipe(&path);
+        assert!(RestoreConfig::load(&dir).is_err());
+        fs::remove_file(&path).unwrap();
+        let aside = dir.join("restore-aside.json");
+        fs::write(
+            &aside,
+            r#"{"schema":"agentctl-restore/v1","coordinator":"lead"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&aside, &path).unwrap();
+        assert_eq!(
+            RestoreConfig::load(&dir).unwrap().coordinator.as_deref(),
+            Some("lead")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn watch_migration_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "watch-settings-migration-{label}-{}",
@@ -16767,13 +22631,14 @@ mod revive_debt_tests {
 
         // A dry run reports the debt row itself and touches nothing,
         // rather than a refused lane with a null reason.
-        let row = recover_agent(
+        let (row, _) = recover_agent(
             &fixture.manager(),
             &fixture.client,
             &config,
             &names,
             "worker",
             &options(true),
+            None,
         );
         assert_eq!(row["action"], "revive-debt", "{row}");
         assert_eq!(row["debts"].as_array().unwrap().len(), 1, "{row}");
@@ -16783,13 +22648,14 @@ mod revive_debt_tests {
         // lane's harness is alive, so the honest answer after the
         // settlement is a skip that names the debt it settled — never
         // a revived lane nothing launched, and never a refusal.
-        let row = recover_agent(
+        let (row, _) = recover_agent(
             &fixture.manager(),
             &fixture.client,
             &config,
             &names,
             "worker",
             &options(false),
+            None,
         );
         assert_eq!(row["action"], "skipped", "{row}");
         assert_eq!(row["revive_debts"][0]["outcome"], "amended", "{row}");
@@ -16813,13 +22679,14 @@ mod revive_debt_tests {
         let record = registry.join("agents/worker/agent.json");
         fs::write(&record, "{not json").unwrap();
         fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
-        let row = recover_agent(
+        let (row, _) = recover_agent(
             &fixture.manager(),
             &fixture.client,
             &config,
             &names,
             "worker",
             &options(false),
+            None,
         );
         assert_eq!(row["action"], "refused", "{row}");
         assert!(
@@ -16831,14 +22698,32 @@ mod revive_debt_tests {
 
     #[test]
     fn a_pinned_viewer_is_named_rather_than_failed() {
-        // The record-pin guard's two refusals, verbatim in shape: a
-        // journal pins the lane, or a stop route does. Neither is a
-        // restore failure, and the viewer heals once the pin settles.
+        // The record-pin guard's refusals, verbatim in shape. Only
+        // the revive journal pins exact bytes; a rename reserves
+        // both names, a restart or mixed journal reserves the name
+        // for the operation it owes, and a stop route owns a
+        // departing record. None is a restore failure, and the
+        // viewer heals once the pin settles.
         for reason in [
+            "viewer recreation refused: \"worker\" carries a pending revive journal, \
+             which pins its exact record bytes; rerun `agentctl revive worker` to \
+             finish it first, because rewriting the record would make completion \
+             refuse bytes it can no longer prove; nothing was changed",
+            "viewer recreation refused: \"worker\" carries a pending rename journal \
+             ('worker' to 'reviewer'), which reserves both names and still owes its \
+             rename; rerun `agentctl rename worker reviewer` to finish it first; \
+             nothing was changed",
+            "viewer recreation refused: \"worker\" carries a pending restart journal \
+             (an interrupted restart, harness switch, or replace), which reserves \
+             the name and still owes its operation (its target, queue policy, slot \
+             plan, departure and tail); rerun that restart, switch, or replace with \
+             the same flags to finish it first; if it's a superseded switch or \
+             replace copy no operation can finish, a Rust revive, restart, or \
+             switch rerun retires it into `.restarts/custody/retired/` and reports \
+             it; nothing was changed",
             "viewer recreation refused: \"worker\" carries a pending revive, rename, or \
-             restart journal, which pins its exact record bytes; finish that journal \
-             first, because rewriting the record would make completion refuse bytes it \
-             can no longer prove; nothing was changed",
+             restart journal, which reserves the name and still owes its operation; \
+             finish that journal first; nothing was changed",
             "viewer recreation refused: \"worker\" is departing, so its record is the one \
              a stop route pinned; let the departure settle first; nothing was changed",
         ] {

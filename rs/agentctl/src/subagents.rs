@@ -56,6 +56,21 @@ mod retire_registration;
 mod revive;
 mod session_follow;
 pub use retire_registration::RetireStaleOptions;
+pub(crate) use revive::{
+    composed_custody_from_row, custody_damage_warning, merge_retired, name_composed_in_error,
+    name_custody_in_result, orphan_custody_note, read_regular_file, read_regular_file_up_to,
+    retirement_note, trim_reported_orphan_custody, unrestored_ids, ComposedCustody,
+};
+// Every caller infers this type today, which is exactly the shape
+// `unused_imports` can fire on for a crate-private re-export. The
+// re-export stays, since `revive` is a private module and a caller
+// that needs to name the type — in a signature, say — has nowhere
+// else to get it from.
+use control::CONDITIONAL_RETIREMENT_REMEDY;
+use revive::JudgedJournal;
+#[allow(unused_imports)]
+pub(crate) use revive::{CustodyJudgement, CustodyOutcome, StandingCustodySnapshot};
+pub use revive::{PlannedOrphanCustody, ReportedOrphanCustody, RetiredJournal};
 pub use revive::{ReplaceOptions, ReplacePending};
 mod stop_advice;
 mod turn_runner;
@@ -373,13 +388,25 @@ where
     {
         return Err(fail("unsupported pinned registry artifact name").into());
     }
+    // A journal under .revives or .restarts is named for its
+    // generation, and loaders accept unshaped tokens a shape scan
+    // can't see, so errors quote the marker while the rename below
+    // keeps using the real name (#3437 review). These failures
+    // reach restore rows and driver receipts, not just stderr.
+    let shown_name = match pinned.path.file_name().and_then(|value| value.to_str()) {
+        Some(".revives" | ".restarts") => name.strip_suffix(".json").map_or_else(
+            || token_display(name),
+            |token| format!("{}.json", token_display(token)),
+        ),
+        _ => name.to_owned(),
+    };
     let limit = if name == "output.json" {
         MAX_SNAPSHOT_BYTES
     } else {
         MAX_AGENT_RECORD_BYTES
     };
     if content.len() > limit {
-        return Err(fail(format!("refusing {name} larger than {limit} bytes")).into());
+        return Err(fail(format!("refusing {shown_name} larger than {limit} bytes")).into());
     }
     let name_c = CString::new(name).map_err(|_| fail("registry artifact name contains NUL"))?;
     let mut selected = None;
@@ -474,7 +501,7 @@ where
             || (staged_metadata.dev(), staged_metadata.ino()) != identity
         {
             return Err(fail(format!(
-                "registry artifact staging generation changed before installing {name}"
+                "registry artifact staging generation changed before installing {shown_name}"
             )));
         }
         rename_attempted = true;
@@ -526,7 +553,7 @@ where
                 != (identity.0, identity.1, content.len() as u64)
         {
             return Err(fail(format!(
-                "installed registry artifact {name} was not the staged generation"
+                "installed registry artifact {shown_name} was not the staged generation"
             )));
         }
         installed_verified = true;
@@ -645,7 +672,7 @@ where
         (None, Some(artifact)) if installed_verified => Ok(artifact),
         (None, _) => Err(ArtifactWriteError {
             error: Box::new(fail(format!(
-                "cannot prove installed registry artifact {name}"
+                "cannot prove installed registry artifact {shown_name}"
             ))),
             state: ArtifactInstallState::Uncertain,
         }),
@@ -11336,6 +11363,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         self.lock_with_runtime(agent_name, &agent::SystemRuntime::default())
     }
 
+    /// One attempt at [`Self::lock`], with no waiting behind it
+    /// (#3437 review): opportunistic work a later operation can do
+    /// just as well, like consuming a reported custody carry, mustn't
+    /// park a finished result — or a whole batch of them — behind a
+    /// drain that holds the lane. A zero-length `UntilRuntime` is
+    /// exactly that attempt, because the queue library's ranked
+    /// acquisition tries the gates and the locks before it ever
+    /// checks cancellation, and only a sleep would register a
+    /// waiter; the layout-movement retry above it repeats that same
+    /// non-blocking attempt and still never sleeps. Alias resolution,
+    /// both layouts and this manager's own
+    /// rank all stay `lock`'s, so a busy lane and a registered higher
+    /// waiter both answer as an error and the caller leaves its work
+    /// standing.
+    fn try_lock(&self, agent_name: &str) -> Result<LifecycleLock> {
+        let system = agent::SystemRuntime::default();
+        let once = agent::UntilRuntime::after(&system, Duration::ZERO);
+        self.lock_with_runtime(agent_name, &once)
+    }
+
     /// [`Self::lock`] without the alias note (#3040 redact-false-clean):
     /// a redact literal can be the kept old name itself, so resolving it
     /// must neither print that name nor record it for a result row.
@@ -11838,10 +11885,22 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         supersede_key: Option<&str>,
         priority: bool,
         raw: Option<RawSlash<'_>>,
+        judged: Option<(revive::JudgedStanding<'_>, &str)>,
     ) -> Result<QueueResult> {
         // A raw slash command is idle-gated in the queue, never prioritised or urgent.
         debug_assert!(raw.is_none() || !priority);
-        self.auto_repin_resumed(agent_name);
+        let (judged, replaced) = match judged {
+            Some((judged, replaced)) => (Some(judged), replaced),
+            None => (None, revive::FRESH_REPLACED),
+        };
+        // A judged send doesn't re-pin first (#3437 review): that
+        // write runs by name before any lock here, so a lane replaced
+        // since the caller judged it would collect this operation's
+        // repair before the first probe could refuse. The generation
+        // the caller published doesn't need one, either.
+        if judged.is_none() {
+            self.auto_repin_resumed(agent_name);
+        }
         // As `drain`: termination ends the send's waits (#734 chat-status-disagreement).
         agent::install_termination_handler();
         let started = Instant::now();
@@ -11867,7 +11926,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             // After the lock wait, never before it (#2838): this first
             // hold is the one that enqueues, so it is the hold that
             // authorizes. The readiness probes below only redrain what
-            // was queued here.
+            // was queued here. A judged generation is proved in this
+            // same hold, before the load sorts a winner's queue by
+            // name (#3437 review).
+            self.prove_optional_judged_standing_saying(agent_name, judged, replaced)?;
             let provenance = self.raw_slash_provenance(agent_name, raw)?;
             let record = self.load(agent_name)?;
             probe_loop.note_attempt(&record);
@@ -11932,12 +11994,22 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             let attempt = {
                 let (_lock, probe_options) =
                     self.delivery_lock(agent_name, probe(), Some(&identifier), true)?;
+                // The wait held no lock, which is the whole window a
+                // stop and a fresh start fit in (#3437 review): a
+                // judged send proves its generation again in every
+                // probe's hold, so no probe types this operation's
+                // notice into a winner's pane or drains its queue.
+                self.prove_optional_judged_standing_saying(agent_name, judged, replaced)?;
                 let record = self.load(agent_name)?;
                 probe_loop.note_attempt(&record);
                 if record.is_headless() {
                     return Err(AgentError::Pending(pending));
                 }
                 record.input_allowed()?;
+                // Resolved again in the hold, as the drain resolves
+                // its own: the path above only decided whether
+                // another probe was owed, before the wait.
+                let queue = self.queue(&record.name)?;
                 let client = WorkspaceClient {
                     client: self.client,
                     record: &record,
@@ -12266,7 +12338,36 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// [`Self::load`] without the alias note, for redact (#3040
     /// redact-false-clean; see [`Self::lock_quiet`]).
     fn load_quiet(&self, agent_name: &str) -> Result<AgentRecord> {
-        self.load_with_stop_advice_noted(agent_name, None, false)
+        self.load_with_stop_advice_noted(agent_name, None, false, true)
+    }
+
+    /// [`Self::load`] for an operation that judges a pending revive
+    /// itself, rather than meeting its bare refusal first (#3437
+    /// review). A handover either revives the target, whose outcome
+    /// names the journal's whole custody set and its damage, or reads
+    /// the standing set for a target that's already alive; opening
+    /// either shape through `load` returned "revive is incomplete"
+    /// with no ids at all. Alias resolution, a pending rename, the
+    /// bound reader's token and the backend all still refuse here,
+    /// since none of them is the revive's to judge.
+    fn load_allowing_pending_revive(&self, agent_name: &str) -> Result<AgentRecord> {
+        self.load_with_stop_advice_noted(agent_name, None, true, false)
+    }
+
+    /// [`Self::load_allowing_pending_revive`] with the stop's
+    /// recovery sink threaded through when the caller carries one,
+    /// for a dead candidate the stop judged itself. A rename
+    /// journal beside that candidate still refuses here, and it has
+    /// to fill the same typed recovery the ordinary stop load fills
+    /// rather than answering as a bare incomplete rename; with no
+    /// sink to fill, the refusal names the rerun itself, exactly as
+    /// the ordinary load does.
+    fn load_allowing_pending_revive_with_stop_advice(
+        &self,
+        agent_name: &str,
+        recovery: Option<&mut RecoveryAction>,
+    ) -> Result<AgentRecord> {
+        self.load_with_stop_advice_noted(agent_name, recovery, true, false)
     }
 
     fn load_with_stop_advice(
@@ -12274,7 +12375,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         agent_name: &str,
         recovery: Option<&mut RecoveryAction>,
     ) -> Result<AgentRecord> {
-        self.load_with_stop_advice_noted(agent_name, recovery, true)
+        self.load_with_stop_advice_noted(agent_name, recovery, true, true)
     }
 
     fn load_with_stop_advice_noted(
@@ -12282,6 +12383,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         agent_name: &str,
         recovery: Option<&mut RecoveryAction>,
         note: bool,
+        refuse_pending_revive: bool,
     ) -> Result<AgentRecord> {
         // Every name-taking command funnels through here, so alias resolution
         // lives here rather than in each command (#1777): a live alias loads
@@ -12297,7 +12399,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let agent_name = effective.as_str();
         self.directory(agent_name)?;
         agent::validate_private_directory(&self.registry, "agent registry", false)?;
-        self.refuse_pending_rename_with_stop_advice(&[agent_name], recovery)?;
+        if refuse_pending_revive {
+            self.refuse_pending_rename_with_stop_advice(&[agent_name], recovery)?;
+        } else {
+            self.refuse_pending_rename_only(&[agent_name], recovery)?;
+        }
         let record = self.read_record(agent_name)?;
         self.check_loaded_record(requested, &record)?;
         Ok(record)
@@ -12560,13 +12666,18 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     ///
     /// A pending revive, rename, or restart journal reserves the
     /// name (both names of a rename or a replace included, through
-    /// `pending_journal_names`) and pins exact record bytes by
-    /// digest, so a rewrite makes completion refuse bytes it can
-    /// no longer prove. A departure marker pins only the exact
-    /// current `token`: a successor generation answers to an older
-    /// token through its former tokens, and it must not depart for
-    /// ever, so an old token's marker pins nobody here and an empty
-    /// token asks about journals alone.
+    /// `pending_journal_names`). Only the revive journal pins exact
+    /// record bytes by digest, so a rewrite there makes completion
+    /// refuse bytes it can no longer prove. A rename, restart,
+    /// switch or replace journal carries no such digest, but it
+    /// still owes its operation — the move it recorded, or a
+    /// restart's target, queue policy, slot plan, departure and
+    /// tail — and the record belongs to that operation until it
+    /// finishes. A departure marker owns the record for only the
+    /// exact current `token`: a successor generation answers to an
+    /// older token through its former tokens, and it must not
+    /// depart for ever, so an old token's marker pins nobody here
+    /// and an empty token asks about journals alone.
     ///
     /// Malformed departure markers and unreadable journals are
     /// `Err`, not a pin, because neither can be told from a pin on
@@ -12595,6 +12706,24 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// Stop and stale retirement ask this half alone: a departure
     /// marker is their own work, and a repeat has to converge it.
     fn journal_write_pin(&self, name: &str) -> Result<Option<String>> {
+        self.journal_write_pin_beside_dead_revive(name, false)
+    }
+
+    /// [`Self::journal_write_pin`] for a stop that has already
+    /// proved the lane's revive candidate dead, under the lock
+    /// hold this check runs in. That one journal is the stop's to
+    /// abandon, and the strict reader allows one revive journal
+    /// per name, so skipping its reason exempts exactly it; a
+    /// rename or a restart journal beside it still pins the lane
+    /// whole, in every phase, and a malformed journal of any kind
+    /// still fails closed through the shared set. No other caller
+    /// may pass `true`: a dead verdict from an earlier lock hold
+    /// says nothing about the journal standing now.
+    fn journal_write_pin_beside_dead_revive(
+        &self,
+        name: &str,
+        dead_revive: bool,
+    ) -> Result<Option<String>> {
         if !self.pending_journal_names()?.contains(name) {
             return Ok(None);
         }
@@ -12602,9 +12731,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // rerun finishes it. These reads run only for a pinned
         // lane, so an ordinary save reads the journals once.
         let mut reasons = Vec::new();
-        if revive::journals(&self.registry)?
-            .iter()
-            .any(|journal| journal.name == name)
+        if !dead_revive
+            && revive::journals(&self.registry)?
+                .iter()
+                .any(|journal| journal.name == name)
         {
             reasons.push(format!(
                 "{name:?} carries a pending revive journal, which pins its exact record \
@@ -12616,46 +12746,131 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         for journal in self.rename_journals()? {
             if journal.names(&[name]) {
                 reasons.push(format!(
-                    "{name:?} carries a pending rename journal ('{}' to '{}'), which pins \
-                     its exact record bytes; rerun `agentctl rename {} {}` to finish it \
-                     first, because rewriting the record would make completion refuse \
-                     bytes it can no longer prove",
+                    "{name:?} carries a pending rename journal ('{}' to '{}'), which \
+                     reserves both names and still owes its rename; rerun \
+                     `agentctl rename {} {}` to finish it first",
                     journal.old, journal.new, journal.old, journal.new
                 ));
             }
         }
-        if self.restart_journal_names()?.contains(name) {
+        let reserving: Vec<_> = self
+            .restart_journals()?
+            .into_iter()
+            .filter(|journal| journal.names.contains(name))
+            .collect();
+        if !reserving.is_empty() {
+            // The source lanes, not only the refused name: where
+            // this name is just a replace's `new_name`, reviving it
+            // finds no record, while the journal's own lane is the
+            // one a rerun or a retirement can actually clear.
+            let mut sources: Vec<&str> = reserving
+                .iter()
+                .filter_map(|journal| journal.document["name"].as_str())
+                .collect();
+            sources.sort_unstable();
+            sources.dedup();
+            let sources = if sources.is_empty() {
+                String::new()
+            } else {
+                format!(" belonging to {}", sources.join(", "))
+            };
             reasons.push(format!(
-                "{name:?} carries a pending restart journal (an interrupted restart, \
-                 harness switch, or replace), which pins its exact record bytes; rerun \
-                 that restart, switch, or replace with the same flags to finish it \
-                 first, because rewriting the record would make completion refuse \
-                 bytes it can no longer prove"
+                "{name:?} carries a pending restart journal{sources} (an interrupted \
+                 restart, harness switch, or replace), which reserves the name and \
+                 still owes its operation (its target, queue policy, slot plan, \
+                 departure and tail); rerun that restart, switch, or replace with the \
+                 same flags to finish it first; {CONDITIONAL_RETIREMENT_REMEDY}"
             ));
         }
-        // A journal that finished between the shared read and these
-        // ones leaves no kind to name. The shared read still saw a
-        // pin, so this write refuses rather than racing the finish.
-        Ok(Some(if reasons.is_empty() {
-            format!(
-                "{name:?} carries a pending revive, rename, or restart journal, which \
-                 pins its exact record bytes; finish that journal first"
-            )
-        } else {
-            reasons.join("; also ")
-        }))
+        if reasons.is_empty() {
+            // Beside a dead candidate judged in this lock hold, no
+            // other kind stands, so nothing pins the stop. Without
+            // one, a journal that finished between the shared read
+            // and these ones leaves no kind to name; the shared read
+            // still saw a pin, so this write refuses rather than
+            // racing the finish.
+            return Ok((!dead_revive).then(|| {
+                format!(
+                    "{name:?} carries a pending revive, rename, or restart journal, which \
+                     reserves the name and still owes its operation; finish that journal \
+                     first; {CONDITIONAL_RETIREMENT_REMEDY}"
+                )
+            }));
+        }
+        Ok(Some(reasons.join("; also ")))
     }
 
-    /// Refuse `what` while a journal reserves `name`, for a route
-    /// that owns a departure of its own (stop) and so can't ask
-    /// [`Self::record_write_pin`] whole.
-    fn refuse_journal_pin(&self, what: &str, name: &str) -> Result<()> {
-        match self.journal_write_pin(name)? {
-            Some(reason) => Err(refused(format!(
-                "{what} refused: {reason}; nothing was changed"
-            ))),
+    /// `error` with the custody standing for `name` named beside
+    /// it (#3437). The reading is read-only and runs only once a
+    /// fence has already refused, so it can't weaken that fence or
+    /// spend anything; a lane holding no set and no damage keeps
+    /// the refusal word for word. A caller holding a composed set
+    /// of its own names that instead, since naming replaces the
+    /// segments an inner reading left.
+    fn with_standing_custody(&self, name: &str, error: AgentError) -> AgentError {
+        let (ids, damage) = self.standing_unrestored_custody_checked(name);
+        revive::name_custody_in_error(error, &ids, &damage)
+    }
+
+    /// The stop's journal fence, with exactly the dead revive
+    /// candidate `dead_revive` proved in this lock hold exempted
+    /// and the standing custody named in the refusal. A restart
+    /// journal in any phase — an ordinary `exiting`, a
+    /// same-harness `exited` or `handoff`, a former-token switch
+    /// journal — a rename journal, and a malformed document of
+    /// any kind all still refuse whole, because stopping would
+    /// archive the lane out from under an interrupted restart,
+    /// switch, or replace without saying anything superseded it.
+    /// Custody gets no say in that answer; it only names what the
+    /// refusal leaves standing. A departure marker is deliberately
+    /// not checked, since a repeat stop has to converge its own.
+    fn refuse_stop_journal_pin(&self, name: &str, dead_revive: bool) -> Result<()> {
+        let pin = self
+            .journal_write_pin_beside_dead_revive(name, dead_revive)
+            .map_err(|error| self.with_standing_custody(name, error))?;
+        match pin {
+            Some(reason) => Err(self.with_standing_custody(
+                name,
+                refused(format!("stop refused: {reason}; nothing was changed")),
+            )),
             None => Ok(()),
         }
+    }
+
+    /// The journal fence a stop's departure preparation runs
+    /// inside its narrow transaction, after that transaction has
+    /// proved the record still carries the token the stop judged.
+    ///
+    /// The dead candidate is judged again here rather than taken
+    /// on the preflight's word. The preflight's lock dropped
+    /// before this transaction took its own set, and a revive
+    /// journal that replaced the dead one in that gap — a live
+    /// candidate, say — answers to the same name, so exempting
+    /// the name would exempt a journal nobody proved dead and
+    /// move the span out from under it. Judging in the transaction
+    /// binds the verdict to its locks instead: the first round
+    /// only plans, and the round under binding, designation, the
+    /// ranked lifecycle locks, identity, and the cap leaf is the
+    /// one whose writes follow. That verdict exempts exactly the
+    /// one revive journal the strict reader allows the name, and
+    /// [`Self::refuse_stranger_journals`] then refuses everything
+    /// else whole. Nothing here abandons or spends anything: the
+    /// journal stands until the stop route itself moves it, after
+    /// its own recheck.
+    pub(super) fn refuse_stranger_journals_for_stop_departure(
+        &self,
+        agent: &str,
+        options: &StopOptions,
+    ) -> Result<()> {
+        let dead_revive = self.dead_revive_for_stop(agent, options)?.is_some();
+        self.refuse_stranger_journals(
+            "departure preparation",
+            &[agent],
+            None,
+            dead_revive.then_some(agent),
+            None,
+        )
+        .map_err(|error| self.with_standing_custody(agent, error))
     }
 
     /// Refuse `what` while a journal this route doesn't own
@@ -12701,6 +12916,35 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         own_revive: Option<&str>,
         own_rename: Option<&str>,
     ) -> Result<()> {
+        self.refuse_stranger_journals_exempting(
+            what,
+            names,
+            own_restart,
+            own_revive,
+            own_rename,
+            &[],
+        )
+    }
+
+    /// [`Self::refuse_stranger_journals`] with restart journals an
+    /// owner route already judged exempted, bytes included (#3437
+    /// loser retirement). Only two kinds ever stand here: a strictly
+    /// proved loser a dry or unlocked plan means to retire but can't
+    /// move, and a proved handoff copy of the caller's own
+    /// operation, which that operation's cleanup re-judges. A
+    /// real locked fence passes no dry-run losers — the retirement
+    /// already moved them, and the fence judges the directory as it
+    /// stands. Exemption applies only after every strict reader has
+    /// succeeded, so malformed documents still fail closed whole.
+    fn refuse_stranger_journals_exempting(
+        &self,
+        what: &str,
+        names: &[&str],
+        own_restart: Option<&Path>,
+        own_revive: Option<&str>,
+        own_rename: Option<&str>,
+        exempt: &[JudgedJournal],
+    ) -> Result<()> {
         let mut reasons = Vec::new();
         for journal in revive::journals(&self.registry)? {
             if names.contains(&journal.name.as_str()) && own_revive != Some(journal.name.as_str()) {
@@ -12718,23 +12962,86 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             if journal.names(names) {
                 reasons.push(format!(
                     "a pending rename journal ('{}' to '{}') reserves a name this route \
-                     needs and pins its exact record bytes; rerun `agentctl rename {} {}` \
-                     to finish it first",
+                     needs and still owes its rename; rerun `agentctl rename {} {}` to \
+                     finish it first",
                     journal.old, journal.new, journal.old, journal.new
                 ));
             }
         }
         let restarts = self.restart_journals()?;
+        // Where one journal's queue custody stands, on
+        // `replace_custody_path`'s terms in revive.rs.
+        let custody_beside = |journal: &Path| {
+            journal
+                .parent()
+                .map(|parent| parent.join("custody"))
+                .unwrap_or_else(|| PathBuf::from("custody"))
+                .join(journal.file_name().unwrap_or_default())
+        };
         for journal in &restarts {
-            if coordination::restart_journal_is_own(&restarts, own_restart, journal) {
+            // The exemption rechecks its judged bytes after the
+            // directory reading, so a copy swapped for a different
+            // journal — or for a link to one — since an earlier
+            // fence isn't hidden by its path. A crash copy of the
+            // caller's own operation that no caller judged first
+            // still isn't a stranger, because the journal move
+            // copies the document whole before unlinking the old
+            // file, but queue custody beside either file or under
+            // the starting token both documents name keeps it
+            // fencing: settling that custody first is the remedy
+            // the allowance names, and letting the pair through
+            // here would run the route past prompts no settle put
+            // back. This generic proof is broader than a judged
+            // exemption, and the comment shouldn't pretend
+            // otherwise: `same_switch_operation` strips the phase,
+            // attempt, unrestored set, owed brief and departure,
+            // so a copy whose fields moved since the move still
+            // proves itself here whenever it landed. Only
+            // operation ids that disagree where both stand stop
+            // it. What the judged exemption adds is scope, shape
+            // and exact bytes somebody proved under the route's
+            // locks, not a narrower field list.
+            let crash_copy = own_restart != Some(journal.path.as_path())
+                && coordination::restart_journal_is_own(&restarts, own_restart, journal)
+                && own_restart.is_some_and(|own| {
+                    let mut custody = vec![custody_beside(own), custody_beside(&journal.path)];
+                    if let Some(starting) = journal.document["token"]
+                        .as_str()
+                        .filter(|value| revive::token(value))
+                    {
+                        if let Some(parent) = journal.path.parent() {
+                            custody.push(custody_beside(&parent.join(format!("{starting}.json"))));
+                        }
+                    }
+                    custody.iter().all(|path| {
+                        matches!(
+                            fs::symlink_metadata(path),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound
+                        )
+                    })
+                });
+            if own_restart == Some(journal.path.as_path())
+                || crash_copy
+                || exempt
+                    .iter()
+                    .any(|judged| judged.path == journal.path && judged.stands())
+            {
                 continue;
             }
             if let Some(name) = names.iter().find(|name| journal.names.contains(**name)) {
                 reasons.push(format!(
-                    "agent '{name}' has an {} in its {} phase, which this route doesn't \
-                     own and which pins its exact record bytes; rerun that restart, \
-                     switch, or replace with the same flags to finish it first",
-                    journal.operation, journal.phase
+                    "agent '{name}' has an {} in its {} phase{}, which this route \
+                     doesn't own; that standing operation still owes its target, queue \
+                     policy, slot plan, departure, name reservation and tail, so rerun \
+                     that restart, switch, or replace with the same flags to finish it \
+                     first; {CONDITIONAL_RETIREMENT_REMEDY}",
+                    journal.operation,
+                    journal.phase,
+                    journal.document["name"]
+                        .as_str()
+                        .filter(|source| *source != *name)
+                        .map(|source| format!(" belonging to {source}"))
+                        .unwrap_or_default()
                 ));
             }
         }
@@ -12771,8 +13078,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Whether a handoff journal is the only pin on `name`: no
     /// revive or rename journal, no departure for `token`, and
-    /// every restart journal reserving the name stands in
-    /// `handoff`, with at least one standing. Malformed markers
+    /// at least one restart journal reserving the name stands in
+    /// `handoff` and every other one proves itself that
+    /// operation's original or exact clone. Malformed markers
     /// and unreadable journals stay `Err`, as they do for
     /// [`Self::record_write_pin`].
     ///
@@ -12781,10 +13089,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// published the live harness and the journal owes only work
     /// beside it — a slot rebind, a notice, a rename — none of
     /// which judges the live record by digest, so clearing
-    /// `paused` can't make completion refuse bytes it pinned.
-    /// Every earlier phase still builds or exits from the record,
-    /// and a revive, rename, or departure pins exact bytes, so
-    /// none of those qualifies however small the write looks.
+    /// `paused` can't disturb that work. An earlier phase nobody
+    /// proved a handoff's original still builds or exits from
+    /// the record. A revive journal pins exact
+    /// bytes by digest, a rename journal reserves both names and
+    /// still owes its move, and a departure marker owns the record,
+    /// so none of those qualifies however small the write looks.
     fn only_handoff_pin(&self, name: &str, token: &str) -> Result<bool> {
         let departures = coordination::read_departures(&self.registry);
         departures.require_clean()?;
@@ -12804,7 +13114,50 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .into_iter()
             .filter(|journal| journal.names.contains(name))
             .collect();
-        Ok(!reserving.is_empty() && reserving.iter().all(|journal| journal.phase == "handoff"))
+        // A kill between the handoff copy and the original's
+        // removal leaves the proved pair, and requiring handoff of
+        // every file deadlocked resume against the rerun that needs
+        // the lane unpaused. Every earlier file therefore has to be
+        // a proved original of a standing handoff, on the claim's
+        // own whole-document terms. The handoffs share that limit
+        // now, rather than qualifying on phase alone: each further
+        // handoff has to prove itself an exact clone of the first,
+        // which is the same proof cleanup uses to finish a second
+        // copy prompts-first. A different operation at `handoff`,
+        // or custody beside any file in the set, isn't a pin resume
+        // may write beside.
+        let stem = |path: &Path| {
+            path.file_name()
+                .and_then(|file| file.to_str())
+                .and_then(|file| file.strip_suffix(".json"))
+                .map(str::to_owned)
+        };
+        let Some(anchor) = reserving.iter().find(|journal| journal.phase == "handoff") else {
+            return Ok(false);
+        };
+        let Some(own) = revive::exact_restart_journal(&anchor.path).ok().flatten() else {
+            return Ok(false);
+        };
+        let Some(anchor_stem) = stem(&anchor.path) else {
+            return Ok(false);
+        };
+        Ok(reserving.iter().all(|journal| {
+            journal.path == anchor.path
+                || revive::exact_restart_journal(&journal.path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|doc| {
+                        stem(&journal.path).is_some_and(|journal_stem| {
+                            self.handoff_copy_proved(
+                                name,
+                                (&anchor.path, &anchor_stem, &own),
+                                &journal.path,
+                                &journal_stem,
+                                &doc,
+                            )
+                        })
+                    })
+        }))
     }
 
     /// Refuse creating `name` while a journal reserves it, before
@@ -12815,7 +13168,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// wrong record. Malformed markers and unreadable journals
     /// fail closed here too, adopt included, and the recovery
     /// adopt usually is doesn't earn an exception. A new token
-    /// can't break a departure's digest, but adopt still writes
+    /// isn't the one a departure owns, but adopt still writes
     /// an edge and identity claims into a tree nobody can judge
     /// while a corrupt marker stands — the marker may pin the
     /// very caller the edge names — and the refusal already
@@ -12838,8 +13191,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// pin used to live at call sites, and automatic writers —
     /// a watcher's session follow, a bridge's session bind, a
     /// cloud send persisting an endpoint — walked past call sites
-    /// their authors never wrote, breaking the exact bytes a
-    /// departing lane's digest pinned.
+    /// their authors never wrote, taking the record from a standing
+    /// operation or a stop route. This save retires nothing, either:
+    /// a superseded switch or replace copy still pins the lane here,
+    /// and only an owner route that can judge the lineage under its
+    /// locks moves one into `.restarts/custody/retired/`.
     ///
     /// The check binds only while the writer holds the lane's
     /// lifecycle lock, which is the lock every journal owner and
@@ -13245,6 +13601,18 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         names: &[&str],
         recovery: Option<&mut RecoveryAction>,
     ) -> Result<()> {
+        let mut recovery = recovery;
+        self.refuse_pending_rename_only(names, recovery.as_deref_mut())?;
+        self.refuse_pending_revive_with_stop_advice(names, recovery)
+    }
+
+    /// The rename half of [`Self::refuse_pending_rename_with_stop_advice`]
+    /// alone, for [`Self::load_allowing_pending_revive`].
+    fn refuse_pending_rename_only(
+        &self,
+        names: &[&str],
+        recovery: Option<&mut RecoveryAction>,
+    ) -> Result<()> {
         if let Some(journal) = self
             .rename_journals()?
             .into_iter()
@@ -13269,7 +13637,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 journal.old, journal.new, journal.old, journal.new
             )));
         }
-        self.refuse_pending_revive_with_stop_advice(names, recovery)
+        Ok(())
     }
 
     fn write_rename_journal(&self, journal: &RenameJournal) -> Result<()> {
@@ -14238,8 +14606,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // it, as the ladder's does: the strict reader decides
         // whether one stands, malformed journals included, and the
         // pin below still catches a revive, rename or ordinary
-        // restart journal and a departure.
-        if let Some(reason) = self.switch_journal_refusal(&record, "promoting it") {
+        // restart journal and a departure. A proved loser falls
+        // to that pin too, since promote owns nothing and mayn't
+        // retire the copy itself; the pin names the Rust route
+        // that clears it instead of a rerun that can't.
+        if let Some(reason) = self.loser_aware_switch_refusal(&record, "promoting it") {
             return Err(refused(format!(
                 "promote refused: {reason}; nothing was changed"
             )));
@@ -14386,7 +14757,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Rename a live agent: registry entry, Herdr agent name and tab label together.
     pub fn rename(&self, old: &str, new: &str) -> Result<Value> {
-        self.rename_inner(old, new, None, RenameBindings::Refuse, &[], None)
+        self.rename_inner(old, new, None, RenameBindings::Refuse, &[], None, None, &[])
     }
 
     /// Rename, keeping `old` as an alias of the agent for `keep_alias`
@@ -14398,7 +14769,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         keep_alias: Option<&str>,
     ) -> Result<Value> {
         let seconds = keep_alias.map(parse_alias_duration).transpose()?;
-        self.rename_inner(old, new, seconds, RenameBindings::Refuse, &[], None)
+        self.rename_inner(
+            old,
+            new,
+            seconds,
+            RenameBindings::Refuse,
+            &[],
+            None,
+            None,
+            &[],
+        )
     }
 
     /// Rename with a chat-binding action (#2818
@@ -14416,7 +14796,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         bridge_states: &[PathBuf],
     ) -> Result<Value> {
         let seconds = keep_alias.map(parse_alias_duration).transpose()?;
-        self.rename_inner(old, new, seconds, bindings, bridge_states, None)
+        self.rename_inner(old, new, seconds, bindings, bridge_states, None, None, &[])
     }
 
     /// The rename a replace owes its own handoff. The replace
@@ -14429,6 +14809,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// route that proved its journal may call it, and the path by
     /// then is the handoff journal under the live token: the path
     /// moves, but the operation knows where it moved to.
+    #[cfg(test)]
     pub(super) fn rename_with_bindings_for_replace(
         &self,
         old: &str,
@@ -14446,9 +14827,47 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             bindings,
             bridge_states,
             Some(own_restart),
+            None,
+            &[],
         )
     }
 
+    /// [`Self::rename_with_bindings_for_replace`] bound to the
+    /// generation a fresh operation published (#3437 review). The
+    /// rename takes both names' lifecycle locks itself, so the
+    /// proof has to ride in and run inside them: a caller that
+    /// proved the generation and dropped its lock for this call
+    /// would still rename a fresh lane an operator started under
+    /// the same name in the minute the handoff notice waited for
+    /// its pane. The judged snapshot names the record and the
+    /// revive journal, not the restart journal this move is owed
+    /// to, so the proof can't stand in for ownership either:
+    /// `own_restart` rides in beside it, and the fence still
+    /// refuses a revive journal, a second restart journal, or a
+    /// departure. Only the replace route that proved both may
+    /// call this.
+    fn rename_with_bindings_judged(
+        &self,
+        old: &str,
+        new: &str,
+        bindings: RenameBindings,
+        judged: revive::JudgedStanding<'_>,
+        own_restart: &Path,
+        exempt: &[JudgedJournal],
+    ) -> Result<Value> {
+        self.rename_inner(
+            old,
+            new,
+            None,
+            bindings,
+            &[],
+            Some(own_restart),
+            Some(judged),
+            exempt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn rename_inner(
         &self,
         old: &str,
@@ -14457,6 +14876,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         bindings: RenameBindings,
         bridge_states: &[PathBuf],
         own_restart: Option<&Path>,
+        judged: Option<revive::JudgedStanding<'_>>,
+        exempt: &[JudgedJournal],
     ) -> Result<Value> {
         let mut result = self.rename_record(
             old,
@@ -14465,6 +14886,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             bindings,
             bridge_states,
             own_restart,
+            judged,
+            exempt,
         )?;
         // The designation follows the agent by token whatever its name; this keeps the name it
         // records readable.
@@ -14681,6 +15104,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         Ok(matched)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rename_record(
         &self,
         old: &str,
@@ -14689,6 +15113,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         bindings: RenameBindings,
         bridge_states: &[PathBuf],
         own_restart: Option<&Path>,
+        judged: Option<revive::JudgedStanding<'_>>,
+        // Proved handoff copies of the caller's own operation
+        // (#3437 loser retirement); a standalone rename passes
+        // none, since it shouldn't become a remedy.
+        exempt: &[JudgedJournal],
     ) -> Result<Value> {
         name(old)?;
         name(new)?;
@@ -14708,6 +15137,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let _first = self.lock_exact(first)?;
         let _second = self.lock_exact(second)?;
         let _identity_lock = self.identity_lock()?;
+        // The judged generation, with both names locked and before
+        // a pending rename journal or the record itself is acted on
+        // (#3437 review). A rename journal this operation's own
+        // concurrent rerun left beside the published record still
+        // finishes, since the snapshot names the record and the
+        // revive journal, not the rename's. The proof goes first,
+        // because a generation that moved has to answer as moved —
+        // with its custody cell cleared — rather than as a journal
+        // that stopped standing.
+        self.prove_optional_judged_standing(old, judged)?;
         if let Some(own) = own_restart {
             if !self
                 .restart_journals()?
@@ -14757,12 +15196,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             // because finishing the rename would move the record
             // out from under that route without saying anything
             // superseded it.
-            self.refuse_stranger_journals(
+            self.refuse_stranger_journals_exempting(
                 "rename",
                 &[old, new],
                 own_restart,
                 None,
                 Some(found.token.as_str()),
+                exempt,
             )?;
             self.refuse_departure_pin("rename", old, &found.token)?;
             return self.finish_rename(found, true, bridge_states);
@@ -14790,7 +15230,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // owners, under the locks: the old boolean skipped every
         // restart journal for a handoff rename, and its revive
         // check ran before any lock stood.
-        self.refuse_stranger_journals("rename", &[old, new], own_restart, None, None)?;
+        self.refuse_stranger_journals_exempting(
+            "rename",
+            &[old, new],
+            own_restart,
+            None,
+            None,
+            exempt,
+        )?;
         self.refuse_departure_pin("rename", old, &record.token)?;
         record.refuse_nested_rename()?;
         // A Muse pane (#3137) anchors on its pinned custom process
@@ -17857,7 +18304,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 // A bind thread can land beside a journal or a stop
                 // that pinned the record after the bind began. The
                 // note is best-effort, so it skips with the warning
-                // below rather than rewriting pinned bytes.
+                // below rather than rewriting a pinned record.
                 if owner {
                     // The journal route finishing this lane owns
                     // the pin standing over it.
@@ -17889,19 +18336,58 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // no new wait.
         let _lock = self.lock(agent_name)?;
         let record = self.load(agent_name)?;
-        self.refuse_pinned_record("rebind-slot", &record)?;
+        self.refuse_pinned_record("rebind-slot", &record)
+            .map_err(|error| self.with_standing_custody(&record.name, error))?;
         self.rebind_slot_record(&record, false)
     }
 
-    /// The rebind a journal route owes its own lane: revive calls
-    /// it under the lifecycle and identity locks it already holds
-    /// (the ranked lifecycle lock isn't reentrant, so the public
-    /// command would wait on itself there), and a switch or replace
-    /// calls it while its handoff journal still reserves the name.
-    /// Neither is a writer beside somebody else's pin, and the note
-    /// writes as owner for the same reason.
+    /// The rebind a journal route owes its own lane, under locks
+    /// that route already holds: revive calls it under the
+    /// lifecycle and identity locks (the ranked lifecycle lock
+    /// isn't reentrant, so the public command would wait on itself
+    /// there), while its journal still reserves the name. It isn't
+    /// a writer beside somebody else's pin, and the note writes as
+    /// owner for the same reason. A switch or replace tail holds
+    /// no lock by then, so it takes
+    /// [`Self::rebind_slot_judged`] instead.
     pub(super) fn rebind_slot_as_owner(&self, agent_name: &str) -> Result<Value> {
         self.rebind_slot_record(&self.read_record(agent_name)?, true)
+    }
+
+    /// The rebind an operation's tail owes the generation it
+    /// published (#3437 review). The plain command reads whatever
+    /// record answers to the name, which is right for an operator's
+    /// remedy and wrong for an operation that published a
+    /// generation a minute ago: the lifecycle lock covers the
+    /// proof, the external bind and the note about it, as the
+    /// recycle that runs under the same lock already had it, so a
+    /// fresh lane under the name never collects this operation's
+    /// slot or its owed-bind reason. `owner` is for a fresh
+    /// operation whose handoff journal still reserves the name,
+    /// since the public command's pin would refuse the very rebind
+    /// that journal owes; the judged proof is what binds the write
+    /// to the generation the journal published. A plain restart
+    /// removed its own journal before its tail, so it keeps the
+    /// public command's load and pin check inside the same hold: a
+    /// journal another operation wrote meanwhile still refuses,
+    /// and only the generation proof is new.
+    fn rebind_slot_judged(
+        &self,
+        agent_name: &str,
+        judged: revive::JudgedStanding<'_>,
+        replaced: &str,
+        owner: bool,
+    ) -> Result<Value> {
+        let _lock = self.lock(agent_name)?;
+        self.prove_optional_judged_standing_saying(agent_name, Some(judged), replaced)?;
+        if owner {
+            self.rebind_slot_record(&self.read_record(agent_name)?, true)
+        } else {
+            let record = self.load(agent_name)?;
+            self.refuse_pinned_record("rebind-slot", &record)
+                .map_err(|error| self.with_standing_custody(&record.name, error))?;
+            self.rebind_slot_record(&record, false)
+        }
     }
 
     fn rebind_slot_record(&self, record: &AgentRecord, owner: bool) -> Result<Value> {
@@ -20909,6 +21395,35 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             supersede_key,
             false,
             None,
+            None,
+        )
+    }
+
+    /// [`Self::send_identified`] bound to the generation an
+    /// operation published (#3437 review). The proof runs inside
+    /// every hold the send takes — the enqueue and each readiness
+    /// probe after a lock-free wait — since a handoff or re-arm
+    /// notice can wait a minute for its pane, and a stop and a
+    /// fresh start under the same name fit comfortably in that
+    /// minute.
+    fn send_identified_judged(
+        &self,
+        agent_name: &str,
+        text: &str,
+        options: DrainOptions,
+        message_id: Option<&str>,
+        judged: revive::JudgedStanding<'_>,
+        replaced: &str,
+    ) -> Result<QueueResult> {
+        self.send_holding_no_lock_while_waiting(
+            agent_name,
+            text,
+            options,
+            message_id,
+            None,
+            false,
+            None,
+            Some((judged, replaced)),
         )
     }
 
@@ -20936,6 +21451,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             supersede_key,
             false,
             Some(RawSlash::Authorize(owner_console)),
+            None,
         )
     }
 
@@ -21505,6 +22021,327 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         )
     }
 
+    /// Queue one prompt first in line (#3137): anything pending
+    /// beside it is cancelled and named. The lifecycle lock covers
+    /// the whole call, so no managed send can land between the check
+    /// and the queue, and the enqueue itself takes the queue's
+    /// delivery lock across its duplicate check.
+    ///
+    /// The id is never adopted on sight (#3437 replace-custody).
+    /// Whatever stands under it is held to the prompt this call was
+    /// asked to queue, by its document, before any arrival is
+    /// cancelled: a rerun's own pending brief answers cleanly, while
+    /// a foreign prompt, this brief in another phase, or a tombstone
+    /// refuses by name with the arrivals still standing. A second
+    /// look after the queue catches a cancel that landed meanwhile,
+    /// since a cancel takes no lifecycle lock and a tombstoned brief
+    /// would otherwise be set aside by the next drain in silence.
+    #[cfg(test)]
+    pub(crate) fn queue_first(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<Vec<String>> {
+        self.queue_first_judged(agent_name, text, message_id, None, None)
+    }
+
+    /// [`Self::queue_first`] bound to the generation a replace
+    /// judged (#3437 review). The proof runs inside this call's own
+    /// lifecycle lock, before the load sorts a winner's queue by
+    /// name: proving it in the caller and then dropping the lock
+    /// for this one would leave exactly the window in which that
+    /// winner publishes, after which the brief and its arrival
+    /// cancellations would land in the winner's queue.
+    ///
+    /// Test-only now: the replace itself sets arrivals aside and
+    /// queues the brief as a barrier in one hold in revive.rs,
+    /// on these same custody terms, since a second lock between
+    /// the cancellations and the barrier would let a drain read
+    /// the brief as ordinary work.
+    #[cfg(test)]
+    fn queue_first_judged(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: &str,
+        judged: Option<(
+            &revive::StandingCustodySnapshot,
+            &std::cell::RefCell<revive::CapturedCustody>,
+        )>,
+        custody: Option<&std::cell::RefCell<revive::ReplaceQueueCustody>>,
+    ) -> Result<Vec<String>> {
+        // Only the lock's deadline comes from these controls; the
+        // prompt below is stamped as the brief it is.
+        let (_lock, _) = self.delivery_lock(
+            agent_name,
+            DrainOptions::of_kind(SendKind::Brief),
+            Some(message_id),
+            false,
+        )?;
+        if let Some((judged, unrestored)) = judged {
+            self.prove_judged_standing(agent_name, judged, unrestored, revive::FRESH_REPLACED)?;
+        }
+        let record = self.load(agent_name)?;
+        let queue = self.queue(&record.name)?;
+        let ours = agent::refuse_foreign_queued_prompt(&queue, message_id, text)?;
+        // Arrivals join the custody set the exit started, each one
+        // preserved before it's cancelled (#3437 review). The
+        // cancellation's answer decides the list, too: throwing it
+        // away recorded a prompt that never cancelled as cancelled,
+        // and left one that did with nothing that could give it
+        // back. Only the test door above has no custody to join.
+        let mut cancelled = Vec::new();
+        for (id, queued_at_ms) in agent::pending_prompts(&queue)? {
+            if id == message_id {
+                continue;
+            }
+            let did = match custody {
+                Some(custody) => custody
+                    .borrow_mut()
+                    .cancel_arrival(&queue, &id, queued_at_ms)?,
+                None => matches!(
+                    agent::cancel_holding_delivery(
+                        &queue,
+                        &id,
+                        "queued while a replace was ending the old session",
+                    )?,
+                    agent::CancelOutcome::SetAside | agent::CancelOutcome::Pending
+                ),
+            };
+            if did {
+                cancelled.push(id);
+            }
+        }
+        if !ours {
+            let stamps = self.enqueue_stamps(&record);
+            let existed = queue_id_existed(&queue, Some(message_id));
+            // A replace's first prompt is a brief, and real work
+            // under it clears a finished stamp the old session
+            // left. The clearing writes nothing while this
+            // operation's journal pins the record, which is the
+            // ordinary shape here; it answers for a queue with no
+            // journal standing, and the second document look below
+            // still has the last word on whether the brief stands.
+            let result = agent::queue_identified_managed(
+                &self.target(&record)?,
+                &queue,
+                text,
+                None,
+                None,
+                Some(message_id),
+                &stamps,
+                SendKind::Brief,
+            );
+            self.clear_finished_for_work(&record, SendKind::Brief, existed, &result);
+            result?;
+        }
+        if !agent::refuse_foreign_queued_prompt(&queue, message_id, text)? {
+            return Err(fail(format!(
+                "the brief ({message_id}) left {}'s queue while the replace was \
+                 queueing it, so the new task's first prompt isn't standing; the \
+                 journal remains for a rerun",
+                record.name
+            )));
+        }
+        Ok(cancelled)
+    }
+
+    /// Hold a marker rerun's brief to its document, queueing it again
+    /// only when the queue doesn't know its id at all (#3437
+    /// replace-custody). The marker is saved after `queue_first`
+    /// succeeds, so the brief did queue once, and this call answers
+    /// for what happened between that save and the rerun. A drain
+    /// that already typed it is success, and a brief still pending
+    /// under no tombstone stands as it is. A same-id resend answered
+    /// every other shape wrongly — somebody else's prompt as pending
+    /// or delivered, a foreign failed filing requeued under the
+    /// brief's id, a cancelled brief as an error the caller threw
+    /// away — so nothing here goes through one. Arrivals stay
+    /// standing, since they were written for the new session. The
+    /// lifecycle lock covers the judge and the queue, and the judge
+    /// runs again afterwards, so a cancel or a foreign prompt that
+    /// landed meanwhile refuses by name instead of answering as the
+    /// enqueue found it. Returns whether the brief was already
+    /// delivered; every refusal leaves the caller's journal standing.
+    ///
+    /// Test-only now: the rerun in revive.rs holds one lock over
+    /// its standing proof, the queue it resolves, this judge
+    /// through [`Self::ensure_brief_queued_in`] and the barrier
+    /// stamp, which a helper taking its own lock couldn't join.
+    #[cfg(test)]
+    fn ensure_brief_queued(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: &str,
+        previous: Option<&AgentRecord>,
+        judged: (
+            &revive::StandingCustodySnapshot,
+            &std::cell::RefCell<revive::CapturedCustody>,
+        ),
+        inspected: bool,
+    ) -> Result<bool> {
+        // Only the lock's deadline comes from these controls; a
+        // brief this rerun queues again is stamped as one below.
+        let (_lock, _) = self.delivery_lock(
+            agent_name,
+            DrainOptions::of_kind(SendKind::Brief),
+            Some(message_id),
+            false,
+        )?;
+        // The judged generation again, inside this call's lock
+        // (#3437 review), as `queue_first_judged` proves it: an
+        // absent brief requeued by name would otherwise become a
+        // winner's next prompt before the revive could refuse.
+        self.prove_judged_standing(agent_name, judged.0, judged.1, revive::FRESH_REPLACED)?;
+        let record = self.load(agent_name)?;
+        let queue = self.queue(&record.name)?;
+        self.ensure_brief_queued_in(&record, &queue, text, message_id, previous, inspected)
+    }
+
+    /// [`Self::ensure_brief_queued`] on a record and a queue the
+    /// caller already judged, with the lifecycle lock already held
+    /// (#3437 review). A replace interrupted during its own revive
+    /// is exactly the rerun the revive journal exists for, but the
+    /// ordinary load refuses every pending revive, so the rerun used
+    /// to answer "revive is incomplete" before it could call the
+    /// revive that owns the journal, while a bare revive stayed
+    /// fenced by the standing replace journal. The caller hands over
+    /// the stopped generation it bound the caller's token to, plus
+    /// the queue that generation occupies as the journal stands:
+    /// the active queue before the revive retires it, and the
+    /// archive's afterwards, which is also the queue the revive's
+    /// own carry reads once it finishes. Queueing an absent brief
+    /// anywhere else would file it where nothing looks.
+    fn ensure_brief_queued_in(
+        &self,
+        record: &AgentRecord,
+        queue: &Path,
+        text: &str,
+        message_id: &str,
+        previous: Option<&AgentRecord>,
+        inspected: bool,
+    ) -> Result<bool> {
+        let record = record.clone();
+        let queue = queue.to_owned();
+        match agent::judge_queued_brief(&queue, message_id, text, inspected)? {
+            agent::QueuedPrompt::Delivered => return Ok(true),
+            // Inspected isn't delivered, and it mustn't queue
+            // again either: the pane may already hold the brief,
+            // so the operation goes on and closes over it.
+            agent::QueuedPrompt::Pending | agent::QueuedPrompt::Inspected => {
+                return Ok(false);
+            }
+            agent::QueuedPrompt::Absent => {}
+        }
+        let stamps = self.enqueue_stamps(&record);
+        let existed = queue_id_existed(&queue, Some(message_id));
+        let target = self.brief_queue_target(&record, &queue, previous)?;
+        // The brief is stamped as one, exactly as the first queueing
+        // stamped it: a rerun that queued it as ordinary work would
+        // leave one prompt with two kinds depending on which attempt
+        // happened to land it.
+        let queued = agent::queue_identified_managed(
+            &target,
+            &queue,
+            text,
+            None,
+            None,
+            Some(message_id),
+            &stamps,
+            SendKind::Brief,
+        );
+        // Whatever the enqueue answered, the document decides: a
+        // prompt that took the id between the judge and the enqueue
+        // answers there as a same-id resend, and it isn't the brief
+        // for having won that race. A finished stamp the old session
+        // left clears on that same word, never on the enqueue's, so
+        // a foreign prompt that won the id doesn't clear a stamp for
+        // work this replace never queued. The clearing writes
+        // nothing while a journal pins the record, which is the
+        // ordinary rerun shape.
+        let judged = agent::judge_queued_brief(&queue, message_id, text, inspected);
+        if matches!(
+            &judged,
+            Ok(agent::QueuedPrompt::Delivered | agent::QueuedPrompt::Pending)
+        ) {
+            self.clear_finished_for_work(&record, SendKind::Brief, existed, &queued);
+        }
+        match judged {
+            Ok(agent::QueuedPrompt::Delivered) => Ok(true),
+            Ok(agent::QueuedPrompt::Pending | agent::QueuedPrompt::Inspected) => Ok(false),
+            Ok(agent::QueuedPrompt::Absent) => Err(queued.err().unwrap_or_else(|| {
+                fail(format!(
+                    "the brief ({message_id}) left {}'s queue while the replace was \
+                     queueing it again, so the new task's first prompt isn't standing; \
+                     the journal remains for a rerun",
+                    record.name
+                ))
+            })),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The target a marker rerun queues an absent brief against
+    /// (#3437 review). `queue_first` queued it while the record
+    /// still named the old session, and the marker then cleared
+    /// that session, so the queue stays bound to the old target
+    /// until revive archives it whole. Rebinding to the pane would
+    /// reopen ordinary sends and drains into a pane whose harness
+    /// has already exited, and trusting `target.json` on its own
+    /// would let a foreign binding lend this lane a session. The
+    /// rerun instead finds one of a small set the binding check
+    /// accepts, which the enqueue then rechecks under its own
+    /// locks: the current target first, since a pane-bound or
+    /// unbound queue behaves as it always has, then the journal's
+    /// old record as it stands and with its session pair cleared.
+    /// Both old spellings belong here, because an asserted nested
+    /// session never pins routing and serialization drops the
+    /// nested row, so the decoded record alone would wrongly look
+    /// session-bound; a cross-harness replace needs the old
+    /// candidates too, since the expected agent changes with the
+    /// harness. A journal naming another generation lends nothing, and a
+    /// binding no candidate matches keeps the enqueue's own
+    /// detailed refusal.
+    fn brief_queue_target(
+        &self,
+        record: &AgentRecord,
+        queue: &Path,
+        previous: Option<&AgentRecord>,
+    ) -> Result<Target> {
+        let current = self.target(record)?;
+        let mut candidates = vec![current.clone()];
+        // The token alone identifies the generation (#3437
+        // review). The target started as a clone that kept name,
+        // pane and cwd, but a rename can complete once the harness
+        // has exited, and a pane re-pin or a cwd change moves the
+        // other two, while nothing rewrites the journal. Asking
+        // those fields to still match dropped both old candidates
+        // for a renamed lane whose brief was absent, and every
+        // rerun then met the queue-binding refusal with no other
+        // operation able to move the lane. A journal record naming
+        // another generation still lends nothing, which is the
+        // check that was doing the proving.
+        let old = previous
+            .filter(|previous| previous.token == record.token)
+            .and_then(|previous| previous.target().ok());
+        if let Some(old) = old {
+            candidates.push(old.clone());
+            candidates.push(Target {
+                session_agent: None,
+                session_value: None,
+                ..old
+            });
+        }
+        for candidate in candidates {
+            if agent::queue_binding_mismatch(queue, &candidate)?.is_none() {
+                return Ok(candidate);
+            }
+        }
+        Ok(current)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn queue_identified_core(
         &self,
@@ -22009,6 +22846,7 @@ its drain would also type, so it was not queued",
             urgent,
             runtime,
             true,
+            None,
         )
     }
 
@@ -22016,27 +22854,20 @@ its drain would also type, so it was not queued",
     /// to the composer (#3137): the returned draft stays for the exit's
     /// recorded discard, and an approval prompt refuses even when no
     /// running row is visible.
-    pub(crate) fn interrupt_turn_discarding(
+    fn interrupt_turn_discarding(
         &self,
         agent_name: &str,
         bound: Duration,
         deadline: Duration,
         runtime: &dyn agent::AgentRuntime,
+        judged: revive::JudgedStanding<'_>,
     ) -> Result<Value> {
-        let record = self.load(agent_name)?;
-        let screen = self.turn_screen(&record)?;
-        if let Some(line) = crate::agent_watch::approval_prompt_line(&screen, Some(&record.harness))
-        {
-            return Err(fail(format!(
-                "{agent_name:?} shows an approval prompt ({line}); Escape would answer it, so nothing was pressed"
-            )));
-        }
-        if agent::screen_blocks_typing(Some(&record.harness), &screen) {
-            return Err(fail(format!(
-                "{agent_name:?} shows a blocking question or picker ({}); Escape would answer it, so nothing was pressed",
-                agent::blocked_screen_detail(Some(&record.harness), &screen)
-            )));
-        }
+        // No screen is read out here (#3437 review). The approval
+        // check this call owes even with no running row runs inside
+        // the interrupt's own lock, after the judged generation is
+        // proved there, so neither the refusal nor the Escape can
+        // answer for a lane an operator started under the name
+        // while the replace built its target.
         self.interrupt_with_bound(
             agent_name,
             false,
@@ -22046,6 +22877,7 @@ its drain would also type, so it was not queued",
             None,
             runtime,
             false,
+            Some(judged),
         )
     }
 
@@ -22245,7 +23077,12 @@ its drain would also type, so it was not queued",
         // is ended, naming the rerun that finishes the handoff,
         // rather than leaving the lane relaunched untaught beside
         // the journal that still stands.
-        self.refuse_switch_journal(&record, "the recovery ladder's restart")?;
+        if let Some(reason) =
+            self.loser_aware_switch_refusal(&record, "the recovery ladder's restart")
+        {
+            return Err(fail(reason));
+        }
+        self.refuse_switch_journal(&record, "the recovery ladder's restart", false)?;
         // This restart writes no journal of its own, so it owns no
         // standing pin either: a revive, rename or ordinary restart
         // journal, or a departure beside it, likewise refuses before
@@ -22573,6 +23410,7 @@ its drain would also type, so it was not queued",
             None,
             &agent::SystemRuntime::default(),
             true,
+            None,
         )
     }
 
@@ -22596,6 +23434,7 @@ its drain would also type, so it was not queued",
         // caller to discard, rather than submitting the old task's input
         // (#3137 replace --force).
         submit_returned: bool,
+        judged: Option<revive::JudgedStanding<'_>>,
     ) -> Result<Value> {
         // `runtime` is the caller's clock (a fake in tests): every wait and
         // deadline below reads it, never the wall clock directly (#2683 d6).
@@ -22608,6 +23447,13 @@ its drain would also type, so it was not queued",
         } else {
             self.lock(agent_name)?
         };
+        // A judged generation first (#3437 review): the pending
+        // policy's lock dropped before this call (and a refuse or
+        // finish-first policy never took one), so without the proof
+        // here a forced replace paused in its target build pressed
+        // Escape on a winner's running turn and only refused at its
+        // planned journal, with the turn already gone.
+        self.prove_optional_judged_standing(agent_name, judged)?;
         let record = self.load(agent_name)?;
         record.input_allowed()?;
         if record.is_cloud() {
@@ -22625,6 +23471,25 @@ its drain would also type, so it was not queued",
             .clone()
             .ok_or_else(|| fail(format!("agent {agent_name:?} has no confirmed pane")))?;
         let first = self.turn_screen(&record)?;
+        if judged.is_some() {
+            // The discarding interrupt's own terms (#3137): an
+            // approval prompt or a blocking question refuses even
+            // when no running row is visible, rather than answering
+            // as the bounded path's plain "nothing pressed" below.
+            if let Some(line) =
+                crate::agent_watch::approval_prompt_line(&first, Some(&record.harness))
+            {
+                return Err(fail(format!(
+                    "{agent_name:?} shows an approval prompt ({line}); Escape would answer it, so nothing was pressed"
+                )));
+            }
+            if agent::screen_blocks_typing(Some(&record.harness), &first) {
+                return Err(fail(format!(
+                    "{agent_name:?} shows a blocking question or picker ({}); Escape would answer it, so nothing was pressed",
+                    agent::blocked_screen_detail(Some(&record.harness), &first)
+                )));
+            }
+        }
         let before = crate::turn_state::read_screen(&first);
         if before.queued == 0 && require_held {
             return Ok(json!({
@@ -22984,6 +23849,7 @@ its drain would also type, so it was not queued",
             None,
             true,
             None,
+            None,
         );
         let result = match first {
             Ok(result) => result,
@@ -23093,6 +23959,7 @@ its drain would also type, so it was not queued",
             None,
             runtime,
             true,
+            None,
         ) {
             Ok(mut urgent) => {
                 urgent["waited_seconds"] = json!(elapsed().as_secs());
@@ -25244,9 +26111,45 @@ its drain would also type, so it was not queued",
 
     /// Drain only prompts known not to have been injected.
     pub fn drain(&self, agent_name: &str, options: DrainOptions) -> Result<QueueResult> {
+        self.drain_bound(agent_name, options, None, revive::FRESH_REPLACED)
+    }
+
+    /// [`Self::drain`] bound to the generation an operation
+    /// published (#3437 review), on the terms the handoff notice
+    /// already had. The drain holds no lock between its probes and
+    /// can wait a minute for its pane, which is room enough for
+    /// that generation to stop answering to the name — an operator
+    /// stopping a bare revive's lane and starting a fresh one
+    /// there, or a concurrent operation finishing first and the
+    /// name moving on behind it. Proving the generation inside
+    /// every probe's hold, before the load, keeps a later probe
+    /// from typing a carried brief into the fresh lane or draining
+    /// its queue. An operator's or a watcher's drain stays unbound
+    /// above, since whoever stands is exactly who it means.
+    fn drain_judged(
+        &self,
+        agent_name: &str,
+        options: DrainOptions,
+        judged: revive::JudgedStanding<'_>,
+        replaced: &str,
+    ) -> Result<QueueResult> {
+        self.drain_bound(agent_name, options, Some(judged), replaced)
+    }
+
+    fn drain_bound(
+        &self,
+        agent_name: &str,
+        options: DrainOptions,
+        judged: Option<revive::JudgedStanding<'_>>,
+        replaced: &str,
+    ) -> Result<QueueResult> {
         // A cloud agent has no queue to drain: its prompts were journaled
-        // into its session at submission.
-        if self.is_cloud(agent_name).unwrap_or(false) {
+        // into its session at submission. A judged drain doesn't take
+        // this shortcut, since it answers by name before any lock: a
+        // cloud lane that took the name would read as a clean drain
+        // of the pane generation the caller published. Its first
+        // probe proves that generation instead.
+        if judged.is_none() && self.is_cloud(agent_name).unwrap_or(false) {
             return Ok(agent::QueueResult {
                 message_id: String::new(),
                 delivered: Vec::new(),
@@ -25292,9 +26195,17 @@ its drain would also type, so it was not queued",
                     .map(|limit| limit.saturating_sub(typed).max(1)),
                 ..options.clone()
             };
-            let queue = self.queue(agent_name)?;
-            let result = {
+            let (queue, result) = {
                 let (lock, mut probe) = self.delivery_lock(agent_name, probe, None, true)?;
+                // The wait before this probe held no lock, which is
+                // the whole window a stop and a fresh start fit in
+                // (#3437 review): a judged drain proves its
+                // generation again in every probe's hold, before
+                // the load can hand it whoever stands now. The
+                // queue resolves in the same hold, from the record
+                // that load returned, so no path read before the
+                // lock can outlive the generation it named.
+                self.prove_optional_judged_standing_saying(agent_name, judged, replaced)?;
                 let record = self.load(agent_name)?;
                 probe_loop.note_attempt(&record);
                 probe.pacing_recipient = Some(record.name.clone());
@@ -25302,7 +26213,8 @@ its drain would also type, so it was not queued",
                     return self.wake_headless_record(lock, &record);
                 }
                 record.input_allowed()?;
-                agent::drain_managed(
+                let queue = self.queue(&record.name)?;
+                let result = agent::drain_managed(
                     &WorkspaceClient {
                         client: self.client,
                         record: &record,
@@ -25317,7 +26229,8 @@ its drain would also type, so it was not queued",
                     &self.target(&record)?,
                     &queue,
                     probe,
-                )?
+                )?;
+                (queue, result)
             };
             let mut merged = match total.take() {
                 None => result,
@@ -25380,6 +26293,10 @@ its drain would also type, so it was not queued",
                 return Ok(merged);
             }
             total = Some(merged);
+            // No lock stands here, and the gate above already
+            // slept, so a test can land a fresh lane in the
+            // window the next probe has to refuse.
+            revive::checkpoint("drain-between-probes")?;
         }
     }
 
@@ -27967,6 +28884,7 @@ its drain would also type, so it was not queued",
         record: &AgentRecord,
         options: &StopOptions,
         recovery: &mut RecoveryAction,
+        dead_revive: bool,
     ) -> Result<bool> {
         if options.retire_dead_adoption || options.retire_dead_native {
             let pinned = self.pinned_agent_directory(agent_name)?;
@@ -27979,7 +28897,16 @@ its drain would also type, so it was not queued",
             // Publication refuses a pending rename or move too; the
             // move was judged before the slot plan, and the rename is
             // cheap to ask about here rather than after a designation.
-            self.refuse_pending_rename(&[&record.name])?;
+            // A dead revive candidate the preflight judged stands
+            // until the stop abandons it (#3437 review), so only the
+            // rename half asks here in that shape; the stop's own
+            // publication still refuses either journal, after its
+            // abandonment.
+            if dead_revive {
+                self.refuse_pending_rename_only(&[&record.name], None)?;
+            } else {
+                self.refuse_pending_rename(&[&record.name])?;
+            }
             return Ok(true);
         }
         if options.recover_legacy_adoption {
@@ -28858,10 +29785,20 @@ its drain would also type, so it was not queued",
         record: &AgentRecord,
         options: &StopOptions,
     ) -> Result<()> {
+        Self::check_stop_token_value(agent_name, &record.token, options)
+    }
+
+    /// The same assertion for a generation a journal proves, before
+    /// any record can be loaded (#3437 review).
+    pub(super) fn check_stop_token_value(
+        agent_name: &str,
+        token: &str,
+        options: &StopOptions,
+    ) -> Result<()> {
         if options
             .expected_token
             .as_deref()
-            .is_some_and(|expected| !token_matches(expected, &record.token))
+            .is_some_and(|expected| !token_matches(expected, token))
         {
             return Err(fail(format!(
                 "agent {agent_name:?} was replaced before this operation"
@@ -29001,12 +29938,17 @@ its drain would also type, so it was not queued",
     /// with the final proof inside publication itself. Lock files and
     /// queue lock files may still be new, and the one decisive cleanup
     /// is abandoning a provably dead launching candidate, which the
-    /// route always did and still does. Departure preparation is the
-    /// bounded exception on the other side: it rejudges the token and
-    /// the journals under its narrow locks, not death, digest, or
-    /// slot, so a race in the gap can move a span before the route
-    /// refuses, with the marker removed and the moved reports named.
-    /// A mistyped digest costs nobody their span; races remain.
+    /// route always did and still does: the preflight and the
+    /// preparation only judge that candidate, each in its own lock
+    /// hold, so a guard that refuses or a handover that fails first
+    /// leaves the journal and its carry exactly where they stood
+    /// (#3437 review). Departure preparation is the bounded
+    /// exception on the other side: it rejudges the token, the
+    /// journals, and that candidate under its narrow locks, not the
+    /// lane's own death, digest, or slot, so a race in the gap can
+    /// move a span before the route refuses, with the marker removed
+    /// and the moved reports named. A mistyped digest costs nobody
+    /// their span; races remain.
     ///
     /// Every route then keeps its own locks, guards and bytes exactly
     /// as they stand. The only additions are the internal token and
@@ -29039,9 +29981,14 @@ its drain would also type, so it was not queued",
             None => agent_name.to_owned(),
         };
         let judged = self.stop_preflight_prepare(&effective, options, recovery)?;
+        // The stop's own preparation, whose transaction judges the
+        // dead candidate again under its narrow locks and exempts
+        // exactly that revive journal. Passing the preflight's
+        // verdict in by name would exempt whatever journal answers
+        // to the name by then, and the lock dropped in between.
         let prepared = PreparedDeparture::new(
             &effective,
-            self.prepare_departure(&effective, &judged, unix_seconds(), None, None)?,
+            self.prepare_departure_for_stop(&effective, &judged, unix_seconds(), options)?,
         )?;
         let mut outcome = StopRouteOutcome::default();
         let result =
@@ -29194,19 +30141,35 @@ its drain would also type, so it was not queued",
         outcome: &mut StopRouteOutcome,
     ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
-        self.abandon_dead_revive_for_stop(agent_name)?;
-        let mut record = self.load_with_stop_advice(agent_name, Some(&mut *recovery))?;
+        let agent_name = self.canonicalise(agent_name)?;
+        let agent_name = agent_name.as_str();
+        // The candidate judged a third time, in this route's own
+        // hold, and moved only once every fence beside it has
+        // passed (#3437 review). Abandoning it first would strand
+        // its carry for a retirement a cancelled marker, a replaced
+        // generation, or a restart journal an older build left in
+        // the gap still refuses. A live or unproven candidate keeps
+        // the ordinary load's incomplete refusal, recovery included.
+        let dead_revive = self.dead_revive_for_stop(agent_name, options)?.is_some();
+        let mut record = if dead_revive {
+            self.load_allowing_pending_revive_with_stop_advice(agent_name, Some(&mut *recovery))?
+        } else {
+            self.load_with_stop_advice(agent_name, Some(&mut *recovery))?
+        };
         // Bound to the prepared generation and this attempt's nonce,
         // after the lifecycle lock and the load and before any route
         // judges anything else. The options stay the operator's own.
-        self.check_prepared_departure(
-            &record,
-            prepared,
-            &format!(
-                "Rerun `{}` if the lane should still stop",
-                self.agentctl_command(&["stop", agent_name])
-            ),
-        )?;
+        let check_prepared = |record: &AgentRecord| {
+            self.check_prepared_departure(
+                record,
+                prepared,
+                &format!(
+                    "Rerun `{}` if the lane should still stop",
+                    self.agentctl_command(&["stop", agent_name])
+                ),
+            )
+        };
+        check_prepared(&record)?;
         // Preparation judged the subject's journals under its own
         // lock set, so a journal in the preflight gap costs nobody
         // their span. This recheck covers the gap after it, where a
@@ -29218,7 +30181,17 @@ its drain would also type, so it was not queued",
         // worth refusing; handing the subject's lifecycle lock from
         // preparation to this route would close the window whole,
         // and that surgery on the narrow set is priced separately.
-        self.refuse_journal_pin("stop", &record.name)?;
+        // The recheck exempts exactly the candidate judged dead
+        // above, and the whole fence runs again once that candidate
+        // is gone, so nothing the abandonment itself left standing
+        // rides through on its word.
+        self.refuse_stop_journal_pin(&record.name, dead_revive)?;
+        if dead_revive {
+            self.abandon_dead_revive_for_stop(agent_name, options)?;
+            record = self.load_with_stop_advice(agent_name, Some(&mut *recovery))?;
+            check_prepared(&record)?;
+            self.refuse_stop_journal_pin(&record.name, false)?;
+        }
         Self::stop_option_guards(&record, options)?;
         if record.adapter == turn_runner::ADAPTER {
             return self.retire_turn_runner(record, options, recovery, outcome);
@@ -29813,6 +30786,40 @@ pub(crate) mod tests {
     use std::sync::{Arc, Barrier};
 
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    /// A durable unrestored-custody carry for one generation, written
+    /// through the production writer (#3437). The launch-spec tests
+    /// build the custody and settle it for real; consumers that only
+    /// have to carry the finished set onward start from here.
+    pub(crate) fn unrestored_carry(
+        registry: &Path,
+        name: &str,
+        token: &str,
+        ids: &[&str],
+    ) -> PathBuf {
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        super::revive::record_orphan_custody_carry(registry, name, token, &ids).unwrap();
+        registry
+            .join(".restarts/custody")
+            .join(format!("{token}.unrestored.json"))
+    }
+
+    /// Rewrite a record's `agent.json` directly, past every journal
+    /// pin (#3437 loser retirement). Only a fixture building a crash
+    /// state no production writer could reach may use this: a marker
+    /// cleared beside the journal it named, a third generation beside
+    /// a pending revive, a stopped record beside standing custody.
+    /// A test that means an ordinary write stays with the guarded
+    /// `save`, whose refusal is often the point.
+    pub(super) fn rewrite_record_raw(fixture: &Fixture, record: &AgentRecord) {
+        let manager = fixture.manager();
+        agent::atomic_json(
+            &manager.directory(&record.name).unwrap().join("agent.json"),
+            &record.document().unwrap(),
+        )
+        .unwrap();
+    }
+
     #[derive(Default)]
     struct CancelLifecycleWait {
         cancelled: AtomicBool,
@@ -29982,6 +30989,7 @@ pub(crate) mod tests {
                     muse_editor: Mutex::new(None),
                     on_paste: Mutex::new(None),
                     on_read: Mutex::new(None),
+                    on_panes: Mutex::new(None),
                     herdr_names: Mutex::new(BTreeMap::new()),
                     expect_supported: AtomicBool::new(false),
                     scrollback: Mutex::new(BTreeMap::new()),
@@ -30519,8 +31527,8 @@ pub(crate) mod tests {
         pub(crate) fail_pane_info_once: Arc<AtomicBool>,
         add_sibling_on_read: AtomicBool,
         require_start_lock: AtomicBool,
-        started: AtomicBool,
-        fresh_presentations: AtomicBool,
+        pub(crate) started: AtomicBool,
+        pub(crate) fresh_presentations: AtomicBool,
         pub(crate) dead_panes: Mutex<BTreeSet<String>>,
         stale_reported_panes: Mutex<BTreeSet<String>>,
         /// Panes reporting only a session identity, with no agent kind.
@@ -30645,6 +31653,9 @@ pub(crate) mod tests {
         /// Called on every pane read, when set: a test moves queue files at
         /// the exact read its scenario needs (#2683 delta review 3).
         pub(crate) on_read: Mutex<Option<Box<dyn Fn() + Send>>>,
+        /// Called on every pane census, when set: a test swaps a
+        /// file between a strict load and the re-read after it.
+        pub(crate) on_panes: Mutex<Option<Box<dyn Fn() + Send>>>,
         /// Herdr agent names mapped to their panes.
         herdr_names: Mutex<BTreeMap<String, String>>,
         /// Whether the server advertises `input-expect`.
@@ -31040,6 +32051,9 @@ pub(crate) mod tests {
         }
 
         fn panes(&self) -> AdapterResult<Vec<Pane>> {
+            if let Some(hook) = self.on_panes.lock().unwrap().as_ref() {
+                hook();
+            }
             let call = self.panes_calls.fetch_add(1, Ordering::Relaxed) + 1;
             let fail_from = self.panes_fail_on_call.load(Ordering::Relaxed);
             if fail_from > 0 && call >= fail_from {
@@ -37605,6 +38619,104 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
                 }));
             }
         }
+    }
+
+    #[test]
+    fn a_pinned_journal_race_names_an_unshaped_token_by_its_marker() {
+        // #3437 review: the pinned writer quoted the artifact name
+        // whole, and a journal under .revives or .restarts is named
+        // for its generation. Loaders accept `abc-def`, which no
+        // shape scan recognizes, and these failures reach restore
+        // rows and driver receipts rather than only stderr. Both
+        // race phases ran through the same hooks the snapshot test
+        // above uses, so the errors are the writer's own.
+        for directory in [".revives", ".restarts"] {
+            for phase in ["before-rename", "after-rename"] {
+                let fixture = Fixture::new();
+                let active = fixture.root.join("registry").join(directory);
+                agent::create_private_directory(
+                    &fixture.root.join("registry"),
+                    "test registry",
+                    false,
+                    false,
+                )
+                .unwrap();
+                agent::create_private_directory(&active, "test journals", false, false).unwrap();
+                let pinned = super::revive::pin_directory(&active, "mu-worker").unwrap();
+                let held = active.join(format!(".held-{phase}"));
+                let content = b"{\"new\":true}\n";
+                let result = atomic_replace_bytes_with(
+                    &pinned,
+                    "abc-def.json",
+                    content,
+                    (
+                        |_pinned, temporary| {
+                            if phase == "before-rename" {
+                                fs::rename(active.join(temporary), &held).unwrap();
+                                fs::write(active.join(temporary), vec![b'x'; content.len()])
+                                    .unwrap();
+                                fs::set_permissions(
+                                    active.join(temporary),
+                                    fs::Permissions::from_mode(0o600),
+                                )
+                                .unwrap();
+                            }
+                            Ok(())
+                        },
+                        |_pinned, name, temporary| {
+                            if phase == "after-rename" {
+                                fs::rename(active.join(name), &held).unwrap();
+                                fs::write(active.join(name), b"replacement").unwrap();
+                                fs::set_permissions(
+                                    active.join(name),
+                                    fs::Permissions::from_mode(0o600),
+                                )
+                                .unwrap();
+                                fs::write(active.join(temporary), b"new-temp-owner").unwrap();
+                                fs::set_permissions(
+                                    active.join(temporary),
+                                    fs::Permissions::from_mode(0o600),
+                                )
+                                .unwrap();
+                            }
+                            Ok(())
+                        },
+                    ),
+                );
+                let error = result.unwrap_err().to_string();
+                let expected = if phase == "before-rename" {
+                    "staging generation changed"
+                } else {
+                    "was not the staged generation"
+                };
+                assert!(
+                    error.contains(expected),
+                    "{directory}/{phase}: the race wasn't the failure: {error}"
+                );
+                assert!(
+                    error.contains(&format!("{}.json", token_marker("abc-def"))),
+                    "{directory}/{phase}: the error didn't name the journal by its marker: {error}"
+                );
+                assert!(
+                    !error.contains("abc-def"),
+                    "{directory}/{phase}: the error printed an unshaped token: {error}"
+                );
+                assert_eq!(fs::read(&held).unwrap(), content);
+            }
+        }
+        // An ordinary artifact keeps its readable name, since only
+        // a journal directory makes the name a generation.
+        let fixture = Fixture::new();
+        fixture.make_legacy_dead();
+        let pinned = fixture.manager().pinned_agent_directory("foreign").unwrap();
+        let error =
+            atomic_replace_bytes(&pinned, "output.json", &vec![b'x'; MAX_SNAPSHOT_BYTES + 1])
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("refusing output.json larger than"),
+            "{error}"
+        );
     }
 
     #[test]

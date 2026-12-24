@@ -1451,7 +1451,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // that walks past one if a record ever carries both. The
         // abort above stays an escape, as it does for a refused
         // sender.
-        self.refuse_switch_journal(&record, "a turnover")?;
+        if let Some(reason) = self.loser_aware_switch_refusal(&record, "a turnover") {
+            return Err(fail(reason));
+        }
+        self.refuse_switch_journal(&record, "a turnover", false)?;
         // #2590: every phase that still enqueues (the handoff request, the
         // handoff itself, or a `starting` prompt that went missing) stops
         // here on a refused sender, before a journal, a stopped wrapper or

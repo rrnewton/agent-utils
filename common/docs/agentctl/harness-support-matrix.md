@@ -1840,8 +1840,29 @@ it only reports records without a profile (owner rule 257).
   success removes only copies of the operation it finished, duplicates
   first, then the marker, then its own journal, and a copy that won't go
   leaves the reachable handoff standing. A malformed journal fails
-  closed by name in both editions. None of this turns on the harness, so no cell
-  here diverges. A target profile
+  closed by name in both editions. Queue custody belongs to this row
+  too (#3437 replace-custody): custody no journal claims goes back
+  before a fresh switch or replace judges anything else, what a settle
+  couldn't put back rides a durable carry (a switch journal records
+  its own set) to the restart, revive, batch report or team receipt
+  that finally names it in `orphan_custody_unrestored`, and journals
+  follow token lineage plus a standing marker rather than the name
+  recorded inside them, so a rename can't hide a lane's own journal
+  and a stale same-name journal stays unattributed. A Rust owner route
+  also retires a strictly proved superseded copy into
+  `.restarts/custody/retired/` before it fences strangers, reporting
+  it in `retired_switch_journals` and only planning the move on a dry
+  run, while a marker-matched copy never retires and a proved handoff
+  pair passes a switch or replace claim and `resume`. The Python
+  edition makes that pair judgement itself, strictly at exactly one
+  handoff, but it retires nothing and names no custody ids for a copy
+  it can't attribute: its fence fails closed, mutates nothing, and
+  names the Rust rerun of the lane the journal itself names. None of
+  this turns on the harness, so no pane cell here diverges; the
+  divergence is between editions, and the Python section records it.
+  Two residuals stay named rather than routed around: a third
+  generation beside a journal still needs an operator, and a journal
+  whose token aged out once its marker is gone can't be attributed. A target profile
   naming environment variables refuses, because a same-pane launch can't
   inject them, and Claude Code targets need workspace trust proved before
   the old harness exits. Capture retries after the handoff, since Codex
@@ -1858,7 +1879,15 @@ it only reports records without a profile (owner rule 257).
   plan, `revive --all` and restart still refuse a standing journal by name,
   pointing at the Rust rerun and its escape. A headless record shouldn't
   carry such a journal, and its revive, plan and turnover refuse one if it
-  ever does, turnover's `--abort` staying an escape.
+  ever does, turnover's `--abort` staying an escape. Custody reaches a
+  headless lane only as damage to refuse: a dead wrapper blocks on a
+  damaged carry in its preflight, so restore leaves it down rather
+  than launching past damage its plan called blocked, a wrapper takes
+  no carry, and an alive lane's skip isn't a strict custody judgement,
+  though a row reporting standing custody still names its best-effort
+  reading. A headless lane never renames back out of its archive for an
+  owed pane journal either; an archived interactive lane whose only
+  fence refusal is that journal does, in every harness.
 
 ### Replace with a new task (#3137 agentctl-replace-new-task)
 
@@ -1885,9 +1914,28 @@ it only reports records without a profile (owner rule 257).
   needed a separate teaching in front of it, either filing alone kept the
   journal owed, and once the lane died nothing in either edition brought it
   back. The rerun revives a dead lane under ordinary revive rules now, so
-  it's reachable, and one inspection closes the pair.
+  it's reachable, and one inspection closes the pair. A refused
+  replace doesn't keep the prompts `--cancel-pending` cancelled for it
+  (#3437 replace-custody), in any of the four: the cancellation still
+  runs before the exit, since it fences drains during the idle wait,
+  but replace first writes each prompt's exact queue files to durable
+  custody beside its journal, arrivals during the wait included, so a
+  refusal before the `exiting` journal commits puts every file back
+  byte for byte and a rerun after a kill restores the first run's set
+  too. Later decisions keep their authority — a typed, withdrawn,
+  superseded, expired or separately cancelled prompt isn't resurrected,
+  and it gets named beside the refusal — while a replace that goes
+  through keeps its cancellation exactly as before. Queue debt makes a
+  kill during the archived-queue carry or drain rerunnable, and a
+  candidate stopped at launching or ready that can't be proved either
+  way exits through `--abandon-candidate` on the replace itself, since
+  the standing journal fences a bare revive. Which prompts stand in a
+  queue doesn't turn on the harness, so this moves no cell apart; the
+  refusals that restore them still differ where a harness draws no
+  composer or panel this read knows, as above.
 - **Unknown TUI, headless, cloud, tmux, relay and adopted foreign panes**:
-  none, refused by name; headless work that should continue under a handoff
+  none, refused by name, so none of them can cancel a prompt into
+  custody of its own; headless work that should continue under a handoff
   is `turnover`, except on Codex, where turnover itself refuses by name
   (its journal names a session the caller chose, and Codex mints its
   own thread).
@@ -3735,7 +3783,21 @@ differential lockstep for the interactive core, but it is not identical:
   profile, token, inspected escape or handoff note. It refuses
   `--orientation-inspected` itself either way.
   It has no recovery ladder and no candidate abandonment, a duplicate
-  journal keeps fencing it, and its explicit promote refuses while
+  journal keeps fencing it, and it retires no superseded switch or
+  replace copy either (#3437 replace-custody), by decision rather than
+  by omission: strict attribution needs the token-lineage scope
+  judgement retirement does, since attributing a copy by name alone is
+  what the Rust scope refuses for third records and strangers, so this
+  edition names no custody ids for one and its fence fails closed and
+  mutates nothing, leaving the journal where a Rust owner route will
+  report its prompts. Its restart-journal refusals say conditionally
+  that a Rust revive, restart or switch rerun of the lane the journal
+  names retires such a copy and reports it, which matters where the
+  refused name stands only as a replace's `new_name`. The handoff pair
+  is the one judgement it does make, because two documents in hand need
+  no lineage, strictly at exactly one handoff: it deletes nothing, so a
+  second handoff fences here until a Rust rerun finishes it. Its
+  explicit promote refuses while
   naming the owed handoff and the Rust rerun. Carrying isn't draining,
   though: once a queue holds `inbox.v2/` work this edition won't drain it
   at all, the `inbox/` teaching included, and everything stays pending for

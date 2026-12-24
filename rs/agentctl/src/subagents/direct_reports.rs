@@ -61,7 +61,8 @@
 use super::control::{
     cleaned_purpose, control_nodes_at, current_grant, designated_record_from, effective_tree,
     resolve, start_edge_warning, ControlNode, Designation, Edge, EffectiveTree, RecordPin,
-    CREATED_BY, DESIGNATION_FILE, MANAGED_BY, PROOF_ANCESTRY, PROOF_ASSIGNED,
+    CONDITIONAL_RETIREMENT_REMEDY, CREATED_BY, DESIGNATION_FILE, MANAGED_BY, PROOF_ANCESTRY,
+    PROOF_ASSIGNED,
 };
 use super::coordination::{
     unowned_marker, Departures, EdgesOff, ManagerRole, NodeChange, Simulation, TreeContext,
@@ -838,9 +839,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ));
         }
         if !journalled.is_empty() {
+            // The conditional remedy every journal refusal
+            // carries, worded for a list: a superseded copy has
+            // no completion, so that sentence alone would
+            // leave the operator waiting for an event that won't
+            // come, and guidance never asks the loser judgement
+            // that could say which of these journals is one.
             first_steps.push(format!(
                 "{} {} a pending revive, rename, or restart journal and can't move or \
-                 park until completion rejudges the carried record",
+                 park until completion rejudges the carried record; for each such \
+                 journal, {CONDITIONAL_RETIREMENT_REMEDY}",
                 journalled.join(", "),
                 if journalled.len() == 1 {
                     "carries"
@@ -2188,15 +2196,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// the designation moves, naming who moved and who did not, so
     /// repeating the same command still knows the old generation and
     /// finishes the rest. A report a journal or a departure pins
-    /// keeps its exact bytes and a named warning instead of an edge:
-    /// turnover's stop already skipped a crash-ready revive journal,
-    /// and the replacement's set mustn't be the route that changes
-    /// the digest completion is about to check. The new coordinator
-    /// itself refuses whole when it's pinned.
+    /// stays as it stands and gets a named warning instead of an
+    /// edge: turnover's stop already skipped a crash-ready revive
+    /// journal, and the replacement's set mustn't be the route that
+    /// changes the bytes that journal pins by digest, or takes a
+    /// record from another standing operation or a stop. The new
+    /// coordinator itself refuses whole when it's pinned.
     pub(super) fn rewire_coordinator_reports(
         &self,
         previous: Option<&Designation>,
         record: &AgentRecord,
+        mut prove_target: impl FnMut() -> Result<()>,
     ) -> Result<Option<ReportRewire>> {
         let Some(previous) = previous.filter(|previous| !record.answers_to(&previous.token)) else {
             return Ok(None);
@@ -2205,6 +2215,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let target = record.name.clone();
         let rewire =
             self.rewire_reports(&target, &record.token, "coordinator set", |snapshot| {
+                prove_target()?;
                 let tokens = self.coordinator_generation_tokens(snapshot, &previous);
                 let old: BTreeSet<&str> = snapshot
                     .records
@@ -2457,16 +2468,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             );
             let (moved, skipped, pin_warnings) = match target_pin {
                 Some(pin) => {
-                    let why = match pin {
-                        RecordPin::Journal => {
-                            "carries a pending revive, rename, or restart journal"
-                        }
-                        RecordPin::Departure => "is departing",
+                    // Only the journal half earns the conditional
+                    // remedy, since a departure really does settle.
+                    // A superseded copy on the coordinator has no
+                    // route that settles, and this dry repair is
+                    // exactly where an operator looks first, so
+                    // the warning can't stop at telling them to
+                    // wait for it.
+                    let (why, next) = match pin {
+                        RecordPin::Journal => (
+                            "carries a pending revive, rename, or restart journal",
+                            format!(
+                                "finish that journal's route first; \
+                                 {CONDITIONAL_RETIREMENT_REMEDY}; then audit again"
+                            ),
+                        ),
+                        RecordPin::Departure => (
+                            "is departing",
+                            "let that route settle, then audit again".to_owned(),
+                        ),
                     };
                     let mut warnings = vec![format!(
                         "direct reports: the designated coordinator {target:?} {why}, so \
-                         --apply would refuse whole and nothing here would move; let that \
-                         route settle, then audit again"
+                         --apply would refuse whole and nothing here would move; {next}"
                     )];
                     warnings.extend(planned.warnings);
                     (Vec::new(), stranded.clone(), warnings)

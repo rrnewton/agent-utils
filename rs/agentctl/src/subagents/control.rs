@@ -118,13 +118,30 @@ const FORMER_TOKENS_MAX: usize = 32;
 pub(crate) const PROOF_ANCESTRY: &str = "harness-ancestry";
 /// The edge was named explicitly with `agentctl manage NAME --by MANAGER`.
 pub(crate) const PROOF_ASSIGNED: &str = "assigned";
-/// Why one record's exact bytes belong to another route right now.
+/// The remedy a journal refusal owes a copy no rerun can finish
+/// (#3437 loser retirement). The routes that never ask the loser
+/// judgement — tree writers, org decisions, stale-registration
+/// retirement — can still name it conditionally, since the
+/// sentence doesn't claim this journal is such a copy; without
+/// it they'd tell the operator to finish the one operation that
+/// can't clear the file. One constant, so the pins, the stranger
+/// fence and those routes can't drift apart.
+pub(super) const CONDITIONAL_RETIREMENT_REMEDY: &str =
+    "if it's a superseded switch or replace copy no operation can finish, a Rust revive, \
+     restart, or switch rerun of its own lane retires it into `.restarts/custody/retired/` \
+     and reports it";
+
+/// Why one record belongs to another route right now.
 ///
-/// A pending revive, rename, or restart journal pins the record by
-/// digest, so a rewrite makes completion refuse bytes it can no
-/// longer prove. A departure marker likewise leaves the record to
-/// the stop route that prepared it. Tree transactions that sweep a
-/// span skip such a lane with a named warning, because the rest of
+/// Only a pending revive journal pins exact record bytes by
+/// digest, so a rewrite there makes completion refuse bytes it can
+/// no longer prove. A rename, restart, switch or replace journal
+/// carries no such digest, but it reserves the name and still owes
+/// its operation — the recorded move, or the target, queue policy,
+/// slot plan, departure and tail. A departure marker likewise
+/// leaves the record to the stop route that owns it. Tree
+/// transactions that sweep a span skip such a lane with a named
+/// warning, because the rest of
 /// the span can still move safely; a command whose named subject
 /// or target is pinned refuses whole instead, since doing only
 /// part of what the caller named would read as success.
@@ -154,13 +171,14 @@ impl RecordPin {
         match self {
             Self::Journal => format!(
                 "direct reports: {name:?} carries a pending revive, rename, or restart \
-                 journal, so it wasn't rewritten; the journal pins its record bytes, and \
-                 completion rejudges the carried edge when it resumes"
+                 journal, so it wasn't rewritten; the journal reserves the name and \
+                 still owes its operation, and completion rejudges the carried edge when \
+                 it resumes; {CONDITIONAL_RETIREMENT_REMEDY}"
             ),
             Self::Departure => format!(
                 "direct reports: {name:?} is departing, so it wasn't rewritten; a stop \
-                 route pinned its exact record bytes, and the lane can move once the \
-                 departure settles"
+                 route owns its record, and the lane can move once the departure \
+                 settles"
             ),
         }
     }
@@ -170,9 +188,8 @@ impl RecordPin {
         match self {
             Self::Journal => refused(format!(
                 "{what} refused: {name:?} carries a pending revive, rename, or restart \
-                 journal, which pins its exact record bytes; finish that journal first, \
-                 because rewriting the record would make completion refuse bytes it can \
-                 no longer prove; nothing was changed"
+                 journal, which reserves the name and still owes its operation; finish \
+                 that journal first; {CONDITIONAL_RETIREMENT_REMEDY}; nothing was changed"
             )),
             Self::Departure => refused(format!(
                 "{what} refused: {name:?} is departing, so its record is the one a stop \
@@ -1066,15 +1083,20 @@ pub(crate) fn pinned_classification(
     (false, "none")
 }
 
-/// The agent names `restore.json` lists as desired state, or none when it cannot be read.
-pub(crate) fn restore_agent_names(registry: &Path) -> BTreeSet<String> {
-    let Ok(text) = fs::read_to_string(registry.join("restore.json")) else {
-        return BTreeSet::new();
+/// The agent names `restore.json` lists as desired state, refusing
+/// a configuration this run couldn't judge (#3437 review). An
+/// absent file, or one without an `agents` list, names nobody; a
+/// pipe, a dangling link or invalid JSON refuses by name, because
+/// an effectful caller such as the gentle shutdown mustn't exit
+/// nobody and call that a shutdown.
+pub(crate) fn restore_agent_names_checked(registry: &Path) -> Result<BTreeSet<String>> {
+    let path = registry.join(crate::restore::CONFIG_FILE);
+    let Some(text) = crate::restore::read_config_text(&path)? else {
+        return Ok(BTreeSet::new());
     };
-    let Ok(document) = serde_json::from_str::<Value>(&text) else {
-        return BTreeSet::new();
-    };
-    document
+    let document: Value = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("invalid {}: {error}", path.display())))?;
+    Ok(document
         .get("agents")
         .and_then(Value::as_array)
         .map(|agents| {
@@ -1084,7 +1106,15 @@ pub(crate) fn restore_agent_names(registry: &Path) -> BTreeSet<String> {
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
+}
+
+/// The best-effort reading for classification — the tree's pinned
+/// source, `!who`, and the watch pass's re-pin list. Those passes
+/// shouldn't fail over a hint, so damage names nobody here; it
+/// just can't hang them any more (#3437 review).
+pub(crate) fn restore_agent_names(registry: &Path) -> BTreeSet<String> {
+    restore_agent_names_checked(registry).unwrap_or_default()
 }
 
 impl AgentRecord {
@@ -4537,6 +4567,36 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// [`Self::coordinator_set`], fixing the agent-teams declarations under `teams_state`.
     pub(crate) fn coordinator_set_in(&self, agent_name: &str, teams_state: &Path) -> Result<Value> {
+        self.coordinator_set_in_judging(agent_name, teams_state, None)
+    }
+
+    /// [`Self::coordinator_set_in`] for a handover, which has already
+    /// judged the target's custody itself (#3437 review): a dead
+    /// target's revive outcome names the set, and a live one's
+    /// standing reading does. The judged proof rides in so the set
+    /// can hold the designation to exactly that state, and so a
+    /// target a journal still pins meets the journal fence below
+    /// with its set named rather than the bare "revive is
+    /// incomplete" refusal. Judging a journal earns no exemption
+    /// from that fence: designation may clear a finished stamp and
+    /// the rewire may clear a manager edge, and either rewrite
+    /// breaks the digest completion checks, so a live target beside
+    /// a revive, rename, or restart journal refuses whole whoever
+    /// read its custody first.
+    fn coordinator_set_allowing_pending_revive(
+        &self,
+        agent_name: &str,
+        judged: &super::revive::CustodyStandingProof,
+    ) -> Result<Value> {
+        self.coordinator_set_in_judging(agent_name, &agent_teams_state_dir(), Some(judged))
+    }
+
+    fn coordinator_set_in_judging(
+        &self,
+        agent_name: &str,
+        teams_state: &Path,
+        judged: Option<&super::revive::CustodyStandingProof>,
+    ) -> Result<Value> {
         // Binding before designation, the one global order (#3135
         // review): binding, designation, sorted lifecycle locks, cap
         // leaf. The binding lock stands through the rewire and the
@@ -4555,7 +4615,58 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .as_deref()
             .zip(previous.as_ref())
             .and_then(|(name, designation)| self.designated_generation_process(name, designation));
-        let record = self.load(agent_name)?;
+        let record = self.load_allowing_pending_revive(agent_name)?;
+        // Exactness, not compatibility (#3437 review): the handover
+        // judged one record beside one journal pair and the custody
+        // files that pair reached, and a journal, a carry or a
+        // switch journal that arrived afterwards, or a winner who
+        // replaced the record, isn't the lane its custody reading
+        // named. Three tokens alone let the carry and the switch
+        // journal ride through unnamed, since neither moves a
+        // token. Holding the target lock throughout was never
+        // available — the revive takes it itself, and carrying it
+        // here would invert the documented lock order — so the
+        // state is proved again here, in the rewire's locked plan,
+        // and once more under the target's lock before the write.
+        // A plain set read no custody, so it proves only the record
+        // and journal it judged.
+        let prove =
+            |this: &Self, expected: &super::revive::StandingCustodySnapshot| -> Result<()> {
+                let moved = &this.custody_snapshot(&record.name)? != expected
+                    || match judged {
+                        Some(proof) => &this.custody_standing_proof(&record.name)? != proof,
+                        None => false,
+                    };
+                if moved {
+                    return Err(fail(format!(
+                        "coordinator target {:?} changed after it was judged, so nothing was \
+                     designated and no report moved; repeat the command",
+                        record.name
+                    )));
+                }
+                Ok(())
+            };
+        if let Some(judged) = judged {
+            prove(self, &judged.snapshot)?;
+        }
+        if judged.is_none() {
+            // A plain set still refuses the journal, but with the
+            // set it holds beside the reason (#3437 review): the
+            // ordinary load's refusal named no prompt at all, and
+            // `stop --handover-to` reaches the designation through
+            // here. The record's own name answers for an alias.
+            if let Some(error) = self.pending_journal_refusal(
+                &record.name,
+                |token| {
+                    format!(
+                        "revive of '{}' is incomplete; rerun `agentctl revive {} --expected-token {token}` to finish it before designating it",
+                        record.name, record.name
+                    )
+                },
+            )? {
+                return Err(error);
+            }
+        }
         // Never designate a target that never started (#747): a half-failed handover
         // would strand inter-team delivery on a launch_failed record. A running record
         // whose harness died stays designatable: the designation follows its revive.
@@ -4586,9 +4697,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // stamp and the rewire may clear its own manager edge, and
         // either rewrite breaks the digest completion checks.
         // Skipping those writes instead would designate a
-        // generation completion is about to replace.
-        if self.pending_journal_names()?.contains(&record.name) {
-            return Err(RecordPin::Journal.refusal("coordinator set", &record.name));
+        // generation completion is about to replace. Every kind
+        // counts, a revive journal a handover already judged and a
+        // former-token switch journal included, and a malformed
+        // journal fails closed through the same reader; custody
+        // only names what the refusal leaves standing, and a
+        // handover replaces that naming with its composed set.
+        let pinned = self
+            .pending_journal_names()
+            .map_err(|error| self.with_standing_custody(&record.name, error))?;
+        if pinned.contains(&record.name) {
+            return Err(self.with_standing_custody(
+                &record.name,
+                RecordPin::Journal.refusal("coordinator set", &record.name),
+            ));
         }
         // A first designation and a same-generation set have no
         // rewire to borrow locks from, so they lock the target and
@@ -4605,8 +4727,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // A departure or a journal can land during the lock
             // wait, and no rewire stands here to recheck the target
             // under its lock. This is that recheck.
-            let locked = self.load(&record.name)?;
-            self.refuse_pinned_record("coordinator set", &locked)?;
+            let locked = self
+                .load(&record.name)
+                .map_err(|error| self.with_standing_custody(&record.name, error))?;
+            self.refuse_pinned_record("coordinator set", &locked)
+                .map_err(|error| self.with_standing_custody(&record.name, error))?;
         }
         // #3129: the old generation's reports move before the
         // designation does, and the rewire locks stand through the
@@ -4621,7 +4746,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // report where the plan put it, so rewiring the old
         // coordinator's reports to the new root there would defeat
         // the command even if it could take the locks.
-        let rewire = self.rewire_coordinator_reports(previous.as_ref(), &record)?;
+        // One expectation for both doors (#3437 review): a plain set
+        // judged this record beside no journal, and a journal landing
+        // during its lock wait is the same moved lane a handover
+        // refuses. The proof rides in the rewire's plan, which runs
+        // again in the locked snapshot before the first edge writes,
+        // because proving it after the rewire moved every report and
+        // then claimed nothing was designated.
+        let expected = judged.map(|judged| judged.snapshot.clone()).unwrap_or(
+            super::revive::StandingCustodySnapshot {
+                record: Some(record.token.clone()),
+                journal: None,
+                operation: Default::default(),
+            },
+        );
+        let rewire =
+            self.rewire_coordinator_reports(previous.as_ref(), &record, || prove(self, &expected))?;
         let rewired = rewire
             .as_ref()
             .map_or_else(Vec::new, |rewire| rewire.rewired.clone());
@@ -4636,13 +4776,30 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .map_or_else(Vec::new, |rewire| rewire.warnings.clone());
         // Designation wins over a stamp: a finished or dead lane
         // may be designated, as one whose harness died already may,
-        // and the stamp clears under the locks that stand.
-        let mut record = self.load(&record.name)?;
+        // and the stamp clears under the locks that stand. The
+        // guarded save is its own last fence, since a pin an older
+        // build left during the rewire still refuses the rewrite.
+        let name = record.name.clone();
+        let mut record = self
+            .load(&name)
+            .map_err(|error| self.with_standing_custody(&name, error))?;
         let arrived_finished = record.finished();
         if arrived_finished.is_some() {
             record.set_finished(None);
-            self.save(&record)?;
+            self.save(&record)
+                .map_err(|error| self.with_standing_custody(&name, error))?;
         }
+        // The judged state once more, under whichever lock stands
+        // (#3437 review). The rewire holds the target's lifecycle
+        // lock when it runs, and a first or same-generation set
+        // already holds that lock itself above, so taking it here
+        // in either shape would wait on this call's own flock. The
+        // proof runs after the stamp clears rather than before it,
+        // because the stamp is a record write the custody files
+        // don't name — the token and every carry stay exactly as
+        // judged — while a carry or journal that arrived during
+        // the rewire still stops the designation write.
+        prove(self, &expected)?;
         self.write_designation_locked(&record)?;
         drop(rewire);
         drop(own_locks);
@@ -4909,6 +5066,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// A pane gets the refusals its stop makes before any side effect,
     /// the slot plan and a free archive included.
     ///
+    /// Abandoning a provably dead revive candidate stays with the
+    /// stop too (#3437 review): this judges that the candidate is
+    /// dead and reads the record beside its journal, but it moves
+    /// nothing, since a guard below or a handover that fails first
+    /// would otherwise leave the journal moved away for a
+    /// retirement that never happened.
+    ///
     /// What stays with the stop is what races it either way, or can't
     /// be answered without doing it. A live pane's census, ownership
     /// and identity proofs, its queued UI input and output snapshot,
@@ -4953,24 +5117,57 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         refuse_blocked_wrapper: bool,
     ) -> Result<String> {
         let _lock = self.lock(old_name)?;
-        self.abandon_dead_revive_for_stop(old_name)?;
+        let old_name = self.canonicalise(old_name)?;
+        let old_name = old_name.as_str();
+        // Whether the caller will render the recovery itself. The
+        // guards below want a sink either way, but a fabricated one
+        // nobody reads mustn't count as the caller's: the journal
+        // loads answer a bare "is incomplete" when a sink stands,
+        // because the stop CLI prints the rerun from it, so a
+        // handover preflight that invented a sink and dropped it
+        // lost the remedy altogether (#3437 review).
+        let caller_sink = recovery.is_some();
         let mut local = RecoveryAction::Doctor;
         let recovery: &mut RecoveryAction = match recovery {
             Some(recovery) => recovery,
             None => &mut local,
         };
-        let record = self.load_with_stop_advice(old_name, Some(recovery))?;
-        // The load fenced a live revive or rename journal, and a
-        // dead revive was abandoned above. A restart journal is
-        // the pin left: stopping here would archive the lane out
-        // from under an interrupted restart, switch, or replace
-        // without saying anything superseded it, so the stop
-        // refuses with that rerun named, as bare revive and plain
-        // restart fence behind a switch. A departure marker is
+        // A dead candidate is judged, never abandoned, here
+        // (#3437 review): every guard below can still refuse, and
+        // a handover can still fail before its stop, so the journal
+        // stands until the stop itself moves it. The record loads
+        // on the terms that judgement proved — the active record
+        // names the journal's old token in the directory the journal
+        // pinned — while a live or unproven candidate keeps the
+        // ordinary load's incomplete refusal. Both loads carry the
+        // caller's recovery sink when there is one, so a rename
+        // journal beside a dead candidate fills the same typed
+        // advice the ordinary stop load fills; without one, each
+        // refusal names its rerun, as the ordinary load does.
+        let dead_revive = self.dead_revive_for_stop(old_name, options)?.is_some();
+        let record = if dead_revive {
+            self.load_allowing_pending_revive_with_stop_advice(
+                old_name,
+                caller_sink.then_some(&mut *recovery),
+            )?
+        } else {
+            self.load_with_stop_advice(old_name, caller_sink.then_some(&mut *recovery))?
+        };
+        // The load fenced a live revive or rename journal, and the
+        // dead candidate above is the one journal this stop owns. A
+        // restart journal is the pin left: stopping here would
+        // archive the lane out from under an interrupted restart,
+        // switch, or replace without saying anything superseded
+        // it, so the stop refuses with that rerun and the standing
+        // custody named, as bare revive and plain restart fence
+        // behind a switch. Custody doesn't soften that answer for
+        // a same-harness `exited` journal or a former-token switch
+        // journal, since either one's completion still checks the
+        // bytes a stop would archive away. A departure marker is
         // deliberately not checked, since a repeat stop has to
         // converge its own marker. This runs in the preflight, so
         // no departure is prepared and nobody's span moves.
-        self.refuse_journal_pin("stop", &record.name)?;
+        self.refuse_stop_journal_pin(&record.name, dead_revive)?;
         Self::stop_option_guards(&record, options)?;
         if record.adapter == turn_runner::ADAPTER {
             self.turn_runner_stop_guards(&record, options, recovery)?;
@@ -5007,7 +5204,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         self.slot_stop_plan(old_name, &record, options.keep_slot)?;
-        if self.dead_record_stop_preflight(old_name, &record, options, recovery)? {
+        if self.dead_record_stop_preflight(old_name, &record, options, recovery, dead_revive)? {
             return Ok(record.token);
         }
         if options.expected_record_sha256.is_some() {
@@ -5027,53 +5224,367 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if old_name == new_name {
             return Err(fail("handover needs two different agent names"));
         }
-        let record = self.load(new_name)?;
+        // Not `load` (#3437 review): a pending pane journal beside
+        // the target is this handover's to judge, through the revive
+        // below when the target is dead and through the standing
+        // reading when it's alive, and either way its custody set
+        // and damage have to reach the answer. The ordinary load
+        // refused the journal by name alone, so neither shape ever
+        // reached that code.
+        let record = self.load_allowing_pending_revive(new_name)?;
+        // The record's own name from here, so an alias reaches the
+        // revive, the standing reading and the designation under the
+        // name their journals and directories actually use.
+        let new_name = record.name.clone();
+        let new_name = new_name.as_str();
+        // The old lane under its current name too, and the same-lane
+        // check again on those names (#3437 review). The raw check
+        // above is the cheap first answer, but a kept old name slips
+        // past it in either order: this load canonicalised the
+        // target, and the lock and load below would have resolved
+        // the old alias themselves, so the old lane could be
+        // designated as its own successor and then stopped. The
+        // stop guard already compares canonical names for exactly
+        // this reason. Resolving here rather than for the comparison
+        // alone keeps the alias note `canonical_name` doesn't print,
+        // and the rest of the operation uses the name its journals
+        // and directories actually use, since abandoning a dead
+        // candidate matches a journal by name and pinning the agent
+        // directory consults no alias at all. An unknown old lane
+        // comes back unchanged, so its missing-lane error still
+        // comes from the preflight.
+        let old_name = match self.resolve_alias(old_name)? {
+            Some((current, alias)) => {
+                self.note_alias(old_name, &alias);
+                current
+            }
+            None => old_name.to_owned(),
+        };
+        let old_name = old_name.as_str();
+        if old_name == new_name {
+            return Err(fail("handover needs two different agent names"));
+        }
+        // A journal list that won't list refuses here, with the
+        // target's carry and switch set named beside the list's
+        // damage (#3437 review). Pre-existing damage used to die in
+        // the preflight instead, whose ordinary load propagates the
+        // list error before it ever looks for a name, so the refusal
+        // named no set at all on either path. A readable journal
+        // passes, since it's the revive's or the standing reading's
+        // to judge below. Nothing earlier stands to union it with, so
+        // its own sentence is the whole answer here.
+        self.refuse_unlistable_journal_list(new_name)
+            .map_err(|refusal| refusal.error)?;
         // The old lane's stop is judged first (#3328 review), before a
-        // revive or a designation can move anything.
-        let stop_options = self.handover_stop_preflight(old_name)?;
+        // revive or a designation can move anything. Its journal
+        // fence reads the whole registry's journals strictly, so a
+        // torn journal standing for the target stops the handover
+        // here, before any standing reading exists to compose — and
+        // that fence names the old lane's custody beside its error,
+        // which says nothing about the lane this handover is about.
+        // The target's standing set, bound to the record already in
+        // hand, replaces it, as the composed set does for the stop
+        // after the designation.
+        let stop_options = self.handover_stop_preflight(old_name).map_err(|error| {
+            let (ids, damage) =
+                self.standing_unrestored_custody_bound(new_name, Some(&record.token));
+            super::revive::name_custody_in_error(error, &ids, &damage)
+        })?;
+        super::revive::checkpoint("handover-after-stop-preflight")?;
         // A headless lane has no anchor, so the identity reading below
         // called every dead wrapper alive and never reached the revive
         // that now works (#3328). Its wrapper is the liveness: a blocked
-        // one still isn't back, and revive reports the remedy.
+        // one still isn't back, and revive reports the remedy. The
+        // wrapper is judged from the record in hand rather than through
+        // `check_headless_wrapper` (#3437 review), whose own load
+        // answers nothing beside a pending journal and would have sent
+        // a dead headless target down the alive path on its missing
+        // anchor alone.
         let alive = record.lifecycle != "launch_failed"
-            && match self.check_headless_wrapper(new_name) {
-                Some(answer) => answer.is_ok(),
-                None => record
+            && if record.is_headless() {
+                self.directory(new_name).is_ok_and(|directory| {
+                    matches!(
+                        Self::judged_wrapper_state(&record, &directory),
+                        super::headless::WrapperState::Alive(_)
+                    )
+                })
+            } else {
+                record
                     .harness_anchor()
                     .or(record.custom_process_identity.as_ref())
                     .is_none_or(|identity| {
                         self.client.process_liveness(identity) != ProcessLiveness::Dead
-                    }),
+                    })
             };
         let revived = if alive {
             // A live target can still owe the tree a revive debt, and
             // designating it beside one leaves its edge unrejudged.
-            if let Some(settled) = self.settle_revive_debts_for(new_name)? {
+            // The settlement fences its own journals — a debt beside
+            // any journal reports standing rather than amending
+            // a pinned record — and it runs before the custody proof
+            // below, so that proof captures the lane the settlement
+            // left rather than the one it found. A debt that stays
+            // standing refuses with the standing custody named,
+            // because the journal holding it there is usually the
+            // one holding prompts too.
+            let settled = self
+                .settle_revive_debts_for(new_name)
+                .map_err(|error| self.with_standing_custody(new_name, error))?;
+            if let Some(settled) = settled {
                 if settled["revive_debt_standing"] == true {
-                    return Err(fail(format!(
-                        "a revive debt for {new_name:?} still stands ({}), so the \
-                         handover designated nobody",
-                        settled["debt_outcomes"]
-                    )));
+                    return Err(self.with_standing_custody(
+                        new_name,
+                        fail(format!(
+                            "a revive debt for {new_name:?} still stands ({}), so the \
+                             handover designated nobody",
+                            settled["debt_outcomes"]
+                        )),
+                    ));
                 }
             }
-            false
+            None
         } else {
             // The plain revive settles a standing debt and launches
             // nothing, which would hand the team to a lane that never
-            // came up.
-            self.revive_settling_debts(new_name, std::time::Duration::from_secs(30))?;
-            true
+            // came up, so the debts settle first and the lane still
+            // launches. This isn't the final report either: the
+            // designation and the stop still stand between this
+            // revive and the caller, so the carry stays under the
+            // published token until this result is ready below
+            // (#3437 review). The outcome carries the set and its
+            // token out with it, since a handover's set is exactly
+            // the revive's, and a debt that stays standing answers
+            // in that same outcome rather than beside it.
+            let outcome = self.revive_settling_debts_deferring_custody(
+                new_name,
+                std::time::Duration::from_secs(30),
+            );
+            if let Err(error) = &outcome.result {
+                return Err(error.clone());
+            }
+            Some(outcome)
         };
-        let designation = self.coordinator_set(new_name)?;
-        let stopped = self.stop_with_options(old_name, stop_options)?;
-        Ok(json!({
+        // This revive may be the one that finishes a pending journal
+        // (#3437), so its result can't shrink to the boolean below:
+        // the prompts a later decision had settled would reach
+        // nobody, exactly as they wouldn't through a team or restore
+        // row that kept only counts. The whole outcome composes
+        // here, not just its ids (#3437 review), because an
+        // abandonment whose recursion relaunched a headless wrapper
+        // can come back with damage from its re-read of the old
+        // copy and no ids at all — the dead candidate held the only
+        // ones, and they're retracted — and keeping the bare set
+        // reported that lane as a clean queue. The composed helpers
+        // the other rows use name the damage warning beside the ids
+        // and alone, and a replacement still names nothing. A
+        // designation or a stop that then fails names the same set
+        // and warning in its own error, through the one closure, and
+        // the carry stands for the next operation besides.
+        // A target that was already alive met no revive at all, so
+        // nobody else read its carry (#3437 review): a lone carry
+        // beside a live pane used to hand over as a clean queue,
+        // and a pane or switch journal beside one now refuses the
+        // designation whole, so this reading is what names its set
+        // in that refusal. The snapshot holds both halves, since
+        // the journal blocking this name may name neither token the
+        // live record holds, and nothing is spent either way — a
+        // handover that revived nothing collected no sidecar.
+        // What this handover judged, exact (#3437 review). An alive
+        // target's proof comes before its standing reading, so the
+        // reading and the final check answer for the same custody
+        // files; a revived one published its generation with no
+        // journal standing, and a standing reading joins its outcome
+        // under the proof taken here, because a carry settled between
+        // the revive and that proof would otherwise be captured as
+        // judged without ever being named. Anything else at the end
+        // is a lane that moved.
+        let (custody, judged, expected) = match &revived {
+            None => {
+                let judged = match self.custody_standing_proof(new_name) {
+                    Ok(judged) => judged,
+                    Err(_) => {
+                        return Err(self
+                            .refuse_unlistable_journal_list(new_name)
+                            .map_err(|refusal| refusal.error)
+                            .err()
+                            .unwrap_or_else(|| fail("the revive journal list changed")));
+                    }
+                };
+                if judged.snapshot.record.as_deref() != Some(record.token.as_str()) {
+                    return Err(fail(format!(
+                        "handover target {new_name:?} was replaced after it was judged, so \
+                         nothing was designated; rerun the handover"
+                    )));
+                }
+                let (ids, damage) =
+                    self.standing_unrestored_custody_snapshot(new_name, &judged.snapshot);
+                let expected = judged.snapshot.clone();
+                (
+                    super::revive::ComposedCustody::prior(&ids, &damage, &[]),
+                    judged,
+                    expected,
+                )
+            }
+            Some(outcome) => {
+                let custody = super::revive::ComposedCustody::earlier(&[])
+                    .then_retirement(&outcome.retired)
+                    .then(
+                        &outcome.unrestored,
+                        outcome.judgement,
+                        &outcome.damage,
+                        &outcome.retracted,
+                    );
+                let expected = super::revive::StandingCustodySnapshot {
+                    record: Some(
+                        outcome
+                            .result
+                            .as_ref()
+                            .ok()
+                            .and_then(|result| result["token"].as_str().map(str::to_owned))
+                            .unwrap_or_else(|| record.token.clone()),
+                    ),
+                    journal: None,
+                    operation: Default::default(),
+                };
+                let judged = self
+                    .custody_standing_proof(new_name)
+                    .map_err(|error| super::revive::name_composed_in_error(error, &custody))?;
+                // Only beside the published generation: a winner's
+                // standing set isn't this handover's to name, and the
+                // final check refuses that record bare.
+                let custody = if judged.snapshot.record == expected.record {
+                    let (ids, damage) =
+                        self.standing_unrestored_custody_snapshot(new_name, &judged.snapshot);
+                    custody.then(
+                        &ids,
+                        super::revive::CustodyJudgement::NotJudged,
+                        &damage,
+                        &[],
+                    )
+                } else {
+                    custody
+                };
+                (custody, judged, expected)
+            }
+        };
+        let named = |error: AgentError| super::revive::name_composed_in_error(error, &custody);
+        // The list again, just before anything moves (#3437 review).
+        // The standing reading above swallows a list that broke
+        // after the preflight into damage, and only this check
+        // unions the fresh damage into the composed set, so without
+        // it the designation's own fence would refuse with a partial
+        // set — or, where the list broke after that fence, the
+        // designation could land and the old lane's stop then fail
+        // on that same list, leaving the old coordinator running
+        // with its designation gone — the state the preflight exists
+        // to prevent. A dead
+        // target's revive refuses a list it can't read, but the list
+        // can still break after that revive, so both shapes ask here.
+        // Neither reading is the whole set on its own (#3437 review).
+        // `named` alone would strip what the fresh reading captured
+        // and replace it with a set that can predate the breakage,
+        // while the fresh refusal alone reaches only the record's
+        // carry and switch journal: a list that broke after an alive
+        // target's standing reading lost the candidate copy's ids
+        // and its damage, and one that broke after a dead target's
+        // revive could drop that outcome's damage. Composing the
+        // fresh set onto `custody` unions ids and damage, filters
+        // every retraction in force, and keeps a replacement's
+        // `None`, so the merged set is what the error names.
+        super::revive::checkpoint("handover-before-final-journal-list").map_err(named)?;
+        if let Err(refusal) = self.refuse_unlistable_journal_list(new_name) {
+            let merged = custody
+                .then(
+                    &refusal.captured.unrestored,
+                    refusal.captured.judgement,
+                    &refusal.captured.damage,
+                    &refusal.captured.retracted,
+                )
+                .then_retirement(&refusal.captured.retired);
+            return Err(super::revive::name_composed_in_error(
+                refusal.error,
+                &merged,
+            ));
+        }
+        // A readable journal that arrived after the custody reading
+        // mustn't ride through unnamed, since the check above refuses
+        // only an unlistable list and the designation's fence would
+        // otherwise quote the stale set (#3437 review). Comparing
+        // three tokens still let
+        // a carry or a switch journal do the same, since neither
+        // moves one, so the whole proof answers here and the
+        // designation proves it again under the target's lock. A
+        // changed record is a replacement and names nothing; anything
+        // else beside the same record refuses with the fresh set
+        // unioned in, so the refusal quotes the lane as it stands,
+        // a switch journal holding no prompts included.
+        let current = self.custody_standing_proof(new_name).map_err(named)?;
+        if current != judged || judged.snapshot != expected {
+            if current.snapshot.record != expected.record {
+                // A replacement clears the judged lane's ids, since
+                // they aren't the winner's to quote, but a retirement
+                // the revive made still happened and the refusal
+                // names it.
+                let replaced =
+                    custody.then(&[], super::revive::CustodyJudgement::Replaced, &[], &[]);
+                return Err(super::revive::name_composed_in_error(
+                    fail(format!(
+                        "handover target {new_name:?} was replaced after it was judged, so \
+                         nothing was designated; rerun the handover"
+                    )),
+                    &replaced,
+                ));
+            }
+            let (ids, damage) = self.standing_unrestored_custody_checked(new_name);
+            let merged = custody.then(
+                &ids,
+                super::revive::CustodyJudgement::NotJudged,
+                &damage,
+                &[],
+            );
+            return Err(super::revive::name_composed_in_error(
+                fail(if current.snapshot.journal != expected.journal {
+                    format!(
+                        "a revive journal for handover target {new_name:?} changed after it was \
+                         judged, so nothing was designated; rerun the handover"
+                    )
+                } else {
+                    format!(
+                        "the custody standing for handover target {new_name:?} changed after \
+                         it was judged, so nothing was designated; rerun the handover"
+                    )
+                }),
+                &merged,
+            ));
+        }
+        let designation = self
+            .coordinator_set_allowing_pending_revive(new_name, &judged)
+            .map_err(named)?;
+        let stopped = self
+            .stop_with_options(old_name, stop_options)
+            .map_err(named)?;
+        let mut result = json!({
             "old": old_name,
             "new": new_name,
-            "revived_new": revived,
+            "revived_new": revived.is_some(),
             "designation": designation,
             "stopped": stopped,
-        }))
+        });
+        super::revive::name_custody_in_result(&mut result, &custody);
+        // One lock attempt only, inside the consumer: the designation
+        // has already moved, so a busy lane keeps its carry for the
+        // next operation rather than parking the handover behind it.
+        // The sidecar is trimmed to the composed row first (#3437
+        // review), since a reused candidate id the composition
+        // retracted mustn't be spent by a result that refuses to
+        // name it.
+        if let Some(reported) = super::revive::trim_reported_orphan_custody(
+            revived.and_then(|outcome| outcome.reported),
+            &custody,
+        ) {
+            self.consume_orphan_custody_reports(std::slice::from_ref(&reported));
+        }
+        Ok(result)
     }
 
     /// Whether `agent_name`'s recorded harness process is positively gone (kernel evidence of a
@@ -6393,7 +6904,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let _cap = self.cap_leaf_lock()?;
         let mut record = self.load(agent_name)?;
         // Standing may clear a finished stamp in the same write,
-        // which is exactly the rewrite a journal's digest and a
+        // which is exactly the rewrite a standing journal and a
         // stop route both forbid. The refusal stands even for a
         // no-op, as the departure half always did.
         self.refuse_pinned_record("set --standing", &record)?;
@@ -6520,7 +7031,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// arguments too when `allow_coordinator` is set. A changed record is
     /// stamped, and an agentctl build without overrides skips stamped records
     /// in its registry scans, so its coordinator and caller lookups would stop
-    /// finding the coordinator. A clear is never refused: it removes the stamp.
+    /// finding the coordinator. A clear is never refused for the
+    /// designation, since it removes the stamp; a journal or a
+    /// departure pinning the record still refuses it, a restart
+    /// journal that won't read included.
     pub fn set_launch_args_allowing(
         &self,
         agent_name: &str,
@@ -6528,13 +7042,52 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         allow_coordinator: bool,
     ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
+        // The lock resolved a kept old name, so the journal refusal
+        // asks under the current one (#3437 review): the raw name found
+        // no journal, and the load then met the bare incomplete
+        // refusal with no set beside it.
+        let agent_name = self.canonicalise(agent_name)?;
+        let agent_name = agent_name.as_str();
+        // An interrupted revive finishes from its journal, which would
+        // overwrite this change: refuse by name, as refresh-profile
+        // does, with the journal's custody beside the reason.
+        if let Some(error) = self.pending_journal_refusal(
+            agent_name,
+            |token| {
+                format!(
+                    "agent '{agent_name}' has an interrupted revive; run `agentctl revive {agent_name} --expected-token {token}` to finish it before changing its launch arguments"
+                )
+            },
+        )? {
+            return Err(error);
+        }
         let mut record = self.load(agent_name)?;
+        // A pipe at the lane's own restart journal refuses here too
+        // (#3437 review), clear included: the change writes the
+        // record beside a journal nobody could judge. That check
+        // runs before the pin below, because the pin's strict set
+        // reader can only call the pipe an invalid journal, while
+        // this one names the sound half of the lane's custody beside
+        // it. Neither check writes anything.
+        let (captured, journal_refusal) = self.record_custody_beside_its_journal(&record);
+        if let Some(error) = journal_refusal {
+            return Err(error);
+        }
         // An interrupted revive, rename, or restart finishes from
-        // its journal, which pins these bytes by digest, and a
-        // departure leaves them to its stop route. Either refuses
+        // its journal. Only the revive journal pins these bytes by
+        // digest, while the others reserve the name and still owe
+        // their operation, and a departure leaves the record to its
+        // stop route. Either refuses
         // by the record's own name, since an alias the caller typed
-        // isn't the name a journal reserves.
-        self.refuse_pinned_record("set launch arguments", &record)?;
+        // isn't the name a journal reserves. A readable restart
+        // journal refuses on the same terms as a damaged one —
+        // custody reading it cleanly earns this change no exemption
+        // — and the set captured beside the record rides in the
+        // refusal.
+        self.refuse_pinned_record("set launch arguments", &record)
+            .map_err(|error| {
+                super::revive::name_custody_in_error(error, &captured.unrestored, &captured.damage)
+            })?;
         if record.lifecycle == "starting" {
             return Err(fail(format!(
                 "agent {agent_name:?} is starting (lifecycle 'starting'); wait for its launch to finish, or stop it if the launch is wedged, before changing its launch arguments"
