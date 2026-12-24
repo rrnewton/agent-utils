@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.17.0 — 2026-12-23
+
+Documents now has the bar's channel selector, in the same place it stands in Channel, with an All choice at its head. The first visit shows All, which is the global list Documents always showed; after that, switching from a channel stays in that channel, and a choice in Documents moves neither the channel you're reading nor the voice call. A channel's list orders and counts its documents by that channel's own mentions, paging and full-text search stay inside it, and the type chips, Downloaded and Starred compose with it as before. On a phone Fetch moves to the right end of the filter row above the bar, since the row itself has no room for both it and the selector; nothing moves on a desktop.
+
 ## 0.16.2 — 2026-12-23
 
 A jump target no longer drifts a fraction at a time as messages load around it. Each load restored the row to the top it found, and the browser lands that write on a whole pixel, so the fractions added up while the stay-put hold, which knew where the jump had put the row, ignored anything under a whole pixel. It now holds the row within half a pixel of its landing.

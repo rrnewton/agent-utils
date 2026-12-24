@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 import { WEB } from "../../../web/page_sources.mjs";
 
-import { chooseMode, focused, cycleView, BASE_CSS, CANNED, CONVAI_WRITE, CSS, CSS_CODE, CSS_UNCONDITIONAL, DESKTOP_QUERY, HTML,
+import { chooseMode, focused, cycleView, BASE_CSS, CANNED, CHANNEL, CONVAI_WRITE, CSS, CSS_CODE, CSS_UNCONDITIONAL, DESKTOP_QUERY, HTML, OTHER_CHANNEL,
   HTML_CODE, MODULE_CODE, PAGE_CODE, PAGE_ELEMENTS, PAGE_IDS, SCRIPT, SCRIPT_CODE,
   SEAM_DETAIL_MAX_WORDS, SEAM_DETAIL_MIN_WORDS, SEARCH_LANGUAGE, assertMarkupContains, barSlice,
   bigCardData, brokenModule, brokenScript, channelSummaryText, compose, cssBlock, cssBlockIn, cssBlockOutside,
@@ -1370,7 +1370,8 @@ test("THE BAR FITS ON THE OWNER'S 375px PHONE, ON EVERY VIEW", async () => {
     assert.ok(channel.cost <= atWidth, report(`the channel view at ${width}px`, channel));
   }
 
-  // The Documents view (`#1078 bottom-bar-switcher`): an empty pack, Fetch, and the switch last.
+  // The Documents view (`#1078 bottom-bar-switcher`, `#3417 docs-channel-filter`): the channel
+  // selector in its Channel place, Fetch, and the switch last.
   // The reader's bar adds Outline beside Fetch; it is priced here as arithmetic on the list's
   // bar rather than by opening a document, which is the browser suite's ground.
   await cycleView(page);
@@ -1390,10 +1391,51 @@ test("THE BAR FITS ON THE OWNER'S 375px PHONE, ON EVERY VIEW", async () => {
     /:root\[data-pane="docs"\]\[data-docs="list"\] #audio-source \{\s*display: none;/,
     "the audio toggle does not leave the phone Documents list bar"
   );
-  const docsPhoneCost = docs.cost - memberPx("audio-source")
-    - lengthPx(cssValue(cssBlock("#control-bar"), "gap"));
-  assert.ok(docsPhoneCost <= budget,
-    report("the Documents view (phone, without the audio toggle)", { cost: docsPhoneCost, shown: docs.shown.filter((id) => id !== "audio-source") }));
+  // `#3417`: the selector joins the row in its Channel box, so on a phone
+  // Fetch takes the filter row's right end instead. Downloaded plus
+  // Starred cost what Channel's thread icon plus Discuss cost, which is
+  // why the selector's box doesn't move; the browser walk measures that
+  // box, since this arithmetic reads the base rules rather than the
+  // phone's own spacing.
+  assert.ok(docs.shown.includes("discord-channel"), "Documents has no channel selector");
+  assert.match(
+    CSS_CODE,
+    /:root\[data-pane="docs"\]\[data-docs="list"\] #control-bar\[data-placement="bottom"\] #docs-fetch \{\s*position: absolute;/,
+    "Fetch does not leave the phone Documents bar for the filter row"
+  );
+  assert.match(
+    CSS_CODE,
+    /:root\[data-pane="docs"\]\[data-docs="list"\] #control-bar\[data-placement="top"\] #docs-fetch \{\s*position: fixed;/,
+    "Fetch has no filter-row place with the bar in the header"
+  );
+  assert.match(
+    CSS_CODE,
+    /:root\[data-pane="docs"\]\[data-docs="list"\] #docs-filter-bar \{\s*padding-right:/,
+    "the filter chips do not reserve Fetch's width"
+  );
+  // Priced from the phone's own rules, which the arithmetic above can't
+  // see: `cssBlock` joins every rule for a selector and reads the first,
+  // so it hands back the base bar's gaps and padding. The phone block is
+  // the one stating a gap alone, its bottom padding is the tighter of
+  // the bottom bar's, and its switch padding is stated by side.
+  const phoneGap = lengthPx(/#control-bar \{\s*gap: ([\d.]+rem);\s*\}/.exec(CSS_CODE)[1]);
+  const phonePad = Math.min(...[...CSS_CODE.matchAll(
+    /#control-bar\[data-placement="bottom"\] \{\s*padding: 0\.1rem calc\(([\d.]+rem) \+ env\(safe-area-inset-right\)\)/g,
+  )].map((m) => lengthPx(m[1])));
+  const phoneSwitchPad = lengthPx(/\.switch \{\s*padding-right: ([\d.]+rem);/.exec(CSS_CODE)[1]);
+  const phoneSwitch = minBoxPx(".switch-word") + 2 * phoneSwitchPad
+    + 2 * lengthPx((cssValue(cssBlock(".switch"), "border") || "0").split(/\s+/)[0]);
+  const docsPhoneMembers = docs.shown.filter((id) => id !== "docs-fetch" && id !== "view-switch" && id !== "audio-source");
+  const docsPhoneCost = docsPhoneMembers.reduce((total, id) => total + memberPx(id), 0)
+    + phoneSwitch + phoneGap * docsPhoneMembers.length + 2 * phonePad;
+  assert.ok(docsPhoneCost <= PHONE_PX,
+    `the Documents view (phone, Fetch in the filter row): ${[...docsPhoneMembers, "view-switch"].join(" + ")} ` +
+      `need ${docsPhoneCost.toFixed(1)}px of a ${PHONE_PX}px phone, so the selector is under its floor ` +
+      "and what is off the edge is a control the owner cannot reach");
+  // ...and Fetch really is what makes the room: back in the row, the
+  // selector falls well under its floor at the same width.
+  assert.ok(docsPhoneCost + memberPx("docs-fetch") + phoneGap > PHONE_PX,
+    "Fetch fits in the phone Documents bar beside the selector, so moving it buys nothing");
   // `#2001`: the pair left of the hamburger, star immediately left of it,
   // Fetch between the hamburger and the switch.
   assert.deepStrictEqual(
@@ -1409,18 +1451,23 @@ test("THE BAR FITS ON THE OWNER'S 375px PHONE, ON EVERY VIEW", async () => {
     "the Downloaded/Starred pair is not left of the hamburger in the markup"
   );
   for (const width of [393, 412]) {
-    const atWidth = budget + (width - PHONE_PX);
-    assert.ok(docsPhoneCost <= atWidth, report(`the Documents view at ${width}px`, { cost: docsPhoneCost, shown: docs.shown }));
+    assert.ok(docsPhoneCost <= width, `the Documents view needs ${docsPhoneCost.toFixed(1)}px at ${width}px`);
   }
-  // In the reader Fetch and the Downloaded/Starred pair (`#1909`, `#2001`)
-  // leave the bar and Outline stands in Fetch's place (`#1544`: never
-  // together), so the reader's bar is the list's bar minus those three and
-  // their two gaps, plus Outline.
-  const withOutline = docs.cost - memberPx("docs-fetch") - memberPx("docs-starred-toggle") - memberPx("docs-downloaded-toggle")
-    - 2 * lengthPx(cssValue(cssBlock("#control-bar"), "gap")) + memberPx("doc-outline-open");
+  // In the reader Fetch, the Downloaded/Starred pair (`#1909`, `#2001`)
+  // and the channel selector (`#3417`, a list filter like them) leave the
+  // bar and Outline stands in Fetch's place (`#1544`: never together), so
+  // the reader's bar is the list's bar minus those four and their three
+  // gaps, plus Outline.
+  assert.match(
+    CSS_CODE,
+    /:root\[data-pane="docs"\]\[data-docs="reader"\] #discord-channel \{\s*display: none;/,
+    "the channel selector does not stand down in the reader"
+  );
+  const withOutline = docs.cost - memberPx("docs-fetch") - memberPx("docs-starred-toggle") - memberPx("docs-downloaded-toggle") - memberPx("discord-channel")
+    - 3 * lengthPx(cssValue(cssBlock("#control-bar"), "gap")) + memberPx("doc-outline-open");
   assert.ok(
     withOutline <= budget,
-    `the Documents reader: ${[...docs.shown.filter((id) => id !== "docs-fetch" && id !== "docs-starred-toggle" && id !== "docs-downloaded-toggle"), "doc-outline-open"].join(" + ")} need ${withOutline.toFixed(1)}px of ` +
+    `the Documents reader: ${[...docs.shown.filter((id) => id !== "docs-fetch" && id !== "docs-starred-toggle" && id !== "docs-downloaded-toggle" && id !== "discord-channel"), "doc-outline-open"].join(" + ")} need ${withOutline.toFixed(1)}px of ` +
       `the ${budget.toFixed(1)}px a ${PHONE_PX}px phone leaves, so Outline pushes the switch off the edge`
   );
   // `#1812 vibe-talk-discuss-off-in-documents`: no Discuss on the Documents bar;
@@ -1517,7 +1564,10 @@ test("the picker is offered where there is a channel to pick, and nowhere else",
   // view from the channel's takes two presses (Documents between them).
   await cycleView(page);
   assert.equal(page.tab(), "docs");
-  assert.equal(page.el("discord-channel").hidden, true, "a channel picker over the Documents view");
+  // `#3417 docs-channel-filter`: Documents keeps the same selector in the
+  // same place, now carrying an All choice the channel view never offers.
+  assert.equal(page.el("discord-channel").hidden, false, "Documents lost the channel selector");
+  assert.equal(page.el("discord-channel").parentNode, page.el("bar-pack"), "the selector left the bar pack");
   await cycleView(page);
   assert.equal(page.tab(), "voice");
   await compose(page, "half a thought");
@@ -1544,6 +1594,111 @@ test("the picker is offered where there is a channel to pick, and nowhere else",
   await cycleView(page);
   assert.equal(page.tab(), "voice");
   assert.equal(page.el("discord-channel").hidden, true, "the picker stayed after leaving its view");
+});
+
+test("`#3417 docs-channel-filter`: Documents keeps the bar's selector, All first, then the channel a switch came from", async () => {
+  const mention = (channel, ms) => ({ channel_id: channel.id, message_id: `${ms}`, posted_ms: ms });
+  const documents = [
+    { key: "paste:lead", title: "Lead report", content: "# Lead\n\nquokka lead\n",
+      mentions: [mention(CHANNEL, 3000)] },
+    { key: "paste:build", title: "Build report", content: "# Build\n\nquokka build\n",
+      mentions: [mention(OTHER_CHANNEL, 2000)] },
+    // Linked in both, newest in the other channel: each scope orders and
+    // counts it by its own mention, never the other channel's.
+    { key: "paste:both", title: "Shared report", content: "# Shared\n\nquokka shared\n",
+      mentions: [mention(CHANNEL, 1000), mention(OTHER_CHANNEL, 9000)] },
+  ];
+  const titles = (page) => page.el("documents-list").querySelectorAll(".doc-card")
+    .map((card) => /^(Lead|Build|Shared) report/.exec(card.text().trim())?.[0] ?? card.text().trim());
+  const options = (page) => page.el("discord-channel").descendants()
+    .filter((node) => node.tagName === "option").map((node) => String(node.value));
+  const store = new Map();
+  const page = newPage(store);
+  page.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+  page.documents = documents;
+  await signIn(page);
+  await page.settle();
+  // The page opens on the channel; `showDiscord` would cycle through
+  // Documents to get there and spend the first visit this test is about.
+  assert.equal(page.tab(), "discord");
+  const picker = page.el("discord-channel");
+  assert.equal(String(picker.value), CHANNEL.id);
+  assert.ok(!options(page).includes("*"), "the channel view offers All, and it reads one channel");
+
+  // The first visit is the global list Documents always showed, however
+  // the reader arrived, with All at the selector's head.
+  await chooseMode(page, "docs");
+  await page.settle();
+  assert.equal(picker.hidden, false, "Documents lost the selector");
+  assert.equal(picker.parentNode, page.el("bar-pack"), "the selector moved out of its Channel place");
+  assert.deepStrictEqual(options(page), ["*", OTHER_CHANNEL.id, CHANNEL.id],
+    "Documents does not offer All over the same channels, in the picker's order");
+  assert.equal(String(picker.value), "*", "the first visit is not All");
+  assert.deepStrictEqual(titles(page), ["Build report", "Lead report", "Shared report"],
+    "All does not show every channel's documents, newest mention last");
+  assert.ok(page.requests.some((r) => r === "GET /api/v1/documents?limit=100"),
+    "All did not read the global list");
+
+  // A choice here scopes the list on the server and moves nothing else:
+  // the channel being read is still the lead team when the reader returns.
+  picker.value = OTHER_CHANNEL.id;
+  await picker.dispatch("change");
+  await page.settle();
+  assert.deepStrictEqual(titles(page), ["Build report", "Shared report"],
+    "the other channel's documents are not the list");
+  assert.ok(page.requests.some((r) => r === `GET /api/v1/documents?limit=100&channel=${OTHER_CHANNEL.id}`),
+    "the scope did not go to the server, so paging would widen it again");
+  await chooseMode(page, "discord");
+  await page.settle();
+  assert.equal(String(picker.value), CHANNEL.id,
+    "a Documents choice moved the channel being read");
+  assert.ok(!options(page).includes("*"), "All followed the reader back into the channel view");
+
+  // After the first visit a switch from the channel stays in that
+  // channel, whatever scope Documents was left on.
+  await chooseMode(page, "docs");
+  await page.settle();
+  assert.equal(String(picker.value), CHANNEL.id, "Channel to Documents did not stay in the channel");
+  assert.deepStrictEqual(titles(page), ["Shared report", "Lead report"],
+    "the lead list orders the shared report by the other channel's newer mention");
+
+  // The picker's keys step through All here too, since the control shows it.
+  await press(page, page.el("scroll-area"), "ArrowUp", { altKey: true });
+  await page.settle();
+  assert.equal(String(picker.value), OTHER_CHANNEL.id, "Alt+up did not step in the picker's order");
+  await press(page, page.el("scroll-area"), "ArrowUp", { altKey: true });
+  await page.settle();
+  assert.equal(String(picker.value), "*", "Alt+up from the first channel did not reach All");
+  await press(page, page.el("scroll-area"), "ArrowDown", { altKey: true });
+  await press(page, page.el("scroll-area"), "ArrowDown", { altKey: true });
+  await page.settle();
+  assert.equal(String(picker.value), CHANNEL.id, "Alt+down from All did not walk the channels back");
+  await press(page, page.el("scroll-area"), "k", { ctrlKey: true });
+  assert.equal(focused(page), picker, "Ctrl+K does not open the selector over Documents");
+
+  // Voice keeps no selector and changes no scope: a return from the call
+  // finds the scope last chosen, because it isn't a switch from a channel.
+  await chooseMode(page, "voice");
+  await page.settle();
+  assert.equal(picker.hidden, true, "the voice call gained a channel selector");
+  await chooseMode(page, "docs");
+  await page.settle();
+  assert.equal(String(picker.value), CHANNEL.id, "the call changed the Documents scope");
+  assert.equal(store.get("vibe-talk.voice.documents-channel"), CHANNEL.id, "the scope is not kept");
+
+  // A reload isn't a first visit: the kept scope stands until a switch
+  // from a channel replaces it.
+  const again = newPage(store);
+  again.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+  again.documents = documents;
+  await signIn(again);
+  await chooseMode(again, "voice");
+  await again.settle();
+  await chooseMode(again, "docs");
+  await again.settle();
+  assert.equal(String(again.el("discord-channel").value), CHANNEL.id,
+    "a reload reset the scope to All");
+  assert.deepStrictEqual(titles(again), ["Shared report", "Lead report"]);
 });
 
 // --- the one status line -------------------------------------------------------------------------

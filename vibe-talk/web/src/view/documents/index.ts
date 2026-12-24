@@ -17,6 +17,8 @@ export type { DocumentReadBlock } from "./blocks.ts";
 export { createViewSelector, MODE_LABELS, MODE_ORDER } from "./selector.ts";
 export type { ModeName, ViewSelector, ViewSelectorDependencies } from "./selector.ts";
 export type { DocumentMention, DocumentRow, DocumentsListAnswer } from "./types.ts";
+export { createDocumentsChannelScope, DOCS_CHANNEL_KEY } from "./channelscope.ts";
+export type { DocumentsChannelScope, DocumentsChannelScopeDependencies } from "./channelscope.ts";
 
 import { createListening } from "../dom/index.ts";
 import { createDocStatesStore } from "./docstate.ts";
@@ -29,6 +31,7 @@ import { centrePopupOver } from "../dom/index.ts";
 import { createDocumentsSearch } from "./search.ts";
 import type { OpenDocument } from "./reader.ts";
 import type { ListAnchor, ReaderAnchor } from "./viewstate.ts";
+import { createDocumentsChannelScope } from "./channelscope.ts";
 
 /** What the Documents view needs from the page. */
 export interface DocumentsViewDependencies {
@@ -81,12 +84,28 @@ export interface DocumentsViewDependencies {
   storage?(): DocStateStorage;
   /** Close the hamburger menu, where the page wired its owner (`#1265`). */
   closeActionMenu?(): unknown;
+  /** The channel being read (`#3417`); a switch from it stays in that channel. */
+  selectedChannelId?(): string;
+  /** The bar picker's All channels value (`ALL_CHANNELS`). */
+  allChannels?: string;
 }
 
 /** The Documents view, once mounted. */
 export interface DocumentsView {
-  /** Show the list (refreshing it) or, with `key`, open that document. */
-  show(key?: string): Promise<void>;
+  /**
+   * Show the list (refreshing it) or, with `key`, open that document.
+   * `from` is the mode a switch came from (`#3417`): after the first
+   * visit, which is All channels, a switch from the channel scopes
+   * Documents to that channel. A showing that names no mode — a deep
+   * link, a document opened over the view — keeps the chosen scope.
+   */
+  show(key?: string, from?: string): Promise<void>;
+  /** The channel Documents shows, or null for every channel (`#3417`). */
+  channelScope(): string | null;
+  /** A choice on the bar's selector over Documents: redraw the list under it, the reader unmoved. */
+  chooseChannelScope(value: string): void;
+  /** Point the bar's one selector at `view`, after a view switch or a channel-list redraw. */
+  syncChannelPicker(view: string): void;
   /**
    * Back from the reader one step (`#1082 documents-back-chain`): to the
    * previous document in the open chain, or to the list at the chain's start;
@@ -179,6 +198,12 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * not the list, so the scroll capture must not record them (`#2005`).
    */
   let listLanding = false;
+  /**
+   * The channel scope changed since the list was drawn (`#3417`): its
+   * recorded place names another channel's cards, so the next showing
+   * of the list starts at its newest end, as a channel change does.
+   */
+  let freshList = false;
 
   /** The shared scroller's place now, or 0 where it cannot be read. */
   function scrollTopNow(): number {
@@ -265,6 +290,14 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         removeItem: (key) => deps.storage?.().removeItem(key),
       })
     : createDocStatesStore(null);
+  // Which channel's documents stand here (`#3417`), kept on this device
+  // in the same storage, read on use as the states above are.
+  const channelScope = createDocumentsChannelScope({
+    byId: deps.byId,
+    selectedChannelId: deps.selectedChannelId,
+    allChannels: deps.allChannels,
+    storage: deps.storage,
+  });
 
   const reader = createDocumentsReader({
     api: deps.api,
@@ -328,8 +361,53 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     // The default search is the list's local name filter (`#1767`); only the
     // "Search text" checkbox takes the field to the server.
     onFilter: (query) => list.setNameFilter(query),
+    channelFilter: () => list.channelFilter(),
     onStatus: deps.onStatus,
   });
+
+  /**
+   * Put the chosen scope on the list and its search (`#3417`). A changed
+   * scope drops the hits found under the old one — words standing in
+   * full-text mode search the new channel at once — and owes the list a
+   * fresh landing, since its recorded place names another channel's cards.
+   */
+  function applyChannelScope(): boolean {
+    if (!list.setChannelFilter(channelScope.scope())) return false;
+    search.scopeChanged();
+    freshList = true;
+    listAnchor = null;
+    listPlace = null;
+    return true;
+  }
+
+  /** Read the list afresh under its scope, landing at its newest end. */
+  function refreshFreshList(): void {
+    listLanding = true;
+    void list.refresh({ top: 0, follow: true })
+      .then(() => {
+        freshList = false;
+      })
+      .catch((error: unknown) => {
+        deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
+      })
+      .finally(() => {
+        listLanding = false;
+      });
+  }
+
+  /**
+   * The bar's selector for `view` (`#3417`): a view switch and a
+   * channel-list redraw both land here, so a redraw that rebuilt the
+   * options under Documents can't quietly point the control back at the
+   * channel being read. A scope whose channel left the picker falls
+   * back to All channels and redraws the list standing here.
+   */
+  function syncChannelPicker(view: string): void {
+    const fellBack = channelScope.syncPicker(view);
+    if (view !== "docs") return;
+    const changed = applyChannelScope();
+    if ((fellBack || changed) && entered && !readingNow && freshList) refreshFreshList();
+  }
 
   // ---- React and the discussion jumps (`#2006`) ---------------------------------------------
   //
@@ -535,7 +613,12 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     // it can be measured. The landing window is guarded: scrolls while the
     // rows are in flight are the transition, not the list, and must not
     // overwrite the anchor being landed on.
-    if (redraw) {
+    if (redraw && freshList) {
+      // The scope changed while the document was open (`#3417`): the
+      // reader kept its place, and the list behind it starts at the new
+      // channel's newest end rather than another channel's anchor.
+      refreshFreshList();
+    } else if (redraw) {
       listLanding = true;
       const place = listAnchor;
       void list.refresh(takeListPlace())
@@ -821,8 +904,14 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   }
 
   return {
-    async show(key?: string): Promise<void> {
+    async show(key?: string, from?: string): Promise<void> {
       wire();
+      // The scope before any read (`#3417`), and the selector pointed at
+      // it in the same task as the pane switch, so the control doesn't
+      // paint the channel being read over Documents first.
+      channelScope.enter(from);
+      channelScope.syncPicker("docs");
+      applyChannelScope();
       // While the view stays open, keep it current (a minute's re-check).
       if (liveTimer === 0) {
         const tick = (): void => {
@@ -844,6 +933,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         toList(false);
         try {
           await list.refresh(takeListPlace());
+          freshList = false;
         } catch (error) {
           deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
         }
@@ -876,6 +966,20 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         if (topEntry) restoreReaderPlace(topEntry);
         return;
       }
+      if (freshList) {
+        // A switch that changed the channel isn't a return to the prior
+        // screen (`#3417`): the new channel's list, at its newest end.
+        listLanding = true;
+        try {
+          await list.refresh({ top: 0, follow: true });
+          freshList = false;
+        } catch (error) {
+          deps.onStatus?.(error instanceof Error ? error.message : "Could not load the documents.");
+        } finally {
+          listLanding = false;
+        }
+        return;
+      }
       listLanding = true;
       const place = listAnchor;
       try {
@@ -887,6 +991,20 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       }
       list.restorePlace(place);
     },
+    channelScope: () => channelScope.scope(),
+    chooseChannelScope(value: string): void {
+      wire();
+      if (!channelScope.choose(value)) {
+        channelScope.syncPicker("docs");
+        return;
+      }
+      channelScope.syncPicker("docs");
+      applyChannelScope();
+      // An open document keeps its place (R12): the list behind it owes
+      // a fresh landing at Back, and nothing scrolls the reader now.
+      if (entered && !readingNow) refreshFreshList();
+    },
+    syncChannelPicker,
     showList: back,
     back,
     depth: () => (readingNow ? Math.max(1, chain.length) : 0),

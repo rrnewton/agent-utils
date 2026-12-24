@@ -4970,6 +4970,11 @@ writable = true</pre>
 
               A `select`, not a button that opens something: the platform's own picker is the one
               a thumb already knows, and it needs no menu of this page's invention.
+
+              `#3417 docs-channel-filter` keeps this one control over Documents too, in this
+              place, where it gains an All choice at its head and scopes the list instead of
+              moving the channel being read. Its words below are the channel view's; the
+              Documents scope borrows the control with its own and gives these back.
             -->
             <select id="discord-channel" class="bar-select" aria-label="channel"
                     title="Which channel this view is reading. Changing it starts that channel at its newest message."></select>
@@ -5266,7 +5271,9 @@ writable = true</pre>
           <button id="doc-outline-open" class="bar-button" type="button" aria-haspopup="dialog" aria-controls="doc-outline-pop" aria-expanded="false" title="Document outline: arrow keys move, Enter jumps (list stays open), Escape or a click outside closes" hidden>Outline</button>
           <!-- Fetching documents (`documents-view-client` batch A): on the bar in the
                Documents view, with a drop-up of what to fetch or refresh. Left of the switch
-               since `#1078`: the switch is the bar's last button in every view. -->
+               since `#1078`: the switch is the bar's last button in every view. On a phone
+               the stylesheet stands it at the filter row's right end instead (`#3417`),
+               since the row has no room for both it and the channel selector. -->
           <button id="docs-fetch" class="bar-button" type="button" hidden
                   aria-haspopup="menu" aria-expanded="false">Fetch</button>
 

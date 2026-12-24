@@ -255,6 +255,11 @@ export interface KeyboardCompositionDependencies<
   channelsInPickerOrder(): readonly SteppedChannel[];
   chooseChannel(id: string): void;
   changeSelectedChannel(): unknown;
+  /** The Documents channel scope (`#3417`), for the picker's keys there. */
+  documentsChannelScope?(): string | null;
+  documentsReading?(): boolean;
+  chooseDocumentsChannel?(value: string): void;
+  allChannels?: string;
   // Search, Settings, help and Escape.
   showScreen(name: string): void;
   showHelp(entry: string): void;
@@ -809,6 +814,11 @@ export function createKeyboardComposition<
     chooseChannel: (id) => deps.chooseChannel(id),
     changeChannel: () => deps.guardQuietly(() => deps.changeSelectedChannel())(),
     settleFocus: () => settleFocus(),
+    // The list alone: the reader stands the selector down with the other filters.
+    documentsOnScreen: () => deps.screens.screen() === "main" && deps.screens.view() === "docs" && deps.documentsReading?.() !== true,
+    documentsScope: () => deps.documentsChannelScope?.() ?? null,
+    chooseDocumentsScope: (value) => deps.chooseDocumentsChannel?.(value),
+    allChannels: deps.allChannels,
   });
   const { stepChannel, pickChannel, channelPicked } = channelKeys;
 

@@ -397,6 +397,8 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   holdChannelPlace(): void;
   placePostCard(): void;
   syncDocumentsSelector(): void;
+  /** Point the bar's one channel selector at the view now up (`#3417`). */
+  syncDocumentsChannelPicker?(view: string): void;
   syncDiscussView(): void;
   forgetJumpNewest(name: string): void;
   dismissStatus(): void;
@@ -2348,6 +2350,11 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     // view stands in the channel pane; the stylesheet lights Voice from `data-mode`
     // (`#845 voice-toggle-colours`).
     deps.syncDocumentsSelector();
+    // The same selector in the same place (`#3417`): Documents shows its
+    // scope with All channels, and every other view gets the channel
+    // being read back, a Back to the list included — that return isn't
+    // a switch, so the scope it left is the scope standing there.
+    deps.syncDocumentsChannelPicker?.(name);
     deps.syncDiscussView();
     // Both panes share ONE scroll container, so a switch swaps the content out from under a
     // scrollTop that belonged to the other pane. On a FIRST entry, landing on the newest message is
