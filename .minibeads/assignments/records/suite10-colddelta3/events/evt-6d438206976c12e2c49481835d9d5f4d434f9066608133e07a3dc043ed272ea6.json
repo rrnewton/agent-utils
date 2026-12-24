@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-6d438206976c12e2c49481835d9d5f4d434f9066608133e07a3dc043ed272ea6",
+  "op_id": "op-cold3-e3",
+  "op_fingerprint": "f72ed461fa97540c91fed364f8cc48535120851677682829f059c0c4e9e71161",
+  "assignment_id": "suite10-colddelta3",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 187,
+  "causal_predecessors": [
+    "evt-4395f7c5b4e4518056e381943bddf09d21e57d13ae067bee714e02e12cdfa0ea"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cold3-worker",
+    "agent_generation_digest": "sha256:cold3-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T04:39:43.917488761Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-ff4350649cf7",
+        "kind": "finding",
+        "reference": "assignments/scratch/cold3-scratch/out/cli-smoke.log",
+        "text": "S3 real CLI: a deliberately unwalked marker-missing build tree gets the true reason plus 'couldn't be covered by a plan digest' (store.rs:5185)."
+      }
+    }
+  },
+  "hash": "ee096fe7e6bc2d5a3ac98d3f0044b7c600220c0219c7ab063b0de69926400284"
+}

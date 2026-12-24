@@ -1,0 +1,39 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-3b1ba35e69b868ad83b9f6f38bb5a4a84526a144be89ad7ac9bd13731a51fe10",
+  "op_id": "op-should-check",
+  "op_fingerprint": "2665e6984bdc23dd3f62b48ec4c81b762e12f343252f455064eb85eee77d4d7b",
+  "assignment_id": "suite10-shouldfix",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 197,
+  "causal_predecessors": [
+    "evt-a877c98918b651b938d866aebc45c8a57e4c1112f494fd5bc9577da11b181eaf"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-should-worker",
+    "agent_generation_digest": "sha256:should-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T04:53:10.281445947Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "ext/minibeads/src/assignments/README.md",
+        "ext/minibeads/src/assignments/build.rs",
+        "ext/minibeads/src/assignments/store.rs",
+        "ext/minibeads/src/assignments/tests.rs",
+        "ext/minibeads/src/assignments/walk.rs",
+        "ai_docs/plans/2026-12-23-suite10-exit-packet.md"
+      ],
+      "violations": [],
+      "byte_total": 752349,
+      "passed": true,
+      "source_violations": [],
+      "build_violations": []
+    }
+  },
+  "hash": "d45e91329af228944147afb0d0d2342cb0c8ebc5ed399dac42694dcf9907fad1"
+}

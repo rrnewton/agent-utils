@@ -44,14 +44,19 @@ building git coordination the prototype hasn't needed.
 **Entry-heavy trees.** A tree that uses the section's entries up still keeps
 the trees behind it that need a walk, because listing is real work and gets
 charged, and the small trees behind it don't progress however many recycles
-run while it stays. What a plan can say about it is only what the section
-learned. A tree that began with the whole section and ran it out is named as
+run while it stays. A content-oversized tree does the same for as many entries
+as its listing took: its bytes are never charged, but its listing is, every
+plan, so a neighbour that needs more than it left waits too, and only content
+itself never starves content. What a plan can say about it is only what the
+section learned. A tree that began with the whole section and ran it out is named as
 bigger than any section. A tree that began after earlier trees spent part of
 it is named as unknown: the budget ran out there, the plan can't tell whether
 it fits alone, and it isn't covered while the trees before it keep spending
 the section, so one oversized tree that stays leaves every entry-heavy tree
 behind it unknown for good. A build tree whose first listing finished is
-named as fitting a section of its own, or as needing more than one. A per-tree
+named as fitting a section of its own, or as needing more than one, or, when
+the room was there for a second listing and the second ran out anyway, as
+changed while it was listed. A per-tree
 cap would strand two honest build trees that each exceed half the section,
 and a test shows it. That refutes one design, not every design: remembering a
 refusal across recycles, for example, isn't a share cap, and the prototype
@@ -68,9 +73,11 @@ protects a lock from contenders new enough to read it. A lock's release
 checks its content and inode and then removes by path, so a replacement that
 lands between the check and the removal still loses its lock. A mid-delete
 crash can leave an allocation only a person can clear. Naming a file's
-extents is still work the walk budget doesn't charge: it now stops once a
-tree's total passes the whole content limit, which bounds one tree and not a
-section of many fragmented ones. None of these blocks the exit review, and
+extents is still work the walk budget doesn't charge: it now stops at the
+first extent that takes a tree's total past the whole content limit, inside a
+file as well as between files, which bounds one tree (at most the limit's
+worth of extents, a filesystem block apiece at the least) and not a section of
+many fragmented ones. None of these blocks the exit review, and
 none should surprise it.
 
 No other team transitions before the exit review passes, and nothing here
