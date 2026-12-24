@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-fd3903be47e8dc5a8f2f504c95ad40a916e161c9711945e11004767d855e7ca4",
+  "op_id": "op-cold3-e7",
+  "op_fingerprint": "7262696b533139b6bfa27083f1c51f2d2c5cd39bc1d6422c4b356d6364a398cf",
+  "assignment_id": "suite10-colddelta3",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 191,
+  "causal_predecessors": [
+    "evt-6060421f2740f2b712b692a6459ba9f39848ed648c2af4e9f44470bae508a023"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cold3-worker",
+    "agent_generation_digest": "sha256:cold3-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T04:39:44.485220116Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-994c57c348e2",
+        "kind": "finding",
+        "reference": "assignments/scratch/cold3-scratch/out/p1-p3.log",
+        "text": "P1a-c at 60 entries/2,048 bytes: entry-first, FIFO-first and skipped-first stagings all read 'can't tell' or 'bigger than the whole entry budget' correctly; the prior must-fix is closed."
+      }
+    }
+  },
+  "hash": "63cfcb845437c91a8edf8a5b38649ce458dac19592ad4b283e76794243f08949"
+}

@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-7606622bf0d42b82bdda068031385ee05557ffe56aa3438d70a5052f053c81f7",
+  "op_id": "op-cold3-e1",
+  "op_fingerprint": "ea75afe094af79388b9f1820ae5c69e7a62535bf15428753a2c36d9e3ef424fe",
+  "assignment_id": "suite10-colddelta3",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 185,
+  "causal_predecessors": [
+    "evt-1651bf84e3ae82abd27e937c26c1038f7ad569633f873d52347b373ee99ae0b8"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cold3-worker",
+    "agent_generation_digest": "sha256:cold3-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T04:39:43.639681623Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-888e5a3fae81",
+        "kind": "finding",
+        "reference": "assignments/scratch/cold3-scratch/out/p7.log",
+        "text": "S1 README: a content-oversized tree with 47 small files keeps a neighbour that plans 'remove' alone, 3 recycles, nothing removed; README says 'Content is different: repeated recycles do progress' (README:182,190)."
+      }
+    }
+  },
+  "hash": "c378fccb34281ffd81e689a7332866cfc60539a52e85232142fcdfd7919733d0"
+}

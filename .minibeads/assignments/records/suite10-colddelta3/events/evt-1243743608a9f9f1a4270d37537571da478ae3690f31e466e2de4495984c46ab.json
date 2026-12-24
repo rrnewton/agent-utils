@@ -1,0 +1,85 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-1243743608a9f9f1a4270d37537571da478ae3690f31e466e2de4495984c46ab",
+  "op_id": "op-cold3-finish",
+  "op_fingerprint": "e22c8a63d89b344789b567a0c37ed1390a52bf396363ba9beae2c1bdf558e06e",
+  "assignment_id": "suite10-colddelta3",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 193,
+  "causal_predecessors": [
+    "evt-e9dfefbd15405daca458102281fdabebeb67b0dcb15a1485bbfb81a367b4ae20"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cold3-worker",
+    "agent_generation_digest": "sha256:cold3-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T04:39:51.476866978Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "cold-delta3"
+        ],
+        "handoff_ref": "assignments/scratch/cold3-scratch/handoff-colddelta3.md",
+        "validation_refs": [
+          "assignments/scratch/cold3-scratch/out/p1-p3.log",
+          "assignments/scratch/cold3-scratch/out/p4-strace.log",
+          "assignments/scratch/cold3-scratch/out/p5-p6.log",
+          "assignments/scratch/cold3-scratch/out/p7.log",
+          "assignments/scratch/cold3-scratch/out/cli-smoke.log",
+          "assignments/scratch/cold3-scratch/out/lib-tests.log",
+          "assignments/scratch/cold3-scratch/scripts/run-probes.sh"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "READY for the exit review, no must-fix, no data at risk: prior entry-refusal must-fix closed (three-state EntryFit, probed in reversed/FIFO/skipped orders); six should-fix, first S1 README claim about content starvation (P7) and S2 Fits blaming earlier trees when the tree grew; human hash unchanged"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "not-applicable",
+          "detail": "no disk declaration on this assignment"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: assignments/scratch/cold3-scratch/out/p1-p3.log, assignments/scratch/cold3-scratch/out/p4-strace.log, assignments/scratch/cold3-scratch/out/p5-p6.log, assignments/scratch/cold3-scratch/out/p7.log, assignments/scratch/cold3-scratch/out/cli-smoke.log, assignments/scratch/cold3-scratch/out/lib-tests.log, assignments/scratch/cold3-scratch/scripts/run-probes.sh"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: assignments/scratch/cold3-scratch/out/p1-p3.log, assignments/scratch/cold3-scratch/out/p4-strace.log, assignments/scratch/cold3-scratch/out/p5-p6.log, assignments/scratch/cold3-scratch/out/p7.log, assignments/scratch/cold3-scratch/out/cli-smoke.log, assignments/scratch/cold3-scratch/out/lib-tests.log, assignments/scratch/cold3-scratch/scripts/run-probes.sh"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: assignments/scratch/cold3-scratch/out/p1-p3.log, assignments/scratch/cold3-scratch/out/p4-strace.log, assignments/scratch/cold3-scratch/out/p5-p6.log, assignments/scratch/cold3-scratch/out/p7.log, assignments/scratch/cold3-scratch/out/cli-smoke.log, assignments/scratch/cold3-scratch/out/lib-tests.log, assignments/scratch/cold3-scratch/scripts/run-probes.sh"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "73fd1098c77c42bea6348dbf4956d0d56f8e60441c539cd74cc5d1358a8a6b93"
+}

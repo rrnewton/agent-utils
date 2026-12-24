@@ -1,0 +1,40 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-7bdf90ceb3c6837e57f0f73bd7f4c00edaf9db67b02f9fa2b6fddc1b09c78ddc",
+  "op_id": "op-cold3-claim",
+  "op_fingerprint": "e0ce558e16336b4656a07c7565cdf1ed94df6b44a201e3255888542976d1e5c6",
+  "assignment_id": "suite10-colddelta3",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 183,
+  "causal_predecessors": [
+    "evt-d39da0c012489342a73c52ff54fac5a6dc3e5ee0f9cd29246bc25ba73ac92da7"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cold3-worker",
+    "agent_generation_digest": "sha256:cold3-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T04:25:45.223237461Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "claimed",
+    "payload": {
+      "claim": {
+        "schema": "mb-assignment-claim/1",
+        "assignment_id": "suite10-colddelta3",
+        "holder": {
+          "registry": "dev-agent-utils",
+          "lane": "suite10-cold3-worker",
+          "agent_generation_digest": "sha256:cold3-worker-20261223"
+        },
+        "generation": 1,
+        "claimed_at": "2026-12-24T04:25:45.223237461Z",
+        "until": "2026-12-24T08:25:45.223237461Z",
+        "op_id": "op-cold3-claim"
+      },
+      "to_state": "working"
+    }
+  },
+  "hash": "3aa5e788ff938d371268280ea55898a4256e5f670603190654c5d5a76895c5ce"
+}
