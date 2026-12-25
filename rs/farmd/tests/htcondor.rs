@@ -3264,12 +3264,18 @@ class Case:
     "executor":{"kind":"podman","image":IMG,"binary":str(fake)}}}}))
   (d/"l").mkdir(); self.sock=d/"l/l.sock"; self.p=None; self.launch()
  def launch(self):
-  old=self.sock.stat().st_ino if self.sock.exists() else None
+  # A dead launcher's socket inode can be reused by the next bind.
+  self.sock.unlink(missing_ok=True)
   env={k:v for k,v in os.environ.items() if not k.startswith("CONTAINERS_")}
-  self.p=subprocess.Popen([BIN,"htcondor","launcher","--config",str(self.d/"worker.json"),"--node","ep1",
-   "--socket",str(self.sock),"--execute-root",str(self.d/"execute"),"--log",str(self.d/"log.jsonl")],
-   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env)
-  wait(lambda:self.sock.exists() and (old is None or self.sock.stat().st_ino!=old),"socket")
+  with (self.d/"launcher.stderr").open("w+") as err:
+   self.p=subprocess.Popen([BIN,"htcondor","launcher","--config",str(self.d/"worker.json"),"--node","ep1",
+    "--socket",str(self.sock),"--execute-root",str(self.d/"execute"),"--log",str(self.d/"log.jsonl")],
+    stdout=subprocess.DEVNULL,stderr=err,env=env)
+   def listening():
+    if self.p.poll() is not None:
+     err.seek(0); raise AssertionError(f"{self.name}: launcher exited {self.p.returncode}: {err.read()}")
+    return self.sock.exists()
+   wait(listening,"socket")
  def stop(self):
   if self.p:
    try: self.p.send_signal(signal.SIGCONT)

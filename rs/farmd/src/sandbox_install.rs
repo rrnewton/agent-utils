@@ -142,11 +142,11 @@ mod tests {
         }
     }
 
-    fn client(server_key: &str, release_keys: &[String]) -> install::Client {
+    fn client(server_key: &str, release_keys: &[String], token_file: &Path) -> install::Client {
         serde_json::from_value(serde_json::json!({
             "server": "https://farm.example/farm-api/v1",
             "server_key": server_key,
-            "token_file": "/redirected/away/client.token",
+            "token_file": token_file,
             "backend_config": null,
             "worker_config": null,
             "release_keys": release_keys,
@@ -177,9 +177,10 @@ mod tests {
         let binary = if cfg!(windows) { "farmd.exe" } else { "farmd" };
         std::fs::write(prefix.join("bin").join(binary), b"x").unwrap();
         let key = "a".repeat(64);
+        let original_token = tmp.0.join("redirected/away/client.token");
         let config = install::ClientConfig {
             schema: install::CLIENT_SCHEMA.into(),
-            client: client(&key, &["b".repeat(64)]),
+            client: client(&key, &["b".repeat(64)], &original_token),
         };
         std::fs::write(
             prefix.join("config").join("client.json"),
@@ -201,10 +202,7 @@ mod tests {
             found[0].client().unwrap().token_file.as_deref(),
             Some(&*token)
         );
-        assert_eq!(
-            found[0].token_file(),
-            PathBuf::from("/redirected/away/client.token")
-        );
+        assert_eq!(found[0].token_file(), original_token);
         std::fs::write(&token, b"secret\n").unwrap();
         assert_eq!(found[0].token_file(), token);
     }
@@ -231,7 +229,8 @@ mod tests {
         let (farm, other) = ("a".repeat(64), "c".repeat(64));
         let pinned = vec!["b".repeat(64)];
         let fresh = vec!["d".repeat(64)];
-        let old = [client(&farm, &[]), client(&farm, &pinned)];
+        let token = std::env::temp_dir().join("client.token");
+        let old = [client(&farm, &[], &token), client(&farm, &pinned, &token)];
         assert_eq!(carried_release_keys(&[], Some(&farm), &old), pinned);
         assert_eq!(carried_release_keys(&fresh, Some(&farm), &old), fresh);
         assert!(carried_release_keys(&[], Some(&other), &old).is_empty());

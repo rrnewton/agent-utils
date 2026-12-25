@@ -6192,7 +6192,7 @@ mod tests {
         // victim already in state. The mismatched candidate is the
         // case; the matching one beside it is what makes the fixture
         // able to fail, since it really does mark that victim.
-        let d = dir("manifest-launcher");
+        let d = dir("manifest-launcher-pinned-mismatch");
         let root = d.join("execute");
         std::fs::create_dir_all(&root).unwrap();
         let mut w = worker_json(&d, "ep1", "internal", false);
@@ -6319,7 +6319,8 @@ mod tests {
                 "the control never displaced anything, so the case above proves nothing"
             );
             state.lock().unwrap().remove(&bg);
-            assert_eq!(running.join().unwrap().0, 0);
+            let (rc, _, why, _) = running.join().unwrap();
+            assert_eq!(rc, 0, "{why}");
         });
         assert!(matching.join("started").exists());
         assert!(state.lock().unwrap().is_empty());

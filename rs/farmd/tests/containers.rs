@@ -297,13 +297,17 @@ int main(int argc, char **argv) {
                 ? "set" : "unset",
             access("/etc/hosts", F_OK) == 0);
         fputs("nproc=", f); fflush(f);
-        if (!fork()) { dup2(fileno(f), 1);
-            /* The bundled loader, since the host paths nproc was
-               linked against don't exist in the scratch image. */
-            execl("/guest-ld.so", "guest-ld.so", "--library-path", "/guest-lib",
-                  "/nproc", (char *)0); _exit(127); }
-        int st = 0; wait(&st); fclose(f);
-        return WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : 3;
+        pid_t child = fork();
+        if (child == 0) {
+            dup2(fileno(f), STDOUT_FILENO);
+            setenv("LD_LIBRARY_PATH", "/guest-lib", 1);
+            execl("/nproc", "nproc", (char *)0);
+            perror("exec /nproc"); _exit(127);
+        }
+        int st = 0;
+        pid_t exited = child < 0 ? -1 : waitpid(child, &st, 0);
+        fclose(f);
+        return exited == child && child > 0 && WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : 3;
     }
     if (argc > 1 && !strcmp(argv[1], "planted")) {
         FILE *f = fopen("/work/out.txt", "w");
@@ -445,21 +449,17 @@ fn ldd_closure(ldd: &str) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// Where one closure entry lands in the image, or None for a host
-/// interpreter the bundled loader replaces (nproc's). Names decide
-/// the destination, never the host path, so the layout inside can't
-/// drift with the host's library directories.
-fn bundle_dest(name: &str) -> Option<PathBuf> {
-    if name == "/guest-ld.so" {
-        Some(PathBuf::from("guest-ld.so"))
-    } else if name.starts_with('/') {
-        None
+/// Libraries live in a single directory. An ELF interpreter stays at
+/// the path recorded in its binary so the kernel can execute it directly.
+fn bundle_dest(name: &str) -> PathBuf {
+    if let Some(interpreter) = name.strip_prefix('/') {
+        PathBuf::from(interpreter)
     } else {
         assert!(
             Path::new(name).file_name().is_some_and(|f| f == name),
             "ldd name {name:?} isn't a library name"
         );
-        Some(Path::new("guest-lib").join(name))
+        Path::new("guest-lib").join(name)
     }
 }
 
@@ -467,14 +467,12 @@ fn bundle_dest(name: &str) -> Option<PathBuf> {
 /// Podman, a compiler, or rootless builds are unavailable. No pull.
 ///
 /// The guest carries its loader and libraries at fixed in-image
-/// paths rather than mirroring the host's. A static guest would be
-/// simpler still, but static libc isn't installed everywhere this
+/// paths. A static guest would be simpler, but static libc isn't installed everywhere this
 /// runs, and a fallback would leave the dynamic path — the one that
 /// broke — as the untested one on exactly those boxes. Naming
 /// `/guest-ld.so` as the interpreter and `/guest-lib` as the rpath
-/// means nothing at runtime consults a search path, a cache, or the
-/// host's layout, and the real host `nproc` runs through that same
-/// loader.
+/// gives the guest a fixed library layout. Bundle `nproc`'s own
+/// interpreter for direct execution, including multicall binaries.
 fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
     let ctx = dir.join("ctx");
     std::fs::create_dir_all(ctx.join("guest-lib")).unwrap();
@@ -508,28 +506,30 @@ fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
         cmd.arg(ctx.join(bin));
         let ldd = run(clean_linker_env(&mut cmd));
         let text = String::from_utf8_lossy(&ldd.stdout).into_owned();
-        assert!(
-            ldd.status.success(),
-            "ldd {bin}: {text}{}",
-            String::from_utf8_lossy(&ldd.stderr)
-        );
+        let stderr = String::from_utf8_lossy(&ldd.stderr);
+        if bin == "nproc"
+            && [text.trim(), stderr.trim()]
+                .iter()
+                .any(|line| matches!(*line, "not a dynamic executable" | "statically linked"))
+        {
+            continue;
+        }
+        assert!(ldd.status.success(), "ldd {bin}: {text}{stderr}");
         let mut bundled = 0;
         for (name, src) in ldd_closure(&text) {
-            let Some(rel) = bundle_dest(&name) else {
-                continue;
-            };
-            let dst = ctx.join(&rel);
+            let dst = ctx.join(bundle_dest(&name));
             // The guest goes first and wins a shared name: its loader
             // and libc are one matched pair, and an nproc whose rpath
             // resolves a different libc mustn't replace half of it.
             if dst.exists() {
                 continue;
             }
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
             std::fs::copy(&src, &dst).unwrap();
             assert!(
                 std::fs::metadata(&dst).unwrap().len() > 0,
                 "bundled {} is empty",
-                rel.display()
+                dst.display()
             );
             bundled += 1;
         }
@@ -600,26 +600,28 @@ fn guest_bundle_ignores_host_library_paths() {
             .collect::<Vec<_>>(),
         vec![
             (
-                Some(PathBuf::from("guest-lib/libc.so.6")),
+                PathBuf::from("guest-lib/libc.so.6"),
                 PathBuf::from("/opt/elsewhere/lib/libc.so.6")
             ),
             (
-                Some(PathBuf::from("guest-ld.so")),
+                PathBuf::from("guest-ld.so"),
                 PathBuf::from("/lib64/ld-linux-x86-64.so.2")
             ),
         ]
     );
-    // nproc keeps its host interpreter in ldd's output, and the
-    // bundle drops that line rather than recreating the host path.
+    // nproc's interpreter needs its original path inside the image.
     let nproc = "\tlinux-vdso.so.1 (0x00007f0000000000)\n\
         \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000000000)\n\
         \t/lib64/ld-linux-x86-64.so.2 (0x00007f0000000000)\n";
     assert_eq!(
         ldd_closure(nproc)
             .iter()
-            .filter_map(|(name, _)| bundle_dest(name))
+            .map(|(name, _)| bundle_dest(name))
             .collect::<Vec<_>>(),
-        vec![PathBuf::from("guest-lib/libc.so.6")]
+        vec![
+            PathBuf::from("guest-lib/libc.so.6"),
+            PathBuf::from("lib64/ld-linux-x86-64.so.2"),
+        ]
     );
     assert!(std::panic::catch_unwind(|| { ldd_closure("\tlibc.so.6 => not found\n") }).is_err());
 }
@@ -778,7 +780,18 @@ fn podman_job_custody_and_negatives() {
         for (prof, milli, width) in cases {
             let id = farm.submit_milli(&format!("{prof}{milli}"), prof, 60, milli);
             let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
-            assert_eq!(s["job"]["state"], "succeeded", "{milli}: {s}");
+            if s["job"]["state"] != "succeeded" {
+                let (_, log) = farmd::request(
+                    &farm.addr,
+                    &farm.key,
+                    Some(&farm.tokens["me"]),
+                    "get-log",
+                    json!({"job_id": id, "offset": 0}),
+                    &[],
+                )
+                .unwrap();
+                panic!("{prof} {milli}: {s}\n{}", String::from_utf8_lossy(&log));
+            }
             let text = farm.out_text(&id, &s);
             println!("MEASURED container {prof} {milli} millicores: {text:?}");
             let field = |k: &str| {
