@@ -4104,6 +4104,17 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
         None => None,
     };
     let effective_scope = requested_scope.unwrap_or_else(|| {
+        if cfg!(windows)
+            && mode == "gui"
+            && o.get("request").is_none()
+            && o.get("code-file").is_none()
+            && !o.flag("yes")
+        {
+            // Open a machine reinstall on the scope that owns its existing connection.
+            if !machine_install_defaults().server_key.is_empty() {
+                return "machine";
+            }
+        }
         if mode == "status" {
             let m = machine_install_defaults();
             if PathBuf::from(&m.config_dir).join("client.json").is_file() {

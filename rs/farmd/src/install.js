@@ -26,6 +26,12 @@ const scopeMachineRadio = document.getElementById("scope-machine");
 const scopeMigrationNote = document.getElementById("scope-migration-note");
 const elevationBanner = document.getElementById("elevation-banner");
 const relaunchAdminBtn = document.getElementById("relaunch-admin-btn");
+const connectionChoice = document.getElementById("connection-choice");
+const reuseConnectionRadio = document.getElementById("connection-reuse");
+const newConnectionRadio = document.getElementById("connection-new");
+const connectionCodeFields = document.getElementById("connection-code-fields");
+const connBox = document.getElementById("f-connection-code");
+const pasteCodeBtn = document.getElementById("paste-code-btn");
 let formSeeded = false;
 let closed = false;
 let lastState = null;
@@ -56,6 +62,32 @@ function applyScopeDefaults(state, scope) {
     document.getElementById("f-token-file").value = src.token_file || "";
   }
   updateScopeBanners(state);
+  updateConnectionChoice(state, true);
+  summary.textContent = summaryFor(state);
+}
+function existingConnection(state) {
+  if (!state.machine_defaults || state.code_from_file) return null;
+  if (selectedScope === "machine" && state.machine_defaults.server_key) return state.machine_defaults;
+  return state.user_defaults?.server_key ? state.user_defaults : null;
+}
+function updateConnectionChoice(state, scopeChanged = false) {
+  const existing = existingConnection(state);
+  const reuse = !!existing && !newConnectionRadio.checked;
+  const wasReusing = connBox.disabled;
+  connectionChoice.hidden = !existing;
+  connectionCodeFields.hidden = reuse;
+  connBox.disabled = reuse;
+  if (reuse && (!wasReusing || scopeChanged)) {
+    // Clear the pasted code and undo its preview of the replacement server.
+    connBox.value = "";
+    document.getElementById("f-server").value = existing.server;
+    document.getElementById("f-server-key").value = existing.server_key;
+    inspectConnectionCode();
+  } else if (wasReusing && !reuse && scopeChanged) {
+    const defaults = selectedScope === "machine" ? state.machine_defaults : state.user_defaults;
+    document.getElementById("f-server").value = defaults.server;
+    document.getElementById("f-server-key").value = defaults.server_key;
+  }
 }
 function updateScopeBanners(state) {
   if (!state) return;
@@ -63,7 +95,7 @@ function updateScopeBanners(state) {
   if (scopeMigrationNote) {
     if (isMachine && state.per_user_existing) {
       scopeMigrationNote.hidden = false;
-      scopeMigrationNote.textContent = "Upgrading from your existing per-user install (farmd " + state.per_user_existing + "). Your current farm connection will be moved automatically unless you paste a new connection code.";
+      scopeMigrationNote.textContent = "Upgrading from your existing per-user install (farmd " + state.per_user_existing + ").";
     } else {
       scopeMigrationNote.hidden = true;
       scopeMigrationNote.textContent = "";
@@ -78,6 +110,8 @@ function updateScopeBanners(state) {
 function seedForm(defaults, state) {
   if (!defaults || formSeeded) return;
   formSeeded = true;
+  reuseConnectionRadio.checked = true;
+  newConnectionRadio.checked = false;
   if (state && state.install_scope === "machine") {
     selectedScope = "machine";
   }
@@ -129,13 +163,12 @@ function headingFor(state) {
 function summaryFor(state) {
   switch (state.phase) {
     case "setup":
-      return state.code_from_file
-        ? "Connection code loaded from file. Click Install to continue. No files have been changed yet."
-        : state.existing_version
-          ? "Your existing connection will be kept; paste a new code only to re-pair."
-          : "Paste your connection code below and click Install. No files have been changed yet.";
+      if (state.code_from_file) return "Connection code loaded from file. Click Install to continue. No files have been changed yet.";
+      if (existingConnection(state)) return "Your farm connection was found. Choose how to connect and click Install.";
+      if (!state.machine_defaults && state.existing_version) return "Your existing connection will be kept; paste a new code only to re-pair.";
+      return "Paste your connection code below and click Install. No files have been changed yet.";
     case "planned":
-      return state.existing_version && !state.code_from_file
+      return !state.machine_defaults && state.existing_version && !state.code_from_file
         ? "Your existing connection will be kept; paste a new code only to re-pair."
         : "Review the files below, then click Install. No files have been changed yet.";
     case "running":
@@ -181,6 +214,7 @@ function draw(state) {
       scopeSection.hidden = !state.machine_defaults;
     }
     updateScopeBanners(state);
+    updateConnectionChoice(state);
     if (state.code_from_file && connBox && !connBox.value) {
       connBox.placeholder = "(loaded from --code-file — leave blank to use it, or paste a different code)";
       const st = document.getElementById("pairing-status");
@@ -280,8 +314,6 @@ function decodeConnectionCode(raw) {
   return null;
 }
 
-const connBox = document.getElementById("f-connection-code");
-const pasteCodeBtn = document.getElementById("paste-code-btn");
 function inspectConnectionCode() {
   const raw = (connBox?.value || "").trim();
   const st = document.getElementById("pairing-status");
@@ -304,6 +336,11 @@ function inspectConnectionCode() {
     if (st) st.textContent = "Could not decode connection code; paste the full farmd1_... string from your farm portal.";
   }
 }
+for (const radio of [reuseConnectionRadio, newConnectionRadio]) {
+  radio.addEventListener("change", () => {
+    if (lastState && radio.checked) updateConnectionChoice(lastState);
+  });
+}
 if (connBox) {
   connBox.addEventListener("input", inspectConnectionCode);
   connBox.addEventListener("change", inspectConnectionCode);
@@ -312,7 +349,7 @@ if (pasteCodeBtn && connBox) {
   pasteCodeBtn.addEventListener("click", async () => {
     try {
       const txt = await navigator.clipboard.readText();
-      if (txt) {
+      if (txt && !connBox.disabled) {
         connBox.value = txt.trim();
         inspectConnectionCode();
       }
@@ -336,7 +373,7 @@ if (copyPubBtn) {
 
 async function submitPlan() {
   outcome.textContent = "";
-  const connCode = (connBox?.value || "").trim();
+  const connCode = connBox.disabled ? "" : connBox.value.trim();
   const sshTarget = (document.getElementById("f-ssh-target")?.value || "").trim();
   const sshRemote = (document.getElementById("f-ssh-remote")?.value || "").trim();
   const sshIdentity = (document.getElementById("f-ssh-identity")?.value || "").trim();
@@ -412,12 +449,13 @@ setupForm.addEventListener("submit", async (ev) => {
 button.addEventListener("click", async () => {
   button.disabled = true;
   try {
-    if (lastState && lastState.phase === "setup") {
+    if (lastState?.phase === "setup" || (!setupForm.hidden && lastState?.machine_defaults)) {
       const planned = await submitPlan();
       if (planned.phase !== "planned") {
         button.disabled = false;
         return;
       }
+      button.disabled = true;
     }
     await call("/api/apply", "POST");
   } catch (e) {

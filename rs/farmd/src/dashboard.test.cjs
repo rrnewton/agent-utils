@@ -327,23 +327,16 @@ test("jobs sort and filter, and a refresh keeps both", async () => {
     "a chosen value stays listed after its jobs have gone");
 });
 
-test("the finished installer displays the worker-aware connection summary", async () => {
+async function loadInstaller(state, respond = () => state) {
   const elements = new Map();
+  const requests = [];
   const element = () => ({
-    addEventListener() {},
+    listeners: {},
+    value: "",
+    addEventListener(name, fn) { this.listeners[name] = fn; },
     replaceChildren() {},
     appendChild() {},
   });
-  const state = {
-    phase: "done",
-    steps: [],
-    health: {
-      backend: { reachable: true },
-      jobs: { by_state: { running: 0, queued: 0 } },
-      workers: { fresh: 2, total: 4, running_reported: 4 },
-      tray: { summary: "running 4 jobs, 2 of 4 workers online" },
-    },
-  };
   const context = vm.createContext({
     URLSearchParams,
     document: {
@@ -355,10 +348,86 @@ test("the finished installer displays the worker-aware connection summary", asyn
     },
     location: { hash: "", pathname: "/" },
     history: { replaceState() {} },
-    fetch: async () => ({ ok: true, json: async () => state }),
+    setInterval() {},
+    fetch: async (url, opts) => {
+      const payload = opts.body && JSON.parse(opts.body);
+      requests.push({ url, payload });
+      return { ok: true, json: async () => url === "/api/install.json" ? state : respond(url) };
+    },
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "install.js"), "utf8"), context);
   await new Promise((resolve) => setImmediate(resolve));
+  return { elements, requests };
+}
+
+test("the finished installer displays the worker-aware connection summary", async () => {
+  const { elements } = await loadInstaller({
+    phase: "done",
+    steps: [],
+    health: {
+      backend: { reachable: true },
+      jobs: { by_state: { running: 0, queued: 0 } },
+      workers: { fresh: 2, total: 4, running_reported: 4 },
+      tray: { summary: "running 4 jobs, 2 of 4 workers online" },
+    },
+  });
   assert.equal(elements.get("outcome").textContent,
     "Connected to the farm: running 4 jobs, 2 of 4 workers online.");
+});
+
+test("Windows reinstall defaults to reuse and replans after changing the radio choice", async () => {
+  const user = { server: "https://existing.example/farm-api/v1", server_key: "a".repeat(64) };
+  const machine = { server: "127.0.0.1:7411", server_key: "" };
+  const state = {
+    phase: "setup", steps: [], install_scope: "machine", elevated: true,
+    defaults: machine, machine_defaults: machine, user_defaults: user,
+    existing_version: "0.65.0", per_user_existing: "0.65.0",
+  };
+  const { elements, requests } = await loadInstaller(state, () => ({ ...state, phase: "planned" }));
+  const reuse = elements.get("connection-reuse");
+  const replace = elements.get("connection-new");
+  const fields = elements.get("connection-code-fields");
+  const code = elements.get("f-connection-code");
+  const choose = (radio) => {
+    reuse.checked = radio === reuse;
+    replace.checked = radio === replace;
+    radio.listeners.change();
+  };
+  assert.equal(elements.get("connection-choice").hidden, false);
+  assert.equal(reuse.checked, true);
+  assert.equal(replace.checked, false);
+  assert.equal(fields.hidden, true);
+  assert.equal(code.disabled, true);
+  assert.equal(elements.get("f-server").value, user.server);
+
+  choose(replace);
+  assert.equal(fields.hidden, false);
+  assert.equal(code.disabled, false);
+  const replacement = { server: "https://new.example/farm-api/v1", server_key: "b".repeat(64) };
+  code.value = JSON.stringify(replacement);
+  code.listeners.input();
+  await elements.get("setup-form").listeners.submit({ preventDefault() {} });
+  assert.equal(requests.at(-1).payload.connection_code, JSON.stringify(replacement));
+  assert.equal(requests.at(-1).payload.client.server_key, replacement.server_key);
+
+  choose(reuse);
+  assert.equal(fields.hidden, true);
+  assert.equal(code.value, "");
+  await elements.get("apply").listeners.click();
+  assert.deepEqual(requests.slice(-2).map(({ url }) => url), ["/api/plan", "/api/apply"]);
+  assert.equal(requests.at(-2).payload.connection_code, undefined);
+  assert.equal(requests.at(-2).payload.client.server, user.server);
+  assert.equal(requests.at(-2).payload.client.server_key, user.server_key);
+});
+
+test("Windows shows the code box on a fresh connection or with an explicit code file", async () => {
+  const defaults = { server: "127.0.0.1:7411", server_key: "" };
+  const existing = { ...defaults, server_key: "a".repeat(64) };
+  const state = { phase: "setup", steps: [], defaults, machine_defaults: defaults, existing_version: "0.65.0" };
+  for (const props of [{ user_defaults: defaults }, { user_defaults: existing, code_from_file: true }]) {
+    const { elements } = await loadInstaller({ ...state, ...props });
+    assert.equal(elements.get("connection-choice").hidden, true);
+    assert.equal(elements.get("connection-code-fields").hidden, false);
+    assert.equal(elements.get("f-connection-code").disabled, false);
+  }
 });

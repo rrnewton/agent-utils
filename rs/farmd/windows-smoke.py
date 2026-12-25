@@ -536,8 +536,15 @@ def main() -> int:
 
         # Interactive setup GUI (no --request): starts in setup phase,
         # exchanges its handoff code, and plans from a POSTed request.
+        program_data = d / "program-data"
+        machine_config = program_data / "farmd" / "config" / "client.json"
+        machine_config.parent.mkdir(parents=True)
+        machine_config.write_text(json.dumps({"schema": "farmd/client/v1", "client": req["client"]}),
+                                  encoding="utf-8")
         setup_gui = subprocess.Popen(
             [str(farmd), "install", "gui", "--listen", "127.0.0.1:0", "--no-open"],
+            env={**os.environ, "PROGRAMDATA": str(program_data), "PROGRAMFILES": str(d / "program-files"),
+                 "LOCALAPPDATA": str(d / "local-app-data")},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             encoding="utf-8")
         try:
@@ -555,6 +562,12 @@ def main() -> int:
                 + f"Authorization: Bearer {gui_code}\r\nContent-Length: 0\r\n\r\n".encode())
             gui_token = json.loads(body).get("token", "") if st == 200 else ""
             check("setup gui handoff exchanges code", st == 200 and bool(gui_token), str(st))
+            st, body = http(gui_port, b"GET /api/install.json HTTP/1.1\r\n" + gui_host
+                            + f"Authorization: Bearer {gui_token}\r\n\r\n".encode())
+            state_doc = json.loads(body) if st == 200 else {}
+            check("setup gui opens on the existing machine connection",
+                  state_doc.get("install_scope") == "machine"
+                  and (state_doc.get("defaults") or {}).get("server_key") == SERVER_KEY)
             plan_payload = json.dumps(req).encode("utf-8")
             st, body = http(
                 gui_port, b"POST /api/plan HTTP/1.1\r\n" + gui_host
