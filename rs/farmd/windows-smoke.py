@@ -106,6 +106,20 @@ def smoke_machine_tray_task(farmd: pathlib.Path, root: pathlib.Path) -> None:
             return subprocess.run(["schtasks", "/Query", "/TN", r"\farmd-tray", *opts],
                                   capture_output=True, timeout=10)
 
+        # Exports can omit defaults and render principals as names. Read
+        # the effective task principal and normalize the group to its SID.
+        principal_script = r"""
+$ErrorActionPreference = 'Stop'
+$scheduler = New-Object -ComObject 'Schedule.Service'
+$scheduler.Connect()
+$principal = $scheduler.GetFolder('\').GetTask('farmd-tray').Definition.Principal
+$group = $principal.GroupId
+if ($group -and $group -notlike 'S-1-*') {
+    $group = [System.Security.Principal.NTAccount]::new($group).Translate(
+        [System.Security.Principal.SecurityIdentifier]).Value
+}
+'{0}|{1}|{2}' -f $group, $principal.LogonType, $principal.RunLevel
+"""
         try:
             for attempt in ("install", "reinstall"):
                 applied = subprocess.run(install, env=env, capture_output=True,
@@ -131,12 +145,14 @@ def smoke_machine_tray_task(farmd: pathlib.Path, root: pathlib.Path) -> None:
                     ("LogonTrigger", None), ("SessionStateChangeTrigger", "ConsoleConnect"),
                     ("SessionStateChangeTrigger", "SessionUnlock"),
                 ] and all(not t.findtext("t:UserId", namespaces=ns) for t in triggers))
-                principal = task.find("t:Principals/t:Principal", ns)
+                principal = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", principal_script],
+                    capture_output=True, text=True, timeout=15,
+                )
+                # TASK_LOGON_GROUP (4) and TASK_RUNLEVEL_LUA (0).
                 check("machine task uses the interactive Users group at least privilege",
-                      principal is not None and
-                      principal.findtext("t:GroupId", namespaces=ns) in (
-                          "S-1-5-32-545", r"BUILTIN\Users") and
-                      principal.findtext("t:RunLevel", namespaces=ns) == "LeastPrivilege")
+                      principal.returncode == 0 and principal.stdout.strip() == "S-1-5-32-545|4|0",
+                      (principal.stdout.strip() or principal.stderr.strip())[:250])
                 check("machine task allows multiple sessions",
                       task.findtext("t:Settings/t:MultipleInstancesPolicy", namespaces=ns) == "Parallel")
                 check("machine task launches the installed tray without a shell",
