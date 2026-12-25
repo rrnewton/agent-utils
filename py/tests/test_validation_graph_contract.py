@@ -270,9 +270,8 @@ def test_wrkslots_shards_cover_sixteen_way_partition() -> None:
         for step in config.steps
         if step.tag.startswith("python.wrkslots.shard-")
     }
-    # #2065: a shard's command names its shard in the namespace branch and in the fallback;
-    # each step still runs exactly one shard.
-    assert all(len(values) <= 1 for values in per_step.values()), per_step
+    # #2685 slice 2 took the fallback away, so a command names its shard once.
+    assert all(len(values) == 1 for values in per_step.values()), per_step
     shards = sorted(value for values in per_step.values() for value in values)
     assert shards == sorted(f"{index}/16" for index in range(16))
 
@@ -303,6 +302,42 @@ def test_wrkslots_shards_run_in_a_pid_namespace_and_the_host_step_runs_the_rest(
         assert "-m ordinary_environment" in host.cmd and "--component wrkslots" in host.cmd, tag
         assert "unshare" not in host.cmd, tag
         assert host.hint.resources.get("host-lifecycle") == 1, tag
+
+
+def test_namespace_shards_have_no_identity_fallback() -> None:
+    """#2685 slice 2: a namespace shard that can't get a namespace is red.
+
+    The old command probed unshare with its stderr discarded and ran the same
+    shard as an ordinary identity-namespace user when the probe failed, so
+    the step kept its namespace name while its exclusion fixture reached
+    real sudo. Each shard execs unshare directly now. That leaves the reason
+    where a reader can see it, since a missing program answers through
+    with-private-tmp and a denied namespace prints unshare's own words, and
+    it can't turn into different coverage behind a green step.
+    """
+
+    config = dag_from_path(REPO_ROOT / "validation.dag.yaml")
+    shards = [
+        step for step in config.steps if "validation-python-namespace-tests" in step.labels
+    ]
+    assert sorted(step.tag for step in shards) == sorted(
+        [f"python-lifecycle.namespace.shard-{index}" for index in range(6)]
+        + [f"python.wrkslots.shard-{index}" for index in range(16)]
+    )
+    for step in shards:
+        cmd = " ".join(step.cmd.split())
+        assert cmd.count("unshare --user --map-root-user --pid --fork --mount-proc") == 1, cmd
+        assert "exec " in cmd and "with-private-tmp --host-temp unshare " in cmd, cmd
+        assert "scripts/pid_namespace_init.py --" in cmd, cmd
+        assert "-m 'not ordinary_environment'" in cmd, cmd
+        assert len(_flag_values(step.cmd, "--shard")) == 1, cmd
+        for fallback in ("command -v unshare", "mount-proc true", "else", "if ", "||", "2>/dev/null"):
+            assert fallback not in cmd, (step.tag, fallback, cmd)
+    # make test keeps a fallback for a developer without namespaces, but it
+    # isn't silent any more, and its comment can't claim coverage doesn't move.
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "make test: unshare is unavailable" in makefile
+    assert "availability changes cost, never coverage" not in makefile
 
 
 def test_wrkslots_component_selection_includes_every_lifecycle_shard() -> None:

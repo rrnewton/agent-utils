@@ -51,6 +51,7 @@ sys.path.insert(0, str(PY_ROOT))
 from wrkslots import cli as wrkslots  # noqa: E402
 from wrkslots import slotimage  # noqa: E402
 from wrkslots import yamlconfig  # noqa: E402
+from wrkslots.tests import sudo_guard  # noqa: E402
 
 
 SYSTEM_GIT = Path("/usr/bin/git")
@@ -750,6 +751,51 @@ def test_exclusion_view_guard_fails_rather_than_skips_inside_a_gate(
     require_host_temp_exclusion_view(tmp_path, {})
 
 
+def test_validation_exclusion_fixture_decides_before_it_creates_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """#2685 slice 2: the branch decision is the fixture's first act.
+
+    The root command is patched to fail this case if it's reached, and the
+    tokened root mustn't exist afterwards, so a skip here can't be a case
+    that already ran sudo or left a directory behind. Both shapes go through
+    the real decision: an ordinary identity user without the opt-in skips by
+    this case's own name, and a namespace mapping host uid 0 refuses even
+    though euid is 0 inside, which is the shape the old euid test accepted.
+    """
+
+    project = tmp_path / "project"
+    token = hashlib.sha256(os.fsencode(str(project))).hexdigest()[:24]
+    root = Path("/tmp") / f".wrkslots-validation-exclusion.{token}"
+    assert not root.exists()
+
+    def reached(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("#2685: the fixture reached a root command it hadn't proved")
+
+    monkeypatch.setattr(wrkslots, "_root_validation_exclusion_command", reached)
+    uid_map = tmp_path / "uid_map"
+    decide = sudo_guard.validation_exclusion_mapped_root
+    shapes: list[tuple[str, int]] = []
+
+    def in_shape(case: str) -> bool:
+        text, euid = shapes[0]
+        uid_map.write_text(text, encoding="ascii")
+        return decide(case, uid_map_path=uid_map, euid=euid, environ={})
+
+    monkeypatch.setattr(sudo_guard, "validation_exclusion_mapped_root", in_shape)
+    shapes[:] = [("0 0 4294967295\n", 1000)]
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        install_validation_exclusion_fixture(project, monkeypatch, request)
+    assert request.node.nodeid in str(skipped.value), skipped.value
+    assert "WRKSLOTS_ALLOW_ROOT_TESTS=1" in str(skipped.value), skipped.value
+    assert not root.exists()
+
+    shapes[:] = [("0 0 1\n", 0)]
+    with pytest.raises(sudo_guard.UidMapRefusal, match="no row mapping host uid 0"):
+        install_validation_exclusion_fixture(project, monkeypatch, request)
+    assert not root.exists()
+
+
 def install_validation_exclusion_fixture(
     project: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -757,21 +803,20 @@ def install_validation_exclusion_fixture(
 ) -> Path:
     """Install a trusted-root fixture only in this test interpreter.
 
-    The fast local lifecycle partition runs as root in a mapped user namespace,
-    while hosted CI can forbid that namespace and fall back to an ordinary
-    identity-namespace process.  In the latter environment, use the same
-    passwordless, root-owned command boundary as production instead of assuming
-    that ``/data/misc`` exists or that the test interpreter is namespace root.
+    The namespace shards run as root in a mapped user namespace.  Slice 2 of
+    #2685 makes this fixture prove that mapping before it believes it, since
+    the old test -- euid 0 and not the identity map -- also accepted a
+    root-created namespace that maps host uid 0, and then ran root commands
+    directly there.  An ordinary identity-namespace user reaches the same
+    passwordless, root-owned command boundary as production only with
+    ``WRKSLOTS_ALLOW_ROOT_TESTS=1``.  Without the opt-in the case skips by
+    name outside a gate, which is what a bare hosted lane should say, and it
+    fails inside an admitted gate run, where a skip would lose it quietly.
+    The decision comes first, so a case that won't run creates nothing and
+    reaches no sudo site for the canary to record.
     """
 
-    identity_namespace = wrkslots._has_identity_user_namespace()
-    mapped_namespace_root = os.geteuid() == 0 and not identity_namespace
-    identity_namespace_user = os.geteuid() != 0 and identity_namespace
-    if not mapped_namespace_root and not identity_namespace_user:
-        raise AssertionError(
-            "validation exclusion fixture requires mapped namespace root or an "
-            "ordinary user in the initial identity namespace"
-        )
+    mapped_namespace_root = sudo_guard.validation_exclusion_mapped_root(request.node.nodeid)
     token = hashlib.sha256(os.fsencode(str(project))).hexdigest()[:24]
     root = Path("/tmp") / f".wrkslots-validation-exclusion.{token}"
     if project in _MAPPED_VALIDATION_EXCLUSION_PROJECTS:
@@ -7397,6 +7442,7 @@ def test_validation_exclusion_fixture_ignores_foreign_guard_across_teardown(
 def test_validation_exclusion_fixture_rejects_own_guard_in_shared_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Attribution by name still fails teardown on this fixture's misplaced guard."""
 
@@ -7407,6 +7453,12 @@ def test_validation_exclusion_fixture_rejects_own_guard_in_shared_root(
     finalizers: list[Callable[[], object]] = []
 
     class CollectingRequest:
+        # The fixture decides its branch by the case's node id (#2685 slice
+        # 2), so the fake carries the real node beside the finalizers it
+        # collects. Without it the case died on AttributeError before it
+        # could skip by name, fail in a gate or run.
+        node = request.node
+
         def addfinalizer(self, finalizer: Callable[[], object]) -> None:
             finalizers.append(finalizer)
 

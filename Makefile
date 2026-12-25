@@ -131,8 +131,11 @@ check-test-suite-selector:
 # while limiting them to the test and its children. Tests marked
 # `ordinary_environment` either manage child PIDs whose signal/reap behaviour must
 # remain host-visible or exercise the initial identity user namespace. Run that
-# partition outside unshare. If unprivileged namespaces are unavailable, run the
-# original single pytest command; availability changes cost, never coverage.
+# partition outside unshare. If unprivileged namespaces are unavailable, this
+# target still runs the original single pytest command, and it says so: the
+# validation shards have no such fallback (#2685 slice 2), while here the
+# exclusion fixture's cases skip by name instead of reaching sudo, so
+# availability does change coverage and the notice is what keeps that honest.
 # Resolve the real interpreter before unshare: a Python launcher that forks
 # cannot itself serve as the namespace init that reaps adopted children.
 test:
@@ -149,6 +152,7 @@ ifneq ($(TEST_SUITE),rust)
 		python3 -m pytest -q -c pyproject.toml --rootdir=. \
 			wrkslots/tests/test_lifecycle.py -m ordinary_environment; \
 	else \
+		echo "make test: unshare is unavailable, so this run stays in the identity namespace and the #2685 exclusion-fixture cases skip by name; the validation namespace shards fail instead" >&2 && \
 		python3 -m pytest -q; \
 	fi
 endif

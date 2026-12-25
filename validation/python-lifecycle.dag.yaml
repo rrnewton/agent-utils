@@ -27,18 +27,21 @@ steps:
   # `with-private-tmp --host-temp` (a fresh, owner-recorded, 5 GB-bounded root under
   # /tmp/aut-<uid>, removed at the end). Only private_tmp.HOST_TEMP_STEPS may; a contract
   # test fails any other step that does.
+  # #2685 slice 2: there's no identity-namespace fallback here any more. The old
+  # command probed unshare with its stderr discarded and ran the same shard as an
+  # ordinary user when the probe failed, so a host without namespaces read as a
+  # namespace shard while its exclusion fixture reached real sudo. The shard execs
+  # unshare directly now, which means a missing program answers 127 through
+  # with-private-tmp and a denied namespace prints unshare's own reason; either way
+  # the step is red rather than quietly different.
   - group: namespace
     job: shard-0
     desc: lifecycle namespace shard 1 of 6
     cmd: >-
-      cd py && if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
-      test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
+      cd py && test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec ../scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       ../scripts/pid_namespace_init.py -- python3 ../scripts/run_pytest_shard.py --shard 0/6 --
-      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment';
-      else exec ../scripts/with-private-tmp --host-temp python3 ../scripts/run_pytest_shard.py --shard 0/6 -- -q -c pyproject.toml
-      --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'; fi
+      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'
     jobs_flag: ""
     labels: [validation-workspace, validation-pytest-shards, validation-python-namespace-tests, component-wrkslots, needs-user-namespace]
     timeout: 14400
@@ -54,14 +57,10 @@ steps:
     job: shard-1
     desc: lifecycle namespace shard 2 of 6
     cmd: >-
-      cd py && if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
-      test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
+      cd py && test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec ../scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       ../scripts/pid_namespace_init.py -- python3 ../scripts/run_pytest_shard.py --shard 1/6 --
-      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment';
-      else exec ../scripts/with-private-tmp --host-temp python3 ../scripts/run_pytest_shard.py --shard 1/6 -- -q -c pyproject.toml
-      --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'; fi
+      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'
     jobs_flag: ""
     labels: [validation-workspace, validation-pytest-shards, validation-python-namespace-tests, component-wrkslots, needs-user-namespace]
     timeout: 14400
@@ -81,14 +80,10 @@ steps:
     job: shard-2
     desc: lifecycle namespace shard 3 of 6
     cmd: >-
-      cd py && if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
-      test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
+      cd py && test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec ../scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       ../scripts/pid_namespace_init.py -- python3 ../scripts/run_pytest_shard.py --shard 2/6 --
-      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment';
-      else exec ../scripts/with-private-tmp --host-temp python3 ../scripts/run_pytest_shard.py --shard 2/6 -- -q -c pyproject.toml
-      --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'; fi
+      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'
     jobs_flag: ""
     labels: [validation-workspace, validation-pytest-shards, validation-python-namespace-tests, component-wrkslots, needs-user-namespace]
     timeout: 14400
@@ -104,14 +99,10 @@ steps:
     job: shard-3
     desc: lifecycle namespace shard 4 of 6
     cmd: >-
-      cd py && if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
-      test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
+      cd py && test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec ../scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       ../scripts/pid_namespace_init.py -- python3 ../scripts/run_pytest_shard.py --shard 3/6 --
-      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment';
-      else exec ../scripts/with-private-tmp --host-temp python3 ../scripts/run_pytest_shard.py --shard 3/6 -- -q -c pyproject.toml
-      --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'; fi
+      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'
     jobs_flag: ""
     labels: [validation-workspace, validation-pytest-shards, validation-python-namespace-tests, component-wrkslots, needs-user-namespace]
     timeout: 14400
@@ -127,14 +118,10 @@ steps:
     job: shard-4
     desc: lifecycle namespace shard 5 of 6
     cmd: >-
-      cd py && if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
-      test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
+      cd py && test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec ../scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       ../scripts/pid_namespace_init.py -- python3 ../scripts/run_pytest_shard.py --shard 4/6 --
-      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment';
-      else exec ../scripts/with-private-tmp --host-temp python3 ../scripts/run_pytest_shard.py --shard 4/6 -- -q -c pyproject.toml
-      --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'; fi
+      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'
     jobs_flag: ""
     labels: [validation-workspace, validation-pytest-shards, validation-python-namespace-tests, component-wrkslots, needs-user-namespace]
     timeout: 14400
@@ -150,14 +137,10 @@ steps:
     job: shard-5
     desc: lifecycle namespace shard 6 of 6
     cmd: >-
-      cd py && if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
-      test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
+      cd py && test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec ../scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       ../scripts/pid_namespace_init.py -- python3 ../scripts/run_pytest_shard.py --shard 5/6 --
-      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment';
-      else exec ../scripts/with-private-tmp --host-temp python3 ../scripts/run_pytest_shard.py --shard 5/6 -- -q -c pyproject.toml
-      --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'; fi
+      -q -c pyproject.toml --rootdir=. wrkslots/tests/test_lifecycle.py -m 'not ordinary_environment'
     jobs_flag: ""
     labels: [validation-workspace, validation-pytest-shards, validation-python-namespace-tests, component-wrkslots, needs-user-namespace]
     timeout: 14400

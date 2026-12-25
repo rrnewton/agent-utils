@@ -8,7 +8,7 @@ labels:
 - wrkslots
 - safety
 created_at: 2026-12-01T11:50:00-05:00
-updated_at: 2026-12-01T11:50:00-05:00
+updated_at: 2026-12-25T05:15:00-05:00
 ---
 
 # Description
@@ -64,3 +64,7 @@ Slice 1 cold review (READY, with three fold-ins: the Rust test build refuses wit
 - `require_setuid_helper` is defined but not yet called: under the backstop a setuid test fails rather than skips. The slice 3 inventory finds and marks them.
 - Local suites may go red before slice 3: `sudo_available`'s probe writes a canary line, and tests that fake a sudo exec behind a patched subprocess now refuse first.
 - `py/tests` has the marker but not the backstop.
+
+[galaxy-preview] Slice 2 is built over cd1ac43c, and this issue stays open for slice 3 and the owner's gate choice. The exclusion fixture now proves namespace root from a strictly parsed `/proc/self/uid_map` -- euid 0 inside, a row covering it, and no row mapping host uid 0 anywhere, including at another inside uid -- while parse errors and mappings that prove neither branch refuse in every environment. An ordinary identity-namespace user takes the sudo branch only with `WRKSLOTS_ALLOW_ROOT_TESTS=1`; without it the case skips by its own node id outside a gate and fails inside an admitted gate run, with a leaked run id named in the skip rather than failing a local run. All 22 namespace shards exec unshare directly, so a missing program or a denied namespace is a red step carrying the real reason instead of the same shard quietly running as an ordinary user. `make test` keeps its fallback for a developer without namespaces, and it now prints that the fixture cases skip.
+
+One correction is worth keeping here. The twelve bare cases the December 22 packets described as reaching the guard in fixture setup -- the nine `after-ownerless-validate-*` boundaries of `test_result_recorded_frozen_removal_resumes_from_its_journal`, both salvage parametrizations and the submodules case -- don't use this fixture on cd1ac43c, because the frozen-resume stack that moved them into the namespace partition never landed. They still carry `ordinary_environment` and reach production sudo themselves, so slice 2 changes what the fixture cases say on a bare lane and doesn't make those twelve hosted-green. That needs the resume move or the slice 3 inventory, and nobody should dispatch a hosted run expecting slice 2 alone to clear them.

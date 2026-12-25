@@ -5974,7 +5974,7 @@ exclusion, validate deletion without salvage, unread handoffs, process use, path
 operations, hash-chain corruption, missing compatibility views, and later-participant recovery.
 
 The default test run uses a PID namespace for tests that only need isolated process evidence and
-runs five host-visible process tests separately. This changes test cost, not coverage or assertions.
+runs five host-visible process tests separately. The validation shards have no fallback when a namespace isn't available, so they'll go red rather than quietly testing something else; `make test` still runs and prints what its fallback costs.
 
 **No test reaches real sudo (#2685).** The Python test suites (the wrkslots suite and the
 repository's shared suite) mark their run with `WRKSLOTS_TEST_NO_SUDO=1`, and the `wrkslotsd`
@@ -5991,8 +5991,12 @@ privilege there; a test that needs a setuid helper fails there rather than runni
 Every session's summary names the guard's state, even under `-q`. Production never sets the
 marker. For now, inside an admitted gate run (its `runs/<id>.json` exists; a leaked
 `GATE_ADMISSION_RUN_ID` does not count) the marker and the flag stay off, and a marker inherited
-from the shell that started the gate is removed, so gates run as they did before, until the owner
-chooses how gates handle root tests.
+from the shell that started the gate is removed, so the production sudo sites a gate's host steps
+reach still run until the owner chooses how gates handle root tests. Slice 2 narrowed that in one
+place: the validation-exclusion fixture proves namespace root from a strictly parsed
+`/proc/self/uid_map` with no row mapping host uid 0, its sudo branch needs the opt-in and
+otherwise skips by name outside a gate and fails inside an admitted one, and the namespace
+shards exec `unshare` directly instead of falling back to an ordinary user.
 
 ### Host-context removal handoff
 

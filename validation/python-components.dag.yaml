@@ -479,18 +479,21 @@ steps:
   # items refused on their 60/75 s budget). Cases that need host-visible process identities or
   # the initial user namespace are marked ordinary_environment and run in wrkslots.host-0..2 below,
   # under the host-lifecycle cap the lifecycle host shards use.
+  # #2685 slice 2: there's no identity-namespace fallback here any more. The old
+  # command probed unshare with its stderr discarded and ran the same shard as an
+  # ordinary user when the probe failed, so a host without namespaces read as a
+  # namespace shard while its exclusion fixture reached real sudo. The shard execs
+  # unshare directly now, which means a missing program answers 127 through
+  # with-private-tmp and a denied namespace prints unshare's own reason; either way
+  # the step is red rather than quietly different.
   - group: wrkslots
     job: shard-0
     desc: wrkslots non-lifecycle Python tests, shard 1 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 0/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 0/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -510,14 +513,10 @@ steps:
     job: shard-1
     desc: wrkslots non-lifecycle Python tests, shard 2 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 1/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 1/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -532,14 +531,10 @@ steps:
     job: shard-2
     desc: wrkslots non-lifecycle Python tests, shard 3 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 2/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 2/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -554,14 +549,10 @@ steps:
     job: shard-3
     desc: wrkslots non-lifecycle Python tests, shard 4 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 3/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 3/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -582,14 +573,10 @@ steps:
     job: shard-4
     desc: wrkslots non-lifecycle Python tests, shard 5 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 4/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 4/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -604,14 +591,10 @@ steps:
     job: shard-5
     desc: wrkslots non-lifecycle Python tests, shard 6 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 5/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 5/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -626,14 +609,10 @@ steps:
     job: shard-6
     desc: wrkslots non-lifecycle Python tests, shard 7 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 6/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 6/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -648,14 +627,10 @@ steps:
     job: shard-7
     desc: wrkslots non-lifecycle Python tests, shard 8 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 7/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 7/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -675,14 +650,10 @@ steps:
     job: shard-8
     desc: wrkslots non-lifecycle Python tests, shard 9 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 8/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 8/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -697,14 +668,10 @@ steps:
     job: shard-9
     desc: wrkslots non-lifecycle Python tests, shard 10 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 9/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 9/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -719,14 +686,10 @@ steps:
     job: shard-10
     desc: wrkslots non-lifecycle Python tests, shard 11 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 10/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 10/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -741,14 +704,10 @@ steps:
     job: shard-11
     desc: wrkslots non-lifecycle Python tests, shard 12 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 11/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 11/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -763,14 +722,10 @@ steps:
     job: shard-12
     desc: wrkslots non-lifecycle Python tests, shard 13 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 12/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 12/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -785,14 +740,10 @@ steps:
     job: shard-13
     desc: wrkslots non-lifecycle Python tests, shard 14 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 13/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 13/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -807,14 +758,10 @@ steps:
     job: shard-14
     desc: wrkslots non-lifecycle Python tests, shard 15 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 14/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 14/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
@@ -829,14 +776,10 @@ steps:
     job: shard-15
     desc: wrkslots non-lifecycle Python tests, shard 16 of 16
     cmd: >-
-      if command -v unshare >/dev/null 2>&1 &&
-      unshare --user --map-root-user --pid --fork --mount-proc true >/dev/null 2>&1; then
       test_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')" &&
       exec scripts/with-private-tmp --host-temp unshare --user --map-root-user --pid --fork --mount-proc "$test_python"
       scripts/pid_namespace_init.py -- python3 scripts/run_component_tests.py --component wrkslots --shard 15/16 --
-      -q -m 'not ordinary_environment';
-      else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 15/16 --
-      -q -m 'not ordinary_environment'; fi
+      -q -m 'not ordinary_environment'
     deps: [wrkslots.build-rust]
     artifact_deps:
       - step: wrkslots.build-rust
