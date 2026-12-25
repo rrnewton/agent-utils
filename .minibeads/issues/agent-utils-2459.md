@@ -8,7 +8,7 @@ labels:
 - hot-host
 - remove
 created_at: 2026-11-28T07:53:00-05:00
-updated_at: 2026-12-05T00:26:00-05:00
+updated_at: 2026-12-25T08:31:00+00:00
 ---
 
 # Description
@@ -54,3 +54,7 @@ Related:
 - #954: the per-submodule growth of the item budget.
 
 2026-12-05, cl-flaketriage: the three `test_shared_submodules.py` remove cases quarantined under this issue (`test_remove_accepts_shared_placed_submodule_in_flat_layout`, `test_remove_never_loses_index_only_blob_of_private_clone`, `test_remove_keeps_every_linked_worktree_index_of_private_clone`) ran out on 2026-12-05 with this fix not landed. Each is extended to 2026-12-12, with 'fix not landed, #2459 open' on its line, and they stay with this issue. If this is still unfixed on 2026-12-12, they go back to the liaison (no silent extension).
+
+[galaxy-preview] 2026-12-25: the budget cause closed with #2219 wrkslots-cpu-time-budgets on 2026-11-28, hours after this issue was filed, so the Dec 5 extension's "fix not landed" was stale. The item deadline counts the item's own CPU plus reaped and live-sampled children at the same nominal limits, the wall bound left is a hang backstop of max(10x, 300 s) that names itself, deterministic tests inject both clocks, and the census, salvage pregather, lock-free validation and deferred deletion all run outside the registry lock, whose locked phase only rechecks identity and writes records. None of that was visible in a gate, because #3444 quarantine-expiry-ignored kept deselecting the trio in every mixed shard after their date passed.
+
+#3444 removes the three marks deliberately, so nothing returns to a hot gate by accident, and its gate is the namespaced evidence this issue asks for. What keeps this issue open is the rest: no load1 >= 237 remove run has been recorded, the Rust remove writer still has no item budget at all (it's fixture-only and refuses several Python corners by name), and the shard runner's 600 s per-test wall timeout sits below a trio-shaped item's 750 s hang backstop, so the three cases carry the established `timeout(1800)` backstop and a hot red means the CPU budget or its hang backstop speaking in its own words, still to be classified with controls.

@@ -292,6 +292,10 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # effects, so use the conservative all-workspace test boundary.
     ("py/tests/__init__.py", frozenset({PYTHON, PYTHON_COMPONENT_TESTS})),
     ("py/tests/conftest.py", frozenset({PYTHON, PYTHON_COMPONENT_TESTS})),
+    # Both conftests import the shared load quarantine (#3444
+    # quarantine-expiry-ignored), so it also reaches the lifecycle shards
+    # that collect only the wrkslots tree.
+    ("py/load_quarantine.py", frozenset({PYTHON, PYTHON_COMPONENT_TESTS, PYTEST_SHARDS})),
     # Browser assets are also owned by wrkviz through the component manifest; this group adds the
     # real browser checks to that component's unit/package/cross closure.
     ("py/wrkviz/static/", frozenset({TIMELINE_BROWSER, PYTHON})),
@@ -3876,6 +3880,12 @@ def self_test() -> int:
         ["py/tests/__init__.py", "py/tests/conftest.py"],
         {PYTHON, PYTHON_COMPONENT_TESTS},
         "shared pytest infrastructure selects typing and Python component tests without Rust",
+    )
+    expect(
+        ["py/load_quarantine.py"],
+        {PYTHON, PYTHON_COMPONENT_TESTS, PYTEST_SHARDS},
+        "the shared load quarantine reaches both conftests, lifecycle shards included",
+        {"repository-infrastructure"},
     )
     expect(
         ["py/pyproject.toml"],

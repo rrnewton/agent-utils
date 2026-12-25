@@ -18,6 +18,19 @@ def test_quarantine_sample_marked() -> None:
 def test_quarantine_sample_plain() -> None:
     pass
 
+# Dated samples for the mixed-session tests (#3444
+# quarantine-expiry-ignored): one quarantine long past its expiry, which
+# runs, and one whose date is far in the future, which doesn't. The
+# bodies stay empty because collection is what's under test.
+@pytest.mark.load_quarantine(issue="#3444", expires="2000-01-01")
+def test_quarantine_sample_expired() -> None:
+    pass
+
+
+@pytest.mark.load_quarantine(issue="#3444", expires="2999-01-01")
+def test_quarantine_sample_future() -> None:
+    pass
+
 
 def _collect(extra_env: dict[str, str]) -> str:
     env = dict(os.environ)

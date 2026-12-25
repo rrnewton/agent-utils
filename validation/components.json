@@ -77,6 +77,7 @@
       "test_files": [
         "py/agentctl/foreign/tests/test_agent_runner.py",
         "py/agentctl/foreign/tests/test_backends.py",
+        "py/agentctl/foreign/tests/test_load_quarantine_foreign.py",
         "py/agentctl/foreign/tests/test_mcp_server.py",
         "py/agentctl/foreign/tests/test_ownership.py",
         "py/tests/test_agent_queue_schema.py",
@@ -414,6 +415,7 @@
         "cross/differential.py",
         "py/dagrun/gh_resolve.py",
         "py/gitconfig_guard.py",
+        "py/load_quarantine.py",
         "py/pr_landing_planner/gh_resolve.py",
         "py/pyproject.toml",
         "py/tests/js/browser/",
@@ -506,6 +508,7 @@
         "py/tests/test_gitconfig_guard.py",
         "py/tests/test_host_image.py",
         "py/tests/test_live_scope_drill.py",
+        "py/tests/test_load_quarantine_mixed.py",
         "py/tests/test_memory_floor.py",
         "py/tests/test_model_smoke.py",
         "py/tests/test_nightly_report.py",

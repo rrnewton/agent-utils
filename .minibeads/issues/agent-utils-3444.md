@@ -8,7 +8,7 @@ labels:
 - validation
 - quarantine
 created_at: 2026-12-25T07:12:00+00:00
-updated_at: 2026-12-25T07:12:00+00:00
+updated_at: 2026-12-25T08:31:00+00:00
 ---
 
 # Description
@@ -106,3 +106,9 @@ Found while judging the gate for #3384 shared-submodule-worktree-pin and
 run solo once instead. This issue is the coverage gap, not a defect in that
 stack. Related: #2459 wrkslots-remove-item-wallclock-budget and
 #1403 restore-drill-load-flake.
+
+[galaxy-preview] 2026-12-25: `py/load_quarantine.py` is the one implementation both conftests register with, and it decides once per session. Each tree keeps its own quarantined and expired lists and its own opt-in, `-m load_quarantine` still asks for the marked cases themselves, and the git stand-in cases stay with the wrkslots source. The summary is checked against the collection the session kept, so a shard lists an expired case only when it holds it; pytest's own filtering and the shard partition, which `scripts/run_pytest_shard.py` now records before it deselects, explain an absence, and anything else that removes an expired case is a named runner fault that fails the session. Mixed-session tests cover both directions in both trees, each opt-in alone, the mark expression, a rogue hook in both its polite and silent shapes, and two real shards judged by their timing inventories.
+
+The three #2459 cases come out of quarantine deliberately in the same change rather than by expiry. #2219 wrkslots-cpu-time-budgets already made the item budget CPU-primary with deterministic tests, and the long removal work runs outside the registry lock now, so the Dec 5 note saying the fix hadn't landed was stale. #2459 stays open for its hot-host and Rust-parity criteria, and the gate for this change is the namespaced evidence: if a case of the trio reds there, it gets classified with controls rather than waived, with the runner's 600 s per-test wall timeout sitting below the item's 750 s hang backstop as a named risk.
+
+The cold review then pushed the judgement later, since a hook at collection finish or in the run loop could still delete an expired case under a green banner; the summary now judges `session.items` at session finish and only upgrades a pass or a no-tests result. Session safety wins over expiry and a negated mark expression isn't an opt-in, a typo in the marker refuses by name before any opt-in, foreign-tree ownership has committed tests in both orders, and the trio carries the established `timeout(1800)` backstop, because the runner's 600 s default bounds the whole test while the item's 750 s backstop covers only pre-deletion work.

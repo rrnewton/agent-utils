@@ -42,6 +42,7 @@ from pathlib import Path
 
 import pytest
 
+import load_quarantine
 from agentctl import agent as agentctl_agent
 from dagrun.perflog import PROFILE_DIR_ENV
 from dagrun.sizing import BUILD_JOBS_ENV, OPERATOR_BUILD_JOBS_ENV
@@ -161,41 +162,29 @@ from wrkslots.tests.sudo_guard import SudoGuard, summary_lines  # noqa: E402
 _sudo_guard = SudoGuard.start(no_new_privs=False)
 
 
-#: Opt-in for load-quarantined cases (#1403 restore-drill-load-flake).
-_QUARANTINE_ENV = "AGENTCTL_INCLUDE_QUARANTINED"
+def pytest_configure(config: pytest.Config) -> None:
+    """Register this tree with the shared load quarantine (#1403, #3444).
 
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_collection_modifyitems(
-    config: pytest.Config, items: list[pytest.Item]
-) -> None:
-    """Exclude load-quarantined cases by default (#1403).
-
-    Cases marked ``load_quarantine`` failed in gates under host load and
-    passed solo; they stay runnable on demand with
-    ``AGENTCTL_INCLUDE_QUARANTINED=1`` or ``-m load_quarantine``. This
-    runs before the shard plugin partitions the collection, so shards
-    stay disjoint and complete over the cases that remain, and every
-    excluded case is named below and in the terminal summary.
+    ``py/load_quarantine.py`` holds the one implementation both conftests
+    use, because a session that also collects ``py/wrkslots/tests`` loads
+    both and separate hooks deselected each other's expired cases. This
+    tree is the fallback source: items outside every registered tree,
+    such as ``py/agentctl/foreign/tests``, belong to the general session
+    this conftest describes.
     """
 
-    if _os.environ.get(_QUARANTINE_ENV) == "1":
-        return
-    markexpr = config.getoption("markexpr", default="") or ""
-    if "load_quarantine" in markexpr:
-        return
-    kept: list[pytest.Item] = []
-    quarantined: list[pytest.Item] = []
-    for item in items:
-        if item.get_closest_marker("load_quarantine") is not None:
-            quarantined.append(item)
-        else:
-            kept.append(item)
-    if quarantined:
-        config.hook.pytest_deselected(items=quarantined)
-        items[:] = kept
-    config._quarantined_nodeids = [item.nodeid for item in quarantined]  # type: ignore[attr-defined]
-
+    load_quarantine.register(
+        config,
+        load_quarantine.Source(
+            name="py/tests",
+            root=Path(__file__).resolve().parent,
+            opt_in_env="AGENTCTL_INCLUDE_QUARANTINED",
+            quarantined_heading=(
+                "load-quarantined cases excluded by default (#1403 restore-drill-load-flake)"
+            ),
+            fallback=True,
+        ),
+    )
 
 #: Session-wide guard against tests writing the real global git config
 #: (#1474 tests-rewrite-global-gitconfig). Started before collection so
@@ -247,16 +236,6 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
     if sentinel_note:
         terminalreporter.write_sep("=", "global git config guard (#1474)")
         terminalreporter.write_line(f"  note: {sentinel_note}")
-    nodeids = getattr(terminalreporter.config, "_quarantined_nodeids", [])
-    if nodeids:
-        terminalreporter.write_sep(
-            "=", "load-quarantined cases excluded by default (#1403 restore-drill-load-flake)"
-        )
-        for nodeid in nodeids:
-            terminalreporter.write_line(f"  quarantined: {nodeid}")
-        terminalreporter.write_line(
-            "  run them with AGENTCTL_INCLUDE_QUARANTINED=1 or -m load_quarantine"
-        )
 
 
 @pytest.fixture(autouse=True)

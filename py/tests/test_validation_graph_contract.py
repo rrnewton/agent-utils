@@ -970,6 +970,11 @@ def test_shared_pytest_infrastructure_selects_every_actual_consumer() -> None:
     )
 
     assert component_tests <= _selected_tags_for_paths(["py/tests/conftest.py"])
+    # Both conftests import the shared load quarantine (#3444), so it
+    # reaches the lifecycle shards beside every component test.
+    assert component_tests | sharded_tests <= _selected_tags_for_paths(
+        ["py/load_quarantine.py"]
+    )
     assert sharded_tests <= _selected_tags_for_paths(["scripts/run_pytest_shard.py"])
     assert namespace_tests <= _selected_tags_for_paths(["scripts/pid_namespace_init.py"])
 

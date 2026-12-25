@@ -518,6 +518,15 @@ class _ShardPlugin:
         for item in selected:
             item.user_properties.append(("nodeid", item.nodeid))
             item.user_properties.append(("family", _family(item.nodeid)))
+        # The load quarantine checks its expired cases against the final
+        # collection and fails the session on a removal no selection
+        # asked for (#3444 quarantine-expiry-ignored), so a partition
+        # records what it gave to other shards before it deselects. The
+        # attribute name is the contract with py/load_quarantine.py,
+        # which this script can't import.
+        config._pytest_shard_deselected_nodeids = {  # type: ignore[attr-defined]
+            item.nodeid for item in deselected
+        }
         if deselected:
             config.hook.pytest_deselected(items=deselected)
         items[:] = selected
