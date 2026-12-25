@@ -181,6 +181,20 @@
 }
 
 /*
+ * `#3448 reader-bar-view-buttons`: Pace takes the narrow column, Read the
+ * rest. The owner, of pacing beside Read: "pacing doesn't need to be big
+ * like the read button" — both tiles measured 143.5px in Channel at 375px,
+ * because each took an equal share of what was left. Pace opens a popover a
+ * reader adjusts rarely, so it stands at the small column's width (still a
+ * 56px target, R9, with its word inside it) and Read keeps the thumb's edge
+ * with everything the room gives it (R3). Only while Read stands: a call's
+ * tile is Sound and Clear beside Hang up and Talk, and doesn't move.
+ */
+#control-pane:has(> #read-aloud:not([hidden])) {
+  grid-template-columns: 3.5rem 3.5rem 1fr;
+}
+
+/*
  * A voice that cannot be paced (`#2053 vibe-talk-pace-has-no-effect`): the tile
  * itself is muted, not only the stepper inside its popover, so the fact is on
  * the closed bar. The `.bar-button[aria-disabled="true"]` fade (0.45) borrowed
@@ -194,10 +208,10 @@
 /* `#442 read-strip-order`. While a read plays, Read is its Pause and Stop stands beside it, both
    under the thumb: the tile takes a fourth column for the time Stop is shown, and gives it back.
    Stop takes the new column on Read's LEFT, so Read keeps the edge a thumb reaches for without
-   looking and a blind tap to pause never lands on Stop. At 375px each of the three wide columns
-   is still well over a 44px target. */
+   looking and a blind tap to pause never lands on Stop. Pace's narrow column (`#3448`) is what
+   pays for it: Stop and Read share the rest and stay well over 48px. */
 #control-pane:has(> #read-aloud-stop:not([hidden])) {
-  grid-template-columns: 3.5rem 1fr 1fr 1fr;
+  grid-template-columns: 3.5rem 3.5rem 1fr 1fr;
 }
 
 #control-pane:has(> #read-aloud-stop:not([hidden])) #read-aloud {
@@ -235,8 +249,10 @@
 
    Every rule here is scoped to the jumps being shown, which is only while a
    document is open: with no document open the tile is exactly as it was. The
-   columns are 3.5rem (Sound over the audio toggle), 4.5rem (the jumps), Pace
-   and Read, with Stop's own column on Read's left while a read plays. The
+   columns are 3.5rem (Sound over the audio toggle), 5rem for the jumps
+   ("Last mention" has to fit inside its own button, `#3448`), Pace's narrow
+   3.5rem, and Read with the rest, Stop taking its own share of that rest on
+   Read's left while a read plays. The
    jumps' 44px rows are the touch target, and they make the first column's
    pair 44px too (38px before). */
 #control-pane #doc-jumps[hidden] {
@@ -244,11 +260,11 @@
 }
 
 #control-pane:has(> #doc-jumps:not([hidden])) {
-  grid-template-columns: 3.5rem 4.5rem 1fr 1fr;
+  grid-template-columns: 3.5rem 5rem 3.5rem 1fr;
 }
 
 #control-pane:has(> #doc-jumps:not([hidden])):has(> #read-aloud-stop:not([hidden])) {
-  grid-template-columns: 3.5rem 4.5rem 1fr 1fr 1fr;
+  grid-template-columns: 3.5rem 5rem 3.5rem 1fr 1fr;
 }
 
 #control-pane:has(> #doc-jumps:not([hidden])) #read-speed {
@@ -294,6 +310,14 @@
   text-transform: uppercase;
   white-space: nowrap;
   color: var(--muted);
+}
+
+/* `#3448`: a jump with nowhere to go looks that way before it's pressed.
+   The bar's aria-disabled fade, borrowed whole as the unpaceable tile
+   borrows it above; the press itself still answers in the error panel,
+   so no cursor says it can't be asked. */
+#control-pane .doc-jump[aria-disabled="true"] {
+  opacity: 0.45;
 }
 
 /* Only while the reader row is the pane's content: with a call up, Sound and

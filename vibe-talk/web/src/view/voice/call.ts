@@ -4747,6 +4747,16 @@ function renderControls() {
   if (deps.currentScreen === "main" && deps.currentView === "docs") {
     deps.el("control-pane").hidden = !deps.docsReaderOpen;
   }
+  // `#3448 reader-bar-view-buttons`: the open document's jumps are this
+  // pane's, so this draw owns them too. The Documents view used to show
+  // them on an open and hide them only on its own list, which took them
+  // into Channel and Voice beside buttons they have nothing to do with;
+  // a call has the pane instead, so they stand down there as well.
+  try {
+    deps.el("doc-jumps").hidden = !deps.docsReaderOpen || live;
+  } catch {
+    // A host without the jump buttons keeps the pane as it was.
+  }
   deps.el("read-aloud").hidden = !reading;
   // `#2283 vibe-talk-root-has-rules`. Read standing, on the root beside its own `hidden`:
   // the dock's keyboard and reader-hidden gates read it (with `data-read-active` below)

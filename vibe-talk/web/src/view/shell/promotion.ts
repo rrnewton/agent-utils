@@ -5,8 +5,8 @@
 // action in the menu is not on the toolbar. Discuss used to break it, drawn in both
 // (`#discuss-open` on the bar, `#discuss-menu-open` in the menu). On a desk the bar has
 // free room between Discuss and the rest of the bar; that room is spent, in a fixed
-// priority order, on the menu's actions: Fold read, then Expand all / Collapse all as
-// one slot, then Summaries. As many as fit are promoted; the rest stay in the menu. A
+// priority order, on the menu's actions: the folding actions as one slot
+// (`#3448 reader-bar-view-buttons`), then Summaries. As many as fit are promoted; the rest stay in the menu. A
 // phone has the same rule and, having little room, keeps mostly the menu.
 //
 // DISCUSS IS PINNED (`#1502 discuss-button-pinned-regression`, owner request 045). `#1470`
@@ -33,8 +33,8 @@
 // and the pressed style are the read-toggle lane's (`#1399`): this module writes
 // neither, it only chooses where each element lives.
 
-/** Promotion candidates, highest priority first. Expand all / Collapse all share one slot: they act on the same folding, and promoting one without the other would strand the way back. Discuss is absent on purpose: `#1502` pins it to the bar (see above). */
-export const PROMOTION_ORDER = Object.freeze(["fold-read", "expand-collapse", "summaries"] as const);
+/** Promotion candidates, highest priority first. Expand all, Collapse all and Fold read share one slot (`#3448`): they fold and unfold the same list, so they stand together on the bar or together in the hamburger, never split between the two by whatever room a resize happens to leave. Discuss is absent on purpose: `#1502` pins it to the bar (see above). */
+export const PROMOTION_ORDER = Object.freeze(["folding", "summaries"] as const);
 
 /** What one candidate's promotion decision rests on: its measured width and whether it has work to do here. */
 export interface PromotionCandidate {
@@ -91,10 +91,22 @@ export function decidePromotion(
   return promoted;
 }
 
+/**
+ * The hamburger's order, whole (`#3448 reader-bar-view-buttons`): the
+ * folding actions together, then Summaries, Discuss, the Reader box,
+ * Show hidden and the empty line. The markup says the same thing, and
+ * `apply` restores it whenever promotion has moved anything, because a
+ * demoted item looking for the sibling it had at startup found that
+ * sibling gone as often as not and landed after the empty line.
+ */
+export const MENU_ORDER = Object.freeze([
+  "expand-all", "collapse-all", "todo-filter", "summarise",
+  "discuss-menu-open", "reader-box", "docs-show-hidden", "action-menu-empty",
+] as const);
+
 /** The single-element candidates: element ids in the menu, in menu order. Discuss is absent: it is a pair, handled apart. */
 const MOVABLE: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  "fold-read": Object.freeze(["todo-filter"]),
-  "expand-collapse": Object.freeze(["expand-all", "collapse-all"]),
+  folding: Object.freeze(["expand-all", "collapse-all", "todo-filter"]),
   summaries: Object.freeze(["summarise"]),
 });
 
@@ -120,15 +132,6 @@ export interface Promotion {
 /** Make the promotion controller. Nothing starts promoted; Discuss needs no promotion (`#1502`). */
 export function createPromotion(deps: PromotionDependencies): Promotion {
   let promoted: Set<string> = new Set();
-  // Where each movable element sat in the menu, so demotion puts it back in place
-  // rather than appending it wherever the menu happens to end.
-  const homeNext = new Map<string, HTMLElement | null>();
-  for (const ids of Object.values(MOVABLE)) {
-    for (const id of ids) {
-      const element = deps.el(id);
-      homeNext.set(id, (element.nextElementSibling as HTMLElement | null) ?? null);
-    }
-  }
 
   /**
    * An element's layout width. A candidate in the closed menu has none (the menu is
@@ -227,17 +230,38 @@ export function createPromotion(deps: PromotionDependencies): Promotion {
             if (element.parentNode !== pack) pack.appendChild(element);
             element.classList?.add("promoted-action");
           } else {
-            if (element.parentNode !== menu) {
-              const anchor = homeNext.get(id);
-              if (anchor && anchor.parentNode === menu) menu.insertBefore(element, anchor);
-              else menu.appendChild(element);
-            }
+            if (element.parentNode !== menu) menu.appendChild(element);
             element.classList?.remove("promoted-action");
           }
         }
       }
+      restoreMenuOrder(menu);
     }
     if (changed) deps.renderActionMenu();
+  }
+
+  /**
+   * Put the menu's own children back in `MENU_ORDER`, only where they
+   * aren't already. Re-appending standing nodes on every redraw would
+   * take the focus off an item a keyboard reader is on, and a resize
+   * observer redraws often; a menu promotion borrowed from holds a
+   * subsequence, which is already in order and moves nothing.
+   */
+  function restoreMenuOrder(menu: HTMLElement): void {
+    const wanted: HTMLElement[] = [];
+    for (const id of MENU_ORDER) {
+      try {
+        const element = deps.el(id);
+        if (element.parentNode === menu) wanted.push(element);
+      } catch {
+        // A host without that item keeps the rest in order.
+      }
+    }
+    const standing = Array.from(menu.children as unknown as ArrayLike<HTMLElement>)
+      .filter((child) => wanted.includes(child));
+    if (standing.length === wanted.length
+      && standing.every((child, index) => child === wanted[index])) return;
+    for (const element of wanted) menu.appendChild(element);
   }
 
   function refresh(): void {

@@ -33,6 +33,7 @@ import { documentLoadFailure, safeSourceHref } from "./loadfailure.ts";
 import { bookmarkBlockIn, bookmarkChunkOnScreen, bookmarkWords } from "./bookmark.ts";
 import type { DocBookmark } from "./bookmark.ts";
 import type { DocumentLoadFailure } from "./loadfailure.ts";
+import type { DocumentMention } from "./types.ts";
 
 /** What the reader asks of the page. */
 export interface DocumentsReaderDependencies {
@@ -85,6 +86,21 @@ export interface DocumentsReaderDependencies {
   stopSpeaking?(key: string): unknown;
   onBack(): unknown;
   onStatus?(text: string): unknown;
+  /**
+   * `#3448 reader-bar-view-buttons`: the row a document answer carried,
+   * mentions included. A reload, a deep link and a channel link on a
+   * first visit all open a document the list hasn't drawn, and the
+   * newest-100 list window wouldn't hold an old one anyway; the answer
+   * is what knows. Unscoped, as the server sends it — the view applies
+   * `#3417`'s channel scope before React or a jump acts on it.
+   */
+  onDocumentRow?(key: string, row: { title?: string; file_name?: string; mentions: DocumentMention[] }): unknown;
+  /**
+   * `#3448`: loading `key` ended in a failure the reader drew. A row may
+   * already have landed; where none did, the view stops saying the
+   * document is still loading.
+   */
+  onDocumentLoadFailed?(key: string): unknown;
   /**
    * Open the document `key` in the reader, through the view's one open path
    * (the same entry a list tap uses), for a tap on a marked in-document link
@@ -269,6 +285,7 @@ interface DocumentAnswer {
     issue_status?: unknown;
     fetching?: unknown;
     fetch_error?: unknown;
+    mentions?: unknown;
   } | null;
   content: unknown;
   outline: unknown;
@@ -284,6 +301,26 @@ function asAnswer(value: unknown): DocumentAnswer {
     content: record.content,
     outline: record.outline,
   };
+}
+
+/** The mentions a document row carries, read strictly: a mention without its channel and message names nowhere to jump. */
+function mentionsOf(value: unknown): DocumentMention[] {
+  if (!Array.isArray(value)) return [];
+  const mentions: DocumentMention[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const row = entry as Record<string, unknown>;
+    if (typeof row.channel_id !== "string" || typeof row.message_id !== "string") continue;
+    mentions.push({
+      channel_id: row.channel_id,
+      message_id: row.message_id,
+      thread_id: typeof row.thread_id === "string" ? row.thread_id : null,
+      posted_ms: typeof row.posted_ms === "number" ? row.posted_ms : null,
+      author: typeof row.author === "string" ? row.author : "",
+      label: typeof row.label === "string" ? row.label : null,
+    });
+  }
+  return mentions;
 }
 
 /** The strings among `value`, in order; none where it is not a list of them. */
@@ -2526,12 +2563,24 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    * what the redraw does not force it to drop, and never scrolls.
    * Answers the title drawn, for a failure that may stand over it.
    */
+  /** `#3448`: hand the view the row this answer carried, where it carried one. */
+  function reportRow(key: string, answer: DocumentAnswer): void {
+    const doc = answer.document;
+    if (doc === null) return;
+    deps.onDocumentRow?.(key, {
+      ...(typeof doc.title === "string" ? { title: doc.title } : {}),
+      ...(typeof doc.file_name === "string" ? { file_name: doc.file_name } : {}),
+      mentions: mentionsOf(doc.mentions),
+    });
+  }
+
   function drawAnswer(
     key: string,
     answer: DocumentAnswer,
     highlightTerms: readonly string[] | undefined,
     options: { firstContent: boolean; scrollHighlight: boolean },
   ): string {
+    reportRow(key, answer);
     markdown = typeof answer.content === "string" ? answer.content : null;
     const body = deps.byId("doc-body");
     if (markdown !== null) {
@@ -2730,6 +2779,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         // (`#1980`). Best effort — the original failure is reported either way.
         try {
           const row = asAnswer(await deps.api(path));
+          if (current()) reportRow(key, row);
           knownUrl = row.document?.url;
           const fileName = row.document?.file_name;
           if (typeof fileName === "string" && fileName !== "") titleText = fileName;
@@ -2749,6 +2799,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       // Said once, where the reader is looking (`#2241`); only a host with
       // no body to draw in says it on the status line.
       if (!drawn) deps.onStatus?.(failure.reason);
+      deps.onDocumentLoadFailed?.(key);
     };
     let outcome: FetchOutcome;
     try {
@@ -2864,6 +2915,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       const failure = documentLoadFailure(error, undefined);
       const drawn = drawLoadFailure(failure, key, () => open(key, highlightTerms));
       if (!drawn) deps.onStatus?.(failure.reason);
+      deps.onDocumentLoadFailed?.(key);
       throw error;
     }
     if (!current()) return;
@@ -2885,6 +2937,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       }).catch(() => {});
       return;
     }
+    reportRow(key, answer);
     // The held index identity: the file name, as the list names an unfetched
     // row — its title may be the linking message — with kind and source.
     const fileName = answer.document?.file_name;

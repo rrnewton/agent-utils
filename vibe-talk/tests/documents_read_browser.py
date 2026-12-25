@@ -1043,8 +1043,13 @@ def screenshot_matrix(browser: Browser, base: str, out: Path) -> None:
         press(page, "read-aloud-stop")
         wait_stopped(page)
         page.evaluate("() => document.getElementById('doc-jump-discussion').click()")
+        # `#3448 reader-bar-view-buttons`: the panel that stays, not the
+        # status line, and it offers the last mention.
         page.wait_for_function(
-            "() => (document.getElementById('status')?.textContent || '').includes('No discussion yet')",
+            "() => !document.getElementById('error-wrap').hidden"
+            " && (document.getElementById('error')?.textContent || '')"
+            ".includes('No discussion of this document yet')"
+            " && document.getElementById('error-action')?.textContent === 'Jump to last mention'",
             timeout=20_000)
         page.screenshot(path=str(docs / f"documents-{scheme}-phone412-discussion-notice.png"))
         ctx.close()

@@ -6,16 +6,17 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { moduleForTests } from "../../../web/build.mjs";
 
 const PROMOTION = await moduleForTests("src/view/shell/promotion.ts");
-const { decidePromotion, createPromotion, PROMOTION_ORDER } = PROMOTION;
+const { decidePromotion, createPromotion, PROMOTION_ORDER, MENU_ORDER } = PROMOTION;
 
 /** Candidates at fixed measured widths, in the owner's priority order. Discuss is not
  * among them: `#1502` pins it to the bar, so only these three promote by measured fit. */
 function candidates(overrides = {}) {
-  const widths = { "fold-read": 80, "expand-collapse": 180, summaries: 95 };
+  const widths = { folding: 260, summaries: 95 };
   return PROMOTION_ORDER.map((key) => ({
     key,
     width: overrides[key]?.width ?? widths[key],
@@ -24,7 +25,7 @@ function candidates(overrides = {}) {
 }
 
 test("#1502: Discuss is not a promotion candidate at all", () => {
-  assert.deepStrictEqual([...PROMOTION_ORDER], ["fold-read", "expand-collapse", "summaries"]);
+  assert.deepStrictEqual([...PROMOTION_ORDER], ["folding", "summaries"]);
 });
 
 test("#1470: with room for everything, every candidate is promoted in priority order", () => {
@@ -33,9 +34,9 @@ test("#1470: with room for everything, every candidate is promoted in priority o
 });
 
 test("#1470: with room for some, a prefix is promoted and the tail stays in the menu", () => {
-  // 80 fits 200; adding the 180-wide expand/collapse slot does not.
-  const promoted = decidePromotion(200, candidates(), new Set());
-  assert.deepStrictEqual([...promoted], ["fold-read"]);
+  // The 260-wide folding slot fits 300; adding Summaries does not.
+  const promoted = decidePromotion(300, candidates(), new Set());
+  assert.deepStrictEqual([...promoted], ["folding"]);
 });
 
 test("#1470: with room for none, nothing is promoted — the phone's ordinary state", () => {
@@ -44,22 +45,22 @@ test("#1470: with room for none, nothing is promoted — the phone's ordinary st
 });
 
 test("#1470: an unavailable candidate is never promoted, however wide the bar", () => {
-  const promoted = decidePromotion(900, candidates({ "fold-read": { available: false } }), new Set());
-  assert.deepStrictEqual([...promoted], ["expand-collapse", "summaries"]);
+  const promoted = decidePromotion(900, candidates({ folding: { available: false } }), new Set());
+  assert.deepStrictEqual([...promoted], ["summaries"]);
 });
 
 test("#1470: hysteresis holds a promoted set inside the slack instead of flickering", () => {
   const all = new Set(PROMOTION_ORDER);
-  const total = 80 + 180 + 95;
+  const total = 260 + 95;
   // Ten pixels short: inside the slack, nothing moves.
   assert.deepStrictEqual([...decidePromotion(total - 10, candidates(), all)], [...PROMOTION_ORDER]);
   // Forty short: past the slack, the lowest priority goes back to the menu.
   assert.deepStrictEqual(
     [...decidePromotion(total - 40, candidates(), all)],
-    ["fold-read", "expand-collapse"],
+    ["folding"],
   );
   // And from the menu side, that same width does not promote it straight back.
-  const demoted = new Set(["fold-read", "expand-collapse"]);
+  const demoted = new Set(["folding"]);
   assert.deepStrictEqual([...decidePromotion(total - 40, candidates(), demoted)], [...demoted]);
 });
 
@@ -124,7 +125,7 @@ function fakeBar(packWidth) {
   pack.appendChild(make("discord-channel", 120));
   pack.appendChild(make("thread-select", 100));
   pack.appendChild(make("discuss-open", 90));
-  for (const [id, width] of [["expand-all", 85], ["collapse-all", 95], ["summarise", 95], ["discuss-menu-open", 90], ["todo-filter", 80], ["reader-toggle", 90]]) {
+  for (const [id, width] of [["expand-all", 85], ["collapse-all", 95], ["todo-filter", 80], ["summarise", 95], ["discuss-menu-open", 90], ["reader-box", 0], ["docs-show-hidden", 0], ["action-menu-empty", 0]]) {
     menu.appendChild(make(id, width));
   }
   let view = "discord";
@@ -197,4 +198,84 @@ test("#1470: promotion moves the menu's own element — its state is the same el
   assert.equal(fold.parentNode, bar.menu, "demotion did not return the element to the menu");
   assert.equal(fold.pressed, "true", "the demoted toggle lost its state");
   assertNeverTwice(bar);
+});
+
+test("#3448 reader-bar-view-buttons: a promote/demote cycle restores the menu's canonical order, folding actions together", () => {
+  // The owner's hamburger read Expand all, Summaries, Fold read on a phone,
+  // and a desk was worse: each demoted item looked for the sibling it had
+  // at startup, that sibling had usually moved too, and Expand and
+  // Collapse landed after the empty line. Order is the menu's contract,
+  // not whatever a resize happens to leave behind.
+  const bar = fakeBar(900);
+  const order = () => bar.menu.children.map((child) => child.id);
+  const canonical = ["expand-all", "collapse-all", "todo-filter", "summarise",
+    "discuss-menu-open", "reader-box", "docs-show-hidden", "action-menu-empty"];
+  assert.deepStrictEqual(order(), canonical, "the fixture doesn't start canonical");
+  bar.promotion.refresh();
+  assertNeverTwice(bar);
+  // Demote everything, then promote and demote a prefix, then scramble the
+  // widths through partial states: whatever the path, the resting menu is
+  // the same menu.
+  for (const width of [260, 900, 460, 260, 640, 355, 260]) {
+    bar.pack.width = width;
+    bar.promotion.refresh();
+    assertNeverTwice(bar);
+  }
+  assert.deepStrictEqual(order(), canonical,
+    `the menu the reader sees isn't canonical: ${order().join(", ")}`);
+  const folding = order().filter((id) => ["expand-all", "collapse-all", "todo-filter"].includes(id));
+  assert.deepStrictEqual(folding, ["expand-all", "collapse-all", "todo-filter"]);
+  assert.equal(order().indexOf("todo-filter") - order().indexOf("expand-all"), 2,
+    "something stands between the folding actions");
+});
+
+test("#3448: a redraw with the menu already canonical moves no element", () => {
+  // Re-appending standing nodes on every refresh would take the focus off
+  // an item a keyboard reader is on, so the order is restored only where
+  // it actually differs.
+  const bar = fakeBar(260);
+  bar.promotion.refresh();
+  let moves = 0;
+  const append = bar.menu.appendChild.bind(bar.menu);
+  bar.menu.appendChild = (child) => { moves += 1; return append(child); };
+  const insert = bar.menu.insertBefore.bind(bar.menu);
+  bar.menu.insertBefore = (child, anchor) => { moves += 1; return insert(child, anchor); };
+  bar.promotion.refresh();
+  bar.promotion.refresh();
+  assert.equal(moves, 0, `a canonical menu was rebuilt ${moves} time(s)`);
+});
+
+test("#3448: the folding actions promote as one slot, never split between bar and menu", () => {
+  // Room for Fold read alone used to put it on the bar while Expand all
+  // stayed in the hamburger, which is the split the owner saw. At every
+  // width the three share a home.
+  const bar = fakeBar(900);
+  for (const width of [900, 700, 640, 560, 460, 355, 260, 460, 900]) {
+    bar.pack.width = width;
+    bar.promotion.refresh();
+    const homes = new Set(["expand-all", "collapse-all", "todo-filter"]
+      .map((id) => bar.els.get(id).parentNode));
+    assert.equal(homes.size, 1, `at pack width ${width} the folding actions split`);
+    assertNeverTwice(bar);
+  }
+});
+
+test("#3448: MENU_ORDER names every hamburger child the markup draws, in its order", () => {
+  // The constant is a second copy of the markup's order, as mu-shadow's
+  // cold delta noted: a future menu child nobody lists here would stand
+  // ahead of the restored ones after a demotion. This is the guard.
+  const html = readFileSync(new URL("../../../web/voice.html", import.meta.url), "utf8");
+  const start = html.indexOf('id="action-menu"');
+  assert.ok(start > 0, "the hamburger isn't in the markup");
+  const rest = html.slice(start);
+  // Direct children by indentation: the menu's own items sit at twelve
+  // spaces, and the Reader box's buttons deeper than that.
+  const children = [];
+  for (const line of rest.split("\n").slice(1)) {
+    if (/^ {10}<\/div>/.test(line)) break;
+    const found = /^ {12}<[a-z]+[^>]*\bid="([\w-]+)"/.exec(line);
+    if (found) children.push(found[1]);
+  }
+  assert.deepStrictEqual(children, [...MENU_ORDER],
+    "voice.html's hamburger and MENU_ORDER have come apart");
 });

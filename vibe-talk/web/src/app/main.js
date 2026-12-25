@@ -1598,6 +1598,7 @@ const documentsView = createDocumentsView({
     }
   },
   onStatus: (text) => setStatus(text),
+  onError: (text, options) => showError(text, options),
   // `#1515 page-update-reload-loses-controls`: the reader opening or
   // closing re-decides the control pane, which is the reader's transport
   // in every reader state — a reload reopens the reader with no read

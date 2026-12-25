@@ -1,0 +1,16 @@
+steps:
+  - group: check
+    job: reader-bar-browser
+    desc: the document jumps stand only with the open document through Channel, Voice, Transcripts and back, Pace clearly smaller than Read in the plain row, the reader and with Stop shown, the hamburger's folding actions together and canonical after promotion, and a missing discussion explained in the panel with the last mention offered (#3448)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/reader_bar_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 960
+    cpu_timeout: 180
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 90
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

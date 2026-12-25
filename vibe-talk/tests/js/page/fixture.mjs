@@ -4003,8 +4003,10 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         if (one && ((options && options.method) || "GET") === "GET") {
           const doc = page.documents.find((entry) => entry.key === decodeURIComponent(one[1]));
           if (!doc) return json(404, { error: "unknown_document", detail: "no such document" });
+          // `#3448`: the whole unscoped row, mentions included, as
+          // document_row() answers it — a list read takes the scope.
           return json(200, {
-            document: { title: doc.title, kind: "paste", file_name: "demo.md", version: "v1", url: doc.url ?? "https://paste.example/demo", moved_to: null },
+            document: { ...rowOf(doc), mentions: mentionsOf(doc) },
             content: doc.content,
             outline: doc.outline ?? [],
           });

@@ -2821,12 +2821,13 @@ async function withDocumentsView(options, run) {
       const doc = docs[decodeURIComponent(one[1])];
       if (!doc) throw new Error("no such document");
       opened.push(one[1]);
-      return { document: { title: doc.title, file_name: `${one[1]}.md`, version: "v1" }, content: doc.content, outline: [] };
+      return { document: { title: doc.title, file_name: `${one[1]}.md`, version: "v1", mentions: options.docMentions?.[decodeURIComponent(one[1])] ?? (options.listRows ?? []).find((row) => row.key === decodeURIComponent(one[1]))?.mentions ?? [] }, content: doc.content, outline: [] };
     }
     return {};
   };
   const reads = [];
   const stops = [];
+  const errors = [];
   const posts = [];
   const jumps = [];
   const replies = [];
@@ -2841,7 +2842,9 @@ async function withDocumentsView(options, run) {
     onJumpToMention: (mention) => { jumps.push(mention); },
     stopSpeaking: (key) => { stops.push(key); },
     onStatus: (text) => { statuses.push(text); options.onStatus?.(text); },
+    onError: (text, errorOptions) => { errors.push({ text, ...errorOptions }); },
     ...(options.onBack ? { onBack: options.onBack } : {}),
+    ...(options.storage ? { storage: options.storage, channelIds: () => ["chan-1", "chan-2"], selectedChannelId: () => "chan-1", allChannels: "*" } : {}),
   });
   const savedDocument = globalThis.document;
   globalThis.document = {
@@ -2851,7 +2854,7 @@ async function withDocumentsView(options, run) {
     querySelector: () => null,
   };
   try {
-    await run({ view, els, byId, rootEl, opened, reads, stops, statuses, posts, jumps, replies });
+    await run({ view, els, byId, rootEl, opened, reads, stops, statuses, errors, posts, jumps, replies });
   } finally {
     view.unmount();
     if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
@@ -3859,7 +3862,7 @@ test("documents react: policy B reuses a standing discussion root, and creates i
 test("documents jumps: last mention jumps, discussion under B fizzles with its notice, no mentions say so (#2006)", async () => {
   await withDocumentsView(
     { listRows: [MENTION_ROW], policy: "discussion", pageMessages: [] },
-    async ({ view, byId, jumps, statuses }) => {
+    async ({ view, byId, jumps, statuses, errors }) => {
       await view.show();
       await view.show("doc-a");
       dispatchClick(byId("doc-jump-mention"));
@@ -3867,7 +3870,17 @@ test("documents jumps: last mention jumps, discussion under B fizzles with its n
       dispatchClick(byId("doc-jump-discussion"));
       await flush([]);
       assert.equal(jumps.length, 1, "Jump to discussion jumped with no discussion standing");
-      assert.ok(statuses.some((text) => text.includes("No discussion yet")), `the notice was not said: ${statuses}`);
+      // `#3448 reader-bar-view-buttons`: the refusal stands in the error
+      // panel, not the status line that takes itself away, and it offers
+      // the jump that does exist.
+      assert.ok(!statuses.some((text) => text.includes("No discussion")),
+        `the refusal went to the transient status line: ${statuses}`);
+      assert.equal(errors.length, 1, `the panel wasn't told: ${JSON.stringify(errors)}`);
+      assert.match(errors[0].text, /No discussion of this document yet/);
+      assert.equal(errors[0].actionLabel, "Jump to last mention");
+      errors[0].onAction();
+      assert.deepEqual(jumps.map((one) => one.message_id), ["m-new", "m-new"],
+        "the panel's action didn't take the jump that exists");
     },
   );
   await withDocumentsView({ listRows: [docRow("doc-a", 100)] }, async ({ view, reads, replies, statuses }) => {
@@ -5573,5 +5586,225 @@ test("`#3417`: a fetch follow-up behind a landing doesn't put its card back wher
     await drain();
     assert.equal(scroller.scrollTop, scroller.scrollHeight,
       "the tapped card's old place pulled the new channel off its newest end");
+  });
+});
+
+test("#3448 reader-bar-view-buttons: a jump with no mention looks unavailable and explains itself in the panel", async () => {
+  await withDocumentsView({ listRows: [docRow("doc-a", 100)] }, async ({ view, byId, jumps, statuses, errors }) => {
+    await view.show();
+    await view.show("doc-a");
+    for (const id of ["doc-jump-mention", "doc-jump-discussion"]) {
+      assert.equal(byId(id).getAttribute("aria-disabled"), "true",
+        `${id} looks live with nowhere to go`);
+      assert.match(String(byId(id).title ?? ""), /no message has mentioned this document yet/i,
+        `${id}'s tooltip doesn't say why`);
+    }
+    dispatchClick(byId("doc-jump-mention"));
+    dispatchClick(byId("doc-jump-discussion"));
+    await flush([]);
+    assert.deepEqual(jumps, [], "a jump went somewhere with no mention");
+    assert.equal(errors.length, 2, `each press should explain itself: ${JSON.stringify(errors)}`);
+    assert.match(errors[0].text, /No message has mentioned this document yet, so there's no mention to jump to/);
+    assert.match(errors[1].text, /No message has mentioned this document yet, so it has no discussion to jump to/);
+    assert.ok(!statuses.some((text) => text.includes("mentioned")),
+      `the refusal went to the transient status line: ${statuses}`);
+  });
+});
+
+test("#3448: a mention that exists leaves both jumps live, and Back re-reads the earlier document's row", async () => {
+  const mentioned = { ...docRow("doc-b", 300), mentions: [
+    { channel_id: "chan-1", message_id: "m-b", thread_id: "t-b", posted_ms: 300, author: "Ben", label: null }] };
+  await withDocumentsView({ listRows: [docRow("doc-a", 100), mentioned] },
+    async ({ view, byId, jumps, errors }) => {
+      await view.show();
+      await view.show("doc-a");
+      assert.equal(byId("doc-jump-mention").getAttribute("aria-disabled"), "true");
+      await view.show("doc-b");
+      for (const id of ["doc-jump-mention", "doc-jump-discussion"]) {
+        assert.notEqual(byId(id).getAttribute("aria-disabled"), "true",
+          `${id} stayed unavailable over a mentioned document`);
+      }
+      assert.match(String(byId("doc-jump-mention").title ?? ""), /Jump to last mention/);
+      // Back used to keep the row of the document being left, so the
+      // unmentioned doc-a would have jumped to doc-b's message.
+      view.showList();
+      await flush([]);
+      assert.equal(view.current()?.key, "doc-a");
+      assert.equal(byId("doc-jump-mention").getAttribute("aria-disabled"), "true",
+        "Back kept the next document's mentions");
+      dispatchClick(byId("doc-jump-mention"));
+      assert.deepEqual(jumps, [], "Back jumped to another document's mention");
+      assert.match(errors.at(-1).text, /No message has mentioned this document yet/);
+    });
+});
+
+test("#3448: a reload onto the reader takes the row the document answer carries, scoped", async () => {
+  // Mu-shadow's blocker: show(key) with no list loaded left currentRow
+  // null, and the jumps called a mentioned document unmentioned. The
+  // document answer carries document_row() whole, old documents outside
+  // the newest-100 list window included; #3417's scope still filters it.
+  const mention = (channel, id, at) => ({ channel_id: channel, message_id: id,
+    thread_id: null, posted_ms: at, author: "Ada", label: null });
+  await withDocumentsView({
+    docMentions: { "doc-a": [mention("chan-1", "m-here", 100), mention("chan-2", "m-else", 900)] },
+  }, async ({ view, byId, jumps, errors }) => {
+    await view.show("doc-a"); // no list first: the reload/deep-link shape
+    assert.notEqual(byId("doc-jump-mention").getAttribute("aria-disabled"), "true",
+      "a mentioned document stands unavailable after a reload");
+    assert.equal(byId("doc-jump-mention").getAttribute("data-tip"), "Jump to last mention");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.deepEqual(jumps.map((one) => one.message_id), ["m-else"]);
+    assert.deepEqual(errors, []);
+  });
+  // Under a channel scope, the same answer doesn't widen React or the
+  // jumps past that channel, and the refusal says which scope it means.
+  const kept = new Map([["vibe-talk.voice.documents-channel", "chan-1"]]);
+  const storage = () => ({ getItem: (k) => kept.get(k) ?? null,
+    setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) });
+  await withDocumentsView({
+    storage,
+    docMentions: { "doc-a": [mention("chan-1", "m-here", 100), mention("chan-2", "m-else", 900)],
+                   "doc-b": [mention("chan-2", "m-else", 900)] },
+  }, async ({ view, byId, jumps, errors }) => {
+    await view.show("doc-a");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.deepEqual(jumps.map((one) => one.message_id), ["m-here"],
+      "the unscoped document answer widened the jumps past the chosen channel");
+    await view.show("doc-b");
+    assert.equal(byId("doc-jump-mention").getAttribute("aria-disabled"), "true");
+    assert.match(String(byId("doc-jump-mention").getAttribute("data-tip") ?? ""), /[Nn]o mention in this channel/);
+    dispatchClick(byId("doc-jump-mention"));
+    assert.match(errors.at(-1).text, /No message in this channel has mentioned this document yet/);
+  });
+});
+
+test("#3448: the scope standing at use time decides the jumps and React, in both directions", async () => {
+  // Mu-shadow's second blocker: a return adopts the channel switched
+  // from behind an open reader nobody re-reads, and a row that froze its
+  // arrival scope answered for the old channel either way.
+  const mention = (channel, id, at) => ({ channel_id: channel, message_id: id,
+    thread_id: `t-${id}`, posted_ms: at, author: "Ada", label: null });
+  const scoped = (kept) => () => ({ getItem: (k) => kept.get(k) ?? null,
+    setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) });
+  // Mentioned only in the channel the reader returns from.
+  await withDocumentsView({
+    storage: scoped(new Map([["vibe-talk.voice.documents-channel", "chan-2"]])),
+    docMentions: { "doc-a": [mention("chan-1", "m-1", 100)] },
+  }, async ({ view, byId, jumps, errors }) => {
+    await view.show("doc-a");
+    assert.equal(byId("doc-jump-mention").getAttribute("aria-disabled"), "true");
+    await view.show(undefined, "discord"); // fixture's selected channel is chan-1
+    assert.equal(view.channelScope(), "chan-1");
+    assert.equal(view.reading(), true);
+    assert.notEqual(byId("doc-jump-mention").getAttribute("aria-disabled"), "true",
+      "the return left the jumps answering for chan-2");
+    assert.equal(byId("doc-jump-mention").getAttribute("data-tip"), "Jump to last mention");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.deepEqual(jumps.map((one) => one.message_id), ["m-1"]);
+    assert.deepEqual(errors, []);
+  });
+  // Mentioned in both, the returning channel's newer: the jump and
+  // React's post both belong to that channel, not the arrival scope.
+  // The list's provisional row carries only chan-2, so this also holds
+  // the answer superseding it.
+  await withDocumentsView({
+    storage: scoped(new Map([["vibe-talk.voice.documents-channel", "chan-2"]])),
+    listRows: [{ ...docRow("doc-a", 100), mentions: [mention("chan-2", "m-2", 100)] }],
+    docMentions: { "doc-a": [mention("chan-2", "m-2", 100), mention("chan-1", "m-1new", 900)] },
+  }, async ({ view, byId, jumps, reads, replies, posts }) => {
+    await view.show();
+    await view.show("doc-a");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.deepEqual(jumps.map((one) => one.message_id), ["m-2"], "the arrival scope");
+    await view.show(undefined, "discord");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.deepEqual(jumps.map((one) => one.message_id), ["m-2", "m-1new"]);
+    view.readAloud();
+    reads.at(-1).onReact(0, "Doc A");
+    await replies.at(-1).send("words");
+    assert.match(posts.at(-1).path, /chan-1\/reply$/,
+      "React posted in the arrival channel under a chan-1 scope");
+    assert.equal(posts.at(-1).body.reply_to, "m-1new");
+  });
+  // And out again: a scope chosen behind the reader where no mention
+  // stands makes the jumps unavailable in those words.
+  await withDocumentsView({
+    storage: scoped(new Map([["vibe-talk.voice.documents-channel", "chan-1"]])),
+    docMentions: { "doc-a": [mention("chan-1", "m-1", 100)] },
+  }, async ({ view, byId, errors }) => {
+    await view.show("doc-a");
+    view.chooseChannelScope("chan-2");
+    assert.equal(byId("doc-jump-mention").getAttribute("aria-disabled"), "true");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.match(errors.at(-1).text, /No message in this channel/);
+    view.chooseChannelScope("*");
+    assert.notEqual(byId("doc-jump-mention").getAttribute("aria-disabled"), "true",
+      "All behind the reader didn't restore the jumps");
+  });
+});
+
+test("#3448: a terminal load failure ends the loading, jumps unavailable", async () => {
+  await withDocumentsView({ onApi: async (path) => {
+    if (String(path) === "/api/v1/documents/fetch") throw Object.assign(new Error("not a document key"), { status: 400 });
+    if (String(path).startsWith("/api/v1/documents/")) throw Object.assign(new Error("no such document"), { code: "unknown_document", status: 404 });
+    return undefined;
+  } }, async ({ view, byId, errors }) => {
+    await view.show("nope");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(byId("doc-jump-mention").getAttribute("aria-disabled"), "true",
+      "a failed load left the jumps live");
+    dispatchClick(byId("doc-jump-mention"));
+    dispatchClick(byId("doc-jump-discussion"));
+    assert.equal(errors.length, 2);
+    for (const error of errors) assert.match(error.text, /mentions couldn't be read/);
+  });
+  // An initial GET that fails for another reason: the reader draws it and
+  // the view stays, and the jumps still stop claiming a load is running.
+  await withDocumentsView({ onApi: async (path) => {
+    if (String(path).startsWith("/api/v1/documents/")) throw Object.assign(new Error("server gone"), { status: 500 });
+    return undefined;
+  } }, async ({ view, byId, errors }) => {
+    await view.show("doc-a");
+    assert.equal(byId("doc-jump-mention").getAttribute("aria-disabled"), "true");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.match(errors.at(-1).text, /mentions couldn't be read/);
+  });
+});
+
+test("#3448: a provisional list row isn't knowledge when the load fails terminally", async () => {
+  // Mu-shadow's third blocker: the list row carries only its read's
+  // channel, so letting it win a terminal failure left the jumps live
+  // on half the mentions, and a scope change after it called a mention
+  // that exists absent. Mentions arrive only with the answer now.
+  const mention = (channel, id, at) => ({ channel_id: channel, message_id: id,
+    thread_id: null, posted_ms: at, author: "Ada", label: null });
+  const kept = new Map([["vibe-talk.voice.documents-channel", "chan-2"]]);
+  const storage = () => ({ getItem: (k) => kept.get(k) ?? null,
+    setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) });
+  await withDocumentsView({
+    storage,
+    listRows: [{ ...docRow("doc-a", 100), mentions: [mention("chan-2", "m-2", 100)] }],
+    onApi: async (path) => {
+      if (/^\/api\/v1\/documents\/[^/?]+$/.test(String(path))) {
+        throw Object.assign(new Error("server gone"), { status: 500 });
+      }
+      return undefined;
+    },
+  }, async ({ view, byId, jumps, errors }) => {
+    await view.show();
+    await view.show("doc-a");
+    assert.equal(byId("doc-jump-mention").getAttribute("aria-disabled"), "true",
+      "a scoped list row kept the jumps live through a terminal failure");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.match(errors.at(-1).text, /mentions couldn't be read/);
+    await view.show(undefined, "discord"); // chan-1 behind the reader
+    assert.equal(view.channelScope(), "chan-1");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.match(errors.at(-1).text, /mentions couldn't be read/,
+      "a scope change turned unread mentions into an absent one");
+    view.chooseChannelScope("*");
+    dispatchClick(byId("doc-jump-mention"));
+    assert.match(errors.at(-1).text, /mentions couldn't be read/);
+    assert.deepEqual(jumps, [], "a provisional row jumped anywhere");
   });
 });
