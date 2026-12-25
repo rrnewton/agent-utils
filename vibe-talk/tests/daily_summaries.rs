@@ -573,10 +573,11 @@ async fn a_quiet_channel_is_visible_but_never_a_success() {
             let fetched = vibe_talk::ops::catchup_fetch(
                 &state,
                 Scope::Read,
-                WRITE_CHANNEL,
-                TimelineView::Flat,
-                None,
-                50,
+                vibe_talk::ops::CatchupWindowRequest::channel(
+                    WRITE_CHANNEL,
+                    TimelineView::Flat,
+                    50,
+                ),
             )
             .await
             .expect("fetch");

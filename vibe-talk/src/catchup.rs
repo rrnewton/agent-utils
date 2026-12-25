@@ -2,16 +2,20 @@
 //!
 //! This module is pure: it turns a window of messages, the reader's read set, and the owner
 //! identity into the exact text a model is shown, plus the ids that text really contained. The
-//! server fetches the window, calls the model with [`effective_system_prompt`] as the system
-//! prompt and [`BuiltContext::prompt`] as the request, and renders its own footer from
-//! [`BuiltContext::unread_ids`] — never from ids parsed out of the model's answer.
+//! server fetches the window and calls the model with [`effective_system_prompt`] as the system
+//! prompt and [`BuiltContext::prompt`] as the request. Citations come back through here too:
+//! every caller hands [`answer_packet`] its citable messages and named policies, and gets the
+//! shaped text, trusted addresses and footer — the footer drawn from the caller's unread set
+//! or from citations that survived validation, and always looked up in the citable messages
+//! rather than trusted from the model's answer.
 //!
 //! Channel text is untrusted. Every body goes through [`crate::untrusted::neutralize`], every
 //! continuation line is indented so it cannot begin like a message header, and the whole window
 //! is wrapped by [`crate::untrusted::fenced`] exactly once.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use crate::contract::CatchupFooterLink;
 use crate::model::{Message, MessageId};
 use crate::owner::Owner;
 use crate::untrusted::{continued, fenced, neutralize, one_line};
@@ -943,6 +947,290 @@ fn link_issues(text: &str) -> String {
         index += ch_len;
     }
     out
+}
+
+/// What an answer does with a citation to the owner's own message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerCites {
+    /// Keep the citation and flag its address `who=owner`, so the page can
+    /// cross out a summary's owner citation — and so a follow-up asked to
+    /// find where the owner asked can cite the very message it found.
+    Flag,
+    /// Drop the citation whole. The prompt says never cite the owner, and an
+    /// unattended summary gets no benefit from keeping a citation that broke
+    /// the rule, so the id reaches neither the cited set, the trusted set,
+    /// nor the footer.
+    Drop,
+}
+
+/// What an answer does with a citation to a message outside its citable set.
+#[derive(Clone, Copy, Debug)]
+pub enum OutsideCites<'a> {
+    /// Drop it, resolved or not: only the citable set may be cited.
+    Drop,
+    /// Keep the ones the caller resolved from the cache, keyed by message id,
+    /// as out-of-scope links (`#1395 discuss-scope-binding`). The lookup is
+    /// the caller's, because it's async against the cache while this module
+    /// is pure; [`outside_cited_ids`] names the ids to fetch. Callers pass no
+    /// thread to that lookup, so a thread Discuss can resolve any cached
+    /// message in the channel.
+    CacheResolved(&'a HashMap<String, Message>),
+}
+
+/// Which messages an answer's footer lists.
+#[derive(Clone, Copy, Debug)]
+pub enum Footer<'a> {
+    /// These unread ids in the order given, cited or not. A link whose
+    /// message carries no thread falls back to the scope thread, as the
+    /// summary handlers have always drawn it.
+    Unread(&'a [MessageId]),
+    /// The cited ids, in first-citation order. Each link carries the
+    /// message's own thread and nothing else — there's no scope fallback,
+    /// which is the daily summary's rule as well as its only case, since
+    /// Daily reads flat.
+    Cited,
+    /// No footer. A follow-up turn is text and HTML alone.
+    None,
+}
+
+/// The named citation policies one caller hands [`answer_packet`].
+///
+/// A caller that needs a behaviour this can't say adds a named policy here.
+/// It doesn't copy the cite closure again, which is how the rules drifted
+/// when five callers each built their own.
+#[derive(Clone, Copy, Debug)]
+pub struct AnswerPolicies<'a> {
+    /// Citations outside the citable set.
+    pub outside: OutsideCites<'a>,
+    /// Citations to the owner's own messages.
+    pub owner: OwnerCites,
+    /// What the footer lists.
+    pub footer: Footer<'a>,
+}
+
+/// Where an in-scope citation link opens.
+///
+/// The caller derives `view` and `scope_thread` from its own scope, because
+/// that's where they genuinely differ: the requested view, a saved summary's,
+/// a daily summary read as flat, or Daily's own flat. A scope thread forces
+/// `v=thread` whatever the view says; see [`message_link`].
+#[derive(Clone, Copy, Debug)]
+pub struct CiteScope<'a> {
+    /// The provider the `m=` ref names.
+    pub provider: &'a str,
+    /// The channel the link opens in.
+    pub channel: &'a str,
+    /// The view an in-scope link opens, as [`message_link`] reads it.
+    pub view: &'a str,
+    /// The thread the answer is scoped to, when it's scoped to one.
+    pub scope_thread: Option<&'a str>,
+}
+
+/// One model answer with everything its citations imply, short of rendering.
+///
+/// The HTML stays out on purpose. Update extends `trusted` with the saved
+/// summary's addresses before it renders — and concatenates the old HTML
+/// instead when that summary carries none — while New summary checks for
+/// "nothing new" before it renders anything, so a builder that rendered
+/// would be wrong for both.
+#[derive(Clone, Debug)]
+pub struct AnswerPacket {
+    /// The shaped text, as [`shape_answer`] gives it.
+    pub text: String,
+    /// Surviving citations in first-citation order, duplicates removed.
+    pub cited_ids: Vec<MessageId>,
+    /// Exactly the citation addresses `text` carries, out-of-scope flags
+    /// included, recomputed through the same closure that shaped it
+    /// (`#1392 discuss-citation-links`). A relative link the model wrote
+    /// itself is never in here, so the render keeps refusing it.
+    pub trusted: HashSet<String>,
+    /// The footer the caller's policy asked for.
+    pub footer_links: Vec<CatchupFooterLink>,
+}
+
+/// One message's footer-style label, as the catch-up answers carry it:
+/// `"<time> · <author>"`, the spoken time where the message has one and its
+/// timestamp where it doesn't.
+#[must_use]
+pub fn catchup_label(message: &Message) -> String {
+    format!(
+        "{} · {}",
+        if message.spoken_time.is_empty() {
+            message.timestamp.as_str()
+        } else {
+            message.spoken_time.as_str()
+        },
+        message.author
+    )
+}
+
+/// The citation ids in `raw` that `citable` doesn't hold, in first-citation
+/// order: what a caller resolves from the cache before it can build an
+/// [`OutsideCites::CacheResolved`] packet.
+///
+/// `citable` is the caller's own set, so this asks about more than the fetch
+/// missed. An Update's citable set is its delta alone, which makes an old
+/// covered message — or one the fetch holds but the delta doesn't — an
+/// outside citation, resolved and marked out of scope like any other.
+#[must_use]
+pub fn outside_cited_ids(raw: &str, citable: &[Message]) -> Vec<String> {
+    let sent: HashSet<MessageId> = citable.iter().map(|held| held.id.clone()).collect();
+    cited_ids_in(raw)
+        .into_iter()
+        .filter(|id| !sent.contains(id))
+        .map(|id| id.as_str().to_owned())
+        .collect()
+}
+
+/// Shape one raw model answer under the caller's named policies, and return
+/// its cited ids, trusted citation addresses and footer with it
+/// (`#3451 summary-shared-homes`).
+///
+/// `citable` is the caller's word for what may be cited, and it isn't called
+/// "shown" because that would be a lie for some callers: Daily passes every
+/// message in its period, messages in chunks its cap discarded included, so
+/// its citable set is wider than what the model read. The builder doesn't
+/// narrow it either. Read messages, the owner's and bridge warnings are all
+/// citable where the caller included them, however firmly the prompt told
+/// the model to cite unread messages only, and a delta caller gets the same
+/// exactness in the other direction. Window, covered and markable ids, the
+/// stamp and record merging all stay with the caller, and the period stays
+/// with the fetch, since none of them follows from a citation.
+///
+/// Five rules here aren't obvious from the signature:
+///
+/// - The cache lookup behind [`OutsideCites::CacheResolved`] passes no
+///   thread, so a Discuss scoped to one thread can still resolve any cached
+///   message in the channel. Scope decides where a link opens, not what
+///   resolves.
+/// - An outside citation opens the target where it lives. A thread reply
+///   opens in its thread, while a root — or a message in no thread at all —
+///   opens in Main with no thread suffix on `m=`, even though the same root
+///   cited in scope keeps its own thread id there.
+/// - An outside citation reaches `cited_ids` and `trusted`, and it never
+///   reaches the footer. The footer looks its ids up in `citable` alone, so
+///   that holds for [`Footer::Cited`] as much as for [`Footer::Unread`].
+/// - `who=owner` lands before `scope=out` in an address, because
+///   [`cite_address`] flags the owner first and [`trusted_cite_address`] adds
+///   the scope afterwards. The page reads both flags, and saved
+///   `cited_addresses` are compared as strings, so the order is part of the
+///   address.
+/// - A citation's label is the message's spoken time, or its timestamp where
+///   that's empty. Cached messages come back unstamped, so the fallback is
+///   the usual case outside the window rather than an edge one.
+///
+/// `raw` should have had its unknown-terms section split off already
+/// ([`split_unknown_terms`]), as every caller does, so no citation inside
+/// that section is linked or counted.
+#[must_use]
+pub fn answer_packet(
+    raw: &str,
+    citable: &[Message],
+    owner: &Owner,
+    scope: CiteScope<'_>,
+    policies: AnswerPolicies<'_>,
+) -> AnswerPacket {
+    let by_id: HashMap<&str, &Message> = citable
+        .iter()
+        .map(|message| (message.id.as_str(), message))
+        .collect();
+    let mut allowed: HashSet<MessageId> = citable.iter().map(|held| held.id.clone()).collect();
+    if let OutsideCites::CacheResolved(cached) = policies.outside {
+        for id in cached.keys() {
+            allowed.insert(MessageId(id.clone()));
+        }
+    }
+    let cite_time = |message: &Message| {
+        if message.spoken_time.is_empty() {
+            message.timestamp.clone()
+        } else {
+            message.spoken_time.clone()
+        }
+    };
+    // One placed message, judged against the owner policy. `Drop` returns
+    // nothing, which is what makes `shape_answer` lose the token rather than
+    // print the id.
+    let placed = |message: &Message, address: String, in_scope: bool| {
+        let owners = owner.is_owner(message.author_id.as_str());
+        if owners && policies.owner == OwnerCites::Drop {
+            return None;
+        }
+        Some((cite_time(message), cite_address(address, owners), in_scope))
+    };
+    let cite = |id: &MessageId| -> Option<(String, String, bool)> {
+        if let Some(message) = by_id.get(id.as_str()) {
+            let address = message_link(
+                scope.provider,
+                scope.channel,
+                scope.view,
+                scope.scope_thread,
+                id,
+                message.thread.as_ref().map(|thread| thread.id.as_str()),
+            );
+            return placed(message, address, true);
+        }
+        let OutsideCites::CacheResolved(cached) = policies.outside else {
+            return None;
+        };
+        let message = cached.get(id.as_str())?;
+        // The link opens the target where it lives: its thread, else Main.
+        let target_thread = message
+            .thread
+            .as_ref()
+            .filter(|thread| !thread.is_root)
+            .map(|thread| thread.id.as_str());
+        let address = match target_thread {
+            Some(thread) => message_link(
+                scope.provider,
+                scope.channel,
+                "flat",
+                Some(thread),
+                id,
+                Some(thread),
+            ),
+            None => message_link(scope.provider, scope.channel, "main", None, id, None),
+        };
+        placed(message, address, false)
+    };
+    let (text, cited_ids) = shape_answer(raw, &allowed, cite);
+    // The addresses `shape_answer` just built, recomputed through the same
+    // `cite`. Daily used to take the bare address here, which said the same
+    // thing: everything it cites is in scope, so `trusted_cite_address` is
+    // the identity on it.
+    let trusted: HashSet<String> = cited_ids
+        .iter()
+        .filter_map(|id| {
+            cite(id).map(|(_, address, in_scope)| trusted_cite_address(&address, in_scope))
+        })
+        .collect();
+    let (footer_ids, scope_fallback): (&[MessageId], bool) = match policies.footer {
+        Footer::Unread(ids) => (ids, true),
+        Footer::Cited => (&cited_ids, false),
+        Footer::None => (&[], false),
+    };
+    let footer_links: Vec<CatchupFooterLink> = footer_ids
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()).map(|message| (id, message)))
+        .map(|(id, message)| CatchupFooterLink {
+            id: id.clone(),
+            label: catchup_label(message),
+            thread_id: message
+                .thread
+                .as_ref()
+                .map(|thread| thread.id.clone())
+                .or_else(|| {
+                    scope_fallback
+                        .then(|| scope.scope_thread.map(str::to_owned))
+                        .flatten()
+                }),
+        })
+        .collect();
+    AnswerPacket {
+        text,
+        cited_ids,
+        trusted,
+        footer_links,
+    }
 }
 
 /// The two parts of one summary, when it kept product changes and ops churn
@@ -2097,6 +2385,633 @@ mod tests {
             message_link("discord", "C9", "main", None, &id, Some("T9")),
             "?c=C9&v=main&m=discord:C9:1569897701250695347:T9"
         );
+    }
+
+    // The packet policy matrix (`#3451 summary-shared-homes`). The tests
+    // above build their own `cite` closures, so they pin shaping and not any
+    // caller's policy; these go through `answer_packet` as each of the five
+    // callers does, and several of them compare the shaped text whole,
+    // because byte-identical output is the point of the extraction.
+
+    fn at(mut held: Message, spoken_time: &str) -> Message {
+        held.spoken_time = spoken_time.to_owned();
+        held
+    }
+
+    /// A cached message as the cache gives it back: no spoken time stamped.
+    fn unstamped(mut held: Message, timestamp: &str) -> Message {
+        held.spoken_time = String::new();
+        held.timestamp = timestamp.to_owned();
+        held
+    }
+
+    fn in_thread(mut held: Message, thread: &str, is_root: bool) -> Message {
+        held.thread = Some(crate::threads::MessageThread {
+            class: None,
+            hue: None,
+            display_name: None,
+            summary: None,
+            id: thread.to_owned(),
+            root_message_id: None,
+            is_root,
+            broadcast: false,
+            reply_count: None,
+            reply_count_exact: false,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        });
+        held
+    }
+
+    fn cached(messages: Vec<Message>) -> HashMap<String, Message> {
+        messages
+            .into_iter()
+            .map(|held| (held.id.as_str().to_owned(), held))
+            .collect()
+    }
+
+    fn cite_scope<'a>(view: &'a str, scope_thread: Option<&'a str>) -> CiteScope<'a> {
+        CiteScope {
+            provider: "slack",
+            channel: "C9",
+            view,
+            scope_thread,
+        }
+    }
+
+    fn ids(names: &[&str]) -> Vec<MessageId> {
+        names.iter().map(|id| MessageId((*id).to_owned())).collect()
+    }
+
+    fn footer_of(packet: &AnswerPacket) -> Vec<(String, String, Option<String>)> {
+        packet
+            .footer_links
+            .iter()
+            .map(|link| {
+                (
+                    link.id.as_str().to_owned(),
+                    link.label.clone(),
+                    link.thread_id.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The trusted set as a caller saves it in `cited_addresses`.
+    fn saved_addresses(packet: &AnswerPacket) -> Vec<String> {
+        let mut held: Vec<String> = packet.trusted.iter().cloned().collect();
+        held.sort();
+        held
+    }
+
+    #[test]
+    fn a_catchup_packet_cites_the_whole_fetch_and_resolves_the_rest_from_the_cache() {
+        // `catchup`: the retained fetch is citable whole, so the owner's
+        // root and a read message both link despite the prompt's
+        // unread-only rule, and Main echoes the request even though the
+        // fetch was flat. Outside, a reply opens in its thread while a root
+        // and a threadless message open in Main with no thread suffix.
+        let citable = vec![
+            in_thread(
+                at(message("100", "Ada", "U_OWNER", "please ship it"), "09:50"),
+                "T1",
+                true,
+            ),
+            in_thread(message("101", "Grace", "U_GRACE", "shipped"), "T1", false),
+            unstamped(
+                message("102", "Grace", "U_GRACE", "and more"),
+                "2026-08-18T13:00:00+00:00",
+            ),
+            at(message("103", "Grace", "U_GRACE", "already read"), "09:52"),
+        ];
+        let resolved = cached(vec![
+            in_thread(
+                unstamped(
+                    message("200", "Ada", "U_OWNER", "the old ask"),
+                    "2026-08-17T10:00:00+00:00",
+                ),
+                "T9",
+                false,
+            ),
+            in_thread(
+                unstamped(
+                    message("201", "Grace", "U_GRACE", "an old root"),
+                    "2026-08-17T11:00:00+00:00",
+                ),
+                "T8",
+                true,
+            ),
+            unstamped(
+                message("202", "Grace", "U_GRACE", "loose"),
+                "2026-08-17T12:00:00+00:00",
+            ),
+        ]);
+        let unread = ids(&["101", "102", "404"]);
+        let raw = "Ask [m:100]; shipped [m:101] again [m:101]; read [m:103]; \
+                   old ask [m:200]; root [m:201]; loose [m:202]; invented [m:999].";
+        assert_eq!(
+            outside_cited_ids(raw, &citable),
+            vec!["200", "201", "202", "999"],
+            "first-citation order, duplicates and citable ids already out"
+        );
+        let packet = answer_packet(
+            raw,
+            &citable,
+            &owner(),
+            cite_scope("main", None),
+            AnswerPolicies {
+                outside: OutsideCites::CacheResolved(&resolved),
+                owner: OwnerCites::Flag,
+                footer: Footer::Unread(&unread),
+            },
+        );
+        assert_eq!(
+            packet.text,
+            "Ask [(09:50 ↩)](?c=C9&v=main&m=slack:C9:100:T1&who=owner); \
+             shipped [(09:51 ↩)](?c=C9&v=main&m=slack:C9:101:T1) \
+             again [(09:51 ↩)](?c=C9&v=main&m=slack:C9:101:T1); \
+             read [(09:52 ↩)](?c=C9&v=main&m=slack:C9:103); \
+             old ask [(2026-08-17T10:00:00+00:00 ↗)]\
+             (?c=C9&v=thread&t=T9&m=slack:C9:200:T9&who=owner&scope=out); \
+             root [(2026-08-17T11:00:00+00:00 ↗)](?c=C9&v=main&m=slack:C9:201&scope=out); \
+             loose [(2026-08-17T12:00:00+00:00 ↗)](?c=C9&v=main&m=slack:C9:202&scope=out); \
+             invented ."
+        );
+        assert_eq!(
+            packet.cited_ids,
+            ids(&["100", "101", "103", "200", "201", "202"])
+        );
+        assert_eq!(
+            saved_addresses(&packet),
+            vec![
+                "?c=C9&v=main&m=slack:C9:100:T1&who=owner",
+                "?c=C9&v=main&m=slack:C9:101:T1",
+                "?c=C9&v=main&m=slack:C9:103",
+                "?c=C9&v=main&m=slack:C9:201&scope=out",
+                "?c=C9&v=main&m=slack:C9:202&scope=out",
+                "?c=C9&v=thread&t=T9&m=slack:C9:200:T9&who=owner&scope=out",
+            ],
+            "exactly the addresses the text carries, who=owner before scope=out"
+        );
+        assert_eq!(
+            footer_of(&packet),
+            vec![
+                (
+                    "101".to_owned(),
+                    "09:51 · Grace".to_owned(),
+                    Some("T1".to_owned())
+                ),
+                // Uncited and unstamped: the footer lists the unread set as
+                // given, and an id the citable set doesn't hold (404) is the
+                // only kind it skips. No outside cite reaches it.
+                (
+                    "102".to_owned(),
+                    "2026-08-18T13:00:00+00:00 · Grace".to_owned(),
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_thread_packet_forces_the_thread_view_and_still_resolves_the_channel() {
+        // A thread Discuss: the scope thread decides where in-scope links
+        // open and lends its id to a threadless message's `m=` ref and
+        // footer link, while the cache lookup named no thread, so another
+        // thread's reply resolves all the same.
+        let citable = vec![
+            message("110", "Grace", "U_GRACE", "no thread of its own"),
+            in_thread(
+                at(message("111", "Grace", "U_GRACE", "a reply"), "09:53"),
+                "T1",
+                false,
+            ),
+        ];
+        let resolved = cached(vec![in_thread(
+            unstamped(
+                message("210", "Grace", "U_GRACE", "elsewhere"),
+                "2026-08-17T10:00:00+00:00",
+            ),
+            "T9",
+            false,
+        )]);
+        let unread = ids(&["110", "111"]);
+        let packet = answer_packet(
+            "Here [m:110] and [m:111]; there [m:210].",
+            &citable,
+            &owner(),
+            cite_scope("thread", Some("T1")),
+            AnswerPolicies {
+                outside: OutsideCites::CacheResolved(&resolved),
+                owner: OwnerCites::Flag,
+                footer: Footer::Unread(&unread),
+            },
+        );
+        assert_eq!(
+            packet.text,
+            "Here [(09:51 ↩)](?c=C9&v=thread&t=T1&m=slack:C9:110:T1) and \
+             [(09:53 ↩)](?c=C9&v=thread&t=T1&m=slack:C9:111:T1); \
+             there [(2026-08-17T10:00:00+00:00 ↗)]\
+             (?c=C9&v=thread&t=T9&m=slack:C9:210:T9&scope=out)."
+        );
+        assert_eq!(
+            footer_of(&packet),
+            vec![
+                (
+                    "110".to_owned(),
+                    "09:51 · Grace".to_owned(),
+                    Some("T1".to_owned())
+                ),
+                (
+                    "111".to_owned(),
+                    "09:53 · Grace".to_owned(),
+                    Some("T1".to_owned())
+                ),
+            ],
+            "a threadless unread message falls back to the scope thread"
+        );
+    }
+
+    #[test]
+    fn an_update_packet_treats_everything_outside_its_delta_as_out_of_scope() {
+        // `catchup_update`: the delta alone is citable, so an old covered
+        // message and the owner — who can't be in a delta at all — both
+        // arrive through the cache, marked out of scope. The handler saves
+        // `cited_ids` here as its fresh ids and merges them into the old
+        // summary's, while the footer holds the delta's unread messages
+        // alone for it to merge and dedup.
+        let delta = vec![
+            in_thread(message("300", "Grace", "U_GRACE", "new since"), "T1", false),
+            at(
+                message("301", "Grace", "U_GRACE", "also new, uncited"),
+                "09:55",
+            ),
+        ];
+        let resolved = cached(vec![
+            unstamped(
+                message("250", "Grace", "U_GRACE", "covered already"),
+                "2026-08-17T10:00:00+00:00",
+            ),
+            in_thread(
+                unstamped(
+                    message("252", "Ada", "U_OWNER", "the owner's ask"),
+                    "2026-08-17T11:00:00+00:00",
+                ),
+                "T9",
+                false,
+            ),
+        ]);
+        let unread = ids(&["300", "301"]);
+        let raw = "New [m:300], after [m:250] and your ask [m:252]; invented [m:999].";
+        assert_eq!(outside_cited_ids(raw, &delta), vec!["250", "252", "999"]);
+        let packet = answer_packet(
+            raw,
+            &delta,
+            &owner(),
+            cite_scope("main", None),
+            AnswerPolicies {
+                outside: OutsideCites::CacheResolved(&resolved),
+                owner: OwnerCites::Flag,
+                footer: Footer::Unread(&unread),
+            },
+        );
+        assert_eq!(
+            packet.text,
+            "New [(09:51 ↩)](?c=C9&v=main&m=slack:C9:300:T1), \
+             after [(2026-08-17T10:00:00+00:00 ↗)](?c=C9&v=main&m=slack:C9:250&scope=out) \
+             and your ask [(2026-08-17T11:00:00+00:00 ↗)]\
+             (?c=C9&v=thread&t=T9&m=slack:C9:252:T9&who=owner&scope=out); invented ."
+        );
+        assert_eq!(
+            packet.cited_ids,
+            ids(&["300", "250", "252"]),
+            "outside cites count fresh, the owner included"
+        );
+        assert_eq!(
+            saved_addresses(&packet),
+            vec![
+                "?c=C9&v=main&m=slack:C9:250&scope=out",
+                "?c=C9&v=main&m=slack:C9:300:T1",
+                "?c=C9&v=thread&t=T9&m=slack:C9:252:T9&who=owner&scope=out",
+            ],
+            "the delta's addresses, for the handler to extend with the old summary's"
+        );
+        assert_eq!(
+            footer_of(&packet),
+            vec![
+                (
+                    "300".to_owned(),
+                    "09:51 · Grace".to_owned(),
+                    Some("T1".to_owned())
+                ),
+                ("301".to_owned(), "09:55 · Grace".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_summary_packet_reads_a_daily_summary_flat_and_carries_nothing_old() {
+        // `catchup_new_summary`: the same delta policy as an Update, except
+        // a daily summary maps to flat in `catchup_view` rather than being
+        // refused, so a reply opens in All with its own thread on `m=`. The
+        // packet stands alone — no old addresses, no old footer links.
+        let delta = vec![
+            in_thread(
+                message("320", "Grace", "U_GRACE", "since the day"),
+                "T1",
+                false,
+            ),
+            at(
+                message("321", "Grace", "U_GRACE", "also since, uncited"),
+                "09:56",
+            ),
+        ];
+        let resolved = cached(vec![
+            in_thread(
+                unstamped(
+                    message("260", "Grace", "U_GRACE", "that day's root"),
+                    "2026-08-17T10:00:00+00:00",
+                ),
+                "T8",
+                true,
+            ),
+            unstamped(
+                message("262", "Ada", "U_OWNER", "the owner's ask"),
+                "2026-08-17T11:00:00+00:00",
+            ),
+        ]);
+        let unread = ids(&["320", "321"]);
+        let packet = answer_packet(
+            "Since [m:320], after [m:260] and your ask [m:262].",
+            &delta,
+            &owner(),
+            cite_scope("flat", None),
+            AnswerPolicies {
+                outside: OutsideCites::CacheResolved(&resolved),
+                owner: OwnerCites::Flag,
+                footer: Footer::Unread(&unread),
+            },
+        );
+        assert_eq!(
+            packet.text,
+            "Since [(09:51 ↩)](?c=C9&v=all&m=slack:C9:320:T1), \
+             after [(2026-08-17T10:00:00+00:00 ↗)](?c=C9&v=main&m=slack:C9:260&scope=out) \
+             and your ask [(2026-08-17T11:00:00+00:00 ↗)]\
+             (?c=C9&v=main&m=slack:C9:262&who=owner&scope=out)."
+        );
+        assert_eq!(packet.cited_ids, ids(&["320", "260", "262"]));
+        assert_eq!(
+            saved_addresses(&packet),
+            vec![
+                "?c=C9&v=all&m=slack:C9:320:T1",
+                "?c=C9&v=main&m=slack:C9:260&scope=out",
+                "?c=C9&v=main&m=slack:C9:262&who=owner&scope=out",
+            ]
+        );
+        assert_eq!(
+            footer_of(&packet),
+            vec![
+                (
+                    "320".to_owned(),
+                    "09:51 · Grace".to_owned(),
+                    Some("T1".to_owned())
+                ),
+                ("321".to_owned(), "09:56 · Grace".to_owned(), None),
+            ],
+            "the delta's unread messages, fresh"
+        );
+    }
+
+    #[test]
+    fn a_followup_packet_keeps_the_owner_and_drops_what_the_tools_found_outside() {
+        // `catchup_followup`: the untrimmed fetch and nothing else, with no
+        // cache resolution, so 499 goes even though a read-only tool really
+        // found it. The owner's own message is the one "where I ask" wants,
+        // so it stays, flagged. A daily summary reads flat here, and a turn
+        // has no footer at all.
+        let fetched = vec![
+            at(
+                message("400", "Ada", "U_OWNER", "where I ask for the export"),
+                "09:50",
+            ),
+            in_thread(
+                message("401", "Grace", "U_GRACE", "the export"),
+                "T1",
+                false,
+            ),
+        ];
+        let policies = AnswerPolicies {
+            outside: OutsideCites::Drop,
+            owner: OwnerCites::Flag,
+            footer: Footer::None,
+        };
+        let packet = answer_packet(
+            "You ask here [m:400]; it shipped [m:401]; the tools found [m:499].",
+            &fetched,
+            &owner(),
+            cite_scope("flat", None),
+            policies,
+        );
+        assert_eq!(
+            packet.text,
+            "You ask here [(09:50 ↩)](?c=C9&v=all&m=slack:C9:400&who=owner); \
+             it shipped [(09:51 ↩)](?c=C9&v=all&m=slack:C9:401:T1); the tools found ."
+        );
+        assert_eq!(packet.cited_ids, ids(&["400", "401"]));
+        assert_eq!(
+            saved_addresses(&packet),
+            vec![
+                "?c=C9&v=all&m=slack:C9:400&who=owner",
+                "?c=C9&v=all&m=slack:C9:401:T1",
+            ],
+            "trusted purely so the turn renders its citations as anchors"
+        );
+        assert!(packet.footer_links.is_empty());
+        // The handler builds the view by hand: a saved view other than daily
+        // goes in as it stands, and `message_link` reads anything that isn't
+        // Main as All where no thread is scoped.
+        for (view, opens) in [("main", "v=main"), ("thread", "v=all"), ("flat", "v=all")] {
+            let packet = answer_packet(
+                "Here [m:400].",
+                &fetched,
+                &owner(),
+                cite_scope(view, None),
+                policies,
+            );
+            assert!(
+                packet.text.contains(opens),
+                "saved view {view:?} should open {opens}: {}",
+                packet.text
+            );
+        }
+        let threaded = answer_packet(
+            "Here [m:400].",
+            &fetched,
+            &owner(),
+            cite_scope("thread", Some("T1")),
+            policies,
+        );
+        assert_eq!(
+            threaded.text,
+            "Here [(09:50 ↩)](?c=C9&v=thread&t=T1&m=slack:C9:400:T1&who=owner)."
+        );
+    }
+
+    #[test]
+    fn a_daily_packet_drops_the_owner_and_foots_only_what_it_cited() {
+        // `run_channel`: the whole period is citable — 504 stands for a
+        // message in an older chunk the four-chunk cap discarded, which the
+        // model never read and which links all the same — while anything
+        // outside the period goes however well the cache holds it. Daily
+        // alone drops the owner's citation outright, reads flat with no
+        // scope thread, and foots the cited ids in citation order.
+        let period = vec![
+            at(message("500", "Ada", "U_OWNER", "the owner's ask"), "09:50"),
+            in_thread(message("501", "Grace", "U_GRACE", "a root"), "T1", true),
+            in_thread(
+                at(message("502", "Grace", "U_GRACE", "a reply"), "09:52"),
+                "T1",
+                false,
+            ),
+            at(
+                message("503", "Grace", "U_GRACE", "read and uncited"),
+                "09:53",
+            ),
+            at(
+                message("504", "Grace", "U_GRACE", "in a discarded chunk"),
+                "08:00",
+            ),
+        ];
+        let packet = answer_packet(
+            "Your ask [m:500]; it began [m:501], earlier [m:504], and landed [m:502]; \
+             yesterday [m:599].",
+            &period,
+            &owner(),
+            cite_scope("flat", None),
+            AnswerPolicies {
+                outside: OutsideCites::Drop,
+                owner: OwnerCites::Drop,
+                footer: Footer::Cited,
+            },
+        );
+        assert_eq!(
+            packet.text,
+            "Your ask ; it began [(09:51 ↩)](?c=C9&v=all&m=slack:C9:501:T1), \
+             earlier [(08:00 ↩)](?c=C9&v=all&m=slack:C9:504), and \
+             landed [(09:52 ↩)](?c=C9&v=all&m=slack:C9:502:T1); yesterday .",
+            "a root in scope keeps its own thread on m=, and a dropped cite \
+             leaves only the spaces around it"
+        );
+        assert_eq!(
+            packet.cited_ids,
+            ids(&["501", "504", "502"]),
+            "the owner reaches neither the cited set nor the metric's count of it"
+        );
+        assert_eq!(
+            saved_addresses(&packet),
+            vec![
+                "?c=C9&v=all&m=slack:C9:501:T1",
+                "?c=C9&v=all&m=slack:C9:502:T1",
+                "?c=C9&v=all&m=slack:C9:504",
+            ],
+            "bare addresses: everything Daily cites is in scope and unflagged"
+        );
+        assert_eq!(
+            footer_of(&packet),
+            vec![
+                (
+                    "501".to_owned(),
+                    "09:51 · Grace".to_owned(),
+                    Some("T1".to_owned())
+                ),
+                ("504".to_owned(), "08:00 · Grace".to_owned(), None),
+                (
+                    "502".to_owned(),
+                    "09:52 · Grace".to_owned(),
+                    Some("T1".to_owned())
+                ),
+            ],
+            "cited only, in citation order, each message's own thread"
+        );
+    }
+
+    #[test]
+    fn an_outside_cite_never_reaches_a_cited_footer() {
+        // No caller pairs a cited footer with cache resolution today, so
+        // this pins the seam rather than a handler: the footer looks its ids
+        // up in the citable set alone, and dropping the owner drops one the
+        // cache resolved just as it drops one in scope.
+        let citable = vec![
+            message("600", "Grace", "U_GRACE", "here"),
+            at(message("601", "Ada", "U_OWNER", "the owner's ask"), "09:50"),
+        ];
+        let resolved = cached(vec![
+            unstamped(
+                message("650", "Grace", "U_GRACE", "older"),
+                "2026-08-17T10:00:00+00:00",
+            ),
+            unstamped(
+                message("651", "Ada", "U_OWNER", "an older ask"),
+                "2026-08-17T11:00:00+00:00",
+            ),
+        ]);
+        let packet = answer_packet(
+            "Here [m:600] [m:601]; older [m:650] [m:651].",
+            &citable,
+            &owner(),
+            cite_scope("flat", None),
+            AnswerPolicies {
+                outside: OutsideCites::CacheResolved(&resolved),
+                owner: OwnerCites::Drop,
+                footer: Footer::Cited,
+            },
+        );
+        assert_eq!(
+            packet.text,
+            "Here [(09:51 ↩)](?c=C9&v=all&m=slack:C9:600) ; \
+             older [(2026-08-17T10:00:00+00:00 ↗)](?c=C9&v=main&m=slack:C9:650&scope=out) ."
+        );
+        assert_eq!(packet.cited_ids, ids(&["600", "650"]));
+        assert_eq!(
+            saved_addresses(&packet),
+            vec![
+                "?c=C9&v=all&m=slack:C9:600",
+                "?c=C9&v=main&m=slack:C9:650&scope=out",
+            ]
+        );
+        assert_eq!(
+            footer_of(&packet),
+            vec![("600".to_owned(), "09:51 · Grace".to_owned(), None)]
+        );
+        // An empty citable set still shapes its canned text, which is how a
+        // catch-up over an empty cache answers.
+        let empty = answer_packet(
+            "This server's cache holds nothing of this channel yet.",
+            &[],
+            &owner(),
+            cite_scope("flat", None),
+            AnswerPolicies {
+                outside: OutsideCites::CacheResolved(&resolved),
+                owner: OwnerCites::Flag,
+                footer: Footer::Unread(&[]),
+            },
+        );
+        assert_eq!(
+            empty.text,
+            "This server's cache holds nothing of this channel yet."
+        );
+        assert!(empty.cited_ids.is_empty() && empty.trusted.is_empty());
+        assert!(empty.footer_links.is_empty());
     }
 
     #[test]

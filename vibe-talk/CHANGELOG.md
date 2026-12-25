@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.23.1 — 2026-12-25
+
+Summaries keep one home apiece for citations and windowing, and nothing a reader sees changes. Five handlers used to copy the same citation closure with their policies buried in it; one packet builder now takes those policies by name — whether cache-resolved cites outside the window count, whether the owner's own citations are flagged or dropped, and which footer the answer carries — while Daily keeps its wider citable set exactly as it stood. The Discuss fetch likewise takes one window request carrying scope, period, limit and fill, applies the period itself, and returns truncation with its reasons instead of a boolean the caller recomputed; Daily's chunk cap adds its reason to the fetch's answer rather than ORing a second flag. A full fetch that held messages well before the period can still read as truncated, because this extraction preserved that rule whole and pinned it with a test rather than fixing it quietly. (#3451 summary-shared-homes)
+
 ## 0.23.0 — 2026-12-25
 
 A daily summary now records what Discuss understood, with the day it came from beside the count. Each run appends one private record holding period rows held, bodies actually shown, the raw unknown-term count where the model reported one, and grounded, dangling-by-reason, capped, ineligible and recurring views; a missing unknown heading is no data rather than a perfect day, and a channel with nothing held from its period files quiet_unproven, since cache coverage can't prove silence yet (#3458). One-click coverage stays unmeasured because the Discuss panel draws no glossary links yet. The summary itself doesn't change: the job still marks nothing read. (#3447 daily-understanding-metric)

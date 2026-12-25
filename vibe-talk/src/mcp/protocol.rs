@@ -711,10 +711,11 @@ pub async fn execute_discuss_tool(
             let fetched = ops::catchup_fetch(
                 state,
                 Scope::Write,
-                &channel_id,
-                crate::threads::TimelineView::Flat,
-                None,
-                150,
+                ops::CatchupWindowRequest::channel(
+                    &channel_id,
+                    crate::threads::TimelineView::Flat,
+                    150,
+                ),
             )
             .await
             .map_err(|error| error.to_string())?;

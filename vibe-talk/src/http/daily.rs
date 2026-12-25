@@ -431,29 +431,30 @@ async fn run_channel(
         .catchup_summarizer
         .clone()
         .ok_or_else(|| "the side agent went away".to_owned())?;
-    let max_messages = state.config.summaries.daily_max_messages;
+    // The period rides in the request (`#3451 summary-shared-homes`), so
+    // the fetch applies it, judges whether its limit may have cut it, and
+    // returns the coverage and period noise with the window. Daily keeps
+    // the policy that's really its own: the limit, and the chunks below.
     let fetched = crate::read_reason::ReadReason::Discuss
         .scope(crate::ops::catchup_fetch(
             state,
             Scope::Read,
-            channel.id.as_str(),
-            crate::threads::TimelineView::Flat,
-            None,
-            max_messages,
+            crate::ops::CatchupWindowRequest::channel(
+                channel.id.as_str(),
+                crate::threads::TimelineView::Flat,
+                state.config.summaries.daily_max_messages,
+            )
+            .in_period(crate::ops::CatchupPeriod { from_ms, until_ms }),
         ))
         .await
         .map_err(|error| error.to_string())?;
-    let fetched_count = fetched.messages.len();
-    let coverage = crate::ops::daily_coverage(state, &channel.id, from_ms, until_ms).await;
-    let messages: Vec<Message> = fetched
-        .messages
-        .into_iter()
-        .filter(|message| {
-            message
-                .created_ms()
-                .is_some_and(|at| at >= from_ms && at < until_ms)
-        })
-        .collect();
+    let period_facts = fetched
+        .period
+        .clone()
+        .expect("a period request returns its period facts");
+    let coverage = period_facts.coverage;
+    let period_noise_hidden = period_facts.noise_hidden;
+    let messages = fetched.messages;
     if messages.is_empty() {
         // Visible third state (#3458 owns proof): neither success nor silence.
         let held = daily
@@ -473,12 +474,10 @@ async fn run_channel(
                 outcome: "quiet_unproven".to_owned(),
                 coverage,
                 gap_ms,
-                truncated: fetched.truncated,
-                noise_hidden: fetched
-                    .noise_ms
-                    .iter()
-                    .filter(|at| **at >= from_ms && **at < until_ms)
-                    .count(),
+                // An empty period never earns the message-limit reason, so
+                // this is the walk's own answer, as this path always read.
+                truncated: fetched.truncation.is_truncated(),
+                noise_hidden: period_noise_hidden,
                 glossary_cap: state.config.summaries.daily_glossary_terms,
                 glossary_budget_remaining: state
                     .config
@@ -499,12 +498,8 @@ async fn run_channel(
         .get_mut(channel.id.as_str())
         .expect("the attempt just filed this channel");
     held.messages = messages.len();
-    held.truncated = fetched.truncated
-        || (fetched_count >= max_messages
-            && messages
-                .first()
-                .and_then(Message::created_ms)
-                .is_some_and(|at| at > from_ms));
+    let mut truncation = fetched.truncation.clone();
+    held.truncated = truncation.is_truncated();
     let gap_ms = held.gap_ms;
     if !substantive {
         held.outcome = "empty".to_owned();
@@ -525,11 +520,7 @@ async fn run_channel(
                 gap_ms,
                 truncated,
                 period_messages_held: messages.len(),
-                noise_hidden: fetched
-                    .noise_ms
-                    .iter()
-                    .filter(|at| **at >= from_ms && **at < until_ms)
-                    .count(),
+                noise_hidden: period_noise_hidden,
                 period_words_held: messages
                     .iter()
                     .map(|m| crate::glossary::word_count(&crate::catchup::plain_body(m)))
@@ -545,7 +536,6 @@ async fn run_channel(
         );
         return Ok(());
     }
-    let truncated = held.truncated;
     // What the glossary held before the model answered. A term learned
     // afterwards helps a later summary, so it mustn't flatter this one.
     let definitions = definition_snapshot(state, channel);
@@ -561,9 +551,11 @@ async fn run_channel(
     let mut chunks =
         crate::catchup::chunk_daily_contexts(&messages, &fetched.read, &owner, &period);
     // Four chunks plus a merge is the hard call bound. A day past it keeps
-    // its newest chunks and says so in the prompt and saved window.
-    let chunk_truncated = chunks.len() > 4;
-    if chunk_truncated {
+    // its newest chunks and says so in the prompt and saved window. The cap
+    // is Daily's prompt policy, but its reason joins the fetch's own, so
+    // everything below reads one truncation.
+    if chunks.len() > 4 {
+        truncation.add(crate::ops::CatchupTruncationReason::ChunkCap);
         chunks = chunks.split_off(chunks.len() - 4);
     }
     let shown_ids: std::collections::HashSet<&str> = chunks
@@ -571,7 +563,7 @@ async fn run_channel(
         .flat_map(|chunk| chunk.sent_ids.iter().map(|id| id.as_str()))
         .collect();
     let shown_count = shown_ids.len();
-    let truncated = truncated || chunk_truncated;
+    let truncated = truncation.is_truncated();
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         held.truncated = truncated;
     }
@@ -628,43 +620,37 @@ async fn run_channel(
         );
     }
 
-    let by_id: std::collections::HashMap<&str, &Message> = messages
-        .iter()
-        .map(|message| (message.id.as_str(), message))
-        .collect();
-    let sent: std::collections::HashSet<crate::model::MessageId> =
-        messages.iter().map(|message| message.id.clone()).collect();
     let provider = channel
         .provider
         .clone()
         .unwrap_or_else(|| "discord".to_owned());
-    let cite = |id: &crate::model::MessageId| -> Option<(String, String, bool)> {
-        let message = by_id.get(id.as_str())?;
-        // The prompt says never cite the owner. An unattended summary gets
-        // no benefit from keeping a citation that broke the rule.
-        if owner.is_owner(message.author_id.as_str()) {
-            return None;
-        }
-        let address = crate::catchup::message_link(
-            &provider,
-            channel.id.as_str(),
-            "flat",
-            None,
-            id,
-            message.thread.as_ref().map(|thread| thread.id.as_str()),
-        );
-        let time = if message.spoken_time.is_empty() {
-            message.timestamp.clone()
-        } else {
-            message.spoken_time.clone()
-        };
-        Some((time, address, true))
-    };
-    let (text, cited_ids) = crate::catchup::shape_answer(&raw, &sent, cite);
-    let trusted: std::collections::HashSet<String> = cited_ids
-        .iter()
-        .filter_map(|id| cite(id).map(|(_, address, _)| address))
-        .collect();
+    // Every period message is citable — read, owner and warnings included,
+    // and messages in older chunks the cap discarded too, so this set is
+    // wider than what the model read — while anything outside the period is
+    // dropped even where the cache holds it. The prompt says never cite the
+    // owner, and an unattended summary gets no benefit from keeping a
+    // citation that broke the rule, so Daily alone drops one outright.
+    let crate::catchup::AnswerPacket {
+        text,
+        cited_ids,
+        trusted,
+        footer_links,
+    } = crate::catchup::answer_packet(
+        &raw,
+        &messages,
+        &owner,
+        crate::catchup::CiteScope {
+            provider: &provider,
+            channel: channel.id.as_str(),
+            view: "flat",
+            scope_thread: None,
+        },
+        crate::catchup::AnswerPolicies {
+            outside: crate::catchup::OutsideCites::Drop,
+            owner: crate::catchup::OwnerCites::Drop,
+            footer: crate::catchup::Footer::Cited,
+        },
+    );
     let text_html = crate::render::body_html_catchup(
         &text,
         crate::render::markup_for(&state.config, channel),
@@ -677,18 +663,6 @@ async fn run_channel(
         .iter()
         .filter(|id| shown_ids.contains(id.as_str()))
         .cloned()
-        .collect();
-    let footer_links: Vec<crate::contract::CatchupFooterLink> = cited_ids
-        .iter()
-        .filter_map(|id| {
-            by_id
-                .get(id.as_str())
-                .map(|message| crate::contract::CatchupFooterLink {
-                    id: id.clone(),
-                    label: api::catchup_label(message),
-                    thread_id: message.thread.as_ref().map(|thread| thread.id.clone()),
-                })
-        })
         .collect();
     let model = state
         .catchup_model
@@ -858,11 +832,7 @@ async fn run_channel(
             unknowns_listed: parsed_unknowns.listed,
             unknowns_capped: parsed_unknowns.capped,
             period_messages_held: messages.len(),
-            noise_hidden: fetched
-                .noise_ms
-                .iter()
-                .filter(|at| **at >= from_ms && **at < until_ms)
-                .count(),
+            noise_hidden: period_noise_hidden,
             period_words_held: messages
                 .iter()
                 .map(|m| crate::glossary::word_count(&crate::catchup::plain_body(m)))

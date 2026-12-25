@@ -4174,10 +4174,7 @@ async fn glossary_retrieval(
             if let Ok(fetched) = crate::ops::catchup_fetch(
                 state,
                 caller,
-                channel_id,
-                crate::threads::TimelineView::Thread,
-                Some(&thread),
-                64,
+                ops::CatchupWindowRequest::thread(channel_id, &thread, 64),
             )
             .await
             {
@@ -4209,10 +4206,11 @@ async fn glossary_retrieval(
     if let Ok(fetched) = crate::ops::catchup_fetch(
         state,
         caller,
-        channel_id,
-        crate::threads::TimelineView::Main,
-        None,
-        GLOSSARY_CHANNEL_RECENT_WINDOW,
+        ops::CatchupWindowRequest::channel(
+            channel_id,
+            crate::threads::TimelineView::Main,
+            GLOSSARY_CHANNEL_RECENT_WINDOW,
+        ),
     )
     .await
     {
@@ -5495,19 +5493,6 @@ fn catchup_view(
     }
 }
 
-/// One message's footer-style label, as the catch-up answers carry it.
-pub(super) fn catchup_label(message: &Message) -> String {
-    format!(
-        "{} · {}",
-        if message.spoken_time.is_empty() {
-            message.timestamp.as_str()
-        } else {
-            message.spoken_time.as_str()
-        },
-        message.author
-    )
-}
-
 /// `GET /api/v1/channels/{channel_id}/catchup/preview` — the shape of one Discuss scope
 /// before any model is asked (`discuss-summarize-button`): the cached window and its
 /// unread set, for the panel's "last N unread since HH:MM" choice. Cache-only, like the
@@ -5537,14 +5522,16 @@ pub async fn catchup_preview(
         ops::CatchupFill::CacheOnly
     };
     let fetched = crate::read_reason::ReadReason::Discuss
-        .scope(ops::catchup_fetch_filled(
+        .scope(ops::catchup_fetch(
             &state,
             Scope::Write,
-            &channel_id,
-            view,
-            thread_id,
-            state.config.summaries.catchup_window_messages,
-            fill,
+            ops::CatchupWindowRequest::view_or_thread(
+                &channel_id,
+                view,
+                thread_id,
+                state.config.summaries.catchup_window_messages,
+            )
+            .with_fill(fill),
         ))
         .await?;
     let owner = crate::owner::Owner::of(&state);
@@ -5561,7 +5548,7 @@ pub async fn catchup_preview(
         .map(|message| crate::contract::CatchupUnreadRef {
             id: message.id.clone(),
             at_ms: message.created_ms(),
-            label: catchup_label(message),
+            label: crate::catchup::catchup_label(message),
         })
         .collect();
     Ok(no_store(Json(crate::contract::CatchupPreview {
@@ -5574,7 +5561,7 @@ pub async fn catchup_preview(
             read_count: fetched.messages.len().saturating_sub(unread.len()),
             from_id: fetched.messages.first().map(|message| message.id.clone()),
             through_id: fetched.messages.last().map(|message| message.id.clone()),
-            truncated: fetched.truncated,
+            truncated: fetched.truncation.is_truncated(),
             noise_hidden: fetched.noise_hidden,
             fetch_blocked: fetched.fetch_blocked,
         },
@@ -5618,30 +5605,23 @@ pub async fn catchup(
     } else {
         ops::CatchupFill::CacheOnly
     };
-    let mut fetched = crate::read_reason::ReadReason::Discuss
-        .scope(ops::catchup_fetch_filled(
+    // The panel's bound (`discuss-summarize-button`) and an explicitly named
+    // uncovered set (`#1843`) ride in the request, so the fetch applies both
+    // rather than this handler retaining its way down to them.
+    let fetched = crate::read_reason::ReadReason::Discuss
+        .scope(ops::catchup_fetch(
             &state,
             Scope::Write,
-            &channel_id,
-            view,
-            thread_id,
-            state.config.summaries.catchup_window_messages,
-            fill,
+            ops::CatchupWindowRequest::view_or_thread(
+                &channel_id,
+                view,
+                thread_id,
+                state.config.summaries.catchup_window_messages,
+            )
+            .with_fill(fill)
+            .bounded(body.since_ms, body.message_ids.as_deref()),
         ))
         .await?;
-    // The panel's bound (`discuss-summarize-button`): only what the chosen time covers.
-    if let Some(since_ms) = body.since_ms {
-        fetched
-            .messages
-            .retain(|message| message.created_ms().is_none_or(|at_ms| at_ms >= since_ms));
-    }
-    // `#1843`: an explicitly named uncovered set covers exactly those messages.
-    if let Some(ids) = &body.message_ids {
-        let named: std::collections::HashSet<&str> = ids.iter().map(|id| id.0.as_str()).collect();
-        fetched
-            .messages
-            .retain(|message| named.contains(message.id.0.as_str()));
-    }
     let owner = crate::owner::Owner::of(&state);
     let mut built = crate::catchup::build_context(&fetched.messages, &fetched.read, &owner);
     let (prompt, warmup, warmup_fingerprint) =
@@ -5713,13 +5693,6 @@ pub async fn catchup(
     } else {
         u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX)
     };
-    let sent: std::collections::HashSet<MessageId> =
-        fetched.messages.iter().map(|m| m.id.clone()).collect();
-    let by_id: std::collections::HashMap<&str, &Message> = fetched
-        .messages
-        .iter()
-        .map(|message| (message.id.as_str(), message))
-        .collect();
     let provider = fetched
         .channel
         .provider
@@ -5729,15 +5702,12 @@ pub async fn catchup(
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
         (raw, parsed.terms)
     };
-    // `#1395` (Slack 017, cache-only per owner rule 414): a citation outside
-    // the window that the cache still resolves stays a link, marked
-    // out-of-scope; only ids that resolve to nothing are dropped. The
-    // lookup is the cache alone — no provider call is made or begun.
-    let outside_ids: Vec<String> = crate::catchup::cited_ids_in(&raw)
-        .into_iter()
-        .filter(|id| !sent.contains(id))
-        .map(|id| id.as_str().to_owned())
-        .collect();
+    // `#1395 discuss-scope-binding` (Slack 017, cache-only per owner rule
+    // 414): a citation outside the window that the cache still resolves
+    // stays a link, marked out-of-scope; only ids that resolve to nothing
+    // are dropped. The lookup is the cache alone, with no thread named — no
+    // provider call is made or begun.
+    let outside_ids = crate::catchup::outside_cited_ids(&raw, &fetched.messages);
     let cached: std::collections::HashMap<String, Message> = if outside_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
@@ -5746,94 +5716,39 @@ pub async fn catchup(
             .held_messages(&fetched.channel.id, None, &outside_ids)
             .await
     };
-    let mut allowed: std::collections::HashSet<MessageId> = sent.clone();
-    for id in cached.keys() {
-        allowed.insert(MessageId(id.clone()));
-    }
-    let cite_time = |message: &Message| {
-        if message.spoken_time.is_empty() {
-            message.timestamp.clone()
-        } else {
-            message.spoken_time.clone()
-        }
-    };
-    let cite = |id: &MessageId| -> Option<(String, String, bool)> {
-        if let Some(message) = by_id.get(id.as_str()) {
-            let address = crate::catchup::message_link(
-                &provider,
-                &channel_id,
-                view_name,
-                thread_id,
-                id,
-                message.thread.as_ref().map(|thread| thread.id.as_str()),
-            );
-            return Some((
-                cite_time(message),
-                crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())),
-                true,
-            ));
-        }
-        let message = cached.get(id.as_str())?;
-        // The link opens the target where it lives: its thread, else Main.
-        let target_thread = message
-            .thread
-            .as_ref()
-            .filter(|thread| !thread.is_root)
-            .map(|thread| thread.id.as_str());
-        let address = match target_thread {
-            Some(thread) => crate::catchup::message_link(
-                &provider,
-                &channel_id,
-                "flat",
-                Some(thread),
-                id,
-                Some(thread),
-            ),
-            None => crate::catchup::message_link(&provider, &channel_id, "main", None, id, None),
-        };
-        Some((
-            cite_time(message),
-            crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())),
-            false,
-        ))
-    };
-    let (text, cited_ids) = crate::catchup::shape_answer(&raw, &allowed, cite);
+    // The bounded fetch is citable whole — read, owner and bridge warnings
+    // included — and the view echoes the request, so Main links `v=main`
+    // even though the fetch was flat.
+    let crate::catchup::AnswerPacket {
+        text,
+        cited_ids,
+        trusted,
+        footer_links,
+    } = crate::catchup::answer_packet(
+        &raw,
+        &fetched.messages,
+        &owner,
+        crate::catchup::CiteScope {
+            provider: &provider,
+            channel: &channel_id,
+            view: view_name,
+            scope_thread: thread_id,
+        },
+        crate::catchup::AnswerPolicies {
+            outside: crate::catchup::OutsideCites::CacheResolved(&cached),
+            owner: crate::catchup::OwnerCites::Flag,
+            footer: crate::catchup::Footer::Unread(&built.unread_ids),
+        },
+    );
     // `#3232`: no coverage sentence here. It counted fetched messages,
     // noise included, beside the page's unread count, and nothing said
     // which was which; the window carries both and the page prints one line.
     let _ = chunked;
-    // The addresses `shape_answer` just built, recomputed through the same
-    // `cite` (out-of-scope ones with their flag, via
-    // `catchup::trusted_cite_address`): exactly the citation hrefs the
-    // render may keep (`#1392` + `#1395`). A relative link the model wrote
-    // itself is never in this set, so it stays refused.
-    let trusted: std::collections::HashSet<String> = cited_ids
-        .iter()
-        .filter_map(|id| {
-            cite(id).map(|(_, address, in_scope)| {
-                crate::catchup::trusted_cite_address(&address, in_scope)
-            })
-        })
-        .collect();
     let text_html = crate::render::body_html_catchup(
         &text,
         crate::render::markup_for(&state.config, &fetched.channel),
         &trusted,
     );
-    let footer_links: Vec<crate::contract::CatchupFooterLink> = built
-        .unread_ids
-        .iter()
-        .filter_map(|id| by_id.get(id.as_str()).map(|message| (id, message)))
-        .map(|(id, message)| crate::contract::CatchupFooterLink {
-            id: id.clone(),
-            label: catchup_label(message),
-            thread_id: message
-                .thread
-                .as_ref()
-                .map(|thread| thread.id.clone())
-                .or_else(|| thread_id.map(str::to_owned)),
-        })
-        .collect();
     let stamp = crate::contract::CatchupStamp {
         context_ms,
         model_ms,
@@ -5906,7 +5821,7 @@ pub async fn catchup(
             .saturating_sub(built.unread_ids.len()),
         from_id: fetched.messages.first().map(|message| message.id.clone()),
         through_id: fetched.messages.last().map(|message| message.id.clone()),
-        truncated: fetched.truncated,
+        truncated: fetched.truncated(),
         noise_hidden: fetched.noise_hidden,
         fetch_blocked: fetched.fetch_blocked,
     };
@@ -6032,10 +5947,12 @@ pub async fn catchup_record(
                 .scope(ops::catchup_fetch(
                     &state,
                     Scope::Write,
-                    &channel_id,
-                    view,
-                    thread_id,
-                    state.config.summaries.catchup_window_messages,
+                    ops::CatchupWindowRequest::view_or_thread(
+                        &channel_id,
+                        view,
+                        thread_id,
+                        state.config.summaries.catchup_window_messages,
+                    ),
                 ))
                 .await?;
             let owner = crate::owner::Owner::of(&state);
@@ -6121,10 +6038,12 @@ pub async fn catchup_update(
         .scope(ops::catchup_fetch(
             &state,
             Scope::Write,
-            &channel_id,
-            view,
-            thread_id,
-            state.config.summaries.catchup_window_messages,
+            ops::CatchupWindowRequest::view_or_thread(
+                &channel_id,
+                view,
+                thread_id,
+                state.config.summaries.catchup_window_messages,
+            ),
         ))
         .await?;
     let owner = crate::owner::Owner::of(&state);
@@ -6217,13 +6136,12 @@ pub async fn catchup_update(
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
         (raw, parsed.terms)
     };
-    let sent: std::collections::HashSet<MessageId> =
-        delta_messages.iter().map(|held| held.id.clone()).collect();
-    let outside_ids: Vec<String> = crate::catchup::cited_ids_in(&raw)
-        .into_iter()
-        .filter(|id| !sent.contains(id))
-        .map(|id| id.as_str().to_owned())
-        .collect();
+    // The delta alone is citable, so an old covered, read or
+    // fetched-but-not-delta message counts as outside: the cache resolves
+    // it below with no thread named, and it lands in the fresh and merged
+    // cited sets without reaching the footer. The owner can only arrive
+    // that way too, since a delta holds none of his messages.
+    let outside_ids = crate::catchup::outside_cited_ids(&raw, &delta_messages);
     let cached: std::collections::HashMap<String, Message> = if outside_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
@@ -6232,74 +6150,32 @@ pub async fn catchup_update(
             .held_messages(&fetched.channel.id, None, &outside_ids)
             .await
     };
-    let mut allowed: std::collections::HashSet<MessageId> = sent.clone();
-    for id in cached.keys() {
-        allowed.insert(MessageId(id.clone()));
-    }
-    let by_id: std::collections::HashMap<&str, &Message> = delta_messages
-        .iter()
-        .map(|held| (held.id.as_str(), held))
-        .collect();
     let provider = fetched
         .channel
         .provider
         .clone()
         .unwrap_or_else(|| "discord".to_owned());
-    let cite_time = |message: &Message| {
-        if message.spoken_time.is_empty() {
-            message.timestamp.clone()
-        } else {
-            message.spoken_time.clone()
-        }
-    };
-    let cite = |id: &MessageId| -> Option<(String, String, bool)> {
-        if let Some(message) = by_id.get(id.as_str()) {
-            let address = crate::catchup::message_link(
-                &provider,
-                &channel_id,
-                view_name,
-                thread_id,
-                id,
-                message.thread.as_ref().map(|thread| thread.id.as_str()),
-            );
-            return Some((
-                cite_time(message),
-                crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())),
-                true,
-            ));
-        }
-        let message = cached.get(id.as_str())?;
-        let target_thread = message
-            .thread
-            .as_ref()
-            .filter(|thread| !thread.is_root)
-            .map(|thread| thread.id.as_str());
-        let address = match target_thread {
-            Some(thread) => crate::catchup::message_link(
-                &provider,
-                &channel_id,
-                "flat",
-                Some(thread),
-                id,
-                Some(thread),
-            ),
-            None => crate::catchup::message_link(&provider, &channel_id, "main", None, id, None),
-        };
-        Some((
-            cite_time(message),
-            crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())),
-            false,
-        ))
-    };
-    let (delta_text, delta_cited) = crate::catchup::shape_answer(&raw, &allowed, cite);
-    let mut trusted: std::collections::HashSet<String> = delta_cited
-        .iter()
-        .filter_map(|id| {
-            cite(id).map(|(_, address, in_scope)| {
-                crate::catchup::trusted_cite_address(&address, in_scope)
-            })
-        })
-        .collect();
+    let crate::catchup::AnswerPacket {
+        text: delta_text,
+        cited_ids: delta_cited,
+        mut trusted,
+        footer_links: delta_links,
+    } = crate::catchup::answer_packet(
+        &raw,
+        &delta_messages,
+        &owner,
+        crate::catchup::CiteScope {
+            provider: &provider,
+            channel: &channel_id,
+            view: view_name,
+            scope_thread: thread_id,
+        },
+        crate::catchup::AnswerPolicies {
+            outside: crate::catchup::OutsideCites::CacheResolved(&cached),
+            owner: crate::catchup::OwnerCites::Flag,
+            footer: crate::catchup::Footer::Unread(&delta_built.unread_ids),
+        },
+    );
     trusted.extend(summary.cited_addresses.iter().flatten().cloned());
     let delta_html = crate::render::body_html_catchup(
         &delta_text,
@@ -6357,21 +6233,11 @@ pub async fn catchup_update(
         }
     }
     let mut merged_links: Vec<crate::contract::CatchupFooterLink> = summary.footer_links.clone();
-    for id in &delta_built.unread_ids {
-        if merged_links.iter().any(|link| &link.id == id) {
+    for link in delta_links {
+        if merged_links.iter().any(|held| held.id == link.id) {
             continue;
         }
-        if let Some(message) = by_id.get(id.as_str()) {
-            merged_links.push(crate::contract::CatchupFooterLink {
-                id: id.clone(),
-                label: catchup_label(message),
-                thread_id: message
-                    .thread
-                    .as_ref()
-                    .map(|thread| thread.id.clone())
-                    .or_else(|| thread_id.map(str::to_owned)),
-            });
-        }
+        merged_links.push(link);
     }
     let mut merged_terms: Vec<String> = summary.unknown_terms.clone();
     for term in &delta_terms {
@@ -6388,7 +6254,7 @@ pub async fn catchup_update(
             .saturating_sub(built.unread_ids.len()),
         from_id: fetched.messages.first().map(|held| held.id.clone()),
         through_id: fetched.messages.last().map(|held| held.id.clone()),
-        truncated: fetched.truncated,
+        truncated: fetched.truncated(),
         noise_hidden: fetched.noise_hidden,
         fetch_blocked: fetched.fetch_blocked,
     };
@@ -6512,10 +6378,12 @@ pub async fn catchup_new_summary(
         .scope(ops::catchup_fetch(
             &state,
             Scope::Write,
-            &channel_id,
-            view,
-            thread_id,
-            state.config.summaries.catchup_window_messages,
+            ops::CatchupWindowRequest::view_or_thread(
+                &channel_id,
+                view,
+                thread_id,
+                state.config.summaries.catchup_window_messages,
+            ),
         ))
         .await?;
     let owner = crate::owner::Owner::of(&state);
@@ -6555,13 +6423,11 @@ pub async fn catchup_new_summary(
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
         (raw, parsed.terms)
     };
-    let sent: std::collections::HashSet<MessageId> =
-        delta_messages.iter().map(|held| held.id.clone()).collect();
-    let outside_ids: Vec<String> = crate::catchup::cited_ids_in(&raw)
-        .into_iter()
-        .filter(|id| !sent.contains(id))
-        .map(|id| id.as_str().to_owned())
-        .collect();
+    // The delta alone is citable, as an Update's is, and the cache resolves
+    // the rest with no thread named. Nothing old joins this packet: a daily
+    // summary maps to flat in `catchup_view` rather than being refused, and
+    // the trusted set and footer cover this answer alone.
+    let outside_ids = crate::catchup::outside_cited_ids(&raw, &delta_messages);
     let cached: std::collections::HashMap<String, Message> = if outside_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
@@ -6570,66 +6436,32 @@ pub async fn catchup_new_summary(
             .held_messages(&fetched.channel.id, None, &outside_ids)
             .await
     };
-    let mut allowed: std::collections::HashSet<MessageId> = sent.clone();
-    for id in cached.keys() {
-        allowed.insert(MessageId(id.clone()));
-    }
-    let by_id: std::collections::HashMap<&str, &Message> = delta_messages
-        .iter()
-        .map(|held| (held.id.as_str(), held))
-        .collect();
     let provider = fetched
         .channel
         .provider
         .clone()
         .unwrap_or_else(|| "discord".to_owned());
-    let cite_time = |message: &Message| {
-        if message.spoken_time.is_empty() {
-            message.timestamp.clone()
-        } else {
-            message.spoken_time.clone()
-        }
-    };
-    let cite = |id: &MessageId| -> Option<(String, String, bool)> {
-        if let Some(message) = by_id.get(id.as_str()) {
-            let address = crate::catchup::message_link(
-                &provider,
-                &channel_id,
-                view_name,
-                thread_id,
-                id,
-                message.thread.as_ref().map(|thread| thread.id.as_str()),
-            );
-            return Some((
-                cite_time(message),
-                crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())),
-                true,
-            ));
-        }
-        let message = cached.get(id.as_str())?;
-        let target_thread = message
-            .thread
-            .as_ref()
-            .filter(|thread| !thread.is_root)
-            .map(|thread| thread.id.as_str());
-        let address = match target_thread {
-            Some(thread) => crate::catchup::message_link(
-                &provider,
-                &channel_id,
-                "flat",
-                Some(thread),
-                id,
-                Some(thread),
-            ),
-            None => crate::catchup::message_link(&provider, &channel_id, "main", None, id, None),
-        };
-        Some((
-            cite_time(message),
-            crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())),
-            false,
-        ))
-    };
-    let (text, cited_ids) = crate::catchup::shape_answer(&raw, &allowed, cite);
+    let crate::catchup::AnswerPacket {
+        text,
+        cited_ids,
+        trusted,
+        footer_links,
+    } = crate::catchup::answer_packet(
+        &raw,
+        &delta_messages,
+        &owner,
+        crate::catchup::CiteScope {
+            provider: &provider,
+            channel: &channel_id,
+            view: view_name,
+            scope_thread: thread_id,
+        },
+        crate::catchup::AnswerPolicies {
+            outside: crate::catchup::OutsideCites::CacheResolved(&cached),
+            owner: crate::catchup::OwnerCites::Flag,
+            footer: crate::catchup::Footer::Unread(&delta_built.unread_ids),
+        },
+    );
     // The model found no news in the new messages: keep the standing
     // summary on top rather than archive it under an empty one.
     if text.trim() == "Nothing new since you last read this." {
@@ -6661,43 +6493,18 @@ pub async fn catchup_new_summary(
             },
         })));
     }
-    let trusted: std::collections::HashSet<String> = cited_ids
-        .iter()
-        .filter_map(|id| {
-            cite(id).map(|(_, address, in_scope)| {
-                crate::catchup::trusted_cite_address(&address, in_scope)
-            })
-        })
-        .collect();
     let text_html = crate::render::body_html_catchup(
         &text,
         crate::render::markup_for(&state.config, &fetched.channel),
         &trusted,
     );
-    let footer_links: Vec<crate::contract::CatchupFooterLink> = delta_built
-        .unread_ids
-        .iter()
-        .filter_map(|id| {
-            by_id
-                .get(id.as_str())
-                .map(|message| crate::contract::CatchupFooterLink {
-                    id: id.clone(),
-                    label: catchup_label(message),
-                    thread_id: message
-                        .thread
-                        .as_ref()
-                        .map(|thread| thread.id.clone())
-                        .or_else(|| thread_id.map(str::to_owned)),
-                })
-        })
-        .collect();
     let window = crate::contract::CatchupWindow {
         count: delta_messages.len(),
         unread_count: delta_ids.len(),
         read_count: 0,
         from_id: delta_messages.first().map(|held| held.id.clone()),
         through_id: delta_messages.last().map(|held| held.id.clone()),
-        truncated: fetched.truncated,
+        truncated: fetched.truncated(),
         noise_hidden: 0,
         fetch_blocked: fetched.fetch_blocked,
     };
@@ -6865,10 +6672,12 @@ pub async fn catchup_followup(
         .scope(ops::catchup_fetch(
             &state,
             Scope::Write,
-            &channel_id,
-            view,
-            thread_id,
-            state.config.summaries.catchup_window_messages,
+            ops::CatchupWindowRequest::view_or_thread(
+                &channel_id,
+                view,
+                thread_id,
+                state.config.summaries.catchup_window_messages,
+            ),
         ))
         .await?;
     // `#1858`: the context must span from the summary's window through the
@@ -6888,10 +6697,12 @@ pub async fn catchup_followup(
                     .scope(ops::catchup_fetch(
                         &state,
                         Scope::Write,
-                        &channel_id,
-                        view,
-                        thread_id,
-                        window.saturating_add(FOLLOWUP_GAP_MESSAGES),
+                        ops::CatchupWindowRequest::view_or_thread(
+                            &channel_id,
+                            view,
+                            thread_id,
+                            window.saturating_add(FOLLOWUP_GAP_MESSAGES),
+                        ),
                     ))
                     .await?,
                 true,
@@ -6993,63 +6804,43 @@ pub async fn catchup_followup(
         })?;
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, _terms) = crate::catchup::split_unknown_terms(&raw);
-    let sent: std::collections::HashSet<crate::model::MessageId> = fetched
-        .messages
-        .iter()
-        .map(|held| held.id.clone())
-        .collect();
-    let by_id: std::collections::HashMap<&str, &Message> = fetched
-        .messages
-        .iter()
-        .map(|held| (held.id.as_str(), held))
-        .collect();
     let provider = fetched
         .channel
         .provider
         .clone()
         .unwrap_or_else(|| "discord".to_owned());
-    let cite = |id: &crate::model::MessageId| {
-        let message = by_id.get(id.as_str())?;
-        let time = if message.spoken_time.is_empty() {
-            message.timestamp.clone()
-        } else {
-            message.spoken_time.clone()
-        };
-        let address = crate::catchup::message_link(
-            &provider,
-            &channel_id,
-            if thread_id.is_some() {
+    // The untrimmed fetch is citable and nothing else is: there's no cache
+    // resolution here, so a citation to a message the read-only tools found
+    // outside the fetch is dropped. The owner's own messages stay, flagged,
+    // because "find the message where I ask" wants exactly one of those.
+    // The view is built by hand rather than through `catchup_view`, since a
+    // saved view other than daily goes into the link as it stands.
+    let crate::catchup::AnswerPacket { text, trusted, .. } = crate::catchup::answer_packet(
+        &raw,
+        &fetched.messages,
+        &owner,
+        crate::catchup::CiteScope {
+            provider: &provider,
+            channel: &channel_id,
+            view: if thread_id.is_some() {
                 "thread"
+            } else if summary.view == "daily" {
+                "flat"
             } else {
-                if summary.view == "daily" {
-                    "flat"
-                } else {
-                    summary.view.as_str()
-                }
+                summary.view.as_str()
             },
-            thread_id,
-            id,
-            message.thread.as_ref().map(|thread| thread.id.as_str()),
-        );
-        Some((
-            time,
-            crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())),
-            true,
-        ))
-    };
-    let (text, cited_ids) = crate::catchup::shape_answer(&raw, &sent, cite);
+            scope_thread: thread_id,
+        },
+        crate::catchup::AnswerPolicies {
+            outside: crate::catchup::OutsideCites::Drop,
+            owner: crate::catchup::OwnerCites::Flag,
+            footer: crate::catchup::Footer::None,
+        },
+    );
     // As the summary's render (`#1392`): the citation addresses this answer
     // itself built are trusted, so a "find the message" answer links the
     // message it found. `#1844`: a follow-up used the channel render, whose
     // sanitizer strips every relative href, and citations stood as bare text.
-    let trusted: std::collections::HashSet<String> = cited_ids
-        .iter()
-        .filter_map(|id| {
-            cite(id).map(|(_, address, in_scope)| {
-                crate::catchup::trusted_cite_address(&address, in_scope)
-            })
-        })
-        .collect();
     let text_html = crate::render::body_html_catchup(
         &text,
         crate::render::markup_for(&state.config, &fetched.channel),

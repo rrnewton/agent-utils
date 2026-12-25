@@ -5031,43 +5031,6 @@ fn tool_read() -> bool {
     crate::read_reason::ReadReason::current() == crate::read_reason::ReadReason::Tool
 }
 
-/// Main coverage facts Daily records. They don't prove quiet: scheduler
-/// period ends now, quiet polls write no head check, and thread replies
-/// aren't in Main. #3458 owns a vouched observation.
-pub async fn daily_coverage(
-    state: &AppState,
-    channel: &ChannelId,
-    from_ms: i64,
-    until_ms: i64,
-) -> crate::understanding::Coverage {
-    let (Some(cache), Some(chan)) = (
-        state.message_cache.cache(),
-        state.message_cache.chan_key(channel),
-    ) else {
-        return Default::default();
-    };
-    tokio::task::spawn_blocking(move || {
-        let intervals = match cache.coverage(&chan, &crate::cache::Scope::Main) {
-            crate::cache::Read::Served(v) => v,
-            _ => Vec::new(),
-        };
-        let head = match cache.head(&chan, &crate::cache::Scope::Main) {
-            crate::cache::Read::Served(v) => v,
-            _ => None,
-        };
-        crate::understanding::Coverage {
-            scope: "main".into(),
-            main_covers_period: crate::cache::coverage::covers(&intervals, from_ms, until_ms)
-                .is_some(),
-            main_head_ms: head.map(|h| h.head_ms),
-            main_head_listed_ms: head.map(|h| h.head_listed_ms),
-            main_head_settled: head.is_some_and(|h| h.band().is_none()),
-        }
-    })
-    .await
-    .unwrap_or_default()
-}
-
 /// Whether the message cache's coverage of `channel`'s Main view says every message created in
 /// `[from_ms, to_ms)`, provider time, was listed into it, with no stretch missing. A copy answered
 /// without that may have a hole in it (a stretch while this server was down, say), so it is only
@@ -8928,30 +8891,307 @@ pub fn reply_dismissals(
 // `catchup-side-agent`. The fetch half of the endpoint, kept apart from the model call so the
 // windowing and the read partition are testable without a backend (or the context builder).
 
+/// What one window request reads: a channel view, or one whole thread in a
+/// channel (`#3451 summary-shared-homes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchupScope<'a> {
+    /// A channel's newest messages in `view`. Only
+    /// [`crate::threads::TimelineView::Main`] walks Main alone; anything else
+    /// is composed flat, as the fetch has always treated its channel callers.
+    Channel {
+        /// The configured channel, by id.
+        channel_id: &'a str,
+        /// Which view of it to read.
+        view: crate::threads::TimelineView,
+    },
+    /// One whole thread, whatever view the caller is showing it from.
+    Thread {
+        /// The configured channel the thread belongs to, by id.
+        channel_id: &'a str,
+        /// The thread to cover whole.
+        thread_id: &'a str,
+    },
+}
+
+impl<'a> CatchupScope<'a> {
+    /// The scope a Discuss-shaped caller names, where a thread wins over the
+    /// view beside it — the rule the old `(view, thread_id)` pair carried
+    /// implicitly, now said once.
+    #[must_use]
+    pub fn view_or_thread(
+        channel_id: &'a str,
+        view: crate::threads::TimelineView,
+        thread_id: Option<&'a str>,
+    ) -> Self {
+        match thread_id {
+            Some(thread_id) => Self::Thread {
+                channel_id,
+                thread_id,
+            },
+            None => Self::Channel { channel_id, view },
+        }
+    }
+
+    fn channel_id(self) -> &'a str {
+        match self {
+            Self::Channel { channel_id, .. } | Self::Thread { channel_id, .. } => channel_id,
+        }
+    }
+}
+
+/// A half-open period, `[from_ms, until_ms)` in provider time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatchupPeriod {
+    /// The first instant the period covers.
+    pub from_ms: i64,
+    /// The first instant it doesn't.
+    pub until_ms: i64,
+}
+
+impl CatchupPeriod {
+    fn contains(self, at_ms: i64) -> bool {
+        at_ms >= self.from_ms && at_ms < self.until_ms
+    }
+}
+
+/// One window request (`#3451 summary-shared-homes`): the scope, an optional
+/// period, the panel's optional bounds, a message limit and a fill policy.
+///
+/// Every Discuss, Daily, WTF? and staleness read enters windowing through
+/// this, so no caller filters a fetched window down to what it asked for or
+/// guesses at the coverage the fetch already knows. A caller chooses policy
+/// here; what it does with the window afterwards — a delta against a saved
+/// summary, scored retrieval hits, Daily's chunks — stays its own.
+///
+/// The bounds apply in one order, and it's the order the separate caller
+/// filters had: the limit caps the newest visible messages first, the period
+/// keeps `[from_ms, until_ms)` and drops a message with no readable time,
+/// `since_ms` then keeps what stands at or after it (a timeless message
+/// survives that bound, as the panel's retain always had it), and
+/// `message_ids` finally keeps exactly the named set. A period therefore
+/// never reaches further back than the limit allowed, however much of the
+/// capped window fell after `until_ms`.
+#[derive(Clone, Copy, Debug)]
+pub struct CatchupWindowRequest<'a> {
+    /// The channel view or whole thread to read.
+    pub scope: CatchupScope<'a>,
+    /// The period the window covers, where the caller thinks in periods.
+    pub period: Option<CatchupPeriod>,
+    /// Only messages at or after this instant: the panel's "last N unread
+    /// since HH:MM" bound (`discuss-summarize-button`).
+    pub since_ms: Option<i64>,
+    /// Only these messages, named exactly (`#1843`): the scope's uncovered
+    /// set, which need not be contiguous.
+    pub message_ids: Option<&'a [MessageId]>,
+    /// How many visible messages a channel window holds at most. A whole
+    /// thread ignores it and walks to [`MAX_RECAP_MESSAGES`] instead, which
+    /// is why a preview of a long thread isn't cut to the channel window.
+    pub limit: usize,
+    /// How far a thread read may go past the held copy. Channel scopes never
+    /// fill whatever this says: they keep the `#1348 discuss-cache-only` rule
+    /// whole, and no provider call enters a display path through here.
+    pub fill: CatchupFill,
+}
+
+impl<'a> CatchupWindowRequest<'a> {
+    /// A cache-only window of `scope`, capped at `limit` visible messages.
+    #[must_use]
+    pub fn new(scope: CatchupScope<'a>, limit: usize) -> Self {
+        Self {
+            scope,
+            period: None,
+            since_ms: None,
+            message_ids: None,
+            limit,
+            fill: CatchupFill::CacheOnly,
+        }
+    }
+
+    /// A cache-only channel window: `view` of `channel_id`, newest `limit`.
+    #[must_use]
+    pub fn channel(channel_id: &'a str, view: crate::threads::TimelineView, limit: usize) -> Self {
+        Self::new(CatchupScope::Channel { channel_id, view }, limit)
+    }
+
+    /// A cache-only whole-thread window. The thread walks to the recap bound
+    /// rather than `limit`; the number rides along because callers name their
+    /// ordinary window either way.
+    #[must_use]
+    pub fn thread(channel_id: &'a str, thread_id: &'a str, limit: usize) -> Self {
+        Self::new(
+            CatchupScope::Thread {
+                channel_id,
+                thread_id,
+            },
+            limit,
+        )
+    }
+
+    /// The scope a Discuss-shaped caller names — a thread where one is named,
+    /// else `view` of the channel — capped at `limit` and cache-only.
+    #[must_use]
+    pub fn view_or_thread(
+        channel_id: &'a str,
+        view: crate::threads::TimelineView,
+        thread_id: Option<&'a str>,
+        limit: usize,
+    ) -> Self {
+        Self::new(
+            CatchupScope::view_or_thread(channel_id, view, thread_id),
+            limit,
+        )
+    }
+
+    /// This request with `fill` as its thread fill policy.
+    #[must_use]
+    pub fn with_fill(mut self, fill: CatchupFill) -> Self {
+        self.fill = fill;
+        self
+    }
+
+    /// This request covering `period`.
+    #[must_use]
+    pub fn in_period(mut self, period: CatchupPeriod) -> Self {
+        self.period = Some(period);
+        self
+    }
+
+    /// This request under the panel's bounds, either or both absent.
+    #[must_use]
+    pub fn bounded(mut self, since_ms: Option<i64>, message_ids: Option<&'a [MessageId]>) -> Self {
+        self.since_ms = since_ms;
+        self.message_ids = message_ids;
+        self
+    }
+}
+
+/// One reason a window may stand short of what was asked for.
+///
+/// The fetch returns every reason it found rather than one boolean, because
+/// the old boolean meant less than its name suggested: reaching the message
+/// limit and exhausting [`MAX_RECAP_PAGES`] both left it false, which is
+/// exactly why Daily used to recompute truncation from the fetch's leavings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchupTruncationReason {
+    /// The cache walk couldn't prove what stands below what it held — no
+    /// creation time on the oldest row, or no provable answer from the file.
+    /// Holding nothing at all isn't this, and neither is a walk that reached
+    /// its target or its page bound.
+    CacheWalkUnproven,
+    /// A thread fill was asked for and the window still doesn't reach the
+    /// thread's start: a `Step` answering what is held while one page goes
+    /// behind it, an empty copy that proves nothing, or an `All` walk whose
+    /// last provider page still had more behind it.
+    ThreadFillIncomplete,
+    /// Filling a thread stopped on a refused or failed read, a back-off, or
+    /// nowhere for a page to land. [`CatchupFetch::fetch_blocked`] carries
+    /// the same fact for the page's contract.
+    ThreadFillBlocked,
+    /// A period fetch filled its message limit and its first in-period
+    /// message stands after the period's start, under Daily's rule as it has
+    /// always stood. That rule doesn't ask whether the fetch reached back
+    /// before the period, so a full fetch that comfortably covers the period
+    /// still carries this reason unless a message lands exactly on the
+    /// boundary. It's preserved rather than fixed here, because changing
+    /// what a saved window claims is its own decision.
+    PeriodMessageLimit,
+    /// The caller kept only its newest chunks under a model-call cap. The
+    /// fetch never sets this — chunking is prompt policy — but the reason
+    /// composes with the fetch's own through [`CatchupTruncation::add`]
+    /// instead of a second boolean the caller ORs in.
+    ChunkCap,
+}
+
+/// Why a window may be short, as the reasons themselves.
+///
+/// [`CatchupTruncation::is_truncated`] is the saved window's boolean, derived
+/// in the one place that knows what the reasons mean.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatchupTruncation {
+    reasons: Vec<CatchupTruncationReason>,
+}
+
+impl CatchupTruncation {
+    /// Whether anything cut the window short of what was asked for.
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        !self.reasons.is_empty()
+    }
+
+    /// The reasons, in the order they were found.
+    #[must_use]
+    pub fn reasons(&self) -> &[CatchupTruncationReason] {
+        &self.reasons
+    }
+
+    /// Whether `reason` is among them.
+    #[must_use]
+    pub fn contains(&self, reason: CatchupTruncationReason) -> bool {
+        self.reasons.contains(&reason)
+    }
+
+    /// Add `reason`, once. Daily adds [`CatchupTruncationReason::ChunkCap`]
+    /// this way, so its saved window, prompt note and metric all read one
+    /// truncation rather than a fetch answer patched with a local flag.
+    pub fn add(&mut self, reason: CatchupTruncationReason) {
+        if !self.contains(reason) {
+            self.reasons.push(reason);
+        }
+    }
+}
+
+/// What a period fetch knows about its period beyond the messages: the cache
+/// coverage facts, and the noise that fell inside the period. Both used to be
+/// the caller's to re-derive — a separate coverage call, and a filter over
+/// every hidden placeholder's time — so both come back with the fetch now.
+#[derive(Clone, Debug)]
+pub struct CatchupPeriodFacts {
+    /// Main coverage facts for the channel. They don't prove quiet: a
+    /// scheduler's period ends now, quiet polls write no head check, and
+    /// thread replies aren't in Main. `#3458` owns a vouched observation.
+    pub coverage: crate::understanding::Coverage,
+    /// Hidden placeholders whose provider time falls in the period. Noise
+    /// is counted before the message limit cuts the visible window, as
+    /// [`CatchupFetch::noise_hidden`] is, so this can name placeholders in
+    /// stretches the limit didn't leave messages from.
+    pub noise_hidden: usize,
+}
+
 /// One Discuss read's window, fetched and partitioned.
 #[derive(Clone, Debug)]
 pub struct CatchupFetch {
     /// The channel read, as configured here.
     pub channel: ChannelInfo,
-    /// The window's messages, oldest first, placeholders excluded and bridge warnings kept.
+    /// The window's messages, oldest first, placeholders excluded, bridge
+    /// warnings kept, and the request's period and bounds already applied.
     pub messages: Vec<Message>,
     /// Which of `messages` count as read (dismissed, his own settled read, or a bridge warning).
     pub read: std::collections::HashSet<MessageId>,
-    /// Whether a walk bound ([`MAX_RECAP_PAGES`], [`MAX_RECAP_MESSAGES`]) cut the window
-    /// short of what was asked for.
-    pub truncated: bool,
-    /// Placeholders the owner's rules call read, hidden from `messages` and counted here.
+    /// Everything that may have cut the window short of what was asked for.
+    pub truncation: CatchupTruncation,
+    /// Placeholders the owner's rules call read, hidden from `messages` and
+    /// counted here over the whole walk, before the limit and any period cut
+    /// it. A saved daily window carries this number, not its period's.
     pub noise_hidden: usize,
-    /// Provider times of hidden placeholders, so period callers count own noise.
-    pub noise_ms: Vec<i64>,
+    /// The period's coverage and noise, where the request named a period.
+    pub period: Option<CatchupPeriodFacts>,
     /// Whether filling a thread's missing older pages stopped on a refused or
     /// failed timeline read (`#1761`): the window then covers only what is held,
-    /// and `truncated` says older messages exist outside it.
+    /// and `truncation` says older messages exist outside it.
     pub fetch_blocked: bool,
     /// Whether one missing page is being fetched behind this answer
     /// (`#3202 vibe-talk-discuss-preview-cache-only`): the window is what
     /// is held now, and a later preview holds more where that page lands.
     pub fetch_pending: bool,
+}
+
+impl CatchupFetch {
+    /// Whether the window may stand short of what was asked for: the saved
+    /// window's boolean, from [`CatchupFetch::truncation`]'s reasons.
+    #[must_use]
+    pub fn truncated(&self) -> bool {
+        self.truncation.is_truncated()
+    }
 }
 
 /// How far a Discuss thread read may go past the held copy (`#1761`).
@@ -8967,20 +9207,37 @@ pub enum CatchupFill {
     All,
 }
 
-/// Fetch the window one Discuss read covers: a channel's newest `window` messages in `view`
+/// Fetch the window one [`CatchupWindowRequest`] covers
+/// (`#3451 summary-shared-homes`): a channel's newest messages in its view
 /// ([`crate::threads::TimelineView::Flat`] or
-/// [`crate::threads::TimelineView::Main`]), or one whole thread when `thread_id` names one
-/// (`view` then selects nothing; the caller passes
-/// [`crate::threads::TimelineView::Thread`]).
+/// [`crate::threads::TimelineView::Main`]), or one whole thread, with the
+/// request's period and bounds applied here and every truncation reason
+/// returned with the window.
 ///
-/// CACHE ONLY (`#1348 discuss-cache-only`, the owner's hard rule): the window comes from
-/// this server's message cache alone — the newest held page
-/// ([`crate::cache::sink::Sink::stale_timeline`]), then steps back from the file
-/// ([`crate::cache::sink::Sink::held_below`]) inside the recap bounds — and no provider
-/// call is made or begun behind the answer. What the cache does not hold is not fetched:
-/// the walk stops there with `truncated` set (or an empty window when it holds nothing of
-/// the view), and the answer says what it covers. Noise is counted and left out, as in
-/// [`recap`]; the read set is [`dismissed_within`]'s, the same source of truth as the page.
+/// CACHE ONLY (`#1348 discuss-cache-only`, the owner's hard rule), a thread
+/// fill aside: the window comes from this server's message cache alone — the
+/// newest held page ([`crate::cache::sink::Sink::stale_timeline`]), then
+/// steps back from the file ([`crate::cache::sink::Sink::held_below`]) inside
+/// the recap bounds — and no provider call is made or begun behind the
+/// answer. What the cache does not hold is not fetched: the walk stops there
+/// with [`CatchupTruncationReason::CacheWalkUnproven`] among the reasons (or
+/// an empty window when it holds nothing of the view), and the answer says
+/// what it covers. Noise is counted and left out, as in [`recap`]; the read
+/// set is [`dismissed_within`]'s, the same source of truth as the page.
+///
+/// A thread fill (`#1761 vibe-talk-discuss-99-message-cap`) applies to a
+/// whole thread and nothing else. When the held walk stops short of the
+/// thread's start (or holds nothing of it), the missing older pages come
+/// through the ordinary paced timeline read — the same rate-budgeted path
+/// every page read takes — until the thread's start, the [`MAX_RECAP_PAGES`]
+/// bound, or a refused read. `Step` never reads in the request (`#3202`):
+/// what is held answers at once, one page is fetched behind it under the
+/// view's backward claim, and `fetch_pending` (or `fetch_blocked`, backed off
+/// or with nowhere for a page to land) says which. Explicit `All` — a
+/// Summarize press — fetches to the start in band, as it always has. A
+/// refused or failed page never fails the read: what is held still answers.
+/// Channel scopes never fill whatever the request says, so no provider call
+/// enters a display path through this function.
 ///
 /// # Errors
 ///
@@ -8989,51 +9246,20 @@ pub enum CatchupFill {
 pub async fn catchup_fetch(
     state: &AppState,
     caller: crate::auth::Scope,
-    channel_id: &str,
-    view: crate::threads::TimelineView,
-    thread_id: Option<&str>,
-    window: usize,
-) -> Result<CatchupFetch, OpError> {
-    catchup_fetch_filled(
-        state,
-        caller,
-        channel_id,
-        view,
-        thread_id,
-        window,
-        CatchupFill::CacheOnly,
-    )
-    .await
-}
-
-/// [`catchup_fetch`] with a thread fill (`#1761 vibe-talk-discuss-99-message-cap`):
-/// when the held walk over one whole thread stops short of its start (or holds
-/// nothing of it), fetch the missing older pages through the ordinary paced
-/// timeline read — the same rate-budgeted path every page read takes — until
-/// the thread's start, the [`MAX_RECAP_PAGES`] bound, or a refused read.
-/// `Step` never reads in the request (`#3202`): what is held answers at
-/// once, one page is fetched behind it under the view's backward claim,
-/// and `fetch_pending` (or `fetch_blocked`, backed off or with nowhere
-/// for a page to land) says which. Explicit `All` — a Summarize press —
-/// fetches to the start in band, as it always has. A refused or failed
-/// page never fails the read: what is held still answers. Channel
-/// scopes never fill: they keep the `#1348` cache-only rule whole.
-pub async fn catchup_fetch_filled(
-    state: &AppState,
-    caller: crate::auth::Scope,
-    channel_id: &str,
-    view: crate::threads::TimelineView,
-    thread_id: Option<&str>,
-    window: usize,
-    fill: CatchupFill,
+    request: CatchupWindowRequest<'_>,
 ) -> Result<CatchupFetch, OpError> {
     use crate::threads::TimelineView;
+    let channel_id = request.scope.channel_id();
     let channel = allowed(state, channel_id).await?;
+    let (view, thread_id) = match request.scope {
+        CatchupScope::Channel { view, .. } => (view, None),
+        CatchupScope::Thread { thread_id, .. } => (TimelineView::Thread, Some(thread_id)),
+    };
     let whole_thread = thread_id.is_some();
     let target = if whole_thread {
         MAX_RECAP_MESSAGES
     } else {
-        window.max(1)
+        request.limit.max(1)
     };
     // The cache alone: each scope's newest held page, then steps back from the file.
     // Neither read calls the provider, and neither begins a refresh behind the answer —
@@ -9043,12 +9269,12 @@ pub async fn catchup_fetch_filled(
     // held replies of every thread rooted in it (the cache has no Flat scope of its own
     // on most shapes).
     let _ = caller;
-    let (mut held, mut truncated) = if whole_thread {
+    let (mut held, walk_unproven) = if whole_thread {
         catchup_walk_scope(state, &channel.id, TimelineView::Thread, thread_id, target).await
     } else if view == TimelineView::Main {
         catchup_walk_scope(state, &channel.id, TimelineView::Main, None, target).await
     } else {
-        let (mut held, mut truncated) =
+        let (mut held, mut walk_unproven) =
             catchup_walk_scope(state, &channel.id, TimelineView::Main, None, target).await;
         let roots: Vec<String> = held
             .iter()
@@ -9067,11 +9293,15 @@ pub async fn catchup_fetch_filled(
                 MAX_RECAP_MESSAGES,
             )
             .await;
-            truncated |= cut;
+            walk_unproven |= cut;
             held.extend(replies);
         }
-        (held, truncated)
+        (held, walk_unproven)
     };
+    let mut truncation = CatchupTruncation::default();
+    if walk_unproven {
+        truncation.add(CatchupTruncationReason::CacheWalkUnproven);
+    }
     // `#1761`: a whole-thread read whose held walk stopped short of the start
     // (or holds nothing) fetches its missing older pages. `#3202`: a `Step`
     // fetches none of them here — one page goes behind the held answer
@@ -9079,15 +9309,24 @@ pub async fn catchup_fetch_filled(
     // ordinary timeline read in band to the start.
     let mut fetch_blocked = false;
     let mut fetch_pending = false;
-    if whole_thread && fill == CatchupFill::Step && (truncated || held.is_empty()) {
+    if whole_thread
+        && request.fill == CatchupFill::Step
+        && (truncation.is_truncated() || held.is_empty())
+    {
         // An empty copy proves nothing about the thread, so its window is
         // cut short of what was asked for however the step ends.
-        truncated = true;
+        truncation.add(CatchupTruncationReason::ThreadFillIncomplete);
         if let Some(thread_id) = thread_id {
             (fetch_pending, fetch_blocked) =
                 spawn_discuss_preview_page(state, caller, &channel.id, thread_id, &held);
         }
-    } else if whole_thread && fill == CatchupFill::All && (truncated || held.is_empty()) {
+        if fetch_blocked {
+            truncation.add(CatchupTruncationReason::ThreadFillBlocked);
+        }
+    } else if whole_thread
+        && request.fill == CatchupFill::All
+        && (truncation.is_truncated() || held.is_empty())
+    {
         let mut steps = MAX_RECAP_PAGES;
         while steps > 0 {
             steps -= 1;
@@ -9097,14 +9336,14 @@ pub async fn catchup_fetch_filled(
                     (message.created_ms().unwrap_or(i64::MAX), message.id.clone())
                 })
                 .map(|message| message.id.as_str().to_owned());
-            let request = crate::threads::TimelineRequest {
+            let page_request = crate::threads::TimelineRequest {
                 view: TimelineView::Thread,
                 thread_id: thread_id.map(str::to_owned),
                 before,
                 after: None,
                 limit: MAX_PAGE,
             };
-            match timeline(state, caller, channel_id, &request).await {
+            match timeline(state, caller, channel_id, &page_request).await {
                 Ok((_, page)) => {
                     let more = page.has_more;
                     let empty_page = page.messages.is_empty();
@@ -9113,14 +9352,22 @@ pub async fn catchup_fetch_filled(
                         (message.created_ms().unwrap_or(i64::MAX), message.id.clone())
                     });
                     held.dedup_by(|next, kept| next.id == kept.id);
-                    truncated = more;
+                    // A page that reaches the start settles every reason the
+                    // walk and the fill had, as the old `truncated = more`
+                    // did. One with more behind it leaves the fill incomplete
+                    // beside whatever stopped the cache walk.
+                    if more {
+                        truncation.add(CatchupTruncationReason::ThreadFillIncomplete);
+                    } else {
+                        truncation = CatchupTruncation::default();
+                    }
                     if !more || empty_page {
                         break;
                     }
                 }
                 Err(_) => {
                     fetch_blocked = true;
-                    truncated = true;
+                    truncation.add(CatchupTruncationReason::ThreadFillBlocked);
                     break;
                 }
             }
@@ -9148,6 +9395,9 @@ pub async fn catchup_fetch_filled(
     if messages.len() > target {
         messages = messages.split_off(messages.len() - target);
     }
+    // How full the capped window stood before any period or bound cut it:
+    // Daily's truncation rule reads this count, not what survived.
+    let fetched_count = messages.len();
     let mut read: std::collections::HashSet<MessageId> =
         dismissed_within(state, caller, &channel.id, &messages)
             .await?
@@ -9161,22 +9411,103 @@ pub async fn catchup_fetch_filled(
             .filter(|message| message.bridge_warning)
             .map(|message| message.id.clone()),
     );
+    // The period and the bounds cut the window after the read set settles,
+    // because that's the order they had as caller filters: a write-scope
+    // read still decides the owner's own messages across the whole capped
+    // window, including the ones the period is about to drop.
+    let mut period = None;
+    if let Some(wanted) = request.period {
+        messages.retain(|message| message.created_ms().is_some_and(|at| wanted.contains(at)));
+        // Daily's rule, preserved whole (see
+        // [`CatchupTruncationReason::PeriodMessageLimit`]): a channel fetch
+        // that filled its limit and whose first in-period message stands
+        // after the period's start may have missed the period's beginning,
+        // whatever older messages the capped window held. An empty period
+        // adds nothing, which is what the quiet path always read, and a
+        // thread's limit capped nothing, so no thread earns this reason.
+        if !whole_thread
+            && fetched_count >= request.limit
+            && messages
+                .first()
+                .and_then(Message::created_ms)
+                .is_some_and(|at| at > wanted.from_ms)
+        {
+            truncation.add(CatchupTruncationReason::PeriodMessageLimit);
+        }
+        period = Some(CatchupPeriodFacts {
+            coverage: period_coverage(state, &channel.id, wanted).await,
+            noise_hidden: noise_ms.iter().filter(|at| wanted.contains(**at)).count(),
+        });
+    }
+    if let Some(since_ms) = request.since_ms {
+        messages.retain(|message| message.created_ms().is_none_or(|at_ms| at_ms >= since_ms));
+    }
+    if let Some(ids) = request.message_ids {
+        let named: std::collections::HashSet<&str> = ids.iter().map(|id| id.0.as_str()).collect();
+        messages.retain(|message| named.contains(message.id.0.as_str()));
+    }
+    // The read set answers for the window that stands, not for what its
+    // period or bounds dropped.
+    let standing: std::collections::HashSet<&str> =
+        messages.iter().map(|message| message.id.as_str()).collect();
+    read.retain(|id| standing.contains(id.as_str()));
     Ok(CatchupFetch {
         channel,
         messages,
         read,
-        truncated,
+        truncation,
         noise_hidden,
-        noise_ms,
+        period,
         fetch_blocked,
         fetch_pending,
     })
 }
 
+/// Main coverage facts for one period fetch, from the cache's own intervals
+/// and head. A cache that isn't open, or a channel it can't key, answers the
+/// default facts rather than a refusal: the window is still the answer, and
+/// the facts say nothing vouched for it.
+async fn period_coverage(
+    state: &AppState,
+    channel: &ChannelId,
+    period: CatchupPeriod,
+) -> crate::understanding::Coverage {
+    let (Some(cache), Some(chan)) = (
+        state.message_cache.cache(),
+        state.message_cache.chan_key(channel),
+    ) else {
+        return Default::default();
+    };
+    tokio::task::spawn_blocking(move || {
+        let intervals = match cache.coverage(&chan, &crate::cache::Scope::Main) {
+            crate::cache::Read::Served(v) => v,
+            _ => Vec::new(),
+        };
+        let head = match cache.head(&chan, &crate::cache::Scope::Main) {
+            crate::cache::Read::Served(v) => v,
+            _ => None,
+        };
+        crate::understanding::Coverage {
+            scope: "main".into(),
+            main_covers_period: crate::cache::coverage::covers(
+                &intervals,
+                period.from_ms,
+                period.until_ms,
+            )
+            .is_some(),
+            main_head_ms: head.map(|h| h.head_ms),
+            main_head_listed_ms: head.map(|h| h.head_listed_ms),
+            main_head_settled: head.is_some_and(|h| h.band().is_none()),
+        }
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// One scope's held window for [`catchup_fetch`]: the cache's newest held page of the
 /// scope, then steps back from the file to `target` messages (or the recap bound).
-/// Cache reads only — when the file proves no more below, the walk stops and says so
-/// (`truncated`); when it holds nothing of the scope, the window is empty.
+/// Cache reads only — when the file can't prove what stands below, the walk stops
+/// and says so; when it holds nothing of the scope, the window is empty.
 async fn catchup_walk_scope(
     state: &AppState,
     channel_id: &crate::model::ChannelId,

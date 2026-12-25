@@ -1,13 +1,15 @@
 ---
 title: 'summary-shared-homes: citations and windowing each get one owner, and callers pass policy'
-status: open
+status: in_progress
 priority: 1
 issue_type: feature
 assignee: mu-bigprogram
 labels:
 - vibe-talk
 created_at: 2026-12-25T13:05:03.014806210+00:00
-updated_at: 2026-12-25T13:18:41.706089920+00:00
+updated_at: 2026-12-25T16:25:03.506529520+00:00
+claimed_at: 2026-12-25T16:25:03.506529520+00:00
+claimed_until: 2026-12-27T16:25:03.506406154+00:00
 ---
 
 # Description

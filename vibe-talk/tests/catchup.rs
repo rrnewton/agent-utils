@@ -18,6 +18,9 @@ use tower::ServiceExt as _;
 use vibe_talk::auth::Scope;
 use vibe_talk::chat::{ChatClient, ChatError, ChatIdentity};
 use vibe_talk::model::{ChannelId, Message, MessageId, UserId};
+use vibe_talk::ops::{
+    CatchupFetch, CatchupFill, CatchupPeriod, CatchupTruncationReason, CatchupWindowRequest,
+};
 use vibe_talk::store::StateStore as _;
 use vibe_talk::testing::{self, CountingChat, READ_TOKEN, WRITE_CHANNEL, WRITE_TOKEN};
 use vibe_talk::threads::{TimelinePage, TimelineRequest, TimelineView};
@@ -265,10 +268,7 @@ async fn fetch_windows_to_the_newest_k_and_partitions_read() {
     let fetched = vibe_talk::ops::catchup_fetch(
         &state,
         Scope::Write,
-        WRITE_CHANNEL,
-        TimelineView::Flat,
-        None,
-        3,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 3),
     )
     .await
     .expect("fetch");
@@ -295,7 +295,9 @@ async fn fetch_windows_to_the_newest_k_and_partitions_read() {
         std::collections::HashSet::from([messages[118].id.clone()]),
         "exactly the dismissed id inside the window is read"
     );
-    assert!(!fetched.truncated);
+    // Reaching the limit isn't truncation without a period: the newest
+    // three were what was asked for.
+    assert!(!fetched.truncated());
 }
 
 #[tokio::test]
@@ -314,10 +316,7 @@ async fn fetch_of_a_thread_covers_it_whole_from_the_cache() {
     let fetched = vibe_talk::ops::catchup_fetch(
         &state,
         Scope::Write,
-        WRITE_CHANNEL,
-        TimelineView::Thread,
-        Some(THREAD_A),
-        2,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, THREAD_A, 2),
     )
     .await
     .expect("fetch");
@@ -329,7 +328,7 @@ async fn fetch_of_a_thread_covers_it_whole_from_the_cache() {
         .collect();
     let want: Vec<&str> = threaded.iter().map(|held| held.id.as_str()).collect();
     assert_eq!(ids, want, "the whole thread, though the window asked for 2");
-    assert!(!fetched.truncated);
+    assert!(!fetched.truncated());
 }
 
 /// `#1761`: fill only the newest 99-message page of a 211-message thread, as a
@@ -372,52 +371,52 @@ async fn thread_fill_walks_past_the_newest_page_to_the_whole_thread() {
     let held_only = vibe_talk::ops::catchup_fetch(
         &state,
         Scope::Write,
-        WRITE_CHANNEL,
-        TimelineView::Thread,
-        Some(THREAD_A),
-        150,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, THREAD_A, 150),
     )
     .await
     .expect("held fetch");
     assert_eq!(held_only.messages.len(), 99, "the held walk's first page");
-    assert!(held_only.truncated);
+    assert_eq!(
+        held_only.truncation.reasons(),
+        [CatchupTruncationReason::CacheWalkUnproven]
+    );
 
     let mut ended = state.live.subscribe_older();
     let step = |state: vibe_talk::state::AppState| async move {
-        vibe_talk::ops::catchup_fetch_filled(
+        vibe_talk::ops::catchup_fetch(
             &state,
             Scope::Write,
-            WRITE_CHANNEL,
-            TimelineView::Thread,
-            Some(THREAD_A),
-            150,
-            vibe_talk::ops::CatchupFill::Step,
+            CatchupWindowRequest::thread(WRITE_CHANNEL, THREAD_A, 150).with_fill(CatchupFill::Step),
         )
         .await
         .expect("step fetch")
     };
     let stepped = step(state.clone()).await;
     assert_eq!(stepped.messages.len(), 99, "what is held, at once");
-    assert!(stepped.truncated && stepped.fetch_pending && !stepped.fetch_blocked);
+    assert!(stepped.truncated() && stepped.fetch_pending && !stepped.fetch_blocked);
+    assert!(
+        stepped
+            .truncation
+            .contains(CatchupTruncationReason::ThreadFillIncomplete),
+        "a Step says the fill hasn't reached the start: {:?}",
+        stepped.truncation
+    );
     assert!(older_ended(&mut ended).await.ok);
     let stepped = step(state.clone()).await;
     assert_eq!(stepped.messages.len(), 198, "one fetched page further back");
-    assert!(stepped.truncated && stepped.fetch_pending);
+    assert!(stepped.truncated() && stepped.fetch_pending);
     assert!(older_ended(&mut ended).await.ok);
 
-    let filled = vibe_talk::ops::catchup_fetch_filled(
+    let filled = vibe_talk::ops::catchup_fetch(
         &state,
         Scope::Write,
-        WRITE_CHANNEL,
-        TimelineView::Thread,
-        Some(THREAD_A),
-        150,
-        vibe_talk::ops::CatchupFill::All,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, THREAD_A, 150).with_fill(CatchupFill::All),
     )
     .await
     .expect("filled fetch");
     assert_eq!(filled.messages.len(), 211, "the whole thread");
-    assert!(!filled.truncated);
+    // Reaching the start settles the walk's reason along with the fill's.
+    assert!(!filled.truncated());
     assert!(!filled.fetch_blocked);
     let ids: Vec<&str> = filled
         .messages
@@ -426,6 +425,269 @@ async fn thread_fill_walks_past_the_newest_page_to_the_whole_thread() {
         .collect();
     let want: Vec<&str> = messages.iter().map(|held| held.id.as_str()).collect();
     assert_eq!(ids, want, "every message, oldest first");
+}
+
+/// The ids one fetch held, in the order it held them.
+fn fetched_ids(fetched: &CatchupFetch) -> Vec<&str> {
+    fetched
+        .messages
+        .iter()
+        .map(|held| held.id.as_str())
+        .collect()
+}
+
+/// One flat channel fetch over `[from, until)`, both in fixture seconds.
+async fn period_fetch(
+    state: &vibe_talk::state::AppState,
+    limit: usize,
+    from: i64,
+    until: i64,
+) -> CatchupFetch {
+    vibe_talk::ops::catchup_fetch(
+        state,
+        Scope::Read,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, limit).in_period(
+            CatchupPeriod {
+                from_ms: base_ms() + from * 1_000,
+                until_ms: base_ms() + until * 1_000,
+            },
+        ),
+    )
+    .await
+    .expect("period fetch")
+}
+
+#[tokio::test]
+async fn a_period_fetch_keeps_the_half_open_period_and_counts_its_noise() {
+    // `#3451 summary-shared-homes`: Daily's period belongs to the fetch.
+    // Noise stands before, inside and after the period, so the whole walk's
+    // count and the period's can't be confused for each other.
+    let messages = vec![
+        message(0, None, false),
+        message(5, None, true),
+        message(9, None, false),
+        message(10, None, false),
+        message(12, None, true),
+        message(15, None, false),
+        message(19, None, false),
+        message(20, None, false),
+        message(22, None, true),
+        message(25, None, false),
+    ];
+    let backend = backend_with(messages.clone());
+    let (state, store, _summarizer, _dir) =
+        cached_state(&testing::config_toml(), backend.clone()).await;
+    fill(&state, TimelineView::Flat, None).await;
+    store
+        .dismiss(
+            &ChannelId(WRITE_CHANNEL.to_owned()),
+            &[messages[0].id.clone(), messages[5].id.clone()],
+        )
+        .await
+        .expect("dismiss");
+
+    let reads = backend.reads();
+    let fetched = period_fetch(&state, 50, 10, 20).await;
+    assert_eq!(backend.reads(), reads, "a period fetch read upstream");
+    assert_eq!(
+        fetched_ids(&fetched),
+        vec![
+            messages[3].id.as_str(),
+            messages[5].id.as_str(),
+            messages[6].id.as_str(),
+        ],
+        "the boundary at 10 stands, the one at 20 doesn't, and nothing outside does"
+    );
+    assert_eq!(
+        fetched.read,
+        std::collections::HashSet::from([messages[5].id.clone()]),
+        "the read set answers for the period, not for what it dropped"
+    );
+    // The walk asked past everything the fixture cache holds, and the file
+    // can't prove what stands below its oldest row. That's the only reason
+    // here: a limit the window didn't fill cuts no period.
+    assert_eq!(
+        fetched.truncation.reasons(),
+        [CatchupTruncationReason::CacheWalkUnproven]
+    );
+    // A saved daily window carries the whole walk's noise. Its metric
+    // carries the period's, which is why the fetch returns both.
+    assert_eq!(fetched.noise_hidden, 3);
+    let period = fetched.period.expect("period facts");
+    assert_eq!(period.noise_hidden, 1, "only the noise at 12");
+    assert_eq!(period.coverage.scope, "main");
+}
+
+#[tokio::test]
+async fn a_full_period_fetch_carries_the_limit_reason_under_dailys_old_rule() {
+    let messages: Vec<Message> = [0, 10, 20, 30, 40]
+        .into_iter()
+        .map(|seq| message(seq, None, false))
+        .collect();
+    let backend = backend_with(messages.clone());
+    let (state, _store, _summarizer, _dir) = cached_state(&testing::config_toml(), backend).await;
+    fill(&state, TimelineView::Flat, None).await;
+    let in_period = vec![
+        messages[2].id.as_str(),
+        messages[3].id.as_str(),
+        messages[4].id.as_str(),
+    ];
+
+    // The limit really did stop short of the period's start.
+    let cut = period_fetch(&state, 3, 15, 45).await;
+    assert_eq!(fetched_ids(&cut), in_period);
+    assert_eq!(
+        cut.truncation.reasons(),
+        [CatchupTruncationReason::PeriodMessageLimit]
+    );
+    // Messages after the period eat slots in the limit first, because the
+    // limit caps the newest window and the period cuts what stands. A
+    // period fetch never reaches further back to make up for them.
+    let eaten = period_fetch(&state, 2, 15, 35).await;
+    assert_eq!(fetched_ids(&eaten), vec![messages[3].id.as_str()]);
+    assert!(eaten
+        .truncation
+        .contains(CatchupTruncationReason::PeriodMessageLimit));
+
+    // The possible false positive this slice preserves rather than fixes.
+    // The unperioded fetch proves the capped window held messages at 0 and
+    // 10, comfortably before the period, yet a full limit whose first
+    // in-period message stands after 15 still reads as truncated. Daily's
+    // rule never asked whether the fetch reached back before the period.
+    let whole = vibe_talk::ops::catchup_fetch(
+        &state,
+        Scope::Read,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 5),
+    )
+    .await
+    .expect("whole fetch");
+    assert_eq!(whole.messages.len(), 5);
+    let covered = period_fetch(&state, 5, 15, 45).await;
+    assert_eq!(fetched_ids(&covered), in_period);
+    assert_eq!(
+        covered.truncation.reasons(),
+        [CatchupTruncationReason::PeriodMessageLimit],
+        "behaviour stays identical, false positive included"
+    );
+
+    // A message exactly on the boundary settles it. A limit the window
+    // didn't fill adds no period reason either, though asking past what
+    // the fixture cache holds leaves the walk itself unproven.
+    assert!(!period_fetch(&state, 5, 20, 45).await.truncated());
+    let roomy = period_fetch(&state, 6, 15, 45).await;
+    assert_eq!(
+        roomy.truncation.reasons(),
+        [CatchupTruncationReason::CacheWalkUnproven]
+    );
+    // An empty period earns no limit reason however full the fetch stood.
+    // That's what lets Daily's quiet path read the fetch's answer whole.
+    let quiet = period_fetch(&state, 5, 50, 60).await;
+    assert!(quiet.messages.is_empty());
+    assert!(!quiet.truncated());
+
+    // Daily's chunk cap joins the fetch's reasons instead of patching its
+    // boolean, and adding it twice still names it once.
+    let mut truncation = cut.truncation.clone();
+    truncation.add(CatchupTruncationReason::ChunkCap);
+    truncation.add(CatchupTruncationReason::ChunkCap);
+    assert_eq!(
+        truncation.reasons(),
+        [
+            CatchupTruncationReason::PeriodMessageLimit,
+            CatchupTruncationReason::ChunkCap,
+        ]
+    );
+    assert!(truncation.is_truncated());
+}
+
+#[tokio::test]
+async fn a_message_with_no_readable_time_leaves_the_period_but_survives_since() {
+    // The cache never holds a timeless row, so an explicit thread fill is
+    // the one path that can hand one to the fetch. The control below proves
+    // it really arrived, which keeps the period assertion from passing on
+    // a message the cache had already dropped.
+    let mut timeless = message(15, Some((THREAD_A, false)), false);
+    timeless.id = MessageId("no-readable-time".to_owned());
+    timeless.timestamp = "not a time".to_owned();
+    let messages = vec![
+        message(10, Some((THREAD_A, true)), false),
+        timeless.clone(),
+        message(20, Some((THREAD_A, false)), false),
+        message(30, Some((THREAD_A, false)), false),
+    ];
+
+    let backend = backend_with(messages.clone());
+    let (state, _store, _summarizer, _dir) = cached_state(&testing::config_toml(), backend).await;
+    let since = vibe_talk::ops::catchup_fetch(
+        &state,
+        Scope::Write,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, THREAD_A, 50)
+            .with_fill(CatchupFill::All)
+            .bounded(Some(base_ms() + 15_000), None),
+    )
+    .await
+    .expect("since fetch");
+    assert!(
+        fetched_ids(&since).contains(&timeless.id.as_str()),
+        "the panel's bound keeps what it can't place: {:?}",
+        fetched_ids(&since)
+    );
+    assert!(!fetched_ids(&since).contains(&messages[0].id.as_str()));
+
+    let backend = backend_with(messages.clone());
+    let (state, _store, _summarizer, _dir) = cached_state(&testing::config_toml(), backend).await;
+    let fetched = vibe_talk::ops::catchup_fetch(
+        &state,
+        Scope::Write,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, THREAD_A, 50)
+            .with_fill(CatchupFill::All)
+            .in_period(CatchupPeriod {
+                from_ms: base_ms() + 10_000,
+                until_ms: base_ms() + 30_000,
+            }),
+    )
+    .await
+    .expect("period fetch");
+    assert_eq!(
+        fetched_ids(&fetched),
+        vec![messages[0].id.as_str(), messages[2].id.as_str()],
+        "a period can't claim a message it can't place in it"
+    );
+    // A thread's limit capped nothing, so it earns no period-limit reason.
+    assert!(!fetched.truncated());
+}
+
+#[tokio::test]
+async fn the_panels_bounds_apply_in_the_fetch() {
+    let messages: Vec<Message> = (0..6).map(|seq| message(seq, None, false)).collect();
+    let backend = backend_with(messages.clone());
+    let (state, _store, _summarizer, _dir) =
+        cached_state(&testing::config_toml(), backend.clone()).await;
+    fill(&state, TimelineView::Flat, None).await;
+
+    let reads = backend.reads();
+    let named = vec![
+        messages[1].id.clone(),
+        messages[3].id.clone(),
+        messages[5].id.clone(),
+    ];
+    let fetched = vibe_talk::ops::catchup_fetch(
+        &state,
+        Scope::Write,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 6)
+            .bounded(Some(base_ms() + 2_000), Some(&named)),
+    )
+    .await
+    .expect("bounded fetch");
+    assert_eq!(backend.reads(), reads, "a bounded fetch read upstream");
+    assert_eq!(
+        fetched_ids(&fetched),
+        vec![messages[3].id.as_str(), messages[5].id.as_str()],
+        "since drops the named message before it, and the rest weren't named"
+    );
+    // A bound is what the reader chose, not a window cut short.
+    assert!(!fetched.truncated());
+    assert!(fetched.period.is_none());
 }
 
 /// `#3202 vibe-talk-discuss-preview-cache-only`: one preview through the
@@ -674,10 +936,7 @@ async fn fetch_from_an_empty_cache_holds_nothing_and_reads_nothing() {
     let fetched = vibe_talk::ops::catchup_fetch(
         &state,
         Scope::Write,
-        WRITE_CHANNEL,
-        TimelineView::Flat,
-        None,
-        150,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 150),
     )
     .await
     .expect("fetch");

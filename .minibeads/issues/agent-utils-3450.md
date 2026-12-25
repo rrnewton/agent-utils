@@ -1,6 +1,6 @@
 ---
 title: 'big-picture-skill: a read-only skill answers what a topic means, with its tiers kept apart'
-status: in_progress
+status: closed
 priority: 1
 issue_type: feature
 assignee: mu-bigprogram
@@ -8,7 +8,8 @@ labels:
 - skills
 - vibe-talk
 created_at: 2026-12-25T13:05:03.011778535+00:00
-updated_at: 2026-12-25T13:05:28.779293215+00:00
+updated_at: 2026-12-25T16:25:03.503560421+00:00
+closed_at: 2026-12-25T16:25:03.503560310+00:00
 claimed_at: 2026-12-25T13:05:28.779293215+00:00
 claimed_until: 2026-12-27T13:05:28.779174907+00:00
 ---
