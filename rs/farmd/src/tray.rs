@@ -1523,6 +1523,14 @@ pub(crate) fn add_local_jobs(state: &mut TrayState, jobs: &LocalJobs) {
     state.menu.splice(at + 1..at + 1, items);
 }
 
+pub(crate) fn add_update_notice(state: &mut TrayState, notice: &str) {
+    if let Some(at) = state.menu.iter().position(|m| m.id == "status") {
+        state
+            .menu
+            .insert(at + 1, disabled_item("update-status", notice.into()));
+    }
+}
+
 /// The tray when no snapshot could be had at all.
 pub(crate) fn unavailable(code: &str, generated_ms: u64) -> TrayState {
     let ver = env!("CARGO_PKG_VERSION");

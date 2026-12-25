@@ -375,6 +375,13 @@ test("the finished installer displays the worker-aware connection summary", asyn
     "Connected to the farm: running 4 jobs, 2 of 4 workers online.");
 });
 
+test("the machine installer shows when no release key is pinned", async () => {
+  const update_notice = "Automatic updates are off. Reinstall with a fresh farm portal connection code to pin a release key.";
+  const { elements } = await loadInstaller({ phase: "done", steps: [], update_notice });
+  assert.equal(elements.get("update-notice").hidden, false);
+  assert.equal(elements.get("update-notice").textContent, update_notice);
+});
+
 test("Windows reinstall defaults to reuse and replans after changing the radio choice", async () => {
   const user = { server: "https://existing.example/farm-api/v1", server_key: "a".repeat(64) };
   const machine = { server: "127.0.0.1:7411", server_key: "" };

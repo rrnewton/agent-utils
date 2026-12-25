@@ -184,6 +184,12 @@ unsafe extern "system" {
     fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
     fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
     fn CloseHandle(object: *mut c_void) -> i32;
+    fn CreateMutexW(
+        attributes: *const SecurityAttributes,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn ReleaseMutex(mutex: *mut c_void) -> i32;
     fn CreateFileW(
         file_name: *const u16,
         desired_access: u32,
@@ -653,6 +659,226 @@ unsafe extern "system" {
         count: *mut u32,
     ) -> i32;
     fn WTSFreeMemory(memory: *mut c_void);
+    fn WTSQueryUserToken(session_id: u32, token: *mut *mut c_void) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct StartupInfoW {
+    size: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    x: u32,
+    y: u32,
+    x_size: u32,
+    y_size: u32,
+    x_chars: u32,
+    y_chars: u32,
+    fill: u32,
+    flags: u32,
+    show_window: u16,
+    reserved_bytes: u16,
+    reserved_data: *mut u8,
+    stdin: *mut c_void,
+    stdout: *mut c_void,
+    stderr: *mut c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessInformation {
+    process: *mut c_void,
+    thread: *mut c_void,
+    process_id: u32,
+    thread_id: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CreateProcessAsUserW(
+        token: *mut c_void,
+        application: *const u16,
+        command: *mut u16,
+        process_attributes: *const SecurityAttributes,
+        thread_attributes: *const SecurityAttributes,
+        inherit_handles: i32,
+        flags: u32,
+        environment: *mut c_void,
+        directory: *const u16,
+        startup_info: *mut StartupInfoW,
+        process_information: *mut ProcessInformation,
+    ) -> i32;
+    fn ImpersonateLoggedOnUser(token: *mut c_void) -> i32;
+    fn RevertToSelf() -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "userenv", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CreateEnvironmentBlock(
+        environment: *mut *mut c_void,
+        token: *mut c_void,
+        inherit: i32,
+    ) -> i32;
+    fn DestroyEnvironmentBlock(environment: *mut c_void) -> i32;
+}
+
+/// Start the installed tray on the session's own desktop and with its
+/// own token and environment. The service supplies fixed install paths.
+#[cfg(windows)]
+pub(crate) fn launch_session_tray(
+    session: u32,
+    exe: &Path,
+    client: &Path,
+    launcher: &Path,
+    endpoint: &Path,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    fn quoted(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut arg = vec![u16::from(b'"')];
+        for unit in path.as_os_str().encode_wide() {
+            if matches!(unit, 0 | 34) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            arg.push(unit);
+        }
+        arg.push(u16::from(b'"'));
+        Ok(arg)
+    }
+    let directory = exe.parent().filter(|p| p.is_absolute());
+    let Some(directory) = directory.filter(|_| session != 0 && client.is_absolute()) else {
+        return Err("tray launch needs an interactive session and absolute install paths".into());
+    };
+    let mut command = quoted(exe).map_err(|e| format!("tray executable path: {e}"))?;
+    command.extend(" tray --client-config ".encode_utf16());
+    command.extend(quoted(client).map_err(|e| format!("tray client path: {e}"))?);
+    command.extend(wide(" --detach-console"));
+    let application = wide_os(exe.as_os_str());
+    let directory = wide_os(directory.as_os_str());
+    let mut desktop = wide(r"winsta0\default");
+    let mut token = std::ptr::null_mut();
+    // SAFETY: The Windows API returns a primary token owned by this caller.
+    if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
+        return Err(format!(
+            "WTSQueryUserToken: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let _token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // Verify actual access through the session token, including traversal of
+    // the parent directories. Close every file before dropping impersonation.
+    if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
+        return Err(format!(
+            "ImpersonateLoggedOnUser: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let readable = [client, launcher, endpoint]
+        .into_iter()
+        .try_for_each(|path| {
+            std::fs::File::open(path)
+                .map(drop)
+                .map_err(|error| (path, error))
+        });
+    if unsafe { RevertToSelf() } == 0 {
+        // A service must not continue handling requests while impersonating.
+        std::process::abort();
+    }
+    if let Err((path, error)) = readable {
+        return Err(format!(
+            "interactive user cannot read {}: {error}",
+            path.display()
+        ));
+    }
+    let mut environment = std::ptr::null_mut();
+    if unsafe { CreateEnvironmentBlock(&mut environment, token, 0) } == 0 {
+        return Err(format!(
+            "CreateEnvironmentBlock: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: Both C structs permit a zeroed initial value, and each
+    // string and the environment stay live until CreateProcessAsUserW returns.
+    let mut startup: StartupInfoW = unsafe { std::mem::zeroed() };
+    startup.size = std::mem::size_of::<StartupInfoW>() as u32;
+    startup.desktop = desktop.as_mut_ptr();
+    let mut info: ProcessInformation = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        CreateProcessAsUserW(
+            token,
+            application.as_ptr(),
+            command.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            environment,
+            directory.as_ptr(),
+            &mut startup,
+            &mut info,
+        )
+    };
+    let error = (result == 0).then(std::io::Error::last_os_error);
+    unsafe { DestroyEnvironmentBlock(environment) };
+    if let Some(error) = error {
+        return Err(format!("CreateProcessAsUserW: {error}"));
+    }
+    unsafe {
+        CloseHandle(info.thread);
+        CloseHandle(info.process);
+    }
+    Ok(())
+}
+
+/// One machine tray per Windows session, including when Startup or the
+/// installer starts one at the same time as the service.
+#[cfg(windows)]
+pub(crate) struct MachineTrayLock(*mut c_void);
+
+#[cfg(windows)]
+impl MachineTrayLock {
+    pub(crate) fn acquire() -> std::io::Result<Option<Self>> {
+        const ALREADY_EXISTS: u32 = 183;
+        const WAIT_ABANDONED: u32 = 0x80;
+        const WAIT_TIMEOUT: u32 = 0x102;
+        let name = wide(r"Local\agent-utils-farmd-machine-tray");
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+        let error = unsafe { GetLastError() };
+        if handle.is_null() {
+            return Err(std::io::Error::from_raw_os_error(error as i32));
+        }
+        if error == ALREADY_EXISTS {
+            // An old tray starts its replacement just before it closes.
+            match unsafe { WaitForSingleObject(handle, 5_000) } {
+                0 | WAIT_ABANDONED => {}
+                state => {
+                    let error = std::io::Error::last_os_error();
+                    unsafe { CloseHandle(handle) };
+                    return if state == WAIT_TIMEOUT {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
+        }
+        Ok(Some(Self(handle)))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MachineTrayLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
 }
 
 /// Enumerate active interactive console and Remote Desktop sessions.
@@ -1496,19 +1722,39 @@ pub(crate) fn write_admin_only_token_file(path: &Path, bytes: &[u8]) -> Result<(
                 .map_err(|e| format!("token dir {}: {e}", parent.display()))?;
         }
     }
-    write_token_file_with_sddl(path, bytes, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+    write_file_with_sddl(path, bytes, "D:P(A;;FA;;;SY)(A;;FA;;;BA)", true)
+}
+
+/// Publish files that the signed-in users' trays need. Interactive users
+/// receive read access only. Use this for the bridge endpoint and public
+/// client settings, never for the farm server credential or service config.
+#[cfg(windows)]
+pub(crate) fn write_interactive_read_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file_with_sddl(
+        path,
+        bytes,
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;IU)",
+        false,
+    )
 }
 
 #[cfg(windows)]
-fn write_token_file_with_sddl(path: &Path, bytes: &[u8], sddl_str: &str) -> Result<(), String> {
+fn write_file_with_sddl(
+    path: &Path,
+    bytes: &[u8],
+    sddl_str: &str,
+    private: bool,
+) -> Result<(), String> {
     const SDDL_REVISION_1: u32 = 1;
     const GENERIC_WRITE: u32 = 0x4000_0000;
-    const CREATE_ALWAYS: u32 = 2;
+    const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
+    let mut suffix = [0; 12];
+    random_bytes(&mut suffix)?;
     let sddl = wide(sddl_str);
     let mut sd: *mut c_void = std::ptr::null_mut();
     if unsafe {
@@ -1531,7 +1777,7 @@ fn write_token_file_with_sddl(path: &Path, bytes: &[u8], sddl_str: &str) -> Resu
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("client.token"),
-        std::process::id()
+        crate::hex(&suffix)
     );
     let tmp = path.with_file_name(tmp_name);
     let tmp_w = wide_os(tmp.as_os_str());
@@ -1540,6 +1786,7 @@ fn write_token_file_with_sddl(path: &Path, bytes: &[u8], sddl_str: &str) -> Resu
         lp_security_descriptor: sd,
         b_inherit_handle: 0,
     };
+    let mut created = false;
     let write_res = (|| -> Result<(), String> {
         let handle = unsafe {
             CreateFileW(
@@ -1547,7 +1794,7 @@ fn write_token_file_with_sddl(path: &Path, bytes: &[u8], sddl_str: &str) -> Resu
                 GENERIC_WRITE,
                 0,
                 &sa,
-                CREATE_ALWAYS,
+                CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
                 std::ptr::null_mut(),
             )
@@ -1559,6 +1806,7 @@ fn write_token_file_with_sddl(path: &Path, bytes: &[u8], sddl_str: &str) -> Resu
                 unsafe { GetLastError() }
             ));
         }
+        created = true;
         let mut offset = 0usize;
         while offset < bytes.len() {
             let chunk = &bytes[offset..bytes.len().min(offset + 65536)];
@@ -1591,7 +1839,9 @@ fn write_token_file_with_sddl(path: &Path, bytes: &[u8], sddl_str: &str) -> Resu
                 tmp.display()
             ));
         }
-        token_file_private(&tmp)?;
+        if private {
+            token_file_private(&tmp)?;
+        }
         let dst_w = wide_os(path.as_os_str());
         if unsafe {
             MoveFileExW(
@@ -1607,10 +1857,13 @@ fn write_token_file_with_sddl(path: &Path, bytes: &[u8], sddl_str: &str) -> Resu
                 unsafe { GetLastError() }
             ));
         }
-        token_file_private(path)
+        if private {
+            token_file_private(path)?;
+        }
+        Ok(())
     })();
     unsafe { LocalFree(sd) };
-    if write_res.is_err() {
+    if created && write_res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     write_res
@@ -1660,6 +1913,11 @@ pub(crate) fn lock_token_file_to_owner(path: &Path) -> Result<(), String> {
 /// unknown isn't a private token.
 #[cfg(windows)]
 pub(crate) fn token_file_private(path: &Path) -> Result<(), String> {
+    check_descriptor(&file_security_descriptor(path)?, path)
+}
+
+#[cfg(windows)]
+fn file_security_descriptor(path: &Path) -> Result<Vec<u8>, String> {
     const SE_FILE_OBJECT: u32 = 1;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
@@ -1717,7 +1975,7 @@ pub(crate) fn token_file_private(path: &Path) -> Result<(), String> {
             "the security descriptor claims {len} bytes, which no file's does"
         )));
     };
-    check_descriptor(&bytes, path)
+    Ok(bytes)
 }
 
 /// One security identifier. The revision isn't kept: only revision
@@ -1984,6 +2242,41 @@ mod tests {
     }
     fn check(bytes: &[u8]) -> Result<(), String> {
         check_descriptor(bytes, Path::new("admin.token"))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn machine_tray_files_grant_interactive_read_only_and_credentials_remain_private() {
+        if !is_process_elevated() {
+            eprintln!("SKIP machine tray DACL round trip: requires Windows elevation");
+            return;
+        }
+        let directory =
+            std::env::temp_dir().join(format!("farmd-machine-tray-dacl-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for name in ["client.json", "farmd-tray.cmd", "service-endpoint.json"] {
+            let path = directory.join(name);
+            write_interactive_read_file(&path, b"test").unwrap();
+            let bytes = file_security_descriptor(&path).unwrap();
+            let dacl = &bytes[u32_at(&bytes, 16).unwrap() as usize..];
+            let mut offset = 8;
+            let mut interactive_masks = Vec::new();
+            for _ in 0..u16_at(dacl, 4).unwrap() {
+                let len = usize::from(u16_at(dacl, offset + 2).unwrap());
+                let entry = &dacl[offset..offset + len];
+                if parse_sid(&entry[8..]).unwrap().name() == "S-1-5-4" {
+                    assert_eq!(entry[0], ALLOWED);
+                    interactive_masks.push(u32_at(entry, 4).unwrap());
+                }
+                offset += len;
+            }
+            assert_eq!(interactive_masks, [FILE_GENERIC_READ], "{name}");
+            assert!(token_file_private(&path).is_err(), "{name}");
+        }
+        let token = directory.join("client.token");
+        write_admin_only_token_file(&token, b"test").unwrap();
+        token_file_private(&token).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

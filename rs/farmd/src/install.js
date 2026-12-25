@@ -8,6 +8,7 @@ const heading = document.getElementById("heading");
 const versionBadge = document.getElementById("version-badge");
 const summary = document.getElementById("summary");
 const healthHint = document.getElementById("health-hint");
+const updateNotice = document.getElementById("update-notice");
 const steps = document.getElementById("steps");
 const plan = document.getElementById("plan");
 const removedBox = document.getElementById("removed");
@@ -226,6 +227,8 @@ function draw(state) {
     setupForm.hidden = true;
   }
   summary.textContent = summaryFor(state);
+  updateNotice.hidden = !state.update_notice;
+  updateNotice.textContent = state.update_notice || "";
   if (state.health_hint) {
     healthHint.hidden = false;
     healthHint.textContent = state.health_hint;
@@ -524,6 +527,7 @@ if (closeBtn) {
     setupForm.hidden = true;
     if (tokenFix) tokenFix.hidden = true;
     healthHint.hidden = true;
+    updateNotice.hidden = true;
     steps.hidden = true;
     plan.hidden = true;
     button.hidden = true;

@@ -521,6 +521,8 @@ struct CachedHealth {
 pub(crate) struct BridgePresence {
     manage_wsl_priority: bool,
     aggregator: PresenceAggregator,
+    #[cfg(windows)]
+    tray_exe: Option<PathBuf>,
 }
 
 impl BridgePresence {
@@ -532,8 +534,92 @@ impl BridgePresence {
                 active_sessions: Some(crate::win32::active_interactive_sessions),
                 ..Default::default()
             },
+            #[cfg(windows)]
+            tray_exe: None,
         }
     }
+
+    #[cfg(windows)]
+    pub(crate) fn with_session_trays(mut self, exe: Option<PathBuf>) -> Self {
+        self.tray_exe = exe;
+        self
+    }
+}
+
+#[cfg(windows)]
+fn spawn_session_trays(
+    exe: PathBuf,
+    config_dir: &Path,
+    endpoint: &Path,
+    aggregator: Arc<Mutex<PresenceAggregator>>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let client = config_dir.join("client.json");
+    let launcher = config_dir.join("farmd-tray.cmd");
+    // An older installer may have left inherited permissions on the two
+    // public files. Repair only the managed machine client and launcher.
+    let config = crate::install::load_client(&client)?;
+    if config.client.machine_service_endpoint.as_deref() != Some(endpoint)
+        || config.client.token_file.is_some()
+    {
+        return Err(
+            "machine-service: client.json does not name this service's public endpoint".into(),
+        );
+    }
+    let body = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())? + "\n";
+    crate::win32::write_interactive_read_file(&client, body.as_bytes())?;
+    if launcher.is_file() {
+        let body = crate::install::tray_launcher(&exe, &client);
+        crate::win32::write_interactive_read_file(&launcher, &body)?;
+    }
+
+    let endpoint = endpoint.to_owned();
+    std::thread::spawn(move || {
+        let mut launched = BTreeMap::<u32, bool>::new();
+        while !stop.load(Ordering::SeqCst) {
+            // Existing trays need time to reconnect after a service restart.
+            std::thread::sleep(Duration::from_secs(5));
+            if stop.load(Ordering::SeqCst)
+                || crate::update_trial::is_pending(&exe)
+                || !launcher.is_file()
+            {
+                continue;
+            }
+            let Some(sessions) = crate::win32::active_interactive_sessions() else {
+                continue;
+            };
+            launched.retain(|id, _| sessions.contains(id));
+            let reporting: Vec<_> = {
+                let mut guard = aggregator.lock().unwrap();
+                guard.prune(now_ms());
+                guard.sessions.keys().copied().collect()
+            };
+            for id in sessions {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if reporting.contains(&id) {
+                    // Respect Quit for the rest of this active session.
+                    launched.insert(id, true);
+                } else if !launched.get(&id).copied().unwrap_or(false) {
+                    match crate::win32::launch_session_tray(id, &exe, &client, &launcher, &endpoint)
+                    {
+                        Ok(()) => {
+                            launched.insert(id, true);
+                        }
+                        Err(e) => {
+                            if launched.insert(id, false).is_none() {
+                                eprintln!(
+                                    "farmd machine-service: cannot start tray in session {id}: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Run the authenticated loopback bridge server until `stop` becomes true.
@@ -568,16 +654,29 @@ pub(crate) fn serve_bridge(
     if let Some(parent) = endpoint_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let tmp = endpoint_path.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(&endpoint).unwrap() + "\n";
-    std::fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if std::fs::rename(&tmp, &endpoint_path).is_err() {
-        let _ = std::fs::remove_file(&endpoint_path);
-        std::fs::rename(&tmp, &endpoint_path)
-            .map_err(|e| format!("rename {}: {e}", endpoint_path.display()))?;
+    #[cfg(windows)]
+    if presence.tray_exe.is_some() {
+        crate::win32::write_interactive_read_file(&endpoint_path, body.as_bytes())?;
+    } else {
+        write_foreground_endpoint(&endpoint_path, &body)?;
     }
+    #[cfg(not(windows))]
+    write_foreground_endpoint(&endpoint_path, &body)?;
 
     let aggregator = Arc::new(Mutex::new(presence.aggregator));
+    #[cfg(windows)]
+    if let Some((exe, config_dir)) = presence.tray_exe.zip(control_path.parent()) {
+        if let Err(e) = spawn_session_trays(
+            exe,
+            config_dir,
+            &endpoint_path,
+            aggregator.clone(),
+            stop.clone(),
+        ) {
+            eprintln!("farmd machine-service: {e}");
+        }
+    }
     let _manage_wsl_priority = presence.manage_wsl_priority;
     let wsl_priority = Arc::new(Mutex::new(None::<WslVmPriorityStatus>));
     let priority_for_client = wsl_priority.clone();
@@ -846,6 +945,16 @@ pub(crate) fn serve_bridge(
     Ok(())
 }
 
+fn write_foreground_endpoint(path: &Path, body: &str) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Register and start the Windows `farmd-client` service via `%SystemRoot%\System32\sc.exe`.
 #[cfg(windows)]
 pub(crate) fn install_windows_service(
@@ -1070,6 +1179,8 @@ mod tests {
                         active_sessions: Some(|| Some(vec![2])),
                         ..Default::default()
                     },
+                    #[cfg(windows)]
+                    tray_exe: None,
                 },
             )
             .unwrap();
