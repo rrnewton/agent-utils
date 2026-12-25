@@ -83390,6 +83390,264 @@ def _audit_slot_root_listing(
     )
 
 
+def _share_ref_map(
+    vcs: _GitVcs, path: Path, prefix: str | None = None
+) -> dict[str, str]:
+    """Refs by name and object, parsed on Git's own boundaries (#3446).
+
+    A ref name can't hold a line feed or a NUL, so those two are the
+    record and field boundaries here. ``splitlines`` isn't: Python
+    also breaks on U+2028 and U+0085, which Git allows in a ref name,
+    and a name ending in one vanished from the inventory and the
+    readback alike while its commit stayed private.
+    """
+
+    args = ["for-each-ref", "--format=%(refname)%00%(objectname)"]
+    if prefix is not None:
+        args.append(prefix)
+    refs: dict[str, str] = {}
+    for line in vcs._run(path, args).stdout.split("\n"):
+        name, separator, oid = line.partition("\0")
+        if separator and name and oid:
+            refs[name] = oid
+    return refs
+
+def _share_symbolic_refs(
+    vcs: _GitVcs, path: Path, prefix: str
+) -> set[str]:
+    """Resolvable symbolic refs under a prefix (#3446).
+
+    A symbolic keeper keeps nothing, because it's a link to a ref
+    nobody promised to keep. Dangling ones don't appear here, since
+    Git skips them, and the readback catches those by their absence.
+    """
+
+    symbolic: set[str] = set()
+    for line in vcs._run(
+        path, ["for-each-ref", "--format=%(refname)%00%(symref)", prefix]
+    ).stdout.split("\n"):
+        name, separator, target = line.partition("\0")
+        if separator and name and target:
+            symbolic.add(name)
+    return symbolic
+
+
+def _share_counted_refs(vcs: _GitVcs, path: Path, head: str) -> dict[str, str]:
+    """HEAD and every ref under ``refs/``, by name and object (#3446).
+
+    One map carries the whole conversion. The inventory judges these
+    objects for reachability, the fetch transfers these names, the
+    readback asks the migration refs for exactly these pairs and
+    their closure, and a recount before deletion has to find this
+    same map again. Objects rather than commits are the point: an
+    annotated tag contributes its tag object, and a custom ref can
+    name a blob or a tree, so peeling anything here would lose the
+    tip the store has to keep.
+
+    Reflogs, pseudo-refs and dangling objects stay outside the set.
+    What conversion preserves is what HEAD and the refs name, and
+    the dry run's unreachable tips are read on those terms.
+    """
+
+    counted = {"HEAD": head} if head else {}
+    counted.update(_share_ref_map(vcs, path))
+    return counted
+
+
+def _share_reachable_objects(vcs: _GitVcs, path: Path) -> set[str]:
+    """Every object a repository's refs and HEAD reach (#3446).
+
+    ``--objects`` is load-bearing, and ``--no-object-names`` beside
+    it. Plain ``rev-list --all`` lists commits alone, which made an
+    annotated tag unreachable by construction, even when the primary
+    held the same tag under the same name. With objects, the walk
+    lists the tag objects, trees and blobs those refs reach beside
+    their commits; without names, a crafted path can't put forty hex
+    digits of its own into the answer. A walk Git can't finish
+    answers nothing rather than a partial set, so a broken primary
+    leaves every tip unreachable in the report instead of clearing
+    the ones it happened to list first.
+    """
+
+    listed = vcs._run(
+        path,
+        ["rev-list", "--objects", "--no-object-names", "--all"],
+        check=False,
+    )
+    if listed.returncode != 0:
+        return set()
+    return {line for line in listed.stdout.split("\n") if line}
+
+
+def _share_migration_ref(prefix: str, name: str) -> str:
+    """Where one counted name lands in the shared repository (#3446).
+
+    Refs keep their whole name under the prefix, which is what lets
+    one wildcard carry heads, tags, remote-tracking refs, the stash
+    and custom refs alike. HEAD sits beside them rather than under
+    ``refs/``, since it isn't one.
+    """
+
+    return f"{prefix}/head" if name == "HEAD" else f"{prefix}/{name}"
+
+
+def _share_private_linked_worktrees(common: Path) -> list[str]:
+    """Linked worktree registrations a private repository holds (#3446).
+
+    Conversion counts the main worktree's HEAD and the shared refs,
+    while another linked worktree's HEAD and per-worktree refs live
+    only in its admin directory. Deleting the store would take that
+    checkout's repository from under it, sound or stale alike, so
+    any registration at all blocks by name and the operator retires
+    or prunes it first.
+    """
+
+    admins = common / "worktrees"
+    try:
+        return sorted(entry.name for entry in admins.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        raise Refusal(
+            f"cannot read the linked worktrees of {common}: {exc}; "
+            "preserve it and inspect it by hand"
+        ) from exc
+
+
+def _share_move_conflicting_keepers(
+    vcs: _GitVcs,
+    source: Path,
+    prefix: str,
+    counted: Mapping[str, str],
+) -> list[tuple[str, str]]:
+    """Move stale keepers a reshaped ref would collide with (#3446).
+
+    A refused earlier run leaves new-format migration refs standing.
+    If the private clone then reshapes ``refs/custom/a/b`` into
+    ``refs/custom/a``, or the reverse, the forced wildcard hits a
+    directory/file conflict and Git suggests a prune that would
+    delete other keepers. Only the conflicting refs move here, each
+    to a fresh ``residue-<n>/`` name under the same prefix and each
+    keeping its object, before the fetch runs. Refs beyond the
+    counted set that don't conflict stand where they are.
+    """
+
+    destinations = {_share_migration_ref(prefix, name) for name in counted}
+    existing = _share_ref_map(vcs, source, prefix)
+    symbolic = _share_symbolic_refs(vcs, source, prefix)
+    # A symbolic ref standing exactly at a counted destination moves
+    # too. The forced fetch won't rewrite it, pairs and closure pass
+    # while its target holds the object today, and deleting that
+    # target later takes the tip with it.
+    conflicting = sorted(
+        name
+        for name in existing
+        if (name in destinations and name in symbolic)
+        or name not in destinations
+        and any(
+            name.startswith(f"{destination}/")
+            or destination.startswith(f"{name}/")
+            for destination in destinations
+        )
+    )
+    if not conflicting:
+        return []
+    index = 1
+    while any(
+        name == f"{prefix}/residue-{index}"
+        or name.startswith(f"{prefix}/residue-{index}/")
+        for name in existing
+    ):
+        index += 1
+    moved: list[tuple[str, str]] = []
+    for name in conflicting:
+        residue = f"{prefix}/residue-{index}/{name.removeprefix(f'{prefix}/')}"
+        try:
+            vcs._run(source, ["update-ref", residue, existing[name]])
+        except Refusal as exc:
+            raise Refusal(
+                f"stale keeper {name} at {existing[name]} can't move "
+                f"to {residue} ({exc}); this keeper and its private "
+                "store are where they were, so repair the primary "
+                "repository first"
+            ) from exc
+        # --no-deref, because a hand-made symbolic keeper can point
+        # at a primary branch outside this namespace, and a plain
+        # delete would remove that target instead. A symbolic ref
+        # also goes without an expected object: the residue above
+        # already holds it, while the dereferenced value stops
+        # describing the link as soon as an earlier move deletes its
+        # target, and Git then can't lock the dangling link at all.
+        vcs._run(
+            source,
+            ["update-ref", "--no-deref", "-d", name]
+            if name in symbolic
+            else ["update-ref", "--no-deref", "-d", name, existing[name]],
+        )
+        moved.append((name, residue))
+    return moved
+
+
+def _share_prove_object_closure(
+    vcs: _GitVcs,
+    source: Path,
+    prefix: str,
+    counted: Mapping[str, str],
+) -> str | None:
+    """Why the migration refs' history isn't whole, or None (#3446).
+
+    Exact name-and-object pairs don't prove the objects below them.
+    A keeper an earlier refused run left standing can be up to date
+    with a tree and blob missing below it, and the fetch won't carry
+    what it thinks the primary already has. One walk over every
+    counted destination has to finish, and every counted object has
+    to appear in it, before anything is prepared or deleted. The walk
+    doesn't read blob content, so a truncated blob can pass it and
+    borrowed alternates count as present; this isn't an fsck.
+    """
+
+    if not counted:
+        return None
+    destinations = sorted(
+        {_share_migration_ref(prefix, name) for name in counted}
+    )
+    listed = vcs._run(
+        source,
+        ["rev-list", "--objects", "--no-object-names", "--stdin"],
+        check=False,
+        input_text="\n".join(destinations) + "\n",
+    )
+    if listed.returncode != 0:
+        detail = (listed.stderr or listed.stdout).strip().split("\n")[0]
+        return detail or f"git rev-list exited {listed.returncode}"
+    walked = {line for line in listed.stdout.split("\n") if line}
+    absent = sorted(set(counted.values()) - walked)
+    if absent:
+        return f"the walk doesn't list counted objects {absent}"
+    return None
+
+
+def _share_store_inside_deleted(
+    common: Path, deleted: Sequence[Path]
+) -> Path | None:
+    """The checkout conversion deletes that holds this store (#3446).
+
+    A sound ``.git`` directory is an accepted private layout, and a
+    gitfile can just as easily name a store elsewhere inside an
+    ancestor or sibling. None of those stores survives to its
+    recount — an own-checkout store goes at that removal, and an
+    ancestor or earlier sibling goes before its own fetch — so the
+    inventory blocks the layout by name instead. Paths compare
+    resolved, since the git directories arrive that way.
+    """
+
+    store = common.resolve()
+    for root in deleted:
+        checkout = root.resolve()
+        if store == checkout or store.is_relative_to(checkout):
+            return root
+    return None
+
 def _share_submodules_inventory(
     vcs: _GitVcs, record: ActiveRecord, config: Config
 ) -> list[dict[str, object]]:
@@ -83537,20 +83795,35 @@ def _share_submodules_inventory(
                     "renaming that path is the only way to share it"
                 )
                 entry["reclaimable_bytes"] = 0
+            elif linked_worktrees := _share_private_linked_worktrees(common):
+                # The counted set can't speak for another checkout of
+                # this repository (#3446). Its HEAD and per-worktree
+                # refs live in the admin directory, and conversion
+                # would delete the store from under it while reporting
+                # success, so the operator retires or prunes the
+                # registration first.
+                entry["state"] = "blocked"
+                entry["detail"] = (
+                    "the private repository holds linked worktree "
+                    f"registration(s) {linked_worktrees}, whose HEADs "
+                    "and per-worktree refs conversion doesn't count; "
+                    "retire or prune them before sharing it"
+                )
+                entry["reclaimable_bytes"] = 0
             else:
                 # Tips the shared store must hold before conversion: HEAD
-                # and every ref of the private repository.
-                tips = {head} if head else set()
-                for line in vcs._run(
-                    slot_sub, ["for-each-ref", "--format=%(objectname)"]
-                ).stdout.splitlines():
-                    if line.strip():
-                        tips.add(line.strip())
-                reachable: set[str] = set()
-                listed = vcs._run(source_sub, ["rev-list", "--all"], check=False)
-                if listed.returncode == 0:
-                    reachable = {line.strip() for line in listed.stdout.splitlines()}
-                entry["unreachable_tips"] = sorted(tip for tip in tips if tip not in reachable)
+                # and every ref of the private repository, kept by name
+                # so the transfer and its readback judge this same map
+                # rather than taking a fresh reading of their own
+                # (#3446 wrkslots-share-transfer-sets). The map itself
+                # is the conversion's, not the report's, so the dry
+                # run strips it on the way out.
+                counted = _share_counted_refs(vcs, slot_sub, head)
+                entry["_counted_refs"] = counted
+                reachable = _share_reachable_objects(vcs, source_sub)
+                entry["unreachable_tips"] = sorted(
+                    {oid for oid in counted.values() if oid not in reachable}
+                )
                 entry["prep_state"] = prep_state
                 entry["prep_detail"] = prep_detail
             entries.append(entry)
@@ -83581,6 +83854,36 @@ def _share_submodules_inventory(
                 continue
             if _declared_submodule_needs_judging(path / relative):
                 visit(path / relative, repository / relative, f"{checkout.name}/{raw}")
+    # Judge stores against every checkout conversion deletes, once
+    # they're all known (#3446). Ancestor tracking can't see a store
+    # hosted in an earlier sibling, or under another record entry,
+    # and that sibling's conversion would take it before its own
+    # fetch ran. Blocking on the initial private set is conservative
+    # in the dry run, which is fine, since a blocked entry refuses
+    # the apply anyway.
+    deleted = tuple(
+        Path(str(entry["slot_path"]))
+        for entry in entries
+        if entry.get("state") == "private"
+    )
+    for entry in entries:
+        if entry.get("state") != "private":
+            continue
+        common = Path(str(entry["private_repository"]))
+        if inside := _share_store_inside_deleted(common, deleted):
+            entry["state"] = "blocked"
+            entry["detail"] = (
+                f"the private repository {common} lies inside the "
+                f"checkout {inside}, which conversion deletes; a store "
+                "in its own checkout would go at that removal, one in "
+                "an ancestor or earlier sibling would go before its "
+                "own transfer, and a later sibling's removal would "
+                "still take it before the recount, so move it to the module "
+                "layout before sharing it"
+            )
+            entry["reclaimable_bytes"] = 0
+            entry.pop("_counted_refs", None)
+            entry.pop("unreachable_tips", None)
     return entries
 
 
@@ -83677,6 +83980,21 @@ def _cmd_share_submodules(args: argparse.Namespace) -> int:
     passes --owner-consent for this one slot; it also refuses a held slot,
     a dirty or on-branch submodule, and any tip it cannot transfer.
 
+    The tips are one set through the whole command (#3446
+    wrkslots-share-transfer-sets): HEAD and every ref under ``refs/``,
+    by name and object. Reachability walks objects without their
+    names, so a tag the primary already holds isn't unreachable; the
+    fetch carries every ref whole, stash and custom refs included,
+    moving stale keepers a reshaped ref would collide with; the
+    readback asks the migration refs for each counted pair exactly
+    and shows nothing below them is missing, which isn't an fsck; a
+    recount before deletion then has to find the same map, although a
+    change after that recount isn't protected. A private repository
+    with linked worktree registrations blocks by name, and so does a
+    store inside a checkout conversion deletes. Sound residue beyond
+    the counted set doesn't refuse the repair, although a moved HEAD
+    overwrites ``head`` and a broken keeper can still make Git refuse.
+
     ``--apply`` pins first, before the conversion preflight as well
     as the conversions: the slot's own checkout and every shared
     submodule whose location pin is missing, stale or bare (#3384
@@ -83739,7 +84057,17 @@ def _cmd_share_submodules(args: argparse.Namespace) -> int:
                             "applied": False,
                             "live_uses": live,
                             "total_reclaimable_bytes": total,
-                            "submodules": entries,
+                            # The counted ref map is the conversion's
+                            # own reading (#3446); the report keeps
+                            # the fields it has always carried.
+                            "submodules": [
+                                {
+                                    key: value
+                                    for key, value in entry.items()
+                                    if not key.startswith("_")
+                                }
+                                for entry in entries
+                            ],
                             "checkout_pins": checkout_pins,
                         },
                         indent=2,
@@ -83875,7 +84203,14 @@ def _cmd_share_submodules(args: argparse.Namespace) -> int:
                     f"{unshareable}; it stays a private clone, and "
                     f"nothing was transferred, prepared or deleted{pins_stand}"
                 )
-        # Transfer every unreachable tip into the shared store and read back.
+        # Transfer the counted set into the shared store, whole, and
+        # read those same pairs back from the migration refs (#3446
+        # wrkslots-share-transfer-sets). Only the unreachable tips
+        # need the bytes, but the fetch carries every name anyway,
+        # because the migration refs are what keeps the private
+        # clone's tips reachable once its store goes, and a tip the
+        # primary reaches today through a branch of its own isn't
+        # promised that branch tomorrow.
         converted: list[dict[str, object]] = []
         private_repos: list[Path] = []
         for entry in private:
@@ -83884,27 +84219,74 @@ def _cmd_share_submodules(args: argparse.Namespace) -> int:
             private_repo = Path(str(entry["private_repository"]))
             private_repos.append(private_repo)
             keep = re.sub(r"[^A-Za-z0-9._-]+", "-", str(entry["submodule"])).strip("-.")
-            refspecs = [
-                "+refs/heads/*:refs/wrkslots/share-migration/" + f"{record.slot}/{keep}/heads/*",
-                "+refs/tags/*:refs/wrkslots/share-migration/" + f"{record.slot}/{keep}/tags/*",
-                f"HEAD:refs/wrkslots/share-migration/{record.slot}/{keep}/head",
-            ]
+            prefix = f"refs/wrkslots/share-migration/{record.slot}/{keep}"
+            counted = cast(dict[str, str], entry.get("_counted_refs", {}))
+            for stale, residue in _share_move_conflicting_keepers(
+                vcs, source_sub, prefix, counted
+            ):
+                print(
+                    f"shared-submodule: moved keeper {stale} to "
+                    f"{residue} before the fetch",
+                    file=sys.stderr,
+                )
+            # One wildcard for every ref the inventory counted, heads
+            # and tags beside remote-tracking, stash and custom refs,
+            # with HEAD forced too: a refused earlier apply leaves
+            # its head ref standing, and a HEAD that moved since
+            # shouldn't refuse the fetch that repairs it.
+            refspecs = [f"+refs/*:{prefix}/refs/*"]
+            if "HEAD" in counted:
+                refspecs.append(f"+HEAD:{prefix}/head")
             vcs._run(source_sub, ["fetch", "--no-tags", str(private_repo), *refspecs])
-            reachable = {
-                line.strip()
-                for line in vcs._run(source_sub, ["rev-list", "--all"]).stdout.splitlines()
-            }
+            # The readback asks the migration refs themselves, by
+            # name and object, rather than asking what the repository
+            # can reach: those refs are the thing the conversion
+            # needs to keep, and a commit walk can't see a tag object
+            # or a blob in either direction. Each counted pair has to
+            # stand exactly, so a ref the fetch couldn't carry
+            # refuses here, as does one that moved in the interval
+            # unless stale residue masks it; the recount before
+            # deletion catches that. Refs beyond the counted set
+            # don't refuse: an
+            # earlier refused run's residue stands in this namespace
+            # on purpose, and demanding an empty one would refuse
+            # the very slots this fix exists to convert.
+            migrated = _share_ref_map(vcs, source_sub, prefix)
             missing = [
-                tip
-                for tip in cast(list[object], entry.get("unreachable_tips", []))
-                if str(tip) not in reachable
+                f"{name} at {oid}"
+                for name, oid in sorted(counted.items())
+                if migrated.get(_share_migration_ref(prefix, name)) != oid
             ]
-            if missing or str(entry["head"]) not in reachable:
+            if missing:
                 raise Refusal(
                     f"transfer into the shared repository for submodule "
                     f"{entry['submodule']} did not hold every tip "
                     f"(missing {missing}); the private store at "
                     f"{private_repo} is untouched"
+                )
+            still_symbolic = _share_symbolic_refs(vcs, source_sub, prefix)
+            symbolic = sorted(
+                destination
+                for name in counted
+                if (destination := _share_migration_ref(prefix, name))
+                in still_symbolic
+            )
+            if symbolic:
+                raise Refusal(
+                    f"counted destination(s) {symbolic} for submodule "
+                    f"{entry['submodule']} are still symbolic, so they "
+                    f"keep nothing; the private store at {private_repo} "
+                    "is untouched"
+                )
+            if closure := _share_prove_object_closure(
+                vcs, source_sub, prefix, counted
+            ):
+                raise Refusal(
+                    f"transfer into the shared repository for submodule "
+                    f"{entry['submodule']} doesn't hold the object closure "
+                    f"below its migration refs ({closure}); the private "
+                    f"store at {private_repo} is untouched; repair the "
+                    "primary repository first"
                 )
             _prepare_shared_submodule_repo(vcs, source_sub)
             head = str(entry["head"])
@@ -83925,6 +84307,53 @@ def _cmd_share_submodules(args: argparse.Namespace) -> int:
                 f"to a linked worktree of the primary repository (HEAD {head})",
                 file=sys.stderr,
             )
+        # Recount every store immediately before any deletion (#3446).
+        # The census runs before the inventory and owner consent can
+        # waive it, while preparation, checkout replacement and later
+        # submodules leave a real window for a ref, a HEAD or a linked
+        # worktree to appear in a store that's about to go. A
+        # difference keeps every store, converted checkouts included,
+        # because the private copy is then the only one speaking for
+        # that work.
+        for entry in private:
+            private_repo = Path(str(entry["private_repository"]))
+            if not private_repo.is_dir():
+                raise Refusal(
+                    f"the private store for submodule "
+                    f"{entry['submodule']} at {private_repo} is gone "
+                    "before its recount; the deletion phase hasn't "
+                    "run, and the converted checkouts need "
+                    "inspection before anything else goes"
+                )
+            counted = cast(dict[str, str], entry.get("_counted_refs", {}))
+            head_result = vcs._run(
+                private_repo, ["rev-parse", "--verify", "HEAD"], check=False
+            )
+            recounted = _share_counted_refs(
+                vcs,
+                private_repo,
+                head_result.stdout.strip()
+                if head_result.returncode == 0
+                else "",
+            )
+            changed = sorted(
+                name
+                for name in set(counted) | set(recounted)
+                if counted.get(name) != recounted.get(name)
+            )
+            linked = _share_private_linked_worktrees(private_repo)
+            if changed or linked:
+                reasons = []
+                if changed:
+                    reasons.append(f"refs changed since the inventory: {changed}")
+                if linked:
+                    reasons.append(f"linked worktree registration(s) {linked}")
+                raise Refusal(
+                    f"submodule {entry['submodule']} changed while it was "
+                    f"being converted ({'; '.join(reasons)}); no private "
+                    f"store was deleted, and {private_repo} still holds "
+                    "that work for inspection"
+                )
         # A nested private repository lives inside its parent's, so only
         # the outermost deletions reclaim (and count) bytes.
         outermost = [
@@ -134781,10 +135210,21 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "--apply first pins the slot's own checkout and every shared submodule "
             "whose location pin is missing, stale or bare, which repairs a slot "
             "whose status has gone phantom after a primary submodule update "
-            "(#3384 shared-submodule-worktree-pin); it then transfers every private "
-            "tip into the shared repository, prepares it (logged, config only), "
-            "re-adds the slot checkout at the same HEAD, and only then deletes the "
-            "private store. A checkout Git can't open at all -- a gitfile that "
+            "(#3384 shared-submodule-worktree-pin); it then transfers HEAD and "
+            "every ref under refs/ that the private clone holds -- annotated "
+            "tags, remote-tracking, stash and custom refs included -- under "
+            "refs/wrkslots/share-migration/ in the shared repository, reads each "
+            "counted name and object back from those refs and shows nothing "
+            "below them is missing, prepares the primary (logged, config only), "
+            "re-adds the slot checkout at the same HEAD, and recounts every "
+            "private store immediately before deleting any of them. A ref the "
+            "fetch can't carry refuses by name with the store untouched, a "
+            "private repository with linked worktree registrations, or a store "
+            "inside a checkout conversion deletes, blocks by name, stale keepers "
+            "a reshaped ref would collide with move aside "
+            "to a residue name, and other migration refs an earlier refused run "
+            "left behind stand beside the new ones. "
+            "A checkout Git can't open at all -- a gitfile that "
             "doesn't parse, one naming a module repository that's gone, a "
             "symlinked or empty .git -- blocks by name instead of reading as "
             "healthy (#3386 dead-private-module), and nothing deletes its "

@@ -268,6 +268,636 @@ def test_share_submodules_apply_converts_and_reclaims(tmp_path: Path) -> None:
     assert json.loads(again.stdout)["total_reclaimable_bytes"] == 0
 
 
+# --- The counted, transferred and read-back sets (#3446) ---
+#
+# The inventory counted HEAD and every ref's object, tag objects
+# included. The conversion then fetched only heads, tags and HEAD, and
+# it judged both questions with ``rev-list --all``, which lists commits
+# alone. An annotated tag therefore read as unreachable even when the
+# primary held the same tag, and a private-only remote-tracking, stash
+# or custom ref was counted without ever being transferred. These cases
+# pin one set through all three doors: HEAD plus every ref under
+# ``refs/``, by name and object, fetched whole and read back from the
+# migration refs the conversion just wrote.
+
+_MIGRATION = "refs/wrkslots/share-migration/slot01/product-component"
+
+
+def _migration_refs(path: Path) -> dict[str, str]:
+    refs: dict[str, str] = {}
+    for line in git(
+        path, "for-each-ref", "--format=%(refname)%00%(objectname)", _MIGRATION
+    ).stdout.split("\n"):
+        name, _nul, oid = line.partition("\0")
+        if not name:
+            continue
+        refs[name] = oid
+    return refs
+
+
+def _component_entry(project: Path) -> dict[str, object]:
+    planned = command(project, "share-submodules", "slot01", "--format", "json")
+    assert planned.returncode == 0, planned.stderr
+    return cast(
+        dict[str, object],
+        next(
+            entry
+            for entry in json.loads(planned.stdout)["submodules"]
+            if entry["submodule"] == "product/component"
+        ),
+    )
+
+
+def _sibling_commit(path: Path, base: str, message: str) -> str:
+    """A commit no other tip reaches, made without moving HEAD or the index."""
+
+    return git(
+        path, "commit-tree", f"{base}^{{tree}}", "-p", base, "-m", message
+    ).stdout.strip()
+
+
+def _configure_test_identity(path: Path) -> None:
+    git(path, "config", "user.name", "Wrkslots Test")
+    git(path, "config", "user.email", "wrkslots@example.invalid")
+
+
+def test_share_submodules_annotated_tag_primary_already_holds_converts(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    git(slot_component, "tag", "-a", "-m", "release", "shared-release")
+    tag_object = git(slot_component, "rev-parse", "refs/tags/shared-release").stdout.strip()
+    assert git(slot_component, "cat-file", "-t", tag_object).stdout.strip() == "tag"
+    # The primary holds the same tag under its own name, which is the
+    # shape that refused: every private clone of a repository with
+    # annotated tags carries tags its primary already has. The old
+    # conversion's own fetch stands beside it too, since a refused
+    # apply leaves its migration refs behind and the fixed run has to
+    # convert over that residue rather than demand an empty namespace.
+    git(
+        repository / "component", "fetch", "--no-tags", str(private_repo),
+        "refs/tags/shared-release:refs/tags/shared-release",
+        f"+refs/heads/*:{_MIGRATION}/heads/*",
+        f"+refs/tags/*:{_MIGRATION}/tags/*",
+        f"HEAD:{_MIGRATION}/head",
+    )
+    residue = _migration_refs(repository / "component")
+    assert residue[f"{_MIGRATION}/tags/shared-release"] == tag_object
+
+    entry = _component_entry(project)
+
+    assert tag_object not in cast(list[str], entry["unreachable_tips"]), (
+        "a tag object the primary already holds read as unreachable"
+    )
+    applied = command(project, "share-submodules", "slot01", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    migrated = _migration_refs(repository / "component")
+    assert migrated[f"{_MIGRATION}/refs/tags/shared-release"] == tag_object
+    assert all(migrated[name] == oid for name, oid in residue.items()), (
+        "the fixed conversion disturbed the refused run's refs"
+    )
+    assert git(repository / "component", "cat-file", "-t", tag_object).stdout.strip() == "tag"
+    assert not private_repo.exists()
+
+
+def test_share_submodules_private_only_annotated_tags_transfer(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    only_commit = _sibling_commit(slot_component, head, "only the tag reaches this")
+    git(slot_component, "tag", "-a", "-m", "private", "private-release", only_commit)
+    tag_object = git(slot_component, "rev-parse", "refs/tags/private-release").stdout.strip()
+    # An annotated tag needn't name a commit at all, and a readback
+    # that peels to commits can't see this one in either direction.
+    blob = subprocess.run(
+        ["git", "-C", str(slot_component), "hash-object", "-w", "--stdin"],
+        input="tagged blob\n", text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    git(slot_component, "tag", "-a", "-m", "blob", "private-blob", blob)
+    blob_tag = git(slot_component, "rev-parse", "refs/tags/private-blob").stdout.strip()
+
+    entry = _component_entry(project)
+
+    assert {tag_object, blob_tag} <= set(cast(list[str], entry["unreachable_tips"]))
+    applied = command(project, "share-submodules", "slot01", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    migrated = _migration_refs(repository / "component")
+    assert migrated[f"{_MIGRATION}/refs/tags/private-release"] == tag_object
+    assert migrated[f"{_MIGRATION}/refs/tags/private-blob"] == blob_tag
+    assert git(
+        repository / "component", "rev-parse", f"{tag_object}^{{commit}}"
+    ).stdout.strip() == only_commit
+    assert git(
+        repository / "component", "rev-parse", f"{blob_tag}^{{}}"
+    ).stdout.strip() == blob
+    assert git(slot_component, "rev-parse", "HEAD").stdout.strip() == head
+    assert not private_repo.exists()
+
+
+def test_share_submodules_private_remote_stash_and_custom_refs_transfer(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    base = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    # The ordinary case rides in the same conversion: a private
+    # detached HEAD, which is what the old refspecs did carry.
+    (slot_component / "private.txt").write_text("private\n", encoding="utf-8")
+    git(slot_component, "add", "private.txt")
+    git(slot_component, "commit", "-m", "slot private work")
+    private_head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    # Each ref outside heads and tags reaches a commit nothing else
+    # reaches, so a conversion that drops one can't be rescued by a
+    # neighbour's history. The stash is a real one, and the remote
+    # HEAD is symbolic, as a clone leaves it.
+    remote_only = _sibling_commit(slot_component, base, "remote tracking only")
+    git(slot_component, "update-ref", "refs/remotes/origin/private-only", remote_only)
+    git(
+        slot_component, "symbolic-ref",
+        "refs/remotes/origin/HEAD", "refs/remotes/origin/private-only",
+    )
+    custom_only = _sibling_commit(slot_component, base, "custom ref only")
+    git(slot_component, "update-ref", "refs/custom/deep/tip", custom_only)
+    blob = subprocess.run(
+        ["git", "-C", str(slot_component), "hash-object", "-w", "--stdin"],
+        input="custom blob\n", text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    git(slot_component, "update-ref", "refs/custom/blob", blob)
+    (slot_component / "component.txt").write_text("stashed\n", encoding="utf-8")
+    git(slot_component, "stash", "push", "-m", "slot stash")
+    stash = git(slot_component, "rev-parse", "refs/stash").stdout.strip()
+    assert git(slot_component, "status", "--porcelain").stdout == ""
+
+    entry = _component_entry(project)
+
+    assert {private_head, remote_only, custom_only, blob, stash} <= set(
+        cast(list[str], entry["unreachable_tips"])
+    )
+    applied = command(project, "share-submodules", "slot01", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    migrated = _migration_refs(repository / "component")
+    assert migrated[f"{_MIGRATION}/head"] == private_head
+    assert migrated[f"{_MIGRATION}/refs/remotes/origin/private-only"] == remote_only
+    assert migrated[f"{_MIGRATION}/refs/remotes/origin/HEAD"] == remote_only
+    assert migrated[f"{_MIGRATION}/refs/custom/deep/tip"] == custom_only
+    assert migrated[f"{_MIGRATION}/refs/custom/blob"] == blob
+    assert migrated[f"{_MIGRATION}/refs/stash"] == stash
+    assert git(slot_component, "rev-parse", "HEAD").stdout.strip() == private_head
+    assert not private_repo.exists()
+
+
+def test_share_submodules_ref_the_fetch_cannot_carry_refuses_by_name(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    secret = _sibling_commit(slot_component, head, "hidden from the fetch")
+    git(slot_component, "update-ref", "refs/custom/secret", secret)
+    # ``transfer.hideRefs`` makes the fetch succeed without carrying
+    # the ref, which is the one shape where only the readback stands
+    # between a counted tip and a deleted store.
+    git(slot_component, "config", "transfer.hideRefs", "refs/custom/secret")
+
+    applied = command(project, "share-submodules", "slot01", "--apply")
+
+    assert applied.returncode != 0
+    assert "refs/custom/secret" in applied.stderr, applied.stderr
+    assert secret in applied.stderr
+    assert private_repo.is_dir(), "a refused transfer deleted the private store"
+    git_dir, common = _git_dirs(slot_component)
+    assert git_dir == common == private_repo.resolve()
+    assert git(slot_component, "rev-parse", "HEAD").stdout.strip() == head
+    assert f"{_MIGRATION}/refs/custom/secret" not in _migration_refs(
+        repository / "component"
+    )
+
+
+def test_share_submodules_broken_object_closure_refuses_the_retry(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    blob = subprocess.run(
+        ["git", "-C", str(slot_component), "hash-object", "-w", "--stdin"],
+        input="unique\n", text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    tree = subprocess.run(
+        ["git", "-C", str(slot_component), "mktree"],
+        input=f"100644 blob {blob}\tu\n",
+        text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    only = git(
+        slot_component, "commit-tree", tree, "-p", head, "-m", "own tree"
+    ).stdout.strip()
+    git(slot_component, "update-ref", "refs/custom/only", only)
+    git(
+        slot_component, "update-ref", "refs/custom/hidden",
+        _sibling_commit(slot_component, head, "hidden"),
+    )
+    git(slot_component, "config", "transfer.hideRefs", "refs/custom/hidden")
+    assert command(project, "share-submodules", "slot01", "--apply").returncode != 0
+    # The refused run left refs/custom/only standing in the primary.
+    # Damage below that keeper is what a name-and-object readback
+    # can't see, since HEAD stays sound and worktree add has no
+    # reason to complain.
+    module = _primary_module(repository)
+    for oid in (tree, blob):
+        loose = module / "objects" / oid[:2] / oid[2:]
+        loose.chmod(0o644)
+        loose.unlink()
+    git(slot_component, "config", "--unset", "transfer.hideRefs")
+
+    applied = command(project, "share-submodules", "slot01", "--apply")
+
+    assert applied.returncode != 0
+    assert "object closure" in applied.stderr, applied.stderr
+    assert private_repo.is_dir(), "a broken closure deleted the only sound store"
+    assert git(slot_component, "rev-parse", "HEAD").stdout.strip() == head
+    assert git(slot_component, "cat-file", "-e", blob).returncode == 0
+
+
+def test_share_submodules_private_linked_worktree_blocks(tmp_path: Path) -> None:
+    project, _repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    only = _sibling_commit(slot_component, head, "linked head only")
+    linked = tmp_path / "linked-component"
+    git(slot_component, "worktree", "add", "--detach", str(linked), only)
+
+    entry = _component_entry(project)
+
+    assert entry["state"] == "blocked"
+    assert "linked worktree" in str(entry.get("detail")), entry
+    applied = command(project, "share-submodules", "slot01", "--apply")
+    assert applied.returncode != 0
+    assert private_repo.is_dir()
+    assert git(linked, "rev-parse", "HEAD").stdout.strip() == only
+
+
+def test_share_submodules_unicode_line_separator_refs(tmp_path: Path) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    interior = "refs/custom/a\u2028b"
+    trailing = "refs/custom/t\u2028"
+    # Git allows U+2028 in a ref name, while Python's splitlines
+    # treats it as a line boundary: the interior name used to refuse
+    # spuriously and the trailing one vanished from both readings.
+    git(
+        slot_component, "update-ref", interior,
+        _sibling_commit(slot_component, head, "interior"),
+    )
+    trailing_oid = _sibling_commit(slot_component, head, "trailing")
+    git(slot_component, "update-ref", trailing, trailing_oid)
+    git(slot_component, "config", "transfer.hideRefs", trailing)
+
+    hidden = command(project, "share-submodules", "slot01", "--apply")
+
+    assert hidden.returncode != 0, "a hidden trailing-U+2028 ref wasn't counted"
+    assert private_repo.is_dir()
+    git(slot_component, "config", "--unset", "transfer.hideRefs")
+    applied = command(project, "share-submodules", "slot01", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    migrated = _migration_refs(repository / "component")
+    assert migrated[f"{_MIGRATION}/{trailing}"] == trailing_oid
+    assert f"{_MIGRATION}/{interior}" in migrated
+    assert not private_repo.exists()
+
+
+def test_share_reachable_objects_ignores_object_names(tmp_path: Path) -> None:
+    repo = tmp_path / "crafted"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "-q", "-b", "main", str(repo)], check=True,
+        capture_output=True, text=True,
+    )
+    _configure_test_identity(repo)
+    fake = "a" * 40
+    (repo / f"x\u2028{fake}").write_text("x\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", "crafted path")
+
+    reachable = wrkslots._share_reachable_objects(wrkslots._GitVcs(), repo)
+
+    assert git(repo, "rev-parse", "HEAD").stdout.strip() in reachable
+    assert fake not in reachable, "an object name invented a reachable object"
+
+
+def test_share_submodules_ref_created_after_readback_keeps_the_store(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    # A post-checkout hook stands in for a process that starts after
+    # the live-use census: it writes a ref into the private store
+    # during worktree add, after the readback has already passed.
+    hook = _primary_module(repository) / "hooks" / "post-checkout"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(
+        f"#!/bin/sh\ngit --git-dir={private_repo} update-ref "
+        f"refs/custom/late {head}\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+    applied = command(project, "share-submodules", "slot01", "--apply")
+
+    assert applied.returncode != 0, applied.stdout + applied.stderr
+    assert "refs/custom/late" in applied.stderr, applied.stderr
+    assert private_repo.is_dir(), "a late ref was deleted with its store"
+
+
+def test_share_submodules_reshaped_refs_move_stale_keepers_aside(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    old_deep = _sibling_commit(slot_component, head, "old deep")
+    old_flat = _sibling_commit(slot_component, head, "old flat")
+    git(slot_component, "update-ref", "refs/custom/a/b", old_deep)
+    git(slot_component, "update-ref", "refs/other/x", old_flat)
+    git(
+        slot_component, "update-ref", "refs/custom/hidden",
+        _sibling_commit(slot_component, head, "hidden"),
+    )
+    git(slot_component, "config", "transfer.hideRefs", "refs/custom/hidden")
+    assert command(project, "share-submodules", "slot01", "--apply").returncode != 0
+    # Both D/F directions at once: a directory becomes a file and a
+    # file becomes a directory, against new-format keepers the
+    # refused run left standing.
+    git(slot_component, "config", "--unset", "transfer.hideRefs")
+    git(slot_component, "update-ref", "-d", "refs/custom/a/b")
+    new_flat = _sibling_commit(slot_component, head, "new flat")
+    git(slot_component, "update-ref", "refs/custom/a", new_flat)
+    git(slot_component, "update-ref", "-d", "refs/other/x")
+    new_deep = _sibling_commit(slot_component, head, "new deep")
+    git(slot_component, "update-ref", "refs/other/x/y", new_deep)
+
+    applied = command(project, "share-submodules", "slot01", "--apply")
+
+    assert applied.returncode == 0, applied.stderr
+    migrated = _migration_refs(repository / "component")
+    assert migrated[f"{_MIGRATION}/refs/custom/a"] == new_flat
+    assert migrated[f"{_MIGRATION}/refs/other/x/y"] == new_deep
+    # The stale keepers moved aside rather than going away, since a
+    # prune would have deleted the only refs keeping them reachable.
+    assert old_deep in migrated.values() and old_flat in migrated.values()
+    assert any("/residue-" in name for name in migrated), migrated
+    assert git(
+        repository / "component", "cat-file", "-e", old_deep
+    ).returncode == 0
+    assert not private_repo.exists()
+
+
+def test_share_submodules_nested_standalone_store_blocks(tmp_path: Path) -> None:
+    project, _repository, private_repo = _stock_private_slot(tmp_path)
+    leaf = checkout(project) / "component" / "leaf"
+    _configure_test_identity(leaf)
+    head = git(leaf, "rev-parse", "HEAD").stdout.strip()
+    only = _sibling_commit(leaf, head, "leaf private only")
+    git(leaf, "update-ref", "refs/custom/only", only)
+    leaf_repo = Path(
+        git(leaf, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        .stdout.strip()
+    )
+    # A hand-cloned submodule, with the sound .git directory the
+    # broken-checkout judge accepts. Conversion used to delete the
+    # component checkout first, which took this store with it before
+    # the leaf's own fetch ran, so the refusal arrived after the only
+    # copy of that commit was gone.
+    (leaf / ".git").unlink()
+    shutil.move(str(leaf_repo), str(leaf / ".git"))
+    subprocess.run(
+        ["git", "config", "--file", str(leaf / ".git" / "config"),
+         "--unset", "core.worktree"],
+        capture_output=True, text=True, check=False,
+    )
+    assert git(leaf, "status", "--porcelain").stdout == ""
+
+    planned = command(project, "share-submodules", "slot01", "--format", "json")
+
+    assert planned.returncode == 0, planned.stderr
+    entry = next(
+        e for e in json.loads(planned.stdout)["submodules"]
+        if e["submodule"] == "product/component/leaf"
+    )
+    assert entry["state"] == "blocked", entry
+    assert "inside" in str(entry.get("detail")), entry
+    applied = command(project, "share-submodules", "slot01", "--apply")
+    assert applied.returncode != 0
+    assert (leaf / ".git").is_dir(), "the standalone store was deleted unseen"
+    assert git(leaf, "rev-parse", "refs/custom/only").stdout.strip() == only
+    assert private_repo.is_dir()
+
+
+def test_share_submodules_symbolic_keeper_keeps_its_target(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    old = _sibling_commit(slot_component, head, "old deep")
+    git(slot_component, "update-ref", "refs/custom/a/b", old)
+    git(
+        slot_component, "update-ref", "refs/custom/hidden",
+        _sibling_commit(slot_component, head, "hidden"),
+    )
+    git(slot_component, "config", "transfer.hideRefs", "refs/custom/hidden")
+    assert command(project, "share-submodules", "slot01", "--apply").returncode != 0
+    # A hand-made symbolic keeper, pointing at a primary branch the
+    # migration namespace doesn't own.
+    git(repository / "component", "update-ref", "refs/heads/real-target", old)
+    git(
+        repository / "component", "symbolic-ref",
+        f"{_MIGRATION}/refs/custom/a/b", "refs/heads/real-target",
+    )
+    git(slot_component, "config", "--unset", "transfer.hideRefs")
+    git(slot_component, "update-ref", "-d", "refs/custom/a/b")
+    new = _sibling_commit(slot_component, head, "new flat")
+    git(slot_component, "update-ref", "refs/custom/a", new)
+
+    applied = command(project, "share-submodules", "slot01", "--apply")
+
+    assert applied.returncode == 0, applied.stderr
+    assert git(
+        repository / "component", "rev-parse", "refs/heads/real-target"
+    ).stdout.strip() == old, "the mover deleted a branch it doesn't own"
+    migrated = _migration_refs(repository / "component")
+    assert migrated[f"{_MIGRATION}/refs/custom/a"] == new
+    assert old in migrated.values()
+    assert not private_repo.exists()
+
+
+def test_share_submodules_store_in_an_earlier_sibling_blocks(
+    tmp_path: Path,
+) -> None:
+    project, repository, _remote = make_project(tmp_path)
+    remote, source = tmp_path / "aaa.git", tmp_path / "aaa-source"
+    for args in (
+        ["git", "init", "--bare", "--initial-branch=main", str(remote)],
+        ["git", "clone", str(remote), str(source)],
+    ):
+        subprocess.run(args, check=True, capture_output=True, text=True)
+    _configure_test_identity(source)
+    (source / "aaa.txt").write_text("aaa\n", encoding="utf-8")
+    git(source, "add", "aaa.txt")
+    git(source, "commit", "-m", "aaa base")
+    git(source, "push", "-u", "origin", "main")
+    git(
+        repository, "-c", "protocol.file.allow=always",
+        "submodule", "add", str(remote), "aaa",
+    )
+    git(repository, "commit", "-am", "add aaa")
+    git(repository, "push", "origin", "main")
+    add_recursive_submodules(tmp_path, project, repository)
+    git(repository, "submodule", "deinit", "--force", "--all")
+    made = create(project)
+    assert made.returncode == 0, made.stderr
+    git(
+        repository, "-c", "protocol.file.allow=always",
+        "submodule", "update", "--init", "--recursive",
+    )
+    product = checkout(project)
+    aaa, comp, leaf = product / "aaa", product / "component", product / "component/leaf"
+    _configure_test_identity(comp)
+    head = git(comp, "rev-parse", "HEAD").stdout.strip()
+    only = _sibling_commit(comp, head, "component private only")
+    git(comp, "update-ref", "refs/custom/only", only)
+    _dir, common = _git_dirs(comp)
+    _dir, leaf_repo = _git_dirs(leaf)
+    _dir, aaa_repo = _git_dirs(aaa)
+    relative = leaf_repo.relative_to(common)
+    # The whole component store, leaf included, hosted inside the
+    # sibling that converts first. Ancestor tracking can't see this,
+    # since neither checkout contains the other.
+    hosted = aaa / "hosted"
+    shutil.move(str(common), str(hosted))
+    for tree, store in ((comp, hosted), (leaf, hosted / relative)):
+        (tree / ".git").write_text(f"gitdir: {store}\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "config", "--file", str(store / "config"),
+             "core.worktree", str(tree)],
+            check=True, capture_output=True, text=True,
+        )
+    (aaa_repo / "info" / "exclude").write_text("hosted/\n", encoding="utf-8")
+    assert all(
+        git(tree, "status", "--porcelain").stdout == ""
+        for tree in (aaa, comp, leaf)
+    )
+
+    planned = command(project, "share-submodules", "slot01", "--format", "json")
+
+    assert planned.returncode == 0, planned.stderr
+    entry = next(
+        e for e in json.loads(planned.stdout)["submodules"]
+        if e["submodule"] == "product/component"
+    )
+    assert entry["state"] == "blocked", entry
+    assert "inside" in str(entry.get("detail")), entry
+    applied = command(project, "share-submodules", "slot01", "--apply")
+    assert applied.returncode != 0
+    assert hosted.is_dir(), "a sibling conversion deleted the hosted store"
+    assert git(comp, "rev-parse", "refs/custom/only").stdout.strip() == only
+
+
+def test_share_submodules_symbolic_destination_becomes_a_keeper(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    only = _sibling_commit(slot_component, head, "only custom")
+    git(slot_component, "update-ref", "refs/custom/a", only)
+    # The counted destination itself is symbolic, pointing at a
+    # branch that happens to hold the counted object today. The
+    # forced fetch doesn't rewrite it, so pairs and closure both
+    # passed while the keeper kept nothing.
+    git(
+        repository / "component", "fetch", "--no-tags", str(private_repo),
+        "refs/custom/a:refs/heads/real-target",
+    )
+    git(
+        repository / "component", "symbolic-ref",
+        f"{_MIGRATION}/refs/custom/a", "refs/heads/real-target",
+    )
+
+    applied = command(project, "share-submodules", "slot01", "--apply")
+
+    assert applied.returncode == 0, applied.stderr
+    assert not private_repo.exists()
+    assert git(
+        repository / "component", "symbolic-ref", "-q",
+        f"{_MIGRATION}/refs/custom/a", check=False,
+    ).returncode != 0, "the counted destination stayed symbolic"
+    git(repository / "component", "update-ref", "-d", "refs/heads/real-target")
+    git(repository / "component", "gc", "--prune=now", "-q")
+    assert _migration_refs(repository / "component")[
+        f"{_MIGRATION}/refs/custom/a"
+    ] == only
+    assert git(
+        repository / "component", "cat-file", "-e", only
+    ).returncode == 0
+
+
+def test_share_submodules_symbolic_destination_chain_converts(
+    tmp_path: Path,
+) -> None:
+    project, repository, private_repo = _stock_private_slot(tmp_path)
+    slot_component = checkout(project) / "component"
+    _configure_test_identity(slot_component)
+    head = git(slot_component, "rev-parse", "HEAD").stdout.strip()
+    only = _sibling_commit(slot_component, head, "chained tip")
+    git(slot_component, "update-ref", "refs/custom/b", only)
+    git(slot_component, "update-ref", "refs/custom/x", only)
+    # Both counted destinations are symbolic and one points at the
+    # other, so deleting the first link leaves the second dangling.
+    # A delete that still carries the dereferenced object can't lock
+    # it, and every rerun then refuses a keeper the command broke.
+    git(
+        repository / "component", "fetch", "--no-tags", str(private_repo),
+        "refs/custom/b:refs/heads/real-target",
+    )
+    git(
+        repository / "component", "symbolic-ref",
+        f"{_MIGRATION}/refs/custom/b", "refs/heads/real-target",
+    )
+    git(
+        repository / "component", "symbolic-ref",
+        f"{_MIGRATION}/refs/custom/x", f"{_MIGRATION}/refs/custom/b",
+    )
+
+    applied = command(project, "share-submodules", "slot01", "--apply")
+
+    assert applied.returncode == 0, applied.stderr
+    migrated = _migration_refs(repository / "component")
+    assert migrated[f"{_MIGRATION}/refs/custom/b"] == only
+    assert migrated[f"{_MIGRATION}/refs/custom/x"] == only
+    for name in ("b", "x"):
+        assert git(
+            repository / "component", "symbolic-ref", "-q",
+            f"{_MIGRATION}/refs/custom/{name}", check=False,
+        ).returncode != 0
+    assert not private_repo.exists()
+
+
 def test_doctor_reports_private_submodule(tmp_path: Path) -> None:
     project, _repository, _private = _stock_private_slot(tmp_path)
 

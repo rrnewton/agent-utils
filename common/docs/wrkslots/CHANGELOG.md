@@ -5,6 +5,47 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.4] - 2026-12-25
+
+### Fixed
+
+- `share-submodules` can convert a private clone that carries
+  annotated tags, because the whole command works from one set now
+  (#3446 wrkslots-share-transfer-sets). The inventory counted HEAD
+  and every ref's object, tag objects included, but it judged
+  reachability with `rev-list --all`, which lists commits alone. A
+  tag the primary already held under the same name therefore read as
+  unreachable, and the conversion's readback asked the same question
+  again and refused a transfer that had just written every migration
+  ref. The transfer refspecs were narrower than the count as well, so
+  a private-only remote-tracking ref, stash or custom ref would have
+  been counted without ever being carried. HEAD and every ref under
+  `refs/`, by name and object, now travel through the command:
+  reachability walks objects without their names, ref listings parse
+  on Git's line feeds so a Unicode line separator can't mangle a
+  name, and the fetch carries each ref whole under
+  `refs/wrkslots/share-migration/<slot>/<keep>/refs/`, where the keep
+  name flattens the submodule, with HEAD forced beside them. A stale
+  keeper a reshaped ref would collide with moves to a fresh
+  `residue-<n>/` name rather than going to a prune, in either
+  direction. The readback asks the migration refs for each counted
+  pair exactly, and one walk shows nothing below them is missing,
+  since an up-to-date keeper can still have a tree missing below it;
+  it doesn't read blob content, so it isn't an fsck.
+  A private repository with linked worktree registrations blocks by
+  name, because their HEADs aren't counted, and so does a store inside
+  any checkout conversion deletes: one in its own checkout would go at
+  that removal, and one in an ancestor or earlier sibling would go
+  before its own fetch. The keeper mover deletes with `--no-deref`,
+  and a symbolic ref at a counted destination moves aside too, since
+  a link to a branch nobody promised to keep isn't a keeper. Every store is recounted immediately before any deletion, so a
+  ref that appeared by then keeps the store that speaks for it, though
+  a later change isn't protected. Sound residue beyond the counted set
+  doesn't refuse the repair, although a moved HEAD overwrites `head`
+  and a broken keeper can still make Git refuse; reflogs, pseudo-refs and dangling objects stay
+  outside the set. The command is Python-primary, so no second
+  edition carries the fix, although every version copy moves together.
+
 ## [0.26.3] - 2026-12-23
 
 ### Fixed

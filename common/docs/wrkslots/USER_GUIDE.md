@@ -943,9 +943,39 @@ update — nested submodules and a common `core.worktree` naming a deleted path 
 are the authority there, so a copied or hand-moved checkout whose admin names another worktree is
 blocked by name rather than reported repaired, and one bad sibling doesn't keep the sound pins
 from standing. It then
-transfers every tip the private repository holds into the shared repository (under
-`refs/wrkslots/share-migration/`, read back), prepares the primary repository, re-adds the slot
-checkout at the same HEAD, and only then deletes the private store. A held slot, an unverifiable
+transfers HEAD and every ref under `refs/` that the private repository holds into the shared
+repository, under `refs/wrkslots/share-migration/<slot>/<keep>/` — the keep name flattens the
+submodule, so `product/component` lands as `product-component` — with each ref keeping its whole
+name below `refs/` and HEAD beside them as `head`. The inventory, the fetch, the readback and a
+recount before deletion all work from that one set, by name and object (#3446
+wrkslots-share-transfer-sets). Reachability walks objects without their names rather than commits,
+so an annotated tag the primary already holds isn't reported unreachable and a crafted path can't
+invent an object; ref listings parse on Git's line feeds, since a Unicode line separator is a valid
+character in a ref name. The fetch carries remote-tracking, stash and custom refs beside heads and
+tags, and a stale keeper that a reshaped ref would collide with moves aside to a fresh `residue-<n>/`
+name first, in either directory/file direction, rather than going to a prune, and a symbolic ref
+standing exactly at a counted destination moves the same way, since a link to a branch nobody
+promised to keep isn't a keeper; the readback also refuses a counted destination that's still
+symbolic. The readback then asks
+the migration refs themselves for each counted pair exactly, and one walk shows nothing below
+them is missing, because a keeper that's up to date can still have a tree and blob missing below
+it; the walk doesn't read blob content, so it isn't an fsck and a truncated blob can pass it. A
+ref the fetch can't carry — one `transfer.hideRefs` hides, say — refuses by name with the private
+store untouched. Sound migration refs beyond the counted set don't refuse the repair, because an
+earlier refused run leaves its own standing, although a HEAD that moved since does overwrite
+`head` and a broken or dangling keeper can still make Git refuse the fetch or the move, though
+no private store was deleted by then. A private repository holding linked worktree registrations
+blocks by name instead, since their HEADs and per-worktree refs aren't counted, and so does a store
+that lies inside any checkout conversion deletes, its own, an ancestor or a sibling:
+a store in its own checkout would go at that removal, one in an ancestor or earlier
+sibling would go before its own transfer, and a later sibling's removal would still take it
+before the recount; the operator retires the registrations or moves
+the store to the module layout first. Reflogs, pseudo-refs and dangling objects stay outside the set, so what
+conversion preserves is what HEAD and the refs name. It then prepares the primary repository, re-adds
+the slot checkout at the same HEAD, and recounts every private store immediately before deleting any
+of them: a ref, a HEAD or a linked worktree that appeared by the recount keeps every
+store for inspection, converted checkouts included, though nothing protects a change that lands
+after the recount itself. A held slot, an unverifiable
 top checkout and any live use of the slot (the same process census `remove` uses) refuse up front
 unless `--owner-consent` covers the live use; a blocked, dirty or on-branch submodule refuses the
 conversion, with the pins already written standing. It never writes the
