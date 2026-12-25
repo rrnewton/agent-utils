@@ -4993,10 +4993,8 @@ pub(super) async fn glossary_lookup_answer(
         }
     }
     if probe.is_none() {
-        let dynamic: Vec<_> = dynamic_glossary_entries(state)
-            .into_iter()
-            .filter(|row| row.channel.as_deref().is_none_or(|held| held == channel_id))
-            .collect();
+        let dynamic =
+            crate::glossary_dynamic::scoped_to_channel(dynamic_glossary_entries(state), channel_id);
         if let Some(row) = dyn_gloss::find_for_selection(&dynamic, &selected) {
             record.outcome = "learned_hit".to_owned();
             record.term = Some(row.term.clone());
@@ -5335,11 +5333,10 @@ pub(super) fn discuss_warmup(state: &AppState, channel_id: &str, window: &str) -
     let learned: Vec<crate::glossary::GlossaryEntry> = if include_learned {
         let reviewed = reviewed_glossary_entries(state, Some(channel_id));
         let window_lower = window.to_lowercase();
-        dynamic_glossary_entries(state)
+        crate::glossary_dynamic::scoped_to_channel(dynamic_glossary_entries(state), channel_id)
             .into_iter()
             .filter(|row| {
-                row.channel.as_deref() == Some(channel_id)
-                    && window_lower.contains(&row.term.to_lowercase())
+                window_lower.contains(&row.term.to_lowercase())
                     && !reviewed.iter().any(|held| {
                         crate::glossary_dynamic::normalize(&held.term) == row.norm
                             || held
@@ -5728,7 +5725,10 @@ pub async fn catchup(
         .provider
         .clone()
         .unwrap_or_else(|| "discord".to_owned());
-    let (raw, unknown_terms) = crate::catchup::split_unknown_terms(&raw);
+    let (raw, unknown_terms) = {
+        let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
+        (raw, parsed.terms)
+    };
     // `#1395` (Slack 017, cache-only per owner rule 414): a citation outside
     // the window that the cache still resolves stays a link, marked
     // out-of-scope; only ids that resolve to nothing are dropped. The
@@ -6213,7 +6213,10 @@ pub async fn catchup_update(
             other => ApiError::from(OpError::Summarizer(other)),
         })?;
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (raw, delta_terms) = crate::catchup::split_unknown_terms(&raw);
+    let (raw, delta_terms) = {
+        let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
+        (raw, parsed.terms)
+    };
     let sent: std::collections::HashSet<MessageId> =
         delta_messages.iter().map(|held| held.id.clone()).collect();
     let outside_ids: Vec<String> = crate::catchup::cited_ids_in(&raw)
@@ -6548,7 +6551,10 @@ pub async fn catchup_new_summary(
             other => ApiError::from(OpError::Summarizer(other)),
         })?;
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (raw, delta_terms) = crate::catchup::split_unknown_terms(&raw);
+    let (raw, delta_terms) = {
+        let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
+        (raw, parsed.terms)
+    };
     let sent: std::collections::HashSet<MessageId> =
         delta_messages.iter().map(|held| held.id.clone()).collect();
     let outside_ids: Vec<String> = crate::catchup::cited_ids_in(&raw)

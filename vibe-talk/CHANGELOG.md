@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.23.0 — 2026-12-25
+
+A daily summary now records what Discuss understood, with the day it came from beside the count. Each run appends one private record holding period rows held, bodies actually shown, the raw unknown-term count where the model reported one, and grounded, dangling-by-reason, capped, ineligible and recurring views; a missing unknown heading is no data rather than a perfect day, and a channel with nothing held from its period files quiet_unproven, since cache coverage can't prove silence yet (#3458). One-click coverage stays unmeasured because the Discuss panel draws no glossary links yet. The summary itself doesn't change: the job still marks nothing read. (#3447 daily-understanding-metric)
+
 ## 0.22.9 — 2026-12-25
 
 The reader bar belongs to the view you're looking at. An open document's Last mention and Discussion jumps used to follow you into Channel and Voice, because Documents hid them only on its own list; the control pane draws them now, on every switch, so they stand only with the document they act on. Their visible words say as much as their accessible ones did, a jump with nowhere to go looks that way before you press it, and the press explains itself in the panel that stays — a missing discussion offers the last mention instead of leaving you at a dead end. Pace doesn't need to be big like Read, so it takes the tile's narrow column on a phone and a compact button on a desk, which is what makes room for the jumps' longer word and for Stop. The hamburger keeps Expand all, Collapse all and Fold read together, too: Summaries no longer splits them, and toolbar promotion restores the menu's order whenever it moves anything, where a demoted item used to land after the empty line. (#3448 reader-bar-view-buttons)
