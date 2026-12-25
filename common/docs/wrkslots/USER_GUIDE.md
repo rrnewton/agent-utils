@@ -5993,8 +5993,10 @@ marker. For now, inside an admitted gate run (its `runs/<id>.json` exists; a lea
 `GATE_ADMISSION_RUN_ID` does not count) the marker and the flag stay off, and a marker inherited
 from the shell that started the gate is removed, so the production sudo sites a gate's host steps
 reach still run until the owner chooses how gates handle root tests. Slice 2 narrowed that in one
-place: the validation-exclusion fixture proves namespace root from a strictly parsed
-`/proc/self/uid_map` with no row mapping host uid 0, its sudo branch needs the opt-in and
+place: the validation-exclusion fixture proves namespace root from strictly parsed
+`/proc/self/uid_map` and `/proc/self/gid_map` with no row mapping host uid 0 or host gid 0
+(a proof of this process's own view of its maps, exact for the shards' one-level namespace
+and not for a deeper one), its sudo branch needs the opt-in and
 otherwise skips by name outside a gate and fails inside an admitted one, and the namespace
 shards exec `unshare` directly instead of falling back to an ordinary user.
 

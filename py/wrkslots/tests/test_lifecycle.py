@@ -758,10 +758,12 @@ def test_validation_exclusion_fixture_decides_before_it_creates_anything(
 
     The root command is patched to fail this case if it's reached, and the
     tokened root mustn't exist afterwards, so a skip here can't be a case
-    that already ran sudo or left a directory behind. Both shapes go through
+    that already ran sudo or left a directory behind. Every shape goes through
     the real decision: an ordinary identity user without the opt-in skips by
-    this case's own name, and a namespace mapping host uid 0 refuses even
-    though euid is 0 inside, which is the shape the old euid test accepted.
+    this case's own name, a namespace mapping host uid 0 refuses even though
+    euid is 0 inside (the shape the old euid test accepted), and a namespace
+    whose user ids are fine but whose group maps host gid 0, or whose egid
+    isn't 0, refuses before it creates a root it would then fail to describe.
     """
 
     project = tmp_path / "project"
@@ -774,24 +776,39 @@ def test_validation_exclusion_fixture_decides_before_it_creates_anything(
 
     monkeypatch.setattr(wrkslots, "_root_validation_exclusion_command", reached)
     uid_map = tmp_path / "uid_map"
+    gid_map = tmp_path / "gid_map"
     decide = sudo_guard.validation_exclusion_mapped_root
-    shapes: list[tuple[str, int]] = []
+    shapes: list[tuple[str, int, str, int]] = []
 
     def in_shape(case: str) -> bool:
-        text, euid = shapes[0]
-        uid_map.write_text(text, encoding="ascii")
-        return decide(case, uid_map_path=uid_map, euid=euid, environ={})
+        uid_text, euid, gid_text, egid = shapes[0]
+        uid_map.write_text(uid_text, encoding="ascii")
+        gid_map.write_text(gid_text, encoding="ascii")
+        return decide(
+            case, uid_map_path=uid_map, gid_map_path=gid_map, euid=euid, egid=egid, environ={}
+        )
 
     monkeypatch.setattr(sudo_guard, "validation_exclusion_mapped_root", in_shape)
-    shapes[:] = [("0 0 4294967295\n", 1000)]
+    shapes[:] = [("0 0 4294967295\n", 1000, "0 0 4294967295\n", 1000)]
     with pytest.raises(pytest.skip.Exception) as skipped:
         install_validation_exclusion_fixture(project, monkeypatch, request)
     assert request.node.nodeid in str(skipped.value), skipped.value
     assert "WRKSLOTS_ALLOW_ROOT_TESTS=1" in str(skipped.value), skipped.value
     assert not root.exists()
 
-    shapes[:] = [("0 0 1\n", 0)]
+    shapes[:] = [("0 0 1\n", 0, "0 100 1\n", 0)]
     with pytest.raises(sudo_guard.UidMapRefusal, match="no row mapping host uid 0"):
+        install_validation_exclusion_fixture(project, monkeypatch, request)
+    assert not root.exists()
+
+    # The user ids are a proven namespace root; the group is what fails.
+    shapes[:] = [("0 212630 1\n", 0, "0 0 1\n", 0)]
+    with pytest.raises(sudo_guard.UidMapRefusal, match="no row mapping host gid 0"):
+        install_validation_exclusion_fixture(project, monkeypatch, request)
+    assert not root.exists()
+
+    shapes[:] = [("0 212630 1\n", 0, "0 100 1\n", 1000)]
+    with pytest.raises(sudo_guard.UidMapRefusal, match="egid 1000 isn't"):
         install_validation_exclusion_fixture(project, monkeypatch, request)
     assert not root.exists()
 

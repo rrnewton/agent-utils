@@ -7,8 +7,8 @@
   inside a gate (INTERIM), sets the kernel backstop only where asked, and a
   session in which a test reached a sudo site FAILS.
 * Slice 2: the validation-exclusion fixture's branch comes from a proven
-  uid_map, the sudo branch needs the exact opt-in, and a case without it
-  skips by name outside a gate and fails inside an admitted one.
+  uid_map and gid_map, the sudo branch needs the exact opt-in, and a case
+  without it skips by name outside a gate and fails inside an admitted one.
 * Contract: every sudo literal in py/wrkslots and rs/wrkslotsd (outside test
   code) sits in a listed site, and every listed exec site asks the policy, so
   a new sudo site cannot appear unrouted.
@@ -411,16 +411,36 @@ def test_a_session_in_which_a_test_reached_a_sudo_site_fails(tmp_path: Path) -> 
 # ---- slice 2: a proven mapping picks the fixture's branch ---------------------------------
 
 _IDENTITY_MAP = "0 0 4294967295\n"
+#: ``unshare --map-root-user``'s group row as the shards see it: inside gid 0 is the
+#: caller's own group, never host gid 0.
+_NAMESPACE_GID_MAP = "0 100 1\n"
 _CASE = "wrkslots/tests/test_lifecycle.py::test_example[shape]"
 
 
 def _mapped_root(
-    tmp_path: Path, text: str, euid: int, environ: dict[str, str] | None = None
+    tmp_path: Path,
+    text: str,
+    euid: int,
+    environ: dict[str, str] | None = None,
+    *,
+    gid_text: str | None = None,
+    egid: int | None = None,
 ) -> bool:
+    """The decision over written maps. The group defaults to a shard's, or identity for a user."""
+
     uid_map = tmp_path / "uid_map"
     uid_map.write_text(text, encoding="ascii")
+    gid_map = tmp_path / "gid_map"
+    if gid_text is None:
+        gid_text = _NAMESPACE_GID_MAP if euid == 0 else _IDENTITY_MAP
+    gid_map.write_text(gid_text, encoding="ascii")
     return sudo_guard.validation_exclusion_mapped_root(
-        _CASE, uid_map_path=uid_map, euid=euid, environ={} if environ is None else environ
+        _CASE,
+        uid_map_path=uid_map,
+        gid_map_path=gid_map,
+        euid=euid,
+        egid=max(euid, 0) if egid is None else egid,
+        environ={} if environ is None else environ,
     )
 
 
@@ -430,7 +450,7 @@ def _mapped_root(
         "0 212630 1\n",  # unshare --map-root-user, as the namespace shards run it
         "0 1000 1\n1 100000 65536\n",
         "1 100000 10\n0 1000 1\n",  # row order isn't the proof; the rows are
-        "0 1 4294967295\n",  # everything except host root, right to the edge
+        "0 1 4294967294\n",  # everything except host root, right to the last real id
     ),
 )
 def test_namespace_root_is_proved_by_the_mapping(tmp_path: Path, text: str) -> None:
@@ -522,6 +542,9 @@ def test_a_mapping_that_proves_neither_branch_refuses(
         "0 1000 0\n",
         "4294967295 1000 2\n",
         "0 4294967295 2\n",
+        "0 4294967295 1\n",  # (uid_t)-1 isn't an id, so no row may reach it
+        "0 1 4294967295\n",  # ...which is where host 1 plus this length ends
+        "4294967295 1000 1\n",
         "0 1000 10\n5 2000 1\n",  # overlap inside
         "0 1000 10\n10 1005 1\n",  # overlap on the host side
         "0 1000 1\n0 1000 1\n",
@@ -551,6 +574,106 @@ def test_an_unreadable_or_non_ascii_uid_map_refuses(tmp_path: Path) -> None:
     assert sudo_guard.parse_uid_map(uid_map) == ((0, 212630, 1),)
     uid_map.write_text("", encoding="ascii")
     assert sudo_guard.parse_uid_map(uid_map) == ()
+
+
+@pytest.mark.parametrize(
+    ("gid_text", "egid"),
+    (
+        pytest.param("0 100 1\n", 0, id="shard-shape"),
+        pytest.param("0 100 1\n1 100000 65536\n", 0, id="rootless-container"),
+        pytest.param("1 100000 10\n0 100 1\n", 0, id="row-order-isnt-the-proof"),
+        pytest.param("0 1 4294967294\n", 0, id="everything-but-host-gid-0"),
+    ),
+)
+def test_a_group_map_without_host_gid_0_leaves_namespace_root_proved(
+    tmp_path: Path, gid_text: str, egid: int
+) -> None:
+    for environ in ({}, {privexec.ALLOW_ENV: "1"}):
+        assert _mapped_root(tmp_path, "0 212630 1\n", 0, environ, gid_text=gid_text, egid=egid)
+
+
+@pytest.mark.parametrize(
+    ("gid_text", "egid", "reason"),
+    (
+        pytest.param("0 0 1\n", 0, "a row maps host gid 0", id="root-created-group"),
+        pytest.param(
+            "0 100 1\n1 0 1\n", 0, "a row maps host gid 0", id="host-gid-0-at-another-inside-gid"
+        ),
+        pytest.param("0 0 65536\n", 0, "a row maps host gid 0", id="host-gid-0-range"),
+        pytest.param(_IDENTITY_MAP, 0, "a row maps host gid 0", id="identity-group-map"),
+        pytest.param("", 0, "no row covers inside gid 0", id="no-group-row"),
+        pytest.param("5 100 1\n", 0, "no row covers inside gid 0", id="inside-gid-0-uncovered"),
+        pytest.param("0 100 1\n", 1000, "egid 1000 isn't", id="egid-is-not-0"),
+        pytest.param("0 100 1\n", 65534, "egid 65534 isn't", id="unmapped-overflow-egid"),
+    ),
+)
+def test_namespace_root_needs_its_group_proved_too(
+    tmp_path: Path, gid_text: str, egid: int, reason: str
+) -> None:
+    """The user id is a proven namespace root in every case here; the group isn't.
+
+    A namespace that maps host gid 0 hands its root that group, whatever the
+    uid map says, and the fixture's root commands run under that egid. The
+    opt-in rescues none of them, and the refusal comes before anything is
+    created, since the decision is the fixture's first act.
+    """
+
+    for environ in ({}, {privexec.ALLOW_ENV: "1"}):
+        with pytest.raises(sudo_guard.UidMapRefusal) as refused:
+            _mapped_root(tmp_path, "0 212630 1\n", 0, environ, gid_text=gid_text, egid=egid)
+        message = str(refused.value)
+        assert _CASE in message and "nothing ran" in message, message
+        assert reason in message, message
+        assert "no row mapping host gid 0" in message, message
+
+
+def test_the_sudo_branch_asks_nothing_of_the_group_map_but_a_parse(tmp_path: Path) -> None:
+    """An ordinary identity user has host gid 0 in its map by definition."""
+
+    opted_in = {privexec.ALLOW_ENV: "1"}
+    assert _mapped_root(tmp_path, _IDENTITY_MAP, 1000, opted_in, gid_text=_IDENTITY_MAP) is False
+    with pytest.raises(pytest.skip.Exception):
+        _mapped_root(tmp_path, _IDENTITY_MAP, 1000, gid_text=_IDENTITY_MAP)
+    for unparsable in ("0 0\n", "0 0 1\n0 0 1\n", "0 0 4294967295\n\n"):
+        for environ in ({}, opted_in):
+            with pytest.raises(sudo_guard.UidMapRefusal, match="gid_map"):
+                _mapped_root(tmp_path, _IDENTITY_MAP, 1000, environ, gid_text=unparsable)
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "\n",
+        "0 100\n",
+        "0 100 1 2\n",
+        "-0 100 1\n",
+        "0x0 100 1\n",
+        "0 100 0\n",
+        "0 1 4294967295\n",
+        "0 100 10\n5 200 1\n",  # overlap inside
+        "0 100 1\nroot 0 1\n",
+    ),
+)
+def test_a_gid_map_that_wont_parse_refuses_in_every_environment(tmp_path: Path, text: str) -> None:
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "run-1.json").write_text("{}", encoding="utf-8")
+    gate = {sudo_guard.GATE_RUN_ENV: "run-1", sudo_guard.GATE_DIR_ENV: str(tmp_path)}
+    for environ in ({}, {privexec.ALLOW_ENV: "1"}, gate):
+        with pytest.raises(sudo_guard.UidMapRefusal, match="gid_map"):
+            _mapped_root(tmp_path, "0 212630 1\n", 0, environ, gid_text=text)
+
+
+def test_the_group_map_parses_the_shapes_the_kernel_writes(tmp_path: Path) -> None:
+    gid_map = tmp_path / "gid_map"
+    gid_map.write_text("         0        100          1\n", encoding="ascii")
+    assert sudo_guard.parse_gid_map(gid_map) == ((0, 100, 1),)
+    gid_map.write_text(_IDENTITY_MAP, encoding="ascii")
+    assert sudo_guard.parse_gid_map(gid_map) == ((0, 0, 4294967295),)
+    with pytest.raises(sudo_guard.UidMapRefusal, match="cannot read the user-namespace gid_map"):
+        sudo_guard.parse_gid_map(tmp_path / "absent")
+    # The identity row is the longest there is: the last real id is 4294967294.
+    gid_map.write_text("4294967294 1000 1\n", encoding="ascii")
+    assert sudo_guard.parse_gid_map(gid_map) == ((4294967294, 1000, 1),)
 
 
 # ---- contract: every sudo site is listed and routed ----------------------------------------
