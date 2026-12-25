@@ -3278,6 +3278,67 @@ pub(crate) fn search_reached(oldest: Option<i64>, resume: Option<i64>, asked_ms:
         || resume.is_some_and(|at| at <= asked_ms)
 }
 
+/// One reply-search page as the paging loop reads it.
+struct ReplyPage {
+    hits: Vec<Message>,
+    resume_below_ms: Option<i64>,
+}
+
+/// Page a reply search back to its question, charging `spend` for every
+/// page asked for and for the loop's elapsed time on every exit. A failed
+/// page still spent a search, and an error on the second page doesn't
+/// lose the first page's time either, because the receipt publishes these
+/// counters as what calibration spent. The search itself stays a callback
+/// so a fixture can fail a later page, which the cache search can't be
+/// made to do on cue.
+async fn search_reply_pages<F, Fut>(
+    budget: Budget,
+    asked_ms: i64,
+    spend: &mut Spend,
+    mut search: F,
+) -> Result<(Vec<Message>, bool), String>
+where
+    F: FnMut(Option<i64>) -> Fut,
+    Fut: std::future::Future<Output = Result<ReplyPage, String>>,
+{
+    let mut hits = Vec::new();
+    let mut below_ms = None;
+    let mut reached = false;
+    let started = std::time::Instant::now();
+    let charge = |spend: &mut Spend| {
+        spend.retrieval_ms = spend
+            .retrieval_ms
+            .saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    };
+    // Retrieval caps belong to this term, as in `resolve`: an earlier
+    // term's slow search isn't this one's debt. Only the caller's model
+    // calls answer to the shared spend.
+    let pages = 5.min(budget.retrieval_searches);
+    for _ in 0..pages {
+        if u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX) >= budget.retrieval_ms {
+            break;
+        }
+        spend.retrieval_searches = spend.retrieval_searches.saturating_add(1);
+        let answer = match search(below_ms).await {
+            Ok(answer) => answer,
+            Err(why) => {
+                charge(spend);
+                return Err(why);
+            }
+        };
+        let oldest = answer.hits.iter().filter_map(|m| m.created_ms()).min();
+        let resume = answer.resume_below_ms;
+        hits.extend(answer.hits);
+        if search_reached(oldest, resume, asked_ms) {
+            reached = true;
+            break;
+        }
+        below_ms = resume;
+    }
+    charge(spend);
+    Ok((hits, reached))
+}
+
 /// One definition extracted from a coding agent's reply, with its source link.
 pub struct ExtractedDefinition {
     /// The one-sentence definition, already filed in the learned glossary.
@@ -3318,44 +3379,29 @@ pub async fn extract_reply(
     let channel = ops::allowed_channel(state, channel_id)
         .await
         .map_err(|error| error.to_string())?;
-    let mut hits = Vec::new();
-    let mut below_ms = None;
-    let mut reached = false;
-    let started = std::time::Instant::now();
-    // Retrieval caps belong to this term, as in `resolve`: an earlier
-    // term's slow search isn't this one's debt. Only the model calls
-    // further down answer to the shared spend.
-    let pages = 5.min(budget.retrieval_searches);
-    for _ in 0..pages {
-        if u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX) >= budget.retrieval_ms {
-            break;
+    let (hits, reached) = search_reply_pages(budget, asked_ms, spend, |below_ms| {
+        let channel = channel.clone();
+        async move {
+            crate::server_search::search(
+                state,
+                caller,
+                vec![channel],
+                &crate::server_search::Ask {
+                    q: term.to_owned(),
+                    tz: None,
+                    below_ms,
+                    limit: Some(50),
+                },
+            )
+            .await
+            .map(|answer| ReplyPage {
+                hits: answer.hits,
+                resume_below_ms: answer.resume_below_ms,
+            })
+            .map_err(|error| format!("searching for the agent reply failed: {error}"))
         }
-        let answer = crate::server_search::search(
-            state,
-            caller,
-            vec![channel.clone()],
-            &crate::server_search::Ask {
-                q: term.to_owned(),
-                tz: None,
-                below_ms,
-                limit: Some(50),
-            },
-        )
-        .await
-        .map_err(|error| format!("searching for the agent reply failed: {error}"))?;
-        spend.retrieval_searches += 1;
-        let oldest = answer.hits.iter().filter_map(|m| m.created_ms()).min();
-        let resume = answer.resume_below_ms;
-        hits.extend(answer.hits);
-        if search_reached(oldest, resume, asked_ms) {
-            reached = true;
-            break;
-        }
-        below_ms = resume;
-    }
-    spend.retrieval_ms = spend
-        .retrieval_ms
-        .saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    })
+    .await?;
     if !reached {
         return Err("reply search didn't reach the question within its page bound".to_owned());
     }
@@ -3551,6 +3597,59 @@ mod tests {
             .into_iter()
             .map(|d| (normalize(&d.term), d))
             .collect()
+    }
+
+    /// A search that errors still spent a search and its time. The
+    /// counters used to land only after a page answered, so an errored
+    /// first page filed zero of both and an error on the second lost the
+    /// first page's time too, just as Daily started publishing them as
+    /// what calibration spent. The sleeps only set a floor the elapsed
+    /// time can't fall under, so a hot machine can't flake this.
+    #[tokio::test]
+    async fn a_failed_reply_search_page_counts_its_search_and_its_time() {
+        let mut spend = Spend::default();
+        let answer = search_reply_pages(Budget::reply(), 1_000, &mut spend, |_| async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            Err("searching for the agent reply failed: cache gone".to_owned())
+        })
+        .await;
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(spend.retrieval_searches, 1);
+        assert!(spend.retrieval_ms >= 1, "{spend:?}");
+
+        // The second page errors after the first one answered without
+        // reaching the question. Both pages count, and the elapsed time
+        // covers the whole loop rather than the pages that succeeded.
+        let mut spend = Spend::default();
+        let mut calls = 0;
+        let answer = search_reply_pages(Budget::reply(), 1_000, &mut spend, |below_ms| {
+            calls += 1;
+            let call = calls;
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                if call == 1 {
+                    assert_eq!(below_ms, None);
+                    Ok(ReplyPage {
+                        hits: Vec::new(),
+                        resume_below_ms: Some(2_000),
+                    })
+                } else {
+                    assert_eq!(
+                        below_ms,
+                        Some(2_000),
+                        "paging resumes where page one left it"
+                    );
+                    Err("searching for the agent reply failed: cache gone".to_owned())
+                }
+            }
+        })
+        .await;
+        assert!(answer.is_err(), "{answer:?}");
+        assert_eq!(spend.retrieval_searches, 2);
+        assert!(
+            spend.retrieval_ms >= 2,
+            "both pages' time stands: {spend:?}"
+        );
     }
 
     #[test]

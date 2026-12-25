@@ -433,6 +433,33 @@ fn put_glossary(
     }
 }
 
+/// File the glossary fields calibration is holding, with learning's
+/// receipt so far where learning handed one over. That receipt has to
+/// land in the question intent's own save, because the post follows it
+/// and a crash there can't leave a standing question under no learning.
+fn persist_glossary(
+    daily: &mut DailyState,
+    channel_id: &str,
+    path: &Path,
+    glossary: &crate::glossary_calibration::ChannelGlossary,
+    learning: Option<&crate::glossary_calibration::LearningReceipt>,
+) -> Result<(), String> {
+    put_glossary(daily, channel_id, glossary);
+    if let (Some(held), Some(learning)) = (daily.channels.get_mut(channel_id), learning) {
+        held.calibration.learning = Some(learning.clone());
+    }
+    save_state(path, daily)
+}
+
+/// Save one calibration step's receipt before the work that follows it.
+/// A failed save is logged rather than failing the day, as the summary's
+/// own receipt save already was; the attempt bound stands either way.
+fn file_receipt(path: &Path, daily: &DailyState, channel_id: &str, step: &str) {
+    if let Err(why) = save_state(path, daily) {
+        tracing::error!(channel = %channel_id, why = %why, step, "daily receipt save failed");
+    }
+}
+
 async fn run_channel(
     state: &AppState,
     channel: &ChannelInfo,
@@ -446,10 +473,11 @@ async fn run_channel(
     // coding agent already gave can warm up today's summary.
     let mut glossary = take_glossary(daily, channel.id.as_str());
     let pending_receipt = {
-        let mut persist = |held: &crate::glossary_calibration::ChannelGlossary| {
-            put_glossary(daily, channel.id.as_str(), held);
-            save_state(path, daily)
-        };
+        let mut persist =
+            |held: &crate::glossary_calibration::ChannelGlossary,
+             learning: Option<&crate::glossary_calibration::LearningReceipt>| {
+                persist_glossary(daily, channel.id.as_str(), path, held, learning)
+            };
         let describe = |error| api::glossary_resolve_error(error).summary();
         let mut host = crate::glossary_calibration::Host {
             persist: &mut persist,
@@ -469,6 +497,9 @@ async fn run_channel(
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         held.calibration.pending = pending_receipt;
     }
+    // Before the fetch and the model calls, so a crash there doesn't
+    // lose what reading the standing question spent or settled.
+    file_receipt(path, daily, channel.id.as_str(), "pending");
 
     let agent = state
         .catchup_summarizer
@@ -629,6 +660,7 @@ async fn run_channel(
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         held.calibration.warmup = Some(warmup.receipt());
     }
+    file_receipt(path, daily, channel.id.as_str(), "warmup");
     let warmup_fingerprint = warmup.fingerprint;
     let warmup_terms: Vec<String> = warmup.kept.iter().map(|term| term.term.clone()).collect();
     let warmup = warmup.text;
@@ -846,10 +878,11 @@ async fn run_channel(
     }
     let mut glossary = take_glossary(daily, channel.id.as_str());
     let learning = {
-        let mut persist = |held: &crate::glossary_calibration::ChannelGlossary| {
-            put_glossary(daily, channel.id.as_str(), held);
-            save_state(path, daily)
-        };
+        let mut persist =
+            |held: &crate::glossary_calibration::ChannelGlossary,
+             learning: Option<&crate::glossary_calibration::LearningReceipt>| {
+                persist_glossary(daily, channel.id.as_str(), path, held, learning)
+            };
         let describe = |error| api::glossary_resolve_error(error).summary();
         let mut host = crate::glossary_calibration::Host {
             persist: &mut persist,
@@ -862,6 +895,7 @@ async fn run_channel(
                 now_ms: until_ms
                     .saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX)),
                 messages: &messages,
+                unknowns_reported: parsed_unknowns.reported,
                 unknown_terms: &unknown_terms,
                 unknown_terms_cut_by_parser: parsed_unknowns
                     .listed
@@ -882,6 +916,10 @@ async fn run_channel(
     if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
         held.calibration.learning = Some(learning);
     }
+    // The question path already saved its receipt so far; asking off, a
+    // standing question and a day with nothing unresolved post nothing,
+    // so this is the save that covers them before the metric files.
+    file_receipt(path, daily, channel.id.as_str(), "learning");
     let newly_learned: Vec<String> = daily
         .channels
         .get(channel.id.as_str())

@@ -68,6 +68,10 @@ struct Backend {
     messages: Mutex<Vec<Message>>,
     posts: Mutex<Vec<String>>,
     next_ms: Mutex<i64>,
+    /// Daily state file a fixture wants read inside each post, so it can
+    /// prove what a crash around the post would find on disk.
+    watch_state: Mutex<Option<std::path::PathBuf>>,
+    states_at_post: Mutex<Vec<DailyState>>,
 }
 
 impl Backend {
@@ -134,12 +138,57 @@ impl ChatClient for Backend {
         content: &str,
         _reply: Option<&MessageId>,
     ) -> Result<Message, ChatError> {
+        if let Some(path) = self.watch_state.lock().expect("watch").clone() {
+            self.states_at_post
+                .lock()
+                .expect("states")
+                .push(load_state(&path).expect("state at post"));
+        }
         self.posts.lock().expect("posts").push(content.to_owned());
         let mut next = self.next_ms.lock().expect("next");
         *next += 1_000;
         let posted = message_at(*next, "bot", content);
         self.messages.lock().expect("messages").push(posted.clone());
         Ok(posted)
+    }
+}
+
+/// The fake model, reading Daily's state file inside every prompt call.
+/// A crash during a model call would find exactly that file, so a
+/// fixture can prove which receipts had already reached disk.
+struct RecordingModel {
+    fake: Arc<vibe_talk::summarize::fake::FakeSummarizer>,
+    path: std::path::PathBuf,
+    states: Mutex<Vec<DailyState>>,
+}
+
+#[async_trait::async_trait]
+impl vibe_talk::summarize::Summarizer for RecordingModel {
+    fn describe(&self) -> &'static str {
+        self.fake.describe()
+    }
+    fn backend(&self) -> &'static str {
+        self.fake.backend()
+    }
+    fn policy_input(&self) -> &str {
+        self.fake.policy_input()
+    }
+    async fn complete_prompt(
+        &self,
+        system: &str,
+        prompt: &str,
+    ) -> Result<String, vibe_talk::summarize::SummaryError> {
+        self.states
+            .lock()
+            .expect("states")
+            .push(load_state(&self.path).expect("state at model call"));
+        self.fake.complete_prompt(system, prompt).await
+    }
+    async fn summarize(
+        &self,
+        request: &vibe_talk::summarize::SummaryRequest<'_>,
+    ) -> Result<vibe_talk::summarize::Summary, vibe_talk::summarize::SummaryError> {
+        self.fake.summarize(request).await
     }
 }
 
@@ -384,6 +433,7 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
     assert!(learning.unattempted.is_empty(), "{learning:?}");
     assert_eq!(learning.question_terms, vec!["Moonbase".to_owned()]);
     assert!(learning.question_posted);
+    assert!(learning.unknowns_reported);
     assert_eq!(learning.outcomes.len(), 2);
 
     // The run recorded what Discuss understood, with the day it came from
@@ -496,6 +546,10 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
     assert_eq!(learning.term_budget_used, 0);
     assert_eq!(learning.spend.model_calls, 0);
     assert!(learning.outcomes.is_empty() && learning.unattempted.is_empty());
+    assert!(
+        learning.unknowns_reported,
+        "a reported None is data, where a malformed heading isn't"
+    );
     // Yesterday's definitions helped, and the series can say so: both terms
     // the day used were grounded before the model answered, and it reported
     // nothing unknown.
@@ -999,4 +1053,209 @@ async fn asking_off_still_posts_nothing_and_says_why() {
             reason: vibe_talk::glossary_calibration::UnattemptedReason::AskingDisabled,
         }]
     );
+}
+
+/// The receipts reach disk as the work happens, not at the end of the
+/// run (`#3461` cold review). The recording model and the posting
+/// backend each read the state file inside their own call, which is
+/// exactly what a crash at that moment would leave behind: pending and
+/// the warm-up stand before the summary model runs, and learning stands
+/// beside the question intent before the question posts.
+#[tokio::test]
+async fn a_crash_around_the_model_or_the_post_keeps_the_receipt_so_far() {
+    let base = base_ms();
+    let until = base + DAY;
+    let defining = message_at(
+        base - 3_600_000,
+        "agent",
+        "Zephyr is the in-memory cache for runners.",
+    );
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![
+        defining.clone(),
+        message_at(
+            base + 3_600_000,
+            "agent",
+            "Zephyr ran cleanly this morning, and Moonbase still owns the nightly cache \
+             sweep while search finds bookmarked passages by their words.",
+        ),
+    ]);
+    let (mut state, summarizer, dir) = cached_state(backend.clone(), &daily_config(true)).await;
+    fill(&state).await;
+    // A linked learned row already settles the standing term. It charges
+    // the cap without an extraction, and the receipt now names it.
+    vibe_talk::glossary_dynamic::append_row(
+        &vibe_talk::glossary_dynamic::glossary_path(dir.path()),
+        &vibe_talk::glossary_dynamic::DynamicEntry {
+            v: 1,
+            term: "zephyr".to_owned(),
+            norm: vibe_talk::glossary_dynamic::normalize("zephyr"),
+            definition: "the in-memory cache for runners".to_owned(),
+            source: Some(vibe_talk::glossary_dynamic::GlossarySource::Message {
+                channel: WRITE_CHANNEL.to_owned(),
+                message: defining.id.as_str().to_owned(),
+                href: format!("?m={}", defining.id),
+                label: "message".to_owned(),
+            }),
+            model: "test".to_owned(),
+            created: "2026-09-20T00:00:00Z".to_owned(),
+            deleted: false,
+            case_sensitive: false,
+            channel: Some(WRITE_CHANNEL.to_owned()),
+        },
+        vibe_talk::glossary_dynamic::DEFAULT_MAX_BYTES,
+    )
+    .expect("file the learned row");
+    let mut daily = DailyState {
+        v: 1,
+        channels: std::collections::BTreeMap::new(),
+    };
+    daily.channels.insert(
+        WRITE_CHANNEL.to_owned(),
+        ChannelState {
+            pending_question: Some(PendingQuestion {
+                question_id: Some("999000111".to_owned()),
+                asked_ms: base,
+                terms: vec!["zephyr".to_owned()],
+                key: format!("daily-glossary-0123456789abcdef-{base}"),
+                posted: true,
+                reply_to: None,
+            }),
+            asked_terms: vec!["zephyr".to_owned()],
+            ..ChannelState::default()
+        },
+    );
+    let path = dir.path().join("daily-summaries/state.json");
+    save_state(&path, &daily).expect("seed the standing question");
+    *backend.watch_state.lock().expect("watch") = Some(path.clone());
+    let model = Arc::new(RecordingModel {
+        fake: summarizer.clone(),
+        path: path.clone(),
+        states: Mutex::new(Vec::new()),
+    });
+    state.catchup_summarizer = Some(model.clone());
+    summarizer.answer_prompts_with(vec![
+        "## Product changes\n\nSearch finds a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nThe nightly sweep ran cleanly.\n\n\
+         ## Terms I didn't understand\n- Moonbase"
+            .to_owned(),
+        "{\"term\": null}".to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+
+    // Inside the summary model call, pending and the warm-up already stand
+    // on disk. The cap charge names the term the learned row settled.
+    let at_model = model.states.lock().expect("states");
+    let held = &at_model[0].channels[WRITE_CHANNEL];
+    assert_eq!(held.calibration.pending.term_budget_used, 1);
+    assert_eq!(held.calibration.pending.extractions, 0);
+    assert_eq!(held.calibration.pending.settled, vec!["zephyr".to_owned()]);
+    let warmup = held
+        .calibration
+        .warmup
+        .as_ref()
+        .expect("the warm-up reached disk before the model ran");
+    assert!(
+        warmup.kept.iter().any(|term| term.term == "zephyr"),
+        "{warmup:?}"
+    );
+    drop(at_model);
+
+    // Inside the post, the summarised day, the question intent and the
+    // learning that produced it stand together. This is the shape a crash
+    // between the post and the final save used to file as no learning.
+    let at_post = backend.states_at_post.lock().expect("states");
+    assert_eq!(at_post.len(), 1, "one question posted");
+    let held = &at_post[0].channels[WRITE_CHANNEL];
+    assert_eq!(held.outcome, "summarised");
+    let intent = held.pending_question.as_ref().expect("the intent stands");
+    assert_eq!(intent.terms, vec!["Moonbase".to_owned()]);
+    assert!(!intent.posted, "the intent rides ahead of its own post");
+    let learning = held
+        .calibration
+        .learning
+        .as_ref()
+        .expect("learning reached disk before the question posted");
+    assert!(learning.unknowns_reported);
+    assert_eq!(learning.term_budget_used, 1);
+    assert_eq!(learning.spend.model_calls, 1, "{learning:?}");
+    assert_eq!(learning.outcomes.len(), 1);
+    assert_eq!(learning.outcomes[0].term, "Moonbase");
+    assert_eq!(
+        learning.outcomes[0].outcome,
+        vibe_talk::understanding::TermOutcome::NotFound
+    );
+    assert_eq!(learning.question_terms, vec!["Moonbase".to_owned()]);
+    assert!(!learning.question_posted);
+    drop(at_post);
+
+    // The post's own save carries the provider's answer into the receipt.
+    let filed = load_state(&path).expect("state");
+    let held = &filed.channels[WRITE_CHANNEL];
+    assert!(held.pending_question.as_ref().is_some_and(|q| q.posted));
+    let learning = held.calibration.learning.as_ref().expect("learning ran");
+    assert!(learning.question_posted, "{learning:?}");
+    assert_eq!(held.calibration.pending.settled, vec!["zephyr".to_owned()]);
+}
+
+/// A malformed or missing unknown-terms heading is no data, and the
+/// receipt says so instead of filing the empty learning a reported None
+/// carries (`#3461` cold review).
+#[tokio::test]
+async fn malformed_and_missing_unknown_headings_read_as_not_reported() {
+    let base = base_ms();
+    let until = base + DAY;
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![message_at(
+        base + 3_600_000,
+        "agent",
+        "Search now finds bookmarked passages by their words.",
+    )]);
+    let (state, summarizer, dir) = cached_state(backend.clone(), &daily_config(false)).await;
+    fill(&state).await;
+    let path = dir.path().join("daily-summaries/state.json");
+    summarizer.answer_prompts_with(vec![
+        "## Product changes\n\nSearch finds a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nNothing blocked the feature.\n\n\
+         ## Terms I didn't understand\nMoonbase, probably, and maybe zephyr"
+            .to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    let filed = load_state(&path).expect("state");
+    let learning = filed.channels[WRITE_CHANNEL]
+        .calibration
+        .learning
+        .as_ref()
+        .expect("learning ran");
+    assert!(
+        !learning.unknowns_reported,
+        "a garbage section isn't a None"
+    );
+    assert!(learning.outcomes.is_empty());
+
+    backend.add(vec![message_at(
+        until + 3_600_000,
+        "agent",
+        "Bookmarks now follow a reader between their phone and their desk.",
+    )]);
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![
+        "## Product changes\n\nBookmarks follow a reader between devices.\n\n\
+         ## Ops and infrastructure\n\nNothing blocked the feature."
+            .to_owned(),
+    ]);
+    let report = run_pass(&state, until + DAY).await.expect("next day");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    let filed = load_state(&path).expect("state");
+    let learning = filed.channels[WRITE_CHANNEL]
+        .calibration
+        .learning
+        .as_ref()
+        .expect("learning ran");
+    assert!(!learning.unknowns_reported, "no heading is no data");
+    assert!(learning.outcomes.is_empty());
 }

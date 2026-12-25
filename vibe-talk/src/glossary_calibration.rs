@@ -86,13 +86,25 @@ pub struct ChannelGlossary {
 ///
 /// The question's intent has to reach disk before the post, and the disk
 /// in question is Daily's state file, so persisting is a callback rather
-/// than a path this module would have to understand. Describing a
-/// resolver failure is the HTTP layer's work for a similar reason: an
-/// unattended failure record should name the same categorised code a
-/// reader's press would see, without this module learning HTTP.
+/// than a path this module would have to understand. Learning hands the
+/// callback its receipt so far alongside the glossary fields, because a
+/// crash after the question posts mustn't leave a summarised day and a
+/// standing question under `learning: None`, a shape that means the run
+/// never reached learning. Describing a resolver failure is the HTTP
+/// layer's work for a similar reason: an unattended failure record should
+/// name the same categorised code a reader's press would see, without
+/// this module learning HTTP.
+///
+/// The host's save: the channel's glossary fields, with learning's
+/// receipt so far where learning is the step asking. The other steps pass
+/// `None` and leave whatever learning receipt already stands alone.
+pub type Persist<'a> =
+    &'a mut (dyn FnMut(&ChannelGlossary, Option<&LearningReceipt>) -> Result<(), String> + Send);
+
+/// The callbacks calibration runs under, as described above.
 pub struct Host<'a> {
     /// File the channel's glossary fields now.
-    pub persist: &'a mut (dyn FnMut(&ChannelGlossary) -> Result<(), String> + Send),
+    pub persist: Persist<'a>,
     /// The caller's categorised sentence for one resolver failure.
     pub describe_resolve_error: &'a (dyn Fn(ResolveError) -> String + Send + Sync),
 }
@@ -102,10 +114,17 @@ pub struct Host<'a> {
 pub struct SpendReceipt {
     /// Model calls made.
     pub model_calls: usize,
-    /// Searches run. Reply extraction counts its search pages here and
-    /// the lookup its all-channel searches, as the resolver counted them.
+    /// Searches counted here, which isn't every read retrieval made.
+    /// Reply extraction counts each search page it asked for, a failed
+    /// page included, and a lookup counts its all-channel searches.
+    /// Document searches, thread and recent-channel scans, and a
+    /// snapshot's source check per learned row don't count as searches.
     pub retrieval_searches: usize,
-    /// Milliseconds spent retrieving.
+    /// Milliseconds the counted retrieval took, failures included. A
+    /// lookup's span runs from its thread and recent-channel scans
+    /// through its all-channel searches, while its document search and
+    /// every snapshot source check stay outside it; reply extraction
+    /// charges its whole paging loop, an error exit included.
     pub retrieval_ms: u64,
 }
 
@@ -180,6 +199,11 @@ pub struct PendingReceipt {
     pub term_budget_used: usize,
     /// Reply extractions actually run.
     pub extractions: usize,
+    /// Standing terms a linked learned row already settled. Each one
+    /// charged the term cap above without an extraction, so naming them
+    /// is what keeps that charge from reading as work nobody can see.
+    #[serde(default)]
+    pub settled: Vec<String>,
     /// Terms a reply defined on this run.
     pub learned: Vec<String>,
     /// Resources the extractions spent.
@@ -202,6 +226,13 @@ pub struct TermOutcomeRecord {
 /// What learning from one summary's unknown terms did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LearningReceipt {
+    /// Whether the summary carried a well-formed unknown-terms section
+    /// at all. A missing or malformed heading reads `false` with no
+    /// terms, which is no data rather than the `true` a reported None
+    /// carries. A receipt a build before this field filed also reads
+    /// `false`, since it recorded nothing either way.
+    #[serde(default)]
+    pub unknowns_reported: bool,
     /// Terms sent to the resolver, which is what this step charged
     /// against the run's term cap.
     pub term_budget_used: usize,
@@ -233,6 +264,12 @@ pub struct LearningReceipt {
 /// leave a receipt that describes the run they actually had. `warmup`
 /// and `learning` stay absent where the run never reached them, rather
 /// than reading as steps that spent nothing.
+///
+/// The state file stays version 1, and only `calibration` itself
+/// defaults there. The nested receipt types carry no blanket field
+/// defaults, so every field added inside one of them needs its own
+/// `#[serde(default)]`, as `settled` and `unknowns_reported` have, or a
+/// state file a previous build filed stops parsing whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationReceipt {
     /// The configured term cap this run worked under.
@@ -334,8 +371,10 @@ pub struct OmittedTerm {
 /// The considered terms are every reviewed entry, plus the learned rows
 /// that occur in the window where the caller admitted learned entries at
 /// all. A learned row that doesn't occur can still be kept, because a
-/// kept term's closure may need it; one that neither occurs nor closes
-/// anything wasn't considered, so it isn't reported as omitted.
+/// kept term's closure may need it. One that neither occurs nor closes
+/// anything that arrived wasn't considered on its own, so it isn't
+/// reported as omitted, even where it's a dependency of a term the
+/// budget omitted; the omitted term's reason is the fact on file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Warmup {
     /// The text in front of the prompt, empty where nothing fit or stood.
@@ -355,7 +394,10 @@ pub struct Warmup {
 /// The receipt is standing state rather than a log, so it names the
 /// omitted terms that actually occurred in the window and counts the
 /// rest by reason. A long glossary's zero-occurrence tail would
-/// otherwise rewrite itself into the state file every day.
+/// otherwise rewrite itself into the state file every day. That isn't
+/// a numeric bound, though: `omitted_in_window` grows with the terms
+/// one window mentions, and a window naming two hundred of them files
+/// as many omissions as selection left out.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WarmupReceipt {
     /// The warm-up's fingerprint.
@@ -371,7 +413,8 @@ pub struct WarmupReceipt {
 }
 
 impl Warmup {
-    /// This warm-up in the bounded form a standing receipt keeps.
+    /// This warm-up as a standing receipt keeps it, zero-occurrence
+    /// omissions counted rather than named.
     #[must_use]
     pub fn receipt(&self) -> WarmupReceipt {
         let mut omitted_by_reason: BTreeMap<String, usize> = BTreeMap::new();
@@ -545,19 +588,41 @@ fn cut_to_budget(text: &str, max_chars: usize) -> String {
 /// arrive together, because a human-reviewed glossary really does
 /// define a lane by its slot and a slot by its lane, and dropping both
 /// would gut the committed file for a verdict the metric already
-/// records honestly. A moved source is different, since nobody can
-/// open what the gloss rests on, so it keeps itself and everything
-/// leaning on it out. A known term arrives with every definition its
-/// closure needs, reviewed or learned, or not at all.
+/// records honestly. A learned-only circle arrives whole too, and
+/// that's a decision rather than a leftover of the reviewed argument:
+/// both sourced rows under the unreviewed heading tell the model more
+/// than neither one would, and the metric still calls them dangling.
+/// A moved source is different, since nobody can open what the gloss
+/// rests on, so it keeps itself and everything leaning on it out. A
+/// known term arrives with every definition its closure needs,
+/// reviewed or learned, or not at all.
+///
+/// Known closure means the resolver's edges, not semantic closure. A
+/// plural mention, a wrong-case mention of a case-sensitive term and a
+/// term naming itself produce no edge anywhere in the resolver, so
+/// the warm-up can't close over what those words mean. The one edge
+/// assembly adds is an alias: a definition naming a learned spelling
+/// a reviewed entry covers, `dagrun` under a reviewed `dag-run` say,
+/// depends on the reviewed key, because deleting the shadowed row
+/// first used to hide that dependency and print the term alone under
+/// a tight budget. The shadowed gloss contributes no edges of its
+/// own, since the reviewed entry replaced it, and the metric keeps
+/// both spellings as candidates either way.
 ///
 /// What moved for summaries (`#3461`), deliberately:
 ///
 /// - **The reserved third is a seed reservation now, not a text split.**
 ///   A closure crosses the reviewed/learned headings, so splitting the
-///   characters would split the closure. Reviewed-seeded closures go
-///   first under two thirds of the budget where a learned term occurs in
-///   the window, learned-seeded closures then get the whole budget, and
-///   reviewed seeds backfill whatever the reservation didn't use. That
+///   characters would split the closure. Reviewed terms the window uses
+///   go first under two thirds of the budget where a learned term occurs
+///   in the window, learned-seeded closures then get the whole budget,
+///   and reviewed seeds backfill whatever the reservation didn't use,
+///   in-window terms first and the zero-occurrence tail last.
+///   Zero-occurrence reviewed seeds don't spend in the capped phase at
+///   all, because greedy filling there let terms the window never uses
+///   evict a closure it leans on heavily, in both directions. A big
+///   closure can still lose to several smaller terms the window does
+///   use, which is ordinary greedy selection and not filler. That
 ///   last step is new: a small learned selection used to leave the
 ///   reviewed glossary capped at two thirds with room standing empty. A
 ///   closure that crosses headings also charges the step that seeded
@@ -571,11 +636,15 @@ fn cut_to_budget(text: &str, max_chars: usize) -> String {
 ///   spelling will rank lower, and a learned row whose only window hit
 ///   was inside another word won't be considered. The metric, the
 ///   closure and the warm-up now mean one thing by a term occurring.
-/// - **Duplicates collapse before selection.** The first reviewed
-///   spelling across files wins, as the snapshot already decided, where
-///   the old per-file assembly could print a term twice under two
-///   headings and spend budget on both. A learned row a reviewed entry
-///   covers, punctuation aside, stays out as it did and now says so.
+/// - **Normalized duplicates collapse before selection.** The first
+///   reviewed spelling of one normalized term across files wins, as the
+///   snapshot already decided, where the old per-file assembly could
+///   print it twice under two headings and spend budget on both.
+///   Punctuation variants inside the reviewed files aren't normalized
+///   duplicates, so a reviewed `dag-run` beside a reviewed `dagrun`
+///   still prints as two entries. A learned row a reviewed entry
+///   covers, punctuation aside, stays out as it did and now says so,
+///   while mentions of its spelling alias to the reviewed key above.
 /// - **A moved dependency stays out, and prose can't push past the
 ///   budget.** Moved rows and their dependents used to arrive as if
 ///   they were known, while a cycle now arrives whole instead of
@@ -593,11 +662,17 @@ fn cut_to_budget(text: &str, max_chars: usize) -> String {
 /// a total order over the same inputs. Unknown-term tallies don't join
 /// it, because production never passed any and giving them weight would
 /// be a ranking change hiding inside a move. Zero-occurrence reviewed
-/// terms still fill room that's left, while learned rows still need the
-/// window to use them before they're considered on their own. A learned
-/// dependency can still arrive with no window hit at all, a
-/// zero-occurrence reviewed term's closure included, because arriving
-/// whole is the point.
+/// terms fill only room that's left after the capped in-window and
+/// learned phases, while learned rows still need the window to use them
+/// before they're considered on their own. A dependency can still
+/// arrive with no window hit at all in any phase, because a closure
+/// has to arrive whole, and a zero-occurrence reviewed term's closure
+/// arrives whole in the backfill for the same reason. Prose wins
+/// outright in this shape: an operator picks the files, so a README
+/// that fits counts whole before any term and can leave the glossary
+/// almost nothing, which is a policy to watch rather than a bug. An
+/// empty prose file still prints its heading and the warm-up header, as
+/// it did before the move.
 #[must_use]
 pub fn assemble_warmup(
     files: &[WarmupFile],
@@ -618,17 +693,29 @@ pub fn assemble_warmup(
     }
     // Reviewed wins over the same words however the punctuation stands,
     // which is wider than the normalized key: `dag-run` reviewed keeps a
-    // learned `dagrun` out, exactly as the warm-up always read it.
+    // learned `dagrun` out, exactly as the warm-up always read it. The
+    // shadowed spelling still aliases below, though, so a definition
+    // naming it keeps its dependency on the reviewed entry instead of
+    // losing the edge with the row. An exact normalized match wins over
+    // a punctuation variant, and the first reviewed entry wins within
+    // either kind, as it does across files.
     let mut shadowed: Vec<OmittedTerm> = Vec::new();
+    let mut aliases: Vec<(Definition, TermKey)> = Vec::new();
     for held in definitions
         .iter()
         .filter(|held| held.origin == Origin::Learned)
     {
         let hits = occurrences(window, &held.term, held.case_sensitive);
-        if reviewed.iter().any(|other| {
-            normalize(&other.term) == normalize(&held.term)
-                || alphanumeric(&other.term) == alphanumeric(&held.term)
-        }) {
+        let covering = reviewed
+            .iter()
+            .find(|other| normalize(&other.term) == normalize(&held.term))
+            .or_else(|| {
+                reviewed
+                    .iter()
+                    .find(|other| alphanumeric(&other.term) == alphanumeric(&held.term))
+            });
+        if let Some(covering) = covering {
+            aliases.push((held.clone(), normalize(&covering.term)));
             if hits > 0 {
                 shadowed.push(OmittedTerm {
                     term: held.term.clone(),
@@ -729,6 +816,28 @@ pub fn assemble_warmup(
             .or_default()
             .push(edge.to.clone());
     }
+    // Alias every mention of a shadowed learned spelling to the reviewed
+    // key covering it. Only sourced definitions name dependencies, as in
+    // the resolver's own walk, and naming your own covering entry isn't a
+    // dependency. The shadowed row's source and gloss don't ride along:
+    // a moved `dagrun` can't keep alpha out where `dag-run` stands, and a
+    // sourced one defined by alpha can't make `dag-run` lean on alpha.
+    for (key, held) in &assembly.definitions {
+        if !held.sourced {
+            continue;
+        }
+        for (shadowed, target) in &aliases {
+            if target == key
+                || occurrences(&held.definition, &shadowed.term, shadowed.case_sensitive) == 0
+            {
+                continue;
+            }
+            let edges = depends_on.entry(key.clone()).or_default();
+            if !edges.contains(target) {
+                edges.push(target.clone());
+            }
+        }
+    }
     let mut closures: BTreeMap<TermKey, BTreeSet<TermKey>> = BTreeMap::new();
     for seed in reviewed_seeds.iter().chain(&learned_seeds) {
         let mut whole = BTreeSet::new();
@@ -757,15 +866,25 @@ pub fn assemble_warmup(
         if learned_seeds.is_empty() {
             assembly.take(&mut kept, &reviewed_seeds, &closures, max_chars);
         } else {
+            // Ranking already puts every in-window seed ahead of the
+            // zero-occurrence tail. Splitting them keeps that tail out of
+            // the capped phase outright: greedy filling there would let
+            // filler spend the room a big in-window or learned closure
+            // needed, and backfill can't evict what it took.
+            let (in_window, zero_tail): (Vec<TermKey>, Vec<TermKey>) = reviewed_seeds
+                .iter()
+                .cloned()
+                .partition(|seed| assembly.hits.get(seed).copied().unwrap_or(0) > 0);
             assembly.take(
                 &mut kept,
-                &reviewed_seeds,
+                &in_window,
                 &closures,
                 max_chars.saturating_mul(2) / 3,
             );
             assembly.take(&mut kept, &learned_seeds, &closures, max_chars);
             if learned_seeds.iter().any(|seed| kept.contains(seed)) {
-                assembly.take(&mut kept, &reviewed_seeds, &closures, max_chars);
+                assembly.take(&mut kept, &in_window, &closures, max_chars);
+                assembly.take(&mut kept, &zero_tail, &closures, max_chars);
             } else {
                 // Nothing learned arrived, by its own seed or another
                 // term's closure, so the reservation goes back whole
@@ -942,7 +1061,12 @@ pub fn discuss_warmup_from(
 /// caller's policy, and `include_learned` is its answer. Where learned
 /// entries aren't admitted they aren't even read, so a manual summary on
 /// an ordinary channel doesn't pay a source check per learned row for
-/// definitions it couldn't show anyway.
+/// definitions it couldn't show anyway. A daily channel's manual summary
+/// does pay it now, one blocking cache lookup per learned row, plus
+/// assembly scanning the window per term. The review measured 400
+/// learned rows against a 192k-char window at about 54 ms for assembly
+/// alone, which a model call dwarfs today; the cost grows with both the
+/// store and the window, so it won't stay free forever.
 pub async fn discuss_warmup(
     state: &AppState,
     channel_id: &str,
@@ -1009,7 +1133,7 @@ pub async fn pending_replies(
     if !pending.posted {
         // Intent survived a crash or partial post: same key, same question,
         // but only inside the same seven-day bound as a posted one.
-        post_question(state, channel, glossary, host).await;
+        post_question(state, channel, glossary, None, host).await;
         receipt.question_posted = glossary
             .pending_question
             .as_ref()
@@ -1037,6 +1161,7 @@ pub async fn pending_replies(
             .iter()
             .any(|row| row.source_still_links && row.row.norm == normalize(term))
         {
+            receipt.settled.push(term.clone());
             continue;
         }
         receipt.extractions += 1;
@@ -1095,6 +1220,10 @@ pub struct LearningRequest<'a> {
     /// The period's messages, for a term's context and the question's
     /// reply target.
     pub messages: &'a [Message],
+    /// Whether the summary carried a well-formed unknown-terms section.
+    /// A missing or malformed heading and a reported None both arrive
+    /// with no terms, so the list alone can't tell no data from none.
+    pub unknowns_reported: bool,
     /// Distinct terms the summary reported, in its order.
     pub unknown_terms: &'a [String],
     /// Reported terms the parser cut before this list.
@@ -1126,6 +1255,7 @@ pub async fn learn_after_summary(
         .saturating_sub(request.term_budget_used);
     let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
     let mut receipt = LearningReceipt {
+        unknowns_reported: request.unknowns_reported,
         unknown_terms_cut_by_parser: request.unknown_terms_cut_by_parser,
         ..LearningReceipt::default()
     };
@@ -1284,19 +1414,17 @@ pub async fn learn_after_summary(
         receipt.unasked = unattempted(&unresolved, UnattemptedReason::StandingQuestion);
         return receipt;
     }
-    let (terms, posted, unasked) = ask_coding_agent(
+    ask_coding_agent(
         state,
         channel,
         request.now_ms,
         request.messages,
         unresolved,
         glossary,
+        &mut receipt,
         host,
     )
     .await;
-    receipt.question_terms = terms;
-    receipt.question_posted = posted;
-    receipt.unasked = unasked;
     receipt
 }
 
@@ -1311,9 +1439,12 @@ fn glossary_question_key(channel_id: &str, now_ms: i64) -> String {
     format!("daily-glossary-{fingerprint:016x}-{now_ms}")
 }
 
-/// File one question's intent and post it, returning the terms it carries
-/// and whether the provider answered. Both read empty where no question
-/// was filed at all.
+/// File one question's intent and post it, writing the terms it carries
+/// and whether the provider answered into learning's receipt as each
+/// fact lands. The receipt rides the intent's persist, so a crash around
+/// the post leaves the spend and outcomes that produced the question on
+/// disk beside it rather than no learning at all.
+#[allow(clippy::too_many_arguments)]
 async fn ask_coding_agent(
     state: &AppState,
     channel: &ChannelInfo,
@@ -1321,27 +1452,25 @@ async fn ask_coding_agent(
     messages: &[Message],
     terms: Vec<String>,
     glossary: &mut ChannelGlossary,
+    receipt: &mut LearningReceipt,
     host: &mut Host<'_>,
-) -> (Vec<String>, bool, Vec<UnattemptedTerm>) {
+) {
     if !channel.writable {
         note_failure(
             state,
             glossary,
             "the coding agent wasn't asked, because this channel isn't writable".to_owned(),
         );
-        return (
-            Vec::new(),
-            false,
-            unattempted(&terms, UnattemptedReason::ChannelNotWritable),
-        );
+        receipt.unasked = unattempted(&terms, UnattemptedReason::ChannelNotWritable);
+        return;
     }
     let asked = glossary.asked_terms.clone();
     let (terms, already): (Vec<String>, Vec<String>) = terms
         .into_iter()
         .partition(|term| !asked.contains(&normalize(term)));
-    let mut unasked = unattempted(&already, UnattemptedReason::AlreadyAsked);
+    receipt.unasked = unattempted(&already, UnattemptedReason::AlreadyAsked);
     if terms.is_empty() {
-        return (Vec::new(), false, unasked);
+        return;
     }
     // Reply to a message that used a term, as the page's Ask button does,
     // so the coding agent sees it where its own report stands.
@@ -1368,9 +1497,13 @@ async fn ask_coding_agent(
         posted: false,
         reply_to,
     });
-    // Intent before the external side effect. A crash or partial post
-    // leaves this exact question and key to reconcile, not a new one.
-    if let Err(why) = (host.persist)(glossary) {
+    receipt.question_terms = terms.clone();
+    // Intent before the external side effect, with learning's receipt so
+    // far in the same save. A crash or partial post leaves this exact
+    // question and key to reconcile, not a new one, and the receipt says
+    // what learning spent to arrive at it.
+    if let Err(why) = (host.persist)(glossary, Some(receipt)) {
+        receipt.question_terms.clear();
         if let Some(question) = glossary.pending_question.take() {
             let norms: Vec<_> = question.terms.iter().map(|term| normalize(term)).collect();
             glossary.asked_terms.retain(|term| !norms.contains(term));
@@ -1380,21 +1513,19 @@ async fn ask_coding_agent(
             glossary,
             format!("glossary intent wasn't filed: {why}"),
         );
-        unasked.extend(unattempted(&terms, UnattemptedReason::IntentNotFiled));
-        return (Vec::new(), false, unasked);
+        receipt
+            .unasked
+            .extend(unattempted(&terms, UnattemptedReason::IntentNotFiled));
+        return;
     }
-    post_question(state, channel, glossary, host).await;
-    let posted = glossary
-        .pending_question
-        .as_ref()
-        .is_some_and(|held| held.posted);
-    (terms, posted, unasked)
+    post_question(state, channel, glossary, Some(receipt), host).await;
 }
 
 async fn post_question(
     state: &AppState,
     channel: &ChannelInfo,
     glossary: &mut ChannelGlossary,
+    mut learning: Option<&mut LearningReceipt>,
     host: &mut Host<'_>,
 ) {
     let Some(pending) = glossary.pending_question.clone() else {
@@ -1409,7 +1540,7 @@ async fn post_question(
         if let Some(question) = &mut glossary.pending_question {
             question.key.clone_from(&key);
         }
-        if (host.persist)(glossary).is_err() {
+        if (host.persist)(glossary, learning.as_deref()).is_err() {
             return;
         }
         PendingQuestion { key, ..pending }
@@ -1470,7 +1601,16 @@ async fn post_question(
             );
         }
     }
-    if let Err(why) = (host.persist)(glossary) {
+    // The posted flag joins the receipt before this save, so the save
+    // that files the provider's answer doesn't leave learning saying
+    // the question never went out.
+    if let Some(receipt) = learning.as_deref_mut() {
+        receipt.question_posted = glossary
+            .pending_question
+            .as_ref()
+            .is_some_and(|held| held.posted);
+    }
+    if let Err(why) = (host.persist)(glossary, learning.as_deref()) {
         tracing::error!(channel = %channel.id, why = %why, "daily glossary receipt save failed");
     }
 }
@@ -1586,7 +1726,7 @@ mod tests {
         assert_eq!(
             reason(&warmup, "moonbase"),
             None,
-            "it never occurred and closed nothing that arrived"
+            "it closes the omitted alpha, but it neither occurred nor closed anything that arrived"
         );
         assert!(warmup.text.chars().count() <= 340, "{}", warmup.text);
     }
@@ -1695,6 +1835,182 @@ mod tests {
             "{}",
             warmup.text
         );
+        // Punctuation variants inside the reviewed files aren't normalized
+        // duplicates, and the changelog says only the normalized kind
+        // collapses.
+        let definitions = vec![
+            reviewed("dag-run", "the validation runner"),
+            reviewed("dagrun", "another gloss for the runner"),
+        ];
+        let files = vec![glossary_file("team.md", &definitions)];
+        let warmup = assemble_warmup(&files, &definitions, "dag-run dagrun", 6_000, 7);
+        assert_eq!(kept_terms(&warmup), ["dag-run", "dagrun"]);
+    }
+
+    #[test]
+    fn a_shadowed_spelling_aliases_its_mentions_to_the_reviewed_key() {
+        // The cold review's shape, at budgets where luck can't cover it. A
+        // lookup for `dagrun` can learn that spelling beside a reviewed
+        // `dag-run`, and deleting the row before building edges used to
+        // print alpha alone, teaching it by a name nothing defined.
+        let long = "the validation runner with a very long story ".repeat(10);
+        for shadowed in [
+            held("dagrun", "a dangling machine gloss", Origin::Learned, false),
+            learned("dagrun", "the alpha machine"),
+        ] {
+            let definitions = vec![
+                reviewed("alpha", "the dagrun sweep"),
+                reviewed("gamma", &"a competing gloss ".repeat(8)),
+                reviewed("dag-run", &long),
+                shadowed,
+            ];
+            let files = vec![glossary_file("team.md", &definitions)];
+            // The window never uses the shadowed spelling either, so the
+            // alias can't ride on the row being considered on its own.
+            let window = format!("{}{}", "alpha ".repeat(10), "gamma ".repeat(5));
+            let warmup = assemble_warmup(&files, &definitions, &window, 700, 7);
+            assert_eq!(
+                kept_terms(&warmup),
+                ["alpha", "dag-run"],
+                "the closure pulled dag-run in ahead of gamma: {}",
+                warmup.text
+            );
+            assert_eq!(reason(&warmup, "gamma"), Some(OmissionReason::Budget));
+            assert_eq!(reason(&warmup, "dagrun"), None, "it never occurred");
+            // Where the closure itself doesn't fit, alpha stays out whole
+            // rather than arriving with a dangling name.
+            let warmup = assemble_warmup(&files, &definitions, &window, 350, 7);
+            assert_eq!(reason(&warmup, "alpha"), Some(OmissionReason::Budget));
+            assert!(!kept_terms(&warmup).contains(&"alpha"), "{}", warmup.text);
+        }
+        // The alias runs one way. A sourced shadowed row defined by alpha
+        // doesn't make the reviewed entry lean on alpha, so a moved
+        // dependency of alpha's can't keep `dag-run` out.
+        let definitions = vec![
+            reviewed("alpha", "the dagrun sweep moonbase keeps"),
+            reviewed("dag-run", "the validation runner"),
+            learned("dagrun", "the alpha machine"),
+            held("moonbase", "a dangling old gloss", Origin::Learned, false),
+        ];
+        let files = vec![glossary_file("team.md", &definitions)];
+        let warmup = assemble_warmup(&files, &definitions, "alpha dagrun moonbase", 6_000, 7);
+        assert_eq!(kept_terms(&warmup), ["dag-run"], "{}", warmup.text);
+        assert_eq!(
+            reason(&warmup, "alpha"),
+            Some(OmissionReason::MissingDependency)
+        );
+    }
+
+    #[test]
+    fn zero_occurrence_filler_cant_evict_a_closure_the_window_uses() {
+        // Both directions from the cold review, at the shipped 6,000-char
+        // budget with a README counting whole, since prose is what makes
+        // the cap bind in practice. A twelve-row learned chain under the
+        // definition cap is the closure filler used to crowd out.
+        let chain = || -> Vec<Definition> {
+            (0..12)
+                .map(|i| {
+                    let next = if i < 11 {
+                        format!("the dep{} cache ", i + 1)
+                    } else {
+                        "the plain cache ".to_owned()
+                    };
+                    learned(
+                        &format!("dep{i}"),
+                        &format!("{next}{}", "with operational details ".repeat(7)),
+                    )
+                })
+                .collect()
+        };
+        let files_of = |definitions: &[Definition]| {
+            vec![
+                WarmupFile {
+                    name: "prose-notes.md".to_owned(),
+                    text: "This project builds the runner and its tools. ".repeat(55),
+                },
+                glossary_file("team.md", definitions),
+            ]
+        };
+        let filler = |count: usize| -> Vec<Definition> {
+            (0..count)
+                .map(|i| {
+                    reviewed(
+                        &format!("term{i:02}"),
+                        "a short reviewed gloss for ordinary work",
+                    )
+                })
+                .collect()
+        };
+        let kept_chain = |warmup: &Warmup| {
+            (0..12).all(|i| kept_terms(warmup).contains(&format!("dep{i}").as_str()))
+        };
+
+        // The hottest learned closure: the capped phase used to fill two
+        // thirds with eighty zero-occurrence terms, and the chain then
+        // didn't fit what was left.
+        let mut definitions = filler(80);
+        definitions.push(learned("moonbase", "the dep0 sweep"));
+        definitions.extend(chain());
+        let warmup = assemble_warmup(
+            &files_of(&definitions),
+            &definitions,
+            &"moonbase ".repeat(50),
+            6_000,
+            7,
+        );
+        assert!(
+            kept_terms(&warmup).contains(&"moonbase"),
+            "{:?}",
+            warmup.omitted
+        );
+        assert!(kept_chain(&warmup), "{:?}", kept_terms(&warmup));
+        assert!(
+            warmup
+                .kept
+                .iter()
+                .any(|term| term.occurrences == 0 && term.origin == Origin::Reviewed),
+            "filler still backfills the room that's left"
+        );
+        assert!(warmup.text.chars().count() <= 6_000);
+
+        // The hottest reviewed closure, where one tiny learned hit triggers
+        // the cap. With quiesce present alpha used to drop for 59 filler
+        // terms, so a small learned hit made the summary strictly worse.
+        let mut definitions = vec![reviewed("alpha", "the dep0 sweep")];
+        definitions.extend(filler(60));
+        definitions.extend(chain());
+        definitions.push(learned("quiesce", "going quiet"));
+        let warmup = assemble_warmup(
+            &files_of(&definitions),
+            &definitions,
+            &format!("{}quiesce", "alpha ".repeat(50)),
+            6_000,
+            7,
+        );
+        assert!(
+            kept_terms(&warmup).contains(&"alpha"),
+            "{:?}",
+            warmup.omitted
+        );
+        assert!(kept_chain(&warmup), "{:?}", kept_terms(&warmup));
+        assert!(kept_terms(&warmup).contains(&"quiesce"));
+        assert!(warmup.text.chars().count() <= 6_000);
+    }
+
+    #[test]
+    fn a_learned_only_circle_arrives_whole_under_the_unreviewed_heading() {
+        // A decision, not a leftover of the reviewed-glossary argument:
+        // both sourced rows under the unreviewed heading beat neither,
+        // and the metric still calls the circle dangling.
+        let definitions = vec![
+            learned("alpha", "the beta thing"),
+            learned("beta", "the alpha thing"),
+        ];
+        let warmup = assemble_warmup(&[], &definitions, "alpha", 6_000, 7);
+        assert_eq!(kept_terms(&warmup), ["alpha", "beta"], "{}", warmup.text);
+        assert_eq!(warmup.kept[1].occurrences, 0, "the closure pulled beta in");
+        assert!(warmup.text.contains("learned-glossary (unreviewed)"));
+        assert!(warmup.omitted.is_empty(), "{:?}", warmup.omitted);
     }
 
     #[test]
@@ -1756,7 +2072,7 @@ mod tests {
             reviewed("gate", &"the validation run ".repeat(20)),
         ];
         let prose = WarmupFile {
-            name: "README.md".to_owned(),
+            name: "prose-notes.md".to_owned(),
             text: "This project builds the runner. ".repeat(8),
         };
         let files = vec![glossary_file("team.md", &definitions), prose.clone()];
@@ -1770,7 +2086,7 @@ mod tests {
         assert_eq!(reason(&warmup, "gate"), Some(OmissionReason::Budget));
 
         let huge = vec![WarmupFile {
-            name: "README.md".to_owned(),
+            name: "prose-notes.md".to_owned(),
             text: "word ".repeat(400),
         }];
         let warmup = assemble_warmup(&huge, &definitions, "lane", 300, 7);
@@ -1877,6 +2193,32 @@ mod tests {
         let warmup = assemble_warmup(&files, &definitions, "the lane and the gate", 6_000, 7);
         assert_eq!(warmup.kept.len(), entries.len(), "{:?}", warmup.omitted);
         assert!(warmup.omitted.is_empty());
+    }
+
+    #[test]
+    fn a_receipt_a_previous_build_filed_still_parses() {
+        // The state file stays version 1 and the nested receipts carry no
+        // blanket defaults, so each new field inside one needs its own.
+        // Removing the newest two is exactly the file the build before
+        // them wrote, learning receipt included.
+        let receipt = CalibrationReceipt {
+            term_cap: 2,
+            learning: Some(LearningReceipt::default()),
+            ..CalibrationReceipt::default()
+        };
+        let mut older = serde_json::to_value(&receipt).expect("receipt json");
+        older["pending"]
+            .as_object_mut()
+            .expect("pending")
+            .remove("settled");
+        older["learning"]
+            .as_object_mut()
+            .expect("learning")
+            .remove("unknowns_reported");
+        assert_eq!(
+            serde_json::from_value::<CalibrationReceipt>(older).expect("older receipt reads"),
+            receipt
+        );
     }
 
     #[test]
