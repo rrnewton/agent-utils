@@ -1,6 +1,6 @@
 ---
 title: 'fake-herdr-cli: the differential fake no longer runs a command in a pane that is gone'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - validation
 created_at: 2026-12-24T05:40:11+00:00
-updated_at: 2026-12-24T05:40:11+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -180,3 +181,25 @@ whatever the leader left behind, and a shell a close killed before the write
 failed stays killed while the state still lists it. Neither is reachable
 through the deterministic blocked-channel cases, and real transactionality
 isn't worth what it would cost a differential fixture.
+
+## Resolution
+
+[galaxy-preview] The slice landed as the batch tip itself,
+`c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_herdr_differential_signals.py`
+passed 122 cases inside `python.herdr-run.test`, and the proof this issue left
+to the landing gate arrived: `cross.herdr-run.differential` passed with 1875
+paired checks agreeing, so both editions still send only lines this fake
+accepts and no case was quietly relying on an orphan tab or a command in a
+closed pane. `cross.check.mypy` passed beside it.
+
+No live proof for this slice is still owed. The two windows the Notes put
+outside it stay limits of a differential fixture, named there rather than
+hidden here: a command whose leader already exited can't be ended as a group on
+a number alone, and a shell a close killed before the write failed stays killed
+while the state still lists it.

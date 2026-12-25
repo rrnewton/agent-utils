@@ -1,6 +1,6 @@
 ---
 title: 'scaling-workload-cli: negative work refuses instead of recording an instant pass'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - dagrun
 created_at: 2026-12-24T04:45:47+00:00
-updated_at: 2026-12-24T04:45:47+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -124,3 +125,23 @@ No-Version-Bump trailer saying so for the checker, because the
 workload is an example beside dagrun rather than packaged dagrun
 code, which is the same call #3413 profile-chart-cli and #3414
 dagrun-examples-cli made for their scripts.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`595aab7252b2475cb43b45aa6a33b9010c36dec9`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_sweep.py` passed 88 cases, and the
+look the Notes owed the example runners came back green in both editions:
+`examples.run.python` and `examples.run.rust` each validated 10 examples, so
+example 07 under the Rust engine no longer rests on the Python run alone.
+
+What stays unverified is narrower than the Notes feared, and it's still owed: a
+real sweep's timing and a cgroup memory high-water mark. The 4096 bound is
+still this slice's rather than the engine's, and a sweep on a wider host would
+need it raised on purpose. This issue closes because the change it's about is
+delivered and gated.

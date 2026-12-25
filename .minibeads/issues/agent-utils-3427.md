@@ -8,7 +8,7 @@ labels:
 - cli
 - validation
 created_at: 2026-12-24T03:43:17+00:00
-updated_at: 2026-12-24T03:43:17+00:00
+updated_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -279,3 +279,40 @@ the wording is sharpened and the mechanism stays. The JSON helpers
 also fit the spacing the real emitters produce rather than JSON in
 general: a space before the colon, or a CRLF after a last scalar,
 isn't accepted.
+
+## Landed in part — the smoke is delivered, the checker fix isn't
+
+[galaxy-preview] This issue stays open, on purpose. The smoke landed in
+`8bd03ef5fdc2a4b4456e2ff54a95b338b09d411d`, beside the meter re-sync in
+`6ec6e765ccc9d96d5db163a70438570e43e17048`, and the acceptance criteria above
+are delivered. The one admitted gate is the landing credit, not any standalone
+farm: run `1798172592296439842-dec2c309` passed 143 of 143 selected steps on
+`c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a` (tree
+`ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_rust_only.py` passed 85 cases and
+`rust.rust-only.check` passed its meter half, with 8 of 8 Rust-primary
+dispatched tools running with no Python on PATH.
+
+The functional half was skipped by name, though, and nobody should read the
+skip as proof. The step printed `SKIP functional smoke: release binaries not
+built in .../rs/target/release`, so no scrubbed run against built binaries has
+happened, in either spelling: not the smoke itself from the repository root
+with `BIN_DIR=rs/target/release` on a PATH with no interpreter, and not the
+checker by an absolute interpreter path on that same scrubbed PATH. The slim
+container and cpuset-alloc's real scope refusal are equally unshown.
+
+What keeps this issue open is undelivered work, not only unverified work. The
+checker fix recorded in the Notes is still owed exactly as written there:
+`run_functional` in `scripts/check_rust_only.py` hands the smoke the caller's
+whole environment and never scrubs PATH, although `scrubbed_path` sits in the
+same file, and it passes its candidate spelled as given while running the smoke
+from the repository root. Fixing it means scrubbing PATH for the smoke and
+resolving the candidate before the change of directory, with cases for an
+ordinary PATH and for a relative `--bin-dir` from another directory whose `bin`
+isn't the root's. Until that lands, the DAG's `rust.rust-only.check` will red
+on the environment flow whenever the staged tree happens to hold release
+binaries and the step's PATH is ordinary, and the gate above avoided that red
+only by skipping. Close this issue when the checker fix lands with its cases,
+or when that work gets its own issue and this file names it.

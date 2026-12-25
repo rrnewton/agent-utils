@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-e2e-cli: half a worker line no longer runs the whole suite'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - wrkslots
 created_at: 2026-12-24T05:01:53+00:00
-updated_at: 2026-12-24T05:01:53+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -188,3 +189,29 @@ honour it and guarantee the document it interrupted. The worker's
 `finally` can also raise while terminating its tree, after the
 result is written, and fixing that honestly means restructuring
 what the worker reports rather than swallowing the failure.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`4c7243f6a1bfa174bea2fb5acd821b0b13e4383c`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_e2e_stress.py` passed 64 cases
+across the wrkslots shards, and the real case above the new ones,
+`test_real_process_and_git_invariants`, passed by name rather than resting on a
+shard total.
+
+What stays unverified is live proof, and it's still owed: a real image teardown
+by hand, in a coordinator box in particular, a live concurrent stress that
+carries a worker's seconds spelling, and an interrupt during a real unmount
+that leaves no mount behind. A green shard says nothing about a real unmount
+here, because the tests' conftest defaults slots to worktrees, so that case's
+teardown had no images to detach where a hand soak defaults to image slots, and
+its concurrent-stress scenario stayed among the skipped ones. The correction
+the review made also stands: a kept run whose residual never clears can spend
+about thirty seconds in the sweep rather than ten, because the seed registers
+it twice. This issue closes because the change it's about is delivered and
+gated.

@@ -1,6 +1,6 @@
 ---
 title: 'liveness-probes-cli: a fixture file no longer writes the verdict line'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - wrkslots
 created_at: 2026-12-24T05:18:44+00:00
-updated_at: 2026-12-24T05:18:44+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -166,3 +167,23 @@ probe again. The bounds are mine: a 4 KiB state
 file, and a process ID no larger than Linux ever allocates. I also left the
 nested agentcloud terminal identity alone, since teaching the probe a new
 evidence source is a different slice from judging the line it already has.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`eba730c023b30db591d8220b5fde1db7f7a14f73`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_agentctl_liveness_probe.py` passed
+116 cases with eight permission cases skipped because root reads through the
+mode bits, and `packages.standalone.wrkslots` passed, so the fixture probe did
+drive a whole slot lifecycle in a clean standalone install.
+
+What stays unverified is live proof, and it's still owed: a real removal with a
+recopied liveness probe in a live harness. That's deliberate rather than
+forgotten, since a coordinator has to copy the probe again before any of this
+governs a real removal, and the root changelog line in the landed batch says
+so. This issue closes because the change it's about is delivered and gated.

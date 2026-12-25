@@ -1,6 +1,6 @@
 ---
 title: 'cpu-footprint-cli: failed guest evidence fails, and the bandwidth scan stops being quadratic'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - validation
 created_at: 2026-12-24T03:16:08+00:00
-updated_at: 2026-12-24T03:16:08+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -170,3 +171,26 @@ until a delta review says READY at the tip. Local main moved past the
 base after the first commit without touching these four paths, but two
 of its paths are the validation components and graph, so whoever
 restacks this should re-list the steps rather than reuse the 46.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`3deb0d964b0fdefeb286608d015d00c87d1c9c62`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `cross.dagrun.cpu-footprint` passed its
+136 cases, and the landing risk this issue names plainly didn't arrive:
+`cross.dagrun.differential` passed with `dagrun/boxed-cpu-bandwidth` itself
+passing by name, so fail-closed bandwidth reasons and per-series checkability
+held on a live boxed run rather than only on fixture JSONL. The differential's
+two delegated-live-scope skips were the pin-run cases the live-scope node
+measured, not this case.
+
+The diagnostic gap stays a limit rather than becoming proof. A future red in
+that boxed case still won't arrive with the guest log in hand, since the
+differential runs in a temporary directory and its details omit
+`bandwidth.reasons` and `stats.issues`; a rerun that keeps the logs is what
+would explain one. No live proof for this slice is still owed beyond that.

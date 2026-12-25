@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-adapter-cli: --help no longer runs the Cargo build, and Cargo''s whole answer is judged'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - validation
 created_at: 2026-12-24T04:28:39+00:00
-updated_at: 2026-12-24T04:28:39+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -199,3 +200,27 @@ executable should produce one.
 The wrkviz producer still ignores its arguments, and its file is
 carried by 23 recent branches, so it stays a follow-up once it's
 free.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`78059ea58dcacd8b74c049a30dbd9ff3d03a7488`, beside the landing delta in
+`ea18de575fa77f4d9786d3bd292de97f0c00cdc6` that keeps the build-stamp slice's
+executable fakes, gives this slice's own fake-binary helper the same mode, and
+settles the bad-limit coupling in the cache's terms. The one admitted gate is
+the landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_active_state_rust.py` passed 52
+cases with one case skipped because the gate process could stat through a
+mode-000 parent, every wrkslots shard passed, and `python.wrkslots.build-rust`
+passed with its artifact ready.
+
+What stays unverified is live proof, and it's still owed in the narrow sense
+the Notes mean: the build-rust step finished in about a second on a warm target
+with the adapter cache unused, so a cold real release compile, a real bundle
+signal and a host cache publish still haven't been shown. The wrkviz producer
+still ignores its arguments and stays a follow-up once its file is free. This
+issue closes because the wrkslots producer it's about is delivered and gated.

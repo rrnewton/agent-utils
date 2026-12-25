@@ -1,6 +1,6 @@
 ---
 title: 'strict-disk-cli: the checker reads the configuration wrkslots reads, and a crash becomes a gap'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - validation
 created_at: 2026-12-24T02:44:51+00:00
-updated_at: 2026-12-24T02:44:51+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -166,3 +167,22 @@ Nothing here proves a live host: the mount tables, loop backings and
 process trees are fixtures, and whoever lands this still owes one real
 run against a team in each layout. The selected 49-step plan is the
 farm's, held until a cold review says READY at the tip.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`85846f3518c67d8d0d3a740c5a1e38cb9ce65dd3`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_strict_disk_checker.py` passed 97
+cases inside `python.tick-hub.test`, which passed whole.
+
+What stays unverified is live proof, and it's still owed: one real run against
+a team in each layout. The fixtures build their own mount tables, loop backings
+and process trees, so the gate says the checker reads the configuration
+wrkslots reads and turns a crash into a gap on fixture evidence, and it doesn't
+say a live host agreed. This issue closes because the change it's about is
+delivered and gated.

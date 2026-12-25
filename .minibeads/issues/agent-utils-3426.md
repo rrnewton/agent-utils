@@ -1,6 +1,6 @@
 ---
 title: 'tick-deliver-cli: a health name no longer hides its status, and a flushed tick survives its run'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - tick-hub
 created_at: 2026-12-24T03:28:45+00:00
-updated_at: 2026-12-24T03:28:45+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -140,3 +141,24 @@ tick-hub persisted its cadence but before the rename into
 without proof that tick-hub succeeded, and this slice doesn't guess
 at it. The rename is the first thing after success, so the window is
 small, but it isn't closed.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`df338d8642522d60ef3e37e33ad20dd57eaaeb1a`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_tickhub_deliver.py` passed 50 cases
+inside `python.tick-hub.test`, which passed whole.
+
+What stays unverified is live proof, and it's still owed: one real timer run on
+a harness copy, including a health check whose name contains a space, against a
+real queue. The fixtures drive scripted fakes for agentctl and tick-hub. Two
+limits the Notes name also stand exactly as written: the setup skill's prose
+can catch up when the branches carrying it land, with the template's header
+holding the pending-tick and lock rules meanwhile, and the small window between
+tick-hub persisting its cadence and the rename into `pending-tick.txt` isn't
+closed. This issue closes because the change it's about is delivered and gated.

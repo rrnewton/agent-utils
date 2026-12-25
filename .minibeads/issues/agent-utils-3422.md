@@ -1,6 +1,6 @@
 ---
 title: 'log-archive-cli: --list judges what the run judges, and --json carries every action'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - validation
 created_at: 2026-12-24T01:40:00+00:00
-updated_at: 2026-12-24T01:40:00+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -215,3 +216,23 @@ cron line on another host, and whoever lands this still owes one
 real `--check-sources` and `--json --list` against a live archive.
 The selected 45-step plan is the farm's, held until a cold review
 says READY at the tip.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`17ed47e71308c5e4a03df88424d0ffd290055be5`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_agent_log_archive_fetcher.py` passed
+126 cases inside `python.repository-infrastructure.test`, which passed whole.
+
+What stays unverified is live proof, and it's still owed: one real
+`--check-sources` and `--json --list` against a live archive, a remote fetch
+over a real transport, and a cron line on another host. The gate's evidence is
+local fixtures and the fakes the test file already owned, including the
+full-pipe and signal endings, and nobody should read it as an archive having
+been touched. This issue closes because the change it's about is delivered and
+gated.

@@ -1,6 +1,6 @@
 ---
 title: 'adapter-cache-cli: a limit nobody can use deletes nothing, and a removal counts once the entry is gone'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - validation
 created_at: 2026-12-24T04:00:18+00:00
-updated_at: 2026-12-24T04:00:18+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -189,3 +190,29 @@ directory it won't delete, which can take real entries to get under
 a cap the staging directory is holding open. That's the old
 behaviour too, and fixing it wants a decision about whose bytes a
 staging directory in use are.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`d79364907c53c0efd60831e857efe59b62f2995e`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `python.validation-adapters.test` passed
+75 cases, `test_adapter_cache.py`'s 65 among them, and the first shard of each
+dependent passed beside both producers' build-rust steps. The build-stamp
+combination the packet asked for by name ran in the gate checkout before
+launch, because `python.build-stamp.test` isn't in the selected plan: the
+adapter cache, artifact bundle, build-stamp and both producer files gave 272
+passed together. That run is supporting evidence, and the admitted gate above
+is still the landing credit.
+
+What stays unverified is live proof, and it's still owed: a host cache under a
+real gate, with a dry run beside a queued ticket. All three build-rust steps in
+the gate reported the adapter cache unused, so the gate didn't publish through
+a host cache or prune one, and the scratch-root fixtures are what's actually
+shown. The staging-directory bytes question in the Notes also stands as a
+decision nobody has taken, not as a fix this slice claimed. This issue closes
+because the change it's about is delivered and gated.

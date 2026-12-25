@@ -1,6 +1,6 @@
 ---
 title: 'agentctl-adapter-cli: --help no longer runs both Cargo builds, and Cargo''s answer holds only what a spec asked for'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - validation
 created_at: 2026-12-24T04:13:36+00:00
-updated_at: 2026-12-24T04:13:36+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -150,3 +151,26 @@ and wrkviz scripts have the same entry-point shape, and neither
 belongs in this slice: the wrkviz pair is carried by 23 recent
 branches, and folding all three into one change would stop it being
 disjoint. They're the obvious follow-ups once their files are free.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`b48a71ffed70aea64a9d15dd65853848227af4ce`. The one admitted gate is the
+landing credit, not any standalone farm: run `1798172592296439842-dec2c309`
+passed 143 of 143 selected steps on `c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a`
+(tree `ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_rust_binary.py` passed 30 cases
+across the agentctl shards, which passed whole, and
+`python.agentctl.build-rust` passed with its artifact ready for the shards that
+compare against it.
+
+What stays unverified is live proof, and it's still owed in the narrow sense
+the Notes mean: the build-rust step finished in about a second on a warm target
+with the adapter cache unused, so a cold real release compile, a real bundle
+signal and a host cache publish still haven't been shown. The follow-up the
+Notes name also moved only part of the way: #3430 wrkslots-adapter-cli landed
+in the same batch, while the wrkviz producer still ignores its arguments and
+stays a follow-up once its file is free. This issue closes because the agentctl
+producer it's about is delivered and gated.

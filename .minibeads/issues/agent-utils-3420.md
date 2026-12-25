@@ -1,6 +1,6 @@
 ---
 title: 'headless-drill-cli: the drill checks its evidence, and cleanup answers first'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - agentctl
 - cli
 created_at: 2026-12-24T00:39:44+00:00
-updated_at: 2026-12-24T01:15:48+00:00
+updated_at: 2026-12-25T05:07:13+00:00
+closed_at: 2026-12-25T05:07:13+00:00
 ---
 
 # Description
@@ -192,3 +193,28 @@ binary and a live model is still owed whoever lands this, and a gate
 in position comes after the farm. No tool version moves, because this
 is a repository script rather than shipped agentctl code, and the
 commit's No-Version-Bump trailer says so.
+
+## Resolution
+
+[galaxy-preview] The slice landed in
+`0351619701fe32faf0fea69711144733fed3d988`, beside the landing delta in
+`698faa1e22a8c795d1796f74a899044c5c5cc118` that teaches the drill the queue
+reader's pending and in-flight receipt shapes, rereads a receipt that moved
+between the producer's reads, names a persistent error at the deadline, and
+turns the tab timer off in the drill's own environment. The one admitted gate
+is the landing credit, not any standalone farm: run
+`1798172592296439842-dec2c309` passed 143 of 143 selected steps on
+`c19cd94f59d55c3a4c545c4ff9a735f06ef3c37a` (tree
+`ccf92c466ba889d00477915b35df138383ed7060`) over
+`78cea9617ff1aadad0cb3cd902e292479fd32560`, with no failed, aborted or
+runtime-skipped step and nothing waived. The gated tip itself then landed on
+main as `c19cd94f59d5`. In that gate `test_headless_muse_drill.py` passed 110
+cases, both agentctl shards passed, and `repository.hygiene.signal-targets`
+passed beside them.
+
+What stays unverified is live proof, and it's still owed: nobody has run a live
+drill against a built binary and a live model. The committed cases drive a fake
+agentctl in the Rust producers' shapes, so a green gate doesn't claim a real
+harness, a real queue or a real stop. This issue closes because the change it's
+about is delivered and gated; a problem the live drill finds is new work, with
+this sentence saying plainly that the drill hasn't run.
