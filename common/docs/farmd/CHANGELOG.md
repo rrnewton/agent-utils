@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.65.2] - 2026-12-25
+
+### Fixed
+
+- The Windows all-users service starts a tray in each active session when tray autostart is enabled, including sessions that were already signed in during install or update. Public tray files grant interactive users read access, and the installer and tray show when automatic updates are off.
+
 ## [0.65.1] - 2026-12-25
 
 ### Fixed

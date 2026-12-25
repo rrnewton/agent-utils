@@ -2818,6 +2818,17 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if !o.flag("once") && !o.flag("dump-menu") {
+        #[cfg(windows)]
+        let _machine_tray_lock = if machine_endpoint.is_some() {
+            match crate::win32::MachineTrayLock::acquire()
+                .map_err(|e| format!("machine tray lock: {e}"))?
+            {
+                Some(lock) => Some(lock),
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
         if let Ok(exe) = std::env::current_exe() {
             crate::self_update::cleanup_prev_binary(&exe);
         }
@@ -2974,6 +2985,10 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         let poll_auto = shared_auto.clone();
         let poll_path = control_path.clone();
         let poll_ep = machine_endpoint.clone();
+        let update_notice = tray_client_cfg
+            .as_ref()
+            .filter(|_| poll_ep.is_some())
+            .and_then(|cfg| self_update_notice(&cfg.client));
         let pause_source = match &source {
             TraySource::Live(live) => Some((live.0, live.2.clone())),
             TraySource::Fixture(_) => None,
@@ -3033,6 +3048,9 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                         );
                         if let Some(jobs) = &jobs {
                             tray::add_local_jobs(&mut state, jobs);
+                        }
+                        if let Some(notice) = update_notice {
+                            tray::add_update_notice(&mut state, notice);
                         }
                         (state, dashboard::health_busy(&h))
                     })
@@ -3340,13 +3358,16 @@ fn machine_service_cli(rest: &[String]) -> Result<(), String> {
         let ep_c = endpoint_path.clone();
         let f_c = fetcher.clone();
         let manage_wsl_priority = o.flag("manage-wsl-priority");
+        let machine_install = cfg.client.install_scope.as_deref() == Some("machine")
+            && crate::machine_service::current_session_id() == 0
+            && crate::win32::is_process_elevated();
         return crate::win32::run_windows_service_main(
             crate::machine_service::WINDOWS_SERVICE_NAME,
             move |stop| {
                 // Only a service that has reported itself running gets the
                 // Service Control Manager's restart action.
-                if let Some(exe) = exe.filter(|_| rolled_back) {
-                    crate::machine_update::restart_service(&exe);
+                if let Some(exe) = exe.as_ref().filter(|_| rolled_back) {
+                    crate::machine_update::restart_service(exe);
                 }
                 crate::machine_service::serve_bridge(
                     &listen_c,
@@ -3357,7 +3378,8 @@ fn machine_service_cli(rest: &[String]) -> Result<(), String> {
                     stop,
                     crate::machine_service::BridgePresence::machine(
                         manage_wsl_priority && crate::win32::is_process_elevated(),
-                    ),
+                    )
+                    .with_session_trays(exe.filter(|_| machine_install)),
                 )
             },
         );
@@ -4047,7 +4069,7 @@ fn apply_machine_install(
 }
 
 /// Whether this install will update itself, for the installer's report: an
-/// install without a pinned key works, and silently stays at its version.
+/// install without a pinned key stays at its version.
 fn self_update_state(client: &install::Client) -> &'static str {
     if !client.auto_update {
         "off"
@@ -4055,6 +4077,14 @@ fn self_update_state(client: &install::Client) -> &'static str {
         "off-no-release-key"
     } else {
         "on"
+    }
+}
+
+fn self_update_notice(client: &install::Client) -> Option<&'static str> {
+    match self_update_state(client) {
+        "off-no-release-key" => Some("Automatic updates are off. Reinstall with a fresh farm portal connection code to pin a release key."),
+        "off" => Some("Automatic updates are disabled in the machine service settings."),
+        _ => None,
     }
 }
 
@@ -5541,6 +5571,7 @@ fn install_gui(
         report: Option<install::Report>,
         health: Option<health::Health>,
         health_hint: String,
+        update_notice: Option<String>,
         tray_launched: bool,
         #[serde(default)]
         removed: Vec<String>,
@@ -5684,6 +5715,7 @@ fn install_gui(
         report: initial_plan,
         health: None,
         health_hint: String::new(),
+        update_notice: None,
         tray_launched: false,
         removed: initial_removed,
         error: String::new(),
@@ -6263,6 +6295,9 @@ fn install_gui(
                                                     .or(out.migrated_from_user.as_deref()),
                                             );
                                             s.report = Some(out.report);
+                                            s.update_notice =
+                                                self_update_notice(&out.public_request.client)
+                                                    .map(str::to_string);
                                         }
                                         let health = if let Some(ref re) = redeem_err {
                                             Err(re.clone())
@@ -6278,17 +6313,6 @@ fn install_gui(
                                                 s.steps[5].state = "done".into();
                                                 s.steps[5].detail.clear();
                                                 s.health_hint.clear();
-                                                if out.public_request.tray_autostart
-                                                    && !s.tray_launched
-                                                {
-                                                    if let Ok(child) =
-                                                        spawn_installed_tray(&out.public_request)
-                                                    {
-                                                        *launched_tray.lock().unwrap() =
-                                                            Some(child);
-                                                        s.tray_launched = true;
-                                                    }
-                                                }
                                                 s.phase = "done".into();
                                             }
                                             _ => {

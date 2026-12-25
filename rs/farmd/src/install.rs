@@ -578,7 +578,7 @@ pub(crate) fn batch_path(path: &Path, what: &str) -> Result<(), String> {
 /// itself from. Output goes to nul because a detached tray has no
 /// console worth printing to, and the handles stay valid.
 #[cfg(any(windows, test))]
-fn tray_launcher(binary: &Path, client: &Path) -> Vec<u8> {
+pub(crate) fn tray_launcher(binary: &Path, client: &Path) -> Vec<u8> {
     format!(
         "@echo off\r\nchcp 65001 >nul\r\nstart \"\" /b \"{}\" tray --client-config \"{}\" --detach-console >nul 2>&1\r\n",
         binary.display(),

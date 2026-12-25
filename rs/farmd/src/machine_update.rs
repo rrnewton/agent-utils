@@ -50,6 +50,13 @@ fn report(config_dir: &Path, outcome: &str, detail: String) {
     };
     let path = config_dir.join(STATUS_FILE);
     let body = serde_json::to_vec_pretty(&status).unwrap_or_default();
+    #[cfg(windows)]
+    if crate::win32::is_process_elevated() {
+        if let Err(e) = crate::win32::write_interactive_read_file(&path, &body) {
+            eprintln!("farmd machine-service: {}: {e}", path.display());
+        }
+        return;
+    }
     // Not `atomic_write`: that makes an owner-only file, and trays read this.
     let tmp = config_dir.join(".update-status.json.tmp");
     let written = std::fs::write(&tmp, body).and_then(|()| std::fs::rename(&tmp, &path));
