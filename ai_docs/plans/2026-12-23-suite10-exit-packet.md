@@ -18,6 +18,32 @@ amending a writable set, interrupted recycling, and lock identity
 through every cycle.
 The counters carry denominators and windows, and what they say is below.
 
+Deleting `assignments/` from a copy of this repository's real store left all
+2,985 human files byte-identical (hash `6ee6d228…`) and core `list`, `show`,
+`create` and `close` working.
+
+That rollback drill ran on a small synthetic store and only checked `mb list`.
+On 2026-12-24 the assignment `suite10-realrollback` (#3402) repeated it on a
+copy of the real store: `.minibeads` without `assignments/scratch` (19M; 2,878
+issues) copied into the assignment's own allocation, then `assignments/`
+deleted from the copy. The human hash is the sha256 of the sorted per-file
+sha256sums of the 2,985 files under `issues/` and `comments/`
+(`find .minibeads/issues .minibeads/comments -type f | sort | xargs sha256sum
+| sha256sum`, run from the directory that holds `.minibeads`). It was
+`6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500` on the real
+store before the walk, on the copy before and after the delete, and on the real
+store again at the end. On the copy, `mb list` matched the real store's output
+byte for byte (2,878 of 2,878 issues), and `mb show agent-utils-1` matched (one
+issue compared, not all). `mb assignment list` refused with "assignments aren't
+initialized" and created nothing. `mb create` made `agent-utils-3403` and
+`mb close` closed it: that file was the only one added, and the original 2,985
+paths still hashed to `6ee6d228…`. The walk ran on the pinned `mb 0.32.0` build
+`f06e5d15…` (commit `d2f30a1`, the build the help audit pinned), and again on
+a rebuild made mid-task from a tree carrying another lane's uncommitted
+`ext/minibeads` edits (`4d1e6134…`), with the same results. The script and
+logs stay local to the lane. This is still a prototype rollback for its
+authors, and not a supported downgrade path.
+
 ## What the exit review found, and where each stands
 
 **The merge driver (fixed).** `mb merge-driver run` merged correctly and then
