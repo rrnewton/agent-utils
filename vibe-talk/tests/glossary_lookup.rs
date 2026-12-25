@@ -1513,3 +1513,64 @@ async fn reply_extraction_learns_the_bullet_list_it_asked_for() {
         .collect();
     assert_eq!(learned, ["zephyr", "frob"], "only the answers landed");
 }
+
+/// `#3461`: a moved source stops feeding the warm-up, through the real
+/// Discuss handler on a channel the daily cycle has opened to learned
+/// entries. The metric already called the row ungrounded, so a warm-up
+/// that kept teaching it was the server disagreeing with itself.
+#[tokio::test]
+async fn a_moved_source_doesnt_enter_the_discuss_warmup() {
+    let defining = message(1, "Zephyr is the in-memory cache for runners");
+    let source_id = defining.id.as_str().to_owned();
+    let backend = backend_with(vec![
+        defining,
+        message(2, "moonbase and zephyr both ran cleanly this morning"),
+    ]);
+    let (state, summarizer, dir) = cached_state_with(
+        backend,
+        true,
+        "[summaries]\ndaily_channels = [\"lead team\"]\n",
+    )
+    .await;
+    fill(&state).await;
+    file_row(
+        dir.path(),
+        &learned_row("moonbase", "a dangling old gloss", Some(WRITE_CHANNEL)),
+    );
+    let mut sourced = learned_row(
+        "zephyr",
+        "the in-memory cache for runners",
+        Some(WRITE_CHANNEL),
+    );
+    if let Some(vibe_talk::glossary_dynamic::GlossarySource::Message { message, .. }) =
+        &mut sourced.source
+    {
+        *message = source_id;
+    }
+    file_row(dir.path(), &sourced);
+
+    summarizer.answer_with("a short summary");
+    let app = vibe_talk::http::router(state);
+    let (status, body) = post(
+        &app,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/catchup"),
+        Some(WRITE_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let calls = summarizer.prompt_calls();
+    let prompt = &calls.last().expect("Discuss ran").1;
+    assert!(
+        prompt.contains("learned-glossary (unreviewed)"),
+        "the daily channel admits learned entries: {prompt}"
+    );
+    assert!(
+        prompt.contains("- zephyr — the in-memory cache for runners"),
+        "the sourced row still arrives: {prompt}"
+    );
+    assert!(
+        !prompt.contains("dangling old gloss"),
+        "the moved row taught the model anyway: {prompt}"
+    );
+}

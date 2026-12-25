@@ -15,8 +15,8 @@
 //! deleted when a new day's file is first written. A write is one `stat` and one
 //! appended line under a process lock held only for that append; pruning lists
 //! one small directory outside the lock. A failed append warns and never fails
-//! the lookup. Text fields pass through the deployment's secret redaction before
-//! they get here; no request header, token or cookie is ever recorded.
+//! the lookup. `file` passes text fields through the deployment's secret redaction
+//! before anything is written; no request header, token or cookie is ever recorded.
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -419,6 +419,46 @@ pub fn read_records(path: &Path) -> Vec<LookupRecord> {
         );
     }
     out
+}
+
+/// File one glossary lookup in the private WTF log, redacted. The page and
+/// the daily cycle share it, so an unattended lookup leaves the same trail.
+/// The record itself carries the redaction afterwards, because a probe
+/// answers with exactly what was logged.
+pub async fn file(state: &crate::state::AppState, record: &mut LookupRecord, now: jiff::Timestamp) {
+    // Redact every secret this deployment holds out of the free-text fields.
+    record.selected = crate::diagnostics::redacted(&record.selected, state);
+    record.context = crate::diagnostics::redacted(&record.context, state);
+    record.term = record
+        .term
+        .take()
+        .map(|t| crate::diagnostics::redacted(&t, state));
+    record.definition = record
+        .definition
+        .take()
+        .map(|d| crate::diagnostics::redacted(&d, state));
+    if state.config.summaries.wtf_lookup_log {
+        if let Some(state_dir) = state_dir_of(state.config.storage.path.as_deref()) {
+            let dir = log_dir(&state_dir);
+            let line = record.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                append(&dir, &line, now, DAY_CAP_BYTES, KEEP_DAYS)
+            })
+            .await;
+            match written {
+                Ok(Ok(Appended::Written)) => {}
+                Ok(Ok(Appended::Dropped { first })) => {
+                    if first {
+                        tracing::warn!(
+                            "WTF lookup log reached its daily cap; later lookups today are not logged"
+                        );
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!(error = %error, "WTF lookup log append failed"),
+                Err(error) => tracing::warn!(error = %error, "WTF lookup log task failed"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

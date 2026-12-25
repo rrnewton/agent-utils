@@ -368,6 +368,23 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
         Some(vec!["Moonbase".to_owned()])
     );
     assert_eq!(backend.posts.lock().expect("posts").len(), 1);
+    // The receipt names what the cycle spent (`#3461`): no standing
+    // question to read, a warm-up with nothing known in it yet, and two
+    // terms looked up for two model calls, one question posted from them.
+    let calibration = &held.calibration;
+    assert_eq!(calibration.term_cap, 2);
+    assert_eq!(calibration.pending.term_budget_used, 0);
+    assert_eq!(calibration.pending.extractions, 0);
+    let warmup = calibration.warmup.as_ref().expect("a warm-up ran");
+    assert!(warmup.kept.is_empty() && warmup.chars == 0, "{warmup:?}");
+    let learning = calibration.learning.as_ref().expect("learning ran");
+    assert_eq!(learning.term_budget_used, 2);
+    assert_eq!(learning.spend.model_calls, 2, "{learning:?}");
+    assert!(learning.spend.retrieval_searches > 0, "{learning:?}");
+    assert!(learning.unattempted.is_empty(), "{learning:?}");
+    assert_eq!(learning.question_terms, vec!["Moonbase".to_owned()]);
+    assert!(learning.question_posted);
+    assert_eq!(learning.outcomes.len(), 2);
 
     // The run recorded what Discuss understood, with the day it came from
     // (`#3447 daily-understanding-metric`). Quiesce was learned afterwards,
@@ -462,6 +479,23 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
         daily.channels[WRITE_CHANNEL].learned_terms,
         vec!["Moonbase".to_owned()]
     );
+    // Day two's receipt is day two's: one reply read for one model call,
+    // both learned terms in the warm-up it names, and nothing left to learn.
+    let calibration = &daily.channels[WRITE_CHANNEL].calibration;
+    assert_eq!(calibration.pending.term_budget_used, 1);
+    assert_eq!(calibration.pending.extractions, 1);
+    assert_eq!(calibration.pending.learned, vec!["Moonbase".to_owned()]);
+    assert_eq!(calibration.pending.spend.model_calls, 1, "{calibration:?}");
+    let warmup = calibration.warmup.as_ref().expect("a warm-up ran");
+    let kept: Vec<&str> = warmup.kept.iter().map(|term| term.term.as_str()).collect();
+    assert!(
+        kept.contains(&"Moonbase") && kept.contains(&"quiesce"),
+        "{warmup:?}"
+    );
+    let learning = calibration.learning.as_ref().expect("learning ran");
+    assert_eq!(learning.term_budget_used, 0);
+    assert_eq!(learning.spend.model_calls, 0);
+    assert!(learning.outcomes.is_empty() && learning.unattempted.is_empty());
     // Yesterday's definitions helped, and the series can say so: both terms
     // the day used were grounded before the model answered, and it reported
     // nothing unknown.
@@ -780,6 +814,18 @@ async fn an_unposted_intent_under_the_old_colon_key_posts_once_under_the_new_one
         pending.key
     );
     assert_eq!(pending.asked_ms, until + 1_000);
+    // Posting the intent isn't reading a reply, and the receipt says so.
+    let filed = load_state(&path).expect("state");
+    let calibration = &filed.channels[WRITE_CHANNEL].calibration;
+    assert!(calibration.pending.question_posted);
+    assert_eq!(calibration.pending.extractions, 0);
+    assert_eq!(
+        calibration.pending.unattempted,
+        vec![vibe_talk::glossary_calibration::UnattemptedTerm {
+            term: "Moonbase".to_owned(),
+            reason: vibe_talk::glossary_calibration::UnattemptedReason::AwaitingReply,
+        }]
+    );
 
     // The next due pass finds it posted and unanswered, since nobody used the
     // term after the question. It doesn't ask again, and the identity the
@@ -806,4 +852,151 @@ async fn an_unposted_intent_under_the_old_colon_key_posts_once_under_the_new_one
     assert_eq!(again.key, pending.key);
     assert_eq!(again.question_id, pending.question_id);
     assert!(again.posted);
+}
+
+/// `#3461`: a cap that defers a standing term and then covers none of the
+/// summary's unknowns leaves both halves named in the receipt, where the
+/// old state only carried a budget remainder that learning never spent from.
+#[tokio::test]
+async fn the_receipt_names_what_the_cap_left_unattempted() {
+    let base = base_ms();
+    let until = base + DAY;
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![message_at(
+        base + 3_600_000,
+        "agent",
+        "Delta and epsilon landed together, so a reader can now keep their place \
+         across both of them.",
+    )]);
+    let (state, summarizer, dir) = cached_state(backend.clone(), &daily_config(true)).await;
+    fill(&state).await;
+
+    // A posted question carrying three terms against a cap of two. Nobody
+    // used any of them after it, so the two extractions that run spend a
+    // search apiece and no model call.
+    let mut daily = DailyState {
+        v: 1,
+        channels: std::collections::BTreeMap::new(),
+    };
+    daily.channels.insert(
+        WRITE_CHANNEL.to_owned(),
+        ChannelState {
+            pending_question: Some(PendingQuestion {
+                question_id: Some("999000111".to_owned()),
+                asked_ms: base,
+                terms: vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
+                key: format!("daily-glossary-0123456789abcdef-{base}"),
+                posted: true,
+                reply_to: None,
+            }),
+            asked_terms: vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
+            ..ChannelState::default()
+        },
+    );
+    let path = dir.path().join("daily-summaries/state.json");
+    save_state(&path, &daily).expect("seed the standing question");
+    summarizer.answer_prompts_with(vec![
+        "## Product changes\n\nA reader can keep their place across both surfaces.\n\n\
+         ## Ops and infrastructure\n\nNothing blocked the feature.\n\n\
+         ## Terms I didn't understand\n- delta\n- epsilon"
+            .to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    assert_eq!(
+        backend.posts.lock().expect("posts").len(),
+        0,
+        "no new question"
+    );
+
+    let filed = load_state(&path).expect("state");
+    let held = &filed.channels[WRITE_CHANNEL];
+    // The deferred term moves to the front of the standing question, as it
+    // always has, and the two nobody answered stand behind it.
+    assert_eq!(
+        held.pending_question
+            .as_ref()
+            .map(|pending| pending.terms.clone()),
+        Some(vec![
+            "gamma".to_owned(),
+            "alpha".to_owned(),
+            "beta".to_owned()
+        ])
+    );
+    use vibe_talk::glossary_calibration::{UnattemptedReason, UnattemptedTerm};
+    let calibration = &held.calibration;
+    assert_eq!(calibration.pending.term_budget_used, 2);
+    assert_eq!(calibration.pending.extractions, 2);
+    assert_eq!(calibration.pending.spend.model_calls, 0, "{calibration:?}");
+    assert_eq!(
+        calibration.pending.spend.retrieval_searches, 2,
+        "{calibration:?}"
+    );
+    assert_eq!(
+        calibration.pending.unattempted,
+        vec![UnattemptedTerm {
+            term: "gamma".to_owned(),
+            reason: UnattemptedReason::TermCap
+        }]
+    );
+    let learning = calibration.learning.as_ref().expect("learning ran");
+    assert_eq!(learning.term_budget_used, 0);
+    assert_eq!(learning.spend.model_calls, 0);
+    assert_eq!(
+        learning.unattempted,
+        vec![
+            UnattemptedTerm {
+                term: "delta".to_owned(),
+                reason: UnattemptedReason::TermCap
+            },
+            UnattemptedTerm {
+                term: "epsilon".to_owned(),
+                reason: UnattemptedReason::TermCap
+            },
+        ],
+        "capped terms aren't misses, and nobody asked about them either"
+    );
+    assert!(learning.question_terms.is_empty());
+}
+
+/// `#3461`: calibration adds no automated request. With asking off, a term
+/// learning couldn't define stands in the receipt as unasked and nowhere else.
+#[tokio::test]
+async fn asking_off_still_posts_nothing_and_says_why() {
+    let base = base_ms();
+    let until = base + DAY;
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![message_at(
+        base + 3_600_000,
+        "agent",
+        "Moonbase still owns the nightly cache sweep, and search now finds \
+         bookmarked passages by their words.",
+    )]);
+    let (state, summarizer, dir) = cached_state(backend.clone(), &daily_config(false)).await;
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![
+        "## Product changes\n\nSearch finds a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nThe nightly sweep ran cleanly.\n\n\
+         ## Terms I didn't understand\n- Moonbase"
+            .to_owned(),
+        "{\"term\": null}".to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    assert_eq!(backend.posts.lock().expect("posts").len(), 0);
+    let filed = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    let held = &filed.channels[WRITE_CHANNEL];
+    assert!(held.pending_question.is_none());
+    let learning = held.calibration.learning.as_ref().expect("learning ran");
+    assert_eq!(learning.term_budget_used, 1);
+    assert_eq!(learning.spend.model_calls, 1, "{learning:?}");
+    assert_eq!(
+        learning.unasked,
+        vec![vibe_talk::glossary_calibration::UnattemptedTerm {
+            term: "Moonbase".to_owned(),
+            reason: vibe_talk::glossary_calibration::UnattemptedReason::AskingDisabled,
+        }]
+    );
 }

@@ -1,6 +1,6 @@
 ---
 title: 'glossary-calibration: Daily schedules the feedback loop instead of containing it'
-status: open
+status: in_progress
 priority: 1
 issue_type: feature
 assignee: mu-bigprogram
@@ -8,7 +8,9 @@ labels:
 - vibe-talk
 - glossary
 created_at: 2026-12-25T17:15:57.490087795+00:00
-updated_at: 2026-12-25T17:15:57.490087795+00:00
+updated_at: 2026-12-25T20:16:09.562403222+00:00
+claimed_at: 2026-12-25T20:16:09.562403222+00:00
+claimed_until: 2026-12-27T20:16:09.562274999+00:00
 ---
 
 # Description

@@ -14,12 +14,14 @@
 //! the owner's standing mark-own setting decides where it starts, as it does
 //! for every post this server makes (`#549 own-read-stored`).
 //!
-//! Unknown terms go through the same cache-and-documents lookup a reader's
-//! WTF? press uses, capped per channel per day. Asking the coding agent
-//! needs its own switch, because that posts unattended in the bot's name;
-//! where it's on, one batched question per channel stands at a time and a
-//! later run extracts sourced definitions from the reply. Learned entries
-//! then join later warm-ups through [`super::api::discuss_warmup`].
+//! The glossary loop itself lives in [`crate::glossary_calibration`]
+//! (`#3461`): replies to a standing question, the warm-up, and learning
+//! from unknown terms through the same cache-and-documents lookup a
+//! reader's WTF? press uses, capped per channel per day. This module
+//! schedules those steps around the fetch and the model calls and files
+//! the receipt they return, which names what calibration spent and what
+//! it left unattempted. Asking the coding agent still needs its own
+//! switch, because that posts unattended in the bot's name.
 //!
 //! A run that summarised, found no substantive rows held, or couldn't prove a quiet period also writes one understanding
 //! record (`#3447 daily-understanding-metric`, [`crate::understanding`]), so
@@ -35,41 +37,20 @@ use serde::{Deserialize, Serialize};
 
 use super::api;
 use crate::auth::Scope;
-use crate::model::{ChannelId, ChannelInfo, Message};
+use crate::model::{ChannelId, ChannelInfo};
 use crate::state::AppState;
 
 /// How long one channel waits between daily attempts, success or failure.
 pub const DAILY_INTERVAL_MS: i64 = 24 * 60 * 60 * 1_000;
 /// How often the scheduler looks for a due channel.
 pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-/// How long an unanswered glossary question blocks a new one.
-const PENDING_QUESTION_MS: i64 = 7 * DAILY_INTERVAL_MS;
 /// The state file's directory under the deployment's state directory.
 const STATE_SUBDIR: &str = "daily-summaries";
 /// The state file itself. One file, because channels are its entries and
 /// nothing fixed shares the directory with it.
 const STATE_FILE: &str = "state.json";
 
-/// One batched glossary question still waiting for its coding agent.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingQuestion {
-    /// The question message's id, where the provider named one.
-    pub question_id: Option<String>,
-    /// When the question was posted, in Unix milliseconds.
-    pub asked_ms: i64,
-    /// Terms the deeper search couldn't define.
-    pub terms: Vec<String>,
-    /// Stable idempotency key, filed with the intent before any post.
-    #[serde(default)]
-    pub key: String,
-    /// Whether the provider answered the post. An unposted intent is
-    /// retried under the same key, never asked as a new question.
-    #[serde(default)]
-    pub posted: bool,
-    /// The message the question replies to, where one used a term.
-    #[serde(default)]
-    pub reply_to: Option<String>,
-}
+pub use crate::glossary_calibration::PendingQuestion;
 
 /// What the daily job last did for one channel.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +84,11 @@ pub struct ChannelState {
     /// Time between the previous period's end and this one's start.
     #[serde(default)]
     pub gap_ms: i64,
+    /// What calibration spent and left unattempted on the last run
+    /// (`#3461`). Absent fields read as a run from before the receipt,
+    /// so an older state file keeps its questions and its attempt bound.
+    #[serde(default)]
+    pub calibration: crate::glossary_calibration::CalibrationReceipt,
 }
 
 /// The daily job's whole durable state.
@@ -363,6 +349,12 @@ pub async fn run_pass(state: &AppState, now_ms: i64) -> Result<PassReport, Strin
         held.period = Some((now_ms.saturating_sub(DAILY_INTERVAL_MS), now_ms));
         held.glossary_failures.clear();
         held.learned_terms.clear();
+        // A fresh receipt rides with the attempt, so a crash can't leave
+        // yesterday's spend standing under today's period.
+        held.calibration = crate::glossary_calibration::CalibrationReceipt {
+            term_cap: state.config.summaries.daily_glossary_terms,
+            ..crate::glossary_calibration::CalibrationReceipt::default()
+        };
         // Filed before the fetch, the model, or any post. A failure to file
         // it stops the pass, because running without the bound is worse
         // than missing a day.
@@ -414,6 +406,33 @@ fn period_label(state: &AppState, from_ms: i64, until_ms: i64) -> String {
     )
 }
 
+/// Lift one channel's glossary fields out of Daily's record.
+fn take_glossary(
+    daily: &mut DailyState,
+    channel_id: &str,
+) -> crate::glossary_calibration::ChannelGlossary {
+    let held = daily.channels.get_mut(channel_id).expect("attempt filed");
+    crate::glossary_calibration::ChannelGlossary {
+        pending_question: held.pending_question.take(),
+        asked_terms: std::mem::take(&mut held.asked_terms),
+        learned_terms: std::mem::take(&mut held.learned_terms),
+        glossary_failures: std::mem::take(&mut held.glossary_failures),
+    }
+}
+
+fn put_glossary(
+    daily: &mut DailyState,
+    channel_id: &str,
+    glossary: &crate::glossary_calibration::ChannelGlossary,
+) {
+    if let Some(held) = daily.channels.get_mut(channel_id) {
+        held.pending_question = glossary.pending_question.clone();
+        held.asked_terms = glossary.asked_terms.clone();
+        held.learned_terms = glossary.learned_terms.clone();
+        held.glossary_failures = glossary.glossary_failures.clone();
+    }
+}
+
 async fn run_channel(
     state: &AppState,
     channel: &ChannelInfo,
@@ -425,7 +444,31 @@ async fn run_channel(
     let began = std::time::Instant::now();
     // Replies to an earlier glossary question first, so a definition the
     // coding agent already gave can warm up today's summary.
-    let glossary_used = resolve_pending(state, channel, until_ms, path, daily).await;
+    let mut glossary = take_glossary(daily, channel.id.as_str());
+    let pending_receipt = {
+        let mut persist = |held: &crate::glossary_calibration::ChannelGlossary| {
+            put_glossary(daily, channel.id.as_str(), held);
+            save_state(path, daily)
+        };
+        let describe = |error| api::glossary_resolve_error(error).summary();
+        let mut host = crate::glossary_calibration::Host {
+            persist: &mut persist,
+            describe_resolve_error: &describe,
+        };
+        crate::glossary_calibration::pending_replies(
+            state,
+            channel,
+            until_ms,
+            &mut glossary,
+            &mut host,
+        )
+        .await
+    };
+    put_glossary(daily, channel.id.as_str(), &glossary);
+    let glossary_used = pending_receipt.term_budget_used;
+    if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+        held.calibration.pending = pending_receipt;
+    }
 
     let agent = state
         .catchup_summarizer
@@ -575,8 +618,25 @@ async fn run_channel(
     } else {
         ""
     };
-    let (prompt, warmup, warmup_fingerprint) =
-        api::with_discuss_warmup(state, channel.id.as_str(), &built.prompt);
+    // The metric's own snapshot, so the warm-up and the record can't
+    // disagree about a source that moved between two glossary reads.
+    let warmup = crate::glossary_calibration::discuss_warmup_from(
+        state,
+        channel.id.as_str(),
+        &built.prompt,
+        &definitions,
+    );
+    if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+        held.calibration.warmup = Some(warmup.receipt());
+    }
+    let warmup_fingerprint = warmup.fingerprint;
+    let warmup_terms: Vec<String> = warmup.kept.iter().map(|term| term.term.clone()).collect();
+    let warmup = warmup.text;
+    let prompt = if warmup.is_empty() {
+        built.prompt.clone()
+    } else {
+        format!("{warmup}\n\n{}", built.prompt)
+    };
     let system = crate::catchup::DAILY_SYSTEM_PROMPT;
     let model_began = std::time::Instant::now();
     let raw = if chunks.len() <= 1 {
@@ -784,17 +844,44 @@ async fn run_channel(
     if let Err(why) = save_state(path, daily) {
         tracing::error!(channel = %channel.id, why = %why, "daily receipt save failed after summary");
     }
-    let cycle = learn_terms(
-        state,
-        channel,
-        until_ms.saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX)),
-        path,
-        &messages,
-        &unknown_terms,
-        glossary_used,
-        daily,
-    )
-    .await;
+    let mut glossary = take_glossary(daily, channel.id.as_str());
+    let learning = {
+        let mut persist = |held: &crate::glossary_calibration::ChannelGlossary| {
+            put_glossary(daily, channel.id.as_str(), held);
+            save_state(path, daily)
+        };
+        let describe = |error| api::glossary_resolve_error(error).summary();
+        let mut host = crate::glossary_calibration::Host {
+            persist: &mut persist,
+            describe_resolve_error: &describe,
+        };
+        crate::glossary_calibration::learn_after_summary(
+            state,
+            channel,
+            crate::glossary_calibration::LearningRequest {
+                now_ms: until_ms
+                    .saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX)),
+                messages: &messages,
+                unknown_terms: &unknown_terms,
+                unknown_terms_cut_by_parser: parsed_unknowns
+                    .listed
+                    .saturating_sub(unknown_terms.len()),
+                term_budget_used: glossary_used,
+            },
+            &mut glossary,
+            &mut host,
+        )
+        .await
+    };
+    put_glossary(daily, channel.id.as_str(), &glossary);
+    let cycle: Vec<(String, crate::understanding::TermOutcome)> = learning
+        .outcomes
+        .iter()
+        .map(|held| (held.term.clone(), held.outcome.clone()))
+        .collect();
+    if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+        held.calibration.learning = Some(learning);
+    }
     let newly_learned: Vec<String> = daily
         .channels
         .get(channel.id.as_str())
@@ -820,7 +907,7 @@ async fn run_channel(
             model,
             prompt_fingerprint: crate::understanding::fingerprint(system),
             warmup_fingerprint,
-            warmup,
+            warmup_terms,
             coverage,
             truncated,
             gap_ms,
@@ -880,451 +967,6 @@ fn file_understanding(
     }
 }
 
-fn note_glossary_failure(state: &AppState, held: &mut ChannelState, why: String) {
-    // Bounded, because this file is a standing receipt rather than a log.
-    if held.glossary_failures.len() < 10 {
-        held.glossary_failures
-            .push(crate::diagnostics::redacted(&why, state));
-    }
-}
-
-async fn resolve_pending(
-    state: &AppState,
-    channel: &ChannelInfo,
-    now_ms: i64,
-    path: &Path,
-    daily: &mut DailyState,
-) -> usize {
-    let cap = state.config.summaries.daily_glossary_terms;
-    if cap == 0 || !state.config.summaries.daily_ask_coding_agent {
-        return 0;
-    }
-    let Some(pending) = daily
-        .channels
-        .get(channel.id.as_str())
-        .and_then(|held| held.pending_question.clone())
-    else {
-        return 0;
-    };
-    if pending.key.is_empty() || now_ms.saturating_sub(pending.asked_ms) >= PENDING_QUESTION_MS {
-        if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-            held.pending_question = None;
-        }
-        return 0;
-    }
-    if !pending.posted {
-        // Intent survived a crash or partial post: same key, same question,
-        // but only inside the same seven-day bound as a posted one.
-        post_question(state, channel, path, daily).await;
-        return 0;
-    }
-    let mut unresolved: Vec<String> = pending.terms.iter().skip(cap).cloned().collect();
-    let used = pending.terms.len().min(cap);
-    let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
-    for term in pending.terms.iter().take(cap) {
-        // A learned row whose source still links settles the term; a
-        // moved one doesn't, so the reply may replace it.
-        if held.learned.iter().any(|row| {
-            row.source_still_links && row.row.norm == crate::glossary_dynamic::normalize(term)
-        }) {
-            continue;
-        }
-        match crate::glossary_resolver::extract_reply(
-            state,
-            Scope::Read,
-            channel.id.as_str(),
-            term,
-            pending.question_id.as_deref(),
-            pending.asked_ms,
-            crate::glossary_resolver::Budget::reply(),
-            &mut crate::glossary_resolver::Spend::default(),
-        )
-        .await
-        {
-            Ok(Some(_)) => {
-                if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                    if !held.learned_terms.contains(term) {
-                        held.learned_terms.push(term.clone());
-                    }
-                }
-            }
-            Ok(None) => unresolved.push(term.clone()),
-            Err(why) => {
-                unresolved.push(term.clone());
-                if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                    note_glossary_failure(
-                        state,
-                        held,
-                        format!("extracting {term:?} from the agent reply failed: {why}"),
-                    );
-                }
-            }
-        }
-    }
-    if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-        held.pending_question = if unresolved.is_empty()
-            || now_ms.saturating_sub(pending.asked_ms) >= PENDING_QUESTION_MS
-        {
-            None
-        } else {
-            Some(PendingQuestion {
-                terms: unresolved,
-                ..pending
-            })
-        };
-    }
-    used
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn learn_terms(
-    state: &AppState,
-    channel: &ChannelInfo,
-    now_ms: i64,
-    path: &Path,
-    messages: &[Message],
-    unknown_terms: &[String],
-    used: usize,
-    daily: &mut DailyState,
-) -> Vec<(String, crate::understanding::TermOutcome)> {
-    let cap = state
-        .config
-        .summaries
-        .daily_glossary_terms
-        .saturating_sub(used);
-    let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
-    use crate::understanding::TermOutcome;
-    let mut seen = std::collections::HashSet::new();
-    let mut outcomes: Vec<(String, TermOutcome)> = Vec::new();
-    let mut candidates = Vec::new();
-    for term in unknown_terms {
-        if !seen.insert(crate::glossary_dynamic::normalize(term)) {
-            continue;
-        }
-        // Cheap grounding, the resolver's boundary: reviewed, or a
-        // learned row whose source still links. A moved row becomes a
-        // candidate again rather than counting as known.
-        let defined = held.reviewed.iter().any(|h| {
-            crate::glossary_dynamic::normalize(&h.term) == crate::glossary_dynamic::normalize(term)
-        }) || held.learned.iter().any(|row| {
-            row.source_still_links && row.row.norm == crate::glossary_dynamic::normalize(term)
-        });
-        if defined {
-            outcomes.push((term.clone(), TermOutcome::AlreadyDefined));
-        } else if term.trim().is_empty()
-            || term.chars().count() > crate::glossary_dynamic::MAX_SELECTION_CHARS
-            || term.split_whitespace().count() > crate::glossary_dynamic::MAX_TERM_WORDS
-        {
-            outcomes.push((term.clone(), TermOutcome::Ineligible));
-        } else if candidates.len() >= cap {
-            outcomes.push((term.clone(), TermOutcome::Capped));
-        } else {
-            candidates.push(term.clone());
-        }
-    }
-    let mut unresolved = Vec::new();
-    // One resolution for the batch. Daily still decides how many terms
-    // it sends and in what order; only the model calls form a shared
-    // pool, and retrieval searches and time stay caps on each term, so
-    // a pathological first term can't spend what the later ones were
-    // given and leave them reading as misses. Batching does move the
-    // lookup logs, though: they write after the whole batch in seed
-    // order rather than between terms, which can carry a record across
-    // a UTC day file and loses the batch's records to a crash
-    // mid-cycle, where the learned rows themselves already landed.
-    let seeds: Vec<crate::glossary_resolver::Seed> = candidates
-        .iter()
-        .map(|term| crate::glossary_resolver::Seed {
-            selected: term.clone(),
-            context: messages
-                .iter()
-                .find(|message| {
-                    message
-                        .content
-                        .to_lowercase()
-                        .contains(&term.to_lowercase())
-                })
-                .map(|message| {
-                    message
-                        .content
-                        .chars()
-                        .take(crate::glossary_dynamic::MAX_CONTEXT_CHARS)
-                        .collect::<String>()
-                })
-                .unwrap_or_default(),
-            message_id: None,
-        })
-        .collect();
-    let resolution = if seeds.is_empty() {
-        crate::glossary_resolver::Resolution::default()
-    } else {
-        crate::glossary_resolver::resolve(
-            state,
-            channel.id.as_str(),
-            &seeds,
-            crate::glossary_resolver::Budget::lookup(state).for_terms(seeds.len()),
-            crate::glossary_resolver::Policy::daily(),
-        )
-        .await
-    };
-    for ((term, answer), mut record) in candidates
-        .into_iter()
-        .zip(resolution.seeds)
-        .zip(resolution.traces)
-    {
-        if record.outcome.is_empty() && answer.error.is_some() {
-            record.outcome = "error".to_owned();
-        }
-        api::log_glossary_lookup(state, &mut record, jiff::Timestamp::now()).await;
-        use crate::glossary_resolver::SeedState;
-        if let Some(error) = answer.error {
-            outcomes.push((term.clone(), TermOutcome::LookupError));
-            unresolved.push(term.clone());
-            if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                note_glossary_failure(
-                    state,
-                    held,
-                    format!(
-                        "deeper search for {term:?} failed: {}",
-                        api::glossary_resolve_error(error).summary()
-                    ),
-                );
-            }
-        } else if answer.state == SeedState::Found && answer.saved {
-            outcomes.push((term.clone(), TermOutcome::DefinedAfterSummary));
-            if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                if !held.learned_terms.contains(&answer.term) {
-                    held.learned_terms.push(answer.term);
-                }
-            }
-        } else if answer.state == SeedState::Found
-            && crate::glossary_dynamic::normalize(&answer.term)
-                == crate::glossary_dynamic::normalize(&term)
-        {
-            outcomes.push((
-                term.clone(),
-                if answer.cached {
-                    TermOutcome::FoundExisting
-                } else {
-                    TermOutcome::FoundUnsaved
-                },
-            ));
-        } else if answer.state == SeedState::Found {
-            outcomes.push((term.clone(), TermOutcome::FoundPrefix));
-            unresolved.push(term);
-        } else if answer.state == SeedState::Unattempted {
-            // Daily gives the batch one model call per term, so this
-            // can't arise today. It still mustn't fold into a miss if
-            // that changes: Daily caps a term nobody looked up rather
-            // than asking the coding agent about it as unknown.
-            outcomes.push((term, TermOutcome::Capped));
-        } else {
-            // A usage-only term lands here with its source messages held
-            // on the resolver's node, which is what a definition request
-            // will point at. The pending question itself doesn't change
-            // in this slice.
-            outcomes.push((term.clone(), TermOutcome::NotFound));
-            unresolved.push(term);
-        }
-    }
-    if unresolved.is_empty() || !state.config.summaries.daily_ask_coding_agent {
-        return outcomes;
-    }
-    if daily
-        .channels
-        .get(channel.id.as_str())
-        .is_some_and(|held| held.pending_question.is_some())
-    {
-        return outcomes;
-    }
-    ask_coding_agent(state, channel, now_ms, path, messages, unresolved, daily).await;
-    outcomes
-}
-
-/// A fixed-width key for one glossary question. Channel ids have no length
-/// or charset bound upstream, so the raw id travels as an FNV-1a fingerprint.
-fn glossary_question_key(channel_id: &str, now_ms: i64) -> String {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let fingerprint = channel_id.bytes().fold(OFFSET, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(PRIME)
-    });
-    format!("daily-glossary-{fingerprint:016x}-{now_ms}")
-}
-
-async fn ask_coding_agent(
-    state: &AppState,
-    channel: &ChannelInfo,
-    now_ms: i64,
-    path: &Path,
-    messages: &[Message],
-    terms: Vec<String>,
-    daily: &mut DailyState,
-) {
-    if !channel.writable {
-        if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-            note_glossary_failure(
-                state,
-                held,
-                "the coding agent wasn't asked, because this channel isn't writable".to_owned(),
-            );
-        }
-        return;
-    }
-    let asked = daily
-        .channels
-        .get(channel.id.as_str())
-        .map(|held| held.asked_terms.clone())
-        .unwrap_or_default();
-    let terms: Vec<String> = terms
-        .into_iter()
-        .filter(|term| !asked.contains(&crate::glossary_dynamic::normalize(term)))
-        .collect();
-    if terms.is_empty() {
-        return;
-    }
-    // Reply to a message that used a term, as the page's Ask button does,
-    // so the coding agent sees it where its own report stands.
-    let reply_to = terms.iter().find_map(|term| {
-        messages
-            .iter()
-            .find(|m| m.content.to_lowercase().contains(&term.to_lowercase()))
-            .map(|m| m.id.as_str().to_owned())
-    });
-    let key = glossary_question_key(channel.id.as_str(), now_ms);
-    if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-        for term in &terms {
-            let norm = crate::glossary_dynamic::normalize(term);
-            if !held.asked_terms.contains(&norm) {
-                held.asked_terms.push(norm);
-            }
-        }
-        let excess = held.asked_terms.len().saturating_sub(500);
-        held.asked_terms.drain(..excess);
-        held.pending_question = Some(PendingQuestion {
-            question_id: None,
-            asked_ms: now_ms,
-            terms,
-            key,
-            posted: false,
-            reply_to,
-        });
-    }
-    // Intent before the external side effect. A crash or partial post
-    // leaves this exact question and key to reconcile, not a new one.
-    if let Err(why) = save_state(path, daily) {
-        if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-            if let Some(question) = held.pending_question.take() {
-                let norms: Vec<_> = question
-                    .terms
-                    .iter()
-                    .map(|term| crate::glossary_dynamic::normalize(term))
-                    .collect();
-                held.asked_terms.retain(|term| !norms.contains(term));
-            }
-            note_glossary_failure(state, held, format!("glossary intent wasn't filed: {why}"));
-        }
-        return;
-    }
-    post_question(state, channel, path, daily).await;
-}
-
-async fn post_question(
-    state: &AppState,
-    channel: &ChannelInfo,
-    path: &Path,
-    daily: &mut DailyState,
-) {
-    let Some(pending) = daily
-        .channels
-        .get(channel.id.as_str())
-        .and_then(|held| held.pending_question.clone())
-    else {
-        return;
-    };
-    if pending.posted || !channel.writable {
-        return;
-    }
-    let pending = if crate::ops::validate_idempotency_key(&pending.key).is_err() {
-        // Validation runs before any claim, so this key provably posted nothing.
-        let key = glossary_question_key(channel.id.as_str(), pending.asked_ms);
-        if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-            if let Some(question) = &mut held.pending_question {
-                question.key.clone_from(&key);
-            }
-        }
-        if save_state(path, daily).is_err() {
-            return;
-        }
-        PendingQuestion { key, ..pending }
-    } else {
-        pending
-    };
-    let list = pending
-        .terms
-        .iter()
-        .map(|term| {
-            let safe = crate::diagnostics::redacted(term, state);
-            let safe = crate::untrusted::one_line(&crate::untrusted::neutralize(&safe))
-                .replace('@', "@\u{200b}");
-            format!("- {safe}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = format!(
-        "The daily Discuss summary couldn't define these terms from the channel history or \
-         fetched documents. Please define each one in one sentence, in a single reply, so \
-         the glossary can learn them for future summaries:\n\n{list}"
-    );
-    let asked_ms = pending.asked_ms;
-    match crate::ops::reply_scoped(
-        state,
-        channel.id.as_str(),
-        &text,
-        pending.reply_to.as_deref(),
-        None,
-        false,
-        false,
-        None,
-        Some(&pending.key),
-    )
-    .await
-    {
-        Ok((_, posted, _)) => {
-            if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                if let Some(question) = &mut held.pending_question {
-                    question.question_id = Some(posted.id.as_str().to_owned());
-                    question.asked_ms = posted.created_ms().unwrap_or(asked_ms);
-                    question.posted = true;
-                }
-            }
-        }
-        Err(crate::ops::OpError::PartiallyPosted {
-            first: Some(first), ..
-        }) => {
-            if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                if let Some(question) = &mut held.pending_question {
-                    question.question_id = Some(first.id.as_str().to_owned());
-                    question.asked_ms = first.created_ms().unwrap_or(asked_ms);
-                    question.posted = true;
-                }
-            }
-        }
-        Err(error) => {
-            if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                note_glossary_failure(
-                    state,
-                    held,
-                    format!("asking the coding agent failed; intent stands: {error}"),
-                );
-            }
-        }
-    }
-    if let Err(why) = save_state(path, daily) {
-        tracing::error!(channel = %channel.id, why = %why, "daily glossary receipt save failed");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1360,24 +1002,20 @@ mod tests {
         );
         save_state(&path, &daily).expect("file the state");
         assert_eq!(load_state(&path).expect("read it back"), daily);
+        // A state file from before the calibration receipt keeps its
+        // attempt bound and its standing question (`#3461`).
+        let mut older: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("state")).expect("json");
+        older["channels"]["c1"]
+            .as_object_mut()
+            .expect("channel")
+            .remove("calibration");
+        std::fs::write(&path, older.to_string()).expect("older state");
+        assert_eq!(load_state(&path).expect("older state reads"), daily);
         std::fs::write(&path, "not json").expect("break it");
         assert!(
             load_state(&path).is_err(),
             "guessing at broken state would spend calls the bound prevents"
-        );
-    }
-
-    #[test]
-    fn every_channel_id_mints_a_key_the_poster_accepts() {
-        let long = "spaces/".to_owned() + &"x".repeat(200);
-        for id in ["spaces/A", "spaces:A", "spaces-A", &long, "チャンネル/123"] {
-            let key = glossary_question_key(id, 1_700_000_000_000);
-            assert_eq!(key.len(), 45, "{id}: {key}");
-            assert!(crate::ops::validate_idempotency_key(&key).is_ok(), "{key}");
-        }
-        assert_ne!(
-            glossary_question_key("spaces/A", 1),
-            glossary_question_key("spaces:A", 1)
         );
     }
 }

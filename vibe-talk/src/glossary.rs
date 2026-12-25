@@ -3,12 +3,9 @@
 //! The committed file `vibe-talk/prompts/discuss-glossary.md` is the source of
 //! truth for definitions: one short line per term, human-reviewed, because a
 //! wrong gloss is worse than an unknown term. Nothing here invents a
-//! definition. Generation is deterministic over its inputs — the committed
-//! entries, the unknown-term frequencies from [`crate::unknown_terms_log`],
-//! and the channel window — so the same inputs always select the same warm-up
-//! text, and any edit to the glossary file moves the warm-up fingerprint and
-//! invalidates the cached warm-up. Tool-call retrieval of definitions is
-//! deliberately not built; it is the recorded follow-up.
+//! definition. This module parses and renders that file and measures it;
+//! [`crate::glossary_calibration`] decides what a window's warm-up carries,
+//! and the report below asks it rather than keeping a second selection.
 
 use std::collections::BTreeMap;
 
@@ -221,162 +218,6 @@ pub fn build_glossary(
     out
 }
 
-/// Occurrences of `needle` in `haystack` (both already lowercased), non-overlapping.
-fn occurrences(haystack: &str, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    haystack.match_indices(needle).count()
-}
-
-/// Entries in relevance order for one window: window hits descending, then
-/// unknown-term tally descending, then term ascending. A total order, so the
-/// ranking is deterministic for the same inputs.
-#[must_use]
-pub fn ranked_entries(
-    entries: &[GlossaryEntry],
-    window_text: &str,
-    tallies: &[TermTally],
-) -> Vec<GlossaryEntry> {
-    let window_lower = window_text.to_lowercase();
-    let tally_of = |term: &str| -> usize {
-        tallies
-            .iter()
-            .find(|tally| tally.term.eq_ignore_ascii_case(term))
-            .map(|tally| tally.count)
-            .unwrap_or(0)
-    };
-    let mut ranked: Vec<(usize, usize, GlossaryEntry)> = entries
-        .iter()
-        .map(|entry| {
-            (
-                occurrences(&window_lower, &entry.term.to_lowercase()),
-                tally_of(&entry.term),
-                entry.clone(),
-            )
-        })
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| {
-            a.2.term
-                .to_lowercase()
-                .cmp(&b.2.term.to_lowercase())
-                .then_with(|| a.2.term.cmp(&b.2.term))
-        })
-    });
-    ranked.into_iter().map(|(_, _, entry)| entry).collect()
-}
-
-/// The entries kept for one window under a character budget, and how many were dropped.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Selection {
-    /// Kept entries, most relevant first.
-    pub kept: Vec<GlossaryEntry>,
-    /// Entries left out to fit the budget.
-    pub dropped: usize,
-}
-
-/// Warm-up header shared with `catchup::assemble_warmup`.
-pub const WARMUP_HEADER: &str =
-    "Reference material for the work this channel discusses (background only; \
-     the messages after it are the news):";
-
-/// Select the entries Discuss should see for `window_text` within `max_chars`.
-///
-/// Relevance is mechanical: count each term's occurrences in the window
-/// (case-insensitive), then rank by window hits descending, unknown-term
-/// tally descending, term ascending — a total order, so the same glossary,
-/// window, tallies, and budget always keep the same entries in the same
-/// order. Entries are added greedily in rank order while the assembled
-/// warm-up (header, heading, lines) stays within `max_chars`; an entry that
-/// does not fit is skipped and a shorter later one may still fit. With no
-/// window hits the order falls back to tally then term, so a small glossary
-/// is included whole whenever it fits.
-#[must_use]
-pub fn select_for_window(
-    entries: &[GlossaryEntry],
-    window_text: &str,
-    tallies: &[TermTally],
-    max_chars: usize,
-) -> Selection {
-    if entries.is_empty() || max_chars == 0 {
-        return Selection {
-            kept: Vec::new(),
-            dropped: entries.len(),
-        };
-    }
-    let ranked = ranked_entries(entries, window_text, tallies);
-
-    // Assemble incrementally so the budget covers header and heading too.
-    let mut text = String::from(WARMUP_HEADER);
-    text.push_str("\n\n## Reference: discuss-glossary.md\n");
-    let mut kept: Vec<GlossaryEntry> = Vec::new();
-    for entry in &ranked {
-        let line = entry.prompt_line();
-        // Each kept line costs its text plus one newline separator.
-        if text.chars().count() + line.chars().count() + 1 > max_chars {
-            continue;
-        }
-        text.push_str(&line);
-        text.push('\n');
-        kept.push(entry.clone());
-    }
-    Selection {
-        dropped: entries.len() - kept.len(),
-        kept,
-    }
-}
-
-/// Assemble the glossary warm-up for one window: header, heading, kept lines.
-///
-/// The result never exceeds `max_chars` characters (empty when the budget is
-/// zero or no entry fits). When entries were dropped and the note itself
-/// fits, it ends with `[glossary: N term(s) omitted to fit budget]`.
-#[must_use]
-pub fn assemble_glossary_warmup(
-    entries: &[GlossaryEntry],
-    window_text: &str,
-    tallies: &[TermTally],
-    max_chars: usize,
-) -> (String, Selection) {
-    let selection = select_for_window(entries, window_text, tallies, max_chars);
-    if selection.kept.is_empty() {
-        return (String::new(), selection);
-    }
-    let mut text = String::from(WARMUP_HEADER);
-    text.push_str("\n\n## Reference: discuss-glossary.md\n");
-    for entry in &selection.kept {
-        text.push_str(&entry.prompt_line());
-        text.push('\n');
-    }
-    let mut text = text.trim_end().to_owned();
-    if selection.dropped > 0 {
-        let note = format!(
-            "\n[glossary: {} term(s) omitted to fit budget]",
-            selection.dropped
-        );
-        if text.chars().count() + note.chars().count() <= max_chars {
-            text.push_str(&note);
-        }
-    }
-    (text, selection)
-}
-
-/// Fingerprint of a selection: file fingerprint combined with the text hash.
-///
-/// Mixing in the assembled text means any glossary edit that changes what
-/// Discuss sees changes the fingerprint, even at the same file length and
-/// modification instant.
-#[must_use]
-pub fn selection_fingerprint(files_fingerprint: u64, text: &str) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    files_fingerprint.hash(&mut hasher);
-    text.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// Parsed `glossary-report` options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlossaryReportOptions {
@@ -475,12 +316,45 @@ pub fn run_glossary_report(options: &GlossaryReportOptions) -> String {
     );
     if let Some(window_path) = &options.window_path {
         let window = std::fs::read_to_string(window_path).unwrap_or_default();
-        let (warmup, selection) =
-            assemble_glossary_warmup(&entries, &window, &[], options.max_chars);
-        let window_lower = window.to_lowercase();
+        // The real assembly, reviewed entries alone: a term whose
+        // closure doesn't fit whole drops
+        // here exactly as it would for Discuss.
+        let files = if entries.is_empty() {
+            Vec::new()
+        } else {
+            vec![crate::glossary_calibration::WarmupFile {
+                name: options
+                    .glossary_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| options.glossary_path.display().to_string()),
+                text: text.clone(),
+            }]
+        };
+        let definitions: Vec<crate::glossary_resolver::Definition> = entries
+            .iter()
+            .map(|entry| crate::glossary_resolver::Definition {
+                term: entry.term.clone(),
+                definition: entry.definition.clone(),
+                origin: crate::glossary_resolver::Origin::Reviewed,
+                sourced: true,
+                case_sensitive: entry.case_sensitive,
+                source: None,
+            })
+            .collect();
+        let warmup = crate::glossary_calibration::assemble_warmup(
+            &files,
+            &definitions,
+            &window,
+            options.max_chars,
+            0,
+        );
         let present = entries
             .iter()
-            .filter(|entry| occurrences(&window_lower, &entry.term.to_lowercase()) > 0)
+            .filter(|entry| {
+                crate::glossary_resolver::occurrences(&window, &entry.term, entry.case_sensitive)
+                    > 0
+            })
             .count();
         out.push_str(&format!(
             "window {}: {} of {} glossary terms appear; kept {}, dropped {}; \
@@ -488,14 +362,14 @@ pub fn run_glossary_report(options: &GlossaryReportOptions) -> String {
             window_path.display(),
             present,
             entries.len(),
-            selection.kept.len(),
-            selection.dropped,
-            selection
+            warmup.kept.len(),
+            warmup.omitted.len(),
+            warmup
                 .kept
                 .iter()
-                .filter(|entry| occurrences(&window_lower, &entry.term.to_lowercase()) > 0)
+                .filter(|term| term.occurrences > 0)
                 .count(),
-            warmup.chars().count(),
+            warmup.text.chars().count(),
         ));
     }
     out
@@ -510,15 +384,6 @@ mod tests {
             term: term.to_owned(),
             definition: definition.to_owned(),
             case_sensitive: false,
-        }
-    }
-
-    fn tally(term: &str, count: usize) -> TermTally {
-        TermTally {
-            term: term.to_owned(),
-            count,
-            first_seen: "2026-11-01T00:00:00Z".to_owned(),
-            last_seen: "2026-11-02T00:00:00Z".to_owned(),
         }
     }
 
@@ -561,57 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn selection_puts_window_terms_first_and_is_deterministic() {
-        let entries = vec![
-            entry("alpha", "first term."),
-            entry("dagrun", "the validation runner."),
-            entry("gate", "the validation gate."),
-        ];
-        let window = "please run dagrun before the gate, dagrun again";
-        let first = select_for_window(&entries, window, &[], 6_000);
-        let second = select_for_window(&entries, window, &[], 6_000);
-        assert_eq!(first, second, "same inputs must select identically");
-        assert_eq!(first.dropped, 0);
-        assert_eq!(first.kept[0].term, "dagrun");
-        assert_eq!(first.kept[1].term, "gate");
-    }
-
-    #[test]
-    fn tally_breaks_window_ties_deterministically() {
-        let entries = vec![entry("beta", "second."), entry("alpha", "first.")];
-        let ranked = ranked_entries(&entries, "no hits here", &[tally("beta", 3)]);
-        assert_eq!(ranked[0].term, "beta");
-        assert_eq!(
-            ranked,
-            ranked_entries(&entries, "no hits here", &[tally("beta", 3)])
-        );
-    }
-
-    #[test]
-    fn selection_respects_the_budget_and_reports_drops() {
-        let entries: Vec<GlossaryEntry> = (0..40)
-            .map(|i| entry(&format!("term{i:02}"), "a short definition."))
-            .collect();
-        let (text, selection) = assemble_glossary_warmup(&entries, "term00 term01", &[], 400);
-        assert!(
-            text.chars().count() <= 400,
-            "{} chars over budget: {text}",
-            text.chars().count()
-        );
-        assert!(selection.dropped > 0, "40 entries cannot fit 400 chars");
-        assert_eq!(selection.kept.len() + selection.dropped, entries.len());
-        assert_eq!(selection.kept[0].term, "term00");
-    }
-
-    #[test]
-    fn zero_budget_selects_nothing() {
-        let entries = vec![entry("lane", "one workstream.")];
-        let (text, selection) = assemble_glossary_warmup(&entries, "lane", &[], 0);
-        assert!(text.is_empty());
-        assert_eq!(selection.dropped, 1);
-    }
-
-    #[test]
     fn stats_count_words_and_estimate_tokens() {
         let text = "- lane — one workstream.\n- gate — the gate.\n";
         let stats = glossary_stats(text, 2);
@@ -619,13 +433,5 @@ mod tests {
         assert_eq!(stats.words, word_count(text));
         assert_eq!(stats.est_tokens, estimate_tokens(text));
         assert!(stats.est_tokens > 0);
-    }
-
-    #[test]
-    fn fingerprint_moves_when_the_selection_moves() {
-        let before = selection_fingerprint(7, "- lane — one workstream.");
-        let after = selection_fingerprint(7, "- lane — one renamed workstream.");
-        assert_ne!(before, after);
-        assert_eq!(before, selection_fingerprint(7, "- lane — one workstream."));
     }
 }

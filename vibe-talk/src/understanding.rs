@@ -131,8 +131,10 @@ pub struct RunFacts {
     pub prompt_fingerprint: u64,
     /// Warm-up fingerprint.
     pub warmup_fingerprint: u64,
-    /// Warm-up text.
-    pub warmup: String,
+    /// Terms the warm-up carried, dependencies included, as calibration
+    /// selected them. Reparsing the warm-up text would also claim
+    /// glossary-shaped prose lines nobody selected (`#3461`).
+    pub warmup_terms: Vec<String>,
     /// Cache coverage facts.
     pub coverage: Coverage,
     /// Any fetch/chunk bound cut messages.
@@ -431,9 +433,10 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
         .iter()
         .map(|(t, o)| (normalize(t), o.clone()))
         .collect();
-    let in_warmup: BTreeSet<String> = crate::glossary::parse_glossary(&facts.warmup)
+    let in_warmup: BTreeSet<String> = facts
+        .warmup_terms
         .iter()
-        .map(|e| normalize(&e.term))
+        .map(|term| normalize(term))
         .collect();
     let mut views = Views {
         unknown_terms: unknowns.len(),
@@ -1020,7 +1023,7 @@ mod tests {
             ],
             glossary_cap: 1,
             glossary_budget_remaining: 1,
-            warmup: "- **gate**: the validation run a change must pass\n".into(),
+            warmup_terms: vec!["gate".into()],
             ..RunFacts::default()
         }
     }

@@ -1362,96 +1362,6 @@ pub fn split_unknown_terms(raw: &str) -> (String, UnknownTerms) {
     )
 }
 
-/// Assemble the warm-up reference from `(name, text)` files under a whole budget:
-/// a standing header, then each file under its own name, cut in order when the
-/// budget runs out (the cut is marked where it lands). Empty input — or a zero
-/// budget — assembles to empty, which callers print as no warm-up at all.
-#[must_use]
-pub fn assemble_warmup(files: &[(String, String)], max_chars: usize) -> String {
-    if files.is_empty() || max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::from(
-        "Reference material for the work this channel discusses (background only; \
-         the messages after it are the news):\n",
-    );
-    for (name, text) in files {
-        out.push_str(&format!("\n## Reference: {name}\n{}\n", text.trim_end()));
-    }
-    let out = out.trim_end();
-    if out.chars().count() <= max_chars {
-        return out.to_owned();
-    }
-    let kept: String = out.chars().take(max_chars).collect();
-    format!(
-        "{}\n[warm-up cut here by this server to fit its budget]",
-        kept.trim_end()
-    )
-}
-
-/// A fingerprint of the warm-up files as they stand: path, modification time, and
-/// length per file (an unreadable file fingerprints as absent), hashed so a log
-/// line can name which warm-up a run used without printing it. Zero for no files.
-#[must_use]
-pub fn warmup_fingerprint(paths: &[String]) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    for path in paths {
-        path.hash(&mut hasher);
-        match std::fs::metadata(path) {
-            Ok(meta) => {
-                meta.len().hash(&mut hasher);
-                meta.modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-                    .hash(&mut hasher);
-            }
-            Err(_) => 0u8.hash(&mut hasher),
-        }
-    }
-    hasher.finish()
-}
-
-/// The warm-up in force for `paths`: the assembled text and its fingerprint,
-/// re-read only when the fingerprint moves. A file that cannot be read is left
-/// out with a warning, never an error: warm-up is an aid, not a gate.
-#[must_use]
-pub fn load_warmup(paths: &[String], max_chars: usize) -> (String, u64) {
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<(u64, String)>> = Mutex::new(None);
-    let fingerprint = warmup_fingerprint(paths);
-    if let Ok(cache) = CACHE.lock() {
-        if let Some((held, text)) = &*cache {
-            if *held == fingerprint {
-                return (text.clone(), fingerprint);
-            }
-        }
-    }
-    let mut files: Vec<(String, String)> = Vec::new();
-    for path in paths {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let name = std::path::Path::new(path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.clone());
-                files.push((name, text));
-            }
-            Err(error) => {
-                tracing::warn!(path = %path, error = %error, "discuss warm-up file unreadable, left out");
-            }
-        }
-    }
-    let text = assemble_warmup(&files, max_chars);
-    if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((fingerprint, text.clone()));
-    }
-    (text, fingerprint)
-}
-
 /// Whether `pattern` names `value`: `*` matches any run of characters
 /// (including none), comparison is case-insensitive, and a pattern with no
 /// `*` must equal the whole value. `vibe-talk-discuss-glossary-per-channel`.
@@ -1488,6 +1398,8 @@ pub(crate) fn channel_pattern_matches(pattern: &str, value: &str) -> bool {
 /// (first occurrence wins). A pattern matches the channel id or its
 /// configured label. With no rules this is exactly the default list, so
 /// existing configurations behave as before. `vibe-talk-discuss-glossary-per-channel`.
+/// Which files a channel loads is decided here, beside the channel
+/// patterns; [`crate::glossary_calibration`] assembles what they carry.
 #[must_use]
 pub fn select_warmup_files(
     summaries: &crate::config::SummariesConfig,
@@ -1515,98 +1427,6 @@ pub fn select_warmup_files(
         }
     }
     out
-}
-
-/// The warm-up in force for one window: like [`load_warmup`], except a file
-/// that parses as a glossary contributes only the entries relevant to
-/// `window_text`, most relevant first, within the same whole budget
-/// (`discuss-glossary-preamble`, simple version).
-///
-/// Selection is recomputed per window from the files as they stand — it is
-/// cheap and deterministic — while the returned fingerprint still combines
-/// [`warmup_fingerprint`] with the selected text, so any glossary edit that
-/// changes what Discuss sees moves the fingerprint and invalidates the
-/// warm-up. A file with no glossary entries keeps the plain
-/// [`assemble_warmup`] behaviour, in order, under the same budget.
-#[must_use]
-pub fn load_warmup_for_window(
-    paths: &[String],
-    max_chars: usize,
-    window_text: &str,
-) -> (String, u64) {
-    let files_fingerprint = warmup_fingerprint(paths);
-    if paths.is_empty() || max_chars == 0 {
-        return (
-            String::new(),
-            crate::glossary::selection_fingerprint(files_fingerprint, ""),
-        );
-    }
-    let mut files: Vec<(String, String)> = Vec::new();
-    for path in paths {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let name = std::path::Path::new(path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.clone());
-                files.push((name, text));
-            }
-            Err(error) => {
-                tracing::warn!(path = %path, error = %error, "discuss warm-up file unreadable, left out");
-            }
-        }
-    }
-    if files.is_empty() {
-        return (
-            String::new(),
-            crate::glossary::selection_fingerprint(files_fingerprint, ""),
-        );
-    }
-    // Fast path: one glossary file is the shipped shape; select directly.
-    if files.len() == 1 {
-        let entries = crate::glossary::parse_glossary(&files[0].1);
-        if !entries.is_empty() {
-            let (text, _) =
-                crate::glossary::assemble_glossary_warmup(&entries, window_text, &[], max_chars);
-            let fingerprint = crate::glossary::selection_fingerprint(files_fingerprint, &text);
-            return (text, fingerprint);
-        }
-    }
-    let mut out = String::from(
-        "Reference material for the work this channel discusses (background only; \
-         the messages after it are the news):\n",
-    );
-    for (name, text) in &files {
-        let heading = format!("\n## Reference: {name}\n");
-        let entries = crate::glossary::parse_glossary(text);
-        if entries.is_empty() {
-            out.push_str(&heading);
-            out.push_str(text.trim_end());
-            out.push('\n');
-            continue;
-        }
-        out.push_str(&heading);
-        for entry in crate::glossary::ranked_entries(&entries, window_text, &[]) {
-            let line = entry.prompt_line();
-            if out.chars().count() + line.chars().count() + 1 > max_chars {
-                continue;
-            }
-            out.push_str(&line);
-            out.push('\n');
-        }
-    }
-    let out = out.trim_end().to_owned();
-    let text = if out.chars().count() <= max_chars {
-        out
-    } else {
-        let kept: String = out.chars().take(max_chars).collect();
-        format!(
-            "{}\n[warm-up cut here by this server to fit its budget]",
-            kept.trim_end()
-        )
-    };
-    let fingerprint = crate::glossary::selection_fingerprint(files_fingerprint, &text);
-    (text, fingerprint)
 }
 
 /// The system prompt in force: the owner's override when he has written one, else the shipped one.
@@ -3052,33 +2872,6 @@ mod tests {
     }
 
     #[test]
-    fn warmup_assembles_under_its_budget_and_fingerprints_its_files() {
-        assert_eq!(assemble_warmup(&[], 6_000), "");
-        assert_eq!(
-            assemble_warmup(&[("a.md".to_owned(), "text".to_owned())], 0),
-            ""
-        );
-        let files = vec![
-            ("README.md".to_owned(), "project readme".to_owned()),
-            ("glossary.md".to_owned(), "x".repeat(500)),
-        ];
-        let whole = assemble_warmup(&files, 6_000);
-        assert!(whole.contains("## Reference: README.md"), "{whole}");
-        assert!(whole.contains("project readme"), "{whole}");
-        let cut = assemble_warmup(&files, 160);
-        assert!(
-            cut.chars().count() <= 220,
-            "{} chars: {cut}",
-            cut.chars().count()
-        );
-        assert!(cut.contains("[warm-up cut here"), "{cut}");
-        assert_ne!(
-            warmup_fingerprint(&["no/such/file.md".to_owned()]),
-            warmup_fingerprint(&["no/such/other.md".to_owned()])
-        );
-    }
-
-    #[test]
     fn per_channel_warmup_selection_is_back_compatible_and_ordered() {
         // `vibe-talk-discuss-glossary-per-channel` (#2069).
         let summaries =
@@ -3120,46 +2913,6 @@ mod tests {
         assert!(channel_pattern_matches("c9", "C9"));
         assert!(!channel_pattern_matches("kernel", "kernel team chat"));
         assert!(channel_pattern_matches("*kernel*", "a Kernel Team chat"));
-    }
-
-    #[test]
-    fn window_warmup_selects_relevant_terms_within_budget_deterministically() {
-        let dir = crate::testing::TempDir::new("warmup-window");
-        let path = dir.path().join("discuss-glossary.md");
-        let mut text = String::from("# glossary\n");
-        for i in 0..40 {
-            text.push_str(&format!("- **term{i:02}**: definition number {i}.\n"));
-        }
-        std::fs::write(&path, &text).unwrap();
-        let paths = vec![path.to_string_lossy().into_owned()];
-        let window = "term00 and term01, term00 again";
-        let (first, first_fp) = load_warmup_for_window(&paths, 400, window);
-        let (second, second_fp) = load_warmup_for_window(&paths, 400, window);
-        assert_eq!(
-            first, second,
-            "same glossary and window must inject identically"
-        );
-        assert_eq!(first_fp, second_fp);
-        assert!(
-            first.chars().count() <= 400,
-            "{} chars over budget: {first}",
-            first.chars().count()
-        );
-        assert!(
-            first.contains("term00"),
-            "most relevant term kept first: {first}"
-        );
-        // A glossary edit changes what Discuss sees, so the fingerprint moves.
-        std::fs::write(
-            &path,
-            text.replace("definition number 0.", "renamed gloss."),
-        )
-        .unwrap();
-        let (_, edited_fp) = load_warmup_for_window(&paths, 400, window);
-        assert_ne!(
-            first_fp, edited_fp,
-            "glossary change must move the fingerprint"
-        );
     }
 
     #[test]

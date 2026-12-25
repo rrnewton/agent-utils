@@ -70,6 +70,7 @@ pub mod documents;
 pub mod egress;
 pub mod elevenlabs;
 pub mod glossary;
+pub mod glossary_calibration;
 pub mod glossary_dynamic;
 pub mod glossary_lookup_log;
 pub mod glossary_query;

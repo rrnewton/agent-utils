@@ -1,6 +1,6 @@
 ---
 title: 'glossary-resolver-calibration: one resolver closes over dependencies, and usage alone isn''t a definition'
-status: in_progress
+status: closed
 priority: 1
 issue_type: feature
 assignee: mu-bigprogram
@@ -10,7 +10,8 @@ labels:
 depends_on:
   agent-utils-3451: blocks
 created_at: 2026-12-25T13:05:03.018181920+00:00
-updated_at: 2026-12-25T17:38:49.181967929+00:00
+updated_at: 2026-12-25T20:16:09.559321514+00:00
+closed_at: 2026-12-25T20:16:09.559321404+00:00
 claimed_at: 2026-12-25T17:38:49.181967929+00:00
 claimed_until: 2026-12-27T17:38:49.181791543+00:00
 ---

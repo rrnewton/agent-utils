@@ -4049,8 +4049,8 @@ pub async fn glossary_extract(
 /// it would take the legacy learned rows through `for_channel` and pick
 /// its reviewed entries from an empty label, which may not be the
 /// defaults at all. A learned row whose source moved still serves here,
-/// as it still feeds the warm-up; `#3461` and `#3462` own those two
-/// surfaces, and until they land the metric can call a definition
+/// although `#3461` stopped it feeding the warm-up; `#3462` owns this
+/// surface, and until it lands the metric can call a definition
 /// ungrounded while this route links it.
 pub async fn glossary_terms(
     State(state): State<AppState>,
@@ -4203,7 +4203,7 @@ pub async fn glossary_lookup(
             record.error = Some(error.code.to_owned());
         }
     }
-    log_glossary_lookup(&state, &mut record, now).await;
+    crate::glossary_lookup_log::file(&state, &mut record, now).await;
     let answer = result?;
     if probe.is_some() {
         Ok(Json(lookup_log::ProbeAnswer {
@@ -4236,157 +4236,29 @@ pub(super) fn glossary_resolve_error(error: crate::glossary_resolver::ResolveErr
     }
 }
 
-/// File one glossary lookup in the private WTF log, redacted. The page and
-/// the daily cycle share it, so an unattended lookup leaves the same trail.
-pub(super) async fn log_glossary_lookup(
-    state: &AppState,
-    record: &mut crate::glossary_lookup_log::LookupRecord,
-    now: jiff::Timestamp,
-) {
-    use crate::glossary_lookup_log as lookup_log;
-    // Redact every secret this deployment holds out of the free-text fields.
-    record.selected = crate::diagnostics::redacted(&record.selected, state);
-    record.context = crate::diagnostics::redacted(&record.context, state);
-    record.term = record
-        .term
-        .take()
-        .map(|t| crate::diagnostics::redacted(&t, state));
-    record.definition = record
-        .definition
-        .take()
-        .map(|d| crate::diagnostics::redacted(&d, state));
-    if state.config.summaries.wtf_lookup_log {
-        if let Some(state_dir) = lookup_log::state_dir_of(state.config.storage.path.as_deref()) {
-            let dir = lookup_log::log_dir(&state_dir);
-            let line = record.clone();
-            let written = tokio::task::spawn_blocking(move || {
-                lookup_log::append(
-                    &dir,
-                    &line,
-                    now,
-                    lookup_log::DAY_CAP_BYTES,
-                    lookup_log::KEEP_DAYS,
-                )
-            })
-            .await;
-            match written {
-                Ok(Ok(lookup_log::Appended::Written)) => {}
-                Ok(Ok(lookup_log::Appended::Dropped { first })) => {
-                    if first {
-                        tracing::warn!(
-                            "WTF lookup log reached its daily cap; later lookups today are not logged"
-                        );
-                    }
-                }
-                Ok(Err(error)) => tracing::warn!(error = %error, "WTF lookup log append failed"),
-                Err(error) => tracing::warn!(error = %error, "WTF lookup log task failed"),
-            }
-        }
-    }
-}
-
-/// The warm-up one summary call carries: this channel's reviewed glossary
-/// files, plus learned definitions while daily summaries are enabled.
+/// `prompt` with the channel's warm-up in front of it, and the warm-up
+/// itself (`#3461`).
 ///
-/// `#2156` kept learned entries popover-only at first. The daily cycle in
-/// `#3233` exists so the summarizer knows a term next time, though, so
-/// naming a daily channel opens this path too: relevant learned entries
-/// join under their own unreviewed heading, reviewed terms still win, and
-/// the whole warm-up stays inside the configured budget. A third of that
-/// budget is held back for learned terms where any are relevant, or a long
-/// reviewed glossary could starve the very terms the cycle just learned.
-pub(super) fn discuss_warmup(state: &AppState, channel_id: &str, window: &str) -> (String, u64) {
-    let label = state
-        .channel(channel_id)
-        .map(|channel| channel.label)
-        .unwrap_or_default();
-    let files = crate::catchup::select_warmup_files(&state.config.summaries, channel_id, &label);
-    let budget = state.config.summaries.catchup_warmup_max_chars;
-    let include_learned = crate::glossary_dynamic::DYNAMIC_IN_WARMUP
-        || super::daily::is_daily_channel(state, channel_id);
-    let learned: Vec<crate::glossary::GlossaryEntry> = if include_learned {
-        let reviewed = crate::glossary_resolver::reviewed_entries(state, Some(channel_id));
-        let window_lower = window.to_lowercase();
-        crate::glossary_dynamic::scoped_to_channel(
-            crate::glossary_resolver::learned_entries(state),
-            channel_id,
-        )
-        .into_iter()
-        .filter(|row| {
-            window_lower.contains(&row.term.to_lowercase())
-                && !reviewed.iter().any(|held| {
-                    crate::glossary_dynamic::normalize(&held.term) == row.norm
-                        || held
-                            .term
-                            .chars()
-                            .filter(|c| c.is_alphanumeric())
-                            .collect::<String>()
-                            .to_lowercase()
-                            == row
-                                .term
-                                .chars()
-                                .filter(|c| c.is_alphanumeric())
-                                .collect::<String>()
-                                .to_lowercase()
-                })
-        })
-        .map(|row| crate::glossary::GlossaryEntry {
-            term: row.term,
-            definition: row.definition,
-            case_sensitive: row.case_sensitive,
-        })
-        .collect()
-    } else {
-        Vec::new()
-    };
-    if learned.is_empty() {
-        return crate::catchup::load_warmup_for_window(&files, budget, window);
-    }
-    let reviewed_budget = budget.saturating_mul(2) / 3;
-    let (reviewed, fingerprint) =
-        crate::catchup::load_warmup_for_window(&files, reviewed_budget, window);
-    let mut extra = String::from(
-        "Reference material learned from earlier summaries (unreviewed; background only, \
-         and a reviewed definition above wins where the two disagree):\n\n\
-         ## Reference: learned-glossary (unreviewed)\n",
-    );
-    let room = budget
-        .saturating_sub(reviewed.chars().count())
-        .saturating_sub(usize::from(!reviewed.is_empty()) * 2);
-    for entry in crate::glossary::ranked_entries(&learned, window, &[]) {
-        let line = entry.prompt_line();
-        if extra.chars().count() + line.chars().count() + 1 > room {
-            continue;
-        }
-        extra.push_str(&line);
-        extra.push('\n');
-    }
-    if extra.lines().count() <= 3 {
-        // Nothing learned fit, so the reserved third goes back to reviewed.
-        return crate::catchup::load_warmup_for_window(&files, budget, window);
-    }
-    let text = if reviewed.is_empty() {
-        extra.trim_end().to_owned()
-    } else {
-        format!("{reviewed}\n\n{}", extra.trim_end())
-    };
-    let fingerprint = crate::glossary::selection_fingerprint(fingerprint, &text);
-    (text, fingerprint)
-}
-
-/// `prompt` with [`discuss_warmup`] in front of it, and the warm-up's fingerprint.
-pub(super) fn with_discuss_warmup(
+/// Assembly belongs to calibration. What stays here is the one policy the
+/// HTTP layer owns: a channel named for daily summaries admits learned
+/// entries to its warm-up, because that cycle exists so later summaries
+/// know the terms, while an ordinary channel keeps them popover-only.
+pub(super) async fn with_discuss_warmup(
     state: &AppState,
     channel_id: &str,
     prompt: &str,
-) -> (String, String, u64) {
-    let (warmup, fingerprint) = discuss_warmup(state, channel_id, prompt);
-    let joined = if warmup.is_empty() {
+) -> (String, crate::glossary_calibration::Warmup) {
+    let include_learned = crate::glossary_dynamic::DYNAMIC_IN_WARMUP
+        || super::daily::is_daily_channel(state, channel_id);
+    let warmup =
+        crate::glossary_calibration::discuss_warmup(state, channel_id, prompt, include_learned)
+            .await;
+    let joined = if warmup.text.is_empty() {
         prompt.to_owned()
     } else {
-        format!("{warmup}\n\n{prompt}")
+        format!("{}\n\n{prompt}", warmup.text)
     };
-    (joined, warmup, fingerprint)
+    (joined, warmup)
 }
 
 /// Whether two saved summaries are the same standing summary.
@@ -4603,9 +4475,10 @@ pub async fn catchup(
         .await?;
     let owner = crate::owner::Owner::of(&state);
     let mut built = crate::catchup::build_context(&fetched.messages, &fetched.read, &owner);
-    let (prompt, warmup, warmup_fingerprint) =
-        with_discuss_warmup(&state, &channel_id, &built.prompt);
-    let warmup_chars = warmup.chars().count();
+    let (prompt, warmup) = with_discuss_warmup(&state, &channel_id, &built.prompt).await;
+    let warmup_chars = warmup.text.chars().count();
+    let warmup_fingerprint = warmup.fingerprint;
+    let warmup = warmup.text;
     built.prompt = prompt;
     let system = crate::catchup::effective_system_prompt(None);
     let context_ms = u64::try_from(context_began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -5096,7 +4969,7 @@ pub async fn catchup_update(
         .cloned()
         .collect();
     let delta_built = crate::catchup::build_context(&delta_messages, &fetched.read, &owner);
-    let (mut prompt, _, _) = with_discuss_warmup(&state, &channel_id, &delta_built.prompt);
+    let (mut prompt, _) = with_discuss_warmup(&state, &channel_id, &delta_built.prompt).await;
     prompt.push_str(
         "\n\nThe summary you gave most recently (background: keep it, report only what is new):\n",
     );
@@ -5387,7 +5260,7 @@ pub async fn catchup_new_summary(
         .cloned()
         .collect();
     let delta_built = crate::catchup::build_context(&delta_messages, &fetched.read, &owner);
-    let (prompt, _, _) = with_discuss_warmup(&state, &channel_id, &delta_built.prompt);
+    let (prompt, _) = with_discuss_warmup(&state, &channel_id, &delta_built.prompt).await;
     let system = crate::catchup::effective_system_prompt(None);
     let model_began = std::time::Instant::now();
     let raw = agent
@@ -5724,7 +5597,7 @@ pub async fn catchup_followup(
     // The transcript after the window: the current summary, then recent turns.
     // Daily summaries make the timeline grow on its own, so a follow-up
     // carries only the last twelve turns, each bounded.
-    let (mut prompt, _, _) = with_discuss_warmup(&state, &channel_id, &built.prompt);
+    let (mut prompt, _) = with_discuss_warmup(&state, &channel_id, &built.prompt).await;
     prompt.push_str("\n\nThe summary you gave most recently:\n");
     prompt.push_str(&summary.text);
     let turns: Vec<_> = record

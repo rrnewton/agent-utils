@@ -34,7 +34,7 @@ pub struct UnknownTermsRecord {
     pub unknown_terms: Vec<String>,
     /// `unknown_terms.len()`, stored so a reader need not recount.
     pub unknown_term_count: usize,
-    /// Warm-up fingerprint from `catchup::load_warmup`.
+    /// Warm-up fingerprint from [`crate::glossary_calibration::Warmup`].
     pub warmup_fingerprint: u64,
 }
 

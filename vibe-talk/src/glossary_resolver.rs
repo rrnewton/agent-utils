@@ -8,9 +8,10 @@
 //! whole, so a surface may spend less without meaning something weaker
 //! by "understood". Storage stays where it was ([`crate::glossary`],
 //! [`crate::glossary_dynamic`] and the logs), the HTTP routes keep auth,
-//! probe admission, redaction, logging and response shaping, Daily keeps
-//! its sequencing, warm-up selection, pending question and the manual
-//! Ask post, and [`crate::understanding`] keeps denominators, rates,
+//! probe admission and response shaping, [`crate::glossary_calibration`]
+//! owns warm-up selection, pending replies, learning and the question
+//! Daily schedules, the manual Ask post stays on its route, and
+//! [`crate::understanding`] keeps denominators, rates,
 //! recurrence splits and roll-ups while consuming the pure extractor
 //! and closure here.
 //!
@@ -87,8 +88,8 @@ pub struct Definition {
 /// The resources one resolution may spend, counted where they cost.
 ///
 /// The caps used to be a term count in Daily and constants scattered
-/// through the lookup. Daily still decides how many terms it sends,
-/// because its sequencing isn't this slice's to change. Model calls
+/// through the lookup. Calibration still decides how many terms it sends,
+/// because its sequencing isn't the resolver's to change. Model calls
 /// are enforced here across the seeds, because a call either happened
 /// or it didn't, so a shared count can't overrun. Retrieval searches
 /// and retrieval time stay caps on each seed, as they were on each
@@ -643,12 +644,11 @@ pub async fn snapshot(state: &AppState, channel_id: &str) -> DefinitionSnapshot 
 
 /// How often `term` occurs in `text` as its own words.
 ///
-/// The one term-matching rule the resolver and the metric use, for
-/// candidates, dependencies and summary terms alike. Underscores and
-/// hyphens join words. The warm-up's ranking keeps its own substring
-/// count for now, because changing what the warm-up selects changes
-/// summaries and needs evidence of its own; that survivor is named
-/// rather than hidden.
+/// The one term-matching rule the resolver, the metric and the warm-up
+/// use, for candidates, dependencies, summary terms and selection
+/// alike. Underscores and hyphens join words. The warm-up kept a
+/// substring count until `#3461`, which changed its ranking deliberately
+/// rather than leaving two meanings of a term occurring.
 pub fn occurrences(text: &str, term: &str, case_sensitive: bool) -> usize {
     let term = term.trim();
     if term.is_empty() {
