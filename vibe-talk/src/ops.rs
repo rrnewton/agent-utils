@@ -5031,6 +5031,43 @@ fn tool_read() -> bool {
     crate::read_reason::ReadReason::current() == crate::read_reason::ReadReason::Tool
 }
 
+/// Main coverage facts Daily records. They don't prove quiet: scheduler
+/// period ends now, quiet polls write no head check, and thread replies
+/// aren't in Main. #3458 owns a vouched observation.
+pub async fn daily_coverage(
+    state: &AppState,
+    channel: &ChannelId,
+    from_ms: i64,
+    until_ms: i64,
+) -> crate::understanding::Coverage {
+    let (Some(cache), Some(chan)) = (
+        state.message_cache.cache(),
+        state.message_cache.chan_key(channel),
+    ) else {
+        return Default::default();
+    };
+    tokio::task::spawn_blocking(move || {
+        let intervals = match cache.coverage(&chan, &crate::cache::Scope::Main) {
+            crate::cache::Read::Served(v) => v,
+            _ => Vec::new(),
+        };
+        let head = match cache.head(&chan, &crate::cache::Scope::Main) {
+            crate::cache::Read::Served(v) => v,
+            _ => None,
+        };
+        crate::understanding::Coverage {
+            scope: "main".into(),
+            main_covers_period: crate::cache::coverage::covers(&intervals, from_ms, until_ms)
+                .is_some(),
+            main_head_ms: head.map(|h| h.head_ms),
+            main_head_listed_ms: head.map(|h| h.head_listed_ms),
+            main_head_settled: head.is_some_and(|h| h.band().is_none()),
+        }
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Whether the message cache's coverage of `channel`'s Main view says every message created in
 /// `[from_ms, to_ms)`, provider time, was listed into it, with no stretch missing. A copy answered
 /// without that may have a hole in it (a stretch while this server was down, say), so it is only
@@ -8905,6 +8942,8 @@ pub struct CatchupFetch {
     pub truncated: bool,
     /// Placeholders the owner's rules call read, hidden from `messages` and counted here.
     pub noise_hidden: usize,
+    /// Provider times of hidden placeholders, so period callers count own noise.
+    pub noise_ms: Vec<i64>,
     /// Whether filling a thread's missing older pages stopped on a refused or
     /// failed timeline read (`#1761`): the window then covers only what is held,
     /// and `truncated` says older messages exist outside it.
@@ -9096,6 +9135,11 @@ pub async fn catchup_fetch_filled(
     // window oldest-first however the walk was paged, as in `recap`.
     held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     held.dedup_by(|next, kept| next.id == kept.id);
+    let noise_ms: Vec<i64> = held
+        .iter()
+        .filter(|m| m.placeholder())
+        .filter_map(|m| m.created_ms())
+        .collect();
     let noise_hidden = held.iter().filter(|message| message.placeholder()).count();
     let mut messages: Vec<Message> = held
         .into_iter()
@@ -9123,6 +9167,7 @@ pub async fn catchup_fetch_filled(
         read,
         truncated,
         noise_hidden,
+        noise_ms,
         fetch_blocked,
         fetch_pending,
     })

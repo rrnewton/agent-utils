@@ -240,6 +240,38 @@ pub struct BuiltContext {
     pub sent_ids: Vec<MessageId>,
     /// The window the prompt covers.
     pub window: WindowInfo,
+    /// Words of message body the prompt really shows, after body cuts and
+    /// without the cut notes themselves. The understanding metric's
+    /// denominator (`#3447 daily-understanding-metric`), counted here
+    /// because only the builder knows what it cut.
+    pub shown_body_words: usize,
+    /// Bodies exactly as shown, with prompt state. Metric callers must not
+    /// count whole raw tails the model never saw.
+    pub shown: Vec<ShownEntry>,
+}
+
+/// One body a context builder showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownEntry {
+    /// Message id.
+    pub id: MessageId,
+    /// Plain body head shown, cut note excluded.
+    pub body: String,
+    /// Read set or bridge-warning state used by builder.
+    pub settled: bool,
+    /// Configured-owner identity used in prompt.
+    pub configured_owner: bool,
+    /// Whether body was cut.
+    pub cut: bool,
+}
+
+/// Plain body form context builder uses, for comparable word counts.
+#[must_use]
+pub fn plain_body(message: &Message) -> String {
+    neutralize(&crate::slack::mrkdwn::unwrap_links_in_labels(
+        &message.content,
+        &[],
+    ))
 }
 
 /// One kept message with its labels decided.
@@ -372,18 +404,30 @@ fn build_context_styled(
     let plain_bodies: Vec<String> = entries
         .iter()
         // `#1898`: quote a nested link by the words it shows, not its raw markup.
-        .map(|entry| {
-            neutralize(&crate::slack::mrkdwn::unwrap_links_in_labels(
-                &entry.message.content,
-                &[],
-            ))
-        })
+        .map(|entry| plain_body(entry.message))
         .collect();
-    let bodies = cut_bodies(&entries, &plain_bodies, style);
+    let cut = cut_bodies(&entries, &plain_bodies, style);
+    let shown_body_words: usize = cut
+        .iter()
+        .map(|(shown, _)| crate::glossary::word_count(shown))
+        .sum();
     let any_cut = plain_bodies
         .iter()
-        .zip(&bodies)
-        .any(|(plain, cut)| plain != cut);
+        .zip(&cut)
+        .any(|(plain, (shown, _))| plain != shown);
+    let bodies: Vec<String> = cut.iter().map(|(_, rendered)| rendered.clone()).collect();
+    let shown: Vec<ShownEntry> = entries
+        .iter()
+        .zip(&plain_bodies)
+        .zip(&cut)
+        .map(|((entry, plain), (shown, _))| ShownEntry {
+            id: entry.message.id.clone(),
+            body: shown.clone(),
+            settled: entry.read,
+            configured_owner: entry.owner,
+            cut: plain != shown,
+        })
+        .collect();
 
     let mut lines = String::new();
     for (entry, body) in entries.iter().zip(&bodies) {
@@ -438,6 +482,8 @@ fn build_context_styled(
             .map(|entry| entry.message.id.clone())
             .collect(),
         window,
+        shown_body_words,
+        shown,
     }
 }
 
@@ -558,11 +604,15 @@ pub fn merge_prompt(chunk_answers: &[String], total: usize) -> String {
 
 /// The bodies at the caps in force: per message first, then, while the whole is still over
 /// [`MAX_TOTAL_BODY_CHARS`], every context body steps down its caps before any news body does.
-fn cut_bodies(entries: &[Entry<'_>], plain_bodies: &[String], style: ContextStyle) -> Vec<String> {
+fn cut_bodies(
+    entries: &[Entry<'_>],
+    plain_bodies: &[String],
+    style: ContextStyle,
+) -> Vec<(String, String)> {
     let mut context_stage = 0;
     let mut news_stage = 0;
     loop {
-        let bodies: Vec<String> = entries
+        let bodies: Vec<(String, String)> = entries
             .iter()
             .zip(plain_bodies)
             .map(|(entry, body)| {
@@ -574,7 +624,7 @@ fn cut_bodies(entries: &[Entry<'_>], plain_bodies: &[String], style: ContextStyl
                 cut_body(body, cap)
             })
             .collect();
-        let total: usize = bodies.iter().map(|body| body.chars().count()).sum();
+        let total: usize = bodies.iter().map(|(_, body)| body.chars().count()).sum();
         if total <= MAX_TOTAL_BODY_CHARS {
             return bodies;
         }
@@ -589,20 +639,28 @@ fn cut_bodies(entries: &[Entry<'_>], plain_bodies: &[String], style: ContextStyl
 }
 
 /// `body`, or its first `cap` characters and a note saying how much was left out.
-fn cut_body(body: &str, cap: usize) -> String {
+fn cut_body(body: &str, cap: usize) -> (String, String) {
     let total = body.chars().count();
     if total <= cap {
-        return body.to_owned();
+        return (body.to_owned(), body.to_owned());
     }
     if cap == 0 {
-        return format!("[cut here by this server: {total} characters not shown]");
+        return (
+            String::new(),
+            format!("[cut here by this server: {total} characters not shown]"),
+        );
     }
-    let kept: String = body.chars().take(cap).collect();
-    format!(
-        "{} [cut here by this server: {} more characters not shown]",
-        kept.trim_end(),
+    let kept: String = body
+        .chars()
+        .take(cap)
+        .collect::<String>()
+        .trim_end()
+        .to_owned();
+    let rendered = format!(
+        "{kept} [cut here by this server: {} more characters not shown]",
         total - cap
-    )
+    );
+    (kept, rendered)
 }
 
 /// The mark ending an in-window citation's link text: the curved arrow the
@@ -950,33 +1008,70 @@ const MAX_UNKNOWN_TERMS: usize = 40;
 /// without the heading, and the exact nothing-new line, keep all their text and
 /// report no terms. Run before [`shape_answer`], so no citation inside the section
 /// is ever linked or counted as cited.
+/// What an answer actually reported about unknown terms.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnknownTerms {
+    /// Distinct kept terms, capped.
+    pub terms: Vec<String>,
+    /// Heading opened a line. False means no data, never zero.
+    pub reported: bool,
+    /// Distinct terms listed before cap.
+    pub listed: usize,
+    /// Cap removed listed terms.
+    pub capped: bool,
+}
+
+/// Split answer and report whether unknown section existed and was capped.
 #[must_use]
-pub fn split_unknown_terms(raw: &str) -> (String, Vec<String>) {
+pub fn split_unknown_terms(raw: &str) -> (String, UnknownTerms) {
     let Some(at) = raw.rfind(UNKNOWN_TERMS_HEADING) else {
-        return (raw.to_owned(), Vec::new());
+        return (raw.to_owned(), UnknownTerms::default());
     };
-    // The heading must open a line, not sit inside a sentence that quotes it.
     if at > 0 && !raw[..at].ends_with('\n') {
-        return (raw.to_owned(), Vec::new());
+        return (raw.to_owned(), UnknownTerms::default());
     }
     let section = &raw[at + UNKNOWN_TERMS_HEADING.len()..];
     let mut terms: Vec<String> = Vec::new();
+    let mut none = false;
+    let mut malformed = false;
     for line in section.lines() {
-        let Some(term) = line.trim().strip_prefix("- ") else {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(term) = line.strip_prefix("- ") else {
+            malformed = true;
             continue;
         };
         let term = term.trim().trim_matches('`');
-        if term.is_empty() || term.eq_ignore_ascii_case("none") {
+        if term.eq_ignore_ascii_case("none") {
+            none = true;
             continue;
         }
-        if !terms.iter().any(|held| held == term) {
+        if term.is_empty() {
+            malformed = true;
+            continue;
+        }
+        if !terms.iter().any(|h| {
+            crate::glossary_dynamic::normalize(h) == crate::glossary_dynamic::normalize(term)
+        }) {
             terms.push(term.to_owned());
         }
-        if terms.len() >= MAX_UNKNOWN_TERMS {
-            break;
-        }
     }
-    (raw[..at].trim_end().to_owned(), terms)
+    if malformed || (none && !terms.is_empty()) || (!none && terms.is_empty()) {
+        return (raw[..at].trim_end().to_owned(), UnknownTerms::default());
+    }
+    let listed = terms.len();
+    terms.truncate(MAX_UNKNOWN_TERMS);
+    (
+        raw[..at].trim_end().to_owned(),
+        UnknownTerms {
+            terms,
+            reported: true,
+            listed,
+            capped: listed > MAX_UNKNOWN_TERMS,
+        },
+    )
 }
 
 /// Assemble the warm-up reference from `(name, text)` files under a whole budget:
@@ -2006,17 +2101,39 @@ mod tests {
 
     #[test]
     fn split_unknown_terms_takes_the_section_out_and_reads_its_bullets() {
-        let raw = "## Widgets\nNews.\n- Shipped [m:111]\n\n## Terms I didn't understand\n- step 3A\n- `wave Q`\n- step 3A\n- None";
+        let raw = "## Widgets\nNews.\n- Shipped [m:111]\n\n## Terms I didn't understand\n- step 3A\n- `wave Q`\n- step 3A";
         let (body, terms) = split_unknown_terms(raw);
         assert_eq!(body, "## Widgets\nNews.\n- Shipped [m:111]");
-        assert_eq!(terms, vec!["step 3A".to_owned(), "wave Q".to_owned()]);
+        assert_eq!(terms.terms, vec!["step 3A".to_owned(), "wave Q".to_owned()]);
+        assert!(terms.reported && !terms.capped);
         let (body, terms) = split_unknown_terms("Nothing new since you last read this.");
         assert_eq!(body, "Nothing new since you last read this.");
-        assert!(terms.is_empty());
+        assert!(
+            terms.terms.is_empty() && !terms.reported,
+            "missing heading is no data"
+        );
+        let many = format!(
+            "## A\nText.\n## Terms I didn't understand\n{}",
+            (0..45)
+                .map(|n| format!("- term{n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let (_, many) = split_unknown_terms(&many);
+        assert_eq!((many.listed, many.terms.len(), many.capped), (45, 40, true));
         let (body, terms) =
             split_unknown_terms("## A\nText.\n## Terms I didn't understand\n- None");
         assert_eq!(body, "## A\nText.");
-        assert!(terms.is_empty());
+        assert!(terms.terms.is_empty() && terms.reported);
+        for malformed in [
+            "## A\nText.\n## Terms I didn't understand\nprose, no bullets",
+            "## A\nText.\n## Terms I didn't understand\n",
+            "## A\nText.\n## Terms I didn't understand\n- step 3A\n- None",
+        ] {
+            let (body, terms) = split_unknown_terms(malformed);
+            assert_eq!(body, "## A\nText.", "section stripped: {malformed:?}");
+            assert!(!terms.reported && terms.terms.is_empty(), "{malformed:?}");
+        }
     }
 
     #[test]

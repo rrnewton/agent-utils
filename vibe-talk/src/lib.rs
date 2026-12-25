@@ -144,6 +144,7 @@ pub mod timeline_served;
 pub mod tool_cli;
 pub mod tool_journal;
 pub mod transcripts;
+pub mod understanding;
 pub mod unknown_terms_log;
 pub mod untrusted;
 pub mod upstream_clear;

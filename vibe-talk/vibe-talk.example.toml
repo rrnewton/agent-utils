@@ -708,6 +708,13 @@ enabled = true
 # per writable channel per day, with the reply extracted on a later run. That question is
 # a new post rather than read state moved, so the owner's mark-own setting decides where
 # it starts, as for every post this server makes.
+# Each run also appends one understanding record, quiet_unproven included
+# (#3447) to <state>/understanding/records.jsonl (0700 directory, 0600 file, kept whole):
+# the unknown-term count with the messages and words it came from, plus grounded, dangling
+# by reason and recurring-after-definition; one-click coverage is unmeasured until the
+# Discuss panel draws glossary links. There's no switch, because the
+# record only exists where daily_channels already named a channel, and a failed run writes
+# none, so a missing day stays no data rather than a zero.
 # daily_channels = []
 # daily_max_messages = 500    # 1 to 2000 messages read from the cache for one summary
 # daily_glossary_terms = 3    # 0 to 10 unknown terms tried per channel per day

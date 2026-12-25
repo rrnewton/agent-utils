@@ -151,6 +151,17 @@ async fn cached_state(
     Arc<vibe_talk::summarize::fake::FakeSummarizer>,
     testing::TempDir,
 ) {
+    cached_state_at(backend, extra, base_ms() + 2 * DAY).await
+}
+async fn cached_state_at(
+    backend: Arc<Backend>,
+    extra: &str,
+    clock_ms: i64,
+) -> (
+    vibe_talk::state::AppState,
+    Arc<vibe_talk::summarize::fake::FakeSummarizer>,
+    testing::TempDir,
+) {
     let dir = testing::TempDir::new("daily-summaries");
     let text = format!(
         "{}\n[owner]\nuser_ids = [\"owner\"]\n[storage]\npath = \"{}\"\n{extra}",
@@ -159,7 +170,7 @@ async fn cached_state(
     );
     let (mut state, _discord, _store, summarizer) = testing::state_with_summarizer(&text);
     state.replace_chat(backend);
-    let clock = testing::ManualClock::at(base_ms() + 2 * DAY);
+    let clock = testing::ManualClock::at(clock_ms);
     let mut state = testing::with_message_cache(state, dir.path(), clock).await;
     state.catchup_summarizer = Some(summarizer.clone());
     state.catchup_model = Some(Arc::from("fake-model"));
@@ -358,6 +369,40 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
     );
     assert_eq!(backend.posts.lock().expect("posts").len(), 1);
 
+    // The run recorded what Discuss understood, with the day it came from
+    // (`#3447 daily-understanding-metric`). Quiesce was learned afterwards,
+    // so it doesn't flatter a summary written without it.
+    let records = vibe_talk::understanding::read_records(dir.path());
+    assert_eq!(records.len(), 1);
+    let metric = &records[0];
+    assert_eq!(metric.channel, WRITE_CHANNEL);
+    assert_eq!(metric.outcome, "summarised");
+    assert_eq!(metric.denominators.period_messages_held, 3);
+    assert_eq!(metric.denominators.shown_messages, 3);
+    assert_eq!(
+        (
+            metric.denominators.shown_unread,
+            metric.denominators.shown_settled,
+            metric.denominators.shown_configured_owner
+        ),
+        (1, 1, 1),
+        "the split partitions what was shown"
+    );
+    assert!(metric.denominators.shown_words > 0);
+    assert_eq!(metric.views.unknown_terms, 2);
+    assert_eq!(metric.denominators.candidates, 2);
+    assert_eq!(metric.views.grounded, 0);
+    assert_eq!(
+        metric.views.dangling.get("no_definition_at_summary"),
+        Some(&1)
+    );
+    assert_eq!(metric.views.dangling.get("no_definition"), Some(&1));
+    assert!(metric.unknowns_reported);
+    assert_eq!(metric.views.capped, 0, "the cap covered both terms");
+    assert_eq!(metric.views.newly_learned, 1);
+    assert_eq!(metric.views.cited_messages, 2);
+    assert!(metric.rates.unknown_per_100_shown_messages.is_some());
+
     // The same day can't spend again, however often the scheduler looks.
     let calls_before = summarizer.prompt_calls().len();
     assert_eq!(
@@ -416,6 +461,26 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
     assert_eq!(
         daily.channels[WRITE_CHANNEL].learned_terms,
         vec!["Moonbase".to_owned()]
+    );
+    // Yesterday's definitions helped, and the series can say so: both terms
+    // the day used were grounded before the model answered, and it reported
+    // nothing unknown.
+    let records = vibe_talk::understanding::read_records(dir.path());
+    assert_eq!(records.len(), 2, "one record per run, history kept whole");
+    assert_eq!(records[1].views.unknown_terms, 0);
+    assert_eq!(records[1].views.grounded, 2);
+    assert_eq!(records[1].views.grounded_learned, 2);
+    assert_eq!(records[1].denominators.defined_candidates_seen, 2);
+    assert_eq!(records[1].views.recurring.terms, 0);
+    let week = vibe_talk::understanding::aggregate_by_extractor(&records)
+        .into_values()
+        .next()
+        .expect("one extractor");
+    assert_eq!(week.records, 2);
+    assert_eq!(
+        week.denominators.shown_messages,
+        records[0].denominators.shown_messages + records[1].denominators.shown_messages,
+        "a roll-up sums denominators rather than averaging days"
     );
 }
 
@@ -493,20 +558,77 @@ fn terse_summaries_keep_churn_distinct_without_moving_their_cache_key() {
 }
 
 #[tokio::test]
-async fn a_stale_cache_is_a_visible_failure_not_an_empty_day() {
+async fn a_quiet_channel_is_visible_but_never_a_success() {
+    let base = base_ms();
+    for fill_first in [false, true] {
+        let backend = Arc::new(Backend::default());
+        backend.add(vec![
+            message_at(base - DAY, "agent", "old work"),
+            message_at(base + DAY + 1_000, "agent", "after the period"),
+        ]);
+        let (state, summarizer, dir) =
+            cached_state_at(backend, &daily_config(false), base + DAY).await;
+        if fill_first {
+            fill(&state).await;
+            let fetched = vibe_talk::ops::catchup_fetch(
+                &state,
+                Scope::Read,
+                WRITE_CHANNEL,
+                TimelineView::Flat,
+                None,
+                50,
+            )
+            .await
+            .expect("fetch");
+            assert!(
+                fetched
+                    .messages
+                    .iter()
+                    .any(|m| m.content == "after the period"),
+                "after-until row reached cache"
+            );
+        }
+        let report = run_pass(&state, base + DAY).await.expect("pass");
+        assert_eq!(
+            (
+                report.due,
+                report.empty,
+                report.failed,
+                report.quiet_unproven
+            ),
+            (1, 0, 0, 1)
+        );
+        assert!(summarizer.prompt_calls().is_empty());
+        let daily = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+        assert_eq!(daily.channels[WRITE_CHANNEL].outcome, "quiet_unproven");
+        assert_eq!(daily.channels[WRITE_CHANNEL].last_success_ms, None);
+        let records = vibe_talk::understanding::read_records(dir.path());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, "quiet_unproven");
+        assert_eq!(vibe_talk::http::daily::health(&state)["quiet_unproven"], 1);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_day_is_data_with_no_rate() {
     let base = base_ms();
     let backend = Arc::new(Backend::default());
-    backend.add(vec![message_at(base - DAY, "agent", "old work")]);
+    backend.add(vec![message_at(
+        base + 3_600_000,
+        "owner",
+        "Anything from me alone isn't a day of news.",
+    )]);
     let (state, summarizer, dir) = cached_state(backend, &daily_config(false)).await;
     fill(&state).await;
     let report = run_pass(&state, base + DAY).await.expect("pass");
-    assert_eq!((report.due, report.empty, report.failed), (1, 0, 1));
+    assert_eq!((report.due, report.empty, report.failed), (1, 1, 0));
     assert!(summarizer.prompt_calls().is_empty());
-    let daily = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
-    assert!(daily.channels[WRITE_CHANNEL]
-        .failure
-        .as_deref()
-        .is_some_and(|why| why.contains("cold or stale")));
+    let records = vibe_talk::understanding::read_records(dir.path());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].outcome, "empty");
+    assert_eq!(records[0].denominators.period_messages_held, 1);
+    assert_eq!(records[0].denominators.shown_messages, 0);
+    assert_eq!(records[0].rates.grounded_of_candidates, None);
 }
 
 #[tokio::test]

@@ -159,7 +159,18 @@ pub fn live_entries(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
         .collect()
 }
 
-/// Entries for one channel, scoped rows ahead of legacy ones.
+/// Rows scoped to exactly one channel. Warm-up, learner and metric share
+/// this: legacy unchannelled rows must not become a cross-team glossary.
+#[must_use]
+pub fn scoped_to_channel(entries: Vec<DynamicEntry>, channel: &str) -> Vec<DynamicEntry> {
+    entries
+        .into_iter()
+        .filter(|row| row.channel.as_deref() == Some(channel))
+        .collect()
+}
+
+/// Entries for one channel, scoped rows ahead of legacy ones. Page linking
+/// only; do not use where a term must belong to the channel.
 #[must_use]
 pub fn for_channel(entries: Vec<DynamicEntry>, channel: Option<&str>) -> Vec<DynamicEntry> {
     let mut held: Vec<_> = entries
@@ -310,6 +321,14 @@ mod tests {
         let held = for_channel(vec![entry("moonbase", "legacy"), scoped, other], Some("c1"));
         assert_eq!(held[0].definition, "this channel's job");
         assert_eq!(held.len(), 2);
+        // Metric/warm-up scope is exact: legacy doesn't ground every channel.
+        let mut scoped = entry("moonbase", "this channel's job");
+        scoped.channel = Some("c1".into());
+        assert_eq!(
+            scoped_to_channel(vec![entry("moonbase", "legacy"), scoped], "c1").len(),
+            1
+        );
+        assert!(scoped_to_channel(vec![entry("moonbase", "legacy")], "c1").is_empty());
     }
 }
 

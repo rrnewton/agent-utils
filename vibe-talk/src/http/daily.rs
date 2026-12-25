@@ -20,6 +20,13 @@
 //! where it's on, one batched question per channel stands at a time and a
 //! later run extracts sourced definitions from the reply. Learned entries
 //! then join later warm-ups through [`super::api::discuss_warmup`].
+//!
+//! A run that summarised, found no substantive rows held, or couldn't prove a quiet period also writes one understanding
+//! record (`#3447 daily-understanding-metric`, [`crate::understanding`]), so
+//! the unknown-term count keeps the denominators it came from. The record is
+//! written after the summary stands and a failure to write it never fails
+//! the summary: a missing day reads as no data, which is honest, while a
+//! lost summary wouldn't be.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -118,6 +125,8 @@ pub struct PassReport {
     pub empty: usize,
     /// Due channels whose attempt failed visibly.
     pub failed: usize,
+    /// Quiet in cache, coverage can't prove silence.
+    pub quiet_unproven: usize,
 }
 
 fn state_path(state: &AppState) -> Option<PathBuf> {
@@ -262,6 +271,7 @@ pub fn health(state: &AppState) -> serde_json::Value {
         "startup_ready": state.startup_probe.phase().is_ready(),
         "state_error": state_error,
         "attempted": held.len(),
+        "quiet_unproven": held.iter().filter(|one| one.outcome == "quiet_unproven").count(),
         "failed": held.iter().filter(|one| one.outcome == "failed" || (one.last_attempt_ms.is_some() && one.outcome.is_empty())).count(),
         "glossary_failures": held.iter().map(|one| one.glossary_failures.len()).sum::<usize>(),
         "pending_questions": held.iter().filter(|one| one.pending_question.is_some()).count(),
@@ -292,6 +302,7 @@ pub async fn run_forever(state: AppState) {
                 summarised = report.summarised,
                 empty = report.empty,
                 failed = report.failed,
+                quiet_unproven = report.quiet_unproven,
                 "daily Discuss summary pass finished"
             ),
             Ok(_) => {}
@@ -363,6 +374,7 @@ pub async fn run_pass(state: &AppState, now_ms: i64) -> Result<PassReport, Strin
             .expect("the attempt just filed this channel");
         match outcome {
             Ok(()) if held.outcome == "empty" => report.empty += 1,
+            Ok(()) if held.outcome == "quiet_unproven" => report.quiet_unproven += 1,
             Ok(()) => report.summarised += 1,
             Err(why) => {
                 report.failed += 1;
@@ -432,18 +444,7 @@ async fn run_channel(
         .await
         .map_err(|error| error.to_string())?;
     let fetched_count = fetched.messages.len();
-    let newest = fetched
-        .messages
-        .iter()
-        .filter_map(Message::created_ms)
-        .max();
-    if newest.is_none_or(|at| at < from_ms) {
-        return Err(
-            "the message cache holds nothing from this period, so ingest may be cold or stale; \
-             no empty day was filed"
-                .to_owned(),
-        );
-    }
+    let coverage = crate::ops::daily_coverage(state, &channel.id, from_ms, until_ms).await;
     let messages: Vec<Message> = fetched
         .messages
         .into_iter()
@@ -453,6 +454,42 @@ async fn run_channel(
                 .is_some_and(|at| at >= from_ms && at < until_ms)
         })
         .collect();
+    if messages.is_empty() {
+        // Visible third state (#3458 owns proof): neither success nor silence.
+        let held = daily
+            .channels
+            .get_mut(channel.id.as_str())
+            .expect("attempt filed");
+        held.outcome = "quiet_unproven".to_owned();
+        held.failure = Some("cache holds nothing from this period, but coverage can't prove the channel quiet; ingest may be cold or stale".to_owned());
+        held.messages = 0;
+        let gap_ms = held.gap_ms;
+        file_understanding(
+            state,
+            channel,
+            crate::understanding::RunFacts {
+                channel: channel.id.as_str().to_owned(),
+                period: (from_ms, until_ms),
+                outcome: "quiet_unproven".to_owned(),
+                coverage,
+                gap_ms,
+                truncated: fetched.truncated,
+                noise_hidden: fetched
+                    .noise_ms
+                    .iter()
+                    .filter(|at| **at >= from_ms && **at < until_ms)
+                    .count(),
+                glossary_cap: state.config.summaries.daily_glossary_terms,
+                glossary_budget_remaining: state
+                    .config
+                    .summaries
+                    .daily_glossary_terms
+                    .saturating_sub(glossary_used),
+                ..crate::understanding::RunFacts::default()
+            },
+        );
+        return Ok(());
+    }
     let owner = crate::owner::Owner::of(state);
     let substantive = messages
         .iter()
@@ -468,14 +505,56 @@ async fn run_channel(
                 .first()
                 .and_then(Message::created_ms)
                 .is_some_and(|at| at > from_ms));
+    let gap_ms = held.gap_ms;
     if !substantive {
         held.outcome = "empty".to_owned();
         held.failure = None;
         held.last_success_ms = Some(until_ms);
         held.unknown_terms.clear();
+        let truncated = held.truncated;
+        // An empty day is data. Skipping it would let a quiet week read as
+        // a week nobody measured.
+        file_understanding(
+            state,
+            channel,
+            crate::understanding::RunFacts {
+                channel: channel.id.as_str().to_owned(),
+                period: (from_ms, until_ms),
+                outcome: "empty".to_owned(),
+                coverage: coverage.clone(),
+                gap_ms,
+                truncated,
+                period_messages_held: messages.len(),
+                noise_hidden: fetched
+                    .noise_ms
+                    .iter()
+                    .filter(|at| **at >= from_ms && **at < until_ms)
+                    .count(),
+                period_words_held: messages
+                    .iter()
+                    .map(|m| crate::glossary::word_count(&crate::catchup::plain_body(m)))
+                    .sum(),
+                glossary_cap: state.config.summaries.daily_glossary_terms,
+                glossary_budget_remaining: state
+                    .config
+                    .summaries
+                    .daily_glossary_terms
+                    .saturating_sub(glossary_used),
+                ..crate::understanding::RunFacts::default()
+            },
+        );
         return Ok(());
     }
     let truncated = held.truncated;
+    // What the glossary held before the model answered. A term learned
+    // afterwards helps a later summary, so it mustn't flatter this one.
+    let definitions = definition_snapshot(state, channel);
+    let learned_before: Vec<String> = daily
+        .channels
+        .get(channel.id.as_str())
+        .map(|held| held.learned_terms.clone())
+        .unwrap_or_default();
+    let learned_from_pending = learned_before.clone();
 
     let period = period_label(state, from_ms, until_ms);
     let built = crate::catchup::build_daily_context(&messages, &fetched.read, &owner, &period);
@@ -539,7 +618,8 @@ async fn run_channel(
             .map_err(|error| error.to_string())?
     };
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (raw, unknown_terms) = crate::catchup::split_unknown_terms(&raw);
+    let (raw, parsed_unknowns) = crate::catchup::split_unknown_terms(&raw);
+    let unknown_terms = parsed_unknowns.terms.clone();
     if crate::catchup::product_ops_sections(&raw).is_none() {
         return Err(
             "the daily summary didn't keep exactly the '## Product changes' and \
@@ -615,6 +695,7 @@ async fn run_channel(
         .as_deref()
         .unwrap_or_else(|| agent.backend())
         .to_owned();
+    let cited_messages = cited_ids.len();
     let summary = crate::contract::DiscussSummary {
         view: "daily".to_owned(),
         since_ms: Some(from_ms),
@@ -689,7 +770,7 @@ async fn run_channel(
             let record = crate::unknown_terms_log::UnknownTermsRecord {
                 time: jiff::Timestamp::now().to_string(),
                 scope: format!("{}/daily", channel.id),
-                model,
+                model: model.clone(),
                 unknown_terms: unknown_terms.clone(),
                 unknown_term_count: unknown_terms.len(),
                 warmup_fingerprint,
@@ -727,7 +808,7 @@ async fn run_channel(
     if let Err(why) = save_state(path, daily) {
         tracing::error!(channel = %channel.id, why = %why, "daily receipt save failed after summary");
     }
-    learn_terms(
+    let cycle = learn_terms(
         state,
         channel,
         until_ms.saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX)),
@@ -738,7 +819,129 @@ async fn run_channel(
         daily,
     )
     .await;
+    let newly_learned: Vec<String> = daily
+        .channels
+        .get(channel.id.as_str())
+        .map(|held| {
+            held.learned_terms
+                .iter()
+                .filter(|term| !learned_before.contains(term))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let shown: Vec<crate::catchup::ShownEntry> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.shown.clone())
+        .collect();
+    file_understanding(
+        state,
+        channel,
+        crate::understanding::RunFacts {
+            channel: channel.id.as_str().to_owned(),
+            period: (from_ms, until_ms),
+            outcome: "summarised".to_owned(),
+            model,
+            prompt_fingerprint: crate::understanding::fingerprint(system),
+            warmup_fingerprint,
+            warmup,
+            coverage,
+            truncated,
+            gap_ms,
+            chunks: chunks.len(),
+            unknowns_source: if chunks.len() > 1 {
+                "merge".to_owned()
+            } else {
+                "summary".to_owned()
+            },
+            unknowns_reported: parsed_unknowns.reported,
+            unknowns_listed: parsed_unknowns.listed,
+            unknowns_capped: parsed_unknowns.capped,
+            period_messages_held: messages.len(),
+            noise_hidden: fetched
+                .noise_ms
+                .iter()
+                .filter(|at| **at >= from_ms && **at < until_ms)
+                .count(),
+            period_words_held: messages
+                .iter()
+                .map(|m| crate::glossary::word_count(&crate::catchup::plain_body(m)))
+                .sum(),
+            shown,
+            summary: raw,
+            cited_messages,
+            unknown_terms,
+            definitions,
+            term_outcomes: cycle,
+            glossary_cap: state.config.summaries.daily_glossary_terms,
+            glossary_budget_remaining: state
+                .config
+                .summaries
+                .daily_glossary_terms
+                .saturating_sub(glossary_used),
+            learned_from_pending,
+            newly_learned,
+        },
+    );
     Ok(())
+}
+
+/// This channel's glossary as the metric reads it: reviewed first, then the
+/// learned rows the page links in this channel. One channel's scope, because
+/// Discuss has no cross-team glossary and a slug from one project mustn't
+/// gloss the same words in another.
+fn definition_snapshot(
+    state: &AppState,
+    channel: &ChannelInfo,
+) -> Vec<crate::understanding::Definition> {
+    use crate::understanding::{Definition, Origin};
+    let mut out: Vec<Definition> = api::reviewed_glossary_entries(state, Some(channel.id.as_str()))
+        .into_iter()
+        .map(|entry| Definition {
+            term: entry.term,
+            definition: entry.definition,
+            origin: Origin::Reviewed,
+            sourced: true,
+            case_sensitive: entry.case_sensitive,
+        })
+        .collect();
+    out.extend(
+        crate::glossary_dynamic::scoped_to_channel(
+            api::dynamic_glossary_entries(state),
+            channel.id.as_str(),
+        )
+        .into_iter()
+        .map(|row| Definition {
+            sourced: row.source.is_some(),
+            term: row.term,
+            definition: row.definition,
+            origin: Origin::Learned,
+            case_sensitive: row.case_sensitive,
+        }),
+    );
+    out
+}
+
+/// Write one run's understanding record, warning rather than failing. The
+/// summary is the product; its metric mustn't be able to lose it.
+fn file_understanding(
+    state: &AppState,
+    channel: &ChannelInfo,
+    facts: crate::understanding::RunFacts,
+) {
+    let Some(state_dir) =
+        crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref())
+    else {
+        return;
+    };
+    let record = crate::understanding::record(&facts);
+    if let Err(error) = crate::understanding::append(&state_dir, &record) {
+        tracing::warn!(
+            channel = %channel.id,
+            error = %error,
+            "daily understanding record wasn't filed; the day reads as no data"
+        );
+    }
 }
 
 fn note_glossary_failure(state: &AppState, held: &mut ChannelState, why: String) {
@@ -843,37 +1046,41 @@ async fn learn_terms(
     unknown_terms: &[String],
     used: usize,
     daily: &mut DailyState,
-) {
+) -> Vec<(String, crate::understanding::TermOutcome)> {
     let cap = state
         .config
         .summaries
         .daily_glossary_terms
         .saturating_sub(used);
-    if cap == 0 {
-        return;
-    }
     let reviewed = api::reviewed_glossary_entries(state, Some(channel.id.as_str()));
-    let learned: Vec<_> = api::dynamic_glossary_entries(state)
-        .into_iter()
-        .filter(|row| row.channel.as_deref() == Some(channel.id.as_str()))
-        .collect();
+    let learned = crate::glossary_dynamic::scoped_to_channel(
+        api::dynamic_glossary_entries(state),
+        channel.id.as_str(),
+    );
+    use crate::understanding::TermOutcome;
     let mut seen = std::collections::HashSet::new();
-    let candidates: Vec<String> = unknown_terms
-        .iter()
-        .filter(|term| seen.insert(crate::glossary_dynamic::normalize(term)))
-        .filter(|term| {
-            !term.trim().is_empty()
-                && term.chars().count() <= crate::glossary_dynamic::MAX_SELECTION_CHARS
-                && term.split_whitespace().count() <= crate::glossary_dynamic::MAX_TERM_WORDS
-                && !reviewed.iter().any(|held| {
-                    crate::glossary_dynamic::normalize(&held.term)
-                        == crate::glossary_dynamic::normalize(term)
-                })
-                && crate::glossary_dynamic::find(&learned, term).is_none()
-        })
-        .take(cap)
-        .cloned()
-        .collect();
+    let mut outcomes: Vec<(String, TermOutcome)> = Vec::new();
+    let mut candidates = Vec::new();
+    for term in unknown_terms {
+        if !seen.insert(crate::glossary_dynamic::normalize(term)) {
+            continue;
+        }
+        let defined = reviewed.iter().any(|h| {
+            crate::glossary_dynamic::normalize(&h.term) == crate::glossary_dynamic::normalize(term)
+        }) || crate::glossary_dynamic::find(&learned, term).is_some();
+        if defined {
+            outcomes.push((term.clone(), TermOutcome::AlreadyDefined));
+        } else if term.trim().is_empty()
+            || term.chars().count() > crate::glossary_dynamic::MAX_SELECTION_CHARS
+            || term.split_whitespace().count() > crate::glossary_dynamic::MAX_TERM_WORDS
+        {
+            outcomes.push((term.clone(), TermOutcome::Ineligible));
+        } else if candidates.len() >= cap {
+            outcomes.push((term.clone(), TermOutcome::Capped));
+        } else {
+            candidates.push(term.clone());
+        }
+    }
     let mut unresolved = Vec::new();
     for term in candidates {
         let context = messages
@@ -921,6 +1128,7 @@ async fn learn_terms(
         api::log_glossary_lookup(state, &mut record, jiff::Timestamp::now()).await;
         match result {
             Ok(answer) if answer.state == "found" && answer.saved => {
+                outcomes.push((term.clone(), TermOutcome::DefinedAfterSummary));
                 if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
                     if !held.learned_terms.contains(&answer.term) {
                         held.learned_terms.push(answer.term);
@@ -930,9 +1138,27 @@ async fn learn_terms(
             Ok(answer)
                 if answer.state == "found"
                     && crate::glossary_dynamic::normalize(&answer.term)
-                        == crate::glossary_dynamic::normalize(&term) => {}
-            Ok(_) => unresolved.push(term),
+                        == crate::glossary_dynamic::normalize(&term) =>
+            {
+                outcomes.push((
+                    term.clone(),
+                    if answer.cached {
+                        TermOutcome::FoundExisting
+                    } else {
+                        TermOutcome::FoundUnsaved
+                    },
+                ));
+            }
+            Ok(answer) if answer.state == "found" => {
+                outcomes.push((term.clone(), TermOutcome::FoundPrefix));
+                unresolved.push(term);
+            }
+            Ok(_) => {
+                outcomes.push((term.clone(), TermOutcome::NotFound));
+                unresolved.push(term);
+            }
             Err(error) => {
+                outcomes.push((term.clone(), TermOutcome::LookupError));
                 unresolved.push(term.clone());
                 if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
                     note_glossary_failure(
@@ -945,16 +1171,17 @@ async fn learn_terms(
         }
     }
     if unresolved.is_empty() || !state.config.summaries.daily_ask_coding_agent {
-        return;
+        return outcomes;
     }
     if daily
         .channels
         .get(channel.id.as_str())
         .is_some_and(|held| held.pending_question.is_some())
     {
-        return;
+        return outcomes;
     }
     ask_coding_agent(state, channel, now_ms, path, messages, unresolved, daily).await;
+    outcomes
 }
 
 /// A fixed-width key for one glossary question. Channel ids have no length
