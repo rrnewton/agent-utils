@@ -13,6 +13,24 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::{ffi::c_void, ffi::OsStr};
 
+#[cfg(windows)]
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetUserNameW(buffer: *mut u16, len: *mut u32) -> i32;
+}
+
+#[cfg(windows)]
+pub(crate) fn process_username() -> Option<String> {
+    // UNLEN + 1, including the terminator. Query the actual process
+    // account because services need not have USERNAME set.
+    let mut name = [0; 257];
+    let mut len = name.len() as u32;
+    if unsafe { GetUserNameW(name.as_mut_ptr(), &mut len) } == 0 || len <= 1 {
+        return None;
+    }
+    String::from_utf16(&name[..len as usize - 1]).ok()
+}
+
 /// Resolve a Windows system executable under `%SystemRoot%\System32` so
 /// `CreateProcessW` never searches the executable's directory (e.g.
 /// `Downloads\`) before the OS system folder (HIGH-6).

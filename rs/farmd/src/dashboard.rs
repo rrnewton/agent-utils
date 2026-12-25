@@ -110,6 +110,14 @@ pub(crate) struct Dashboard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) server_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) install_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worker_os_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) viewer_os_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_server_poll_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) control: Option<crate::tray::ControlState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode_policy: Option<crate::policy::ModePolicy>,
@@ -428,6 +436,10 @@ pub(crate) fn build(
             running: None,
         },
         server_target: None,
+        install_scope: None,
+        worker_os_user: None,
+        viewer_os_user: None,
+        last_server_poll_ms: None,
         control: None,
         mode_policy: None,
         user_presence: None,
@@ -1477,6 +1489,58 @@ fn technical_details(d: &Dashboard) -> String {
 }
 
 /// The whole dashboard body for one snapshot.
+fn connection_card(d: &Dashboard) -> String {
+    let h = &d.health;
+    let connected = h.backend.reachable && !health_busy(h);
+    let last_poll = d
+        .last_server_poll_ms
+        .or(connected.then_some(h.generated_ms));
+    let age = last_poll.map(|ms| h.generated_ms.saturating_sub(ms));
+    let (state, label) = if connected {
+        ("connected", "Connected · Healthy")
+    } else if age.is_some_and(|age| age < 30_000) || (last_poll.is_none() && health_busy(h)) {
+        ("reconnecting", "Reconnecting")
+    } else {
+        ("disconnected", "Disconnected")
+    };
+    let host = portal_origin(d.server_target.as_deref())
+        .map(|(_, host)| host)
+        .or_else(|| d.server_target.clone())
+        .unwrap_or_else(|| "Farm server".into());
+    let poll = match last_poll.zip(age) {
+        Some((ms, age)) => format!(
+            "<span data-server-poll-ms=\"{ms}\">{} ago</span>",
+            duration(age)
+        ),
+        None => "none observed".into(),
+    };
+    let ownership = if d.install_scope.as_deref() == Some("machine") {
+        let owner = d.worker_os_user.as_deref();
+        let worker = match owner {
+            Some(user) if user.eq_ignore_ascii_case("SYSTEM") => {
+                "Running as Windows service (<strong>SYSTEM</strong>)".into()
+            }
+            Some(user) => format!("Machine worker running as <strong>{}</strong>", esc(user)),
+            None => "Machine worker account unavailable".into(),
+        };
+        let viewer = d
+            .viewer_os_user
+            .as_deref()
+            .filter(|viewer| !owner.is_some_and(|user| user.eq_ignore_ascii_case(viewer)))
+            .map(|viewer| format!(" · You are signed in as <strong>{}</strong>", esc(viewer)))
+            .unwrap_or_default();
+        format!("<p>{worker} · Shared across all users{viewer}</p>")
+    } else {
+        String::new()
+    };
+    format!(
+        "<section class=\"connection-card\" aria-label=\"Server Connection\">\
+         <h2>Server Connection</h2><p><strong data-connection-state=\"{state}\">{label}</strong>\
+         <span> · {}</span> · Last successful poll: {poll}</p>{ownership}</section>",
+        esc(&host)
+    )
+}
+
 pub(crate) fn render(d: &Dashboard) -> String {
     let h = &d.health;
     let ctrl = d
@@ -1542,6 +1606,7 @@ pub(crate) fn render(d: &Dashboard) -> String {
         update_note,
         esc(&tray.color),
     ));
+    out.push_str(&connection_card(d));
 
     if !h.backend.reachable {
         let host = d.server_target.as_deref().unwrap_or("127.0.0.1:7411");
@@ -2705,6 +2770,37 @@ mod tests {
         )));
         // The away and present choices are settings, not buttons beside Pause.
         assert!(!html.contains("data-mode=\"light\"") && !html.contains("away:"));
+    }
+
+    #[test]
+    fn server_connection_and_machine_accounts_render_independently_of_jobs() {
+        let mut d = fixture_doc("busy");
+        d.server_target = Some("https://farm.example.com/farm-api/v1".into());
+        d.install_scope = Some("machine".into());
+        d.worker_os_user = Some("Ryan & co".into());
+        d.viewer_os_user = Some("Julian <viewer>".into());
+        let now = d.health.generated_ms;
+        d.last_server_poll_ms = Some(now - 3_000);
+        let html = render(&d);
+        assert!(html.contains("Connected · Healthy</strong><span> · farm.example.com"));
+        assert!(html.contains(">3 s ago</span>"));
+        assert!(html.contains("Machine worker running as <strong>Ryan &amp; co</strong>"));
+        assert!(html.contains("You are signed in as <strong>Julian &lt;viewer&gt;</strong>"));
+
+        d.health.backend.reachable = false;
+        d.worker_os_user = Some("SYSTEM".into());
+        assert!(render(&d).contains("Reconnecting</strong>"));
+        d.health.generated_ms += 30_000;
+        let html = render(&d);
+        assert!(html.contains("Disconnected</strong>"));
+        assert!(html.contains("Running as Windows service (<strong>SYSTEM</strong>)"));
+        assert!(html.contains(">33 s ago</span>"));
+
+        d.last_server_poll_ms = None;
+        d.viewer_os_user = Some("system".into());
+        let html = render(&d);
+        assert!(html.contains("none observed"));
+        assert!(!html.contains("You are signed in as"));
     }
 
     #[test]

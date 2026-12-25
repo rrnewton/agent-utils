@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.65.3] - 2026-12-25
+
+### Fixed
+
+- The dashboard identifies the Windows machine worker account and the signed-in viewer when they differ. Server Connection shows the server and the age of its last successful dashboard poll separately from job activity.
+- Windows all-users tray autostart also runs at sign-in, console connect (including Fast User Switching), and unlock. Duplicate launches in the same session exit successfully, and uninstall removes the scheduled task.
+
 ## [0.65.2] - 2026-12-25
 
 ### Fixed

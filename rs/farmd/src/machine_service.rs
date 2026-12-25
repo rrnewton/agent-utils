@@ -31,6 +31,82 @@ pub(crate) const ENDPOINT_SCHEMA: &str = "farmd/machine-service-endpoint/v1";
 const SESSION_STALE_MS: u64 = 15_000;
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(4);
 
+#[cfg(any(windows, test))]
+const TRAY_TASK_USERS: &str = "S-1-5-32-545"; // BUILTIN\Users on every locale
+
+#[cfg(any(windows, test))]
+fn tray_task_xml(binary: &Path, client: &Path) -> String {
+    let xml_path = |path: &Path| {
+        path.to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let binary = xml_path(binary);
+    let client = xml_path(client);
+    // Parallel lets different sessions start concurrently. The tray's Local\
+    // mutex admits just one instance inside each session.
+    format!(
+        r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger/>
+    <SessionStateChangeTrigger><StateChange>ConsoleConnect</StateChange></SessionStateChangeTrigger>
+    <SessionStateChangeTrigger><StateChange>SessionUnlock</StateChange></SessionStateChangeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="TrayUser"><GroupId>{TRAY_TASK_USERS}</GroupId><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="TrayUser">
+    <Exec><Command>{binary}</Command><Arguments>tray --client-config &quot;{client}&quot; --detach-console</Arguments></Exec>
+  </Actions>
+</Task>"#
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn configure_windows_tray_task(paths: Option<(&Path, &Path)>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // RegisterTask uses TASK_CREATE_OR_UPDATE (6) and TASK_LOGON_GROUP (4).
+    // Group activation uses the triggering user's interactive token. Windows
+    // reserves TASK_LOGON_INTERACTIVE_TOKEN (3) for an individual UserId.
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$service = New-Object -ComObject 'Schedule.Service'
+$service.Connect()
+$folder = $service.GetFolder('\')
+$name = 'farmd-tray'
+if ($env:FARMD_TRAY_TASK_XML) {
+    $folder.RegisterTask($name, $env:FARMD_TRAY_TASK_XML, 6, $env:FARMD_TRAY_TASK_GROUP, $null, 4, $null) | Out-Null
+} elseif ($folder.GetTasks(1) | Where-Object Name -EQ $name) {
+    $folder.DeleteTask($name, 0)
+}
+"#;
+    let xml = paths.map(|(binary, client)| tray_task_xml(binary, client));
+    let output = std::process::Command::new(crate::win32::system32_exe(
+        r"WindowsPowerShell\v1.0\powershell.exe",
+    ))
+    .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+    .env("FARMD_TRAY_TASK_XML", xml.unwrap_or_default())
+    .env("FARMD_TRAY_TASK_GROUP", TRAY_TASK_USERS)
+    .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+    .output()
+    .map_err(|e| format!("Windows tray scheduled task: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Windows tray scheduled task: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ServiceEndpoint {
     pub(crate) schema: String,
@@ -40,6 +116,10 @@ pub(crate) struct ServiceEndpoint {
     pub(crate) bridge_token: String,
     pub(crate) pid: u32,
     pub(crate) updated_ms: u64,
+    #[serde(default)]
+    pub(crate) install_scope: Option<String>,
+    #[serde(default)]
+    pub(crate) worker_os_user: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -644,12 +724,18 @@ pub(crate) fn serve_bridge(
         .map_err(|e| format!("local_addr: {e}"))?;
     let host = bound.to_string();
     let bridge_token = mint_token()?;
+    #[cfg(windows)]
+    let worker_os_user = crate::win32::process_username();
+    #[cfg(not(windows))]
+    let worker_os_user = std::env::var("USER").ok().filter(|s| !s.is_empty());
     let endpoint = ServiceEndpoint {
         schema: ENDPOINT_SCHEMA.into(),
         url: format!("http://{bound}"),
         bridge_token: bridge_token.clone(),
         pid: std::process::id(),
         updated_ms: now_ms(),
+        install_scope: Some("machine".into()),
+        worker_os_user,
     };
     if let Some(parent) = endpoint_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -1051,6 +1137,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_task_uses_the_group_and_all_interactive_triggers() {
+        let xml = tray_task_xml(
+            Path::new(r"C:\Program Files\farmd & tools\farmd.exe"),
+            Path::new(r"C:\ProgramData\farmd & tools\client.json"),
+        );
+        assert!(xml.contains("<GroupId>S-1-5-32-545</GroupId>"));
+        assert!(!xml.contains("<UserId>"));
+        assert!(xml.contains("<LogonTrigger/>"));
+        assert!(xml.contains("<StateChange>ConsoleConnect</StateChange>"));
+        assert!(xml.contains("<StateChange>SessionUnlock</StateChange>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>"));
+        assert!(xml.contains(r"<Command>C:\Program Files\farmd &amp; tools\farmd.exe</Command>"));
+        assert!(xml.contains(
+            r"tray --client-config &quot;C:\ProgramData\farmd &amp; tools\client.json&quot; --detach-console"
+        ));
+    }
+
+    #[test]
     fn vm_priority_tracks_effective_light_and_full() {
         assert_eq!(
             WslPriorityTarget::for_mode("light"),
@@ -1195,6 +1299,9 @@ mod tests {
 
         // Unauthenticated request refused with 401.
         let mut bad_ep = read_endpoint(&ep_path).unwrap();
+        assert_eq!(bad_ep.install_scope.as_deref(), Some("machine"));
+        #[cfg(windows)]
+        assert_eq!(bad_ep.worker_os_user, crate::win32::process_username());
         bad_ep.bridge_token = "0".repeat(64);
         let (st_unauth, _) =
             bridge_http_call(&bad_ep, "GET", "/v1/health", None, Duration::from_secs(2)).unwrap();

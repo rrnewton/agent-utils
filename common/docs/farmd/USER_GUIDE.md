@@ -1920,6 +1920,17 @@ to sort. The controls above the list narrow it by text, state, class,
 profile, category, and GPU use. The operator's view of every machine is
 `farmd adv fleet`, and the portal's fleet page drawn from it.
 
+The **Server Connection** card shows the configured farm server, the
+connection state and the age of the last successful dashboard poll.
+Windows all-users installs also show the machine service account and the
+signed-in account viewing the dashboard when the two differ.
+
+When tray autostart is enabled for an all-users Windows install, Task
+Scheduler starts the tray at sign-in, console connect (including Fast
+User Switching) and unlock. Each interactive session runs one tray.
+The machine service also starts trays for already active sessions when
+it starts.
+
 ### What the farm may use
 
 Settings, behind the gear, has three sections:
