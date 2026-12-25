@@ -73,6 +73,7 @@ pub mod glossary;
 pub mod glossary_dynamic;
 pub mod glossary_lookup_log;
 pub mod glossary_query;
+pub mod glossary_resolver;
 pub mod heading;
 pub mod held_replies;
 pub mod history_control;

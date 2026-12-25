@@ -11,7 +11,7 @@
 //! Each planned search ORs the spelling forms of one window (spaced, hyphenated,
 //! singular, joined) into one query, so a form costs no extra search.
 //!
-//! Pure functions only: the lookup handler owns the searches, the budget and
+//! Pure functions only: the resolver owns the searches, the budget and
 //! the clock.
 
 /// The most all-channel searches one lookup may run (global windows plus link

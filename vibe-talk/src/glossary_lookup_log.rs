@@ -36,7 +36,10 @@ pub const DAY_CAP_BYTES: u64 = 2 * 1024 * 1024;
 /// Day files kept, counting today.
 pub const KEEP_DAYS: i64 = 30;
 /// Engine tag written into every record, so runs of two engines compare.
-pub const ENGINE: &str = "wtf-engine-2";
+/// `wtf-engine-3` (`#3452`) is the resolver: a source must explicitly
+/// define the term, so its hit rate isn't comparable with engine 2's,
+/// which counted usage the model dressed up as a hit.
+pub const ENGINE: &str = "wtf-engine-3";
 /// Record shape version.
 pub const RECORD_VERSION: u32 = 1;
 /// The longest selection, context, term or definition kept, in characters.
@@ -166,7 +169,8 @@ pub struct LookupRecord {
     #[serde(default)]
     pub probe: Option<String>,
     /// `reviewed_hit`, `learned_hit`, `found`, `evidence`, `miss_no_evidence`,
-    /// `miss_model_declined`, `miss_unlinked_source` or `error`.
+    /// `miss_model_declined`, `miss_unlinked_source`, `miss_usage_only`,
+    /// `miss_term_not_in_seed`, `unattempted_model_budget` or `error`.
     pub outcome: String,
     /// The term answered.
     #[serde(default)]

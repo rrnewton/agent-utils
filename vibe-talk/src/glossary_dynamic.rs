@@ -18,9 +18,11 @@ use serde::{Deserialize, Serialize};
 pub const GLOSSARY_SUBDIR: &str = "glossary";
 /// Live file name inside [`GLOSSARY_SUBDIR`].
 pub const GLOSSARY_FILE: &str = "dynamic-glossary.jsonl";
-/// Rotated backup kept beside the live file.
+/// The backup older rotation left beside the live file. Load still reads
+/// it, and the next compaction folds it in and removes it.
 pub const GLOSSARY_BACKUP: &str = "dynamic-glossary.jsonl.1";
-/// Total cap per file; rotation keeps live plus one backup.
+/// The size that triggers compaction. The standing view itself may
+/// exceed it: dropping definitions to fit a cap isn't a trade on offer.
 pub const DEFAULT_MAX_BYTES: u64 = 1_048_576;
 /// The longest selected text a lookup accepts, in characters.
 pub const MAX_SELECTION_CHARS: usize = 200;
@@ -137,10 +139,12 @@ pub fn parse_rows(text: &str) -> Vec<DynamicEntry> {
         .collect()
 }
 
-/// The live entries in `rows`: the latest row per channel and `norm` wins,
-/// tombstones remove, order is first-learned order.
+/// The latest row per channel and `norm`, tombstones included, in
+/// first-learned order. Compaction writes exactly this, because a
+/// tombstone dropped beside the definition it removed would let that
+/// definition back in from an older file.
 #[must_use]
-pub fn live_entries(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
+pub fn latest_rows(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
     let mut order: Vec<(Option<String>, String)> = Vec::new();
     let mut latest: std::collections::HashMap<(Option<String>, String), DynamicEntry> =
         std::collections::HashMap::new();
@@ -154,8 +158,17 @@ pub fn live_entries(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
     order
         .iter()
         .filter_map(|key| latest.get(key))
-        .filter(|row| !row.deleted && !row.definition.trim().is_empty())
         .cloned()
+        .collect()
+}
+
+/// The live entries in `rows`: the latest row per channel and `norm` wins,
+/// tombstones remove, order is first-learned order.
+#[must_use]
+pub fn live_entries(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
+    latest_rows(rows)
+        .into_iter()
+        .filter(|row| !row.deleted && !row.definition.trim().is_empty())
         .collect()
 }
 
@@ -183,11 +196,27 @@ pub fn for_channel(entries: Vec<DynamicEntry>, channel: Option<&str>) -> Vec<Dyn
     held
 }
 
+/// Every row a store holds, oldest file first: the backup older rotation
+/// left, then the live file, so the live row wins where both name a term.
+fn stored_rows(path: &Path) -> Vec<DynamicEntry> {
+    let mut rows = Vec::new();
+    for candidate in [path.with_file_name(GLOSSARY_BACKUP), path.to_path_buf()] {
+        rows.extend(parse_rows(
+            &std::fs::read_to_string(&candidate).unwrap_or_default(),
+        ));
+    }
+    rows
+}
+
 /// Load the live dynamic entries for `state_dir` (empty when no file exists).
+///
+/// The backup is read too (`#3465`). Rotation used to rename the only
+/// readable file to `.1` at the cap and load never looked there, so a
+/// store that had rotated has definitions and tombstones sitting in
+/// that backup; reading it recovers them before any new write compacts.
 #[must_use]
 pub fn load_entries(state_dir: &Path) -> Vec<DynamicEntry> {
-    let text = std::fs::read_to_string(glossary_path(state_dir)).unwrap_or_default();
-    live_entries(&parse_rows(&text))
+    live_entries(&stored_rows(&glossary_path(state_dir)))
 }
 
 /// Find the live entry for `term` (normalized), if any.
@@ -197,32 +226,28 @@ pub fn find<'a>(entries: &'a [DynamicEntry], term: &str) -> Option<&'a DynamicEn
     entries.iter().find(|entry| entry.norm == norm)
 }
 
-/// Probe `selection` and its word-prefixes, longest first, against `entries`:
-/// the logical term may be a prefix of what was selected.
-#[must_use]
-pub fn find_for_selection<'a>(
-    entries: &'a [DynamicEntry],
-    selection: &str,
-) -> Option<&'a DynamicEntry> {
-    let words: Vec<&str> = selection.split_whitespace().collect();
-    for take in (1..=words.len()).rev() {
-        for start in 0..=(words.len() - take) {
-            let candidate = words[start..start + take].join(" ");
-            if let Some(entry) = find(entries, &candidate) {
-                return Some(entry);
-            }
-        }
-    }
-    None
-}
-
 /// Serialize one row as a single JSON line (no newline).
 #[must_use]
 pub fn row_line(row: &DynamicEntry) -> String {
     serde_json::to_string(row).unwrap_or_else(|_| "{}".to_owned())
 }
 
-/// Append one row, rotating to the backup when the cap would be exceeded.
+/// Append one row, compacting the store when the cap would be exceeded.
+///
+/// Compaction writes the latest row per channel and term — tombstones
+/// included — from the backup and the live file together, plus the new
+/// row, and replaces the live file atomically (`#3465`). The old
+/// rotation renamed the only readable file away and load never read the
+/// backup, so crossing 1 MiB deleted every definition and tombstone at
+/// once; reading the backup alone wouldn't have fixed it either, since
+/// the second rotation would drop the first backup. The cap is
+/// therefore a compaction trigger rather than a hard size: a standing
+/// view bigger than the cap stays whole and compacts again on the next
+/// append, which is dearer than an append and cheaper than forgetting.
+///
+/// One process lock covers the read, the decision and the write, so two
+/// threads can't compact over each other's row. Another process sharing
+/// the state directory still isn't coordinated, as it never was.
 ///
 /// Best-effort by contract, like the unknown-terms log: callers warn and
 /// continue on error; a lookup never fails because the glossary write did.
@@ -231,20 +256,34 @@ pub fn row_line(row: &DynamicEntry) -> String {
 ///
 /// [`std::io::Error`] when the directory or file cannot be written.
 pub fn append_row(path: &Path, row: &DynamicEntry, max_bytes: u64) -> std::io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut line = row_line(row);
     line.push('\n');
-    let line_len = line.len() as u64;
-    if max_bytes > 0 {
-        if let Ok(meta) = std::fs::metadata(path) {
-            if meta.len() + line_len > max_bytes && meta.len() > 0 {
-                let backup = path.with_file_name(GLOSSARY_BACKUP);
-                let _ = std::fs::remove_file(&backup);
-                std::fs::rename(path, &backup)?;
-            }
+    let live = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    let backup = path.with_file_name(GLOSSARY_BACKUP);
+    let held = live + std::fs::metadata(&backup).map_or(0, |meta| meta.len());
+    if max_bytes > 0 && held > 0 && held + line.len() as u64 > max_bytes {
+        let mut rows = stored_rows(path);
+        rows.push(row.clone());
+        let mut text = String::new();
+        for held in latest_rows(&rows) {
+            text.push_str(&row_line(&held));
+            text.push('\n');
         }
+        // Beside the live file, so the rename stays on one filesystem,
+        // and named for this process so a neighbour's temp isn't ours.
+        let temp = path.with_extension(format!("compacting-{}", std::process::id()));
+        std::fs::write(&temp, text)?;
+        std::fs::rename(&temp, path)?;
+        // The live file holds every latest row now, so the backup can
+        // only mislead a reader that finds it later. A failure here is
+        // harmless: load reads the backup first and the live row wins.
+        let _ = std::fs::remove_file(&backup);
+        return Ok(());
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -294,18 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn selection_probe_prefers_the_longest_known_prefix() {
-        let entries = vec![
-            entry("Family A", "the family."),
-            entry("Family", "the word."),
-        ];
-        let found =
-            find_for_selection(&entries, "the Family A test fix landed").expect("prefix hit");
-        assert_eq!(found.term, "Family A");
-        assert!(find_for_selection(&entries, "something else entirely").is_none());
-    }
-
-    #[test]
     fn rows_round_trip_through_jsonl() {
         let row = entry("Family A test fix", "the fix for the family.");
         let text = format!("{}\nnot json\n", row_line(&row));
@@ -329,6 +356,112 @@ mod tests {
             1
         );
         assert!(scoped_to_channel(vec![entry("moonbase", "legacy")], "c1").is_empty());
+    }
+
+    #[test]
+    fn compaction_keeps_definitions_and_tombstones_past_the_cap() {
+        // `#3465`: the old rotation renamed the only readable file at
+        // the cap, so every definition and tombstone disappeared
+        // together. A tiny cap compacts on nearly every append here,
+        // and the standing view outgrows it on purpose.
+        let dir = crate::testing::TempDir::new("glossary-compact");
+        let path = glossary_path(dir.path());
+        let scoped = |term: &str, definition: &str, channel: &str| DynamicEntry {
+            channel: Some(channel.to_owned()),
+            ..entry(term, definition)
+        };
+        append_row(&path, &scoped("moonbase", "the nightly sweep", "c1"), 200).unwrap();
+        append_row(
+            &path,
+            &scoped("quiesce", "waiting for the writer", "c1"),
+            200,
+        )
+        .unwrap();
+        append_row(
+            &path,
+            &scoped("moonbase", "another channel's job", "c2"),
+            200,
+        )
+        .unwrap();
+        // An update and a tombstone, each past the cap.
+        append_row(
+            &path,
+            &scoped("moonbase", "the nightly cache sweep", "c1"),
+            200,
+        )
+        .unwrap();
+        append_row(
+            &path,
+            &DynamicEntry {
+                deleted: true,
+                definition: String::new(),
+                ..scoped("quiesce", "", "c1")
+            },
+            200,
+        )
+        .unwrap();
+        for n in 0..12 {
+            append_row(
+                &path,
+                &scoped(
+                    &format!("term {n}"),
+                    &format!("made-up gloss number {n}"),
+                    "c1",
+                ),
+                200,
+            )
+            .unwrap();
+        }
+        let live = load_entries(dir.path());
+        let moonbase: Vec<_> = live.iter().filter(|row| row.norm == "moonbase").collect();
+        assert_eq!(moonbase.len(), 2, "one row per channel survives: {live:?}");
+        assert!(
+            moonbase
+                .iter()
+                .any(|row| row.definition == "the nightly cache sweep"),
+            "the latest row wins through compaction: {live:?}"
+        );
+        assert!(
+            !live.iter().any(|row| row.norm == "quiesce"),
+            "the tombstone survives too: {live:?}"
+        );
+        assert_eq!(
+            live.iter()
+                .filter(|row| row.norm.starts_with("term "))
+                .count(),
+            12,
+            "a standing view past the cap stays whole"
+        );
+        // The file holds the standing view alone, not the whole history.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_rows(&text).len(), 15, "14 live plus one tombstone");
+        // A backup older rotation left is recovered on load, with the
+        // live file winning where both name a term.
+        let dir = crate::testing::TempDir::new("glossary-backup");
+        let path = glossary_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path.with_file_name(GLOSSARY_BACKUP),
+            format!(
+                "{}\n{}\n",
+                row_line(&scoped("moonbase", "the old sweep", "c1")),
+                row_line(&scoped("quiesce", "waiting for the writer", "c1"))
+            ),
+        )
+        .unwrap();
+        append_row(
+            &path,
+            &scoped("moonbase", "the new sweep", "c1"),
+            DEFAULT_MAX_BYTES,
+        )
+        .unwrap();
+        let live = load_entries(dir.path());
+        assert_eq!(live.len(), 2, "{live:?}");
+        assert_eq!(find(&live, "moonbase").unwrap().definition, "the new sweep");
+        // And the next compaction folds the backup in and removes it.
+        append_row(&path, &scoped("extra", "one more gloss", "c1"), 10).unwrap();
+        assert!(!path.with_file_name(GLOSSARY_BACKUP).exists());
+        assert_eq!(load_entries(dir.path()).len(), 3);
     }
 }
 
@@ -446,41 +579,9 @@ pub fn candidate_term(selected: &str, context: &str) -> String {
         .join(" ")
 }
 
-/// `#3211`: a definition that is just a usage site: a long verbatim word run
-/// shared with the triggering context in the triggering context.
-#[must_use]
-pub fn definition_is_usage(definition: &str, usages: &[&str]) -> bool {
-    let words = |s: &str| -> Vec<String> {
-        s.to_lowercase()
-            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '.')
-            .filter(|w| !w.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
-    };
-    let def = words(definition);
-    if def.len() < 4 {
-        return true;
-    }
-    usages.iter().any(|usage| {
-        let other = words(usage);
-        let mut longest = 0;
-        for i in 0..def.len() {
-            for j in 0..other.len() {
-                let run = def[i..]
-                    .iter()
-                    .zip(&other[j..])
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                longest = longest.max(run);
-            }
-        }
-        longest >= 8 || (def.len() >= 6 && longest * 10 >= def.len() * 7)
-    })
-}
-
 #[cfg(test)]
 mod candidate_tests {
-    use super::{candidate_term, candidate_uncertain, definition_is_usage};
+    use super::{candidate_term, candidate_uncertain};
     #[test]
     fn trims_and_expands() {
         assert_eq!(candidate_term("the Foo", "the Foo broke"), "Foo");
@@ -506,18 +607,5 @@ mod candidate_tests {
         assert!(candidate_uncertain("ly frobnicator ex", ctx));
         // The fragment expands where it stands, not into an earlier token.
         assert_eq!(candidate_term("gate", "gatekeeper said gate"), "gate");
-    }
-    #[test]
-    fn usage_guard() {
-        let usage = "the frobnicator exploded again during the nightly deploy run yesterday";
-        assert!(definition_is_usage(usage, &[usage]));
-        assert!(definition_is_usage(
-            "frobnicator exploded again during the nightly deploy",
-            &[usage]
-        ));
-        assert!(!definition_is_usage(
-            "a tool that rewrites deployment manifests",
-            &[usage]
-        ));
     }
 }

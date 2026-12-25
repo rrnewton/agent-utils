@@ -3859,44 +3859,6 @@ fn glossary_not_available() -> ApiError {
     )
 }
 
-/// Reviewed glossary entries for one channel: the warm-up files the channel
-/// loads, parsed. Unreadable files are left out, as the warm-up leaves them.
-pub(super) fn reviewed_glossary_entries(
-    state: &AppState,
-    channel_id: Option<&str>,
-) -> Vec<crate::glossary::GlossaryEntry> {
-    let files = match channel_id {
-        Some(id) => {
-            let label = state.channel(id).map(|c| c.label).unwrap_or_default();
-            crate::catchup::select_warmup_files(&state.config.summaries, id, &label)
-        }
-        None => state.config.summaries.catchup_warmup_files.clone(),
-    };
-    let mut entries: Vec<crate::glossary::GlossaryEntry> = Vec::new();
-    for path in &files {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for entry in crate::glossary::parse_glossary(&text) {
-                if !entries
-                    .iter()
-                    .any(|held| held.term.eq_ignore_ascii_case(&entry.term))
-                {
-                    entries.push(entry);
-                }
-            }
-        }
-    }
-    entries
-}
-
-/// Dynamic entries for this deployment (empty without a state directory).
-pub(super) fn dynamic_glossary_entries(
-    state: &AppState,
-) -> Vec<crate::glossary_dynamic::DynamicEntry> {
-    crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref())
-        .map(|dir| crate::glossary_dynamic::load_entries(&dir))
-        .unwrap_or_default()
-}
-
 fn glossary_source_view(
     source: &crate::glossary_dynamic::GlossarySource,
 ) -> crate::contract::GlossarySourceView {
@@ -3915,481 +3877,6 @@ fn glossary_source_view(
                 label: label.clone(),
             }
         }
-    }
-}
-
-/// What one WTF retrieval gathered: the capped candidate set plus the
-/// human-readable scope for the not-found answer (`#2189`, `#2232`).
-struct GlossaryRetrieval {
-    /// Candidates in evidence order: thread, channel history, link-target,
-    /// then global.
-    hits: Vec<Message>,
-    /// One logged line per candidate, in the same order.
-    meta: Vec<crate::glossary_lookup_log::LoggedCandidate>,
-    /// Candidates naming the head on word boundaries with a definitional cue.
-    strong: usize,
-    /// `no definition found; searched …` for a miss.
-    reason: String,
-}
-
-/// The newest messages of the pressed channel scanned for the head (`#2232`).
-const GLOSSARY_CHANNEL_RECENT_WINDOW: usize = 300;
-/// Reserved slots per bucket; twelve candidates in all.
-const GLOSSARY_BUCKET_SLOTS: usize = 4;
-/// Total candidates handed to the model.
-const GLOSSARY_MAX_CANDIDATES: usize = 12;
-
-/// Folded word set of a selection with hyphens read as spaces (`#2189`).
-fn glossary_word_set(selected: &str) -> Vec<String> {
-    crate::search_query::fold(&selected.replace('-', " "))
-        .split(' ')
-        .map(crate::glossary_query::clean_word)
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-/// Whether folded `text` holds every word of `words`, stem-insensitively.
-fn glossary_holds(text: &str, words: &[String]) -> bool {
-    !words.is_empty()
-        && words.iter().all(|word| {
-            text.contains(word.as_str())
-                || text.contains(crate::glossary_query::stem(word).as_str())
-        })
-}
-
-/// Definitional-fit score of one candidate (`#2189`): phrase adjacency and
-/// definitional cues beat scattered single-word matches.
-fn glossary_score(message: &Message, words: &[String], phrases: &[String]) -> i32 {
-    let text = crate::search_query::fold(&message.content);
-    let matched = words
-        .iter()
-        .filter(|word| {
-            text.contains(word.as_str())
-                || text.contains(crate::glossary_query::stem(word).as_str())
-        })
-        .count() as i32;
-    let mut score = matched * 10;
-    if phrases
-        .iter()
-        .any(|phrase| !phrase.is_empty() && text.contains(phrase.as_str()))
-    {
-        score += 25;
-    }
-    if text.contains(" is ") || text.contains(" are ") || text.contains(" means ") {
-        score += 8;
-    }
-    if matched <= 1 && words.len() > 1 {
-        score -= 12;
-    }
-    score
-}
-
-/// How one candidate fits the selection's head (`#2232`).
-struct HeadFit {
-    score: i32,
-    head_match: bool,
-    strong: bool,
-    /// An ordinal head's label with another number ("Row 70" for "Row 7").
-    conflicts: bool,
-}
-
-/// The selection's head and qualifier, folded for matching (`#2232`).
-struct HeadTarget {
-    head: String,
-    label: Option<String>,
-    qualifier_words: Vec<String>,
-    words: Vec<String>,
-    phrases: Vec<String>,
-}
-
-impl HeadTarget {
-    fn new(selected: &str, split: &crate::glossary_query::HeadSplit) -> Self {
-        let head = crate::glossary_query::match_fold(&split.head);
-        let label = crate::glossary_query::is_ordinal_head(&split.head)
-            .then(|| head.split(' ').next().unwrap_or_default().to_owned());
-        let qualifier_words = split
-            .qualifier
-            .as_deref()
-            .map(glossary_word_set)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|w| crate::glossary_query::is_informative(w))
-            .collect();
-        Self {
-            head,
-            label,
-            qualifier_words,
-            words: glossary_word_set(selected),
-            phrases: vec![
-                crate::search_query::fold(&selected.replace('-', " ")),
-                crate::search_query::fold(selected),
-                selected.replace(['-', ' '], "").to_lowercase(),
-            ],
-        }
-    }
-
-    fn fit(&self, message: &Message) -> HeadFit {
-        let text = crate::glossary_query::match_fold(&message.content);
-        let head_match = crate::glossary_query::bounded_contains(&text, &self.head);
-        let defines = head_match && crate::glossary_query::defines_head(&text, &self.head);
-        let mut score = glossary_score(message, &self.words, &self.phrases);
-        if head_match {
-            score += 20;
-        }
-        if defines {
-            score += 20;
-        }
-        score += 4 * self
-            .qualifier_words
-            .iter()
-            .filter(|w| text.contains(w.as_str()))
-            .count() as i32;
-        let conflicts = !head_match
-            && self
-                .label
-                .as_deref()
-                .is_some_and(|label| crate::glossary_query::bounded_contains(&text, label));
-        HeadFit {
-            score,
-            head_match,
-            strong: defines,
-            conflicts,
-        }
-    }
-}
-
-fn glossary_candidate(
-    message: &Message,
-    bucket: &str,
-    fit: &HeadFit,
-) -> crate::glossary_lookup_log::LoggedCandidate {
-    crate::glossary_lookup_log::LoggedCandidate {
-        id: message.id.as_str().to_owned(),
-        channel: message.channel_id.as_str().to_owned(),
-        bucket: bucket.to_owned(),
-        score: fit.score,
-        head_match: fit.head_match,
-    }
-}
-
-/// Link-target keys in `text` (`#2189`): only real link targets — URLs and
-/// diff/task-style ids as linked in the text. Author handles, dates and
-/// other letter+digit words are not links and never become keys.
-fn glossary_link_tokens(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for raw in text
-        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ','))
-    {
-        let token = raw.trim_matches(|c| matches!(c, '.' | ';' | ':' | '!' | '?'));
-        let is_url = token.starts_with("http://") || token.starts_with("https://");
-        let is_id = {
-            let upper: String = token
-                .chars()
-                .take_while(|c| c.is_ascii_alphabetic() || *c == '-')
-                .collect();
-            let digits = token.chars().filter(|c| c.is_ascii_digit()).count();
-            token.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                && upper.chars().all(|c| c.is_ascii_uppercase() || c == '-')
-                && digits >= 3
-                && token.len() >= 5
-                && token
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/')
-        };
-        if (is_url || is_id) && !out.iter().any(|held: &String| held == token) {
-            out.push(token.to_owned());
-        }
-        if out.len() >= 5 {
-            break;
-        }
-    }
-    out
-}
-
-/// "a", "a and b", "a, b and c".
-fn glossary_and_list(items: &[String]) -> String {
-    match items.len() {
-        0 => String::new(),
-        1 => items[0].clone(),
-        n => format!("{} and {}", items[..n - 1].join(", "), items[n - 1]),
-    }
-}
-
-/// Cache-only WTF retrieval with reserved buckets (`#2189`, `#2232`): the
-/// selection's own thread, then the pressed channel's recent history scanned
-/// for the head noun phrase on word boundaries, then link-target hits, then
-/// global searches planned head-first ([`crate::glossary_query::plan`]),
-/// twelve candidates in all. Searching stops early once enough strong
-/// candidates are held, and never runs more than
-/// [`crate::glossary_query::QUERY_BUDGET`] all-channel searches or past
-/// the state's time budget ([`crate::glossary_query::RETRIEVAL_TIME_BUDGET_MS`]). Every search and
-/// candidate is recorded in `trace`.
-async fn glossary_retrieval(
-    state: &AppState,
-    caller: Scope,
-    channel_id: &str,
-    selected: &str,
-    context: &str,
-    message_id: Option<&str>,
-    trace: &mut crate::glossary_lookup_log::LookupRecord,
-) -> GlossaryRetrieval {
-    use crate::glossary_lookup_log::LoggedQuery;
-    use crate::glossary_query as gq;
-    let started = std::time::Instant::now();
-    let split = gq::split_head(selected);
-    trace.head = split.head.clone();
-    trace.qualifier = split.qualifier.clone();
-    let target = HeadTarget::new(selected, &split);
-    let channels = state.all_channels();
-    let search = async |q: &str, limit: usize| -> Vec<Message> {
-        crate::server_search::search(
-            state,
-            caller,
-            channels.clone(),
-            &crate::server_search::Ask {
-                q: q.to_owned(),
-                tz: None,
-                below_ms: None,
-                limit: Some(limit),
-            },
-        )
-        .await
-        .map(|answer| answer.hits)
-        .unwrap_or_default()
-    };
-    let mut strong = 0usize;
-    // Thread-first: resolve the selected message from the cache alone.
-    let mut thread_hits: Vec<(HeadFit, Message)> = Vec::new();
-    let selected_message = match message_id {
-        Some(id) if !id.is_empty() => {
-            state
-                .message_cache
-                .held_message(&ChannelId(channel_id.to_owned()), &MessageId(id.to_owned()))
-                .await
-        }
-        _ => None,
-    };
-    if let Some(held) = &selected_message {
-        if let Some(thread) = held.thread.as_ref().map(|t| t.id.clone()) {
-            if let Ok(fetched) = crate::ops::catchup_fetch(
-                state,
-                caller,
-                ops::CatchupWindowRequest::thread(channel_id, &thread, 64),
-            )
-            .await
-            {
-                trace.buckets.thread_searched = true;
-                let mut scored: Vec<(HeadFit, Message)> = fetched
-                    .messages
-                    .into_iter()
-                    .filter(|m| {
-                        glossary_holds(&crate::search_query::fold(&m.content), &target.words)
-                            || gq::bounded_contains(&gq::match_fold(&m.content), &target.head)
-                    })
-                    .map(|m| (target.fit(&m), m))
-                    .filter(|(fit, _)| !fit.conflicts)
-                    .collect();
-                scored.sort_by_key(|(fit, m)| (fit.score, m.created_ms().unwrap_or(0)));
-                scored.reverse();
-                thread_hits = scored.into_iter().take(GLOSSARY_BUCKET_SLOTS).collect();
-            }
-        }
-    }
-    let held_ids = |lists: &[&Vec<(HeadFit, Message)>], id: &MessageId| {
-        lists
-            .iter()
-            .any(|list| list.iter().any(|(_, held)| &held.id == id))
-    };
-    // `#2232`: the pressed channel's own recent history, scanned for the head
-    // on word boundaries. Cache-only; the selected message itself is skipped.
-    let mut recent_hits: Vec<(HeadFit, Message)> = Vec::new();
-    if let Ok(fetched) = crate::ops::catchup_fetch(
-        state,
-        caller,
-        ops::CatchupWindowRequest::channel(
-            channel_id,
-            crate::threads::TimelineView::Main,
-            GLOSSARY_CHANNEL_RECENT_WINDOW,
-        ),
-    )
-    .await
-    {
-        trace.buckets.channel_recent_scanned = fetched.messages.len();
-        let mut scored: Vec<(HeadFit, Message)> = fetched
-            .messages
-            .into_iter()
-            .filter(|m| message_id != Some(m.id.as_str()))
-            .filter(|m| !held_ids(&[&thread_hits], &m.id))
-            .map(|m| (target.fit(&m), m))
-            .filter(|(fit, _)| fit.head_match)
-            .collect();
-        scored.sort_by_key(|(fit, m)| (fit.score, m.created_ms().unwrap_or(0)));
-        scored.reverse();
-        recent_hits = scored.into_iter().take(GLOSSARY_BUCKET_SLOTS).collect();
-    }
-    strong += thread_hits.iter().filter(|(fit, _)| fit.strong).count();
-    strong += recent_hits.iter().filter(|(fit, _)| fit.strong).count();
-    // Link-target keys from the containing line and the held message.
-    let mut token_text = context.to_owned();
-    if let Some(held) = &selected_message {
-        token_text.push(' ');
-        token_text.push_str(&held.content);
-    }
-    token_text.push(' ');
-    token_text.push_str(selected);
-    let tokens = glossary_link_tokens(&token_text);
-    trace.buckets.link_keys = tokens.len();
-    let mut searches = 0usize;
-    let elapsed = |started: std::time::Instant| {
-        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-    };
-    let mut link_hits: Vec<(HeadFit, Message)> = Vec::new();
-    for token in tokens.iter().take(gq::LINK_QUERY_BUDGET) {
-        if let Err(stop) = gq::next_search_allowed(
-            searches,
-            elapsed(started),
-            0,
-            gq::QUERY_BUDGET,
-            state.glossary_time_budget_ms,
-        ) {
-            trace.stopped = Some(stop.as_str().to_owned());
-            break;
-        }
-        let began = std::time::Instant::now();
-        let found = search(token, 6).await;
-        searches += 1;
-        let mut kept = 0;
-        for hit in &found {
-            let folded = crate::search_query::fold(&hit.content);
-            if folded.contains(&token.to_lowercase())
-                && !held_ids(&[&thread_hits, &recent_hits, &link_hits], &hit.id)
-                && link_hits.len() < GLOSSARY_BUCKET_SLOTS
-            {
-                link_hits.push((target.fit(hit), hit.clone()));
-                kept += 1;
-            }
-        }
-        trace.queries.push(LoggedQuery {
-            q: token.clone(),
-            kind: "link".to_owned(),
-            hits: found.len(),
-            kept,
-            ms: elapsed(began),
-        });
-        if link_hits.len() >= GLOSSARY_BUCKET_SLOTS {
-            break;
-        }
-    }
-    strong += link_hits.iter().filter(|(fit, _)| fit.strong).count();
-    // Global searches, head first, rarity-weighted by definitional fit.
-    let mut global: Vec<(HeadFit, Message)> = Vec::new();
-    let mut searched_for: Vec<String> = Vec::new();
-    if trace.stopped.is_none() {
-        for planned in gq::plan(selected) {
-            if let Err(stop) = gq::next_search_allowed(
-                searches,
-                elapsed(started),
-                strong,
-                gq::QUERY_BUDGET,
-                state.glossary_time_budget_ms,
-            ) {
-                trace.stopped = Some(stop.as_str().to_owned());
-                break;
-            }
-            let began = std::time::Instant::now();
-            let found = search(&planned.query, 12).await;
-            searches += 1;
-            searched_for.push(planned.human.clone());
-            let mut kept = 0;
-            for hit in found.iter() {
-                if held_ids(&[&thread_hits, &recent_hits, &link_hits, &global], &hit.id) {
-                    continue;
-                }
-                let mut fit = target.fit(hit);
-                if fit.conflicts {
-                    continue;
-                }
-                fit.score += i32::from(hit.channel_id.as_str() == channel_id) * 3;
-                if fit.strong {
-                    strong += 1;
-                }
-                global.push((fit, hit.clone()));
-                kept += 1;
-            }
-            trace.queries.push(LoggedQuery {
-                q: planned.human.clone(),
-                kind: planned.kind.as_str().to_owned(),
-                hits: found.len(),
-                kept,
-                ms: elapsed(began),
-            });
-        }
-    }
-    global.sort_by_key(|(fit, m)| (fit.score, m.created_ms().unwrap_or(0)));
-    global.reverse();
-    trace.buckets.thread = thread_hits.len();
-    trace.buckets.channel_recent = recent_hits.len();
-    trace.buckets.link = link_hits.len();
-    let mut hits: Vec<Message> = Vec::new();
-    let mut meta = Vec::new();
-    for (bucket, list) in [
-        ("thread", thread_hits),
-        ("channel_recent", recent_hits),
-        ("link", link_hits),
-        ("global", global),
-    ] {
-        for (fit, message) in list {
-            if hits.len() >= GLOSSARY_MAX_CANDIDATES {
-                break;
-            }
-            if bucket == "global" {
-                trace.buckets.global += 1;
-            }
-            meta.push(glossary_candidate(&message, bucket, &fit));
-            hits.push(message);
-        }
-    }
-    // The honest not-found sentence: the searches that actually ran.
-    let mut quoted: Vec<String> = searched_for
-        .iter()
-        .take(5)
-        .map(|q| format!("\"{q}\""))
-        .collect();
-    if searched_for.len() > 5 {
-        quoted.push(format!("{} shorter forms", searched_for.len() - 5));
-    }
-    let mut also: Vec<String> = Vec::new();
-    if trace.buckets.thread_searched {
-        also.push("searched its thread".to_owned());
-    }
-    if trace.buckets.channel_recent_scanned > 0 && !split.head.is_empty() {
-        also.push(format!(
-            "scanned this channel's recent messages for \"{}\"",
-            split.head
-        ));
-    }
-    if !tokens.is_empty() {
-        also.push("followed the links in this message".to_owned());
-    }
-    let tail = if also.is_empty() {
-        "this message has no thread or links to follow".to_owned()
-    } else {
-        format!("I also {}", glossary_and_list(&also))
-    };
-    let reason = if quoted.is_empty() {
-        format!("I searched no messages beyond this channel; {tail}.")
-    } else {
-        format!(
-            "I searched recent messages and fetched documents for {}; {tail}.",
-            glossary_and_list(&quoted)
-        )
-    };
-    trace.ms.retrieval = elapsed(started);
-    GlossaryRetrieval {
-        hits,
-        meta,
-        strong,
-        reason,
     }
 }
 
@@ -4464,7 +3951,7 @@ pub async fn glossary_delete(
     let term = request.term.unwrap_or(request.selected);
     if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
         let norm = crate::glossary_dynamic::normalize(&term);
-        let scopes: Vec<_> = dynamic_glossary_entries(&state)
+        let scopes: Vec<_> = crate::glossary_resolver::learned_entries(&state)
             .into_iter()
             .filter(|row| {
                 row.norm == norm && row.channel.as_deref().is_none_or(|held| held == channel_id)
@@ -4498,12 +3985,6 @@ pub async fn glossary_delete(
     Ok(Json(serde_json::json!({"deleted": true, "term": term})))
 }
 
-fn search_reached(oldest: Option<i64>, resume: Option<i64>, asked_ms: i64) -> bool {
-    oldest.is_some_and(|at| at <= asked_ms)
-        || resume.is_none()
-        || resume.is_some_and(|at| at <= asked_ms)
-}
-
 fn merged_cited_addresses(
     old: Option<&Vec<String>>,
     trusted: &std::collections::HashSet<String>,
@@ -4513,186 +3994,6 @@ fn merged_cited_addresses(
         held.sort();
         held
     })
-}
-
-/// One definition extracted from a coding agent's reply, with its source link.
-pub(super) struct ExtractedDefinition {
-    /// The one-sentence definition, already filed in the learned glossary.
-    pub definition: String,
-    /// The reply's in-app address.
-    pub href: String,
-}
-
-/// Find a reply after a glossary question and file what it defines.
-///
-/// The page's Ask button and the daily glossary cycle (`#3233`) share this
-/// path, so an unattended question can't learn a definition by weaker rules
-/// than a reader's press would. `Ok(None)` means no reply defines the term
-/// yet. A model failure is an error rather than a miss, because the daily
-/// job has to record it visibly instead of quietly asking again.
-///
-/// # Errors
-///
-/// A sentence naming the search or model failure, with no upstream text the
-/// caller hasn't already decided how to show.
-pub(super) async fn extract_glossary_reply(
-    state: &AppState,
-    caller: Scope,
-    channel_id: &str,
-    term: &str,
-    question_id: Option<&str>,
-    asked_ms: i64,
-) -> Result<Option<ExtractedDefinition>, String> {
-    let channel = ops::allowed_channel(state, channel_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut hits = Vec::new();
-    let mut below_ms = None;
-    let mut reached = false;
-    for _ in 0..5 {
-        let answer = crate::server_search::search(
-            state,
-            caller,
-            vec![channel.clone()],
-            &crate::server_search::Ask {
-                q: term.to_owned(),
-                tz: None,
-                below_ms,
-                limit: Some(50),
-            },
-        )
-        .await
-        .map_err(|error| format!("searching for the agent reply failed: {error}"))?;
-        let oldest = answer.hits.iter().filter_map(|m| m.created_ms()).min();
-        let resume = answer.resume_below_ms;
-        hits.extend(answer.hits);
-        if search_reached(oldest, resume, asked_ms) {
-            reached = true;
-            break;
-        }
-        below_ms = resume;
-    }
-    if !reached {
-        return Err("reply search didn't reach the question within its page bound".to_owned());
-    }
-    // Where the provider names its coding agents, only they can answer.
-    // Replies to the question come first, then the earliest mentions: a
-    // later usage mustn't hide the definition that answered it.
-    let agents: Vec<String> = state
-        .channel(channel_id)
-        .and_then(|held| held.provider)
-        .and_then(|key| state.config.provider(&key))
-        .map(|provider| provider.coding_agent_user_ids.clone())
-        .unwrap_or_default();
-    let owner = crate::owner::Owner::of(state);
-    let mut candidates: Vec<_> = hits
-        .into_iter()
-        .filter(|m| {
-            Some(m.id.as_str()) != question_id
-                && m.created_ms().unwrap_or(0) > asked_ms
-                && !owner.is_owner(m.author_id.as_str())
-                && (agents.is_empty() || agents.iter().any(|id| id == m.author_id.as_str()))
-        })
-        .collect();
-    candidates.sort_by_key(|m| {
-        (
-            m.reply_to.as_ref().map(|id| id.as_str()) != question_id,
-            m.created_ms().unwrap_or(0),
-        )
-    });
-    candidates.truncate(3);
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let (Some(summarizer), Some(model)) = (
-        state.catchup_summarizer.clone(),
-        state.catchup_model.clone(),
-    ) else {
-        return Ok(None);
-    };
-    let mut found = None;
-    for reply in candidates {
-        let prompt = format!(
-            "Extract a one-sentence definition of {term:?} ONLY if this reply explains what it \
-             is. Answer ONLY JSON {{\"defined\":true,\"definition\":\"...\"}} or \
-             {{\"defined\":false,\"definition\":null}}. Reply: {}",
-            reply.content.chars().take(3000).collect::<String>()
-        );
-        let raw = summarizer
-            .complete_prompt("You extract glossary definitions.", &prompt)
-            .await
-            .map_err(|error| error.to_string())?;
-        let parsed: Option<serde_json::Value> = raw
-            .find('{')
-            .zip(raw.rfind('}'))
-            .and_then(|(a, b)| serde_json::from_str(&raw[a..=b]).ok());
-        let definition = parsed
-            .as_ref()
-            .filter(|v| v["defined"].as_bool() == Some(true))
-            .and_then(|v| v["definition"].as_str())
-            .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|d| !d.is_empty())
-            .map(|d| {
-                d.chars()
-                    .take(crate::glossary_dynamic::MAX_DEFINITION_CHARS)
-                    .collect::<String>()
-            });
-        if let Some(definition) = definition {
-            found = Some((reply, definition));
-            break;
-        }
-    }
-    let Some((reply, definition)) = found else {
-        return Ok(None);
-    };
-    if let Some(row) = dynamic_glossary_entries(state).into_iter().find(|row| {
-        row.channel.as_deref() == Some(channel_id)
-            && row.norm == crate::glossary_dynamic::normalize(term)
-    }) {
-        return Ok(Some(ExtractedDefinition {
-            definition: row.definition,
-            href: String::new(),
-        }));
-    }
-    let provider = state
-        .channel(channel_id)
-        .and_then(|c| c.provider)
-        .unwrap_or_else(|| "discord".to_owned());
-    let href = crate::catchup::message_link(
-        &provider,
-        channel_id,
-        "all",
-        None,
-        &reply.id,
-        reply.thread.as_ref().map(|t| t.id.as_str()),
-    );
-    let source = crate::glossary_dynamic::GlossarySource::Message {
-        channel: channel_id.to_owned(),
-        message: reply.id.as_str().to_owned(),
-        href: href.clone(),
-        label: "agent reply".to_owned(),
-    };
-    if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
-        let row = crate::glossary_dynamic::DynamicEntry {
-            v: 1,
-            norm: crate::glossary_dynamic::normalize(term),
-            term: term.to_owned(),
-            definition: definition.clone(),
-            source: Some(source),
-            model: model.to_string(),
-            created: jiff::Timestamp::now().to_string(),
-            deleted: false,
-            case_sensitive: false,
-            channel: Some(channel_id.to_owned()),
-        };
-        crate::glossary_dynamic::append_row(
-            &crate::glossary_dynamic::glossary_path(&dir),
-            &row,
-            crate::glossary_dynamic::DEFAULT_MAX_BYTES,
-        )
-        .map_err(|error| format!("learned glossary append failed: {error}"))?;
-    }
-    Ok(Some(ExtractedDefinition { definition, href }))
 }
 
 /// `POST .../glossary/extract`: find a reply after the question and extract.
@@ -4711,13 +4012,15 @@ pub async fn glossary_extract(
         .unwrap_or_else(|| request.selected.clone())
         .trim()
         .to_owned();
-    let found = extract_glossary_reply(
+    let found = crate::glossary_resolver::extract_reply(
         &state,
         Scope::Write,
         &channel_id,
         &term,
         request.question_id.as_deref(),
         request.asked_ms.unwrap_or(0),
+        crate::glossary_resolver::Budget::reply(),
+        &mut crate::glossary_resolver::Spend::default(),
     )
     .await
     .ok()
@@ -4734,14 +4037,22 @@ pub async fn glossary_extract(
 /// link: reviewed entries first (they win), then dynamic ones.
 /// `#2156 vibe-talk-wtf-glossary-lookup`. READ scope: definitions already
 /// served to Discuss, plus reader-learned ones.
+///
+/// Learned rows need a channel (`#3465`). The page always sends the one
+/// it selected, empty before it has one, and omitting it used to serve
+/// every channel's learned rows together — one project's slug glossing
+/// another's words, which exact-channel scope exists to prevent. A
+/// request without a channel therefore gets the reviewed defaults
+/// alone, rather than an error a page that hasn't selected anything yet
+/// would have to handle.
 pub async fn glossary_terms(
     State(state): State<AppState>,
     _scope: ReadScope,
     Query(query): Query<GlossaryTermsQuery>,
 ) -> Result<Response, ApiError> {
-    let channel = query.channel.as_deref();
+    let channel = query.channel.as_deref().filter(|held| !held.is_empty());
     let mut terms: Vec<crate::contract::GlossaryTermView> = Vec::new();
-    for entry in reviewed_glossary_entries(&state, channel) {
+    for entry in crate::glossary_resolver::reviewed_entries(&state, channel) {
         terms.push(crate::contract::GlossaryTermView {
             term: entry.term,
             definition: entry.definition,
@@ -4750,7 +4061,12 @@ pub async fn glossary_terms(
             case_sensitive: entry.case_sensitive,
         });
     }
-    let dynamic = crate::glossary_dynamic::for_channel(dynamic_glossary_entries(&state), channel);
+    let dynamic = channel.map_or_else(Vec::new, |channel| {
+        crate::glossary_dynamic::for_channel(
+            crate::glossary_resolver::learned_entries(&state),
+            Some(channel),
+        )
+    });
     for row in dynamic {
         if terms
             .iter()
@@ -4773,6 +4089,7 @@ pub async fn glossary_terms(
 #[derive(Debug, Default, Deserialize)]
 pub struct GlossaryTermsQuery {
     /// The channel whose reviewed and learned terms the page should link.
+    /// Absent or empty serves reviewed terms alone.
     pub channel: Option<String>,
 }
 
@@ -4817,7 +4134,11 @@ pub async fn glossary_lookup(
                     "glossary lookup probes need [summaries] wtf_probe = true on this server",
                 ));
             }
-            Some(mode.to_owned())
+            Some(if mode == "retrieval" {
+                crate::glossary_resolver::Probe::Retrieval
+            } else {
+                crate::glossary_resolver::Probe::Full
+            })
         }
         Some(_) => {
             return Err(ApiError::new(
@@ -4828,32 +4149,41 @@ pub async fn glossary_lookup(
         }
     };
     let now = jiff::Timestamp::now();
-    let mut record = lookup_log::LookupRecord {
-        v: lookup_log::RECORD_VERSION,
-        ts: now.to_string(),
-        engine: lookup_log::ENGINE.to_owned(),
-        channel: channel_id.clone(),
-        message_id: body.message_id.clone().filter(|id| !id.is_empty()),
-        selected: body.selected.trim().to_owned(),
-        context: body
-            .context
-            .as_deref()
-            .unwrap_or("")
-            .chars()
-            .take(crate::glossary_dynamic::MAX_CONTEXT_CHARS)
-            .collect(),
-        probe: probe.clone(),
-        ..lookup_log::LookupRecord::default()
-    };
-    let result = glossary_lookup_answer(
+    // The resolver owns what the words mean; this route keeps probe
+    // admission, the log and the page contract (`#3452`).
+    let mut resolution = crate::glossary_resolver::resolve(
         &state,
-        Scope::Write,
         &channel_id,
-        &body,
-        probe.as_deref(),
-        &mut record,
+        &[crate::glossary_resolver::Seed {
+            selected: body.selected.clone(),
+            context: body.context.clone().unwrap_or_default(),
+            message_id: body.message_id.clone(),
+        }],
+        crate::glossary_resolver::Budget::lookup(&state),
+        crate::glossary_resolver::Policy::wtf(probe),
     )
     .await;
+    let mut record = resolution.traces.remove(0);
+    let seed = resolution.seeds.remove(0);
+    let result = match seed.error {
+        Some(error) => Err(glossary_resolve_error(error)),
+        None => Ok(crate::contract::GlossaryLookupResponse {
+            // The contract carries no unattempted state yet (`#3462`
+            // owns the popover), and a press's own budget always covers
+            // its one term, so this only names the honest fallback.
+            state: if seed.state == crate::glossary_resolver::SeedState::Unattempted {
+                "not_found".to_owned()
+            } else {
+                seed.state.as_str().to_owned()
+            },
+            term: seed.term,
+            definition: seed.definition,
+            source: seed.source.as_ref().map(glossary_source_view),
+            cached: seed.cached,
+            saved: seed.saved,
+            reason: seed.reason,
+        }),
+    };
     record.ms.total = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Err(error) = &result {
         if record.outcome.is_empty() {
@@ -4871,6 +4201,26 @@ pub async fn glossary_lookup(
         .into_response())
     } else {
         Ok(Json(answer).into_response())
+    }
+}
+
+/// One resolver failure as the API answers it. Daily shares it, so an
+/// unattended failure record names the same code a press would see.
+pub(super) fn glossary_resolve_error(error: crate::glossary_resolver::ResolveError) -> ApiError {
+    use crate::glossary_resolver::ResolveError;
+    match error {
+        ResolveError::UnknownChannel => OpError::UnknownChannel.into(),
+        ResolveError::BadSelection => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!(
+                "selected must be 1-{} words and at most {} characters",
+                crate::glossary_dynamic::MAX_TERM_WORDS,
+                crate::glossary_dynamic::MAX_SELECTION_CHARS
+            ),
+        ),
+        ResolveError::NotAvailable => glossary_not_available(),
+        ResolveError::Summarizer(other) => ApiError::from(OpError::Summarizer(other)),
     }
 }
 
@@ -4923,392 +4273,6 @@ pub(super) async fn log_glossary_lookup(
     }
 }
 
-/// A not-found answer naming what was searched.
-fn glossary_not_found(selected: &str, reason: &str) -> crate::contract::GlossaryLookupResponse {
-    crate::contract::GlossaryLookupResponse {
-        state: "not_found".to_owned(),
-        term: selected.to_owned(),
-        definition: None,
-        source: None,
-        cached: false,
-        saved: false,
-        reason: Some(reason.to_owned()),
-    }
-}
-
-/// The lookup itself; `record` collects what it did for the log.
-#[allow(clippy::too_many_lines)]
-pub(super) async fn glossary_lookup_answer(
-    state: &AppState,
-    caller: Scope,
-    channel_id: &str,
-    body: &crate::contract::GlossaryLookupRequest,
-    probe: Option<&str>,
-    record: &mut crate::glossary_lookup_log::LookupRecord,
-) -> Result<crate::contract::GlossaryLookupResponse, ApiError> {
-    use crate::glossary_dynamic as dyn_gloss;
-    use crate::glossary_lookup_log::LoggedSource;
-    if state.channel(channel_id).is_none() {
-        return Err(OpError::UnknownChannel.into());
-    }
-    let selected = body.selected.trim().to_owned();
-    if selected.is_empty()
-        || selected.chars().count() > dyn_gloss::MAX_SELECTION_CHARS
-        || selected.split_whitespace().count() > dyn_gloss::MAX_TERM_WORDS
-    {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            format!(
-                "selected must be 1-{} words and at most {} characters",
-                dyn_gloss::MAX_TERM_WORDS,
-                dyn_gloss::MAX_SELECTION_CHARS
-            ),
-        ));
-    }
-    let context = record.context.clone();
-    // 1. Exact-hit short-circuit: no model call.
-    let reviewed = reviewed_glossary_entries(state, Some(channel_id));
-    let words: Vec<&str> = selected.split_whitespace().collect();
-    for take in (1..=words.len()).rev() {
-        let candidate = words[..take].join(" ");
-        if let Some(entry) = reviewed
-            .iter()
-            .find(|e| e.term.eq_ignore_ascii_case(&candidate))
-        {
-            record.outcome = "reviewed_hit".to_owned();
-            record.term = Some(entry.term.clone());
-            record.definition = Some(entry.definition.clone());
-            return Ok(crate::contract::GlossaryLookupResponse {
-                state: "found".to_owned(),
-                term: entry.term.clone(),
-                definition: Some(entry.definition.clone()),
-                source: None,
-                cached: true,
-                saved: false,
-                reason: None,
-            });
-        }
-    }
-    if probe.is_none() {
-        let dynamic =
-            crate::glossary_dynamic::scoped_to_channel(dynamic_glossary_entries(state), channel_id);
-        if let Some(row) = dyn_gloss::find_for_selection(&dynamic, &selected) {
-            record.outcome = "learned_hit".to_owned();
-            record.term = Some(row.term.clone());
-            record.definition = Some(row.definition.clone());
-            return Ok(crate::contract::GlossaryLookupResponse {
-                state: "found".to_owned(),
-                term: row.term.clone(),
-                definition: Some(row.definition.clone()),
-                source: row.source.as_ref().map(glossary_source_view),
-                cached: true,
-                saved: false,
-                reason: None,
-            });
-        }
-    }
-    let agent = state.catchup_summarizer.clone();
-    if agent.is_none() && probe != Some("retrieval") {
-        return Err(glossary_not_available());
-    }
-    // 2. Cache-only evidence: the selection's own thread first, then the
-    // channel's recent history for the head noun phrase, then hits sharing
-    // its link targets, then global searches planned head-first — each bucket
-    // with reserved slots so none can starve the others (`#2189`, `#2232`).
-    let retrieval = glossary_retrieval(
-        state,
-        caller,
-        channel_id,
-        &selected,
-        &context,
-        body.message_id.as_deref(),
-        record,
-    )
-    .await;
-    let searched_reason = retrieval.reason.clone();
-    let strong = retrieval.strong;
-    record.candidates = retrieval.meta;
-    let hits = retrieval.hits;
-    let docs_started = std::time::Instant::now();
-    let doc_query = crate::search_query::parse(&selected);
-    // The glossary's evidence is every channel's (`#3417` scopes only the Documents view).
-    let mut doc_search = state.documents.search_documents(&doc_query, 5, None);
-    // `#3364`: trimmed, or a selection starting or ending with a hyphen would
-    // manufacture edge spaces and constrain the document lookup by accident.
-    let space_form = selected.replace('-', " ").trim().to_owned();
-    if space_form != selected {
-        let extra =
-            state
-                .documents
-                .search_documents(&crate::search_query::parse(&space_form), 5, None);
-        for hit in extra.hits {
-            if doc_search.hits.len() < 5 && !doc_search.hits.iter().any(|held| held.key == hit.key)
-            {
-                doc_search.hits.push(hit);
-            }
-        }
-    }
-    record.ms.docs = u64::try_from(docs_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    record.buckets.docs = doc_search.hits.len();
-    record.docs = doc_search.hits.iter().map(|h| h.key.clone()).collect();
-    if hits.is_empty() && doc_search.hits.is_empty() {
-        record.outcome = "miss_no_evidence".to_owned();
-        return Ok(glossary_not_found(&selected, &searched_reason));
-    }
-    // A retrieval probe stops here: evidence means a candidate that names the
-    // head on word boundaries with a definitional cue, or a fetched document.
-    let Some(agent) = agent.filter(|_| probe != Some("retrieval")) else {
-        let evidence = strong > 0 || !doc_search.hits.is_empty();
-        record.outcome = if evidence {
-            "evidence"
-        } else {
-            "miss_no_evidence"
-        }
-        .to_owned();
-        let mut answer = glossary_not_found(&selected, &searched_reason);
-        if evidence {
-            answer.state = "evidence".to_owned();
-            answer.term = record.head.clone();
-            answer.reason = None;
-        }
-        return Ok(answer);
-    };
-    // 3. One model step: pick the logical term, define it from evidence.
-    let mut evidence = String::new();
-    for message in &hits {
-        let label = if message.spoken_time.is_empty() {
-            message.timestamp.clone()
-        } else {
-            message.spoken_time.clone()
-        };
-        evidence.push_str(&format!(
-            "[msg id={} channel={} at={} by={}] {}\n",
-            message.id.as_str(),
-            message.channel_id.as_str(),
-            label,
-            message.author,
-            message.content.chars().take(400).collect::<String>()
-        ));
-    }
-    for hit in &doc_search.hits {
-        evidence.push_str(&format!(
-            "[doc key={} title={}] {}\n",
-            hit.key,
-            hit.title,
-            hit.snippet.chars().take(400).collect::<String>()
-        ));
-    }
-    let evidence: String = evidence.chars().take(6000).collect();
-    let system = "You maintain a project glossary. From the fenced evidence only, decide what \
-the reader's selected words mean. Choose the logical term: the shorter name when the phrase \
-around it is just this instance of it, the full phrase when the phrase itself is the named \
-thing. When the selection is a head phrase followed by a qualifier, as in \"Row 4, the nightly \
-build check\", the head phrase is usually the term and the qualifier describes it. Answer with \
-exactly one JSON object and nothing else: \
-{\"term\": \"<term>\", \"definition\": \"<one line, at most 240 characters>\", \
-\"source_kind\": \"message\" or \"document\", \"source_id\": \"<the msg id or doc key the \
-definition rests on>\"}. When the evidence does not define the words, answer \
-{\"term\": null}. Never invent a meaning the evidence does not support, and never copy a usage sentence as the definition.";
-    let qualifier_line = record
-        .qualifier
-        .as_deref()
-        .map(|q| format!("Qualifier: {q}\n"))
-        .unwrap_or_default();
-    let prompt = format!(
-        "Selected words: {selected}\nHead phrase: {}\n{qualifier_line}Containing line: {context}\n\nEvidence:\n{}",
-        record.head,
-        untrusted::fenced(&evidence)
-    );
-    let model = state
-        .catchup_model
-        .as_deref()
-        .unwrap_or("side-agent")
-        .to_owned();
-    record.model = Some(model.clone());
-    let model_started = std::time::Instant::now();
-    let raw = agent.complete_prompt(system, &prompt).await;
-    record.ms.model = u64::try_from(model_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let raw = raw.map_err(|error| match error {
-        crate::summarize::SummaryError::NotConfigured(_) => glossary_not_available(),
-        other => ApiError::from(OpError::Summarizer(other)),
-    })?;
-    let parsed: serde_json::Value =
-        serde_json::from_str(raw.trim()).unwrap_or(serde_json::Value::Null);
-    let term = parsed
-        .get("term")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned);
-    let Some(term) = term else {
-        record.outcome = "miss_model_declined".to_owned();
-        return Ok(glossary_not_found(&selected, &searched_reason));
-    };
-    if term.chars().count() > dyn_gloss::MAX_SELECTION_CHARS
-        || term.split_whitespace().count() > dyn_gloss::MAX_TERM_WORDS
-    {
-        record.error = Some("term_too_long".to_owned());
-        return Err(ApiError::from(OpError::Summarizer(
-            crate::summarize::SummaryError::Shape(
-                "the glossary answer named a term longer than a selection may be".to_owned(),
-            ),
-        )));
-    }
-    let definition = parsed
-        .get("definition")
-        .and_then(serde_json::Value::as_str)
-        .map(|d| d.trim().replace('\n', " "))
-        .filter(|d| !d.is_empty())
-        .map(|d| {
-            d.chars()
-                .take(dyn_gloss::MAX_DEFINITION_CHARS)
-                .collect::<String>()
-        });
-    let Some(definition) = definition else {
-        record.error = Some("no_definition".to_owned());
-        return Err(ApiError::from(OpError::Summarizer(
-            crate::summarize::SummaryError::Shape(
-                "the glossary answer carried no definition".to_owned(),
-            ),
-        )));
-    };
-    {
-        let usages: Vec<&str> = vec![context.as_str()];
-        if crate::glossary_dynamic::definition_is_usage(&definition, &usages) {
-            record.outcome = "miss_usage_definition".to_owned();
-            return Ok(glossary_not_found(&selected, &searched_reason));
-        }
-    }
-    let source_kind = parsed
-        .get("source_kind")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let source_id = parsed
-        .get("source_id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let source: Option<dyn_gloss::GlossarySource> = match source_kind {
-        "message" => hits
-            .iter()
-            .find(|m| m.id.as_str() == source_id)
-            .map(|message| {
-                let provider = state
-                    .channel(message.channel_id.as_str())
-                    .and_then(|c| c.provider)
-                    .unwrap_or_else(|| "discord".to_owned());
-                let href = crate::catchup::message_link(
-                    &provider,
-                    message.channel_id.as_str(),
-                    "all",
-                    None,
-                    &message.id,
-                    message.thread.as_ref().map(|t| t.id.as_str()),
-                );
-                let label = if message.spoken_time.is_empty() {
-                    format!("message, {}", message.timestamp)
-                } else {
-                    format!("message, {}", message.spoken_time)
-                };
-                dyn_gloss::GlossarySource::Message {
-                    channel: message.channel_id.as_str().to_owned(),
-                    message: message.id.as_str().to_owned(),
-                    href,
-                    label,
-                }
-            }),
-        "document" => doc_search
-            .hits
-            .iter()
-            .find(|h| h.key == source_id)
-            .map(|hit| dyn_gloss::GlossarySource::Document {
-                key: hit.key.clone(),
-                heading: None,
-                href: hit.key.clone(),
-                label: format!("document: {}", hit.title),
-            }),
-        _ => None,
-    };
-    let Some(source) = source else {
-        record.outcome = "miss_unlinked_source".to_owned();
-        record.term = Some(term);
-        record.definition = Some(definition);
-        return Ok(glossary_not_found(&selected, &searched_reason));
-    };
-    // Narrow a document source to its section when the evidence names one.
-    let source = match &source {
-        dyn_gloss::GlossarySource::Document { key, label, .. } => {
-            let heading = state.documents.cached(key).and_then(|fetched| {
-                crate::documents::headings(&fetched.content)
-                    .into_iter()
-                    .find(|h| h.text.to_lowercase().contains(&term.to_lowercase()))
-                    .map(|h| h.text)
-            });
-            dyn_gloss::GlossarySource::Document {
-                key: key.clone(),
-                heading: heading.clone(),
-                href: key.clone(),
-                label: match &heading {
-                    Some(h) => format!("{label} § {h}"),
-                    None => label.clone(),
-                },
-            }
-        }
-        other => other.clone(),
-    };
-    record.outcome = "found".to_owned();
-    record.term = Some(term.clone());
-    record.definition = Some(definition.clone());
-    record.source = Some(match &source {
-        dyn_gloss::GlossarySource::Message {
-            channel, message, ..
-        } => LoggedSource {
-            kind: "message".to_owned(),
-            id: message.clone(),
-            channel: channel.clone(),
-        },
-        dyn_gloss::GlossarySource::Document { key, .. } => LoggedSource {
-            kind: "document".to_owned(),
-            id: key.clone(),
-            channel: String::new(),
-        },
-    });
-    // 4. Persist (best-effort) and answer. A probe never persists.
-    let mut saved = false;
-    if probe.is_none() {
-        let row = dyn_gloss::DynamicEntry {
-            v: 1,
-            norm: dyn_gloss::normalize(&term),
-            term: term.clone(),
-            definition: definition.clone(),
-            source: Some(source.clone()),
-            model,
-            created: jiff::Timestamp::now().to_string(),
-            deleted: false,
-            case_sensitive: false,
-            channel: Some(channel_id.to_owned()),
-        };
-        if let Some(state_dir) = dyn_gloss::state_dir_of(state.config.storage.path.as_deref()) {
-            let path = dyn_gloss::glossary_path(&state_dir);
-            match dyn_gloss::append_row(&path, &row, dyn_gloss::DEFAULT_MAX_BYTES) {
-                Ok(()) => saved = true,
-                Err(error) => {
-                    tracing::warn!(error = %error, "dynamic glossary append failed");
-                }
-            }
-        }
-    }
-    Ok(crate::contract::GlossaryLookupResponse {
-        state: "found".to_owned(),
-        term,
-        definition: Some(definition),
-        source: Some(glossary_source_view(&source)),
-        cached: false,
-        saved,
-        reason: None,
-    })
-}
-
 /// The warm-up one summary call carries: this channel's reviewed glossary
 /// files, plus learned definitions while daily summaries are enabled.
 ///
@@ -5329,34 +4293,37 @@ pub(super) fn discuss_warmup(state: &AppState, channel_id: &str, window: &str) -
     let include_learned = crate::glossary_dynamic::DYNAMIC_IN_WARMUP
         || super::daily::is_daily_channel(state, channel_id);
     let learned: Vec<crate::glossary::GlossaryEntry> = if include_learned {
-        let reviewed = reviewed_glossary_entries(state, Some(channel_id));
+        let reviewed = crate::glossary_resolver::reviewed_entries(state, Some(channel_id));
         let window_lower = window.to_lowercase();
-        crate::glossary_dynamic::scoped_to_channel(dynamic_glossary_entries(state), channel_id)
-            .into_iter()
-            .filter(|row| {
-                window_lower.contains(&row.term.to_lowercase())
-                    && !reviewed.iter().any(|held| {
-                        crate::glossary_dynamic::normalize(&held.term) == row.norm
-                            || held
+        crate::glossary_dynamic::scoped_to_channel(
+            crate::glossary_resolver::learned_entries(state),
+            channel_id,
+        )
+        .into_iter()
+        .filter(|row| {
+            window_lower.contains(&row.term.to_lowercase())
+                && !reviewed.iter().any(|held| {
+                    crate::glossary_dynamic::normalize(&held.term) == row.norm
+                        || held
+                            .term
+                            .chars()
+                            .filter(|c| c.is_alphanumeric())
+                            .collect::<String>()
+                            .to_lowercase()
+                            == row
                                 .term
                                 .chars()
                                 .filter(|c| c.is_alphanumeric())
                                 .collect::<String>()
                                 .to_lowercase()
-                                == row
-                                    .term
-                                    .chars()
-                                    .filter(|c| c.is_alphanumeric())
-                                    .collect::<String>()
-                                    .to_lowercase()
-                    })
-            })
-            .map(|row| crate::glossary::GlossaryEntry {
-                term: row.term,
-                definition: row.definition,
-                case_sensitive: row.case_sensitive,
-            })
-            .collect()
+                })
+        })
+        .map(|row| crate::glossary::GlossaryEntry {
+            term: row.term,
+            definition: row.definition,
+            case_sensitive: row.case_sensitive,
+        })
+        .collect()
     } else {
         Vec::new()
     };
@@ -13141,7 +12108,8 @@ mod add_check_wait_tests {
 
 #[cfg(test)]
 mod transcript_exclusion_tests {
-    use super::{exclude_transcripts, merged_cited_addresses, search_reached};
+    use super::{exclude_transcripts, merged_cited_addresses};
+    use crate::glossary_resolver::search_reached;
     use crate::threads::{TimelinePage, TimelineView};
 
     fn classed(content: &str) -> crate::model::Message {

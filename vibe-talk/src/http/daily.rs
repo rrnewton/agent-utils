@@ -538,7 +538,9 @@ async fn run_channel(
     }
     // What the glossary held before the model answered. A term learned
     // afterwards helps a later summary, so it mustn't flatter this one.
-    let definitions = definition_snapshot(state, channel);
+    let definitions = crate::glossary_resolver::snapshot(state, channel.id.as_str())
+        .await
+        .definitions();
     let learned_before: Vec<String> = daily
         .channels
         .get(channel.id.as_str())
@@ -856,42 +858,6 @@ async fn run_channel(
     Ok(())
 }
 
-/// This channel's glossary as the metric reads it: reviewed first, then the
-/// learned rows the page links in this channel. One channel's scope, because
-/// Discuss has no cross-team glossary and a slug from one project mustn't
-/// gloss the same words in another.
-fn definition_snapshot(
-    state: &AppState,
-    channel: &ChannelInfo,
-) -> Vec<crate::understanding::Definition> {
-    use crate::understanding::{Definition, Origin};
-    let mut out: Vec<Definition> = api::reviewed_glossary_entries(state, Some(channel.id.as_str()))
-        .into_iter()
-        .map(|entry| Definition {
-            term: entry.term,
-            definition: entry.definition,
-            origin: Origin::Reviewed,
-            sourced: true,
-            case_sensitive: entry.case_sensitive,
-        })
-        .collect();
-    out.extend(
-        crate::glossary_dynamic::scoped_to_channel(
-            api::dynamic_glossary_entries(state),
-            channel.id.as_str(),
-        )
-        .into_iter()
-        .map(|row| Definition {
-            sourced: row.source.is_some(),
-            term: row.term,
-            definition: row.definition,
-            origin: Origin::Learned,
-            case_sensitive: row.case_sensitive,
-        }),
-    );
-    out
-}
-
 /// Write one run's understanding record, warning rather than failing. The
 /// summary is the product; its metric mustn't be able to lose it.
 fn file_understanding(
@@ -954,20 +920,24 @@ async fn resolve_pending(
     }
     let mut unresolved: Vec<String> = pending.terms.iter().skip(cap).cloned().collect();
     let used = pending.terms.len().min(cap);
+    let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
     for term in pending.terms.iter().take(cap) {
-        if api::dynamic_glossary_entries(state).iter().any(|row| {
-            row.channel.as_deref() == Some(channel.id.as_str())
-                && row.norm == crate::glossary_dynamic::normalize(term)
+        // A learned row whose source still links settles the term; a
+        // moved one doesn't, so the reply may replace it.
+        if held.learned.iter().any(|row| {
+            row.source_still_links && row.row.norm == crate::glossary_dynamic::normalize(term)
         }) {
             continue;
         }
-        match api::extract_glossary_reply(
+        match crate::glossary_resolver::extract_reply(
             state,
             Scope::Read,
             channel.id.as_str(),
             term,
             pending.question_id.as_deref(),
             pending.asked_ms,
+            crate::glossary_resolver::Budget::reply(),
+            &mut crate::glossary_resolver::Spend::default(),
         )
         .await
         {
@@ -1022,11 +992,7 @@ async fn learn_terms(
         .summaries
         .daily_glossary_terms
         .saturating_sub(used);
-    let reviewed = api::reviewed_glossary_entries(state, Some(channel.id.as_str()));
-    let learned = crate::glossary_dynamic::scoped_to_channel(
-        api::dynamic_glossary_entries(state),
-        channel.id.as_str(),
-    );
+    let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
     use crate::understanding::TermOutcome;
     let mut seen = std::collections::HashSet::new();
     let mut outcomes: Vec<(String, TermOutcome)> = Vec::new();
@@ -1035,9 +1001,14 @@ async fn learn_terms(
         if !seen.insert(crate::glossary_dynamic::normalize(term)) {
             continue;
         }
-        let defined = reviewed.iter().any(|h| {
+        // Cheap grounding, the resolver's boundary: reviewed, or a
+        // learned row whose source still links. A moved row becomes a
+        // candidate again rather than counting as known.
+        let defined = held.reviewed.iter().any(|h| {
             crate::glossary_dynamic::normalize(&h.term) == crate::glossary_dynamic::normalize(term)
-        }) || crate::glossary_dynamic::find(&learned, term).is_some();
+        }) || held.learned.iter().any(|row| {
+            row.source_still_links && row.row.norm == crate::glossary_dynamic::normalize(term)
+        });
         if defined {
             outcomes.push((term.clone(), TermOutcome::AlreadyDefined));
         } else if term.trim().is_empty()
@@ -1052,92 +1023,97 @@ async fn learn_terms(
         }
     }
     let mut unresolved = Vec::new();
-    for term in candidates {
-        let context = messages
-            .iter()
-            .find(|message| {
-                message
-                    .content
-                    .to_lowercase()
-                    .contains(&term.to_lowercase())
-            })
-            .map(|message| {
-                message
-                    .content
-                    .chars()
-                    .take(crate::glossary_dynamic::MAX_CONTEXT_CHARS)
-                    .collect::<String>()
-            })
-            .unwrap_or_default();
-        let body = crate::contract::GlossaryLookupRequest {
+    // One resolution for the batch, under one resource budget. Daily
+    // still decides how many terms it sends and in what order, and the
+    // resolver's per-term retrieval caps keep a pathological first term
+    // from spending what the later ones were given.
+    let seeds: Vec<crate::glossary_resolver::Seed> = candidates
+        .iter()
+        .map(|term| crate::glossary_resolver::Seed {
             selected: term.clone(),
+            context: messages
+                .iter()
+                .find(|message| {
+                    message
+                        .content
+                        .to_lowercase()
+                        .contains(&term.to_lowercase())
+                })
+                .map(|message| {
+                    message
+                        .content
+                        .chars()
+                        .take(crate::glossary_dynamic::MAX_CONTEXT_CHARS)
+                        .collect::<String>()
+                })
+                .unwrap_or_default(),
             message_id: None,
-            context: Some(context.clone()),
-        };
-        let mut record = crate::glossary_lookup_log::LookupRecord {
-            v: crate::glossary_lookup_log::RECORD_VERSION,
-            ts: jiff::Timestamp::now().to_string(),
-            engine: crate::glossary_lookup_log::ENGINE.to_owned(),
-            channel: channel.id.as_str().to_owned(),
-            selected: term.clone(),
-            context,
-            ..crate::glossary_lookup_log::LookupRecord::default()
-        };
-        let result = api::glossary_lookup_answer(
+        })
+        .collect();
+    let resolution = if seeds.is_empty() {
+        crate::glossary_resolver::Resolution::default()
+    } else {
+        crate::glossary_resolver::resolve(
             state,
-            Scope::Read,
             channel.id.as_str(),
-            &body,
-            None,
-            &mut record,
+            &seeds,
+            crate::glossary_resolver::Budget::lookup(state).for_terms(seeds.len()),
+            crate::glossary_resolver::Policy::daily(),
         )
-        .await;
-        if record.outcome.is_empty() && result.is_err() {
+        .await
+    };
+    for ((term, answer), mut record) in candidates
+        .into_iter()
+        .zip(resolution.seeds)
+        .zip(resolution.traces)
+    {
+        if record.outcome.is_empty() && answer.error.is_some() {
             record.outcome = "error".to_owned();
         }
         api::log_glossary_lookup(state, &mut record, jiff::Timestamp::now()).await;
-        match result {
-            Ok(answer) if answer.state == "found" && answer.saved => {
-                outcomes.push((term.clone(), TermOutcome::DefinedAfterSummary));
-                if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                    if !held.learned_terms.contains(&answer.term) {
-                        held.learned_terms.push(answer.term);
-                    }
+        use crate::glossary_resolver::SeedState;
+        if let Some(error) = answer.error {
+            outcomes.push((term.clone(), TermOutcome::LookupError));
+            unresolved.push(term.clone());
+            if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+                note_glossary_failure(
+                    state,
+                    held,
+                    format!(
+                        "deeper search for {term:?} failed: {}",
+                        api::glossary_resolve_error(error).summary()
+                    ),
+                );
+            }
+        } else if answer.state == SeedState::Found && answer.saved {
+            outcomes.push((term.clone(), TermOutcome::DefinedAfterSummary));
+            if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+                if !held.learned_terms.contains(&answer.term) {
+                    held.learned_terms.push(answer.term);
                 }
             }
-            Ok(answer)
-                if answer.state == "found"
-                    && crate::glossary_dynamic::normalize(&answer.term)
-                        == crate::glossary_dynamic::normalize(&term) =>
-            {
-                outcomes.push((
-                    term.clone(),
-                    if answer.cached {
-                        TermOutcome::FoundExisting
-                    } else {
-                        TermOutcome::FoundUnsaved
-                    },
-                ));
-            }
-            Ok(answer) if answer.state == "found" => {
-                outcomes.push((term.clone(), TermOutcome::FoundPrefix));
-                unresolved.push(term);
-            }
-            Ok(_) => {
-                outcomes.push((term.clone(), TermOutcome::NotFound));
-                unresolved.push(term);
-            }
-            Err(error) => {
-                outcomes.push((term.clone(), TermOutcome::LookupError));
-                unresolved.push(term.clone());
-                if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                    note_glossary_failure(
-                        state,
-                        held,
-                        format!("deeper search for {term:?} failed: {}", error.summary()),
-                    );
-                }
-            }
+        } else if answer.state == SeedState::Found
+            && crate::glossary_dynamic::normalize(&answer.term)
+                == crate::glossary_dynamic::normalize(&term)
+        {
+            outcomes.push((
+                term.clone(),
+                if answer.cached {
+                    TermOutcome::FoundExisting
+                } else {
+                    TermOutcome::FoundUnsaved
+                },
+            ));
+        } else if answer.state == SeedState::Found {
+            outcomes.push((term.clone(), TermOutcome::FoundPrefix));
+            unresolved.push(term);
+        } else {
+            // A usage-only term lands here with its source messages held
+            // on the resolver's node, which is what a definition request
+            // will point at. The pending question itself doesn't change
+            // in this slice.
+            outcomes.push((term.clone(), TermOutcome::NotFound));
+            unresolved.push(term);
         }
     }
     if unresolved.is_empty() || !state.config.summaries.daily_ask_coding_agent {

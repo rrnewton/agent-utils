@@ -1,9 +1,12 @@
 //! What Discuss understood, recorded once per daily run.
 //! `#3447 daily-understanding-metric`.
 //!
-//! This module owns the metric whole: record, denominators, views, rates,
-//! roll-ups, and aggregate. A report generator that recomputed a rate would
-//! become a second definition, so reports format aggregates from here.
+//! This module owns the metric: record, denominators, views, rates,
+//! roll-ups, and aggregate. Candidates, term matching and the dependency
+//! closure come from [`crate::glossary_resolver`] (`#3452`), so the metric
+//! can't mean something weaker by "understood" than a reader's press does.
+//! A report generator that recomputed a rate would become a second
+//! definition, so reports format aggregates from here.
 //!
 //! Honesty is in the shape. A missing unknown-terms heading is no data, never
 //! zero; a capped list says so; grounded requires a reported answer that
@@ -28,40 +31,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::catchup::ShownEntry;
 use crate::glossary_dynamic::normalize;
+use crate::glossary_resolver::{occurrences, Status};
+
+pub use crate::glossary_resolver::{Definition, Origin};
 
 /// Shape version.
 pub const RECORD_VERSION: u32 = 2;
-/// Candidate extractor.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v2";
+/// The series a record belongs to: candidate extractor plus the
+/// grounding rules its snapshot was taken under.
+///
+/// `v3` (`#3452`) keeps the extractor's output exactly — same matching,
+/// same wrong-case keys, same timing — but a learned entry now counts
+/// as sourced only while its source still links, where `v2` trusted
+/// the row for naming one. Grounded rates across that change aren't
+/// comparable, so the series split rather than pool. The record shape
+/// didn't change, so [`RECORD_VERSION`] didn't move.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v3";
 /// State subdirectory.
 pub const RECORD_SUBDIR: &str = "understanding";
 /// Record file.
 pub const RECORD_FILE: &str = "records.jsonl";
-
-/// Definition origin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Origin {
-    /// Human-reviewed file.
-    Reviewed,
-    /// Learned, unreviewed.
-    Learned,
-}
-
-/// One channel-scoped definition held before the model answered.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Definition {
-    /// Term.
-    pub term: String,
-    /// Meaning.
-    pub definition: String,
-    /// Origin.
-    pub origin: Origin,
-    /// Source a reader can open, or reviewed file.
-    pub sourced: bool,
-    /// Exact case only.
-    pub case_sensitive: bool,
-}
 
 /// Exact glossary-cycle outcome for one reported unknown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,126 +338,6 @@ pub fn fingerprint(text: &str) -> u64 {
     h.finish()
 }
 
-/// Term occurrences as own words. Underscores and hyphens join words.
-/// How often `term` occurs in `text` as its own words.
-///
-/// The one term-matching rule the metric uses, for candidates, dependencies
-/// and summary terms alike. The warm-up's ranking keeps its own substring
-/// count for now, because changing what the warm-up selects changes
-/// summaries and needs evidence of its own; that survivor is named rather
-/// than hidden.
-fn occurrences(text: &str, term: &str, case_sensitive: bool) -> usize {
-    let term = term.trim();
-    if term.is_empty() {
-        return 0;
-    }
-    let (haystack, needle) = if case_sensitive {
-        (text.to_owned(), term.to_owned())
-    } else {
-        (text.to_lowercase(), term.to_lowercase())
-    };
-    let edge = |text: &str, first: bool| {
-        if first {
-            text.chars().next()
-        } else {
-            text.chars().last()
-        }
-        .is_some_and(char::is_alphanumeric)
-    };
-    let (guard_before, guard_after) = (edge(&needle, true), edge(&needle, false));
-    let mut count = 0;
-    let mut rest = haystack.as_str();
-    while let Some(at) = rest.find(&needle) {
-        let after = &rest[at + needle.len()..];
-        let before_ok = !guard_before
-            || rest[..at]
-                .chars()
-                .last()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
-        let after_ok = !guard_after
-            || after
-                .chars()
-                .next()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
-        if before_ok && after_ok {
-            count += 1;
-        }
-        // Step past this match's first character, so overlapping spellings
-        // can't stall the scan and a rejected match doesn't hide a later one.
-        let step = at + rest[at..].chars().next().map_or(1, char::len_utf8);
-        rest = &rest[step.min(rest.len())..];
-        if rest.is_empty() {
-            break;
-        }
-    }
-    count
-}
-
-/// Why one definition didn't close, or `None` where it did.
-///
-/// Pure and free of I/O on purpose: when a resolver module owns retrieval,
-/// this closure check should move there whole, and a function that only
-/// reads the definitions it's handed makes that move mechanical. Leaves are
-/// plain English, which here means a definition that names no term the
-/// glossary or the day's unknowns hold. That undercounts pidgin nobody has
-/// registered yet, and the extractor version says so.
-fn closure_reason(
-    norm: &str,
-    definitions: &BTreeMap<String, Definition>,
-    undefined: &BTreeSet<String>,
-    visiting: &mut Vec<String>,
-    settled: &mut BTreeMap<String, Option<String>>,
-) -> Option<String> {
-    if let Some(held) = settled.get(norm) {
-        return held.clone();
-    }
-    if visiting.iter().any(|seen| seen == norm) {
-        return Some("cycle".to_owned());
-    }
-    let Some(definition) = definitions.get(norm) else {
-        return Some("no_definition".to_owned());
-    };
-    if !definition.sourced {
-        settled.insert(norm.to_owned(), Some("inaccessible_source".to_owned()));
-        return Some("inaccessible_source".to_owned());
-    }
-    visiting.push(norm.to_owned());
-    let mut reason = None;
-    for (dep_norm, dep) in definitions {
-        if occurrences(&definition.definition, &dep.term, dep.case_sensitive) == 0 {
-            continue;
-        }
-        if dep_norm == norm {
-            continue;
-        } // mentioning itself isn't a dependency cycle
-        match closure_reason(dep_norm, definitions, undefined, visiting, settled) {
-            None => {}
-            Some(why) if why == "cycle" => {
-                reason = Some(why);
-                break;
-            }
-            Some(_) => reason = Some("missing_dependency".to_owned()),
-        }
-    }
-    if reason.is_none() {
-        // A term the model couldn't understand today, sitting inside the
-        // definition that's supposed to explain something else.
-        let leans_on_unknown = undefined
-            .iter()
-            .any(|term| occurrences(&definition.definition, term, false) > 0);
-        if leans_on_unknown {
-            reason = Some("missing_dependency".to_owned());
-        }
-    }
-    visiting.pop();
-    // A cycle depends on where the walk entered it, so it isn't settled for
-    // other callers; everything else is a fact about the definition.
-    if reason.as_deref() != Some("cycle") {
-        settled.insert(norm.to_owned(), reason.clone());
-    }
-    reason
-}
-
 fn rate(numerator: usize, denominator: usize, scale: f64) -> Option<f64> {
     if denominator == 0 {
         None
@@ -514,59 +383,33 @@ fn rates_capped(d: &Denominators, v: &Views, reported: bool, capped: bool) -> Ra
 /// Count one run. Definitions were held before model answered.
 #[must_use]
 pub fn record(facts: &RunFacts) -> UnderstandingRecord {
-    let mut definitions: BTreeMap<String, Definition> = BTreeMap::new();
-    for d in &facts.definitions {
-        definitions
-            .entry(normalize(&d.term))
-            .or_insert_with(|| d.clone());
-    }
-    let shown = facts
-        .shown
+    // The resolver's pure extractor and closure (`#3452`). A missing
+    // heading is `None`, never an empty list, and flagged terms can't
+    // ground dependencies, defined or not.
+    let extracted = crate::glossary_resolver::candidates(
+        &facts.shown,
+        &facts.definitions,
+        facts
+            .unknowns_reported
+            .then_some(facts.unknown_terms.as_slice()),
+    );
+    let definitions = &extracted.definitions;
+    let unknowns = &extracted.unknowns;
+    let keys: Vec<String> = extracted
+        .candidates
         .iter()
-        .map(|e| e.body.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    // Wrong case of case-sensitive definition is not that term.
-    let mut unknowns: BTreeMap<String, String> = BTreeMap::new();
-    if facts.unknowns_reported {
-        for term in &facts.unknown_terms {
-            let term = term.trim();
-            if term.is_empty() {
-                continue;
-            }
-            let norm = normalize(term);
-            let key = match definitions.get(&norm) {
-                Some(d) if d.case_sensitive && d.term != term => format!("{norm}\u{1}{term}"),
-                _ => norm,
-            };
-            unknowns.entry(key).or_insert_with(|| term.to_owned());
-        }
-    }
+        .map(|candidate| candidate.key.clone())
+        .collect();
+    let closed = crate::glossary_resolver::closure(definitions, unknowns, &keys);
     let outcomes: BTreeMap<String, TermOutcome> = facts
         .term_outcomes
         .iter()
         .map(|(t, o)| (normalize(t), o.clone()))
         .collect();
-    // Flagged terms can't ground dependencies, defined or not.
-    let undefined_terms: BTreeSet<String> = unknowns.values().cloned().collect();
     let in_warmup: BTreeSet<String> = crate::glossary::parse_glossary(&facts.warmup)
         .iter()
         .map(|e| normalize(&e.term))
         .collect();
-    let mut norms = BTreeSet::new();
-    let mut occ = BTreeMap::new();
-    for (norm, d) in &definitions {
-        let n = occurrences(&shown, &d.term, d.case_sensitive);
-        if n > 0 {
-            norms.insert(norm.clone());
-            occ.insert(norm.clone(), n);
-        }
-    }
-    for (key, term) in &unknowns {
-        norms.insert(key.clone());
-        occ.entry(key.clone())
-            .or_insert_with(|| occurrences(&shown, term, false));
-    }
     let mut views = Views {
         unknown_terms: unknowns.len(),
         glossary_cap: facts.glossary_cap,
@@ -577,16 +420,13 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
         ..Views::default()
     };
     let mut candidates = Vec::new();
-    let mut settled = BTreeMap::new();
     let mut defined_seen = 0;
-    for norm in &norms {
+    for candidate in &extracted.candidates {
+        let norm = &candidate.key;
         let definition = definitions.get(norm);
-        let term = definition
-            .map(|d| d.term.clone())
-            .or_else(|| unknowns.get(norm).cloned())
-            .unwrap_or_else(|| norm.clone());
-        let seen = occ.get(norm).copied().unwrap_or(0);
-        let unknown = unknowns.contains_key(norm);
+        let term = candidate.term.clone();
+        let seen = candidate.occurrences;
+        let unknown = candidate.unknown;
         let outcome = unknowns
             .get(norm)
             .and_then(|t| outcomes.get(&normalize(t)).cloned());
@@ -609,15 +449,8 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
             views.reported_unknown_defined += 1;
             ("reported_unknown_defined", None)
         } else if let Some(d) = definition {
-            let mut visiting = Vec::new();
-            match closure_reason(
-                norm,
-                &definitions,
-                &undefined_terms,
-                &mut visiting,
-                &mut settled,
-            ) {
-                None => {
+            match closed.nodes.get(norm).map(|node| node.status) {
+                Some(Status::Grounded) => {
                     views.grounded += 1;
                     match d.origin {
                         Origin::Reviewed => views.grounded_reviewed += 1,
@@ -625,9 +458,26 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
                     }
                     ("grounded", None)
                 }
-                Some(why) => {
+                // The pure closure over a snapshot attempts everything
+                // it holds, so unattempted and ineligible can't arise
+                // here; they map to the views that already name them
+                // rather than into dangling.
+                Some(Status::Unattempted(_)) => {
+                    views.capped += 1;
+                    ("capped", None)
+                }
+                Some(Status::Ineligible) => {
+                    views.ineligible += 1;
+                    ("ineligible", None)
+                }
+                Some(Status::Dangling(why)) => {
+                    let why = why.as_str().to_owned();
                     *views.dangling.entry(why.clone()).or_default() += 1;
                     ("dangling", Some(why))
+                }
+                None => {
+                    *views.dangling.entry("no_definition".into()).or_default() += 1;
+                    ("dangling", Some("no_definition".into()))
                 }
             }
         } else {
@@ -1094,6 +944,7 @@ mod tests {
             origin,
             sourced: true,
             case_sensitive: false,
+            source: None,
         }
     }
     fn shown(body: &str) -> ShownEntry {

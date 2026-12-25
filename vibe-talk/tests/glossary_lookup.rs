@@ -275,7 +275,12 @@ async fn a_lookup_finds_persists_and_then_answers_from_cache() {
     assert_eq!(backend.reads(), reads, "lookup must not call upstream");
     assert_eq!(summarizer.prompt_calls().len(), 1);
     // The term is now served for linking, as a dynamic entry.
-    let (status, body) = get(&app, "/api/v1/glossary/terms", READ_TOKEN).await;
+    let (status, body) = get(
+        &app,
+        &format!("/api/v1/glossary/terms?channel={WRITE_CHANNEL}"),
+        READ_TOKEN,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let terms = body["terms"].as_array().expect("terms");
     assert!(
@@ -935,7 +940,8 @@ async fn the_replay_command_runs_logged_misses_against_a_local_server() {
 }
 
 /// `#2233 vibe-talk-glossary-popup`: the full-screen glossary's exact request, `GET
-/// /api/v1/glossary/terms` with the page's token and no query, through the real router: the reviewed
+/// /api/v1/glossary/terms?channel=…` with the page's token — the page always sends the
+/// channel it selected — through the real router: the reviewed
 /// entries of the warm-up glossary and the learned ones in the deployment's store, each once, with
 /// the fields the popup draws (term, definition, source, origin). A learned definition comes back
 /// exactly as stored, markup and all: the popup draws it as text, and nothing on the way renders it.
@@ -944,7 +950,7 @@ async fn the_replay_command_runs_logged_misses_against_a_local_server() {
 async fn the_glossary_popup_reads_every_term_with_its_origin() {
     let defining = message(
         1,
-        "The Zephyr cache keeps runner results for the synthetic fleet",
+        "Zephyr cache is <img src=x onerror=1> a made-up cache for runner results",
     );
     let source_id = defining.id.as_str().to_owned();
     let backend = backend_with(vec![
@@ -987,7 +993,12 @@ async fn the_glossary_popup_reads_every_term_with_its_origin() {
     assert_eq!(body["state"], json!("found"), "{body}");
     let reads = backend.reads();
     // The popup's own request: a read token, as a read-only page holds.
-    let (status, body) = get(&app, "/api/v1/glossary/terms", READ_TOKEN).await;
+    let (status, body) = get(
+        &app,
+        &format!("/api/v1/glossary/terms?channel={WRITE_CHANNEL}"),
+        READ_TOKEN,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         backend.reads(),
@@ -1103,7 +1114,12 @@ async fn candidate_usage_guard_extract_and_delete() {
     )
     .await;
     assert_eq!(body["deleted"], json!(true));
-    let (_, body) = get(&app, "/api/v1/glossary/terms", READ_TOKEN).await;
+    let (_, body) = get(
+        &app,
+        &format!("/api/v1/glossary/terms?channel={WRITE_CHANNEL}"),
+        READ_TOKEN,
+    )
+    .await;
     assert!(
         !body["terms"]
             .as_array()
@@ -1112,4 +1128,333 @@ async fn candidate_usage_guard_extract_and_delete() {
             .any(|t| t["term"] == json!("frobnicator")),
         "{body}"
     );
+}
+
+fn learned_row(
+    term: &str,
+    definition: &str,
+    channel: Option<&str>,
+) -> vibe_talk::glossary_dynamic::DynamicEntry {
+    vibe_talk::glossary_dynamic::DynamicEntry {
+        v: 1,
+        term: term.to_owned(),
+        norm: vibe_talk::glossary_dynamic::normalize(term),
+        definition: definition.to_owned(),
+        source: Some(vibe_talk::glossary_dynamic::GlossarySource::Message {
+            channel: channel.unwrap_or(WRITE_CHANNEL).to_owned(),
+            message: "999999999".to_owned(),
+            href: "?m=999999999".to_owned(),
+            label: "message".to_owned(),
+        }),
+        model: "test".to_owned(),
+        created: "2026-09-20T00:00:00Z".to_owned(),
+        deleted: false,
+        case_sensitive: false,
+        channel: channel.map(str::to_owned),
+    }
+}
+
+fn file_row(dir: &std::path::Path, row: &vibe_talk::glossary_dynamic::DynamicEntry) {
+    vibe_talk::glossary_dynamic::append_row(
+        &vibe_talk::glossary_dynamic::glossary_path(dir),
+        row,
+        vibe_talk::glossary_dynamic::DEFAULT_MAX_BYTES,
+    )
+    .expect("file the learned row");
+}
+
+/// `#3465`: the page always sends the channel it selected, empty before it
+/// has one. Without one the route serves no learned rows at all, where it
+/// used to serve every channel's together.
+#[tokio::test]
+async fn terms_without_a_channel_serve_no_learned_rows() {
+    let backend = backend_with(vec![message(1, "nothing relevant here")]);
+    let (state, _summarizer, dir) = cached_state(backend, true).await;
+    file_row(
+        dir.path(),
+        &learned_row("moonbase", "this channel's job", Some(WRITE_CHANNEL)),
+    );
+    file_row(
+        dir.path(),
+        &learned_row(
+            "zephyr",
+            "another channel's job",
+            Some(testing::READ_CHANNEL),
+        ),
+    );
+    file_row(
+        dir.path(),
+        &learned_row("legacy slug", "an unchannelled job", None),
+    );
+    let app = vibe_talk::http::router(state);
+    for path in ["/api/v1/glossary/terms", "/api/v1/glossary/terms?channel="] {
+        let (status, body) = get(&app, path, READ_TOKEN).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["terms"]
+                .as_array()
+                .expect("terms")
+                .iter()
+                .all(|t| t["origin"] != json!("dynamic")),
+            "{path} served learned rows: {body}"
+        );
+    }
+    let (_, body) = get(
+        &app,
+        &format!("/api/v1/glossary/terms?channel={WRITE_CHANNEL}"),
+        READ_TOKEN,
+    )
+    .await;
+    let terms: Vec<&str> = body["terms"]
+        .as_array()
+        .expect("terms")
+        .iter()
+        .filter_map(|t| t["term"].as_str())
+        .collect();
+    assert!(terms.contains(&"moonbase"), "{body}");
+    assert!(
+        terms.contains(&"legacy slug"),
+        "legacy linking stays: {body}"
+    );
+    assert!(!terms.contains(&"zephyr"), "{body}");
+}
+
+/// `#3452`: usage the model dresses up is a miss carrying the messages it
+/// found, never a learned row. The old lookup asked only that the cited
+/// source be among the hits.
+#[tokio::test]
+async fn usage_only_evidence_is_a_miss_carrying_its_sources() {
+    let usage = message(
+        1,
+        "the frobnicator exploded again during the nightly deploy run",
+    );
+    let usage_id = usage.id.as_str().to_owned();
+    let backend = backend_with(vec![usage, message(2, "frobnicator: still broken today")]);
+    let (state, summarizer, dir) = cached_state(backend, true).await;
+    fill(&state).await;
+    summarizer.answer_with(&format!(
+        "{{\"term\":\"frobnicator\",\"definition\":\"a tool that rewrites deployment manifests\",\"source_kind\":\"message\",\"source_id\":\"{usage_id}\"}}"
+    ));
+    let resolution = vibe_talk::glossary_resolver::resolve(
+        &state,
+        WRITE_CHANNEL,
+        &[vibe_talk::glossary_resolver::Seed {
+            selected: "frobnicator".to_owned(),
+            context: "the frobnicator exploded again".to_owned(),
+            message_id: None,
+        }],
+        vibe_talk::glossary_resolver::Budget::lookup(&state),
+        vibe_talk::glossary_resolver::Policy::wtf(None),
+    )
+    .await;
+    assert_eq!(
+        resolution.seeds[0].state,
+        vibe_talk::glossary_resolver::SeedState::NotFound
+    );
+    assert_eq!(resolution.traces[0].outcome, "miss_usage_only");
+    let node = &resolution.nodes["frobnicator"];
+    assert_eq!(
+        node.status,
+        vibe_talk::glossary_resolver::Status::Dangling(
+            vibe_talk::glossary_resolver::Dangling::UsageOnly
+        )
+    );
+    assert!(
+        node.evidence.iter().any(|held| held.id == usage_id),
+        "the miss carries the messages a definition request can point at: {node:?}"
+    );
+    assert!(
+        vibe_talk::glossary_dynamic::load_entries(dir.path()).is_empty(),
+        "nothing was filed"
+    );
+}
+
+/// `#3452`: a budget that runs out mid-chain leaves the dependency
+/// unattempted, and its parent with it. Unattempted never reads unknown.
+#[tokio::test]
+async fn a_budget_stopping_mid_chain_leaves_work_unattempted() {
+    let alpha = message(
+        1,
+        "Alpha lane is the crew that runs the beta sweep every night",
+    );
+    let beta = message(2, "Beta sweep is the nightly cleanup of old cache files");
+    let (alpha_id, beta_id) = (alpha.id.as_str().to_owned(), beta.id.as_str().to_owned());
+    let backend = backend_with(vec![alpha, beta]);
+    let (state, summarizer, _dir) = cached_state(backend, true).await;
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![
+        format!(
+            "{{\"term\":\"alpha lane\",\"definition\":\"the crew that runs the beta sweep\",\"source_kind\":\"message\",\"source_id\":\"{alpha_id}\"}}"
+        ),
+        format!(
+            "{{\"term\":\"beta sweep\",\"definition\":\"the nightly cleanup of old cache files\",\"source_kind\":\"message\",\"source_id\":\"{beta_id}\"}}"
+        ),
+    ]);
+    let seeds = vec![
+        vibe_talk::glossary_resolver::Seed {
+            selected: "alpha lane".to_owned(),
+            ..Default::default()
+        },
+        vibe_talk::glossary_resolver::Seed {
+            selected: "beta sweep".to_owned(),
+            ..Default::default()
+        },
+    ];
+    let mut budget = vibe_talk::glossary_resolver::Budget::lookup(&state).for_terms(2);
+    budget.model_calls = 1;
+    let resolution = vibe_talk::glossary_resolver::resolve(
+        &state,
+        WRITE_CHANNEL,
+        &seeds,
+        budget,
+        vibe_talk::glossary_resolver::Policy::daily(),
+    )
+    .await;
+    assert_eq!(resolution.spend.model_calls, 1);
+    assert_eq!(
+        resolution.seeds[1].state,
+        vibe_talk::glossary_resolver::SeedState::Unattempted
+    );
+    assert!(!resolution.nodes["beta sweep"].attempted);
+    assert_eq!(
+        resolution.nodes["alpha lane"].status,
+        vibe_talk::glossary_resolver::Status::Unattempted(
+            vibe_talk::glossary_resolver::Unattempted::ModelBudget
+        ),
+        "a defined parent whose dependency never got a turn isn't dangling"
+    );
+    assert!(resolution
+        .edges
+        .contains(&vibe_talk::glossary_resolver::Edge {
+            from: "alpha lane".to_owned(),
+            to: "beta sweep".to_owned(),
+        }));
+}
+
+/// `#3452`: the same seed through a press and through Daily agrees on
+/// meaning, even though Daily's batch budget is bigger and its retrieval
+/// reads with the read scope.
+#[tokio::test]
+async fn a_press_and_daily_agree_on_meaning() {
+    let mut answers = Vec::new();
+    for daily in [false, true] {
+        let defining = message(
+            1,
+            "Quiesce means waiting until the cache writer has filed everything",
+        );
+        let source_id = defining.id.as_str().to_owned();
+        let backend = backend_with(vec![
+            defining,
+            message(2, "the lane used quiesce before the check"),
+        ]);
+        let (state, summarizer, _dir) = cached_state(backend, true).await;
+        fill(&state).await;
+        summarizer.answer_with(&format!(
+            "{{\"term\":\"quiesce\",\"definition\":\"waiting until the cache writer has filed everything\",\"source_kind\":\"message\",\"source_id\":\"{source_id}\"}}"
+        ));
+        let (budget, policy) = if daily {
+            (
+                vibe_talk::glossary_resolver::Budget::lookup(&state).for_terms(3),
+                vibe_talk::glossary_resolver::Policy::daily(),
+            )
+        } else {
+            (
+                vibe_talk::glossary_resolver::Budget::lookup(&state),
+                vibe_talk::glossary_resolver::Policy::wtf(None),
+            )
+        };
+        let resolution = vibe_talk::glossary_resolver::resolve(
+            &state,
+            WRITE_CHANNEL,
+            &[vibe_talk::glossary_resolver::Seed {
+                selected: "quiesce".to_owned(),
+                context: "the lane used quiesce before the check".to_owned(),
+                message_id: None,
+            }],
+            budget,
+            policy,
+        )
+        .await;
+        answers.push((
+            resolution.seeds[0].term.clone(),
+            resolution.seeds[0].definition.clone(),
+            resolution.seeds[0]
+                .evidence
+                .iter()
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>(),
+            resolution.nodes["quiesce"].status,
+        ));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0].3, vibe_talk::glossary_resolver::Status::Grounded);
+}
+
+/// `#3452`: a learned row whose source moved doesn't answer from cache.
+/// Retrieval replaces it where a source still defines the term.
+#[tokio::test]
+async fn a_moved_source_doesnt_answer_from_cache() {
+    let defining = message(
+        1,
+        "Moonbase is the nightly job that sweeps regenerable caches",
+    );
+    let source_id = defining.id.as_str().to_owned();
+    let backend = backend_with(vec![defining]);
+    let (state, summarizer, dir) = cached_state(backend, true).await;
+    fill(&state).await;
+    file_row(
+        dir.path(),
+        &learned_row("moonbase", "a dangling old gloss", Some(WRITE_CHANNEL)),
+    );
+    // The metric's snapshot keeps the row as a candidate, unsourced.
+    let held = vibe_talk::glossary_resolver::snapshot(&state, WRITE_CHANNEL).await;
+    assert_eq!(held.definitions().len(), 1);
+    assert!(!held.definitions()[0].sourced);
+    summarizer.answer_with(&format!(
+        "{{\"term\":\"moonbase\",\"definition\":\"the nightly job that sweeps regenerable caches\",\"source_kind\":\"message\",\"source_id\":\"{source_id}\"}}"
+    ));
+    let app = vibe_talk::http::router(state);
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "moonbase"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], json!("found"), "{body}");
+    assert_eq!(
+        body["cached"],
+        json!(false),
+        "the moved row didn't answer: {body}"
+    );
+    assert_eq!(
+        body["definition"],
+        json!("the nightly job that sweeps regenerable caches")
+    );
+}
+
+/// `#3452`: a coding agent's later mention doesn't become a definition
+/// because the model said `defined:true`.
+#[tokio::test]
+async fn reply_extraction_refuses_usage_the_model_calls_defined() {
+    let backend = backend_with(vec![
+        message(1, "the frobnicator exploded again"),
+        message(9, "frobnicator: still broken, rerunning the deploy tonight"),
+    ]);
+    let (state, summarizer, dir) = cached_state(backend, true).await;
+    fill(&state).await;
+    summarizer.answer_with(
+        "{\"defined\":true,\"definition\":\"a tool that rewrites deployment manifests\"}",
+    );
+    let app = vibe_talk::http::router(state);
+    let (_, body) = post(
+        &app,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/glossary/extract"),
+        Some(WRITE_TOKEN),
+        &json!({"selected":"frobnicator","term":"frobnicator","asked_ms":base_ms()+2000}),
+    )
+    .await;
+    assert_eq!(body["state"], json!("unresolved"), "{body}");
+    assert!(vibe_talk::glossary_dynamic::load_entries(dir.path()).is_empty());
 }
