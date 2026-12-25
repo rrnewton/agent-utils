@@ -29,7 +29,7 @@ The envelope schema already exists by then, from #3454, and it takes the inter-t
 
 Each term carries its text and normalized form, channel and thread scope, the date it was met and the period covered, at most five source messages with ids, thread, time, permalink where known and a capped excerpt, the dependencies already tried with outcomes, the dangling reason in the resolver's vocabulary, the resolver and extractor versions, and the correlation its reply has to carry. The agent answers in the thread in prose with a response fence beside it: defined, ambiguous, unknown, or not a term, plus the definition, its definition site, dependencies, scope and date. Extraction reads the fence deterministically and keeps model extraction as the fallback for a prose-only reply. Either way a definition needs a source that links, reviewed entries win, and dependencies join the closure.
 
-Enabling Daily enables the whole cycle, with the switch kept as a kill switch. A deployment whose Daily state already exists was enabled under the old default, so an absent key there keeps asking off until an operator writes it. Live enabling stays the lead's decision and isn't part of this phase.
+Enabling Daily enables the whole cycle, with the switch kept as a kill switch. A deployment whose Daily state already exists was enabled under the old default, so an absent key there keeps asking off until an operator writes it. Live enabling stays with whoever owns live enabling and isn't part of this phase.
 
 # Acceptance Criteria
 

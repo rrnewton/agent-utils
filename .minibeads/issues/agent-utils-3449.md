@@ -39,9 +39,11 @@ One check changed the shape of this work. As the bridge stands, a vibe-talk bot 
 
 Work IDs and a shared planning skill stay outside this queue. Their separator, registry home and conventions still need the owner's decisions, so they're unstaffed follow-on here rather than phases pretending those answers exist.
 
+The first skill eval left gaps that belong here rather than in scratch. Glossary lookup doesn't sort channel-scoped rows first, a legacy hit stops a channel learning its own version of a term, retrieval evidence isn't channel-scoped even though storage is, and the terms route doesn't enforce a channel when none is named. The issue that asked for channel scope also needs closing or rewriting, since the code settled its question more broadly and its own acceptance test is the one missing. Those are resolver-phase inputs, not a reason to widen the skill slice.
+
 # Acceptance Criteria
 
 - Each phase lands with its own cold review and one admitted exact gate, and a phase touching the page carries stills in its packet.
 - The program reports what's mature against what's still prototype, in those words, and no phase claims live behaviour from a gate.
-- Live enabling stays a separate lead decision. Nothing here enables a channel, restarts a live service, or changes a live asking switch.
+- Live enabling stays a separate decision for whoever owns live enabling. Nothing here enables a channel, restarts a live service, or changes a live asking switch.
 - A term cheap evidence couldn't ground ends up defined by the coding agent with a linked source, or dangling for a stated reason a person can find.

@@ -6,10 +6,8 @@ issue_type: feature
 assignee: mu-bigprogram
 labels:
 - vibe-talk
-depends_on:
-  agent-utils-3447: blocks
 created_at: 2026-12-25T13:05:03.014806210+00:00
-updated_at: 2026-12-25T13:05:25.949939740+00:00
+updated_at: 2026-12-25T13:18:41.706089920+00:00
 ---
 
 # Description

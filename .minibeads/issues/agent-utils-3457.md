@@ -7,10 +7,8 @@ assignee: mu-bigprogram
 labels:
 - vibe-talk
 - measurements
-depends_on:
-  agent-utils-3447: blocks
 created_at: 2026-12-25T13:05:19.596735166+00:00
-updated_at: 2026-12-25T13:05:28.776627596+00:00
+updated_at: 2026-12-25T13:18:41.709104175+00:00
 ---
 
 # Description
