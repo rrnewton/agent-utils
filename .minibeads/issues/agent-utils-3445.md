@@ -1,6 +1,6 @@
 ---
 title: 'gate-python-buffering: a closed pipe makes the liveness probes exit 120, and the gate inherits PYTHONUNBUFFERED from its launching shell'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -8,7 +8,8 @@ labels:
 - wrkslots
 - validation
 created_at: 2026-12-25T08:00:09+00:00
-updated_at: 2026-12-25T08:00:09+00:00
+updated_at: 2026-12-25T08:20:00+00:00
+closed_at: 2026-12-25T08:20:00+00:00
 ---
 
 # Description
@@ -156,3 +157,36 @@ it wasn't folded into a tree that had already gated. Related:
 #3434 liveness-probes-cli, which gave the probes the nobody-received contract
 these cases judge, and the direct-descriptor writes in
 `py/herdr_run/output.py`, which settled the same shutdown flush for herdr-run.
+
+Delivered in the change that closes this. Each probe carries its own small
+write loop, since a harness copies one file on its own: encoded bytes go
+straight to the descriptor, a short or interrupted write sends the remainder
+again, and a write that makes no progress is a failure rather than a spin.
+Only the whole text counts as received, so a verdict cut off part-way answers
+2 instead of keeping the status wrkslots trusts on its own. That last shape
+wasn't in the controls above, and it's the worse one -- with the variable set,
+the old probes landed ten bytes of a dead line under a file-size limit and
+still exited 0.
+
+`_child_environment()` owns the children's Python through the one door the
+preflight and the admitted command share. Buffering becomes `1` in every
+spelling, and the switches beside it that change what an interpreter computes,
+prints or exits with don't travel at all, `PYTHONOPTIMIZE` included, since it
+strips asserts out of the code under test. Where things live still travels:
+`PYTHONPATH` isn't cleared generally, because a gated command can import from
+it on purpose and a step that needs an exact path sets its own, and the
+comment beside the list in `scripts/gate.py` gives the reason for each side.
+The gate's own overrides land before the forced values, so one of them can't
+reopen a door the shell just lost.
+
+The new cases spawn the real probe files with the failure arranged before the
+child exists, and they build each child's environment themselves across unset,
+empty, `0` and `1`, because the original three cases pass in a shard once the
+gate forces the variable whether or not a probe was repaired. Twenty of
+them failed behaviourally on the old probes, beside two write-loop cases
+that named a symbol the old files didn't have yet, and seven gate cases
+failed on the old gate. What this tree hasn't proved for itself is the last acceptance line: the gate that
+lands it has to launch without `PYTHONUNBUFFERED` in its shell, with the
+original three cases named in their shards beside the widened ones, since a
+green from an ambient shell wouldn't prove the gate half. Focused runs aren't
+gate credit here either.

@@ -853,11 +853,11 @@ def test_stray_and_hidden_readable_entries_keep_their_old_answers(tmp_path: Path
     assert run(tmp_path, "w2") == (2, "unverifiable agent=w2 rc=2 reason=rename-incomplete\n")
 
 
-def loaded_probe() -> ModuleType:
-    """Load the probe in process, for races the entry point can't stage."""
+def loaded_probe(probe: Path = PROBE) -> ModuleType:
+    """Load a probe in process, for races the entry point can't stage."""
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("agentctl_liveness_probe_under_test", PROBE)
+    spec = importlib.util.spec_from_file_location(f"{probe.stem}_under_test", probe)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -866,12 +866,16 @@ def loaded_probe() -> ModuleType:
 
 def probe_after_listing(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capfd: pytest.CaptureFixture[str],
     registry: Path,
     listed: Path,
     move: Callable[[], None],
 ) -> tuple[int, str]:
-    """Run the probe's main, making `move` just after `listed` is materialised."""
+    """Run the probe's main, making `move` just after `listed` is materialised.
+
+    The verdict goes straight to the descriptor (#3445), so the capture has to
+    sit there too: `capsys` would only see a buffered stream nobody writes to.
+    """
     from typing import cast
 
     main = cast(Callable[[list[str]], int], getattr(loaded_probe(), "main"))  # noqa: B009
@@ -890,7 +894,7 @@ def probe_after_listing(
         patch.setattr(Path, "iterdir", racy)
         code = main(["agentctl_liveness_probe.py", "w1"])
     assert moved, f"{listed} was never listed"
-    return code, capsys.readouterr().out
+    return code, capfd.readouterr().out
 
 
 def test_a_registry_that_vanishes_mid_probe_is_not_layout_one(
@@ -921,7 +925,7 @@ def test_a_registry_that_vanishes_mid_probe_is_not_layout_one(
 
 
 def test_an_agent_that_migrates_mid_probe_does_not_fall_out_of_both_listings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     # Both listings are taken before any entry is checked, so an agent a
     # migration moves from the top level to agents/ after agents/ was listed
@@ -936,7 +940,7 @@ def test_an_agent_that_migrates_mid_probe_does_not_fall_out_of_both_listings(
         (registry / "w1").rename(registry / "agents/w1")
 
     code, line = probe_after_listing(
-        monkeypatch, capsys, registry, registry / "agents", migrate
+        monkeypatch, capfd, registry, registry / "agents", migrate
     )
     assert (registry / "agents/w1/agent.json").is_file()
     assert code == 2 and "reason=error:" in line, line
@@ -951,7 +955,7 @@ def test_an_agent_that_migrates_mid_probe_does_not_fall_out_of_both_listings(
 def test_a_listed_entry_that_stops_resolving_is_not_an_empty_one(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capfd: pytest.CaptureFixture[str],
     shape: str,
 ) -> None:
     # The migration race's neighbours. An archived entry gone after the
@@ -988,7 +992,7 @@ def test_a_listed_entry_that_stops_resolving_is_not_an_empty_one(
             (registry / "agents").write_text("not a directory\n", encoding="utf-8")
 
         wanted = "reason=error:"
-    code, line = probe_after_listing(monkeypatch, capsys, registry, listed, move)
+    code, line = probe_after_listing(monkeypatch, capfd, registry, listed, move)
     assert code == 2 and wanted in line, line
     assert "reason=no-agentctl-record" not in line
 
@@ -1006,3 +1010,157 @@ def test_a_usage_nobody_received_is_unverifiable(probe: Path) -> None:
     os.close(write_end)
     out, _err = child.communicate(timeout=30)
     assert (child.returncode, out) == (2, "")
+
+
+# --- #3445 gate-python-buffering: the probes own their exit status in any shell ---
+#
+# The three nobody_received cases above inherit whatever buffering the test
+# runner was launched with, and once the gate forces PYTHONUNBUFFERED=1 they
+# pass in a shard whether or not a probe was repaired. These cases build each
+# child's environment themselves, so they judge the probe rather than the
+# shell. Every failure is arranged before the child spawns -- a pipe whose
+# read end is already closed, a file-size limit already in force -- so no
+# sleep, poll or wall-clock budget belongs here. The subprocess timeout is
+# only the harness guard against a child that never exits.
+
+_BUFFERING = [
+    pytest.param(None, id="unset"),
+    pytest.param("", id="empty"),
+    pytest.param("0", id="zero"),
+    pytest.param("1", id="one"),
+]
+_PROBES = [pytest.param(FIXTURE, id="fixture"), pytest.param(PROBE, id="agentctl")]
+
+
+def _dead_probe(tmp_path: Path, probe: Path) -> tuple[dict[str, str], str]:
+    """A project each probe calls dead, and the exact line it owes for it."""
+    if probe == FIXTURE:
+        return {"WRKSLOTS_PROJECT_ROOT": str(fixture_project(tmp_path))}, "dead agent=w1 rc=0\n"
+    write_record(tmp_path / ".agentctl/archive/w1-abc", "w1")
+    os.utime(tmp_path / ".agentctl/archive/w1-abc/agent.json", (0, 0))
+    line = (
+        "dead agent=w1 rc=0 reason=stopped-by-agentctl "
+        f"archived={tmp_path}/.agentctl/archive/w1-abc "
+        "archived_at=1970-01-01T00:00:00+00:00\n"
+    )
+    return {"WRKSLOTS_PROJECT_ROOT": str(tmp_path)}, line
+
+
+def _buffering_environment(spelling: str | None, extra: dict[str, str]) -> dict[str, str]:
+    """The child's whole environment, with buffering the test's choice alone."""
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in ("AGENTCTL_REGISTRY", "WRKSLOTS_PROJECT_ROOT", "PYTHONUNBUFFERED")
+    }
+    if spelling is not None:
+        env["PYTHONUNBUFFERED"] = spelling
+    return {**env, **extra}
+
+
+@pytest.mark.parametrize("probe", _PROBES)
+@pytest.mark.parametrize("stream", ["verdict", "usage"])
+@pytest.mark.parametrize("spelling", _BUFFERING)
+def test_a_closed_pipe_answers_two_whatever_buffering_the_shell_left(
+    tmp_path: Path, probe: Path, stream: str, spelling: str | None
+) -> None:
+    # A buffered stream keeps the bytes it couldn't flush, interpreter shutdown
+    # retries them, and the probe exits 120 in place of the 2 it returned --
+    # unless the launching shell happened to export PYTHONUNBUFFERED. The real
+    # probe file has to spawn, because the defect lives in shutdown and an
+    # in-process call can't reproduce it.
+    extra, _line = _dead_probe(tmp_path, probe)
+    read_end, write_end = os.pipe()
+    os.close(read_end)  # nobody will ever receive this, before the child exists
+    try:
+        child = subprocess.Popen(
+            [sys.executable, str(probe), "w1" if stream == "verdict" else "--help"],
+            env=_buffering_environment(spelling, extra),
+            stdout=write_end if stream == "verdict" else subprocess.PIPE,
+            stderr=subprocess.PIPE if stream == "verdict" else write_end,
+            text=True,
+        )
+    finally:
+        os.close(write_end)
+    out, err = child.communicate(timeout=30)
+    assert (child.returncode, err if stream == "verdict" else out) == (2, "")
+
+
+@pytest.mark.parametrize("probe", _PROBES)
+@pytest.mark.parametrize("spelling", _BUFFERING)
+def test_a_verdict_that_arrives_whole_keeps_its_status_and_its_exact_line(
+    tmp_path: Path, probe: Path, spelling: str | None
+) -> None:
+    extra, line = _dead_probe(tmp_path, probe)
+    done = subprocess.run(
+        [sys.executable, str(probe), "w1"], env=_buffering_environment(spelling, extra),
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert (done.returncode, done.stdout, done.stderr) == (0, line, "")
+
+
+@pytest.mark.parametrize("probe", _PROBES)
+@pytest.mark.parametrize("spelling", _BUFFERING)
+def test_a_partial_verdict_is_not_a_received_one(
+    tmp_path: Path, probe: Path, spelling: str | None
+) -> None:
+    # The file-size limit lands part of the dead line and refuses the rest
+    # (CPython ignores SIGXFSZ, so the retry fails with EFBIG). wrkslots trusts
+    # exit status 0 on its own, so a partial line must never carry it.
+    import resource
+
+    extra, line = _dead_probe(tmp_path, probe)
+    sink = tmp_path / "verdict"
+
+    def limit() -> None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (10, 10))
+
+    with sink.open("wb") as stdout:
+        child = subprocess.Popen(
+            [sys.executable, str(probe), "w1"], env=_buffering_environment(spelling, extra),
+            stdout=stdout, stderr=subprocess.PIPE, text=True, preexec_fn=limit,
+        )
+        _out, err = child.communicate(timeout=30)
+    assert (child.returncode, err, sink.read_bytes()) == (2, "", line.encode()[:10])
+
+
+@pytest.mark.parametrize("probe", _PROBES)
+def test_the_write_loop_finishes_short_writes_and_never_calls_a_partial_line_received(
+    probe: Path,
+) -> None:
+    # A pipe or a file can't be made to answer a short write and then accept the
+    # rest on demand, so the loop itself gets the kernel's answers in sequence:
+    # short writes, interruptions between them, a write that makes no progress
+    # at all, and a reader that goes away part-way through.
+    from types import SimpleNamespace
+    from typing import cast
+
+    def attempt(plan: list[int | OSError], text: str = "dead agent=w1 rc=0\n") -> tuple[bool, bytes]:
+        module = loaded_probe(probe)
+        written: list[bytes] = []
+        steps = list(plan)
+
+        def fake_write(descriptor: int, payload: memoryview) -> int:
+            assert descriptor == 7
+            step = steps.pop(0) if steps else len(payload)
+            if isinstance(step, OSError):
+                raise step
+            count = min(step, len(payload))
+            written.append(bytes(payload[:count]))
+            return count
+
+        setattr(module, "os", SimpleNamespace(write=fake_write))
+        write_all = cast(Callable[[int, str], bool], getattr(module, "_write_all"))  # noqa: B009
+        return write_all(7, text), b"".join(written)
+
+    whole = b"dead agent=w1 rc=0\n"
+    assert attempt([]) == (True, whole)
+    assert attempt([3, InterruptedError(), 4, InterruptedError(), 1]) == (True, whole)
+    assert attempt([InterruptedError(), InterruptedError()]) == (True, whole)
+    assert attempt([BrokenPipeError()]) == (False, b"")
+    assert attempt([3, BrokenPipeError()]) == (False, b"dea")
+    assert attempt([3, OSError("No space left on device")]) == (False, b"dea")
+    assert attempt([0]) == (False, b"")  # no progress is a failure, not a spin
+    assert attempt([3, 0]) == (False, b"dea")
+    # A path that isn't UTF-8 reaches the probe as surrogates, and the line has
+    # to carry the bytes the kernel named rather than fail to encode them.
+    assert attempt([], "error:/x/\udcff\n") == (True, b"error:/x/\xff\n")

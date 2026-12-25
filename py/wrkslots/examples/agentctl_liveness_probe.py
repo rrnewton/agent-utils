@@ -104,25 +104,53 @@ class Unverifiable(Exception):
     """Evidence needed for a verdict could not be read."""
 
 
+def _write_all(descriptor: int, text: str) -> bool:
+    """Write `text` whole to a descriptor, and say whether all of it arrived.
+
+    The bytes go straight to the descriptor, through no buffered stream at all. A buffered stream
+    keeps what a failed flush couldn't write, so interpreter shutdown retries those bytes, fails
+    again and exits 120 instead of the status this probe returned -- unless the shell that launched
+    it happened to export ``PYTHONUNBUFFERED``, which isn't a promise a copied example can rest on.
+    An unbuffered stream isn't enough either, because a write that lands only part of a line can
+    still look like a success to the code that asked for it.
+
+    A write can also be short, or interrupted, without having failed: a disk fills part-way
+    through a line, or a signal arrives while the kernel is working. So the remainder goes again
+    until the text is whole, the kernel refuses it, or a write makes no progress at all, which is a
+    failure rather than a reason to spin. Only the whole text counts as received.
+    """
+
+    try:
+        view = memoryview(text.encode("utf-8", errors="surrogateescape"))
+    except ValueError:
+        return False  # text no encoding can carry hasn't reached anyone either
+    while view:
+        try:
+            written = os.write(descriptor, view)
+        except InterruptedError:
+            continue
+        except OSError:
+            return False
+        if not written:
+            return False
+        view = view[written:]
+    return True
+
+
 def verdict(agent: str, code: int, reason: str) -> int:
     """Print the one result line wrkslots parses and return its exit status.
 
     Skipped foreign records are counted here rather than warned about on stderr, because the
     bound alive answer only exists when the whole output is this line. A verdict
     nobody received isn't a verdict either: wrkslots trusts exit status 0 on its own, so a line
-    that can't be written and flushed answers unverifiable whatever the registry said.
+    that didn't arrive whole answers unverifiable whatever the registry said.
     """
 
     state = {0: "dead", 1: "alive", 2: "unverifiable"}[code]
     line = f"{state} agent={agent} rc={code} reason={reason}"
     if SKIPPED_ACTIVE:
         line += f" skipped_active={len(SKIPPED_ACTIVE)}"
-    try:
-        sys.stdout.write(line + "\n")
-        sys.stdout.flush()
-    except (OSError, ValueError):
-        return 2
-    return code
+    return code if _write_all(1, line + "\n") else 2
 
 
 def directory_present(path: Path) -> bool:
@@ -454,11 +482,7 @@ def main(argv: list[str]) -> int:
     """Validate the arguments and print one verdict line."""
 
     if len(argv) != 2 or NAME.fullmatch(argv[1]) is None:
-        try:
-            sys.stderr.write(USAGE)
-            sys.stderr.flush()
-        except (OSError, ValueError):
-            pass  # a usage nobody received still answers 2, never 1 by traceback
+        _write_all(2, USAGE)  # a usage nobody received still answers 2, never 1 or 120
         return 2
     agent = argv[1]
     override = os.environ.get("AGENTCTL_REGISTRY")

@@ -132,7 +132,10 @@ releases the slot and records the run as `aborted` in the ledger, so a
 stopped gate never leaves dagrun and its steps running outside admission.
 
 An admitted run's children see $GATE_ADMISSION_RUN_ID, and never inherit the
-host's wrkslots Rust-readers routing opt-in (see `_child_environment`). A
+host's wrkslots Rust-readers routing opt-in (see `_child_environment`). Their
+Python is the gate's too (#3445): output is unbuffered whatever the launching shell
+said, the interpreter switches that change what a program does don't travel,
+and where the toolchain lives still does. A
 gate invoked from inside an admitted run (validate.py's gate-exclusive phase) releases the
 parent's slot before queueing: the parent is blocked on that call, so holding
 its slot would deadlock, and the nested call must still wait for — and block —
@@ -688,6 +691,66 @@ def _finish_gate_tmp_root(*, keep: bool) -> None:
         print(f"gate: {error}", file=sys.stderr)
 
 
+#: Interpreter switches a gate never takes from its launching shell (#3445).
+#:
+#: Each one changes what a child computes, prints or exits with, and none of
+#: them is in the gate reason or the ledger, so travelling would make a
+#: recorded run vary with the shell somebody happened to start it from.
+#: ``PYTHONOPTIMIZE`` is the sharpest: it strips asserts and docstrings out of
+#: the very code under test. ``PYTHONINSPECT`` can leave a finished script
+#: waiting at a prompt and ``PYTHONSTARTUP`` runs the shell's code there,
+#: ``PYTHONVERBOSE`` and its diagnostic neighbours drown the output a step is
+#: judged by, ``PYTHONWARNINGS`` and
+#: ``PYTHONDEVMODE`` decide whether a warning is a failure, the encoding,
+#: hash-seed, safe-path, allocator, threading and integer-limit switches move
+#: ordinary results, and ``PYTHONHTTPSVERIFY`` turns verification off for
+#: anything that makes a request. Two of them aren't switches in the
+#: ``--help-env`` sense and still belong here: ``PYTHONEXECUTABLE`` spoofs
+#: ``sys.executable``, which hundreds of test files spawn, and the
+#: ``_PYTHON_SYSCONFIGDATA_*`` pair with ``_PYTHON_HOST_PLATFORM`` replaces
+#: the build config and platform the packaging steps read, which a native
+#: gate has no cross-compile reason to keep. A caller who wants one sets
+#: it inside the gated command, where the command itself shows it, or runs the steps
+#: directly; a step that wants one sets it in its own command, which this
+#: doesn't touch. The names are CPython's documented switches across the
+#: builds this tree runs on, so a new one belongs here rather than in a shell.
+#:
+#: The family doesn't go whole, because the rest says where things live
+#: rather than what they do. ``PYTHONPATH``, ``PYTHONHOME``,
+#: ``PYTHONPLATLIBDIR``, ``PYTHONUSERBASE`` and ``PYTHONNOUSERSITE`` travel
+#: beside ``PATH`` and ``VIRTUAL_ENV``: an installation can genuinely depend
+#: on them, clearing ``PYTHONPATH`` generally would break a gated command
+#: that imports from it on purpose, and a step that needs an exact import
+#: path sets its own. (The #3445 controls cleared ``PYTHONPATH`` only for
+#: that red.) ``PYTHONTZPATH`` is location data a host can genuinely need,
+#: beside ``TZ`` and the locales, however badly a wrong value behaves.
+#: ``PYTHONDONTWRITEBYTECODE`` and ``PYTHONPYCACHEPREFIX`` choose a cache --
+#: a timestamp check isn't a strong validation, but it's the caller's cache
+#: either way -- ``PYTHON_HISTORY`` names a file,
+#: ``PYTHON_DISABLE_REMOTE_DEBUG`` only ever restricts, and ``PYTHON`` plus
+#: tool-owned ``PYTHON_*`` names aren't interpreter switches at all. What
+#: travels means a recorded run isn't hermetic, and nobody should read this
+#: list as closing ambient influence generally: a ``sitecustomize.py`` on
+#: ``PYTHONPATH`` still runs at child startup, by the same choice.
+_AMBIENT_PYTHON_SWITCHES = (
+    "PYTHONASYNCIODEBUG", "PYTHON_BASIC_REPL", "PYTHONBREAKPOINT", "PYTHONCASEOK",
+    "PYTHONCOERCECLOCALE", "PYTHON_COLORS", "PYTHON_CONTEXT_AWARE_WARNINGS",
+    "PYTHON_CPU_COUNT", "PYTHONDEBUG", "PYTHONDEVMODE", "PYTHONFAULTHANDLER",
+    "PYTHON_FROZEN_MODULES", "PYTHON_GIL", "PYTHONHASHSEED", "PYTHONHTTPSVERIFY",
+    "PYTHONINSPECT", "PYTHONINTMAXSTRDIGITS", "PYTHONIOENCODING", "PYTHON_JIT",
+    "PYTHONLAZYIMPORTSALL", "PYTHONLEGACYWINDOWSTDIO", "PYTHONLEGACYWINDOWSFSENCODING",
+    "PYTHONMALLOC", "PYTHONMALLOCSTATS", "PYTHONNODEBUGRANGES", "PYTHONOPTIMIZE",
+    "PYTHON_PERF_JIT_SUPPORT", "PYTHONPERFSUPPORT", "PYTHONPROFILEIMPORTTIME",
+    "PYTHONSAFEPATH", "PYTHONSTARTUP", "PYTHON_THREAD_INHERIT_CONTEXT",
+    "PYTHONTRACEMALLOC", "PYTHONUTF8", "PYTHONVERBOSE", "PYTHONWARNDEFAULTENCODING",
+    "PYTHONWARNINGS",
+    # Not in --help-env, and each one moves a child's results all the same.
+    "PYTHONDUMPREFS", "PYTHONDUMPREFSFILE", "PYTHONEXECUTABLE",
+    "_PYTHON_HOST_PLATFORM", "_PYTHON_SUBPROCESS_USE_POSIX_SPAWN",
+    "_PYTHON_SYSCONFIGDATA_NAME", "_PYTHON_SYSCONFIGDATA_PATH",
+)
+
+
 def _child_environment(**overrides: str) -> dict[str, str]:
     """Environment for the preflight and the admitted command (#1170).
 
@@ -701,12 +764,24 @@ def _child_environment(**overrides: str) -> dict[str, str]:
     children: $GATE_PRIORITY is stripped, so no child that starts its own
     gate inherits the tier by accident. A genuine nested exclusive phase
     re-derives it from the parent's ticket instead (see `run_admitted`).
+
+    The children's Python is the gate's as well (#3445). This function is
+    the only door for the preflight and the admitted command, so buffering
+    and the interpreter switches beside it are settled here once: an
+    inherited ``PYTHONUNBUFFERED`` that was unset, empty, ``0`` or anything
+    else all become ``1``, and `_AMBIENT_PYTHON_SWITCHES` doesn't travel.
+    Buffered output is what made three closed-pipe cases exit 120 in a gate
+    launched without the variable while they passed in every shell that
+    exported it, and a recorded run shouldn't depend on that accident --
+    quite apart from a step's output reaching its log when the step writes
+    it. The probes are repaired in their own right, so this isn't hiding
+    them; it's the gate owning the environment it records.
     """
 
     env = {
         key: value
         for key, value in os.environ.items()
-        if key not in ("GATE_PRIORITY", "GATE_PRIORITY_REASON")
+        if key not in ("GATE_PRIORITY", "GATE_PRIORITY_REASON", *_AMBIENT_PYTHON_SWITCHES)
     }
     # Tests must never resolve the live harness registry (#1499
     # tests-touch-live-registry): default agentctl to a per-child scratch
@@ -728,11 +803,18 @@ def _child_environment(**overrides: str) -> dict[str, str]:
         env["AGENTCTL_REGISTRY"] = str(registry_base / "registry")
     env.setdefault("AGENTCTL_LAYOUT_AUTO_MIGRATE", "0")
     env.setdefault("AGENTCTL_TABS_DEFAULT_TIMER", "0")
+    # The overrides name this run and its CPU share, so they land first and
+    # the values the gate forces land over them. An override reaching for a
+    # Python switch or the readers opt-in shouldn't reopen a door the
+    # launching shell just lost.
+    env.update({key: value for key, value in overrides.items()
+                if key not in ("GATE_PRIORITY", "GATE_PRIORITY_REASON",
+                               *_AMBIENT_PYTHON_SWITCHES)})
     return {
         **env,
         "WRKSLOTS_RUST_READERS": "0",
         "WRKSLOTS_RUST_READERS_FILE": str(state_dir() / "no-wrkslots-rust-readers"),
-        **overrides,
+        "PYTHONUNBUFFERED": "1",
     }
 
 

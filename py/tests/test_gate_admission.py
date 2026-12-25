@@ -276,6 +276,130 @@ def test_gate_children_do_not_inherit_the_host_readers_optin(tmp_path: Path) -> 
     assert f"WRKSLOTS_RUST_READERS_FILE={expected_file}" in preflight_lines
 
 
+#: #3445: interpreter switches the gate takes away from the launching shell,
+#: because each one changes what a child computes, prints or exits with.
+_PYTHON_SWITCHES_THE_GATE_OWNS = (
+    "PYTHONASYNCIODEBUG", "PYTHON_BASIC_REPL", "PYTHONBREAKPOINT", "PYTHONCASEOK",
+    "PYTHONCOERCECLOCALE", "PYTHON_COLORS", "PYTHON_CONTEXT_AWARE_WARNINGS",
+    "PYTHON_CPU_COUNT", "PYTHONDEBUG", "PYTHONDEVMODE", "PYTHONFAULTHANDLER",
+    "PYTHON_FROZEN_MODULES", "PYTHON_GIL", "PYTHONHASHSEED", "PYTHONHTTPSVERIFY",
+    "PYTHONINSPECT", "PYTHONINTMAXSTRDIGITS", "PYTHONIOENCODING", "PYTHON_JIT",
+    "PYTHONLAZYIMPORTSALL", "PYTHONLEGACYWINDOWSTDIO", "PYTHONLEGACYWINDOWSFSENCODING",
+    "PYTHONMALLOC", "PYTHONMALLOCSTATS", "PYTHONNODEBUGRANGES", "PYTHONOPTIMIZE",
+    "PYTHON_PERF_JIT_SUPPORT", "PYTHONPERFSUPPORT", "PYTHONPROFILEIMPORTTIME",
+    "PYTHONSAFEPATH", "PYTHONSTARTUP", "PYTHON_THREAD_INHERIT_CONTEXT",
+    "PYTHONTRACEMALLOC", "PYTHONUTF8", "PYTHONVERBOSE", "PYTHONWARNDEFAULTENCODING",
+    "PYTHONWARNINGS",
+    # Not in --help-env, and each one moves a child's results all the same.
+    "PYTHONDUMPREFS", "PYTHONDUMPREFSFILE", "PYTHONEXECUTABLE",
+    "_PYTHON_HOST_PLATFORM", "_PYTHON_SUBPROCESS_USE_POSIX_SPAWN",
+    "_PYTHON_SYSCONFIGDATA_NAME", "_PYTHON_SYSCONFIGDATA_PATH",
+)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [pytest.param(None, id="unset"), pytest.param("", id="empty"),
+     pytest.param("0", id="zero"), "1", "yes", "2"],
+)
+def test_the_gate_owns_its_childrens_python_whatever_the_shell_left(
+        monkeypatch: pytest.MonkeyPatch, spelling: str | None) -> None:
+    """#3445: a recorded run's Python doesn't vary with its launching shell.
+
+    Buffering becomes the gate's value in every spelling, the switches that
+    change what an interpreter does don't travel at all, and where the
+    toolchain and its packages live still does -- clearing PYTHONPATH
+    generally would break a command that legitimately imports from it, and
+    the steps that must not see one set their own.
+    """
+    gate = _gate_module()
+    monkeypatch.setenv("AGENT_UTILS_PRIVATE_TMP", "0")
+    monkeypatch.setenv("AGENTCTL_REGISTRY", "/caller/chosen")
+    monkeypatch.setenv("GATE_PRIORITY", "owner")
+    monkeypatch.setenv("GATE_PRIORITY_REASON", "the shell's, not the children's")
+    monkeypatch.setenv("WRKSLOTS_RUST_READERS", "1")
+    for name in _PYTHON_SWITCHES_THE_GATE_OWNS:
+        monkeypatch.setenv(name, "the-shell-said-so")
+    travelling = {
+        "PYTHONPATH": "/caller/imports", "PYTHONHOME": "/caller/python",
+        "PYTHONPLATLIBDIR": "lib64", "PYTHONUSERBASE": "/caller/user-base",
+        "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": "/caller/pycache", "PYTHON_HISTORY": "/caller/history",
+        "PYTHON_DISABLE_REMOTE_DEBUG": "1", "PYTHON": "/caller/python3",
+        "VIRTUAL_ENV": "/caller/venv", "PYTHONTZPATH": "/caller/tz",
+        "TZ": "America/New_York",
+    }
+    for name, value in travelling.items():
+        monkeypatch.setenv(name, value)
+    if spelling is None:
+        monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONUNBUFFERED", spelling)
+
+    environment = gate._child_environment()
+
+    assert environment["PYTHONUNBUFFERED"] == "1"
+    assert [name for name in _PYTHON_SWITCHES_THE_GATE_OWNS if name in environment] == []
+    assert {name: environment[name] for name in travelling} == travelling
+    # Beside the values the gate already forced, not instead of them.
+    assert environment["WRKSLOTS_RUST_READERS"] == "0"
+    assert environment["AGENTCTL_REGISTRY"] == "/caller/chosen"
+    assert "GATE_PRIORITY" not in environment
+    assert "GATE_PRIORITY_REASON" not in environment
+    # The gate's own overrides name the run and its CPU share. One of them
+    # reaching for a Python switch doesn't reopen the shell's door either.
+    reopened = gate._child_environment(
+        PYTHONUNBUFFERED="0", PYTHONOPTIMIZE="2", PYTHONEXECUTABLE="/shell/python",
+        WRKSLOTS_RUST_READERS="1", GATE_PRIORITY="owner",
+        GATE_PRIORITY_REASON="an override's", GATE_ADMISSION_RUN_ID="run-1")
+    assert reopened["PYTHONUNBUFFERED"] == "1"
+    assert "PYTHONOPTIMIZE" not in reopened
+    assert "PYTHONEXECUTABLE" not in reopened
+    # Priority is the ticket's, and an override doesn't get to give it back.
+    assert "GATE_PRIORITY" not in reopened
+    assert "GATE_PRIORITY_REASON" not in reopened
+    assert reopened["WRKSLOTS_RUST_READERS"] == "0"
+    assert reopened["GATE_ADMISSION_RUN_ID"] == "run-1"
+
+
+def test_gate_children_get_the_gates_python_in_the_preflight_and_the_command(
+        tmp_path: Path) -> None:
+    """#3445 through both doors, launched the way that found the defect.
+
+    The launching environment has no PYTHONUNBUFFERED at all, which is the
+    shape whose gate went red on three closed-pipe cases. A hash seed stands
+    in for the owned switches here, since the rest would change gate.py's own
+    run rather than only its children's, and PYTHONPATH shows that the
+    location variables still travel.
+    """
+    preflight_env = tmp_path / "preflight.env"
+    env = {key: value for key, value in _env(tmp_path).items()
+           if key != "PYTHONUNBUFFERED"}
+    env.update({"PYTHONHASHSEED": "12345", "PYTHONPATH": "/caller/imports",
+                "GATE_PREFLIGHT_COMMAND": f"env > {preflight_env}"})
+    child = (
+        "import os, sys; "
+        "print('unbuffered=' + os.environ.get('PYTHONUNBUFFERED', '<unset>')); "
+        "print('write_through=' + str(getattr(sys.stdout, 'write_through', False))); "
+        "print('hashseed=' + os.environ.get('PYTHONHASHSEED', '<unset>')); "
+        "print('pythonpath=' + os.environ.get('PYTHONPATH', '<unset>'))"
+    )
+    result = subprocess.run(
+        [PY, str(GATE), "--", PY, "-c", child],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert "unbuffered=1" in lines
+    assert "write_through=True" in lines  # the interpreter really applied it
+    assert "hashseed=<unset>" in lines
+    assert "pythonpath=/caller/imports" in lines
+    preflight_lines = preflight_env.read_text().splitlines()
+    assert "PYTHONUNBUFFERED=1" in preflight_lines
+    assert "PYTHONPATH=/caller/imports" in preflight_lines
+    assert not [line for line in preflight_lines if line.startswith("PYTHONHASHSEED=")]
+
+
 def test_shared_gates_run_up_to_the_cap_and_queue_the_rest(tmp_path: Path) -> None:
     sleepers = [_start(tmp_path, "--slots", "3", "--", PY, "-c", "import time; time.sleep(4)") for _ in range(3)]
     _wait_for_runs(tmp_path, 3)
