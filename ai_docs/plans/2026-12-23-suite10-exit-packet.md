@@ -1,10 +1,13 @@
 # Suite 1.0 exit packet: decisions for the owner (#3402)
 
-[galaxy-preview mu-suite10] Five decisions are yours, and no code question
-is hiding behind them. The prototype ran 50 real dispatches for one team
-through typed minibeads assignments, and the cold reviews sign their
-criterion. This packet isn't an exit claim, nothing here migrates a live
-registry, and no other team transitions before the exit review passes.
+[galaxy-preview mu-suite10] Seven decisions are yours. The prototype ran
+50 claimed assignments for one team through typed minibeads assignments,
+although only 41 of them went to a fresh worker, and Q5 explains why that
+distinction matters. An earlier cold review signed its criterion for the
+code it read; the cycle hold, amend verb, and clock bounds landed after
+it and haven't had one. This packet isn't an exit claim, nothing here
+migrates a live registry, and no other team transitions before the exit
+review passes.
 
 | Decision | Recommendation | What blocks on it |
 |---|---|---|
@@ -12,7 +15,9 @@ registry, and no other team transitions before the exit review passes.
 | Q2: git doesn't take the lock | Accept and document the limit | Whether 1.0 needs git coordination |
 | Q3: entry budgets | Keep the shared budget; a person clears stuck trees | Whether starvation is acceptable |
 | Q4: stale-claim denominator | Don't move the threshold; age the two refusals out | Reading a crossed counter fairly |
-| Q5: calendar schedule | Keep 14 days, log from December 25, review January 8 | Three counters with no data yet |
+| Q5: calendar and execution | 14 days from Dec 25, 9 AM ET, with a volume floor | Three counters with no data yet |
+| Q6: rollback scope | Prototype rollback plus a preserved journal for 1.0 | What a second team may rely on |
+| Q7: cold review of new code | One fresh reviewer before the exit review | Cycle hold, amend, and clock bounds |
 
 Each question below states the exact choice, the evidence, and what your
 answer changes. Q4 and Q5 interact: the calendar Q5 needs also settles Q4,
@@ -29,12 +34,12 @@ cover takeover, torn events, merges, dependency cycles, amending a writable
 set, interrupted recycling, and lock identity. Human issues stayed
 byte-identical through every cycle, at hash `6ee6d228…` over 2,985 files.
 
-A merged dependency cycle no longer needs your decision. Concurrent edges
-that close a cycle now hold every member instead of quarantining one edge
-by event order, doctor names each edge's writer, and a coordinator ends
-the cycle with `dep remove`. The remaining limit is named in the README:
-two coordinators who each cut a different edge from the same base leave
-no edge at all.
+A merged dependency cycle no longer needs a design decision, though the
+code still needs cold review (Q7). Concurrent edges that close a cycle now
+hold every member instead of quarantining one edge by event order, doctor
+names each edge's writer, and a coordinator ends the cycle with
+`dep remove`. The remaining limit is named in the README: two coordinators
+who each cut a different edge from the same base leave no edge at all.
 
 Deleting `assignments/` from a copy of this repository's real store left all
 2,985 human files byte-identical (hash `6ee6d228…`) and core `list`, `show`,
@@ -83,7 +88,12 @@ the layer eval. On assignment `suite10-exitfix`, a writable-set check named
 refused (exit 65, journal event 205, `passed: false`, the path named). A check
 of the files the change touches followed it and passed. The refusal is at the
 check, which is where slice 1 enforces; this lane didn't attempt a finish
-while the check was failing.
+while the check was failing. A finish-door refusal does stand in the
+journal too, on `suite10-doorreceipt`, but honesty about its shape matters:
+the coordinator claimed that assignment itself and staged the out-of-set
+path on purpose, so the door refused a deliberate attempt with real
+records rather than catching a worker's mistake. Q5 counts it among the
+nine self-claims.
 
 ## Q1. The systemd default
 
@@ -91,8 +101,11 @@ while the check was failing.
 Today `resolve_detached` in `subagents/headless.rs` picks three ways. A
 `systemctl` that isn't found gets the detached form, a manager that isn't
 answering refuses, and an answering manager still means an ordinary start
-writes, reloads, and enables a user unit that section 8.3 says core
-doesn't create. The clean-environment eval can only stage the first case,
+writes, reloads, and enables a user unit. The core contract in the
+lifecycle design's section 8.3, quoted in the eval's own header because
+that design isn't in this tree, says core has "no journal, no hidden
+service, and no warnings about tools that aren't there." The clean-environment
+eval can only stage the first case,
 so the third comes from reading the code, and the eval says so rather
 than burying it in a pass.
 
@@ -106,11 +119,12 @@ choice wasn't anybody's.
 Three answers are on the table:
 
 1. **Detached by default, supervision opt-in (recommended).** Core keeps
-   its contract, and a registry or profile that wants supervision says so
-   explicitly. Units already installed keep running until their lanes
-   retire, because flipping new starts doesn't have to strip lanes that
-   have supervision today. Harness registries like ours would opt in once,
-   in config, rather than relying on what `PATH` happened to contain.
+   its contract, and a registry that wants supervision says so once in
+   registry config. Registry config fits better than a profile, because
+   supervision describes how a team runs its lanes rather than which model
+   a lane uses, and restore has to find the answer without resolving a
+   profile first. Units already installed keep running until their lanes
+   retire.
 2. **Keep systemd where it answers, and amend section 8.3.** Nothing
    changes for running teams, but core then does create a service, and the
    layer contract should say that plainly instead of the eval carrying a
@@ -118,10 +132,17 @@ Three answers are on the table:
 3. **Refuse unless the caller chooses.** Honest, but it makes the first
    command a new user types fail over a distinction they don't have yet.
 
+Relaunch already preserves most of what this decision would need.
+`launch_wrapper` puts a lane back under its unit when one is installed and
+the manager answers, so revive, turnover, and restore wouldn't strip
+supervision from lanes that have it. The gap is a lane with a unit whose
+manager isn't answering: relaunch falls back to detached today, while a
+fresh start in the same state refuses. Whatever you pick, that asymmetry
+should close in the same change, either by refusing or by naming the
+fallback in the result.
+
 Antigravity needs systemd supervision in every answer, and it already
-refuses `--detached` by name. What this decision changes is only the
-default for harnesses that don't care, plus what happens to installed
-units. We haven't implemented any of the three.
+refuses `--detached` by name. We haven't implemented any of the three.
 
 ## Q2. Git doesn't take the lock
 
@@ -139,15 +160,17 @@ concurrent rebase is unprobed, not that it's safe or that it's fatal.
 
 We recommend accepting the limit with two operational rules. One checkout
 writes a partition at a time, and git operations in that checkout don't
-run beside mutations, which is how the prototype's 50 dispatches actually
-ran. Doctor should also name the limit in its notes, since it already
-names the neighbouring ones about git pushes and merge freezes. Real
+run beside mutations, which is how the prototype actually ran. Accepting
+the limit should be conditional on doctor naming it, because doctor's
+notes today cover git pushes and merge freezes and don't mention
+concurrent git operations at all. That sentence hasn't landed yet. Real
 coordination is harder than it sounds, because git won't honour our lock
 file: the options are wrapper verbs that own both sides, hooks, or
 detecting that `HEAD` or the index moved and refusing after the fact.
-None of those has evidence behind it yet, because no real work has hit
-the race. If you'd rather not transition on an unprobed race, the cheaper
-gate is a drill that stages a rebase beside a mutation and reports what
+Q5's sequencing follows this rule, so the rebase can't share the logging
+checkout. None of the coordination options has evidence behind it yet,
+because no real work has hit the race. If you'd rather not transition on an
+unprobed race, the cheaper gate is a drill that stages a rebase beside a mutation and reports what
 the fold does with the result.
 
 ## Q3. Entry budgets and the tree that stays
@@ -156,8 +179,17 @@ the fold does with the result.
 neighbours can go? One locked section spends a shared budget of a million
 entries and 2 GiB of hashed content across everything it walks, in
 declared order. The budget is what bounds the lock hold: a full recycle
-prices at about 100 seconds on pessimistic rates, against a 120-second
-lock wait, and a test fails if either budget grows without the wait.
+prices at about 100 seconds against a 120-second lock wait, and a test
+fails if either budget grows without the wait. The entry rate behind that
+price, 20 microseconds, is rounded up from a debug-build measurement at
+load 37 of 316 threads rather than taken on a hot machine, so a recycle
+at the bound on a busy host can outlast the wait while doing exactly what
+it should. Exit 69 names the holder and is safe to retry.
+
+The neighbours here are trees within one assignment, since `recycle` takes
+an assignment id. No other lane waits behind a stuck tree, and no other
+assignment's recycling is delayed by it. That makes the starvation a
+housekeeping problem for one dispatch's disk rather than a team-wide one.
 
 Content behaves well now. A refused tree's bytes are never charged, so
 repeated recycles progress until only trees no section can cover remain.
@@ -186,9 +218,10 @@ The alternatives, in rising cost:
    was refused last time could go last this time, so neighbours get their
    turn without a per-tree cap. The prototype hasn't tried it, and it adds
    state that itself needs merging and ageing rules.
-3. **A per-tree cap.** We'd refuse this one: two build trees that each fit
-   alone but exceed half the section would never recycle, and a test pins
-   that side.
+3. **A share cap on what one tree may spend.** We'd refuse this design,
+   though it isn't every design: two build trees that each fit alone but
+   exceed half the section would never recycle, and a test pins that side.
+   Remembering refusals, the second option, doesn't have that problem.
 
 Raising the budget is also available, but it buys headroom with lock hold
 time, and no real tree in the dogfood came close to a million entries. The
@@ -228,8 +261,8 @@ The code gives three routes, and only one of them is honest:
   12:50 PM ET, because uncrossed needs the journal itself to span the
   14-day window.
 - **Let the refusals age out (recommended).** The window trails 14 days,
-  so both refusals leave it on January 6, the second at 2:15 PM ET. A
-  reading after that shows 0 rejections, provided real claims still fall
+  so both refusals leave it on January 6, the second strictly after 2:15 PM ET,
+  since the window includes its edges. A reading after that shows 0 rejections, provided real claims still fall
   in the window and none is refused meanwhile. Q5's schedule already
   waits past that date, so this route costs nothing extra.
 
@@ -237,13 +270,38 @@ If you'd rather review sooner than Q5 allows, the alternative is accepting
 the crossing as explained, on the record. The threshold's own words allow
 that reading: crossing starts a decision rather than winning it.
 
-## Q5. The calendar schedule
+## Q5. The calendar, and who actually runs it
 
-**Your decision:** keep 14 days of real coverage and review on January 8,
-or shorten the window knowing which counters lose their meaning? Ready-to-claim
-is settled, since its window is the whole journal: not-crossed, p90 136
-seconds over 50 claimed dispatches. The other three report insufficient
-data, and they're right to.
+**Your decision:** keep 14 days with the execution terms below, or change
+the window knowing which counters lose their meaning? This question carries
+more than a date. It also settles what the ready-to-claim denominator means,
+how much real work the window must hold, who logs, what roster capacity
+reads, and where the rebase happens. Answering only the date wouldn't leave
+a schedule anybody can run.
+
+### The denominator, disclosed
+
+Ready-to-claim reads not-crossed at a p90 of 136 seconds over 50 claimed
+assignments, and 50 is exactly the floor. Nine of those 50 are the
+coordinator claiming its own work: the three still-open round parents, the
+deliberate door receipt, three version bumps, a serializer review, and a
+second drills lane. Excluding coordinator roles leaves 47, and excluding
+self-claims leaves 41 fresh-worker dispatches, so either stricter reading
+returns the counter to insufficient data. The plan's dogfood definition
+says each task gets a fresh disposable subagent, which makes the fresh-worker
+reading the one that matches the promise.
+
+The durations say less than they seem to, whatever denominator you pick.
+Six are zero seconds, 39 are at most 50 seconds, and the longest is 656,
+because assignments get created when a worker is already being spawned. A
+p90 of 136 seconds therefore shows that the journal doesn't slow claims
+down. It says nothing about ready work waiting in a queue, since this
+workflow never keeps one, and the capacity samples show the same shape:
+most were taken at dispatch instants, with ready times of 0 to 6 seconds.
+We recommend the exit report both numbers and judge the fresh-worker one,
+which needs nine more fresh claims in history before it can answer at all.
+
+### What the other counters need
 
 | Counter | Reading now | What not-crossed needs |
 |---|---|---|
@@ -252,60 +310,142 @@ data, and they're right to.
 | Coordinator attention | 20 minutes, 1 intervention, same coverage | 99% coverage of the trailing 14 days |
 
 Coverage today is one attestation for the first 15 hours, December 23 at
-12:50 PM ET to December 24 at 3:29 AM ET. 99% of 14 days leaves about
-3.4 hours uncovered, so the gap since then can't be papered over: a window
-containing it won't reach 99% until the gap mostly ages out. We also
+12:50 PM ET to December 24 at 3:29 AM ET. 99% of 14 days leaves about 3.4
+hours uncovered, so the gap since then can't be papered over. We also
 shouldn't vouch for December 24 after the fact unless the intervention log
 can be rebuilt from the journal and messages, because an attention log
 nobody kept doesn't prove nobody intervened.
 
-Capacity has a separate problem that needs your word on what "elsewhere"
-means. Every sample so far named this store's own partition, so none
-counts. The measure asks whether ready work sat beside idle workers in
-another partition, and a one-team prototype has no other partition of its
-own. A daily roster sample naming another team's idle lanes would be an
-honest observation, and it migrates nothing, but somebody has to say which
-roster is the source. Otherwise the counter should be amended for a single
-partition, or waived until a second partition exists.
+Every existing claim and dispatch ages out before January 8, which is why a
+volume floor belongs in the choice rather than in the reviewer's head.
+Without one, handoffs would need a single new dispatch for a denominator
+and stale-claims a single new attempt, while capacity would read quiet
+whenever nobody files work ahead of a worker.
 
-The schedule we'd run, if you keep 14 days:
+### The executable terms we'd recommend
 
-1. **December 25:** start prospective logging. One elsewhere capacity
-   sample a day at a fixed time, handoff and intervention entries as they
-   happen, and a daily coverage vouch for both counters.
-2. **December 25 onward:** a sample every day, including the review
-   morning, since the trailing window drops the oldest bucket as it
-   moves. Real dispatches as work offers them. A missed day pushes
-   capacity by a day, because an
-   unsampled bucket isn't a quiet one. The window also needs real claims
-   and dispatches inside it, so a quiet fortnight with no work proves
-   coverage and nothing else.
-3. **January 6:** the journal spans the window at 12:50 PM ET, and the
-   stale-claim refusals age out by 2:15 PM ET.
-4. **January 8:** read the counters and hold the exit review. Coverage
-   from December 25 reaches 99% of the trailing window late on January 7,
-   so January 8 is the first morning every counter can answer.
+- **Start instant.** Coverage begins December 25 at 9:00 AM ET. That date
+  is Christmas morning, and the packet should say so plainly. The arithmetic
+  is unforgiving: 99% coverage arrives 14 days after logging starts, minus
+  3.36 hours, so a January 8 review at 9 AM ET needs coverage to begin by
+  December 25 at 12:21 PM ET. Starting at 9 AM leaves a few hours of slack,
+  and any later approval slips the review hour for hour. Capacity buckets
+  are more forgiving, since they're 24-hour buckets ending at the reading
+  rather than calendar days. Coverage is the binding constraint.
+- **Volume floor.** At least 20 fresh-worker dispatches inside the trailing
+  window, and at least 50 fresh-worker claims in journal history, which the
+  20 would satisfy on their own. Work counts only when a coordinator would
+  have dispatched it anyway; if the holidays don't offer 20 real tasks, the
+  window extends rather than the bar dropping. Note what the floor can't do:
+  one refused claim among 20 attempts is 5%, so stale-claims will cross again
+  on any single refusal, and Q4's explained-crossing reading may be needed
+  anyway.
+- **Logger and fallback.** `mu-suite10` logs, since it's the store's declared
+  coordinator today, and coverage vouches need a declared lane. Before the
+  start, a re-init declares `wrkbox` as a standing lane
+  (`--standing-lane REGISTRY/wrkbox`), so a second lane can vouch if the
+  first is down over the holidays. A timer may prompt for the daily vouch,
+  but it shouldn't file one by itself, because the vouch asserts that entries
+  were kept and a timer wouldn't know.
+- **Roster source.** Capacity samples read `agentctl idle` joined with
+  `agentctl list` for the harness registry, counting worker lanes that aren't
+  coordinators or standing lanes, recorded as another partition with the
+  roster command named as the source. Samples run at fixed times, twice a
+  day, rather than at dispatch instants, which is what biased the current 14.
+  You should still decide whether that proxy means enough: idle disposable
+  lanes aren't really spare capacity, since a fresh worker can always be
+  spawned when the machine and slots allow it. The honest alternatives are
+  accepting the proxy, amending the counter to read admission instead, or
+  waiving it until a second partition exists.
+- **Sequencing.** Logging stays in this draft checkout, and the rebase happens
+  in a separate copy that writes no assignment records. Q2's rule says git
+  operations don't run beside mutations in the writing checkout, so rebasing
+  here would either break that rule or pause coverage. The journal commits
+  from the fortnight merge into the rebased copy at the end; new events are
+  mostly new files with unique names, though config changes like the standing
+  lane will need one deliberate merge.
 
-Two cautions belong with those dates. This fortnight runs through the
-holidays, so 14 calendar days may hold far less real dispatch than an
-ordinary fortnight; if you want ordinary load, the window should start in
-January instead. And the dates assume logging actually starts December 25.
-Each day it slips, the review slips with it, since nothing here can be
-backfilled honestly.
+The schedule, then, is coverage and twice-daily capacity samples from
+December 25 at 9 AM ET, handoff and intervention entries as they happen, and
+a daily coverage vouch. The journal spans the window on January 6 at 12:50 PM
+ET, the stale-claim refusals age out strictly after 2:15 PM ET that day, and
+the review reads the counters on January 8, provided the volume floor is met.
+This fortnight runs through the holidays, so 14 calendar days may hold far
+less real dispatch than an ordinary fortnight. If you want ordinary load, the
+window should start in January instead, and the floor is what will tell us
+whether the holidays were enough.
 
-Shortening the window is yours to choose, and the cost is specific rather
-than vague. Capacity's threshold is three qualifying days a week, two weeks
-running, so a one-week window can't express it at all. Handoffs and
-attention would report a median and an average over half the evidence, and
-the stale-claim crossing would still be in the window. We recommend keeping
-14 days and spending the wait on the rebase against main, which is real work
-the branch needs either way.
+Shortening the window remains yours to choose, and its cost is specific.
+Capacity's threshold is three qualifying days a week, two weeks running, so a
+one-week window can't express it at all. Handoffs and attention would report
+over half the evidence, and the stale-claim crossing would still be in the
+window.
+
+## Q6. What rollback promises
+
+**Your decision:** is prototype rollback enough for 1.0, or does a second
+team need a supported downgrade before it transitions? Deleting
+`assignments/` from a copy of the real store left every human file
+byte-identical and core working, so backing out doesn't damage the tracker.
+What it doesn't preserve is dispatch history in a form anything else reads,
+and an older `mb` isn't a downgrade path either: a new event kind like the
+amendment fences every mutation on the store by name, deliberately, because
+letting an old binary judge by a stale writable set would be worse.
+
+We recommend 1.0 promise the modest version and say so. Before any team backs
+out, its `assignments/` tree gets preserved whole beside the store, and the
+counter and doctor readings at that moment get recorded with it. Nobody is
+promised that an older binary will read the journal, and the exit review
+judges whether that's acceptable for a second team rather than discovering it
+afterwards.
+
+Landing raises a neighbouring question about the journal itself. This
+branch's store names its registry hundreds of times and carries a few local
+scratch references, so committing assignment churn to a public repository is
+a choice rather than a default. The packet you're reading carries none of
+that; the branch under it does.
+
+## Q7. Cold review of the code that landed after the review
+
+**Your decision:** does the exit review need a fresh cold review first? The
+exit review read agent-utils `68ce2dc1af` with minibeads `7799771`. Since
+then the branch gained the merge-driver fix, the claim-generation fence, the
+clock bounds on every recording verb, the amend verb, the cycle hold, doctor
+wording fixes, and closed-pipe handling. Those tasks went to workers, and
+their tests and mutation checks are real, but a worker's own tests aren't a
+cold review. The cycle hold matters most here, since this packet presents it
+as settled and it changes what readiness means across a merge.
+
+We recommend one fresh reviewer over the delta from `7799771` to the tip,
+with the cycle hold and amend verb as the centre of it, finishing before the
+exit review reads the counters. It can run during the logging fortnight
+without touching the store, which makes it nearly free in calendar terms.
+
+## What this costs
+
+These are rough lane estimates rather than commitments, and the fortnight is
+the long pole either way.
+
+| Work | Rough cost | When it can run |
+|---|---|---|
+| Q1 opt-in plus relaunch symmetry, Q2 doctor sentence | One lane, focused tests and core eval | During logging, outside the store |
+| Roster sample script for Q5 | Half a lane | Before December 25, or samples stay manual |
+| Logging itself | Minutes a day for the coordinator, plus dispatches | December 25 to January 8 |
+| Q7 cold delta review | One fresh reviewer | During logging |
+| Rebase: 586 files, three conflicts, unlanded minibeads | One lane, then a full gate | In a copy, during logging |
+| Supported downgrade, if you ask for one | Unscoped, and probably the largest item | Before any second team |
+
+The rebase deserves its own caution. Two conflicts are mechanical, one in
+`revive.rs` isn't, and nothing has been built on a merged tree yet, so the
+gate after it may well find work this estimate doesn't include.
 
 ## Distance from main
 
-This section is dated December 24 and names the tips it read. The branch
-and main have both moved since, and no replay was run to refresh it for
-this packet, since the rebase is the work that will settle it.
+This section is dated December 24 and names the tips it read. Local main
+hasn't moved since that audit; the branch has, to 22 commits ahead and 586
+files against `8938f95a01`, with the same nine overlapping names. No
+replay was run to refresh the conflict readings, since the rebase is the
+work that will settle them.
 
 Checked against main `e9a404769a` on 2026-12-24 and re-read the same day at
 branch tip `b898d746fd`, from refs only (`git rev-list --left-right --count`,
