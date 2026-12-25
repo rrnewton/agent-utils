@@ -26,6 +26,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fs2::FileExt;
 use serde_json::{json, Value};
 
 use crate::agent::AgentError;
@@ -96,9 +97,13 @@ impl PinState {
 /// Read `REGISTRY/tab-hygiene.pin`.
 #[must_use]
 pub fn read_pin(registry: &Path) -> PinState {
-    match fs::read(registry.join(PIN_FILE)) {
-        Ok(bytes) => PinState::Present(String::from_utf8_lossy(&bytes).trim().to_owned()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PinState::Absent,
+    // Unreadable is still an opt-out (#3437 review), so a pipe or
+    // a dangling link lands there instead of hanging a pass or
+    // reading as the absence that lets gardening run. Only true
+    // absence is `Absent`.
+    match crate::subagents::read_regular_file(&registry.join(PIN_FILE)) {
+        Ok(Some(bytes)) => PinState::Present(String::from_utf8_lossy(&bytes).trim().to_owned()),
+        Ok(None) => PinState::Absent,
         Err(error) => PinState::Unreadable(error.to_string()),
     }
 }
@@ -151,13 +156,18 @@ fn write_json_atomic(path: &Path, document: &Value) -> Result<()> {
     write_text_atomic(path, &text)
 }
 
+/// One configuration document, or `None` when nothing stands
+/// there. The config reader's terms (#3437 review): the duty and
+/// unit writers refuse a pipe or a dangling link by name instead
+/// of hanging or replacing it with a fresh document, while
+/// runner detection's own `.ok().flatten()` still degrades to no
+/// recorded units.
 fn read_json_opt(path: &Path) -> Result<Option<Value>> {
-    match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
+    match crate::restore::read_config_text(path)? {
+        Some(text) => serde_json::from_str(&text)
             .map(Some)
             .map_err(|error| fail(format!("invalid {}: {error}", path.display()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(fail(format!("cannot read {}: {error}", path.display()))),
+        None => Ok(None),
     }
 }
 
@@ -172,7 +182,11 @@ fn read_json_opt(path: &Path) -> Result<Option<Value>> {
 ///
 /// A config file cannot be read, written, or reloaded after the write.
 pub fn set_tab_hygiene_duty(registry: &Path, on: bool) -> Result<bool> {
-    if RestoreConfig::load_for_watch(registry)?.duties.tab_hygiene == on {
+    if RestoreConfig::load_for_watch_quiet(registry)?
+        .duties
+        .tab_hygiene
+        == on
+    {
         return Ok(false);
     }
     let watch_path = registry.join(crate::restore::WATCH_CONFIG_FILE);
@@ -208,7 +222,11 @@ pub fn set_tab_hygiene_duty(registry: &Path, on: bool) -> Result<bool> {
     write_json_atomic(&path, &doc)?;
     // The write must reload to the value just set; anything else is a
     // failed write, reported rather than claimed.
-    if RestoreConfig::load_for_watch(registry)?.duties.tab_hygiene != on {
+    if RestoreConfig::load_for_watch_quiet(registry)?
+        .duties
+        .tab_hygiene
+        != on
+    {
         return Err(fail(format!(
             "{} did not reload with tab_hygiene {on}",
             path.display()
@@ -250,7 +268,7 @@ pub fn record_restore_unit(registry: &Path, unit: &str) -> Result<bool> {
     }
     units.push(json!(unit));
     write_json_atomic(&path, &doc)?;
-    if !RestoreConfig::load(registry)?
+    if !RestoreConfig::load_quiet(registry)?
         .units
         .iter()
         .any(|entry| entry == unit)
@@ -294,7 +312,7 @@ pub fn remove_restore_units(registry: &Path, units: &[&str]) -> Result<bool> {
         return Ok(false);
     }
     write_json_atomic(&path, &doc)?;
-    let loaded = RestoreConfig::load(registry)?;
+    let loaded = RestoreConfig::load_quiet(registry)?;
     if units.iter().any(|unit| {
         loaded
             .early_units
@@ -520,35 +538,64 @@ pub struct RunnerFacts {
 }
 
 fn systemctl(host: &dyn Host, args: &[&str]) -> CommandOutcome {
-    let mut argv = vec![crate::restore::systemctl_program(), "--user".to_owned()];
-    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
-    host.run(&argv, None, Duration::from_secs(30))
+    systemctl_timed(host, args, Duration::from_secs(30))
 }
 
-fn is_active(host: &dyn Host, unit: &str) -> UnitProbe {
-    let outcome = systemctl(host, &["is-active", unit]);
-    match outcome.status {
-        Some(0) if outcome.stdout.trim() == "active" => UnitProbe::Active,
-        Some(_) => UnitProbe::Inactive,
-        None => UnitProbe::Unknown(if outcome.stderr.trim().is_empty() {
-            "systemctl could not run".to_owned()
-        } else {
+fn systemctl_timed(host: &dyn Host, args: &[&str], timeout: Duration) -> CommandOutcome {
+    let mut argv = vec![crate::restore::systemctl_program(), "--user".to_owned()];
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    host.run(&argv, None, timeout)
+}
+
+/// Judge an `is-active` answer by its token. A binary that exists
+/// while no user manager answers exits nonzero with nothing on
+/// stdout, and status could afford to call that inactive; an
+/// automatic install can't, because it would write units on every
+/// start and fail at daemon-reload each time. Unrecognised or
+/// empty output is therefore unproven, never a clean no-runner.
+fn classify_active(outcome: &CommandOutcome) -> UnitProbe {
+    match (outcome.status, outcome.stdout.trim()) {
+        (Some(_), "active" | "activating" | "reloading") => UnitProbe::Active,
+        (Some(_), "inactive" | "failed") => UnitProbe::Inactive,
+        _ => UnitProbe::Unknown(if !outcome.stderr.trim().is_empty() {
             outcome.stderr.trim().to_owned()
+        } else if !outcome.stdout.trim().is_empty() {
+            format!("the unit is {}", outcome.stdout.trim())
+        } else {
+            "systemctl could not run".to_owned()
         }),
     }
 }
 
-/// Whether one exact unit is systemd-enabled for boot (`is-enabled`
-/// answering an enabling state); `None` only when the probe cannot
-/// run at all. A unit with no unit file answers no enabling state
-/// and reads disabled: it cannot start at boot.
-fn is_enabled(host: &dyn Host, unit: &str) -> Option<bool> {
-    let outcome = systemctl(host, &["is-enabled", unit]);
+fn is_active(host: &dyn Host, unit: &str, timeout: Duration) -> UnitProbe {
+    classify_active(&systemctl_timed(host, &["is-active", unit], timeout))
+}
+
+/// Judge an `is-enabled` answer by its token, for the same reason
+/// as [`classify_active`]. A unit with no file answers `not-found`
+/// on newer systemd and names the missing file on stderr on older
+/// ones; either way it can't start at boot, while a missing user
+/// manager proves nothing.
+fn classify_enabled(outcome: &CommandOutcome) -> Option<bool> {
     outcome.status?;
-    Some(matches!(
-        outcome.stdout.trim(),
-        "enabled" | "enabled-runtime" | "linked" | "linked-runtime" | "alias"
-    ))
+    match outcome.stdout.trim() {
+        "enabled" | "enabled-runtime" | "linked" | "linked-runtime" | "alias" => Some(true),
+        "disabled" | "masked" | "masked-runtime" | "static" | "indirect" | "generated"
+        | "transient" | "bad" | "not-found" => Some(false),
+        "" if outcome.stderr.contains("unit file state")
+            && (outcome.stderr.contains("No such file")
+                || outcome.stderr.contains("does not exist")) =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Whether one exact unit is systemd-enabled for boot; `None` when
+/// the probe cannot prove it either way.
+fn is_enabled(host: &dyn Host, unit: &str, timeout: Duration) -> Option<bool> {
+    classify_enabled(&systemctl_timed(host, &["is-enabled", unit], timeout))
 }
 
 /// `systemctl show` properties of one exact unit; `None` when the
@@ -557,9 +604,10 @@ fn show_properties(
     host: &dyn Host,
     unit: &str,
     properties: &[&str],
+    timeout: Duration,
 ) -> Option<BTreeMap<String, String>> {
     let joined = properties.join(",");
-    let outcome = systemctl(host, &["show", unit, "-p", &joined]);
+    let outcome = systemctl_timed(host, &["show", unit, "-p", &joined], timeout);
     outcome.status?;
     let mut found = BTreeMap::new();
     for line in outcome.stdout.lines() {
@@ -618,17 +666,40 @@ fn health_facts(path: Option<&Path>) -> Option<HealthFacts> {
 /// the duty config, and the pin. No other unit is listed or read.
 #[must_use]
 pub fn detect_runner(registry: &Path, host: &dyn Host, health_path: Option<&Path>) -> RunnerFacts {
-    let keeper = is_active(host, KEEPER_UNIT);
+    detect_runner_inner(registry, host, health_path, Duration::from_secs(30), true)
+}
+
+/// [`detect_runner`] with a bound on each probe: the automatic hook
+/// sits on a start, so a hung user manager may delay it by seconds
+/// rather than by the full probe budget several times over.
+#[must_use]
+pub fn detect_runner_timed(
+    registry: &Path,
+    host: &dyn Host,
+    health_path: Option<&Path>,
+    timeout: Duration,
+) -> RunnerFacts {
+    detect_runner_inner(registry, host, health_path, timeout, false)
+}
+
+fn detect_runner_inner(
+    registry: &Path,
+    host: &dyn Host,
+    health_path: Option<&Path>,
+    timeout: Duration,
+    warn: bool,
+) -> RunnerFacts {
+    let keeper = is_active(host, KEEPER_UNIT, timeout);
     let timer_name = timer_unit(registry);
-    let timer = is_active(host, &timer_name);
-    let keeper_enabled = is_enabled(host, KEEPER_UNIT);
-    let timer_enabled = is_enabled(host, &timer_name);
+    let timer = is_active(host, &timer_name, timeout);
+    let keeper_enabled = is_enabled(host, KEEPER_UNIT, timeout);
+    let timer_enabled = is_enabled(host, &timer_name, timeout);
     // The keeper's ExecStart is read while it runs and while it is
     // enabled for boot: which registry it serves (and the state
     // directory its health lands in) decides boot presence too.
     let (keeper_serves, keeper_state_dir) =
         if keeper == UnitProbe::Active || keeper_enabled == Some(true) {
-            let exec = show_properties(host, KEEPER_UNIT, &["ExecStart"])
+            let exec = show_properties(host, KEEPER_UNIT, &["ExecStart"], timeout)
                 .and_then(|props| props.get("ExecStart").cloned());
             (
                 exec.as_deref()
@@ -649,6 +720,7 @@ pub fn detect_runner(registry: &Path, host: &dyn Host, health_path: Option<&Path
             host,
             &timer_service_unit(registry),
             &["Result", "ExecMainStatus", "ExecMainStartTimestamp"],
+            timeout,
         ) {
             Some(props) => {
                 let started = props
@@ -669,7 +741,12 @@ pub fn detect_runner(registry: &Path, host: &dyn Host, health_path: Option<&Path
     };
     let timer_state =
         crate::restore::read_report(&registry.join(crate::restore::TAB_HYGIENE_STATE_FILE));
-    let (duty_on, duty_known) = match RestoreConfig::load_for_watch(registry) {
+    let loaded = if warn {
+        RestoreConfig::load_for_watch(registry)
+    } else {
+        RestoreConfig::load_for_watch_quiet(registry)
+    };
+    let (duty_on, duty_known) = match loaded {
         Ok(config) => (config.duties.tab_hygiene, true),
         Err(_) => (false, false),
     };
@@ -1376,6 +1453,18 @@ const APPLY_FIX: &str = "let the keeper garden it, or run one pass now: agentctl
 const ENABLE_FIX: &str = "run agentctl tabs enable";
 const ENABLE_TIMER_FIX: &str = "run agentctl tabs enable --timer";
 
+// The openings and fixes of the `tab-hygiene` failures
+// `verify_row` can produce, shared with the manifest's closed
+// projection (#3437 review). The projection classifies on these
+// rather than trusting a failing row's text, so the producer and
+// the classifier name the same strings.
+pub(crate) const CONFIG_UNREADABLE_EVIDENCE: &str = "the watch configuration cannot be read";
+pub(crate) const TAB_INVARIANTS_BROKEN_EVIDENCE: &str = "tab invariants broken: ";
+pub(crate) const TAB_INVARIANTS_UNPROVEN_EVIDENCE: &str = "tab invariants cannot be proven: ";
+pub(crate) const CONFIG_UNREADABLE_FIX: &str =
+    "fix watch.json or restore.json in the registry, then rerun agentctl tabs check";
+pub(crate) const TAB_INVARIANTS_FIX: &str = "run agentctl tabs check and fix what it names";
+
 /// The fix for one dead viewer (#2791). A keeper pass heals only
 /// when nothing makes it report-only, so a pin or a duty that is off
 /// is named first; repair recreates a named viewer despite either,
@@ -1471,11 +1560,8 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
         // still stand (#2878 S3).
         unproven.push(CheckRow::new(
             "config-unreadable",
-            format!("the watch configuration cannot be read: {error}"),
-            Some(
-                "fix watch.json or restore.json in the registry, then rerun agentctl tabs check"
-                    .to_owned(),
-            ),
+            format!("{CONFIG_UNREADABLE_EVIDENCE}: {error}"),
+            Some(CONFIG_UNREADABLE_FIX.to_owned()),
         ));
         return finish(violations, held, unproven);
     }
@@ -1730,24 +1816,57 @@ pub fn verify_row(report: &CheckReport) -> Value {
             })
             .unwrap_or_default()
     };
+    // A watch configuration that wouldn't load names its file here,
+    // ahead of the row names (#3437 review). The names alone said
+    // only `config-unreadable`, while the file and the reason are
+    // what an operator has to act on; a runner violation beside it
+    // mustn't be the reason that name goes missing either, since no
+    // live tab was judged at all. That loader text can quote the
+    // file itself, so it belongs to this standalone row only: the
+    // manifest's closed projection replaces the whole line with a
+    // class.
+    let config_error = document["unproven"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["name"] == "config-unreadable"));
     // Held only when nothing is broken and nothing is unproven: a pin
     // holds the runner rows, never the live-tab facts, so a pinned
     // registry with a broken or unprovable tab still fails here exactly
     // as `tabs check` exits nonzero for it.
-    let (status, evidence, fix) = if !names("violations").is_empty() {
+    let (status, evidence, fix) = if let Some(row) = config_error {
+        // The other names ride behind the file, since a dead runner
+        // or an unchecked journal beside it is still a failure the
+        // standalone check names.
+        let mut others = names("violations");
+        others.extend(
+            names("unproven")
+                .into_iter()
+                .filter(|name| name != "config-unreadable"),
+        );
+        let mut evidence = row["evidence"]
+            .as_str()
+            .unwrap_or(CONFIG_UNREADABLE_EVIDENCE)
+            .to_owned();
+        if !others.is_empty() {
+            evidence.push_str(&format!("; also {}", others.join(", ")));
+        }
+        ("fail", evidence, row["fix"].as_str().map(str::to_owned))
+    } else if !names("violations").is_empty() {
         (
             "fail",
-            format!("tab invariants broken: {}", names("violations").join(", ")),
-            Some("run agentctl tabs check and fix what it names".to_owned()),
+            format!(
+                "{TAB_INVARIANTS_BROKEN_EVIDENCE}{}",
+                names("violations").join(", ")
+            ),
+            Some(TAB_INVARIANTS_FIX.to_owned()),
         )
     } else if !names("unproven").is_empty() {
         (
             "fail",
             format!(
-                "tab invariants cannot be proven: {}",
+                "{TAB_INVARIANTS_UNPROVEN_EVIDENCE}{}",
                 names("unproven").join(", ")
             ),
-            Some("run agentctl tabs check and fix what it names".to_owned()),
+            Some(TAB_INVARIANTS_FIX.to_owned()),
         )
     } else if !names("held").is_empty() {
         (
@@ -2099,7 +2218,7 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
     let mut resolved = config.clone();
     let designation = crate::restore::designation_problem(client, registry, &mut resolved);
     let config = &resolved;
-    let facts = detect_runner(registry, host, health_path);
+    let facts = detect_runner_timed(registry, host, health_path, Duration::from_secs(30));
     let verdict = runner_verdict(&facts, registry);
     let runner = runner_json(&facts, &verdict, registry);
     let base = |herdr_error: Option<String>| CheckFacts {
@@ -2222,7 +2341,7 @@ pub fn tabs_check_config_error(
     health_path: Option<&Path>,
     error: String,
 ) -> CheckReport {
-    let facts = detect_runner(registry, host, health_path);
+    let facts = detect_runner_timed(registry, host, health_path, Duration::from_secs(30));
     let verdict = runner_verdict(&facts, registry);
     check_report(&CheckFacts {
         own_workspace: None,
@@ -2272,6 +2391,15 @@ pub struct EnableOptions {
     pub verify_timeout: Duration,
     /// The watch health file to verify against.
     pub health_path: Option<PathBuf>,
+    /// The automatic hook rather than an operator's command: the
+    /// strict no-runner guards are rechecked on the fresh facts
+    /// taken after the census, so a runner that appears during it
+    /// keeps its state and gets no timer beside it.
+    pub automatic: bool,
+    /// Why the unit paths couldn't be resolved, when they couldn't:
+    /// only a clean no-runner state surfaces it, so a healthy
+    /// registry never warns about a shell without Herdr.
+    pub path_error: Option<String>,
 }
 
 fn state_command(registry: &Path) -> String {
@@ -2505,7 +2633,12 @@ fn tabs_enable_resolved<A: ManagedApi + ?Sized>(
             };
         }
     };
-    let facts = detect_runner(registry, host, options.health_path.as_deref());
+    let facts = detect_runner_timed(
+        registry,
+        host,
+        options.health_path.as_deref(),
+        Duration::from_secs(30),
+    );
     let verdict = runner_verdict(&facts, registry);
     // Every refusal names its next command (#2878 S2), as the help
     // promises: in the refused text and as its own field.
@@ -2535,6 +2668,14 @@ fn tabs_enable_resolved<A: ManagedApi + ?Sized>(
         );
     }
     finish_enable(registry, host, options, dry, facts, verdict)
+}
+
+fn install_error(timer: bool, error: &str) -> String {
+    if timer || !error.contains("different contents") {
+        format!("installing the units failed: {error}")
+    } else {
+        format!("installing the units failed: {error}. --force would replace every differing unit and drop hand-added lines such as a host pin; agentctl tabs enable --timer installs only the hygiene timer pair and switches the runner")
+    }
 }
 
 fn finish_enable(
@@ -2598,6 +2739,7 @@ fn finish_enable(
     // Idempotent rerun: the desired runner already gardens healthily.
     let already = verdict.state == "on" && verdict.problem.is_none() && verdict.via == runner_name;
     if already {
+        let _ = fs::remove_file(registry.join(DEFAULT_STATE_FILE));
         return CommandReport {
             document: json!({
                 "schema": ENABLE_SCHEMA,
@@ -2611,6 +2753,14 @@ fn finish_enable(
             }),
             exit_code: 0,
         };
+    }
+    if options.automatic && default_blocked(&facts) {
+        return refused(
+            "a runner state the automatic timer must leave alone appeared during the census"
+                .to_owned(),
+            "run agentctl tabs check, then agentctl tabs enable --timer when the dry run is safe"
+                .to_owned(),
+        );
     }
     // The dry-run safety gate: own workspace resolved, census
     // complete, and every proposed close passing the close-time
@@ -2673,7 +2823,7 @@ fn finish_enable(
                 document: json!({
                     "schema": ENABLE_SCHEMA,
                     "enabled": false,
-                    "error": format!("installing the units failed: {error}"),
+                    "error": install_error(options.timer, &error.to_string()),
                     "dry_run": dry.listing,
                     "unit": desired_unit,
                     "runner": runner_name,
@@ -2696,13 +2846,10 @@ fn finish_enable(
         }),
         exit_code: 1,
     };
-    if let Err(error) = set_tab_hygiene_duty(registry, true) {
-        return failed(format!("setting the tab_hygiene duty on failed: {error}"));
-    }
-    if let Err(error) = record_restore_unit(registry, &desired_unit) {
-        return failed(format!(
-            "recording {desired_unit} in restore.json units failed: {error}"
-        ));
+    if !options.automatic {
+        if let Err(error) = set_tab_hygiene_duty(registry, true) {
+            return failed(format!("setting the tab_hygiene duty on failed: {error}"));
+        }
     }
     // Re-check the pin immediately before starting: an opt-out
     // recorded while the units were installing wins over this run.
@@ -2710,6 +2857,26 @@ fn finish_enable(
         return failed(format!(
             "tab hygiene was pinned off during enable ({reason}); the units are installed but the runner was not started; next: delete {} deliberately, then rerun agentctl tabs enable",
             registry.join(PIN_FILE).display()
+        ));
+    }
+    if options.automatic {
+        match RestoreConfig::load_for_watch_quiet(registry) {
+            Ok(current) if current.duties.tab_hygiene => {}
+            Ok(_) => {
+                return failed(
+                    "the tab_hygiene duty was turned off during enable; the units are installed but the runner was not started".to_owned(),
+                );
+            }
+            Err(error) => {
+                return failed(format!(
+                    "the watch configuration cannot be read during enable: {error}"
+                ));
+            }
+        }
+    }
+    if let Err(error) = record_restore_unit(registry, &desired_unit) {
+        return failed(format!(
+            "recording {desired_unit} in restore.json units failed: {error}"
         ));
     }
     let started_at = host.now();
@@ -2729,7 +2896,10 @@ fn finish_enable(
         })
         .and_then(|()| {
             systemctl_ok(
-                &systemctl(host, &["start", &timer_service_unit(registry)]),
+                &systemctl(
+                    host,
+                    &["start", "--no-block", &timer_service_unit(registry)],
+                ),
                 "running the first timer pass",
             )
         })
@@ -2757,7 +2927,12 @@ fn finish_enable(
     let deadline = started_at + options.verify_timeout.as_secs_f64();
     let mut last_error: String;
     loop {
-        let current = detect_runner(registry, host, options.health_path.as_deref());
+        let current = detect_runner_timed(
+            registry,
+            host,
+            options.health_path.as_deref(),
+            Duration::from_secs(30),
+        );
         let verified = if options.timer {
             timer_verified(&current, started_at)
         } else {
@@ -2765,6 +2940,7 @@ fn finish_enable(
         };
         match verified {
             Ok(()) => {
+                let _ = fs::remove_file(registry.join(DEFAULT_STATE_FILE));
                 let current_verdict = runner_verdict(&current, registry);
                 return CommandReport {
                     document: json!({
@@ -2788,7 +2964,12 @@ fn finish_enable(
         }
         host.sleep(Duration::from_secs(1));
     }
-    let current = detect_runner(registry, host, options.health_path.as_deref());
+    let current = detect_runner_timed(
+        registry,
+        host,
+        options.health_path.as_deref(),
+        Duration::from_secs(30),
+    );
     let current_verdict = runner_verdict(&current, registry);
     CommandReport {
         document: json!({
@@ -2868,7 +3049,7 @@ pub fn tabs_disable(
             }
         }
     }
-    let after = detect_runner(registry, host, health_path);
+    let after = detect_runner_timed(registry, host, health_path, Duration::from_secs(30));
     let after_verdict = runner_verdict(&after, registry);
     CommandReport {
         document: json!({
@@ -2886,6 +3067,245 @@ pub fn tabs_disable(
         }),
         exit_code: if errors.is_empty() { 0 } else { 1 },
     }
+}
+
+/// What runner detection proved for the watcher's escalation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HygieneDead {
+    /// The violation `tabs check` would emit, as evidence and fix.
+    Problem(Value),
+    /// Healthy, pinned, or the duty off: nothing to tell, and a
+    /// remembered problem may be forgotten.
+    Healthy,
+    /// The runner can't be proven either way. A remembered problem
+    /// stands, because a flapping probe must not re-send it.
+    Unknown,
+}
+
+/// The `hygiene-daemon-dead` violation `tabs check` would emit for
+/// this registry, judged from runner detection alone: the watcher
+/// escalates it each pass without paying for a full census, and the
+/// both read the same verdict, with the duty and pin held out here.
+/// A pin holds the row, an off duty is an explicit act the watcher
+/// shouldn't argue with, and an unprovable runner stays unproven.
+#[must_use]
+pub fn hygiene_daemon_dead(
+    registry: &Path,
+    host: &dyn Host,
+    health_path: Option<&Path>,
+) -> HygieneDead {
+    let facts = detect_runner_timed(registry, host, health_path, Duration::from_secs(30));
+    if facts.pin.display_reason().is_some() || (facts.duty_known && !facts.duty_on) {
+        return HygieneDead::Healthy;
+    }
+    if !facts.duty_known {
+        return HygieneDead::Unknown;
+    }
+    let verdict = runner_verdict(&facts, registry);
+    let Some(problem) = verdict.problem.as_ref() else {
+        return if verdict.unknown_reason.is_some() || !facts.duty_known {
+            HygieneDead::Unknown
+        } else {
+            HygieneDead::Healthy
+        };
+    };
+    let runner = runner_json(&facts, &verdict, registry);
+    let both_active = runner["keeper"]["active"] == true && runner["timer"]["active"] == true;
+    let foreground_conflict = runner["foreground"]["live"] == true && verdict.via != "foreground";
+    let fix = if both_active {
+        both_active_fix(
+            runner["timer"]["unit"]
+                .as_str()
+                .unwrap_or("the tab-hygiene timer"),
+        )
+    } else if foreground_conflict {
+        foreground_both_fix(verdict.unit.as_deref().unwrap_or(KEEPER_UNIT))
+    } else if verdict.via == "foreground" {
+        FOREGROUND_FIX.to_owned()
+    } else if verdict.state == "on" && verdict.via == "timer" {
+        ENABLE_TIMER_FIX.to_owned()
+    } else {
+        ENABLE_FIX.to_owned()
+    };
+    HygieneDead::Problem(json!({
+        "evidence": format!("{problem}; {}", verdict.detail),
+        "fix": fix,
+    }))
+}
+
+fn default_degraded(detail: String) -> Value {
+    json!({
+        "state": "degraded",
+        "detail": detail,
+        "fix": "run agentctl tabs check, then agentctl tabs enable --timer when the dry run is safe",
+    })
+}
+
+/// Whether the automatic timer must leave this runner state alone:
+/// any keeper or foreground presence, an active timer, a boot
+/// listing it would have to rewrite, or a probe that proved
+/// nothing. Judged before the census and again on the fresh facts
+/// after it, since a census can run long enough for a runner to
+/// appear meanwhile.
+fn default_blocked(facts: &RunnerFacts) -> bool {
+    let foreground_live = facts
+        .foreground
+        .as_ref()
+        .is_some_and(|foreground| foreground.live(facts.boot_id.as_deref()));
+    !facts.duty_known
+        || !facts.duty_on
+        || facts.timer == UnitProbe::Active
+        || (facts.keeper == UnitProbe::Active && facts.keeper_serves != Some(false))
+        || foreground_live
+        || (facts.keeper_enabled == Some(true) && facts.keeper_serves != Some(false))
+        || facts.keeper_enabled.is_none()
+        || facts.timer_enabled.is_none()
+        || matches!(facts.keeper, UnitProbe::Unknown(_))
+        || matches!(facts.timer, UnitProbe::Unknown(_))
+        || facts.restore_units.iter().any(|unit| unit == KEEPER_UNIT)
+}
+
+/// How long a failed automatic enable stands before a start pays
+/// for another census. The warning still prints from the cache, so
+/// a degraded registry never reads as silent, but a fleet spawning
+/// all day doesn't census on every start either.
+const DEFAULT_RETRY_SECONDS: f64 = 3600.0;
+const DEFAULT_STATE_FILE: &str = "tab-hygiene-default.json";
+
+/// Turn the tab-only timer on when nobody gardens this registry and
+/// nobody opted out, for the CLI hook after a start, an adopt, or a
+/// coordinator designation. Gardening used to wait for an operator
+/// to run `tabs enable`, so a registry with the duty on, no pin and
+/// no runner simply drifted; ensuring on each of those commands
+/// covers a fresh registry at its first agent and an existing one
+/// at its next start, which is the migration.
+///
+/// The guards come first and they're deliberately strict. A pin or
+/// an off duty is an explicit act and stays respected, a healthy
+/// runner needs nothing, and anything [`default_blocked`] names
+/// degrades visibly instead of letting an automatic path disable a
+/// keeper or rewrite restore listings. Only a clean no-runner
+/// state reaches [`tabs_enable`] with the timer, under a
+/// nonblocking registry claim so parallel starts don't herd through
+/// simultaneous censuses, and the dry-run safety gate that guards
+/// proposed closes still stands. A failed attempt is remembered
+/// for an hour. `None` means there's nothing to say; a returned
+/// object names either the timer this call enabled or why
+/// gardening is still off, and the caller never fails its own
+/// command on it.
+#[must_use]
+pub fn ensure_default_timer<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    host: &dyn Host,
+    socket: Option<&Path>,
+    options: &EnableOptions,
+) -> Option<Value> {
+    if read_pin(registry).display_reason().is_some() {
+        return None;
+    }
+    // One ensure at a time per registry, without waiting: another
+    // start already holds the claim and will report its own outcome.
+    let lock_path = registry.join(".tab-hygiene-default.lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .ok()?;
+    if lock.try_lock_exclusive().is_err() {
+        return None;
+    }
+    let _claim = agent_queue::fsio::HeldLock::unregistered(lock);
+    if !config.duties.tab_hygiene {
+        return None;
+    }
+    if let Some(cached) = crate::restore::read_report(&registry.join(DEFAULT_STATE_FILE)) {
+        let now = host.now();
+        let fresh = cached["checked_at"]
+            .as_f64()
+            .is_some_and(|at| now - at < DEFAULT_RETRY_SECONDS && now >= at);
+        if fresh {
+            if let Some(detail) = cached["detail"].as_str() {
+                return Some(default_degraded(detail.to_owned()));
+            }
+        }
+    }
+    let facts = detect_runner_timed(
+        registry,
+        host,
+        options.health_path.as_deref(),
+        Duration::from_secs(5),
+    );
+    if facts.pin.display_reason().is_some() {
+        return None;
+    }
+    if !facts.duty_known {
+        return Some(default_degraded(
+            "tab gardening stays off because the tab_hygiene duty cannot be read from the watch configuration".to_owned(),
+        ));
+    }
+    if !facts.duty_on {
+        return None;
+    }
+    let verdict = runner_verdict(&facts, registry);
+    if verdict.state == "on" && verdict.problem.is_none() {
+        let _ = fs::remove_file(registry.join(DEFAULT_STATE_FILE));
+        return None;
+    }
+    if default_blocked(&facts) {
+        let reason = verdict
+            .problem
+            .clone()
+            .or_else(|| verdict.unknown_reason.clone())
+            .unwrap_or_else(|| verdict.detail.clone());
+        let detail = format!(
+            "tab gardening isn't running cleanly ({reason}), and the automatic timer left the existing runner state alone"
+        );
+        let _ = write_json_atomic(
+            &registry.join(DEFAULT_STATE_FILE),
+            &json!({"checked_at": host.now(), "detail": detail}),
+        );
+        return Some(default_degraded(detail));
+    }
+    let state_path = registry.join(DEFAULT_STATE_FILE);
+    if let Some(error) = &options.path_error {
+        let detail = format!(
+            "tab gardening stays off because the automatic timer couldn't be prepared: {error}"
+        );
+        let _ = write_json_atomic(
+            &state_path,
+            &json!({"checked_at": host.now(), "detail": detail}),
+        );
+        return Some(default_degraded(detail));
+    }
+    let mut options = options.clone();
+    options.timer = true;
+    options.force = false;
+    options.automatic = true;
+    let report = tabs_enable(client, registry, config, host, socket, &options);
+    if report.exit_code == 0 && report.document["enabled"] == true {
+        let _ = fs::remove_file(&state_path);
+        return Some(json!({
+            "state": "enabled",
+            "unit": report.document["unit"],
+            "detail": "the tab-only hygiene timer now gardens this registry; agentctl tabs disable --reason records an opt-out",
+        }));
+    }
+    let reason = ["refused", "error", "verification_failed"]
+        .into_iter()
+        .find_map(|key| report.document[key].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "the timer enable didn't verify".to_owned());
+    let detail =
+        format!("tab gardening stays off because the automatic timer couldn't start: {reason}");
+    let _ = write_json_atomic(
+        &state_path,
+        &json!({"checked_at": host.now(), "detail": detail}),
+    );
+    Some(default_degraded(detail))
 }
 
 #[cfg(test)]
@@ -2909,6 +3329,7 @@ mod tests {
         tab_infos: BTreeMap<String, crate::client::TabInfo>,
         missing_panes: BTreeSet<String>,
         panes_error: bool,
+        labels_error: bool,
         writes: Mutex<Vec<String>>,
     }
 
@@ -2923,6 +3344,7 @@ mod tests {
                 tab_infos: BTreeMap::new(),
                 missing_panes: BTreeSet::new(),
                 panes_error: false,
+                labels_error: false,
                 writes: Mutex::new(Vec::new()),
             }
         }
@@ -3090,6 +3512,9 @@ mod tests {
             Ok(self.missing_panes.contains(pane))
         }
         fn tab_labels(&self, workspace: &str) -> crate::error::Result<BTreeMap<String, String>> {
+            if self.labels_error {
+                return Err(crate::error::AdapterError::unavailable("listing gone"));
+            }
             Ok(if workspace == "w1" {
                 self.labels.clone()
             } else {
@@ -3134,6 +3559,7 @@ mod tests {
         timer_pass_done: std::cell::Cell<bool>,
         write_health_on_start: std::cell::Cell<bool>,
         fail_systemctl: std::cell::Cell<bool>,
+        no_manager: std::cell::Cell<bool>,
         fail_disable: std::cell::Cell<bool>,
         calls: std::cell::RefCell<Vec<Vec<String>>>,
     }
@@ -3153,6 +3579,7 @@ mod tests {
                 timer_pass_done: std::cell::Cell::new(false),
                 write_health_on_start: std::cell::Cell::new(true),
                 fail_systemctl: std::cell::Cell::new(false),
+                no_manager: std::cell::Cell::new(false),
                 fail_disable: std::cell::Cell::new(false),
                 calls: std::cell::RefCell::new(Vec::new()),
             }
@@ -3217,6 +3644,13 @@ mod tests {
         }
         fn run(&self, argv: &[String], _cwd: Option<&Path>, _timeout: Duration) -> CommandOutcome {
             self.calls.borrow_mut().push(argv.to_vec());
+            if self.no_manager.get() {
+                return CommandOutcome {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "Failed to connect to bus: No such file or directory".to_owned(),
+                };
+            }
             if self.fail_systemctl.get() {
                 return CommandOutcome {
                     status: None,
@@ -3230,7 +3664,12 @@ mod tests {
                 stderr: String::new(),
             };
             let verb = argv.get(2).map(String::as_str).unwrap_or_default();
-            let unit = argv.get(3).map(String::as_str).unwrap_or_default();
+            let unit = argv
+                .iter()
+                .skip(3)
+                .find(|arg| !arg.starts_with("--"))
+                .map(String::as_str)
+                .unwrap_or_default();
             match verb {
                 "is-active" => {
                     let active = (unit == KEEPER_UNIT && self.keeper_active.get())
@@ -3436,11 +3875,16 @@ mod tests {
 
     /// A fake Herdr socket answering `tab.list` with `order`.
     fn fake_socket(root: &Path, order: Vec<String>) -> PathBuf {
+        fake_socket_orders(root, vec![order])
+    }
+
+    fn fake_socket_orders(root: &Path, orders: Vec<Vec<String>>) -> PathBuf {
         use std::io::{BufRead, BufReader, Write as _};
         let path = root.join("herdr.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            for (served, stream) in listener.incoming().enumerate() {
+                let order = orders[served.min(orders.len() - 1)].clone();
                 let Ok(mut stream) = stream else { return };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -4381,6 +4825,8 @@ mod tests {
             force: false,
             verify_timeout: Duration::from_secs(5),
             health_path: Some(root.join("watch/health.json")),
+            automatic: false,
+            path_error: None,
         }
     }
 
@@ -4676,6 +5122,15 @@ mod tests {
         assert!(host.mutating_calls().is_empty());
         assert_eq!(dir_snapshot(&root), before);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_keeper_refusal_names_the_timer_route() {
+        let keeper = install_error(false, "these files exist with different contents");
+        assert!(keeper.contains("--timer"), "{keeper}");
+        assert!(keeper.contains("host pin"), "{keeper}");
+        assert!(!install_error(true, "x").contains("--timer installs"));
+        assert!(!install_error(false, "permission denied").contains("--timer"));
     }
 
     #[test]
@@ -5551,6 +6006,82 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_moves_from_fresh_inputs_and_names_unproven_order() {
+        let (root, registry, client) = clean_fixture("fresh-order");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        // Census sees canonical order; the fresh read is reversed, so
+        // only fresh inputs can produce this move.
+        let socket = fake_socket_orders(
+            &root,
+            vec![
+                vec!["w1:t1".into(), "w1:t2".into()],
+                vec!["w1:t2".into(), "w1:t1".into()],
+            ],
+        );
+        let listing = crate::restore::tabs_listing(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+        )
+        .unwrap();
+        assert!(
+            listing["would_do"].to_string().contains("MoveTab"),
+            "{listing}"
+        );
+        assert_eq!(listing["tab_order_unproven"], Value::Null);
+        // One unreadable record doesn't suppress the moves a pass
+        // would still take.
+        let broken = registry.join("agents/broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(broken.join("agent.json"), "{not json").unwrap();
+        fs::set_permissions(broken.join("agent.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        let listing = crate::restore::tabs_listing(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+        )
+        .unwrap();
+        assert_eq!(listing["census_complete"], false, "{listing}");
+        assert!(
+            listing["would_do"].to_string().contains("MoveTab"),
+            "{listing}"
+        );
+        let listing =
+            crate::restore::tabs_listing(&client, &registry, &config(&registry), &host, None)
+                .unwrap();
+        assert!(listing["tab_order_unproven"]
+            .as_str()
+            .unwrap()
+            .contains("no guarded"));
+        let mut broken = client;
+        broken.labels_error = true;
+        std::fs::create_dir_all(root.join("second")).unwrap();
+        let socket = fake_socket(&root.join("second"), vec!["w1:t2".into(), "w1:t1".into()]);
+        let listing = crate::restore::tabs_listing(
+            &broken,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+        )
+        .unwrap();
+        assert!(
+            !listing["would_do"].to_string().contains("MoveTab"),
+            "{listing}"
+        );
+        assert!(listing["tab_order_unproven"]
+            .as_str()
+            .unwrap()
+            .contains("tab listing unreadable"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn designation_problem_is_uniform_and_never_moves_the_check_exit() {
         // #2733: list, check, enable, and apply all follow the registry
         // designation and report a disagreement. A problem alone is no
@@ -6046,5 +6577,566 @@ mod tests {
         assert_eq!(exit, 1);
         assert_eq!(names(&violations), ["dead-viewer"]);
         assert_eq!(names(&held), ["stale-tail-protected"]);
+    }
+    #[test]
+    fn the_default_timer_gardens_a_fresh_registry_and_respects_every_opt_out() {
+        // Fresh, and equally an existing registry whose gardening
+        // never started: the timer pair alone, never the keeper or
+        // restore units, and a second ensure says nothing.
+        let (root, registry, client) = clean_fixture("default-timer");
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let outcome = ensure_default_timer(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            &enable_options(&root, true),
+        )
+        .expect("the timer should start");
+        assert_eq!(outcome["state"], "enabled", "{outcome}");
+        assert_eq!(outcome["unit"], timer_unit(&registry));
+        assert!(root.join("units").join(timer_unit(&registry)).exists());
+        assert!(!root.join("units/agent-watch.service").exists());
+        assert!(!root.join("units/agent-restore.service").exists());
+        assert!(
+            host.mutating_calls()
+                .iter()
+                .all(|argv| !argv.iter().any(|arg| arg == KEEPER_UNIT)),
+            "{:?}",
+            host.mutating_calls()
+        );
+        assert_eq!(
+            ensure_default_timer(
+                &client,
+                &registry,
+                &config(&registry),
+                &host,
+                Some(&socket),
+                &enable_options(&root, true)
+            ),
+            None
+        );
+        let _ = fs::remove_dir_all(root);
+
+        // A pin and an off duty are explicit acts: silence, and no
+        // mutating call at all.
+        for (tag, pin) in [("default-pin", true), ("default-duty-off", false)] {
+            let (root, registry, client) = clean_fixture(tag);
+            let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+            if pin {
+                write_pin(&registry, "manual layout").unwrap();
+            } else {
+                set_tab_hygiene_duty(&registry, false).unwrap();
+            }
+            let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+            assert_eq!(
+                ensure_default_timer(
+                    &client,
+                    &registry,
+                    &config(&registry),
+                    &host,
+                    Some(&socket),
+                    &enable_options(&root, true)
+                ),
+                None,
+                "{tag}"
+            );
+            assert!(host.mutating_calls().is_empty(), "{tag}");
+            let _ = fs::remove_dir_all(root);
+        }
+
+        // No systemd degrades visibly and starts nothing, and a
+        // keeper enabled for boot isn't disabled behind anyone's
+        // back.
+        let (root, registry, client) = clean_fixture("default-no-systemd");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.fail_systemctl.set(true);
+        let outcome = ensure_default_timer(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            &enable_options(&root, true),
+        )
+        .expect("degradation should be visible");
+        assert_eq!(outcome["state"], "degraded", "{outcome}");
+        assert!(host.mutating_calls().is_empty());
+        let _ = fs::remove_dir_all(root);
+        let (root, registry, client) = clean_fixture("default-keeper-boot");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_enabled.set(true);
+        let outcome = ensure_default_timer(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            &enable_options(&root, true),
+        )
+        .expect("degradation should be visible");
+        assert_eq!(outcome["state"], "degraded", "{outcome}");
+        assert!(
+            host.mutating_calls().is_empty(),
+            "{:?}",
+            host.calls.borrow()
+        );
+        let _ = fs::remove_dir_all(root);
+
+        // A binary without a user manager isn't a clean no-runner.
+        let (root, registry, client) = clean_fixture("default-no-manager");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.no_manager.set(true);
+        let outcome = ensure_default_timer(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            &enable_options(&root, true),
+        )
+        .expect("degradation should be visible");
+        assert_eq!(outcome["state"], "degraded", "{outcome}");
+        assert!(host.mutating_calls().is_empty());
+        assert!(!root.join("units").exists());
+        let _ = fs::remove_dir_all(root);
+        assert!(matches!(
+            classify_active(&CommandOutcome {
+                status: Some(3),
+                stdout: "inactive\n".to_owned(),
+                stderr: String::new()
+            }),
+            UnitProbe::Inactive
+        ));
+        assert_eq!(
+            classify_enabled(&CommandOutcome {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "Failed to get unit file state: No such file or directory".to_owned()
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            classify_enabled(&CommandOutcome {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "Failed to connect to bus: No such file or directory".to_owned()
+            }),
+            None
+        );
+
+        // A remembered failure warns without another census.
+        let (root, registry, client) = clean_fixture("default-cached");
+        fs::write(
+            registry.join(DEFAULT_STATE_FILE),
+            json!({"checked_at": NOW - 10.0, "detail": "tab gardening stays off: cached"})
+                .to_string(),
+        )
+        .unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let outcome = ensure_default_timer(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            &enable_options(&root, true),
+        )
+        .expect("the cached warning should stand");
+        assert!(outcome["detail"].as_str().unwrap().contains("cached"));
+        assert!(host.mutating_calls().is_empty());
+        let _ = fs::remove_dir_all(root);
+
+        // An off duty outranks a fresh cached warning, with no probes.
+        let (root, registry, client) = clean_fixture("default-cached-duty-off");
+        fs::write(
+            registry.join(DEFAULT_STATE_FILE),
+            json!({"checked_at": NOW - 10.0, "detail": "cached"}).to_string(),
+        )
+        .unwrap();
+        set_tab_hygiene_duty(&registry, false).unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        assert_eq!(
+            ensure_default_timer(
+                &client,
+                &registry,
+                &config(&registry),
+                &host,
+                None,
+                &enable_options(&root, true)
+            ),
+            None
+        );
+        assert!(host.calls.borrow().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_path_error_only_surfaces_for_a_clean_no_runner_registry() {
+        // The hook carries a unit-path failure into the ensure
+        // instead of returning it, so the pin, duty, cache and
+        // detection all judge first. Only a clean no-runner state
+        // may name the path; a healthy or blocked registry in a
+        // shell without Herdr says nothing about that shell.
+        const PATH_ERROR: &str = "sentinel-path-error: herdr is not on PATH";
+        let options = |root: &Path| {
+            let mut options = enable_options(root, true);
+            options.path_error = Some(PATH_ERROR.to_owned());
+            options
+        };
+
+        // Healthy: silence, the stale cache cleared, nothing started.
+        let (root, registry, client) = clean_fixture("default-path-healthy");
+        fs::write(
+            registry.join(DEFAULT_STATE_FILE),
+            json!({"checked_at": NOW - 7200.0, "detail": "stale"}).to_string(),
+        )
+        .unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_healthy();
+        assert_eq!(
+            ensure_default_timer(
+                &client,
+                &registry,
+                &config(&registry),
+                &host,
+                None,
+                &options(&root)
+            ),
+            None
+        );
+        assert!(!registry.join(DEFAULT_STATE_FILE).exists());
+        assert!(host.mutating_calls().is_empty());
+        let _ = fs::remove_dir_all(root);
+
+        // Blocked (a keeper enabled for boot, which the automatic
+        // timer must leave alone): the blocked reason, never the path.
+        let (root, registry, client) = clean_fixture("default-path-blocked");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_enabled.set(true);
+        let outcome = ensure_default_timer(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            &options(&root),
+        )
+        .expect("degradation should be visible");
+        let detail = outcome["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("no keeper or timer is active")
+                && detail.contains("left the existing runner state alone"),
+            "{outcome}"
+        );
+        assert!(!detail.contains("sentinel-path-error"), "{outcome}");
+        assert!(host.mutating_calls().is_empty());
+        assert!(!root.join("units").exists());
+        let _ = fs::remove_dir_all(root);
+
+        // A fresh cache wins outright: its detail, and no probes.
+        let (root, registry, client) = clean_fixture("default-path-cached");
+        fs::write(
+            registry.join(DEFAULT_STATE_FILE),
+            json!({"checked_at": NOW - 10.0, "detail": "tab gardening stays off: sentinel-cached"})
+                .to_string(),
+        )
+        .unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let outcome = ensure_default_timer(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            &options(&root),
+        )
+        .expect("the cached warning should stand");
+        assert_eq!(
+            outcome["detail"], "tab gardening stays off: sentinel-cached",
+            "{outcome}"
+        );
+        assert!(host.calls.borrow().is_empty(), "{:?}", host.calls.borrow());
+        let _ = fs::remove_dir_all(root);
+
+        // Clean: the path failure surfaces, installs nothing, and
+        // lands in the same cache, so a second ensure repeats it
+        // without another probe.
+        let (root, registry, client) = clean_fixture("default-path-clean");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let outcome = ensure_default_timer(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            &options(&root),
+        )
+        .expect("degradation should be visible");
+        assert_eq!(outcome["state"], "degraded", "{outcome}");
+        let detail = outcome["detail"].as_str().unwrap().to_owned();
+        assert!(
+            detail.contains("couldn't be prepared") && detail.contains(PATH_ERROR),
+            "{outcome}"
+        );
+        assert!(host.mutating_calls().is_empty());
+        assert!(!root.join("units").exists());
+        let probes = host.calls.borrow().clone();
+        assert!(!probes.is_empty(), "the clean state was never detected");
+        let again = ensure_default_timer(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            &options(&root),
+        )
+        .expect("the cached warning should stand");
+        assert_eq!(again["detail"], detail.as_str(), "{again}");
+        assert_eq!(
+            *host.calls.borrow(),
+            probes,
+            "the cached path failure was probed again"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_duty_turned_off_during_the_census_stops_the_boot_listing_too() {
+        // The census facts say the duty is on; the file the install
+        // finishes beside says off (or can't be read at all). The
+        // automatic recheck sits after the install and before
+        // `record_restore_unit`, so the opt-out prevents the boot
+        // listing as well as the start: boot restore starts every
+        // listed unit without gating it on this duty.
+        for (tag, unreadable, needle) in [
+            (
+                "default-duty-flip",
+                false,
+                "the tab_hygiene duty was turned off during enable",
+            ),
+            (
+                "default-duty-unreadable",
+                true,
+                "the watch configuration cannot be read during enable",
+            ),
+        ] {
+            let (root, registry, _client) = clean_fixture(tag);
+            let watch = registry.join("watch.json");
+            if unreadable {
+                fs::write(&watch, "{not json").unwrap();
+            } else {
+                set_tab_hygiene_duty(&registry, false).unwrap();
+            }
+            let duty_file = fs::read(&watch).unwrap();
+            let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+            let dry = DryRunFacts {
+                listing: json!({"own_workspace": "w1"}),
+                own_workspace: Some("w1".to_owned()),
+                own_reason: None,
+                incomplete: Vec::new(),
+                proposed: Vec::new(),
+                pane_facts: Vec::new(),
+                agents: Vec::new(),
+                evidence: crate::tabs::Evidence::complete("w1"),
+                panes: Vec::new(),
+                order_tabs: Vec::new(),
+                order_from_socket: true,
+                ranked: Vec::new(),
+                unreadable_panes: Vec::new(),
+            };
+            // Clean census facts with the duty on: nothing blocked,
+            // so the install really runs and only the recheck can
+            // stop what follows it.
+            let mut runner_facts = facts();
+            runner_facts.keeper_enabled = Some(false);
+            runner_facts.timer_enabled = Some(false);
+            assert!(runner_facts.duty_on && runner_facts.duty_known);
+            assert!(!default_blocked(&runner_facts));
+            let verdict = runner_verdict(&runner_facts, &registry);
+            let mut options = enable_options(&root, true);
+            options.automatic = true;
+            let report = finish_enable(&registry, &host, &options, dry, runner_facts, verdict);
+            assert_eq!(report.exit_code, 1, "{tag}: {}", report.document);
+            assert_eq!(report.document["enabled"], false, "{tag}");
+            assert!(
+                report.document["error"].as_str().unwrap().contains(needle),
+                "{tag}: {}",
+                report.document
+            );
+            // The install happened, which is what makes this a
+            // recheck test rather than an early refusal.
+            assert!(
+                root.join("units").join(timer_unit(&registry)).exists(),
+                "{tag}: {}",
+                report.document
+            );
+            assert!(
+                host.mutating_calls().is_empty(),
+                "{tag}: {:?}",
+                host.calls.borrow()
+            );
+            assert_eq!(fs::read(&watch).unwrap(), duty_file, "{tag}: duty moved");
+            if !unreadable {
+                assert!(
+                    !RestoreConfig::load_for_watch_quiet(&registry)
+                        .unwrap()
+                        .duties
+                        .tab_hygiene,
+                    "{tag}"
+                );
+            }
+            let restore = RestoreConfig::load_quiet(&registry).unwrap();
+            assert!(
+                !restore
+                    .early_units
+                    .iter()
+                    .chain(&restore.units)
+                    .any(|unit| unit == &timer_unit(&registry)),
+                "{tag}: restore.json lists the timer: {restore:?}"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn a_deactivating_unit_names_itself() {
+        // `deactivating` is unrecognised, so it stays unknown and no
+        // automatic timer installs beside a keeper that's shutting
+        // down; the evidence names the token instead of claiming
+        // systemctl couldn't run. Stderr still wins when it explains
+        // the failure, and silence keeps the plain fallback.
+        let probe = classify_active(&CommandOutcome {
+            status: Some(3),
+            stdout: "deactivating\n".to_owned(),
+            stderr: String::new(),
+        });
+        assert_eq!(
+            probe,
+            UnitProbe::Unknown("the unit is deactivating".to_owned())
+        );
+        let mut runner_facts = facts();
+        runner_facts.keeper = probe;
+        let verdict = runner_verdict(&runner_facts, Path::new("/registry/.agentctl"));
+        assert_eq!(verdict.state, "unknown");
+        assert!(
+            verdict
+                .unknown_reason
+                .as_deref()
+                .unwrap()
+                .contains("the keeper unit cannot be probed: the unit is deactivating"),
+            "{verdict:?}"
+        );
+        assert_eq!(
+            classify_active(&CommandOutcome {
+                status: Some(1),
+                stdout: "deactivating\n".to_owned(),
+                stderr: "Failed to connect to bus\n".to_owned(),
+            }),
+            UnitProbe::Unknown("Failed to connect to bus".to_owned())
+        );
+        assert_eq!(
+            classify_active(&CommandOutcome {
+                status: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            UnitProbe::Unknown("systemctl could not run".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_piped_restore_config_refuses_tab_unit_writes() {
+        // #3437 review: the unit writers read the configuration
+        // on the loader's terms, so a pipe or a dangling link
+        // refuses instead of hanging or becoming a fresh document
+        // that drops the rest of the configuration. Runner
+        // detection keeps its own degradation: no recorded units.
+        use std::os::unix::fs::FileTypeExt;
+
+        let (root, registry) = scratch("piped-config");
+        let path = registry.join("restore.json");
+        fs::remove_file(&path).unwrap();
+        crate::restore::pipe_at(&path);
+        // One budget per operation that meets the pipe (#3437
+        // review), with the fixture and the fake built outside all
+        // three, so a hot machine can't spend one operation's
+        // budget on another's setup.
+        let health = root.join("watch/health.json");
+        let host = FakeHost::new(&registry, &health);
+        let recorded_registry = registry.clone();
+        let recorded = crate::restore::without_hanging(
+            "record tab unit",
+            std::slice::from_ref(&path),
+            move || {
+                record_restore_unit(&recorded_registry, KEEPER_UNIT)
+                    .unwrap_err()
+                    .to_string()
+            },
+        );
+        let removed_registry = registry.clone();
+        let removed = crate::restore::without_hanging(
+            "remove tab unit",
+            std::slice::from_ref(&path),
+            move || {
+                remove_restore_units(&removed_registry, &[KEEPER_UNIT])
+                    .unwrap_err()
+                    .to_string()
+            },
+        );
+        let detect_registry = registry.clone();
+        let facts = crate::restore::without_hanging(
+            "detect tab runner",
+            std::slice::from_ref(&path),
+            move || detect_runner(&detect_registry, &host, Some(&health)).restore_units,
+        );
+        assert!(recorded.contains("not a regular file"), "{recorded}");
+        assert!(removed.contains("not a regular file"), "{removed}");
+        assert!(
+            facts.is_empty(),
+            "runner detection invented units: {facts:?}"
+        );
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(registry.join("gone"), &path).unwrap();
+        assert!(record_restore_unit(&registry, KEEPER_UNIT).is_err());
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_piped_or_dangling_tab_pin_is_still_an_opt_out() {
+        // #3437 review: unreadable was always an opt-out; what
+        // changed is that a pipe reaches it instead of hanging a
+        // pass, and a dangling link stops reading as the absence
+        // that lets gardening run.
+        let (root, registry) = scratch("piped-pin");
+        let path = registry.join(PIN_FILE);
+        crate::restore::pipe_at(&path);
+        let read_registry = registry.clone();
+        let state = crate::restore::without_hanging(
+            "tab pin read",
+            std::slice::from_ref(&path),
+            move || read_pin(&read_registry),
+        );
+        assert!(matches!(state, PinState::Unreadable(_)), "{state:?}");
+        assert!(state.display_reason().is_some());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(registry.join("gone"), &path).unwrap();
+        let state = read_pin(&registry);
+        assert!(matches!(state, PinState::Unreadable(_)), "{state:?}");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read_pin(&registry), PinState::Absent);
+        fs::write(&path, "  owner said no\n").unwrap();
+        assert_eq!(
+            read_pin(&registry),
+            PinState::Present("owner said no".to_owned())
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }

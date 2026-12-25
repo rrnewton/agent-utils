@@ -1,5 +1,7 @@
-//! The pin inside `save`: a journal or a departure that owns a
-//! lane's exact bytes refuses every writer that doesn't own it,
+//! The pin inside `save`: a journal that reserves a lane's name
+//! (only a revive journal pins exact bytes by digest) or a
+//! departure that owns its record refuses every writer that
+//! doesn't own it,
 //! automatic passes skip the lane and say so, and no creation
 //! takes a name a journal reserved.
 
@@ -236,8 +238,8 @@ fn guarded_save_refuses_every_pin_kind_and_the_owner_form_writes() {
 #[test]
 fn session_follow_skips_a_departing_lane_by_name() {
     // The watcher's writer: the pane rotated its session, and the
-    // follow would rebind the queue and rewrite the exact bytes the
-    // departure pinned. It skips instead, with the reason the
+    // follow would rebind the queue and rewrite the record the
+    // departure owns. It skips instead, with the reason the
     // watcher puts in its session_follow rows.
     let fixture = Fixture::new();
     fixture.adopt();
@@ -542,8 +544,8 @@ fn adopt_refuses_beside_a_malformed_departure_marker() {
 fn resume_refuses_under_every_pin_but_a_handoff() {
     // Resume's exception is one phase wide. The switch test drives
     // the handoff it allows; here an exiting restart and a
-    // departure each keep the guarded refusal, because both still
-    // finish from the record's exact bytes.
+    // departure each keep the guarded refusal: the restart still
+    // builds or exits from the record, and the stop owns it.
     for kind in ["exiting", "departure"] {
         let fixture = Fixture::new();
         fixture.start(None);
@@ -596,6 +598,43 @@ fn named_commands_refuse_under_a_restart_journal() {
     let error = manager.restart_cloud("worker").unwrap_err().to_string();
     assert!(error.contains("restart journal"), "{error}");
     assert_eq!(bytes(&fixture, "worker"), before);
+}
+
+#[test]
+fn stale_retirement_names_the_conditional_retirement_remedy() {
+    // #3437 loser retirement, cold delta. Stale-registration
+    // retirement never asks the loser judgement, and failing
+    // closed beside a restart journal is right; naming only the
+    // rerun wasn't, since a superseded copy has no operation a
+    // rerun can finish. Tree writers and org carry the same
+    // sentence, and their own tests pin it there.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let manager = fixture.manager();
+    planned_replace(&fixture, &manager, "worker");
+    let before = bytes(&fixture, "worker");
+    let record = manager.read_record("worker").unwrap();
+    let options = RetireStaleOptions {
+        expected_token: record.token,
+        expected_record_sha256: format!("{:x}", Sha256::digest(&before)),
+        expected_revive_sha256: None,
+        replacement_pane: None,
+        replacement_session: None,
+        dry_run: false,
+    };
+    let error = manager
+        .retire_stale_registration("worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("pending restart journal")
+            && error.contains("superseded switch or replace copy")
+            && error.contains("a Rust revive, restart, or switch rerun of its own lane retires it")
+            && error.contains("nothing was retired"),
+        "{error}"
+    );
+    assert_eq!(bytes(&fixture, "worker"), before);
+    assert!(!registry(&fixture).join("archive").exists());
 }
 
 #[test]
@@ -740,4 +779,142 @@ fn goal_and_anchor_refuse_under_a_restart_journal_before_any_side_effect() {
     assert_eq!(manager.pending_prompts("worker").unwrap().len(), 1);
     assert!(fixture.client.runs.lock().unwrap().is_empty());
     assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_ordinary_pause_doesnt_retire_a_proved_loser() {
+    // The fence call widened owner routes, not `save` (#3437 loser
+    // retirement). The dry revive first proves this copy really is
+    // a loser — filename and starting token both in the lineage
+    // but not current, no marker session, no queue custody beside
+    // it, no replace target — so the pause below can't pass by
+    // planting a journal no route would have retired anyway.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                resume: Some("worker-conversation".to_owned()),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let manager = fixture.manager();
+    let mut record = manager.load("worker").unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(record.pane_id.clone().unwrap());
+    fixture.client.started.store(false, Ordering::Relaxed);
+    record
+        .extra
+        .insert("former_tokens".to_owned(), json!(["former-generation"]));
+    manager.save(&record).unwrap();
+    restart_journal(
+        &fixture,
+        "former-generation",
+        json!({
+            "schema": "agentctl-restart/v1", "name": "worker",
+            "token": "former-generation", "session": "former-session",
+            "phase": "exited",
+            "discarded_queued_input": [], "stopped_background_items": [],
+            "harness_switch": {"from": "codex", "from_session": "codex-session",
+                "harness": "codex", "profile": "codex-fast", "session": "former-session"},
+            "replace": Value::Null,
+            "orphan_custody_unrestored": ["journal-1"],
+        }),
+    );
+    let journal = registry(&fixture).join(".restarts/former-generation.json");
+    let plan = manager
+        .revive("worker", true, None, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(plan["action"], "revive", "{plan}");
+    assert!(
+        plan["retired_switch_journals"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0]["dry_run"] == true),
+        "the fixture isn't a proved loser, so the pause proves nothing: {plan}"
+    );
+
+    let before = bytes(&fixture, "worker");
+    let journal_bytes = fs::read(&journal).unwrap();
+    let error = manager.pause("worker", true).unwrap_err().to_string();
+    assert!(
+        error.contains("record write refused")
+            && error.contains("pending restart journal")
+            && error.contains("a Rust revive, restart, or switch rerun of its own lane retires it"),
+        "{error}"
+    );
+    assert_eq!(bytes(&fixture, "worker"), before);
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert!(
+        !registry(&fixture).join(".restarts/custody").exists(),
+        "an ordinary pause adopted or quarantined the loser"
+    );
+    assert!(!manager.read_record("worker").unwrap().paused);
+}
+
+#[test]
+fn custody_directory_is_exactly_the_restart_readers_only_exemption() {
+    // `.restarts/custody/` is a collection of its own beside the
+    // journals (#3437 loser retirement), so the strict reader
+    // doesn't recurse into it: queue custody, carries and the
+    // retired copies under `custody/retired/` may hold shapes no
+    // journal reader could judge, and none of them pins a lane.
+    // Only the real directory earns that. A file or a symlink at
+    // the name isn't the collection, wherever the link points, so
+    // each fails closed as an invalid journal.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let manager = fixture.manager();
+    exiting(&fixture, &manager, "worker");
+    let custody = registry(&fixture).join(".restarts/custody");
+    agent::create_private_directory(&custody, "test queue custody", false, false).unwrap();
+    fs::write(custody.join("malformed.json"), "{no").unwrap();
+    fs::write(custody.join("stray"), "not a journal\n").unwrap();
+    agent::create_private_directory(&custody.join("retired"), "test retired", false, false)
+        .unwrap();
+    fs::write(custody.join("retired/former-generation.json"), "{no").unwrap();
+    let journals = manager.restart_journals().unwrap();
+    assert_eq!(journals.len(), 1, "custody lent the reader a journal");
+    assert!(journals[0].names.contains("worker"));
+    assert_eq!(journals[0].phase, "exiting");
+    assert_eq!(journals[0].operation, "interrupted restart");
+
+    fs::remove_dir_all(&custody).unwrap();
+    fs::write(&custody, "{no").unwrap();
+    let error = manager
+        .restart_journals()
+        .err()
+        .expect("the reader accepted it")
+        .to_string();
+    assert!(
+        error.contains("invalid restart journal") && error.contains("custody"),
+        "a file at the custody name read as the directory: {error}"
+    );
+
+    fs::remove_file(&custody).unwrap();
+    let elsewhere = fixture.root.join("custody-elsewhere");
+    agent::create_private_directory(&elsewhere, "test custody target", false, false).unwrap();
+    fs::write(elsewhere.join("malformed.json"), "{no").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &custody).unwrap();
+    let error = manager
+        .restart_journals()
+        .err()
+        .expect("the reader accepted it")
+        .to_string();
+    assert!(
+        error.contains("invalid restart journal") && error.contains("custody"),
+        "a symlink at the custody name read as the directory: {error}"
+    );
 }

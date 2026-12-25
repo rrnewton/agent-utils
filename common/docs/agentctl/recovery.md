@@ -123,6 +123,14 @@ agentctl --registry "$R" adv recovery team act --incident "$I" --request-id r3 d
   receipt without running again, and the same id with different fields is refused. Use a new id
   for each new action (`--dry-run` counts as a different field).
 - A `stale incident` refusal means the epoch moved on: kick again and use the new incident.
+  Repeating a request that already finished still returns its recorded receipt, even after the
+  incident moved or under `--enqueue-only`, while work that was only queued or running closes
+  with the epoch — queued work refuses as stale, and work that was running closes `unknown`,
+  since nobody can prove its effect didn't fire. A user-manager restart in the same boot closes
+  stale work the same way a reboot does, although the incident is boot-scoped. A driver
+  configuration that won't load doesn't stop the ledger either: `--enqueue-only` still enqueues
+  and a finished repeat still answers, while a waiting call reports its kick failed with the
+  request pending.
 - `revive` needs a recorded native session. A `record_gaps` session entry lists candidate sessions
   for information only. Recovery never picks one. If you know which is right, run
   `agentctl stop NAME`, then `agentctl start NAME --profile P --resume ID`.

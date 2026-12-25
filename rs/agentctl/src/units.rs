@@ -1060,11 +1060,10 @@ pub fn install_daily_turnover(options: &InstallOptions, daily: &DailyTurnover) -
     })?;
     let entry = daily_turnover_entry(options, daily)?;
     let path = options.registry.join(crate::restore::CONFIG_FILE);
-    let original = match fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(fail(format!("cannot read {}: {error}", path.display()))),
-    };
+    // The config reader's terms (#3437 review): a pipe refuses
+    // by name, and a dangling link can't become a fresh
+    // document that drops everything the link stood for.
+    let original = crate::restore::read_config_bytes(&path)?;
     let mut document = match &original {
         Some(bytes) => {
             let text = String::from_utf8(bytes.clone())
@@ -1131,11 +1130,7 @@ pub fn install_daily_turnover(options: &InstallOptions, daily: &DailyTurnover) -
         classified
     } else {
         if changed {
-            let standing = match fs::read(&path) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(fail(format!("cannot read {}: {error}", path.display()))),
-            };
+            let standing = crate::restore::read_config_bytes(&path)?;
             if standing != original {
                 return Err(fail(format!(
                     "{} changed while the daily turnover was being installed; \
@@ -3034,6 +3029,42 @@ mod tests {
         assert!(error.contains("could not be read"), "{error}");
         assert!(!error.contains("rerun with --force"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), before);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn daily_turnover_refuses_a_piped_or_dangling_restore_config() {
+        // #3437 review: both readings take the config reader's
+        // terms. A pipe can't hang the install, and a dangling
+        // link can't become a fresh document that drops
+        // everything the link stood for.
+        use std::os::unix::fs::FileTypeExt;
+
+        let (dest, chosen, daily, _commit) = daily_world("daily-piped-config");
+        let path = chosen.registry.join("restore.json");
+        crate::restore::pipe_at(&path);
+        let read_options = chosen.clone();
+        let read_daily = daily.clone();
+        let error = crate::restore::without_hanging(
+            "install_daily_turnover",
+            std::slice::from_ref(&path),
+            move || {
+                install_daily_turnover(&read_options, &read_daily)
+                    .unwrap_err()
+                    .to_string()
+            },
+        );
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+        assert!(!chosen.dest.exists(), "a refused install wrote units");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(chosen.registry.join("gone"), &path).unwrap();
+        assert!(install_daily_turnover(&chosen, &daily).is_err());
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!chosen.dest.exists());
         let _ = fs::remove_dir_all(&dest);
     }
 }

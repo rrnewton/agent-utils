@@ -3824,14 +3824,87 @@ def _refuse_queue_lanes(root: str) -> None:
 
 
 def _validate_existing_queue(root: str) -> None:
-    """Validate every existing queue directory without creating or tightening it."""
+    """Validate every existing queue directory without creating or tightening it.
 
-    if not os.path.lexists(root):
+    The lanes count beside the four phases, as the Rust queue's
+    ``validate_existing_queue`` has them: a file standing where
+    ``inbox.v2/``, ``cancel/`` or ``cancelled/`` belongs is damage
+    in this queue, not another queue's business. Only a proved
+    absence is absent, too. ``lexists`` answers false for a lane a
+    sealed root won't let this process look at, which is exactly
+    the damage a caller asking "what's pending" must not read as
+    an empty queue.
+    """
+
+    def stands(path: str, purpose: str) -> bool:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise AgentDeliveryError(
+                f"cannot inspect {purpose} {display_path(path)}: "
+                f"{_os_error_text(exc)}") from exc
+        return True
+
+    if not stands(root, "queue directory"):
         return
     _validate_private_directory(root, "queue directory")
-    for path in _dirs(root):
-        if os.path.lexists(path):
+    lanes = tuple(os.path.join(root, name)
+                  for name in ("inbox.v2", "cancel", "cancelled"))
+    for path in (*_dirs(root), *lanes):
+        if stands(path, "queue state directory"):
             _validate_private_directory(path, "queue state directory")
+
+
+def _pending_identifiers(root: str) -> list[str]:
+    """What's waiting in ``inbox/`` and ``inbox.v2/``, sorted and deduplicated.
+
+    The Rust queue's ``pending_identifiers``, whole: a genuinely
+    absent queue answers empty, and every other queue is validated
+    entire before either inbox lists anything. That order matters
+    more than it looks. A lane replaced by a file, or sealed at
+    mode 0, used to glob as no prompts at all, so a paused revive
+    reported a clean empty drain over damage once its journal had
+    already gone -- and the journal's the only other record there
+    was. Non-UTF-8 names aren't message names in either edition.
+    """
+
+    try:
+        os.lstat(root)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise AgentDeliveryError(
+            f"cannot inspect queue directory {display_path(root)}: "
+            f"{_os_error_text(exc)}") from exc
+    _validate_existing_queue(root)
+    identifiers: set[str] = set()
+    for lane in ("inbox", "inbox.v2"):
+        path = os.path.join(root, lane)
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise AgentDeliveryError(
+                f"cannot inspect queue state directory {display_path(path)}: "
+                f"{_os_error_text(exc)}") from exc
+        try:
+            names = os.listdir(path)
+        except OSError as exc:
+            raise AgentDeliveryError(
+                f"cannot list durable queue directory {display_path(path)}: "
+                f"{_os_error_text(exc)}") from exc
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            try:
+                name.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
+            identifiers.add(name[:-5])
+    return sorted(identifiers)
 
 
 def _check_artifact_size(path: str, max_artifact_bytes: int | None) -> None:

@@ -1,4 +1,5 @@
 //! Operator-authorised retirement of stale control metadata, never a runtime stop.
+use super::control::CONDITIONAL_RETIREMENT_REMEDY;
 use super::*;
 
 /// Exact-generation assertions for archiving a stale interactive registration.
@@ -117,7 +118,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "stale registration retirement refused: {agent_name:?} carries a pending \
                  restart journal (an interrupted restart, harness switch, or replace); \
                  rerun that restart, switch, or replace with the same flags first; \
-                 nothing was retired"
+                 {CONDITIONAL_RETIREMENT_REMEDY}; nothing was retired"
             )));
         }
         coordination::read_departures(&self.registry).require_clean()?;
@@ -252,6 +253,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 unix_seconds(),
                 None,
                 judged.transaction.is_some().then_some(agent_name),
+                &[],
             )?,
         )?;
         let mut outcome = StopRouteOutcome::default();

@@ -448,6 +448,6475 @@ fn restore_starts_early_units_before_revives_and_late_units_after() {
     );
 }
 
+/// Where one generation's unrestored-custody carry stands.
+fn carry_at(registry: &Path, token: &str) -> PathBuf {
+    registry
+        .join(".restarts/custody")
+        .join(format!("{token}.unrestored.json"))
+}
+
+/// The generation `name` answers to now holds no carry (#3437
+/// review). The old token's path proves nothing, since the finish
+/// deletes that copy when it moves the set.
+fn published_carry_gone(fixture: &Fixture, name: &str, result: &Value) -> String {
+    let published = fixture.manager().load(name).unwrap();
+    assert!(
+        !carry_at(&fixture.root.join("registry"), &published.token).exists(),
+        "the finished operation left the carry it named under the published token: {result}"
+    );
+    published.token
+}
+
+/// Two dead lanes, the first holding a carry beside a `ready`
+/// revive journal a killed attempt left, so a batch finishes that
+/// journal without staging anything and only the second lane's fresh
+/// launch reaches `operation-created`. That's what lets a checkpoint
+/// there prove the first lane's carry still stands, with no timing;
+/// the stashed token is what catches an ordering change that would
+/// otherwise let the checkpoint run before the first lane's turn.
+/// The old record still answers to
+/// its name at `ready`, which restore needs: an archived lane isn't
+/// in its name list at all.
+fn pending_and_dead_lanes() -> (Fixture, AgentRecord, AgentRecord) {
+    let fixture = Fixture::new();
+    let alpha = dead_named(&fixture, "alpha");
+    let beta = dead_named(&fixture, "beta");
+    super::unrestored_carry(
+        &fixture.root.join("registry"),
+        "alpha",
+        &alpha.token,
+        &["old-1"],
+    );
+    super::super::revive::fail_once("ready");
+    assert!(fixture
+        .manager()
+        .revive("alpha", false, None, Duration::from_secs(30))
+        .is_err());
+    assert!(fixture
+        .root
+        .join(format!("registry/.revives/{}.json", alpha.token))
+        .is_file());
+    // Not `load`, here or where the journal still stands at a
+    // leg's end: the ordinary load refuses a readable pending
+    // journal by design, and the journal beside this record is
+    // the fixture's whole point.
+    assert_eq!(
+        fixture.manager().read_record("alpha").unwrap().token,
+        alpha.token
+    );
+    (fixture, alpha, beta)
+}
+
+/// A checkpoint's stashed reading: the lane's token, and its carry
+/// there when one stood.
+type CarryAtLaunch = Arc<Mutex<Option<(String, Option<Value>)>>>;
+
+/// What `name` answers to at the next fresh launch, and what its
+/// carry holds there, stashed rather than asserted there, since a
+/// panic inside a checkpoint would read as a crash. The published
+/// token isn't known beforehand, so the action discovers it from
+/// the record — and it keeps the token beside the carry (#3437
+/// review), because the ids alone can't tell a finished lane whose
+/// carry still stands from a lane the batch hasn't reached yet, so
+/// a future ordering change could make these checks pass vacuously.
+fn carry_at_next_launch(registry: &Path, name: &str) -> CarryAtLaunch {
+    let seen = Arc::new(Mutex::new(None));
+    let stash = seen.clone();
+    let registry = registry.to_owned();
+    let name = name.to_owned();
+    super::super::revive::act_once("operation-created", move || {
+        let record: Value = serde_json::from_slice(
+            &fs::read(registry.join(format!("agents/{name}/agent.json"))).unwrap(),
+        )
+        .unwrap();
+        let token = record["token"].as_str().unwrap().to_owned();
+        let carry = fs::read(carry_at(&registry, &token))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        *stash.lock().unwrap() = Some((token, carry));
+    });
+    seen
+}
+
+/// The checkpoint saw the lane already published under a new token,
+/// with `old-1` still standing in that generation's carry. The
+/// token is the half that proves the batch had finished the lane:
+/// without it, a checkpoint that ran before the lane's turn would
+/// find the same ids under the old token and prove nothing.
+fn assert_carry_stood_at_checkpoint(seen: &CarryAtLaunch, old_token: &str, context: &Value) {
+    let (token, carry) = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| panic!("no fresh launch reached the checkpoint: {context}"));
+    assert_ne!(
+        token, old_token,
+        "the checkpoint ran before the lane was finished, so it proves nothing: {context}"
+    );
+    assert_eq!(
+        carry
+            .as_ref()
+            .map(|doc| doc["orphan_custody_unrestored"].clone()),
+        Some(json!(["old-1"])),
+        "the finished lane's carry had already gone while a later lane was still \
+         launching: {context}"
+    );
+    assert_eq!(
+        carry.as_ref().map(|doc| doc["token"].clone()),
+        Some(json!(token)),
+        "the carry didn't stand under the published token: {context}"
+    );
+}
+
+#[test]
+fn a_restore_row_names_the_custody_its_revive_couldnt_put_back() {
+    // #3437 replace-custody, the restore half. The launch-spec tests
+    // settle real custody into this carry; what a restore owes is
+    // getting the set from its revive into the row, because counts
+    // alone call a queue clean when a later decision had settled part
+    // of it. The dry-run row names it from the plan and consumes
+    // nothing, a damaged carry refuses the lane by name in both
+    // modes, and the finished row takes it from the result beside
+    // the counts it already carried.
+    let fixture = Fixture::new();
+    let old = dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let dry = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            dry_run: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    let row = agent_row(&dry, "lane");
+    assert_eq!(row["action"], "revive", "{dry}");
+    assert_eq!(row["orphan_custody_unrestored"], json!(["old-1"]), "{dry}");
+    assert!(
+        row["warnings"].to_string().contains("except old-1"),
+        "{dry}"
+    );
+    assert!(carry.is_file(), "a dry run consumed the carry");
+
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "lane");
+    assert_eq!(row["action"], "revived", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    let warnings = row["warnings"].to_string();
+    assert!(warnings.contains("except old-1"), "{report}");
+    assert!(
+        warnings.contains("a later decision had set aside"),
+        "{report}"
+    );
+    assert!(row.get("queued_pending").is_some(), "{report}");
+    assert_eq!(report["complete"], true, "{report}");
+    assert!(!carry.exists(), "the finished restore left the carry");
+    assert_ne!(published_carry_gone(&fixture, "lane", &report), old.token);
+
+    // A damaged carry is a refused lane with the carry named, and
+    // restore launches nothing past it in either mode.
+    let fixture = Fixture::new();
+    let old = dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    fs::write(&carry, "{ not json\n").unwrap();
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    for dry_run in [true, false] {
+        let report = restore(
+            &fixture.client,
+            &registry,
+            &host,
+            &restore_config,
+            &RestoreOptions {
+                dry_run,
+                force: true,
+                ..options(None)
+            },
+        )
+        .unwrap();
+        let row = agent_row(&report, "lane");
+        assert_eq!(row["action"], "refused", "dry_run={dry_run}: {report}");
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap()
+                .contains("unrestored replace queue custody carry"),
+            "dry_run={dry_run}: {report}"
+        );
+        // The refusal holds the status token its reading was bound
+        // to, so its damage carries that generation's marker and
+        // no consumable subset (#3437 review).
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(crate::subagents::token_marker(&old.token)),
+            "dry_run={dry_run}: {report}"
+        );
+        assert!(row.get("orphan_custody_consumable").is_none(), "{report}");
+        assert_eq!(
+            fixture.manager().load("lane").unwrap().token,
+            old.token,
+            "dry_run={dry_run}: restore minted a generation past it"
+        );
+        assert!(carry.is_file(), "dry_run={dry_run}");
+    }
+}
+
+#[test]
+fn a_batch_consumes_its_custody_only_once_the_whole_report_exists() {
+    // The window this change set out to close (#3437 review). Alpha
+    // finishes cleanly and beta then takes a whole revive and drain,
+    // and alpha's own revive used to consume its carry on the spot,
+    // so a kill during beta lost alpha's report outright: the carry
+    // was gone and nobody had seen the row.
+    let (fixture, alpha, _beta) = pending_and_dead_lanes();
+    let seen = carry_at_next_launch(&fixture.root.join("registry"), "alpha");
+    let report = fixture
+        .manager()
+        .revive_all(false, Duration::from_secs(30))
+        .unwrap();
+    assert_carry_stood_at_checkpoint(&seen, &alpha.token, &report);
+    assert_eq!(report["revived"], 2, "{report}");
+    let row = report["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "alpha")
+        .unwrap();
+    assert_eq!(row["orphan_custody_unrestored"], json!(["old-1"]), "{row}");
+    assert_ne!(
+        published_carry_gone(&fixture, "alpha", &report),
+        alpha.token
+    );
+
+    // Restore can do better than just before it returns, and does:
+    // the final report is on disk first, so a failed write can't
+    // lose a set and a kill after it costs a double report at worst.
+    let (fixture, alpha, _beta) = pending_and_dead_lanes();
+    let registry = fixture.root.join("registry");
+    let seen = carry_at_next_launch(&registry, "alpha");
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_carry_stood_at_checkpoint(&seen, &alpha.token, &report);
+    assert_eq!(agent_row(&report, "alpha")["action"], "revived", "{report}");
+    assert_eq!(agent_row(&report, "beta")["action"], "revived", "{report}");
+    assert_eq!(
+        agent_row(&report, "alpha")["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    let recorded =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    assert_eq!(
+        agent_row(&recorded, "alpha")["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "the durable report didn't name the set it consumed: {recorded}"
+    );
+    assert_ne!(
+        published_carry_gone(&fixture, "alpha", &report),
+        alpha.token
+    );
+
+    // The coordinator comes back first and waits longest of all, so
+    // its collection is the one a missing extend would lose.
+    let (fixture, alpha, _beta) = pending_and_dead_lanes();
+    let registry = fixture.root.join("registry");
+    let seen = carry_at_next_launch(&registry, "alpha");
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, Some("alpha"));
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_carry_stood_at_checkpoint(&seen, &alpha.token, &report);
+    assert_eq!(report["coordinator"]["action"], "revived", "{report}");
+    assert_eq!(
+        report["coordinator"]["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    assert_eq!(agent_row(&report, "beta")["action"], "revived", "{report}");
+    assert_ne!(
+        published_carry_gone(&fixture, "alpha", &report),
+        alpha.token
+    );
+}
+
+/// Put `name` under `lead` by the creation edge production writes
+/// when the lead's harness starts it. An assigned edge alone
+/// creates no authority in the role-effective tree, so a team
+/// restart reading one finds no descendants at all; the ancestry
+/// edge in both fields is exactly the proof it does count.
+fn manage_team_lane(registry: &Path, lead: &AgentRecord, name: &str) {
+    let path = registry.join(format!("agents/{name}/agent.json"));
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let edge = json!({
+        "agent": lead.name,
+        "registry": fs::canonicalize(registry).unwrap().display().to_string(),
+        "token": lead.token, "proof": "harness-ancestry",
+    });
+    doc["created_by"] = edge.clone();
+    doc["managed_by"] = edge;
+    doc.as_object_mut().unwrap().remove("unowned");
+    agent::atomic_json(&path, &doc).unwrap();
+}
+
+#[test]
+fn a_team_restart_consumes_at_the_end_and_names_its_failed_rows() {
+    // The third batch (#3437 review), which consumed inside each
+    // lane's restart and dropped a failed lane's ids into prose.
+    // Alpha resumes its own revive journal, beta launches fresh and
+    // proves alpha's carry still stands, and gamma has no pane to
+    // restart in. Delta is finished and epsilon won't load through
+    // this backend, so no restart runs for either of them.
+    let fixture = Fixture::new();
+    let lead = dead_named(&fixture, "lead");
+    let alpha = dead_named(&fixture, "alpha");
+    let _beta = dead_named(&fixture, "beta");
+    let gamma = dead_named(&fixture, "gamma");
+    let delta = dead_named(&fixture, "delta");
+    let epsilon = dead_named(&fixture, "epsilon");
+    let registry = fixture.root.join("registry");
+    for name in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+        manage_team_lane(&registry, &lead, name);
+    }
+    super::unrestored_carry(&registry, "alpha", &alpha.token, &["old-1"]);
+    super::unrestored_carry(&registry, "gamma", &gamma.token, &["old-7"]);
+    super::unrestored_carry(&registry, "delta", &delta.token, &["old-8"]);
+    super::unrestored_carry(&registry, "epsilon", &epsilon.token, &["old-9"]);
+    let mut record = fixture.manager().load("gamma").unwrap();
+    record.pane_id = None;
+    fixture.manager().save(&record).unwrap();
+    let mut record = fixture.manager().load("delta").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&record).unwrap();
+    // Readable, so the control tree still names it, but this
+    // backend's load refuses it: the unloadable shape whose carry
+    // a best-effort reading can still find.
+    let path = registry.join("agents/epsilon/agent.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["backend"] = json!("tmux");
+    agent::atomic_json(&path, &doc).unwrap();
+    super::super::revive::fail_once("ready");
+    assert!(fixture
+        .manager()
+        .revive("alpha", false, None, Duration::from_secs(30))
+        .is_err());
+    // The restart journal at `exited` is what proves this restart
+    // owns the revive journal its relaunch left.
+    agent::atomic_json(
+        &registry.join(format!(".restarts/{}.json", alpha.token)),
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "alpha",
+            "old_token": alpha.token, "phase": "exited",
+            "session": "alpha-conversation",
+            "discarded_queued_input": [], "stopped_background_items": [],
+        }),
+    )
+    .unwrap();
+
+    let seen = carry_at_next_launch(&registry, "alpha");
+    let report = fixture
+        .manager()
+        .restart_team(
+            "lead",
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    assert_carry_stood_at_checkpoint(&seen, &alpha.token, &report);
+    let row = |name: &str| {
+        report["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("no team row for {name}: {report}"))
+            .clone()
+    };
+    assert_eq!(row("alpha")["action"], "restarted", "{report}");
+    assert_eq!(
+        row("alpha")["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    assert_eq!(row("beta")["action"], "restarted", "{report}");
+    assert_eq!(row("gamma")["action"], "failed", "{report}");
+    assert_eq!(
+        row("gamma")["orphan_custody_unrestored"],
+        json!(["old-7"]),
+        "a failed team row kept its ids in prose alone: {report}"
+    );
+    assert!(
+        row("gamma")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("except old-7"),
+        "{report}"
+    );
+    // The rows no restart ever reached name their standing sets
+    // too (#3437 review), and neither carry goes anywhere.
+    assert_eq!(row("delta")["action"], "skipped", "{report}");
+    assert_eq!(
+        row("delta")["orphan_custody_unrestored"],
+        json!(["old-8"]),
+        "a finished lane's row named nothing: {report}"
+    );
+    assert_eq!(row("epsilon")["action"], "failed", "{report}");
+    assert_eq!(
+        row("epsilon")["orphan_custody_unrestored"],
+        json!(["old-9"]),
+        "an unloadable lane's row named nothing: {report}"
+    );
+    assert!(
+        row("epsilon")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("except old-9"),
+        "{report}"
+    );
+    assert_eq!(
+        report["refused_lanes"],
+        json!(["epsilon", "gamma"]),
+        "{report}"
+    );
+    assert!(carry_at(&registry, &delta.token).is_file());
+    assert!(carry_at(&registry, &epsilon.token).is_file());
+    assert_ne!(
+        published_carry_gone(&fixture, "alpha", &report),
+        alpha.token
+    );
+    assert!(
+        carry_at(&registry, &gamma.token).is_file(),
+        "a failed lane's carry was consumed"
+    );
+}
+
+/// One row of a team restart's report, by lane name.
+fn team_restart_row(report: &Value, name: &str) -> Value {
+    report["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap_or_else(|| panic!("no team row for {name}: {report}"))
+        .clone()
+}
+
+/// The journal path is gone and the quarantine file the judged
+/// bytes' digest names holds those bytes whole (#3437 loser
+/// retirement). The digest in the file name is half of this, since
+/// [`quarantine_at`] builds the path from the bytes themselves.
+fn assert_quarantined_whole(registry: &Path, token: &str, journal: &Path, bytes: &[u8]) {
+    assert!(!journal.exists(), "the loser still pins its lane");
+    assert_eq!(
+        fs::read(quarantine_at(registry, token, bytes))
+            .unwrap_or_else(|error| panic!("no quarantine for {token}: {error}"))
+            .as_slice(),
+        bytes,
+        "the quarantined journal isn't the judged file byte for byte"
+    );
+}
+
+#[test]
+fn a_team_restart_carries_real_retirements_on_its_restarted_and_failed_rows() {
+    // The team row had never carried a retirement (#3437 loser
+    // retirement, second cold review blocker 5). `restart_team`
+    // rebuilds each row from the name, action, pane and session, so
+    // the retirement reaches a caller only because the loop composes
+    // the custody by hand and `name_custody_in_result` writes the
+    // field; an empty vector in every earlier test couldn't tell
+    // that hand-built copy from a dropped one. Alpha restarts with a
+    // carry beside its loser, beta restarts with an empty loser and
+    // nothing else, and gamma has no pane to restart in, which
+    // refuses after the early cluster and the locked judgement have
+    // already retired its loser. Delta is finished, so no restart
+    // runs for it at all.
+    let fixture = Fixture::new();
+    let lead = dead_named(&fixture, "lead");
+    let alpha = dead_named(&fixture, "alpha");
+    let beta = dead_named(&fixture, "beta");
+    let gamma = dead_named(&fixture, "gamma");
+    let delta = dead_named(&fixture, "delta");
+    let registry = fixture.root.join("registry");
+    // Each lane holds its own former token, and every record edit
+    // comes before any journal stands: the lineage call overwrites
+    // `former_tokens` through the guarded `save`, so a journal
+    // planted first would make the fixture refuse itself.
+    let formers = [
+        ("alpha", "alpha-former-generation"),
+        ("beta", "beta-former-generation"),
+        ("gamma", "gamma-former-generation"),
+        ("delta", "delta-former-generation"),
+    ];
+    for (name, former) in formers {
+        former_token_named_in_lineage(&fixture, name, former);
+        manage_team_lane(&registry, &lead, name);
+    }
+    let mut record = fixture.manager().load("gamma").unwrap();
+    record.pane_id = None;
+    fixture.manager().save(&record).unwrap();
+    let mut record = fixture.manager().load("delta").unwrap();
+    record.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&record).unwrap();
+    let alpha_carry = super::unrestored_carry(&registry, "alpha", &alpha.token, &["old-1"]);
+    let gamma_carry = super::unrestored_carry(&registry, "gamma", &gamma.token, &["old-7"]);
+    let delta_carry = super::unrestored_carry(&registry, "delta", &delta.token, &["old-8"]);
+    let alpha_journal = write_switch_journal(
+        &registry,
+        "alpha",
+        "alpha-former-generation",
+        "alpha-former-session",
+        &["journal-1"],
+    );
+    let alpha_bytes = fs::read(&alpha_journal).unwrap();
+    let beta_journal = write_switch_journal(
+        &registry,
+        "beta",
+        "beta-former-generation",
+        "beta-former-session",
+        &[],
+    );
+    let beta_bytes = fs::read(&beta_journal).unwrap();
+    let gamma_journal = write_switch_journal(
+        &registry,
+        "gamma",
+        "gamma-former-generation",
+        "gamma-former-session",
+        &["journal-7"],
+    );
+    let gamma_bytes = fs::read(&gamma_journal).unwrap();
+    let delta_journal = write_switch_journal(
+        &registry,
+        "delta",
+        "delta-former-generation",
+        "delta-former-session",
+        &["journal-8"],
+    );
+    let delta_bytes = fs::read(&delta_journal).unwrap();
+
+    let report = fixture
+        .manager()
+        .restart_team(
+            "lead",
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    assert_eq!(report["agents"].as_array().unwrap().len(), 4, "{report}");
+    assert_eq!(report["restarted"], 2, "{report}");
+    assert_eq!(report["refused_lanes"], json!(["gamma"]), "{report}");
+    for (_, former) in formers {
+        assert!(
+            !report.to_string().contains(former),
+            "the team report quoted the raw former token {former}: {report}"
+        );
+    }
+    // The restarted lane's row holds the whole retirement, digest
+    // and masked quarantine included, beside the union of the
+    // carry's prompt and the one only the journal held. Retirement
+    // writes the loser's ids to the carry rather than merging them
+    // into the cell, so the ids field is where a route that never
+    // re-read the carry would lose journal-1.
+    let row = team_restart_row(&report, "alpha");
+    assert_eq!(row["action"], "restarted", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "the restarted team row dropped the loser's prompt: {report}"
+    );
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "alpha-former-generation",
+            &alpha_bytes,
+            &["journal-1"],
+            false,
+        )]),
+        "the team row didn't carry the real retirement exactly: {report}"
+    );
+    assert!(
+        row["warnings"]
+            .to_string()
+            .contains("except old-1, journal-1")
+            && row["warnings"]
+                .to_string()
+                .contains("retired interrupted harness switch in its exited phase"),
+        "the row's warnings didn't name the union and the retirement: {report}"
+    );
+    assert_quarantined_whole(
+        &registry,
+        "alpha-former-generation",
+        &alpha_journal,
+        &alpha_bytes,
+    );
+
+    // An empty loser isn't a clean lane. Beta's row keeps the
+    // retirement field with no custody field beside it, which is
+    // the shape a row rebuilt only when ids stood would drop.
+    let row = team_restart_row(&report, "beta");
+    assert_eq!(row["action"], "restarted", "{report}");
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "beta-former-generation",
+            &beta_bytes,
+            &[],
+            false,
+        )]),
+        "the retirement-only team row read as clean: {report}"
+    );
+    for field in [
+        "orphan_custody_unrestored",
+        "orphan_custody_damage",
+        "orphan_custody_retracted",
+    ] {
+        assert!(
+            row.get(field).is_none(),
+            "an empty loser invented {field}: {report}"
+        );
+    }
+    assert!(
+        row["warnings"]
+            .to_string()
+            .contains("retired interrupted harness switch in its exited phase")
+            && row["warnings"]
+                .to_string()
+                .contains("its prompts (none) now in the carry"),
+        "the empty retirement went unnamed in the warnings: {report}"
+    );
+    assert_quarantined_whole(
+        &registry,
+        "beta-former-generation",
+        &beta_journal,
+        &beta_bytes,
+    );
+
+    // Consumption at the end spent what the restarted rows named.
+    // Neither the old token's copy nor the published generation's
+    // may report those prompts again, and beta's empty carry left
+    // nothing standing under either token either.
+    assert!(
+        !alpha_carry.exists(),
+        "the team restart left alpha's old carry"
+    );
+    assert_ne!(
+        published_carry_gone(&fixture, "alpha", &report),
+        alpha.token
+    );
+    assert!(
+        !carry_at(&registry, &beta.token).exists(),
+        "beta's empty carry still stands under its old token"
+    );
+    assert_ne!(published_carry_gone(&fixture, "beta", &report), beta.token);
+    // Gamma refused after its loser had already moved, so the
+    // failed row owes the mutation twice over: the structured
+    // field a caller reads, and a reason that doesn't leave the
+    // retirement to be discovered from a missing file. Its carry
+    // stands whole for whoever judges the lane next, with the
+    // loser's prompt in it rather than only in the quarantine.
+    let row = team_restart_row(&report, "gamma");
+    assert_eq!(row["action"], "failed", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-7", "journal-7"]),
+        "the failed team row dropped the loser's prompt: {report}"
+    );
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "gamma-former-generation",
+            &gamma_bytes,
+            &["journal-7"],
+            false,
+        )]),
+        "the failed team row didn't carry the real retirement exactly: {report}"
+    );
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("has no recorded pane to restart in")
+            && reason.contains("except old-7, journal-7")
+            && reason.contains(
+                "superseded switch journal retirement: retired interrupted harness \
+                 switch in its exited phase"
+            )
+            && reason.contains("its prompts (journal-7) now in the carry"),
+        "the failed row's reason didn't name the retirement beside the field: {report}"
+    );
+    assert_quarantined_whole(
+        &registry,
+        "gamma-former-generation",
+        &gamma_journal,
+        &gamma_bytes,
+    );
+    assert_eq!(
+        carry_ids(&gamma_carry),
+        json!(["old-7", "journal-7"]),
+        "a failed lane's carry was consumed, or never took the loser's prompt"
+    );
+    assert_eq!(
+        fixture.manager().read_record("gamma").unwrap().token,
+        gamma.token,
+        "the refused lane minted a generation"
+    );
+
+    // Delta never met a restart, and that's the leg that stops
+    // somebody later retiring losers for the whole snapshot. The
+    // skipped row names what stands, the journal's prompt included,
+    // but it carries no retirement and the file keeps its bytes and
+    // its place; adoption didn't move journal-8 into the carry
+    // either, since naming a set isn't judging one.
+    let row = team_restart_row(&report, "delta");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("lifecycle is stopped, not running"),
+        "{report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-8", "journal-8"]),
+        "a finished lane's row didn't name its standing set: {report}"
+    );
+    assert!(
+        row.get("retired_switch_journals").is_none(),
+        "a skipped lane reported a retirement no restart made: {report}"
+    );
+    assert_eq!(
+        fs::read(&delta_journal).unwrap(),
+        delta_bytes,
+        "the team restart moved or rewrote a skipped lane's journal"
+    );
+    assert!(
+        !quarantine_at(&registry, "delta-former-generation", &delta_bytes).exists(),
+        "a skipped lane's loser was quarantined anyway"
+    );
+    assert_eq!(
+        carry_ids(&delta_carry),
+        json!(["old-8"]),
+        "the standing reading adopted a skipped lane's journal"
+    );
+    assert_eq!(
+        fixture.manager().read_record("delta").unwrap().token,
+        delta.token
+    );
+}
+
+#[test]
+fn an_unjudged_team_restart_row_unions_what_stands_beside_its_retirement() {
+    // The one team row that takes a further step (#3437 loser
+    // retirement, second cold review blocker 5). A failed restart
+    // that never judged its lane leaves the exit window unaccounted
+    // for, so the loop unions what's standing through
+    // `with_standing_custody_snapshot`, and only that union's own
+    // copy of `retired` keeps a retirement the early cluster
+    // already made. This needs its own single-lane fixture because
+    // `fail_once` is thread-local and would hit whichever lane a
+    // bigger team reached first.
+    //
+    // `restart-inside-lock` lands after the early retirement and
+    // before the strict reading, so the outcome is unjudged with an
+    // error in it. The checkpoint also settles one more prompt,
+    // where a caller racing the lock wait would have: old-9 stands
+    // in no reading the restart took, which is what makes the union
+    // itself — rather than the composed set passing through
+    // untouched — the thing this row proves.
+    let fixture = Fixture::new();
+    let lead = dead_named(&fixture, "lead");
+    let alpha = dead_named(&fixture, "alpha");
+    let registry = fixture.root.join("registry");
+    former_token_named_in_lineage(&fixture, "alpha", "alpha-former-generation");
+    manage_team_lane(&registry, &lead, "alpha");
+    let carry = super::unrestored_carry(&registry, "alpha", &alpha.token, &["old-1"]);
+    let journal = write_switch_journal(
+        &registry,
+        "alpha",
+        "alpha-former-generation",
+        "alpha-former-session",
+        &["journal-1"],
+    );
+    let journal_bytes = fs::read(&journal).unwrap();
+    let settled = registry.clone();
+    let token = alpha.token.clone();
+    super::super::revive::act_once("restart-inside-lock", move || {
+        super::unrestored_carry(&settled, "alpha", &token, &["old-9"]);
+    });
+    super::super::revive::fail_once("restart-inside-lock");
+
+    let report = fixture
+        .manager()
+        .restart_team(
+            "lead",
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    assert_eq!(report["agents"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["restarted"], 0, "{report}");
+    assert_eq!(report["refused_lanes"], json!(["alpha"]), "{report}");
+    assert!(
+        !report.to_string().contains("alpha-former-generation"),
+        "the team report quoted the raw former token: {report}"
+    );
+    let row = team_restart_row(&report, "alpha");
+    assert_eq!(row["action"], "failed", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1", "old-9"]),
+        "the unjudged row didn't union the prompt that settled in the window: {report}"
+    );
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "alpha-former-generation",
+            &journal_bytes,
+            &["journal-1"],
+            false,
+        )]),
+        "the standing union dropped the retirement it was handed: {report}"
+    );
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("injected interruption after revive restart-inside-lock")
+            && reason.contains("except old-1, journal-1, old-9")
+            && reason.contains(
+                "superseded switch journal retirement: retired interrupted harness \
+                 switch in its exited phase"
+            )
+            && reason.contains("its prompts (journal-1) now in the carry"),
+        "the unjudged row's reason didn't name the union and the retirement: {report}"
+    );
+    // Nothing was judged, launched or spent. The journal stands in
+    // quarantine whole, the carry keeps every prompt the row named,
+    // and the lane still answers to the generation the snapshot saw.
+    assert_quarantined_whole(
+        &registry,
+        "alpha-former-generation",
+        &journal,
+        &journal_bytes,
+    );
+    assert_eq!(
+        carry_ids(&carry),
+        json!(["old-1", "journal-1", "old-9"]),
+        "an unjudged failure consumed its carry"
+    );
+    assert_eq!(
+        fixture.manager().read_record("alpha").unwrap().token,
+        alpha.token,
+        "the unjudged lane minted a generation"
+    );
+}
+
+#[test]
+fn a_refused_restore_row_names_a_prompt_settled_after_its_plan() {
+    // Restore had the `revive --all` shape without the review naming
+    // it: a refused row took its ids from the plan, so anything
+    // settled between the plan and the revive's locks was missing.
+    let fixture = Fixture::new();
+    let old = dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    let settled = registry.clone();
+    let token = old.token.clone();
+    super::super::revive::act_once("operation-created", move || {
+        super::unrestored_carry(&settled, "lane", &token, &["old-9"]);
+    });
+    super::super::revive::fail_once("revive-journal-removed");
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "lane");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "{report}"
+    );
+    let published = fixture.manager().load("lane").unwrap();
+    assert_ne!(published.token, old.token);
+    assert!(
+        carry_at(&registry, &published.token).is_file(),
+        "a refused lane's carry was consumed"
+    );
+}
+
+#[test]
+fn a_resumed_lanes_carry_goes_with_the_report_that_names_it() {
+    // A killed restore revived lane-a, wrote its progress row and
+    // died during another lane (#3437 review). The next run clones
+    // that row forward, ids included, and nothing else would ever
+    // consume the carry: the alive proof's token beside the row's
+    // generation-bound consumable subset is the sidecar the killed
+    // run couldn't spend.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    let alive_named = |name: &str| {
+        fixture
+            .manager()
+            .start(
+                name,
+                &fixture.root,
+                StartOptions {
+                    harness: "codex".to_owned(),
+                    resume: Some(format!("{name}-conversation")),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        fixture.manager().load(name).unwrap()
+    };
+    let lane_a = alive_named("lane-a");
+    let lane_b = alive_named("lane-b");
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(lane_b.pane_id.clone().unwrap());
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "lane-a", &lane_a.token, &["old-1"]);
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let reports = fixture.root.join("reports");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(
+        reports.join(format!("{BOOT}.json")),
+        json!({
+            "schema": "agentctl-restore-report/v1",
+            "registry_id": crate::restore::team_key(&fixture.root.join("registry")),
+            "boot_id": BOOT,
+            "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-a"},
+            "started_at": 1_999_999_000.0,
+            "finished_at": 1_999_999_500.0,
+            "dry_run": false,
+            "complete": false,
+            "in_progress": true,
+            "coordinator": null,
+            "agents": [{"name": "lane-a", "action": "revived", "pane_id": lane_a.pane_id,
+                        "orphan_custody_unrestored": ["old-1"],
+                        "orphan_custody_consumable": ["old-1"],
+                        "orphan_custody_generation": crate::subagents::token_marker(&lane_a.token)}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // A dry run resumes nobody, so it consumes nothing either.
+    let dry = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            dry_run: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    assert!(carry.is_file(), "a dry run consumed the carry: {dry}");
+
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let resumed = agent_row(&report, "lane-a");
+    assert_eq!(resumed["resumed"], true, "{report}");
+    assert_eq!(
+        resumed["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    assert_eq!(
+        agent_row(&report, "lane-b")["action"],
+        "revived",
+        "{report}"
+    );
+    assert_eq!(
+        fixture.manager().load("lane-a").unwrap().token,
+        lane_a.token
+    );
+    assert!(
+        !carry.exists(),
+        "the resumed lane's carry stands for every later operation to report again"
+    );
+}
+
+#[test]
+fn a_resumed_coordinator_gets_its_row_back_and_progress_keeps_the_rest() {
+    // The prior rows were collected coordinator-first, but only the
+    // agents loop consulted them (#3437 review). A coordinator a
+    // killed attempt revived planned as a live skip, skips don't
+    // read the carry, and the report the owner reads stayed silent
+    // while the carry stood for every later operation. The row here
+    // is a fresh start besides, which is the shape that would keep
+    // every retry incomplete if regaining it also regained its own
+    // attempt's verdict. Lane-c stands unreached at the checkpoint,
+    // so the progress document has to be carrying its prior row.
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    let alive_named = |name: &str| {
+        fixture
+            .manager()
+            .start(
+                name,
+                &fixture.root,
+                StartOptions {
+                    harness: "codex".to_owned(),
+                    resume: Some(format!("{name}-conversation")),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        fixture.manager().load(name).unwrap()
+    };
+    let lead = alive_named("lead");
+    let lane_b = alive_named("lane-b");
+    let lane_c = alive_named("lane-c");
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(lane_b.pane_id.clone().unwrap());
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "lead", &lead.token, &["old-1"]);
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, Some("lead"));
+    let reports = fixture.root.join("reports");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(
+        reports.join(format!("{BOOT}.json")),
+        json!({
+            "schema": "agentctl-restore-report/v1",
+            "registry_id": crate::restore::team_key(&fixture.root.join("registry")),
+            "boot_id": BOOT,
+            "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-a"},
+            "started_at": 1_999_999_000.0,
+            "finished_at": 1_999_999_500.0,
+            "dry_run": false,
+            "complete": false,
+            "in_progress": true,
+            "coordinator": {"name": "lead", "action": "revived-fresh",
+                            "pane_id": lead.pane_id, "warning": "started fresh",
+                            "orphan_custody_unrestored": ["old-1"],
+                            "orphan_custody_consumable": ["old-1"],
+                            "orphan_custody_generation": crate::subagents::token_marker(&lead.token)},
+            "agents": [{"name": "lane-c", "action": "revived", "pane_id": lane_c.pane_id}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Lane-b's fresh launch is the one launch this run makes, and
+    // lane-c hasn't been reached when it runs.
+    let progress = Arc::new(Mutex::new(None));
+    let stash = progress.clone();
+    let path = reports.join(format!("{BOOT}.json"));
+    super::super::revive::act_once("operation-created", move || {
+        *stash.lock().unwrap() = crate::restore::read_report(&path);
+    });
+
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let progress = progress
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("progress stood on disk during the launch");
+    assert_eq!(progress["in_progress"], true, "{progress}");
+    assert_eq!(
+        agent_row(&progress, "lane-c")["action"],
+        "revived",
+        "progress erased the row of a lane this run hadn't reached: {progress}"
+    );
+    assert_eq!(report["coordinator"]["action"], "revived-fresh", "{report}");
+    assert_eq!(report["coordinator"]["resumed"], true, "{report}");
+    assert_eq!(
+        report["coordinator"]["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "the resumed coordinator's set went unnamed: {report}"
+    );
+    assert_eq!(
+        agent_row(&report, "lane-b")["action"],
+        "revived",
+        "{report}"
+    );
+    assert_eq!(agent_row(&report, "lane-c")["resumed"], true, "{report}");
+    assert_eq!(
+        report["resumed_lanes"],
+        json!(["lead", "lane-c"]),
+        "{report}"
+    );
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(fixture.manager().load("lead").unwrap().token, lead.token);
+    assert!(
+        !carry.exists(),
+        "the resumed coordinator's carry stands for every later operation"
+    );
+}
+
+/// A slotted lane whose harness is plainly live, as a killed
+/// attempt's revive left it.
+fn live_slotted_lane(fixture: &Fixture, name: &str, slot: &str) -> AgentRecord {
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            name,
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                resume: Some(format!("{name}-conversation")),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    fixture.client.started.store(true, Ordering::Relaxed);
+    let mut record = fixture.manager().load(name).unwrap();
+    record.slot = Some(slot.to_owned());
+    record.slot_project = Some(fixture.root.display().to_string());
+    record.slot_isolation = Some("userns".to_owned());
+    record.launch_spec = None;
+    fixture.manager().save(&record).unwrap();
+    record
+}
+
+/// The killed attempt's partial report in this boot's epoch.
+fn prior_partial_report(fixture: &Fixture, coordinator: Value, agents: Value) {
+    let reports = fixture.root.join("reports");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(
+        reports.join(format!("{BOOT}.json")),
+        json!({
+            "schema": "agentctl-restore-report/v1",
+            "registry_id": crate::restore::team_key(&fixture.root.join("registry")),
+            "registry_path": fs::canonicalize(fixture.root.join("registry"))
+                .unwrap_or_else(|_| fixture.root.join("registry"))
+                .display()
+                .to_string(),
+            "boot_id": BOOT,
+            "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-a"},
+            "started_at": 1_999_999_000.0,
+            "finished_at": 1_999_999_500.0,
+            "dry_run": false,
+            "complete": false,
+            "in_progress": true,
+            "coordinator": coordinator,
+            "agents": agents,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_resumed_lane_whose_slot_bind_disappeared_is_refused_with_its_custody() {
+    // The alive proof ran first and the bind check then didn't run
+    // at all (#3437 review), so a slot that stopped being mounted
+    // between attempts completed in silence, sidecar and all. The
+    // agent's report still completes beside its refusal, which is
+    // what makes the standing carry decisive here; a refused
+    // coordinator keeps its boot incomplete instead.
+    for coordinator in [false, true] {
+        let fixture = Fixture::new();
+        let boxed = live_slotted_lane(&fixture, "boxed", "boxed-slot");
+        let harness = fixture
+            .manager()
+            .live_harness_pid("boxed")
+            .expect("the pane's harness is live");
+        let registry = fixture.root.join("registry");
+        let carry = super::unrestored_carry(&registry, "boxed", &boxed.token, &["old-1"]);
+        let prior = json!({"name": "boxed", "action": "revived", "pane_id": boxed.pane_id,
+                           "orphan_custody_unrestored": ["old-1"]});
+        if coordinator {
+            prior_partial_report(&fixture, prior, json!([]));
+        } else {
+            prior_partial_report(&fixture, Value::Null, json!([prior]));
+        }
+        let host = ScriptedHost::new();
+        let root = fixture.root.display().to_string();
+        host.answer(
+            "image status",
+            0,
+            &format!("work/boxed-slot at {root} (ready)\n"),
+            "",
+        );
+        // The hold and the lane's own check each find no bind mount.
+        host.answer("findmnt", 1, "", "");
+        host.answer("findmnt", 1, "", "");
+        script_slot_transfer_owned_by(&host, "boxed-slot", "boxed", Some(harness));
+        let report = restore(
+            &fixture.client,
+            &registry,
+            &host,
+            &config(&fixture, coordinator.then_some("boxed")),
+            &options(Some("/opt/wrkslots")),
+        )
+        .unwrap();
+        let row = if coordinator {
+            &report["coordinator"]
+        } else {
+            agent_row(&report, "boxed")
+        };
+        assert_eq!(
+            row["action"], "refused",
+            "coordinator={coordinator}: {report}"
+        );
+        assert_eq!(row["slot_bind"]["action"], "refused", "{report}");
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("boxed-slot"),
+            "{report}"
+        );
+        assert_eq!(
+            row["orphan_custody_unrestored"],
+            json!(["old-1"]),
+            "the refused resumed lane lost its set: {report}"
+        );
+        assert!(row.get("resumed").is_none(), "{report}");
+        // The bind check holds no token, but the standing reading
+        // didn't move the resumed row's set, so the proof's marker
+        // survives the refusal and the subset doesn't (#3437 review).
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(crate::subagents::token_marker(&boxed.token)),
+            "coordinator={coordinator}: {report}"
+        );
+        assert!(row.get("orphan_custody_consumable").is_none(), "{report}");
+        assert_eq!(report["resumed_lanes"], json!([]), "{report}");
+        assert_eq!(report["complete"], !coordinator, "{report}");
+        assert_eq!(
+            restore_exit_code(&report, false),
+            if coordinator { 75 } else { 74 },
+            "{report}"
+        );
+        assert!(
+            carry.is_file(),
+            "coordinator={coordinator}: a refused resumed lane's carry was consumed"
+        );
+        assert_eq!(fixture.manager().load("boxed").unwrap().token, boxed.token);
+        assert!(
+            !host
+                .commands()
+                .iter()
+                .any(|command| command.contains("transfer-owner")),
+            "a lane whose slot isn't mounted got a transfer: {:?}",
+            host.commands()
+        );
+    }
+}
+
+#[test]
+fn a_resumed_lane_meets_the_slot_owner_transfer_again() {
+    // A carried row used to keep whatever transfer the killed
+    // attempt recorded (#3437 review), so ownership that drifted
+    // between attempts stood until somebody rebound the slot by
+    // hand. Asking again is safe, since wrkslots treats the
+    // identity that already owns the slot as already owned, and
+    // both the coordinator and an ordinary lane meet it here.
+    let fixture = Fixture::new();
+    let lead = live_slotted_lane(&fixture, "lead", "lead-slot");
+    let lane = live_slotted_lane(&fixture, "lane-a", "lane-slot");
+    let harness = |name: &str| {
+        fixture
+            .manager()
+            .live_harness_pid(name)
+            .expect("the pane's harness is live")
+    };
+    let (lead_harness, lane_harness) = (harness("lead"), harness("lane-a"));
+    let registry = fixture.root.join("registry");
+    let lead_carry = super::unrestored_carry(&registry, "lead", &lead.token, &["old-1"]);
+    let lane_carry = super::unrestored_carry(&registry, "lane-a", &lane.token, &["old-2"]);
+    prior_partial_report(
+        &fixture,
+        json!({"name": "lead", "action": "revived", "pane_id": lead.pane_id,
+               "orphan_custody_unrestored": ["old-1"],
+               "orphan_custody_consumable": ["old-1"],
+               "orphan_custody_generation": crate::subagents::token_marker(&lead.token)}),
+        json!([{"name": "lane-a", "action": "revived", "pane_id": lane.pane_id,
+                "orphan_custody_unrestored": ["old-2"],
+                "orphan_custody_consumable": ["old-2"],
+                "orphan_custody_generation": crate::subagents::token_marker(&lane.token)}]),
+    );
+    let host = ScriptedHost::new();
+    let root = fixture.root.display().to_string();
+    host.answer(
+        "image status",
+        0,
+        &format!("work/lead-slot at {root} (ready)\nwork/lane-slot at {root} (ready)\n"),
+        "",
+    );
+    // Each hold and each lane's own check finds the bind mounted.
+    for _ in 0..6 {
+        host.answer("findmnt", 0, &format!("{root} /dev/loop0\n"), "");
+    }
+    // The hold, the bind's two reads and the release each ask for
+    // the slot row, so queue the scripted row well past them.
+    for _ in 0..3 {
+        script_slot_transfer_owned_by(&host, "lead-slot", "lead", Some(lead_harness));
+        script_slot_transfer_owned_by(&host, "lane-slot", "lane-a", Some(lane_harness));
+    }
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, Some("lead")),
+        &options(Some("/opt/wrkslots")),
+    )
+    .unwrap();
+    for (row, harness) in [
+        (&report["coordinator"], lead_harness),
+        (agent_row(&report, "lane-a"), lane_harness),
+    ] {
+        assert_eq!(row["action"], "revived", "{report}");
+        assert_eq!(row["resumed"], true, "{report}");
+        assert_eq!(row["slot_bind"]["action"], "verified", "{report}");
+        assert_eq!(row["slot_owner"]["action"], "transferred", "{report}");
+        assert_eq!(row["slot_owner"]["owner_pid"], harness, "{report}");
+    }
+    let commands = host.commands();
+    for slot in ["lead-slot", "lane-slot"] {
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.contains(&format!("transfer-owner {slot}"))),
+            "no transfer ran for {slot}: {commands:?}"
+        );
+    }
+    assert_eq!(
+        report["resumed_lanes"],
+        json!(["lead", "lane-a"]),
+        "{report}"
+    );
+    assert_eq!(report["complete"], true, "{report}");
+    assert!(
+        !lead_carry.exists() && !lane_carry.exists(),
+        "the complete report left a resumed lane's carry standing"
+    );
+}
+
+#[test]
+fn an_incomplete_final_report_summarizes_the_rows_it_seeded() {
+    // The seeding ran after the summaries (#3437 review), so the
+    // written document held a revived-fresh row its refusal count
+    // and `fresh_starts` warnings never mentioned. A missing
+    // certificate is the plainest way to leave a lane unreached:
+    // no brief or notice goes to it, and the document's counts
+    // still have to describe the rows it carries.
+    let fixture = Fixture::new();
+    let old = dead_agent(&fixture);
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{
+            "name": "lane", "action": "revived-fresh", "pane_id": old.pane_id,
+            "resumed": true, "warning": "lane was started FRESH",
+            "slot_owner": {"action": "refused", "slot": "lane-slot"},
+            "dead_named_tabs": [{"action": "closed"}, {"action": "reused"},
+                                {"action": "closed", "dry_run": true}],
+            "orphan_custody_unrestored": ["old-1"],
+        }]),
+    );
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let restore_config = RestoreConfig {
+        certificate_file: Some(fixture.root.join("missing-cert.pem")),
+        certificate_wait_seconds: Some(0),
+        ..config(&fixture, None)
+    };
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], false, "{report}");
+    assert_eq!(
+        agent_row(&report, "lane")["action"],
+        "revived-fresh",
+        "{report}"
+    );
+    let recorded =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    for document in [&report, &recorded] {
+        assert_eq!(document["refused"], 1, "{document}");
+        assert_eq!(document["refused_lanes"], json!(["lane"]), "{document}");
+        assert_eq!(
+            document["fresh_starts"],
+            json!(["lane was started FRESH"]),
+            "{document}"
+        );
+        assert_eq!(document["replaced_dead_tabs"], 2, "{document}");
+        assert_eq!(document["resumed_lanes"], json!(["lane"]), "{document}");
+    }
+    // The prompts stay this run's own: it proved nothing about the
+    // lane, so it briefed and told nobody.
+    assert_eq!(report["resume_briefs"], Value::Null, "{report}");
+    assert_eq!(report["notice"], Value::Null, "{report}");
+    assert_eq!(report["im_back"], Value::Null, "{report}");
+    assert_eq!(restore_exit_code(&report, false), 75, "{report}");
+}
+
+#[test]
+fn a_lane_replaced_after_its_plan_lends_no_custody_to_the_refused_row() {
+    // The refused row unioned the plan's set with what the revive
+    // captured, and a plan fallback further down put it back even
+    // without the union (#3437 review): a lane replaced between
+    // the plan and the locked check kept the old generation's
+    // prompts beside its replacement. The checkpoint replaces the
+    // record where a racing caller would have, after the plan and
+    // the best-effort fill and before the locks judge it. The
+    // killed attempt's row names a prompt of its own besides, since
+    // the prior ids unjudged rows now carry must not reach a row
+    // the revive judged.
+    let fixture = Fixture::new();
+    let old = dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "lane", "action": "revived", "pane_id": old.pane_id,
+                "orphan_custody_unrestored": ["old-2"]}]),
+    );
+    let path = registry.join("agents/lane/agent.json");
+    let token = old.token.clone();
+    super::super::revive::act_once("revive-before-locks", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&token, "replacement-generation")).unwrap();
+    });
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &config(&fixture, None),
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "lane");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("agent was replaced before revive"),
+        "{report}"
+    );
+    assert!(
+        row.get("orphan_custody_unrestored").is_none(),
+        "the old generation's prompts rode beside its replacement: {report}"
+    );
+    assert!(
+        !row.to_string().contains("old-1") && !row.to_string().contains("old-2"),
+        "the refusal quoted another generation, the killed attempt's row included: {report}"
+    );
+    assert!(carry.is_file(), "a mismatch consumed the carry");
+    assert_eq!(
+        fixture.manager().load("lane").unwrap().token,
+        "replacement-generation"
+    );
+}
+
+#[test]
+fn an_incomplete_report_keeps_the_carry_its_retry_will_name_again() {
+    // A lane that dies in the survival recheck forces the report
+    // incomplete, and the bounded retry doesn't resume its row, so
+    // it revives the lane clean and overwrites the document that
+    // named the prompts (#3437 review). Spending the carry on the
+    // incomplete write would lose the set to the very retry that
+    // report exists to invite.
+    let fixture = Fixture::new();
+    let old = dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    let host = KillOnSleepHost {
+        inner: ScriptedHost::new(),
+        client: &fixture.client,
+        killed: Cell::new(false),
+    };
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "lane");
+    assert_eq!(row["action"], "died-after-launch", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    assert_eq!(report["complete"], false, "{report}");
+    let published = fixture.manager().load("lane").unwrap();
+    assert_ne!(published.token, old.token);
+    assert!(
+        carry_at(&registry, &published.token).is_file(),
+        "an incomplete report spent the carry its retry needs"
+    );
+    // The document on disk says the same thing, since that's the
+    // one the retry reads and then replaces.
+    let recorded =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    assert_eq!(recorded["complete"], false, "{recorded}");
+    assert_eq!(
+        agent_row(&recorded, "lane")["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{recorded}"
+    );
+
+    // And the retry itself, which this test's name always promised
+    // (#3437 review). The fake's closed panes don't make its
+    // `process_liveness` answer dead, so the published pane is
+    // marked dead and unclosed here — the shape a harness that died
+    // into its shell leaves — while the host kills nothing the
+    // second time and keeps the epoch, user manager included.
+    let pane = published.pane_id.clone().unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(pane.clone());
+    fixture.client.herdr_closed.lock().unwrap().remove(&pane);
+    fixture.client.started.store(false, Ordering::Relaxed);
+    let retry = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&retry, "lane");
+    assert_eq!(row["action"], "revived", "{retry}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "the retry revived the lane clean and named nothing: {retry}"
+    );
+    assert_eq!(retry["complete"], true, "{retry}");
+    let overwritten =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    assert_eq!(overwritten["complete"], true, "{overwritten}");
+    assert_eq!(
+        agent_row(&overwritten, "lane")["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "the document the retry overwrote the incomplete one with lost the set: {overwritten}"
+    );
+    let third = published_carry_gone(&fixture, "lane", &retry);
+    assert_ne!(third, published.token, "the retry minted no generation");
+    assert_ne!(third, old.token);
+}
+
+#[test]
+fn a_failed_final_report_write_leaves_every_carry_standing() {
+    // Restore's order, pinned (#3437 review): consuming immediately
+    // before the final write would pass every other test here, since
+    // they all read a report that landed. A directory standing at
+    // the report path makes that write fail after the lane has
+    // already revived and named its set to nobody.
+    let fixture = Fixture::new();
+    let old = dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    let restore_config = config(&fixture, None);
+    fs::create_dir_all(fixture.root.join("reports").join(format!("{BOOT}.json"))).unwrap();
+    let host = ScriptedHost::new();
+    let error = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(!error.is_empty());
+    let published = fixture.manager().load("lane").unwrap();
+    assert_ne!(
+        published.token, old.token,
+        "the lane never revived, so this proves nothing about the order"
+    );
+    assert!(
+        carry_at(&registry, &published.token).is_file(),
+        "a failed final write lost the set it couldn't report"
+    );
+}
+
+/// One lane whose harness is plainly live, under its own name. The
+/// fake answers liveness from one shared `started` flag, so a test
+/// that also makes dead lanes sets it again once they're made: dead
+/// panes answer dead either way.
+fn alive_named_lane(fixture: &Fixture, name: &str) -> AgentRecord {
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            name,
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                resume: Some(format!("{name}-conversation")),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    fixture.client.started.store(true, Ordering::Relaxed);
+    fixture.manager().load(name).unwrap()
+}
+
+/// The ids one carry file holds now.
+fn carry_ids(path: &Path) -> Value {
+    let doc: Value = serde_json::from_slice(
+        &fs::read(path).unwrap_or_else(|error| panic!("no carry at {}: {error}", path.display())),
+    )
+    .unwrap();
+    doc["orphan_custody_unrestored"].clone()
+}
+
+#[test]
+fn a_resumed_row_names_a_prompt_settled_between_attempts_and_spends_only_its_own() {
+    // #3437 review, the resumed half. The cloned row took its ids
+    // from the killed attempt alone, so a prompt settled into the
+    // same token's carry between attempts stood unnamed in a
+    // complete, replayed report. The row names the union now, with
+    // one custody warning rather than the subset's beside it, while
+    // the sidecar stays exactly the prior ids: the between-attempts
+    // prompt is the carry's remainder, and a lane whose prior row
+    // named nothing — promoted or revived — mints no consumable set
+    // out of a standing reading. The coordinator rides along, since
+    // its collection is the one a missing extend loses.
+    let fixture = Fixture::new();
+    let lead = alive_named_lane(&fixture, "lead");
+    let lane_a = alive_named_lane(&fixture, "lane-a");
+    let lane_b = alive_named_lane(&fixture, "lane-b");
+    let lane_c = alive_named_lane(&fixture, "lane-c");
+    let registry = fixture.root.join("registry");
+    let lead_carry = super::unrestored_carry(&registry, "lead", &lead.token, &["old-1", "old-9"]);
+    let lane_carry =
+        super::unrestored_carry(&registry, "lane-a", &lane_a.token, &["old-2", "old-8"]);
+    let promoted_carry = super::unrestored_carry(&registry, "lane-b", &lane_b.token, &["old-7"]);
+    let clean_carry = super::unrestored_carry(&registry, "lane-c", &lane_c.token, &["old-6"]);
+    let note = |id: &str| {
+        crate::subagents::orphan_custody_note(&[id.to_owned()]).expect("one prompt is a note")
+    };
+    prior_partial_report(
+        &fixture,
+        json!({"name": "lead", "action": "revived", "pane_id": lead.pane_id,
+               "orphan_custody_unrestored": ["old-1"],
+               "orphan_custody_consumable": ["old-1"],
+               "orphan_custody_generation": crate::subagents::token_marker(&lead.token),
+               "warnings": ["something else entirely", note("old-1")]}),
+        json!([
+            {"name": "lane-a", "action": "revived", "pane_id": lane_a.pane_id,
+             "orphan_custody_unrestored": ["old-2"],
+             "orphan_custody_consumable": ["old-2"],
+             "orphan_custody_generation": crate::subagents::token_marker(&lane_a.token),
+             "warnings": [note("old-2")]},
+            {"name": "lane-b", "action": "promoted", "pane_id": lane_b.pane_id,
+             "orphan_custody_consumable": [],
+             "orphan_custody_generation": crate::subagents::token_marker(&lane_b.token)},
+            {"name": "lane-c", "action": "revived", "pane_id": lane_c.pane_id,
+             "orphan_custody_consumable": [],
+             "orphan_custody_generation": crate::subagents::token_marker(&lane_c.token)},
+        ]),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, Some("lead"));
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    for (row, ids, consumable) in [
+        (
+            &report["coordinator"],
+            json!(["old-1", "old-9"]),
+            json!(["old-1"]),
+        ),
+        (
+            agent_row(&report, "lane-a"),
+            json!(["old-2", "old-8"]),
+            json!(["old-2"]),
+        ),
+        (agent_row(&report, "lane-b"), json!(["old-7"]), json!([])),
+        (agent_row(&report, "lane-c"), json!(["old-6"]), json!([])),
+    ] {
+        assert_eq!(row["resumed"], true, "{report}");
+        assert_eq!(
+            row["orphan_custody_unrestored"], ids,
+            "a resumed row named only what the killed attempt held: {report}"
+        );
+        assert_eq!(
+            row["orphan_custody_consumable"], consumable,
+            "the standing union grew the consumable subset: {report}"
+        );
+        let custody_warnings = row["warnings"]
+            .as_array()
+            .map(|warnings| {
+                warnings
+                    .iter()
+                    .filter(|warning| {
+                        warning
+                            .as_str()
+                            .is_some_and(|warning| warning.contains("queue custody"))
+                    })
+                    .count()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            custody_warnings, 1,
+            "the subset's note stood beside the union's: {row}"
+        );
+    }
+    assert!(
+        report["coordinator"]["warnings"]
+            .to_string()
+            .contains("something else entirely"),
+        "naming the union dropped a warning that wasn't about custody: {report}"
+    );
+    assert!(
+        report["coordinator"]["warnings"]
+            .to_string()
+            .contains("except old-1, old-9"),
+        "{report}"
+    );
+    // The rows stay bound to the generations that answered, by
+    // marker and never by token.
+    for (row, token) in [
+        (&report["coordinator"], &lead.token),
+        (agent_row(&report, "lane-a"), &lane_a.token),
+        (agent_row(&report, "lane-b"), &lane_b.token),
+        (agent_row(&report, "lane-c"), &lane_c.token),
+    ] {
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(crate::subagents::token_marker(token)),
+            "{report}"
+        );
+        assert!(!row.to_string().contains(token.as_str()), "{row}");
+    }
+    // Spending didn't move: exactly the prior ids went, and the
+    // lanes no sidecar answered for keep their whole carries.
+    assert_eq!(carry_ids(&lead_carry), json!(["old-9"]));
+    assert_eq!(carry_ids(&lane_carry), json!(["old-8"]));
+    assert_eq!(carry_ids(&promoted_carry), json!(["old-7"]));
+    assert_eq!(carry_ids(&clean_carry), json!(["old-6"]));
+
+    // The report is complete, so the next run replays it — which is
+    // why the union had to be in this document rather than a later
+    // one nobody writes.
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(
+        again["coordinator"]["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "{again}"
+    );
+    assert_eq!(
+        agent_row(&again, "lane-a")["orphan_custody_unrestored"],
+        json!(["old-2", "old-8"]),
+        "{again}"
+    );
+    assert_eq!(carry_ids(&lead_carry), json!(["old-9"]));
+}
+
+#[test]
+fn every_row_no_revive_judged_names_the_custody_standing_for_it() {
+    // #3437 review, the whole unjudged matrix. A skip plan names
+    // nothing however much the carry holds, the loop's own
+    // short-circuits never planned at all, and a refused or excluded
+    // agent doesn't block `complete` — so every one of these rows
+    // landed silent in a complete, replayed report. Each names the
+    // standing set now, the killed attempt's ids included where it
+    // left a row, and none of them spends anything: only the lane a
+    // real revive finished loses its carry.
+    let fixture = Fixture::new();
+    let excluded = dead_named(&fixture, "excluded-lane");
+    let unlisted = dead_named(&fixture, "unlisted-lane");
+    let mut stopped = dead_named(&fixture, "stopped-lane");
+    stopped.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&stopped).unwrap();
+    // No pinned identity is what blocks a dead lane's plan: its
+    // death can't be verified, so the plan refuses before any launch.
+    let mut blocked = dead_named(&fixture, "blocked-lane");
+    blocked.harness_identity = None;
+    blocked.anchor_rule = None;
+    blocked.custom_process_identity = None;
+    fixture.manager().save(&blocked).unwrap();
+    let dead = dead_named(&fixture, "dead-lane");
+    let lead = alive_named_lane(&fixture, "lead");
+    let alive = alive_named_lane(&fixture, "alive-lane");
+    let registry = fixture.root.join("registry");
+    let carries: Vec<(PathBuf, Value)> = [
+        ("lead", &lead, "old-1"),
+        ("excluded-lane", &excluded, "old-9"),
+        ("unlisted-lane", &unlisted, "old-3"),
+        ("stopped-lane", &stopped, "old-4"),
+        ("alive-lane", &alive, "old-5"),
+        ("blocked-lane", &blocked, "old-6"),
+    ]
+    .into_iter()
+    .map(|(name, record, id)| {
+        (
+            super::unrestored_carry(&registry, name, &record.token, &[id]),
+            json!([id]),
+        )
+    })
+    .collect();
+    super::unrestored_carry(&registry, "dead-lane", &dead.token, &["old-7"]);
+    // The killed attempt revived the excluded lane under an earlier
+    // configuration; this run replaces that row by name, so its ids
+    // have to ride into the exclusion beside what stands now.
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "excluded-lane", "action": "revived",
+                "pane_id": excluded.pane_id, "orphan_custody_unrestored": ["old-2"]}]),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = RestoreConfig {
+        exclude: vec!["excluded-lane".to_owned()],
+        agents: Some(vec![
+            "stopped-lane".to_owned(),
+            "alive-lane".to_owned(),
+            "blocked-lane".to_owned(),
+            "dead-lane".to_owned(),
+        ]),
+        ..config(&fixture, Some("lead"))
+    };
+
+    // A dry run resumes nobody, so the prior row isn't its to quote,
+    // but every row still names what stands — the dry revive's own
+    // included — and nothing is spent.
+    let dry = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            dry_run: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(dry["coordinator"]["action"], "skipped", "{dry}");
+    assert_eq!(
+        dry["coordinator"]["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "a live coordinator's skip named nothing: {dry}"
+    );
+    for (name, action, ids) in [
+        ("excluded-lane", "excluded", json!(["old-9"])),
+        ("unlisted-lane", "excluded", json!(["old-3"])),
+        ("stopped-lane", "skipped", json!(["old-4"])),
+        ("alive-lane", "skipped", json!(["old-5"])),
+        ("blocked-lane", "refused", json!(["old-6"])),
+        ("dead-lane", "revive", json!(["old-7"])),
+    ] {
+        let row = agent_row(&dry, name);
+        assert_eq!(row["action"], action, "{name}: {dry}");
+        assert_eq!(
+            row["orphan_custody_unrestored"], ids,
+            "the dry {name} row named nothing: {dry}"
+        );
+    }
+    for (carry, ids) in &carries {
+        assert_eq!(&carry_ids(carry), ids, "a dry run spent a carry");
+    }
+    assert!(carry_at(&registry, &dead.token).is_file());
+
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    // The blocked lane refuses and the report still completes beside
+    // it, which is what made the silence permanent.
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(report["coordinator"]["action"], "skipped", "{report}");
+    assert_eq!(
+        report["coordinator"]["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    for (name, action, ids) in [
+        ("excluded-lane", "excluded", json!(["old-2", "old-9"])),
+        ("unlisted-lane", "excluded", json!(["old-3"])),
+        ("stopped-lane", "skipped", json!(["old-4"])),
+        ("alive-lane", "skipped", json!(["old-5"])),
+        ("blocked-lane", "refused", json!(["old-6"])),
+        ("dead-lane", "revived", json!(["old-7"])),
+    ] {
+        let row = agent_row(&report, name);
+        assert_eq!(row["action"], action, "{name}: {report}");
+        assert_eq!(
+            row["orphan_custody_unrestored"], ids,
+            "the {name} row named nothing it should have: {report}"
+        );
+    }
+    assert!(
+        agent_row(&report, "stopped-lane")["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("lifecycle is not running"),
+        "{report}"
+    );
+    assert!(
+        agent_row(&report, "alive-lane")["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("is alive"),
+        "{report}"
+    );
+    // Every row whose plan documented a token carries that
+    // generation's marker now (#3437 review), the coordinator's
+    // live skip included, and none of them gains a consumable
+    // subset: the marker only decides whose display a later row
+    // may inherit. The rows nobody holds a token for stay unmarked
+    // here, because the excluded lane's set moved — a settle landed
+    // beside the killed attempt's ids — and the unlisted lane never
+    // had a marked row to keep one from.
+    assert_eq!(
+        report["coordinator"]["orphan_custody_generation"],
+        json!(crate::subagents::token_marker(&lead.token)),
+        "{report}"
+    );
+    for (name, record) in [
+        ("stopped-lane", &stopped),
+        ("alive-lane", &alive),
+        ("blocked-lane", &blocked),
+    ] {
+        let row = agent_row(&report, name);
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(crate::subagents::token_marker(&record.token)),
+            "the {name} row dropped its generation: {report}"
+        );
+        assert!(
+            row.get("orphan_custody_consumable").is_none(),
+            "the unjudged {name} row looked spendable: {report}"
+        );
+    }
+    for name in ["excluded-lane", "unlisted-lane"] {
+        assert!(
+            agent_row(&report, name)
+                .get("orphan_custody_generation")
+                .is_none(),
+            "the {name} row bound prompts nobody could attribute: {report}"
+        );
+    }
+    for (carry, ids) in &carries {
+        assert_eq!(
+            &carry_ids(carry),
+            ids,
+            "a row no revive judged spent its carry"
+        );
+    }
+    assert_ne!(
+        published_carry_gone(&fixture, "dead-lane", &report),
+        dead.token
+    );
+
+    // The replay repeats the rows rather than deciding them again.
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+    assert_eq!(again["coordinator"], report["coordinator"], "{again}");
+
+    // Registry-derived state has two rows of its own, and an
+    // unregistered coordinator is the third shape no revive judges.
+    // The undecidable record offers a pending journal and nothing
+    // more: its lifecycle is gone, so the journal is the only thing
+    // that can still name its generations honestly.
+    let fixture = Fixture::new();
+    let mut stopped = dead_named(&fixture, "stopped-lane");
+    stopped.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&stopped).unwrap();
+    let broken = dead_named(&fixture, "broken");
+    let registry = fixture.root.join("registry");
+    let stopped_carry =
+        super::unrestored_carry(&registry, "stopped-lane", &stopped.token, &["old-4"]);
+    let broken_carry = super::unrestored_carry(&registry, "broken", &broken.token, &["old-8"]);
+    super::super::revive::fail_once("ready");
+    assert!(fixture
+        .manager()
+        .revive("broken", false, None, Duration::from_secs(30))
+        .is_err());
+    assert!(
+        registry
+            .join(format!(".revives/{}.json", broken.token))
+            .is_file(),
+        "no pending journal stands for the undecidable record"
+    );
+    let path = registry.join("agents/broken/agent.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc.as_object_mut().unwrap().remove("lifecycle");
+    agent::atomic_json(&path, &doc).unwrap();
+    let ghost_carry = super::unrestored_carry(&registry, "ghost", "ghost-token", &["old-6"]);
+    prior_partial_report(
+        &fixture,
+        json!({"name": "ghost", "action": "revived",
+               "orphan_custody_unrestored": ["old-6"]}),
+        json!([]),
+    );
+    let host = ScriptedHost::new();
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, Some("ghost")),
+        &options(None),
+    )
+    .unwrap();
+    let derived = agent_row(&report, "stopped-lane");
+    assert_eq!(derived["action"], "skipped", "{report}");
+    assert!(
+        derived["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("registry-derived"),
+        "{report}"
+    );
+    assert_eq!(
+        derived["orphan_custody_unrestored"],
+        json!(["old-4"]),
+        "a derived skip named nothing: {report}"
+    );
+    let undecidable = agent_row(&report, "broken");
+    assert_eq!(undecidable["action"], "refused", "{report}");
+    assert!(
+        undecidable["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cannot derive"),
+        "{report}"
+    );
+    assert_eq!(
+        undecidable["orphan_custody_unrestored"],
+        json!(["old-8"]),
+        "the pending journal's set went unnamed: {report}"
+    );
+    assert_eq!(report["coordinator"]["action"], "refused", "{report}");
+    assert!(
+        report["coordinator"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not registered"),
+        "{report}"
+    );
+    assert_eq!(
+        report["coordinator"]["orphan_custody_unrestored"],
+        json!(["old-6"]),
+        "the unregistered coordinator dropped the killed attempt's ids: {report}"
+    );
+    assert_eq!(report["complete"], false, "{report}");
+    assert_eq!(carry_ids(&stopped_carry), json!(["old-4"]));
+    assert_eq!(carry_ids(&broken_carry), json!(["old-8"]));
+    assert_eq!(carry_ids(&ghost_carry), json!(["old-6"]));
+}
+
+/// A host that dies outright at the first slot transfer, as a unit
+/// timeout or an OOM kill during `transfer-owner` would: no refusal
+/// path runs, and the durable files stand exactly as they were
+/// written. The inner host answers everything else, user manager
+/// included, so the retry stays in the same epoch.
+struct KillOnTransferHost {
+    inner: ScriptedHost,
+    killed: Cell<bool>,
+}
+
+impl Host for KillOnTransferHost {
+    fn boot_id(&self) -> crate::subagents::Result<String> {
+        self.inner.boot_id()
+    }
+    fn user_manager_id(&self) -> Option<String> {
+        self.inner.user_manager_id()
+    }
+    fn boot_time(&self) -> Option<u64> {
+        self.inner.boot_time()
+    }
+    fn now(&self) -> f64 {
+        self.inner.now()
+    }
+    fn sleep(&self, duration: Duration) {
+        self.inner.sleep(duration);
+    }
+    fn run(&self, argv: &[String], cwd: Option<&Path>, timeout: Duration) -> CommandOutcome {
+        if argv.iter().any(|word| word == "transfer-owner") && !self.killed.replace(true) {
+            panic!("injected kill during transfer-owner");
+        }
+        self.inner.run(argv, cwd, timeout)
+    }
+}
+
+#[test]
+fn a_kill_during_the_slot_transfer_leaves_a_row_the_retry_resumes() {
+    // #3437 review: the row and its custody sat in memory while the
+    // transfer ran up to three 120-second attempts, so a kill in
+    // there left a live lane, a carry and no row at all. The retry
+    // then planned a live skip, which names the standing set now but
+    // transfers nothing, because a skip never meets the transfer.
+    // Progress before the slow slot work is what makes the retry
+    // resume the lane and ask again.
+    let fixture = Fixture::new();
+    let slotted = promotable_slotted(&fixture, "slotted", "slotted-slot");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "slotted", &slotted.token, &["old-1"]);
+    let restore_config = config(&fixture, None);
+    // The hold on the retry, each bind check and the transfer itself
+    // all read the mount or the slot row, so both hosts are scripted
+    // well past what one run asks.
+    let script = |host: &ScriptedHost| {
+        let root = fixture.root.display().to_string();
+        host.answer(
+            "image status",
+            0,
+            &format!("work/slotted-slot at {root} (ready)\n"),
+            "",
+        );
+        for _ in 0..6 {
+            host.answer("findmnt", 0, &format!("{root} /dev/loop0\n"), "");
+            script_slot_transfer(host, "slotted-slot", "slotted");
+        }
+    };
+    let host = KillOnTransferHost {
+        inner: ScriptedHost::new(),
+        killed: Cell::new(false),
+    };
+    script(&host.inner);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        restore(
+            &fixture.client,
+            &registry,
+            &host,
+            &restore_config,
+            &options(Some("/opt/wrkslots")),
+        )
+    }));
+    assert!(crashed.is_err(), "the kill didn't land in the transfer");
+    let progress =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .expect("progress stood on disk when the transfer died");
+    assert_eq!(progress["in_progress"], true, "{progress}");
+    let row = agent_row(&progress, "slotted");
+    assert_eq!(
+        row["action"], "promoted",
+        "the decided row wasn't on disk before the transfer: {progress}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{progress}"
+    );
+    assert!(
+        row.get("slot_owner").is_none(),
+        "the progress row claims a transfer that never answered: {progress}"
+    );
+
+    let host = ScriptedHost::new();
+    script(&host);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(Some("/opt/wrkslots")),
+    )
+    .unwrap();
+    let row = agent_row(&report, "slotted");
+    assert_eq!(row["action"], "promoted", "{report}");
+    assert_eq!(
+        row["resumed"], true,
+        "the retry met a live skip instead of the row: {report}"
+    );
+    assert_eq!(
+        row["slot_owner"]["action"], "transferred",
+        "the transfer never reran: {report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    assert!(
+        host.commands()
+            .iter()
+            .any(|command| command.contains("transfer-owner slotted-slot")),
+        "{:?}",
+        host.commands()
+    );
+    assert_eq!(report["complete"], true, "{report}");
+    // A promote publishes no generation, so the carry still stands
+    // for whoever finishes the lane.
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+}
+
+#[test]
+fn a_fresh_start_refusal_names_a_prompt_settled_after_its_plan() {
+    // #3437 review: the fresh mark's refusal quoted the plan, and
+    // the plan predates the sweep's Herdr closes and the mark's wait
+    // for the lifecycle lock. The checkpoint settles `old-9` in
+    // exactly that window and then refuses the mark, so a row naming
+    // the plan alone loses the prompt to a complete report.
+    let fixture = Fixture::new();
+    let old = dead_claude_agent(&fixture);
+    let claude = fixture.root.join("claude-config");
+    fs::create_dir_all(claude.join("projects")).unwrap();
+    let _roots = pretend_claude_roots(vec![claude]);
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "lane", "action": "revived", "pane_id": old.pane_id,
+                "orphan_custody_unrestored": ["old-2"]}]),
+    );
+    let settled = registry.clone();
+    let token = old.token.clone();
+    super::super::revive::act_once("fresh-mark-before-locks", move || {
+        super::unrestored_carry(&settled, "lane", &token, &["old-9"]);
+    });
+    super::super::revive::fail_once("fresh-mark-before-locks");
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "lane");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("a fresh start was refused"),
+        "{report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "the refusal quoted the plan alone: {report}"
+    );
+    assert!(
+        row["warnings"].to_string().contains("except old-1, old-9"),
+        "{report}"
+    );
+    assert!(
+        !row.to_string().contains("old-2"),
+        "the judged plan cleared the prior prompt, and the standing \
+         union that caught old-9 shouldn't resurrect it: {report}"
+    );
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(fixture.manager().load("lane").unwrap().token, old.token);
+    assert_eq!(
+        carry_ids(&carry),
+        json!(["old-1", "old-9"]),
+        "a refused fresh start spent the carry"
+    );
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(
+        agent_row(&again, "lane")["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "{again}"
+    );
+}
+
+#[test]
+fn a_team_restart_row_for_a_replaced_lane_names_no_entry_custody() {
+    // The user-visible half of the restart merge (#3437 review): the
+    // locked revive clears its set when the generation moved, and
+    // the restart used to merge that empty outcome into its entry
+    // set and keep it, so the failed team row named the old
+    // generation's prompts beside its replacement. The checkpoint
+    // replaces the record where a racing caller would have, after
+    // the entry reading and the best-effort fill and before the
+    // locks judge it.
+    let fixture = Fixture::new();
+    let lead = dead_named(&fixture, "lead");
+    let alpha = dead_named(&fixture, "alpha");
+    let registry = fixture.root.join("registry");
+    let path = registry.join("agents/alpha/agent.json");
+    manage_team_lane(&registry, &lead, "alpha");
+    let carry = super::unrestored_carry(&registry, "alpha", &alpha.token, &["old-1"]);
+    let replaced = alpha.token.clone();
+    super::super::revive::act_once("revive-before-locks", move || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&replaced, "replacement-generation")).unwrap();
+    });
+    let report = fixture
+        .manager()
+        .restart_team(
+            "lead",
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    let rows = report["agents"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{report}");
+    let row = &rows[0];
+    assert_eq!(row["name"], "alpha", "{report}");
+    assert_eq!(row["action"], "failed", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("agent was replaced before revive"),
+        "{row}"
+    );
+    assert!(
+        row.get("orphan_custody_unrestored").is_none(),
+        "the old generation's prompts rode beside its replacement: {row}"
+    );
+    assert!(
+        !row.to_string().contains("old-1"),
+        "the failed row quoted another generation: {row}"
+    );
+    assert_eq!(report["refused_lanes"], json!(["alpha"]), "{report}");
+    assert!(carry.is_file(), "a mismatch consumed the carry");
+    assert_eq!(
+        fixture.manager().load("alpha").unwrap().token,
+        "replacement-generation"
+    );
+}
+
+#[test]
+fn a_revive_that_failed_before_judging_leaves_the_plan_and_the_carry_to_answer() {
+    // #3437 review: an empty captured set can't say whether the
+    // revive judged a clean queue or never got as far as judging.
+    // A failure before the first capture judged nothing, so the row
+    // names the plan's ids beside a prompt settled after the plan;
+    // the replaced-lane test above pins the other direction, where
+    // a cleared set stands alone.
+    let fixture = Fixture::new();
+    let old = dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    let settled = registry.clone();
+    let token = old.token.clone();
+    super::super::revive::act_once("revive-before-first-capture", move || {
+        super::unrestored_carry(&settled, "lane", &token, &["old-9"]);
+    });
+    super::super::revive::fail_once("revive-before-first-capture");
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &config(&fixture, None),
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "lane");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "an unjudged revive read as a clean queue: {report}"
+    );
+    assert_eq!(fixture.manager().load("lane").unwrap().token, old.token);
+    assert_eq!(carry_ids(&carry), json!(["old-1", "old-9"]));
+}
+
+#[test]
+fn prior_ids_survive_the_rows_no_revive_judged_and_a_damaged_carry_warns() {
+    // #3437 review: the bind refusal only saw a successful resumed
+    // row and `recover_agent` saw no prior ids at all, while the
+    // standing reader discarded damage exactly as it discarded
+    // absence. A lane whose alive proof failed therefore lost what
+    // the killed attempt held, and a lane whose only carry copy had
+    // gone bad landed silent in a report the next run replays. The
+    // carries here are damaged on purpose, since a sound one would
+    // answer for the prior ids itself and prove nothing about the
+    // threading. An alive lane with a prior row resumes instead of
+    // skipping, so its row here is the one with no earlier reading:
+    // damage alone has to reach the report.
+    let fixture = Fixture::new();
+    let mut stopped = dead_named(&fixture, "stopped-lane");
+    stopped.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&stopped).unwrap();
+    let slotted = promotable_slotted(&fixture, "slotted", "slotted-slot");
+    let alive = alive_named_lane(&fixture, "alive-lane");
+    let registry = fixture.root.join("registry");
+    let mut carries = Vec::new();
+    for (name, record, id) in [
+        ("stopped-lane", &stopped, "old-1"),
+        ("slotted", &slotted, "old-2"),
+        ("alive-lane", &alive, "old-3"),
+    ] {
+        let carry = super::unrestored_carry(&registry, name, &record.token, &[id]);
+        fs::write(&carry, "{ not json\n").unwrap();
+        carries.push(carry);
+    }
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([
+            {"name": "stopped-lane", "action": "revived", "pane_id": stopped.pane_id,
+             "orphan_custody_unrestored": ["old-1"]},
+            {"name": "slotted", "action": "revived", "pane_id": slotted.pane_id,
+             "orphan_custody_unrestored": ["old-2"]},
+        ]),
+    );
+    let host = ScriptedHost::new();
+    let root = fixture.root.display().to_string();
+    host.answer(
+        "image status",
+        0,
+        &format!("work/slotted-slot at {root} (mounted)\n"),
+        "",
+    );
+    host.answer("findmnt", 1, "", "");
+    let restore_config = RestoreConfig {
+        agents: Some(vec![
+            "stopped-lane".to_owned(),
+            "slotted".to_owned(),
+            "alive-lane".to_owned(),
+        ]),
+        ..config(&fixture, None)
+    };
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(Some("/opt/wrkslots")),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    for (name, action, ids) in [
+        ("stopped-lane", "skipped", json!(["old-1"])),
+        ("slotted", "refused", json!(["old-2"])),
+    ] {
+        let row = agent_row(&report, name);
+        assert_eq!(row["action"], action, "{name}: {report}");
+        assert_eq!(
+            row["orphan_custody_unrestored"], ids,
+            "the {name} row dropped the killed attempt's ids: {report}"
+        );
+        assert!(
+            row["warnings"].to_string().contains("may stand unnamed"),
+            "the {name} row hid the damage beside the ids it kept: {report}"
+        );
+    }
+    assert_eq!(
+        agent_row(&report, "slotted")["slot_bind"]["action"],
+        "refused",
+        "{report}"
+    );
+    // Nothing survived to name here, so the warning is the whole
+    // report the lane gets — and it has to be there.
+    let row = agent_row(&report, "alive-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert!(
+        row.get("orphan_custody_unrestored").is_none(),
+        "a damaged carry invented ids: {report}"
+    );
+    let warnings = row["warnings"].to_string();
+    assert!(
+        warnings.contains("may stand unnamed")
+            && warnings.contains("unrestored replace queue custody carry"),
+        "a damaged carry read as a clean queue: {report}"
+    );
+    for carry in &carries {
+        assert!(carry.is_file(), "a damaged carry was consumed");
+    }
+
+    // Complete, so this document is the one every later run sees.
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(Some("/opt/wrkslots")),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+}
+
+#[test]
+fn custody_survives_a_row_leaving_the_revived_class_and_a_deleted_copy() {
+    // #3437 review. Prior rows came only from the revived class, so
+    // a lane revived beside a damaged carry and then excluded, while
+    // a ghost coordinator kept the report incomplete, showed its
+    // prompts once; the next attempt couldn't see that excluded row
+    // at all, and the damaged carry could only contribute a warning.
+    // Damage and retractions lived only as prose besides, which is
+    // why deleting the damaged copy used to make the row read clean.
+    // Resume still takes the revived class alone — neither lane here
+    // resumes — while custody and the incomplete seeding cover every
+    // row the killed attempt left.
+    let fixture = Fixture::new();
+    let excluded = dead_named(&fixture, "excluded-lane");
+    let mut blocked = dead_named(&fixture, "blocked-lane");
+    blocked.harness_identity = None;
+    blocked.anchor_rule = None;
+    blocked.custom_process_identity = None;
+    fixture.manager().save(&blocked).unwrap();
+    let registry = fixture.root.join("registry");
+    let excluded_carry =
+        super::unrestored_carry(&registry, "excluded-lane", &excluded.token, &["old-2"]);
+    fs::write(&excluded_carry, "{ not json\n").unwrap();
+    let blocked_carry =
+        super::unrestored_carry(&registry, "blocked-lane", &blocked.token, &["old-6"]);
+    fs::write(&blocked_carry, "{ not json\n").unwrap();
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([
+            {"name": "excluded-lane", "action": "revived", "pane_id": excluded.pane_id,
+             "orphan_custody_unrestored": ["old-2"], "orphan_custody_retracted": ["old-9"],
+             "orphan_custody_generation": crate::subagents::token_marker(&excluded.token)},
+            {"name": "blocked-lane", "action": "revived", "pane_id": blocked.pane_id,
+             "orphan_custody_unrestored": ["old-6"],
+             "orphan_custody_generation": crate::subagents::token_marker(&blocked.token)},
+        ]),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = RestoreConfig {
+        exclude: vec!["excluded-lane".to_owned()],
+        agents: Some(vec!["blocked-lane".to_owned()]),
+        ..config(&fixture, Some("ghost-lead"))
+    };
+    let first = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(first["complete"], false, "{first}");
+    assert_eq!(first["coordinator"]["action"], "refused", "{first}");
+    for (name, action, ids) in [
+        ("excluded-lane", "excluded", json!(["old-2"])),
+        ("blocked-lane", "refused", json!(["old-6"])),
+    ] {
+        let row = agent_row(&first, name);
+        assert_eq!(row["action"], action, "{name}: {first}");
+        assert_eq!(row["orphan_custody_unrestored"], ids, "{name}: {first}");
+        assert_eq!(
+            row["orphan_custody_damage"].as_array().map(Vec::len),
+            Some(1),
+            "the {name} row saved its damage only as prose: {first}"
+        );
+        assert!(
+            row["orphan_custody_damage"]
+                .to_string()
+                .contains("it isn't JSON"),
+            "{name}: {first}"
+        );
+    }
+    assert_eq!(
+        agent_row(&first, "excluded-lane")["orphan_custody_retracted"],
+        json!(["old-9"]),
+        "{first}"
+    );
+    // This registry has one report location, so there's no earlier
+    // document for a marker to ride in from (#3437 review). The
+    // excluded row keeps the revived row's marker itself, because
+    // the broken carry added damage and moved no prompts, while the
+    // blocked row stamps the token its plan documented. Neither
+    // gains a subset.
+    for (name, record) in [("excluded-lane", &excluded), ("blocked-lane", &blocked)] {
+        let row = agent_row(&first, name);
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(crate::subagents::token_marker(&record.token)),
+            "the {name} row dropped its generation: {first}"
+        );
+        assert!(row.get("orphan_custody_consumable").is_none(), "{first}");
+    }
+
+    // Somebody deletes the excluded lane's damaged copy between
+    // attempts. That copy now reads exactly like one that was never
+    // damaged, so only the structured sentences can keep the row
+    // honest; the blocked lane's copy stays damaged, and its refused
+    // row is the one the second attempt has to read custody from.
+    fs::remove_file(&excluded_carry).unwrap();
+    let second = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(second["complete"], false, "{second}");
+    for (name, action, ids) in [
+        ("excluded-lane", "excluded", json!(["old-2"])),
+        ("blocked-lane", "refused", json!(["old-6"])),
+    ] {
+        let row = agent_row(&second, name);
+        assert_eq!(row["action"], action, "{name}: {second}");
+        assert_eq!(
+            row["orphan_custody_unrestored"], ids,
+            "the second attempt lost the {name} row's prompts: {second}"
+        );
+        assert_eq!(
+            row["orphan_custody_damage"],
+            agent_row(&first, name)["orphan_custody_damage"],
+            "the second attempt changed the {name} damage: {second}"
+        );
+        let warnings = row["warnings"].to_string();
+        assert_eq!(warnings.matches("may stand unnamed").count(), 1, "{second}");
+        assert!(warnings.contains("it isn't JSON"), "{second}");
+        assert!(
+            row.get("resumed").is_none(),
+            "a row outside the revived class resumed: {second}"
+        );
+    }
+    assert_eq!(
+        agent_row(&second, "excluded-lane")["orphan_custody_retracted"],
+        json!(["old-9"]),
+        "the retraction didn't survive the class change: {second}"
+    );
+    for (name, record) in [("excluded-lane", &excluded), ("blocked-lane", &blocked)] {
+        assert_eq!(
+            agent_row(&second, name)["orphan_custody_generation"],
+            json!(crate::subagents::token_marker(&record.token)),
+            "the second attempt lost the {name} marker: {second}"
+        );
+    }
+    assert!(blocked_carry.is_file(), "a damaged carry was consumed");
+    // The document on disk is the one a third attempt reads.
+    let recorded =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    assert_eq!(recorded["agents"], second["agents"], "{recorded}");
+}
+
+#[test]
+fn a_resumed_row_unions_its_old_damage_and_a_judged_revive_supersedes_it() {
+    // #3437 review. A resumed row kept its old damage warning only
+    // when the new reading came back clean, because the naming
+    // helper deleted every old warning whenever the new reading had
+    // damage of its own. Structured sentences compose instead: the
+    // unjudged standing reading unions them, while a judged revive
+    // really does supersede damage from a copy it read strictly.
+    let fixture = Fixture::new();
+    let alive = alive_named_lane(&fixture, "alive-lane");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "alive-lane", &alive.token, &["old-1"]);
+    fs::write(&carry, "{ not json\n").unwrap();
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "alive-lane", "action": "revived", "pane_id": alive.pane_id,
+                "orphan_custody_unrestored": ["old-1"],
+                "orphan_custody_consumable": [],
+                "orphan_custody_damage": ["an earlier copy couldn't be read"]}]),
+    );
+    let host = ScriptedHost::new();
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, None),
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "alive-lane");
+    assert_eq!(row["resumed"], true, "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    let damage = row["orphan_custody_damage"].as_array().unwrap();
+    assert_eq!(
+        damage.len(),
+        2,
+        "the resumed row dropped a reading's damage: {report}"
+    );
+    assert_eq!(damage[0], "an earlier copy couldn't be read", "{report}");
+    let warnings = row["warnings"].to_string();
+    assert_eq!(warnings.matches("may stand unnamed").count(), 1, "{report}");
+    assert!(
+        warnings.contains("an earlier copy couldn't be read") && warnings.contains("it isn't JSON"),
+        "{report}"
+    );
+
+    // The other direction: a dead lane whose carry reads strictly
+    // now doesn't keep warning about the copy its predecessor
+    // couldn't use, and its prior prompts go with that judgement.
+    let fixture = Fixture::new();
+    let dead = dead_named(&fixture, "dead-lane");
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "dead-lane", &dead.token, &["old-7"]);
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "dead-lane", "action": "excluded",
+                "orphan_custody_unrestored": ["old-2"],
+                "orphan_custody_damage": ["an earlier copy couldn't be read"]}]),
+    );
+    let host = ScriptedHost::new();
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, None),
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "dead-lane");
+    assert_eq!(row["action"], "revived", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-7"]),
+        "{report}"
+    );
+    assert!(
+        row.get("orphan_custody_damage").is_none(),
+        "a judged revive kept superseded damage: {report}"
+    );
+    assert!(
+        !row["warnings"].to_string().contains("may stand unnamed"),
+        "{report}"
+    );
+}
+
+/// The displayed union beside the subset a finished revive judged.
+/// Keeping the pair in one assertion is the point: either field on
+/// its own passes in exactly the states the subset exists to catch.
+fn assert_custody(row: &Value, displayed: Value, consumable: Value, context: &Value) {
+    assert_eq!(
+        row["orphan_custody_unrestored"], displayed,
+        "the row named the wrong union: {context}"
+    );
+    assert_eq!(
+        row["orphan_custody_consumable"], consumable,
+        "the row made the wrong subset consumable: {context}"
+    );
+}
+
+#[test]
+fn a_kill_during_a_resumed_transfer_keeps_the_consumable_subset_apart() {
+    // #3437 review, the second interruption. The first attempt
+    // judged `old-1`, a settle added `old-9` between attempts, and
+    // the resumed row correctly names both — but the row used to
+    // hold nothing that said which half its sidecar could spend, so
+    // a kill during the transfer left the third attempt one
+    // undifferentiated union to consume. Both seats meet the
+    // transfer, so both run here.
+    for coordinator in [false, true] {
+        let fixture = Fixture::new();
+        let boxed = live_slotted_lane(&fixture, "boxed", "boxed-slot");
+        let harness = fixture
+            .manager()
+            .live_harness_pid("boxed")
+            .expect("the pane's harness is live");
+        let registry = fixture.root.join("registry");
+        let carry = super::unrestored_carry(&registry, "boxed", &boxed.token, &["old-1", "old-9"]);
+        let prior = json!({"name": "boxed", "action": "revived", "pane_id": boxed.pane_id,
+                           "orphan_custody_unrestored": ["old-1"],
+                           "orphan_custody_consumable": ["old-1"],
+                           "orphan_custody_generation":
+                               crate::subagents::token_marker(&boxed.token)});
+        if coordinator {
+            prior_partial_report(&fixture, prior, json!([]));
+        } else {
+            prior_partial_report(&fixture, Value::Null, json!([prior]));
+        }
+        let restore_config = config(&fixture, coordinator.then_some("boxed"));
+        // The hold check, the bind check, the transfer and the hold
+        // release all read the mount or the slot row, on each host.
+        let script = |host: &ScriptedHost| {
+            let root = fixture.root.display().to_string();
+            host.answer(
+                "image status",
+                0,
+                &format!("work/boxed-slot at {root} (ready)\n"),
+                "",
+            );
+            for _ in 0..6 {
+                host.answer("findmnt", 0, &format!("{root} /dev/loop0\n"), "");
+            }
+            for _ in 0..3 {
+                script_slot_transfer_owned_by(host, "boxed-slot", "boxed", Some(harness));
+            }
+        };
+        let host = KillOnTransferHost {
+            inner: ScriptedHost::new(),
+            killed: Cell::new(false),
+        };
+        script(&host.inner);
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            restore(
+                &fixture.client,
+                &registry,
+                &host,
+                &restore_config,
+                &options(Some("/opt/wrkslots")),
+            )
+        }));
+        assert!(
+            crashed.is_err(),
+            "coordinator={coordinator}: the kill didn't land"
+        );
+        let progress =
+            crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+                .expect("progress stood on disk when the transfer died");
+        assert_eq!(progress["in_progress"], true, "{progress}");
+        let row = if coordinator {
+            &progress["coordinator"]
+        } else {
+            agent_row(&progress, "boxed")
+        };
+        assert_eq!(
+            row["resumed"], true,
+            "coordinator={coordinator}: {progress}"
+        );
+        assert_custody(row, json!(["old-1", "old-9"]), json!(["old-1"]), &progress);
+        assert!(
+            row.get("slot_owner").is_none(),
+            "the progress row claims a transfer that never answered: {progress}"
+        );
+        assert_eq!(carry_ids(&carry), json!(["old-1", "old-9"]));
+
+        // The third attempt reads only that progress row, which is
+        // why the subset had to be in it.
+        let host = ScriptedHost::new();
+        script(&host);
+        let report = restore(
+            &fixture.client,
+            &registry,
+            &host,
+            &restore_config,
+            &options(Some("/opt/wrkslots")),
+        )
+        .unwrap();
+        let row = if coordinator {
+            &report["coordinator"]
+        } else {
+            agent_row(&report, "boxed")
+        };
+        assert_eq!(
+            row["action"], "revived",
+            "coordinator={coordinator}: {report}"
+        );
+        assert_eq!(row["resumed"], true, "{report}");
+        assert_eq!(row["slot_owner"]["action"], "transferred", "{report}");
+        assert_custody(row, json!(["old-1", "old-9"]), json!(["old-1"]), &report);
+        assert_eq!(report["complete"], true, "{report}");
+        assert_eq!(
+            carry_ids(&carry),
+            json!(["old-9"]),
+            "coordinator={coordinator}: the third attempt spent a prompt nobody judged"
+        );
+        assert_eq!(fixture.manager().load("boxed").unwrap().token, boxed.token);
+    }
+}
+
+#[test]
+fn an_incomplete_final_report_carries_each_consumable_subset_to_completion() {
+    // An unregistered coordinator keeps the boot incomplete while
+    // the agents still resume, which gives a deterministic final
+    // document without a panic (#3437 review). The clean row is the
+    // sharpest case — standing custody enters the report while `[]`
+    // stays `[]`. The legacy rows spend nothing in either shape,
+    // since no marker says which generation judged them, and the
+    // replacement lane is the one that used to lose prompts: its
+    // alive proof answers under a new token, and the sidecar was
+    // minted under whatever token the proof happened to find.
+    let fixture = Fixture::new();
+    let clean = alive_named_lane(&fixture, "clean-lane");
+    let legacy = alive_named_lane(&fixture, "legacy-lane");
+    let resumed = alive_named_lane(&fixture, "resumed-lane");
+    let replacement = alive_named_lane(&fixture, "replacement-lane");
+    let registry = fixture.root.join("registry");
+    let clean_carry = super::unrestored_carry(&registry, "clean-lane", &clean.token, &["old-6"]);
+    let legacy_carry =
+        super::unrestored_carry(&registry, "legacy-lane", &legacy.token, &["old-2", "old-8"]);
+    let resumed_carry = super::unrestored_carry(
+        &registry,
+        "resumed-lane",
+        &resumed.token,
+        &["old-1", "old-9"],
+    );
+    let replacement_carry = super::unrestored_carry(
+        &registry,
+        "replacement-lane",
+        &replacement.token,
+        &["new-1"],
+    );
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([
+            {"name": "clean-lane", "action": "revived", "pane_id": clean.pane_id,
+             "orphan_custody_consumable": [],
+             "orphan_custody_generation": crate::subagents::token_marker(&clean.token)},
+            {"name": "legacy-lane", "action": "revived", "pane_id": legacy.pane_id,
+             "orphan_custody_unrestored": ["old-2"]},
+            {"name": "resumed-lane", "action": "revived", "pane_id": resumed.pane_id,
+             "resumed": true, "orphan_custody_unrestored": ["old-1", "old-9"]},
+            {"name": "replacement-lane", "action": "revived", "pane_id": replacement.pane_id,
+             "orphan_custody_unrestored": ["old-5"],
+             "orphan_custody_consumable": ["old-5"],
+             "orphan_custody_damage": ["the old generation's copy couldn't be read"],
+             "orphan_custody_generation":
+                 crate::subagents::token_marker("the-generation-that-died")},
+        ]),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, Some("ghost"));
+    let incomplete = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(incomplete["complete"], false, "{incomplete}");
+    assert_eq!(incomplete["in_progress"], false, "{incomplete}");
+    assert_eq!(
+        incomplete["coordinator"]["action"], "refused",
+        "{incomplete}"
+    );
+    let recorded =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    assert_eq!(recorded["complete"], false, "{recorded}");
+    // Consumption waits for a complete report, so nothing has
+    // moved yet.
+    assert_eq!(carry_ids(&clean_carry), json!(["old-6"]));
+    assert_eq!(carry_ids(&legacy_carry), json!(["old-2", "old-8"]));
+    assert_eq!(carry_ids(&resumed_carry), json!(["old-1", "old-9"]));
+    assert_eq!(carry_ids(&replacement_carry), json!(["new-1"]));
+
+    // The configuration stops naming a coordinator nobody
+    // registered, and the same epoch can finally complete.
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    for document in [&recorded, &report] {
+        for (name, displayed, consumable) in [
+            ("clean-lane", json!(["old-6"]), json!([])),
+            // A legacy row's display stays by name, since nothing
+            // proves it belongs to another generation.
+            ("legacy-lane", json!(["old-2", "old-8"]), json!([])),
+            ("resumed-lane", json!(["old-1", "old-9"]), json!([])),
+            // A marker that provably differs drops the old display
+            // with the subset, so only what this generation holds
+            // stands in the row.
+            ("replacement-lane", json!(["new-1"]), json!([])),
+        ] {
+            let row = agent_row(document, name);
+            assert_eq!(row["resumed"], true, "{name}: {document}");
+            assert_custody(row, displayed, consumable, document);
+        }
+        let row = agent_row(document, "replacement-lane");
+        assert!(
+            row.get("orphan_custody_damage").is_none() && !row.to_string().contains("old-5"),
+            "the replacement inherited the old generation's custody: {document}"
+        );
+        assert_eq!(
+            row["orphan_custody_generation"],
+            json!(crate::subagents::token_marker(&replacement.token)),
+            "{document}"
+        );
+    }
+    assert_eq!(
+        carry_ids(&clean_carry),
+        json!(["old-6"]),
+        "a standing reading minted a consumable set for a clean row"
+    );
+    // A double report, not a guess: the legacy carries stand whole.
+    assert_eq!(carry_ids(&legacy_carry), json!(["old-2", "old-8"]));
+    assert_eq!(
+        carry_ids(&resumed_carry),
+        json!(["old-1", "old-9"]),
+        "an ambiguous legacy union was spent on a guess"
+    );
+    assert_eq!(
+        carry_ids(&replacement_carry),
+        json!(["new-1"]),
+        "a replacement spent its predecessor's prompts"
+    );
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+    assert_eq!(carry_ids(&legacy_carry), json!(["old-2", "old-8"]));
+}
+
+#[test]
+fn a_removed_lane_and_a_deconfigured_coordinator_keep_their_custody_apart() {
+    // #3437 review. Seeding didn't filter by the current registry
+    // or configuration, so a removed lane kept reappearing in every
+    // incomplete final, a deconfigured ghost coordinator became an
+    // agent row whose re-summary polluted the refusals and the
+    // fresh starts, and the first complete report then dropped
+    // both lanes' custody without naming it anywhere. The rows are
+    // gone now and `removed_lane_custody` names each lane once,
+    // across the attempt that couldn't complete and the replay.
+    let fixture = Fixture::new();
+    let alive = alive_named_lane(&fixture, "alive-lane");
+    let registry = fixture.root.join("registry");
+    prior_partial_report(
+        &fixture,
+        json!({"name": "ghost-lead", "action": "revived-fresh", "resumed": true,
+               "warning": "ghost-lead was started FRESH",
+               "orphan_custody_unrestored": ["old-6"],
+               "orphan_custody_consumable": ["old-6"],
+               "orphan_custody_generation":
+                   crate::subagents::token_marker("the-generation-that-died")}),
+        json!([
+            {"name": "alive-lane", "action": "revived", "pane_id": alive.pane_id,
+             "orphan_custody_consumable": [],
+             "orphan_custody_generation": crate::subagents::token_marker(&alive.token)},
+            {"name": "removed-lane", "action": "refused", "reason": "it refused then",
+             "orphan_custody_unrestored": ["old-2"],
+             "orphan_custody_damage": ["a copy couldn't be read"]},
+            {"name": "quiet-lane", "action": "refused", "reason": "nothing to keep"},
+        ]),
+    );
+    let host = ScriptedHost::new();
+    // An unregistered coordinator keeps this attempt incomplete,
+    // which is where the seeding and the re-summary meet. That
+    // coordinator is configured, so it keeps a row of its own.
+    let incomplete = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, Some("missing-lead")),
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(incomplete["complete"], false, "{incomplete}");
+    assert_eq!(
+        incomplete["coordinator"]["name"], "missing-lead",
+        "{incomplete}"
+    );
+    assert_eq!(
+        incomplete["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect::<Vec<_>>(),
+        vec!["alive-lane"],
+        "a gone lane seeded as an agent: {incomplete}"
+    );
+    assert_eq!(incomplete["fresh_starts"], json!([]), "{incomplete}");
+    assert_eq!(
+        incomplete["resumed_lanes"],
+        json!(["alive-lane"]),
+        "{incomplete}"
+    );
+    assert_eq!(incomplete["refused_lanes"], json!([]), "{incomplete}");
+    let removed = incomplete["removed_lane_custody"].clone();
+    assert_eq!(
+        removed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect::<Vec<_>>(),
+        vec!["ghost-lead", "removed-lane"],
+        "{incomplete}"
+    );
+    assert_eq!(removed[0]["orphan_custody_unrestored"], json!(["old-6"]));
+    assert!(
+        removed[0].get("orphan_custody_consumable").is_none()
+            && removed[0].get("orphan_custody_generation").is_none(),
+        "a removed entry looked spendable: {incomplete}"
+    );
+    assert_eq!(removed[1]["orphan_custody_unrestored"], json!(["old-2"]));
+    assert_eq!(
+        removed[1]["orphan_custody_damage"],
+        json!(["a copy couldn't be read"])
+    );
+    let recorded =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    assert_eq!(recorded["agents"], incomplete["agents"], "{recorded}");
+    assert_eq!(recorded["removed_lane_custody"], removed, "{recorded}");
+
+    // Nobody coordinates now. The epoch completes, the ghost
+    // doesn't become an agent, and the custody the incomplete
+    // attempt recorded is still named — its rows aren't there to
+    // be read again, so the entries themselves have to carry it.
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    assert!(report["coordinator"].is_null(), "{report}");
+    assert_eq!(
+        report["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect::<Vec<_>>(),
+        vec!["alive-lane"],
+        "{report}"
+    );
+    assert_eq!(report["refused"], 0, "{report}");
+    assert_eq!(report["fresh_starts"], json!([]), "{report}");
+    assert_eq!(
+        report["removed_lane_custody"], removed,
+        "the complete report dropped a gone lane's custody: {report}"
+    );
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["removed_lane_custody"], removed, "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+}
+
+#[test]
+fn removed_custody_survives_a_second_manager_restart_and_a_forced_run() {
+    // #3437 review: rows resume only from an incomplete report
+    // of this exact epoch, but a removed entry is display-only,
+    // so the same filter erased it twice over. A second
+    // user-manager restart before completion lost it when the
+    // new epoch's first progress write replaced the boot-keyed
+    // file, and a forced run after completion lost it too —
+    // which is every restore the driver launches, since the
+    // driver always forces. A dry run still seeds nothing.
+    let fixture = Fixture::new();
+    let alive = alive_named_lane(&fixture, "alive-lane");
+    let registry = fixture.root.join("registry");
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([
+            {"name": "alive-lane", "action": "revived", "pane_id": alive.pane_id,
+             "orphan_custody_consumable": [],
+             "orphan_custody_generation": crate::subagents::token_marker(&alive.token)},
+            {"name": "removed-lane", "action": "refused", "reason": "it refused then",
+             "orphan_custody_unrestored": ["old-2"],
+             "orphan_custody_damage": ["a copy couldn't be read"]},
+        ]),
+    );
+    let host = ScriptedHost::new();
+    let incomplete = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, Some("missing-lead")),
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(incomplete["complete"], false, "{incomplete}");
+    let removed = incomplete["removed_lane_custody"].clone();
+    assert_eq!(removed[0]["name"], "removed-lane", "{incomplete}");
+
+    // The manager restarts again before anything completes. No
+    // row resumes across that epoch — the alive lane is decided
+    // afresh — while the entry rides into the new epoch's report.
+    host.restart_manager("invocation:manager-b");
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(report["manager_restart_detected"], true, "{report}");
+    assert_eq!(
+        agent_row(&report, "alive-lane")["action"],
+        "skipped",
+        "a row resumed across epochs: {report}"
+    );
+    assert_eq!(
+        report["removed_lane_custody"], removed,
+        "a second manager restart erased the entry: {report}"
+    );
+
+    // A dry run resumes nobody and writes nothing, so it names
+    // no entry either; the recorded report keeps it whole.
+    let dry = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &crate::restore::RestoreOptions {
+            dry_run: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    assert!(
+        dry.get("removed_lane_custody").is_none(),
+        "a dry run seeded custody: {dry}"
+    );
+    let recorded =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    assert_eq!(recorded["removed_lane_custody"], removed, "{recorded}");
+
+    // The driver's ordinary path: forced, after completion, with
+    // the recorded rows strictly out of reach.
+    let forced = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &crate::restore::RestoreOptions {
+            force: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(forced["complete"], true, "{forced}");
+    assert_ne!(forced["action"], "already-restored", "{forced}");
+    assert_eq!(
+        agent_row(&forced, "alive-lane")["action"],
+        "skipped",
+        "a completed row resumed under force: {forced}"
+    );
+    assert_eq!(
+        forced["removed_lane_custody"], removed,
+        "a forced run erased the entry: {forced}"
+    );
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["removed_lane_custody"], removed, "{again}");
+}
+
+#[test]
+fn a_lane_removed_after_completion_keeps_its_rows_custody() {
+    // #3437 review: the wider source carried entries alone, so a
+    // lane still sitting in a completed row vanished when it was
+    // removed before the forced run every driver restore is, and
+    // a lane returning behind a damaged carry lost the same ids.
+    // The display map answers for both, while no completed row
+    // resumes and nothing here spends a carry.
+    let fixture = Fixture::new();
+    let removed = alive_named_lane(&fixture, "removed-lane");
+    let damaged = alive_named_lane(&fixture, "damaged-lane");
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "removed-lane", &removed.token, &["old-2"]);
+    let damaged_carry =
+        super::unrestored_carry(&registry, "damaged-lane", &damaged.token, &["old-3"]);
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let complete = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(complete["complete"], true, "{complete}");
+    assert_eq!(
+        agent_row(&complete, "removed-lane")["orphan_custody_unrestored"],
+        json!(["old-2"]),
+        "{complete}"
+    );
+    assert!(complete.get("removed_lane_custody").is_none(), "{complete}");
+
+    // Nobody converts the row to an entry in between: the record
+    // goes, the other carry breaks, and the next run is forced.
+    fs::rename(
+        registry.join("agents/removed-lane"),
+        fixture.root.join("removed-lane-aside"),
+    )
+    .unwrap();
+    fs::write(&damaged_carry, "{ not json\n").unwrap();
+    let forced = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            force: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(forced["complete"], true, "{forced}");
+    let entries = forced["removed_lane_custody"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{forced}");
+    assert_eq!(entries[0]["name"], "removed-lane");
+    assert_eq!(entries[0]["orphan_custody_unrestored"], json!(["old-2"]));
+    assert!(
+        entries[0].get("orphan_custody_consumable").is_none(),
+        "{forced}"
+    );
+    let row = agent_row(&forced, "damaged-lane");
+    assert_eq!(row["action"], "skipped", "{forced}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-3"]),
+        "a damaged carry erased the completed row's ids: {forced}"
+    );
+    assert!(
+        row["warnings"].to_string().contains("may stand unnamed"),
+        "{forced}"
+    );
+    assert_eq!(fs::read(&damaged_carry).unwrap(), b"{ not json\n");
+}
+
+#[test]
+fn a_gated_forced_run_keeps_a_live_lanes_custody_until_its_row_lands() {
+    // #3437 review, the blocking shape. Only non-current lanes went
+    // into `removed_lane_custody` and progress seeded just the
+    // strict rows, so a forced run read a completed report's
+    // `old-2` into the display map and overwrote the file without
+    // it at the first progress write. A certificate failure then
+    // left nothing behind, exactly where the carry had since
+    // broken and the wider source was supposed to help.
+    let fixture = Fixture::new();
+    let lane = alive_named_lane(&fixture, "damaged-lane");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "damaged-lane", &lane.token, &["old-2"]);
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let complete = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(complete["complete"], true, "{complete}");
+    assert_eq!(
+        agent_row(&complete, "damaged-lane")["orphan_custody_unrestored"],
+        json!(["old-2"]),
+        "{complete}"
+    );
+    fs::write(&carry, "{ not json\n").unwrap();
+
+    // The driver's ordinary forced run, gated before any lane rows.
+    let gated_config = RestoreConfig {
+        certificate_file: Some(fixture.root.join("missing-cert.pem")),
+        certificate_wait_seconds: Some(0),
+        ..config(&fixture, None)
+    };
+    let gated = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &gated_config,
+        &RestoreOptions {
+            force: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(gated["complete"], false, "{gated}");
+    assert_eq!(gated["certificate"]["present"], false, "{gated}");
+    assert!(
+        gated["agents"]
+            .as_array()
+            .is_none_or(|rows| rows.is_empty()),
+        "a synthetic row stood in for the lane: {gated}"
+    );
+    let recorded =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    for document in [&gated, &recorded] {
+        let entries = document["unjudged_lane_custody"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{document}");
+        assert_eq!(entries[0]["name"], "damaged-lane");
+        assert_eq!(
+            entries[0]["orphan_custody_unrestored"],
+            json!(["old-2"]),
+            "the gated run erased the only record of old-2: {document}"
+        );
+        assert!(
+            entries[0].get("orphan_custody_consumable").is_none(),
+            "seeded custody looked spendable: {document}"
+        );
+        assert!(
+            document.get("removed_lane_custody").is_none(),
+            "a current lane became a removed entry: {document}"
+        );
+    }
+    assert_eq!(fs::read(&carry).unwrap(), b"{ not json\n");
+
+    // The attempt that finally rows the lane answers for the
+    // custody itself: the row names old-2 beside the damage, the
+    // seeded entry goes with it, and completion spends nothing no
+    // revive judged.
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    let row = agent_row(&report, "damaged-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-2"]),
+        "the judged row lost what the gated run seeded: {report}"
+    );
+    assert!(
+        row["warnings"].to_string().contains("may stand unnamed"),
+        "{report}"
+    );
+    assert!(
+        report.get("unjudged_lane_custody").is_none(),
+        "a complete report kept a seeded entry: {report}"
+    );
+    assert_eq!(fs::read(&carry).unwrap(), b"{ not json\n");
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+}
+
+#[test]
+fn a_second_epoch_keeps_unjudged_custody_from_its_first_progress_write() {
+    // #3437 review: no row resumes across a user-manager restart,
+    // so the new epoch's first progress write is where a live
+    // lane's custody used to go — before the slot and certificate
+    // waits, with a kill in either leaving nothing. Herdr staying
+    // down keeps the pane lane unrowed through the final report
+    // too, and the retry rows it from the seeded entry.
+    let fixture = Fixture::new();
+    let lane = alive_named_lane(&fixture, "damaged-lane");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "damaged-lane", &lane.token, &["old-2"]);
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let complete = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(complete["complete"], true, "{complete}");
+    fs::write(&carry, "{ not json\n").unwrap();
+    host.restart_manager("invocation:manager-b");
+
+    // The progress document as it stood when the Herdr wait began,
+    // captured through the fake's first pane query of this run.
+    let progress = Arc::new(Mutex::new(None));
+    let stash = progress.clone();
+    let path = fixture.root.join("reports").join(format!("{BOOT}.json"));
+    *fixture.client.on_panes.lock().unwrap() = Some(Box::new(move || {
+        let mut stash = stash.lock().unwrap();
+        if stash.is_none() {
+            *stash = crate::restore::read_report(&path);
+        }
+    }));
+    let mut down_config = config(&fixture, None);
+    down_config.herdr_wait_seconds = 0;
+    fixture.client.fail_panes.store(true, Ordering::Relaxed);
+    let down = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &down_config,
+        &options(None),
+    )
+    .unwrap();
+    *fixture.client.on_panes.lock().unwrap() = None;
+    let progress = progress
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("progress stood on disk during the Herdr wait");
+    assert_eq!(progress["in_progress"], true, "{progress}");
+    assert_eq!(
+        progress["epoch"]["user_manager"], "invocation:manager-b",
+        "{progress}"
+    );
+    assert_eq!(
+        progress["unjudged_lane_custody"][0]["orphan_custody_unrestored"],
+        json!(["old-2"]),
+        "the second epoch's first progress write erased old-2: {progress}"
+    );
+    assert_eq!(down["complete"], false, "{down}");
+    assert_eq!(down["herdr"]["ready"], false, "{down}");
+    assert_eq!(
+        down["agents"].as_array().map(|rows| rows.len()),
+        Some(0),
+        "the pane lane stays unrowed: {down}"
+    );
+    assert_eq!(
+        down["unjudged_lane_custody"][0]["name"], "damaged-lane",
+        "{down}"
+    );
+    assert_eq!(
+        down["unjudged_lane_custody"][0]["orphan_custody_unrestored"],
+        json!(["old-2"]),
+        "Herdr staying down erased old-2: {down}"
+    );
+    assert!(
+        down["unjudged_lane_custody"][0]
+            .get("orphan_custody_consumable")
+            .is_none(),
+        "{down}"
+    );
+
+    fixture.client.fail_panes.store(false, Ordering::Relaxed);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    let row = agent_row(&report, "damaged-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-2"]),
+        "{report}"
+    );
+    assert!(
+        report.get("unjudged_lane_custody").is_none(),
+        "a complete report kept a seeded entry: {report}"
+    );
+    assert_eq!(fs::read(&carry).unwrap(), b"{ not json\n");
+}
+
+#[test]
+fn a_shared_explicit_report_directory_cant_resume_another_teams_lane() {
+    // #3437 review, the real path: the strict rows bypassed the
+    // registry filter the display reader took, so an explicit
+    // report_dir two registries share could carry a lane forward
+    // from the other team's revived row and spend its carry on
+    // that row's consumable subset. Foreign, anonymous and
+    // misfiled reports all leave the lane to be decided afresh.
+    for shape in ["foreign", "anonymous", "misfiled"] {
+        let fixture = Fixture::new();
+        let lane = alive_named_lane(&fixture, "lane-a");
+        let registry = fixture.root.join("registry");
+        let carry = super::unrestored_carry(&registry, "lane-a", &lane.token, &["old-6"]);
+        let reports = fixture.root.join("reports");
+        fs::create_dir_all(&reports).unwrap();
+        let mut document = json!({
+            "schema": "agentctl-restore-report/v1",
+            "boot_id": if shape == "misfiled" { "boot-b" } else { BOOT },
+            "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-a"},
+            "complete": false, "in_progress": true, "coordinator": null,
+            "agents": [{"name": "lane-a", "action": "revived", "pane_id": lane.pane_id,
+                        "orphan_custody_unrestored": ["old-6"],
+                        "orphan_custody_consumable": ["old-6"],
+                        "orphan_custody_generation":
+                            crate::subagents::token_marker(&lane.token)}],
+            "removed_lane_custody": [
+                {"name": "theirs", "orphan_custody_unrestored": ["old-9"]},
+            ],
+        });
+        if shape != "anonymous" {
+            document["registry_id"] = json!(crate::restore::team_key(&fixture.root.join(
+                if shape == "foreign" {
+                    "other"
+                } else {
+                    "registry"
+                }
+            )));
+        }
+        fs::write(reports.join(format!("{BOOT}.json")), document.to_string()).unwrap();
+        let host = ScriptedHost::new();
+        let report = restore(
+            &fixture.client,
+            &registry,
+            &host,
+            &config(&fixture, None),
+            &options(None),
+        )
+        .unwrap();
+        assert_eq!(report["complete"], true, "{shape}: {report}");
+        let row = agent_row(&report, "lane-a");
+        assert_eq!(
+            row["action"], "skipped",
+            "{shape}: another team's row resumed the lane: {report}"
+        );
+        assert!(row.get("resumed").is_none(), "{shape}: {report}");
+        assert_eq!(
+            carry_ids(&carry),
+            json!(["old-6"]),
+            "{shape}: completion spent a carry on an unproved row"
+        );
+        assert!(
+            !report.to_string().contains("old-9") && !report.to_string().contains("theirs"),
+            "{shape}: another team's custody rode along: {report}"
+        );
+    }
+}
+
+#[test]
+fn a_returning_lane_keeps_its_removed_custody_beside_its_new_row() {
+    // #3437 review: the attempt that found a lane gone dropped
+    // its row, so the next attempt has only the removed entry —
+    // and dropping that entry because the name is back lost the
+    // prompts in exactly the shapes no new row can spend for. A
+    // headless wrapper judges no carry, a damaged carry
+    // contributes damage without ids, and a replacement holding
+    // the name points at its own token's carry. Each entry stands
+    // beside the new row through completion and replay, and
+    // consumption spends only what a judged revive reported.
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("registry");
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([
+            {"name": "damaged-lane", "action": "refused",
+             "orphan_custody_unrestored": ["old-2"]},
+            {"name": "headless-lane", "action": "revived", "headless": true,
+             "orphan_custody_unrestored": ["old-1"]},
+            {"name": "replacement-lane", "action": "revived",
+             "orphan_custody_unrestored": ["old-5"],
+             "orphan_custody_consumable": ["old-5"],
+             "orphan_custody_generation":
+                 crate::subagents::token_marker("the-generation-that-died")},
+        ]),
+    );
+    let host = ScriptedHost::new();
+    // Nobody is registered and the coordinator is missing, so
+    // this attempt removes every row and still can't complete.
+    let incomplete = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, Some("missing-lead")),
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(incomplete["complete"], false, "{incomplete}");
+    let removed = incomplete["removed_lane_custody"].clone();
+    assert_eq!(
+        removed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| (
+                entry["name"].clone(),
+                entry["orphan_custody_unrestored"].clone()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (json!("damaged-lane"), json!(["old-2"])),
+            (json!("headless-lane"), json!(["old-1"])),
+            (json!("replacement-lane"), json!(["old-5"])),
+        ],
+        "{incomplete}"
+    );
+
+    // Every name comes back in a shape that can't spend the old
+    // prompts itself. The replacement's own carry is sound, so
+    // its judged revive spends that set and only that set.
+    let replacement = dead_named(&fixture, "replacement-lane");
+    let damaged = alive_named_lane(&fixture, "damaged-lane");
+    slotless_headless_lane(&fixture, "headless-lane");
+    let headless = fixture.manager().load("headless-lane").unwrap();
+    super::unrestored_carry(
+        &registry,
+        "replacement-lane",
+        &replacement.token,
+        &["new-1"],
+    );
+    let damaged_carry =
+        super::unrestored_carry(&registry, "damaged-lane", &damaged.token, &["old-2"]);
+    fs::write(&damaged_carry, "{ not json\n").unwrap();
+    let headless_carry =
+        super::unrestored_carry(&registry, "headless-lane", &headless.token, &["old-1"]);
+    let launches = super::headless::pretend_wrapper_launch(spawned_on_this_boot());
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(
+        report["removed_lane_custody"], removed,
+        "a returning lane dropped its removed entry: {report}"
+    );
+    let row = agent_row(&report, "headless-lane");
+    assert_eq!(row["action"], "revived", "{report}");
+    assert_eq!(row["headless"], true, "{report}");
+    // The standing reader names a lone headless carry now, as the
+    // headless revive does, so the row answers for this set itself;
+    // the removed entry above is still the copy nothing can spend,
+    // and the row's consumable subset stays empty either way.
+    assert_custody(row, json!(["old-1"]), json!([]), &report);
+    assert_eq!(launches.calls(), ["headless-lane"]);
+    let row = agent_row(&report, "damaged-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert!(
+        row.get("orphan_custody_unrestored").is_none(),
+        "a damaged carry invented ids: {report}"
+    );
+    assert!(
+        row["warnings"].to_string().contains("may stand unnamed"),
+        "the damaged carry read as a clean queue: {report}"
+    );
+    let row = agent_row(&report, "replacement-lane");
+    assert_eq!(row["action"], "revived", "{report}");
+    assert_custody(row, json!(["new-1"]), json!(["new-1"]), &report);
+    published_carry_gone(&fixture, "replacement-lane", &report);
+    assert_eq!(
+        fs::read(&damaged_carry).unwrap(),
+        b"{ not json\n",
+        "completion spent a damaged carry"
+    );
+    assert_eq!(
+        carry_ids(&headless_carry),
+        json!(["old-1"]),
+        "completion spent prompts no revive judged"
+    );
+
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["removed_lane_custody"], removed, "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+}
+
+#[test]
+fn a_headless_unjudged_success_names_its_prior_ids_and_spends_nothing() {
+    // The wrapper captures no carry, so its result names no custody
+    // however much the killed attempt held (#3437 review). The
+    // prior row's consumable prompt doesn't survive as consumable
+    // either, because this run's revive judged nothing; without the
+    // explicit `[]`, the completing run would resume the row and
+    // spend the carry on the strength of a wrapper launch.
+    let fixture = Fixture::new();
+    slotless_headless_lane(&fixture, "headless-lane");
+    let old = fixture.manager().load("headless-lane").unwrap();
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "headless-lane", &old.token, &["old-1"]);
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "headless-lane", "action": "revived",
+                "orphan_custody_unrestored": ["old-1"],
+                "orphan_custody_consumable": ["old-1"],
+                "orphan_custody_generation": crate::subagents::token_marker(&old.token)}]),
+    );
+    let host = ScriptedHost::new();
+    let launches = super::headless::pretend_wrapper_launch(spawned_on_this_boot());
+    let restore_config = config(&fixture, Some("ghost"));
+    let incomplete = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(incomplete["complete"], false, "{incomplete}");
+    let row = agent_row(&incomplete, "headless-lane");
+    assert_eq!(row["action"], "revived", "{incomplete}");
+    assert_eq!(row["headless"], true, "{incomplete}");
+    assert!(
+        row.get("resumed").is_none(),
+        "a dead wrapper resumed: {incomplete}"
+    );
+    assert_custody(row, json!(["old-1"]), json!([]), &incomplete);
+    let warnings = row["warnings"].to_string();
+    assert!(
+        warnings.contains("except old-1") && warnings.matches("except ").count() == 1,
+        "the unjudged row carried contradictory custody notes: {incomplete}"
+    );
+    assert_eq!(launches.calls(), ["headless-lane"]);
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+
+    // The fake wrapper's socket keeps answering, so the completing
+    // run re-proves the lane alive instead of launching it again.
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    let row = agent_row(&report, "headless-lane");
+    assert_eq!(row["resumed"], true, "{report}");
+    assert_custody(row, json!(["old-1"]), json!([]), &report);
+    assert_eq!(
+        launches.calls(),
+        ["headless-lane"],
+        "the completing run relaunched a wrapper that was answering"
+    );
+    assert_eq!(
+        carry_ids(&carry),
+        json!(["old-1"]),
+        "a resume spent prompts the wrapper never judged"
+    );
+    assert_eq!(
+        fixture.manager().load("headless-lane").unwrap().token,
+        old.token
+    );
+}
+
+#[test]
+fn a_judged_blocked_plan_supersedes_the_prior_row_and_a_skip_doesnt() {
+    // #3437 review: the no-revive fallback always passed prior plus
+    // planned, so a strict reading that had already cleared the
+    // killed attempt's ids quoted them again beside its own answer.
+    // Absence is the case that proves the judgement is real, since
+    // a consumed carry and a deleted one look the same on disk. The
+    // stopped lane's skip judged nothing, so its prior prompt rides
+    // beside a standing one the skip plan never named. A pinned
+    // desired set matters here, because registry derivation would
+    // short-circuit the stopped lane before its plan.
+    let fixture = Fixture::new();
+    let blocked = |name: &str| {
+        let mut record = dead_named(&fixture, name);
+        record.harness_identity = None;
+        record.anchor_rule = None;
+        record.custom_process_identity = None;
+        fixture.manager().save(&record).unwrap();
+        record
+    };
+    let sound = blocked("blocked-sound");
+    let absent = blocked("blocked-absent");
+    let mut stopped = dead_named(&fixture, "stopped-lane");
+    stopped.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&stopped).unwrap();
+    let registry = fixture.root.join("registry");
+    let sound_carry = super::unrestored_carry(&registry, "blocked-sound", &sound.token, &["old-6"]);
+    let stopped_carry =
+        super::unrestored_carry(&registry, "stopped-lane", &stopped.token, &["old-9"]);
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([
+            {"name": "blocked-sound", "action": "revived", "pane_id": sound.pane_id,
+             "orphan_custody_unrestored": ["old-2"]},
+            {"name": "blocked-absent", "action": "revived", "pane_id": absent.pane_id,
+             "orphan_custody_unrestored": ["old-3"]},
+            {"name": "stopped-lane", "action": "revived", "pane_id": stopped.pane_id,
+             "orphan_custody_unrestored": ["old-4"]},
+        ]),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = RestoreConfig {
+        agents: Some(vec![
+            "blocked-sound".to_owned(),
+            "blocked-absent".to_owned(),
+            "stopped-lane".to_owned(),
+        ]),
+        ..config(&fixture, None)
+    };
+
+    // A dry run gets no prior rows by design, so it pins the same
+    // judged sets without them rather than pretending it had any.
+    let dry = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            dry_run: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        agent_row(&dry, "blocked-sound")["action"],
+        "refused",
+        "{dry}"
+    );
+    assert_eq!(
+        agent_row(&dry, "blocked-sound")["orphan_custody_unrestored"],
+        json!(["old-6"]),
+        "{dry}"
+    );
+    assert!(
+        agent_row(&dry, "blocked-absent")
+            .get("orphan_custody_unrestored")
+            .is_none(),
+        "a strict absence named something: {dry}"
+    );
+    assert_eq!(
+        agent_row(&dry, "stopped-lane")["action"],
+        "skipped",
+        "{dry}"
+    );
+    assert_eq!(
+        agent_row(&dry, "stopped-lane")["orphan_custody_unrestored"],
+        json!(["old-9"]),
+        "a dry skip quoted a prior row it doesn't get: {dry}"
+    );
+    assert_eq!(carry_ids(&sound_carry), json!(["old-6"]));
+    assert_eq!(carry_ids(&stopped_carry), json!(["old-9"]));
+
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    let row = agent_row(&report, "blocked-sound");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-6"]),
+        "the judged plan's cleared prompt came back: {report}"
+    );
+    assert!(!row.to_string().contains("old-2"), "{report}");
+    let row = agent_row(&report, "blocked-absent");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row.get("orphan_custody_unrestored").is_none() && !row.to_string().contains("old-3"),
+        "a strict empty reading read as no reading at all: {report}"
+    );
+    let row = agent_row(&report, "stopped-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-4", "old-9"]),
+        "an unjudged skip dropped an earlier reading: {report}"
+    );
+    for name in ["blocked-sound", "blocked-absent", "stopped-lane"] {
+        assert!(
+            agent_row(&report, name)
+                .get("orphan_custody_consumable")
+                .is_none(),
+            "a row no revive finished claimed a consumable subset: {report}"
+        );
+    }
+    assert_eq!(carry_ids(&sound_carry), json!(["old-6"]));
+    assert_eq!(carry_ids(&stopped_carry), json!(["old-9"]));
+    assert_eq!(
+        fixture.manager().load("blocked-sound").unwrap().token,
+        sound.token
+    );
+    assert_eq!(
+        fixture.manager().load("blocked-absent").unwrap().token,
+        absent.token
+    );
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+}
+
+/// The new generation a standing revive journal names.
+fn pending_journal_new_token(registry: &Path, old_token: &str) -> String {
+    let doc: Value = serde_json::from_slice(
+        &fs::read(registry.join(format!(".revives/{old_token}.json"))).unwrap(),
+    )
+    .unwrap();
+    doc["new_token"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn partial_and_absent_readings_after_the_plan_dont_erase_it() {
+    // #3437 review: one sound copy beside a damaged one used to mark
+    // the cell judged, and an absent copy did the same, so a
+    // best-effort reading could replace a strict plan with a subset
+    // or with nothing. Each leg puts the damage at a different
+    // moment, because the plan, the real revive and the row each
+    // read the carry for themselves.
+    let only_alpha = |fixture: &Fixture| RestoreConfig {
+        agents: Some(vec!["alpha".to_owned()]),
+        ..config(fixture, None)
+    };
+
+    // Both copies sound at the plan, holding different prompts, and
+    // the new one goes bad before the real revive's first capture.
+    // The judged plan clears the prior prompt; the unjudged error
+    // shouldn't resurrect it or lose the planned union.
+    let (fixture, alpha, _beta) = pending_and_dead_lanes();
+    let registry = fixture.root.join("registry");
+    let new_token = pending_journal_new_token(&registry, &alpha.token);
+    let new_carry = super::unrestored_carry(&registry, "alpha", &new_token, &["old-9"]);
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "alpha", "action": "revived", "pane_id": alpha.pane_id,
+                "orphan_custody_unrestored": ["old-2"]}]),
+    );
+    let damaged = new_carry.clone();
+    super::super::revive::act_once("revive-before-first-capture", move || {
+        fs::write(&damaged, "{ not json\n").unwrap();
+    });
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &only_alpha(&fixture),
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "alpha");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unrestored replace queue custody carry"),
+        "{report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "old-9"]),
+        "a partial reading replaced the strict plan: {report}"
+    );
+    assert!(!row.to_string().contains("old-2"), "{report}");
+    let warnings = row["warnings"].to_string();
+    assert!(
+        warnings.contains("except old-1, old-9") && warnings.matches("except ").count() == 1,
+        "the subset's note stood beside the union's: {report}"
+    );
+    assert_eq!(
+        warnings.matches("may stand unnamed").count(),
+        1,
+        "the same damage wasn't deduped across readings: {report}"
+    );
+    // The reason is the strict refusal itself, so it doesn't quote
+    // that sentence again in a damage segment (#3437 review); the
+    // structured damage above is what the next attempt reads.
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert_eq!(reason.matches("it isn't JSON").count(), 1, "{report}");
+    assert!(!reason.contains("may stand unnamed"), "{report}");
+    assert!(
+        registry
+            .join(format!(".revives/{}.json", alpha.token))
+            .is_file()
+            && new_carry.is_file(),
+        "a refusal consumed the journal or the damaged copy"
+    );
+    assert_eq!(
+        fixture.manager().read_record("alpha").unwrap().token,
+        alpha.token
+    );
+
+    // The copy was already bad when the plan ran, so the plan blocks
+    // on a subset it couldn't judge. That row keeps the prior prompt
+    // first, which is the opposite composition from the leg above.
+    let (fixture, alpha, _beta) = pending_and_dead_lanes();
+    let registry = fixture.root.join("registry");
+    let new_token = pending_journal_new_token(&registry, &alpha.token);
+    let new_carry = super::unrestored_carry(&registry, "alpha", &new_token, &["old-9"]);
+    fs::write(&new_carry, "{ not json\n").unwrap();
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "alpha", "action": "revived", "pane_id": alpha.pane_id,
+                "orphan_custody_unrestored": ["old-2"]}]),
+    );
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &only_alpha(&fixture),
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "alpha");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-2", "old-1"]),
+        "a blocked subset cleared the prior row: {report}"
+    );
+    let warnings = row["warnings"].to_string();
+    assert!(
+        warnings.matches("may stand unnamed").count() == 1 && !warnings.contains("old-9"),
+        "{report}"
+    );
+    assert_eq!(
+        fixture.manager().read_record("alpha").unwrap().token,
+        alpha.token
+    );
+
+    // Absence before the locks proves nothing, unlike the strict
+    // absence in the blocked matrix. Failing at `revive-before-locks`
+    // is essential, since a revive that reached its locked reading
+    // would judge the empty set honestly and launch clean.
+    let fixture = Fixture::new();
+    let old = dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "lane", "action": "revived", "pane_id": old.pane_id,
+                "orphan_custody_unrestored": ["old-2"]}]),
+    );
+    let deleted = carry.clone();
+    super::super::revive::act_once("revive-before-first-capture", move || {
+        fs::remove_file(&deleted).unwrap();
+    });
+    super::super::revive::fail_once("revive-before-locks");
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &config(&fixture, None),
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "lane");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("revive-before-locks"),
+        "{report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "best-effort absence erased a strict plan: {report}"
+    );
+    assert!(!row.to_string().contains("old-2"), "{report}");
+    assert!(!carry.exists());
+    assert_eq!(fixture.manager().load("lane").unwrap().token, old.token);
+}
+
+#[test]
+fn a_journal_union_doesnt_lose_the_winner_when_the_journal_goes() {
+    // #3437 review: restore's one-token standing reader names every
+    // copy a pending journal reaches, but the row could only stamp
+    // the plan's token — usually the journal's old one. That marker
+    // claimed more than the row had proved, so once the journal went
+    // and the winner's carry broke, the next attempt read the marker
+    // against the winner's token, dropped the prior row whole, and
+    // lost ids an unmarked row would have kept by name. The union
+    // here is the journal old copy's `old-1`, read first, beside a
+    // third-token record's `winner-1`; neither row spends anything,
+    // because no revive here judged the lane.
+    let (fixture, alpha, _beta) = pending_and_dead_lanes();
+    let registry = fixture.root.join("registry");
+    let path = registry.join("agents/alpha/agent.json");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace(&alpha.token, "replacement-generation")).unwrap();
+    let winner_carry =
+        super::unrestored_carry(&registry, "alpha", "replacement-generation", &["winner-1"]);
+    let restore_config = RestoreConfig {
+        agents: Some(vec!["alpha".to_owned()]),
+        ..config(&fixture, None)
+    };
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "alpha");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("names neither of"),
+        "{report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "winner-1"]),
+        "the journal's union didn't name both generations, old copy first: {report}"
+    );
+    assert!(
+        row.get("orphan_custody_generation").is_none(),
+        "one token's marker claimed a union no one generation proved: {report}"
+    );
+    assert_eq!(
+        row["orphan_custody_display_unbound"], true,
+        "the row didn't carry the reason it took no marker: {report}"
+    );
+    assert!(
+        row.get("orphan_custody_consumable").is_none(),
+        "a refused row claimed a consumable subset: {report}"
+    );
+    assert_eq!(carry_ids(&winner_carry), json!(["winner-1"]));
+
+    // The journal goes — somebody settles the replacement by hand —
+    // and the winner's carry breaks before the next attempt, so the
+    // prior row is the only place either prompt is still named. This
+    // attempt meets a plain single-record shape, which is exactly
+    // where a stale marker used to drop the row and where a fresh
+    // one mustn't now be stamped over it.
+    let journal = registry.join(format!(".revives/{}.json", alpha.token));
+    fs::remove_file(&journal).unwrap();
+    fs::write(&winner_carry, "{ not json\n").unwrap();
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &restore_config,
+        &RestoreOptions {
+            force: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    let row = agent_row(&again, "alpha");
+    assert_eq!(row["action"], "refused", "{again}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unrestored replace queue custody carry"),
+        "{again}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "winner-1"]),
+        "the damaged carry's attempt lost prompts only the prior row named: {again}"
+    );
+    assert!(
+        row.get("orphan_custody_generation").is_none(),
+        "the single standing token got stamped over the old union: {again}"
+    );
+    assert_eq!(row["orphan_custody_display_unbound"], true, "{again}");
+    assert!(
+        row.get("orphan_custody_consumable").is_none(),
+        "a refusal past damage claimed a consumable subset: {again}"
+    );
+    assert!(
+        winner_carry.is_file() && fs::read_to_string(&winner_carry).unwrap() == "{ not json\n",
+        "the damaged carry didn't stand as it was found"
+    );
+    assert!(!journal.exists(), "restore brought the journal back");
+    assert_eq!(
+        fixture.manager().read_record("alpha").unwrap().token,
+        "replacement-generation",
+        "restore minted a generation past the damage"
+    );
+}
+
+/// Name `former-generation` in `name`'s lineage, so a switch
+/// journal under that token belongs to the lane by token rather
+/// than by the name inside it (#3437 review).
+fn former_token_in_lineage(fixture: &Fixture, name: &str) {
+    former_token_named_in_lineage(fixture, name, "former-generation");
+}
+
+/// [`former_token_in_lineage`] under the caller's token, so two
+/// lanes in one restore can each hold their own former journal.
+fn former_token_named_in_lineage(fixture: &Fixture, name: &str, token: &str) {
+    let mut record = fixture.manager().read_record(name).unwrap();
+    record
+        .extra
+        .insert("former_tokens".to_owned(), json!([token]));
+    fixture.manager().save(&record).unwrap();
+}
+
+/// A sound switch journal under `former-generation` holding `ids`,
+/// written wherever the caller stands so a checkpoint can land one
+/// after a plan (#3437 review). No marker names its session, so
+/// the lineage is its only proof: the filename and the document's
+/// starting token are both the former generation the record names
+/// through [`former_token_in_lineage`], no queue custody stands
+/// beside either token, and there's no replace target, which is
+/// the whole of the loser judgement (#3437 loser retirement).
+fn write_former_switch_journal(registry: &Path, name: &str, ids: &[&str]) -> PathBuf {
+    write_switch_journal(registry, name, "former-generation", "former-session", ids)
+}
+
+/// [`write_former_switch_journal`] under the caller's token and
+/// session, so the same sound `exited` document can stand as the
+/// owed current generation beside the loser.
+fn write_switch_journal(
+    registry: &Path,
+    name: &str,
+    token: &str,
+    session: &str,
+    ids: &[&str],
+) -> PathBuf {
+    let journal = registry.join(format!(".restarts/{token}.json"));
+    agent::create_private_directory(
+        journal.parent().unwrap(),
+        "test restart journals",
+        false,
+        false,
+    )
+    .unwrap();
+    agent::atomic_json(
+        &journal,
+        &json!({
+            "schema": "agentctl-restart/v1", "name": name,
+            "token": token, "session": session,
+            "phase": "exited",
+            "discarded_queued_input": [], "stopped_background_items": [],
+            "harness_switch": {"from": "codex", "from_session": "codex-session",
+                "harness": "codex", "profile": "codex-fast", "session": session},
+            "replace": Value::Null,
+            "orphan_custody_unrestored": ids,
+        }),
+    )
+    .unwrap();
+    journal
+}
+
+/// The exact `retired_switch_journals` row for the former switch
+/// journal at `token`, whose judged bytes are `bytes`. The digest
+/// is the journal's identity beside its masked path, and the real
+/// quarantine file carries it in its name, so the masked
+/// destination hashes the token and digest together.
+fn expected_retirement(
+    registry: &Path,
+    token: &str,
+    bytes: &[u8],
+    ids: &[&str],
+    dry_run: bool,
+) -> Value {
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    json!({
+        "journal": format!(
+            "{}/{}.json",
+            registry.join(".restarts").display(),
+            crate::subagents::token_marker(token),
+        ),
+        "journal_sha256": digest,
+        "quarantine": format!(
+            "{}/{}.json",
+            registry.join(".restarts/custody/retired").display(),
+            crate::subagents::token_marker(&format!("{token}.{digest}")),
+        ),
+        "operation": "interrupted harness switch",
+        "phase": "exited",
+        "unrestored": ids,
+        "dry_run": dry_run,
+    })
+}
+
+/// Where the real run files that journal, digest included.
+fn quarantine_at(registry: &Path, token: &str, bytes: &[u8]) -> PathBuf {
+    registry.join(format!(
+        ".restarts/custody/retired/{token}.{:x}.json",
+        Sha256::digest(bytes)
+    ))
+}
+
+/// One retirement as an earlier attempt saved it: masked paths,
+/// the judged bytes' digest, and the prompts only it held. The
+/// same journal marker under another digest is a second journal
+/// that landed at that path, never the first one again.
+fn saved_retirement(journal: &str, digest: char, ids: &[&str]) -> Value {
+    json!({
+        "journal": format!("/registry/.restarts/sha256:{journal}.json"),
+        "journal_sha256": digest.to_string().repeat(64),
+        "quarantine": format!(
+            "/registry/.restarts/custody/retired/sha256:{}.json",
+            digest.to_string().repeat(12)
+        ),
+        "operation": "interrupted harness switch",
+        "phase": "exited",
+        "unrestored": ids,
+        "dry_run": false,
+    })
+}
+
+/// [`saved_retirement`] as a real restore's internal dry plan
+/// wrote it into the persisted report: the same shape, with the
+/// dry flag saying no file ever moved.
+fn saved_planned_retirement(journal: &str, digest: char, ids: &[&str]) -> Value {
+    let mut row = saved_retirement(journal, digest, ids);
+    row["dry_run"] = json!(true);
+    row
+}
+
+/// An incomplete attempt of this boot and epoch at one candidate
+/// report location, on the identity terms every reader takes.
+fn prior_attempt_at(fixture: &Fixture, directory: &Path, document: Value) {
+    let registry = fixture.root.join("registry");
+    let mut document = document;
+    document["schema"] = json!("agentctl-restore-report/v1");
+    document["registry_id"] = json!(crate::restore::team_key(&registry));
+    document["registry_path"] = json!(fs::canonicalize(&registry)
+        .unwrap_or_else(|_| registry.clone())
+        .display()
+        .to_string());
+    document["boot_id"] = json!(BOOT);
+    document["epoch"] = json!({"boot_id": BOOT, "user_manager": "invocation:manager-a"});
+    document["complete"] = json!(false);
+    document["in_progress"] = json!(true);
+    if document.get("coordinator").is_none() {
+        document["coordinator"] = Value::Null;
+    }
+    fs::create_dir_all(directory).unwrap();
+    fs::write(directory.join(format!("{BOOT}.json")), document.to_string()).unwrap();
+}
+
+/// A configuration with no explicit report directory, which is
+/// what makes the current and older candidate locations count.
+fn config_reading_every_report_location(fixture: &Fixture) -> RestoreConfig {
+    let registry = fixture.root.join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    fs::write(
+        registry.join("restore.json"),
+        json!({"schema": "agentctl-restore/v1", "startup_delay_seconds": 0}).to_string(),
+    )
+    .unwrap();
+    let config = RestoreConfig::load(&registry).unwrap();
+    assert!(config.report_dir.is_none());
+    config
+}
+
+/// The registry byte for byte, the restore's own lock aside: a dry
+/// run legitimately creates `.restore.lock` to try-lock it, and
+/// nothing else may move.
+fn registry_files(registry: &Path) -> super::revive::FileSnapshot {
+    super::revive::files(registry)
+        .into_iter()
+        .filter(|(path, _)| path != Path::new(".restore.lock") && !path.starts_with("locks"))
+        .collect()
+}
+
+#[test]
+fn a_restore_dry_run_names_an_owed_switch_and_plans_a_loser_without_moving_it() {
+    // Restore's half of the fence call (#3437 loser retirement).
+    // One dry restore meets both journals, because that's the
+    // shape a boot really finds them in: the lineage-proved former
+    // copy plans as a retirement on its lane's revive row, while
+    // the current token's `exited` switch still fences its lane
+    // outright, since adoption never made its owed launch, slot
+    // rebind and notice safe to launch past. Neither row may move
+    // a byte, so the whole registry answers for both at once.
+    let fixture = Fixture::new();
+    let loser = dead_named(&fixture, "loser-lane");
+    let owed = dead_named(&fixture, "owed-lane");
+    former_token_in_lineage(&fixture, "loser-lane");
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "loser-lane", &loser.token, &["old-1"]);
+    let journal = write_former_switch_journal(&registry, "loser-lane", &["journal-1"]);
+    let journal_bytes = fs::read(&journal).unwrap();
+    super::unrestored_carry(&registry, "owed-lane", &owed.token, &["old-2"]);
+    let owed_journal = write_switch_journal(
+        &registry,
+        "owed-lane",
+        &owed.token,
+        "owed-session",
+        &["owed-1"],
+    );
+    let restore_config = config(&fixture, None);
+    let before = registry_files(&registry);
+    let dry = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &restore_config,
+        &RestoreOptions {
+            dry_run: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+
+    // The loser doesn't block the revive it would once have pinned
+    // forever. The row plans the real run's retirement with the
+    // token masked in both paths, and the custody union names the
+    // journal's prompt beside the carry's.
+    let row = agent_row(&dry, "loser-lane");
+    assert_eq!(row["action"], "revive", "{dry}");
+    assert_eq!(row["dry_run"], true, "{dry}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "the dry row dropped the loser's custody: {dry}"
+    );
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "former-generation",
+            &journal_bytes,
+            &["journal-1"],
+            true,
+        )]),
+        "the planned retirement wasn't the real run's, digest included: {dry}"
+    );
+    assert!(
+        !row.to_string().contains("former-generation"),
+        "the dry row quoted the raw former token: {dry}"
+    );
+    assert!(
+        row["warnings"]
+            .to_string()
+            .contains("a real run would retire"),
+        "{dry}"
+    );
+
+    // The owed switch is the other direction. The dry restore
+    // launches nothing past it and retires nothing for it, but the
+    // fence still names the operation, its phase, the rerun that
+    // finishes it, and every prompt it leaves standing.
+    let row = agent_row(&dry, "owed-lane");
+    assert_eq!(row["action"], "refused", "{dry}");
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("interrupted harness switch in its exited phase")
+            && reason.contains("rerun that restart, switch, or replace"),
+        "{dry}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-2", "owed-1"]),
+        "the fence didn't name the owed switch's ids: {dry}"
+    );
+    assert!(
+        row["warnings"].to_string().contains("owed-1"),
+        "the refused row's warning didn't name the owed ids: {dry}"
+    );
+    assert!(
+        row.get("retired_switch_journals").is_none(),
+        "an owed current-token switch planned as a loser: {dry}"
+    );
+    assert_eq!(dry["would_complete"], false, "{dry}");
+
+    assert_eq!(
+        registry_files(&registry),
+        before,
+        "a dry restore moved, adopted or quarantined a file"
+    );
+    assert!(journal.is_file() && owed_journal.is_file());
+    assert!(
+        !registry.join(".restarts/custody/retired").exists(),
+        "a dry restore created the quarantine"
+    );
+    assert!(
+        !fixture.root.join("reports").exists(),
+        "a dry restore wrote a report"
+    );
+}
+
+#[test]
+fn a_real_restore_retires_a_loser_revives_the_lane_and_spends_the_union_once() {
+    // The remedy beside the dry plan (#3437 loser retirement,
+    // review blocker 6). A dry row can't prove the journal moved,
+    // the lane came back, or the prompts the journal held alone
+    // reached the carry the report then spent. The empty loser
+    // rides in the same restore, because its row is the one an
+    // ids-only report would call clean.
+    let fixture = Fixture::new();
+    let loser = dead_named(&fixture, "loser-lane");
+    let empty = dead_named(&fixture, "empty-lane");
+    former_token_in_lineage(&fixture, "loser-lane");
+    former_token_named_in_lineage(&fixture, "empty-lane", "empty-former-generation");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "loser-lane", &loser.token, &["old-1"]);
+    let journal = write_former_switch_journal(&registry, "loser-lane", &["journal-1"]);
+    let journal_bytes = fs::read(&journal).unwrap();
+    let empty_journal = write_switch_journal(
+        &registry,
+        "empty-lane",
+        "empty-former-generation",
+        "empty-former-session",
+        &[],
+    );
+    let empty_bytes = fs::read(&empty_journal).unwrap();
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+
+    assert_eq!(report["complete"], true, "{report}");
+    let row = agent_row(&report, "loser-lane");
+    assert_eq!(row["action"], "revived", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "the revived row dropped the journal's prompt: {report}"
+    );
+    assert_eq!(
+        row["orphan_custody_consumable"],
+        json!(["old-1", "journal-1"]),
+        "the judged subset wasn't the whole union: {report}"
+    );
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "former-generation",
+            &journal_bytes,
+            &["journal-1"],
+            false,
+        )]),
+        "the real retirement didn't replace the plan's row exactly: {report}"
+    );
+    assert!(
+        !row.to_string().contains("former-generation"),
+        "the revived row quoted the raw former token: {report}"
+    );
+    assert!(
+        row["warnings"].to_string().contains("retired interrupted")
+            && row["warnings"].to_string().contains("journal-1"),
+        "the warning didn't name the retirement and its prompt: {report}"
+    );
+    assert!(!journal.exists(), "the loser still pins the lane");
+    assert_eq!(
+        fs::read(quarantine_at(
+            &registry,
+            "former-generation",
+            &journal_bytes
+        ))
+        .unwrap(),
+        journal_bytes,
+        "the quarantined journal isn't the judged file byte for byte"
+    );
+    // The durable report names the union, and only then does the
+    // carry go: neither the old token's copy nor the published
+    // generation's may report those prompts again.
+    let recorded =
+        crate::restore::read_report(&fixture.root.join("reports").join(format!("{BOOT}.json")))
+            .unwrap();
+    assert_eq!(recorded["agents"], report["agents"], "{recorded}");
+    assert!(!carry.exists(), "the finished restore left the old carry");
+    let published = published_carry_gone(&fixture, "loser-lane", &report);
+    assert_ne!(published, loser.token);
+    assert_eq!(
+        row["orphan_custody_generation"],
+        json!(crate::subagents::token_marker(&published)),
+        "{report}"
+    );
+    // Ordinary work resumes on the lane the copy used to pin.
+    let record = fixture.manager().load("loser-lane").unwrap();
+    fixture.manager().save(&record).unwrap();
+
+    let row = agent_row(&report, "empty-lane");
+    assert_eq!(row["action"], "revived", "{report}");
+    assert!(
+        row.get("orphan_custody_unrestored").is_none(),
+        "an empty loser invented prompts: {report}"
+    );
+    assert_eq!(row["orphan_custody_consumable"], json!([]), "{report}");
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "empty-former-generation",
+            &empty_bytes,
+            &[],
+            false,
+        )]),
+        "the retirement-only row read as clean: {report}"
+    );
+    assert!(!empty_journal.exists());
+    assert_eq!(
+        fs::read(quarantine_at(
+            &registry,
+            "empty-former-generation",
+            &empty_bytes
+        ))
+        .unwrap(),
+        empty_bytes
+    );
+    assert_ne!(
+        fixture.manager().load("empty-lane").unwrap().token,
+        empty.token
+    );
+
+    // The replay is the report the owner keeps meeting, so both
+    // mutations stand in it exactly as the real run made them.
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["replayed"], true, "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+}
+
+#[test]
+fn an_earlier_attempts_retirements_survive_the_winner_removed_entries_and_replay() {
+    // #3437 loser retirement, review blocker 5 on the real path.
+    // The unit test pins the readers; this is the report the
+    // owner actually meets, where a lane the current attempt
+    // rows cleanly, a lane only a legacy report reached, a
+    // replacement holding an old name, and lanes that left the
+    // registry all have to keep mutations another location
+    // recorded. Their stale ids mustn't ride along with them.
+    let fixture = Fixture::new();
+    for name in [
+        "winner-lane",
+        "clean-lane",
+        "only-lane",
+        "gated-lane",
+        "replacement-lane",
+    ] {
+        alive_named_lane(&fixture, name);
+    }
+    let registry = fixture.root.join("registry");
+    let first = saved_retirement("111111111111", 'a', &["journal-1"]);
+    let recreated = saved_retirement("111111111111", 'b', &["journal-2"]);
+    let third = saved_retirement("333333333333", 'c', &[]);
+    let clean = saved_retirement("555555555555", 'd', &[]);
+    let only = saved_retirement("666666666666", 'e', &[]);
+    let gated = saved_retirement("777777777777", 'f', &[]);
+    let replacement_one = saved_retirement("888888888888", '1', &["old-journal"]);
+    let replacement_two = saved_retirement("999999999999", '2', &[]);
+    let gone_one = saved_retirement("aaaaaaaaaaaa", '3', &["gone-journal"]);
+    let gone_two = saved_retirement("bbbbbbbbbbbb", '4', &[]);
+    let gone_three = saved_retirement("cccccccccccc", '5', &[]);
+    let retired_gone_one = saved_retirement("dddddddddddd", '6', &[]);
+    let retired_gone_two = saved_retirement("eeeeeeeeeeee", '7', &[]);
+    let legacy_gone = saved_retirement("ffffffffffff", '8', &[]);
+    let row_gone = saved_retirement("121212121212", '9', &[]);
+    prior_attempt_at(
+        &fixture,
+        &registry.join("restore/reports"),
+        json!({"agents": [
+            {"name": "winner-lane", "action": "refused", "reason": "it refused then",
+             "orphan_custody_unrestored": ["new-1"],
+             "orphan_custody_retracted": ["old-2"],
+             "retired_switch_journals": [first.clone()]},
+            {"name": "clean-lane", "action": "skipped", "reason": "nothing then"},
+            {"name": "replacement-lane", "action": "refused", "reason": "it refused then",
+             "orphan_custody_unrestored": ["old-9"],
+             "orphan_custody_generation":
+                 crate::subagents::token_marker("the-generation-that-died"),
+             "retired_switch_journals": [replacement_one.clone()]},
+        ],
+        "unjudged_lane_custody": [
+            {"name": "gated-lane", "retired_switch_journals": [gated.clone()]},
+        ],
+        "removed_lane_custody": [
+            {"name": "gone-lane", "orphan_custody_unrestored": ["new-gone"],
+             "retired_switch_journals": [gone_one.clone()]},
+            {"name": "retired-gone", "retired_switch_journals": [retired_gone_one.clone()]},
+        ]}),
+    );
+    prior_attempt_at(
+        &fixture,
+        &registry.join("restore-reports"),
+        json!({"agents": [
+            {"name": "winner-lane", "action": "revived",
+             "orphan_custody_unrestored": ["old-2", "stale-1"],
+             "retired_switch_journals": [first.clone(), recreated.clone()]},
+            {"name": "clean-lane", "action": "revived",
+             "orphan_custody_unrestored": ["stale-clean"],
+             "retired_switch_journals": [clean.clone()]},
+            {"name": "only-lane", "action": "revived",
+             "retired_switch_journals": [only.clone()]},
+            {"name": "replacement-lane", "action": "revived",
+             "orphan_custody_unrestored": ["stale-9"],
+             "retired_switch_journals": [replacement_two.clone()]},
+            {"name": "row-gone", "action": "revived",
+             "retired_switch_journals": [row_gone.clone()]},
+        ],
+        "removed_lane_custody": [
+            {"name": "gone-lane", "orphan_custody_unrestored": ["old-gone"],
+             "retired_switch_journals": [gone_one.clone(), gone_two.clone()]},
+            {"name": "retired-gone", "orphan_custody_unrestored": ["stale-gone"],
+             "retired_switch_journals": [retired_gone_two.clone()]},
+            {"name": "legacy-retired-gone", "retired_switch_journals": [legacy_gone.clone()]},
+        ]}),
+    );
+    prior_attempt_at(
+        &fixture,
+        &registry.join("agents/restore-reports"),
+        json!({"agents": [
+            {"name": "winner-lane", "action": "skipped",
+             "orphan_custody_unrestored": ["staler-1"],
+             "retired_switch_journals": [third.clone()]},
+        ],
+        "removed_lane_custody": [
+            {"name": "gone-lane", "orphan_custody_unrestored": ["staler-gone"],
+             "retired_switch_journals": [gone_three.clone()]},
+        ]}),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = config_reading_every_report_location(&fixture);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    let expected_rows = [
+        ("winner-lane", json!([first, recreated, third])),
+        ("clean-lane", json!([clean])),
+        ("only-lane", json!([only])),
+        ("gated-lane", json!([gated])),
+        (
+            "replacement-lane",
+            json!([replacement_one, replacement_two]),
+        ),
+    ];
+    for (name, mutations) in &expected_rows {
+        let row = agent_row(&report, name);
+        assert_eq!(row["action"], "skipped", "{name}: {report}");
+        assert_eq!(
+            row["retired_switch_journals"], *mutations,
+            "{name} lost a retirement another location recorded: {report}"
+        );
+        assert!(
+            row.get("orphan_custody_consumable").is_none(),
+            "{name} looked spendable: {report}"
+        );
+    }
+    // The winner's ids stand, and every other lane's row is its
+    // retirement alone. The replacement is the sharpest case:
+    // its predecessor's prompts go because the marker provably
+    // differs, and the retirements that predecessor's attempts
+    // made still happened.
+    assert_eq!(
+        agent_row(&report, "winner-lane")["orphan_custody_unrestored"],
+        json!(["new-1"]),
+        "{report}"
+    );
+    assert_eq!(
+        agent_row(&report, "winner-lane")["orphan_custody_retracted"],
+        json!(["old-2"]),
+        "{report}"
+    );
+    for name in ["clean-lane", "only-lane", "gated-lane", "replacement-lane"] {
+        assert!(
+            agent_row(&report, name)
+                .get("orphan_custody_unrestored")
+                .is_none(),
+            "{name} kept ids nobody proved were its own: {report}"
+        );
+    }
+
+    let removed = report["removed_lane_custody"].as_array().unwrap();
+    assert_eq!(
+        removed
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "gone-lane",
+            "legacy-retired-gone",
+            "retired-gone",
+            "row-gone"
+        ],
+        "{report}"
+    );
+    let entry = |name: &str| removed.iter().find(|entry| entry["name"] == name).unwrap();
+    assert_eq!(
+        entry("gone-lane")["orphan_custody_unrestored"],
+        json!(["new-gone"]),
+        "{report}"
+    );
+    assert_eq!(
+        entry("gone-lane")["retired_switch_journals"],
+        json!([gone_one, gone_two, gone_three]),
+        "the removed entry lost a location's retirement: {report}"
+    );
+    for (name, mutations) in [
+        ("legacy-retired-gone", json!([legacy_gone])),
+        ("retired-gone", json!([retired_gone_one, retired_gone_two])),
+        ("row-gone", json!([row_gone])),
+    ] {
+        assert_eq!(
+            entry(name)["retired_switch_journals"],
+            mutations,
+            "{name} didn't stand on its retirement alone: {report}"
+        );
+        assert!(
+            entry(name).get("orphan_custody_unrestored").is_none(),
+            "{name} gained stale ids: {report}"
+        );
+    }
+    assert!(
+        removed.iter().all(|entry| {
+            entry.get("orphan_custody_consumable").is_none()
+                && entry.get("orphan_custody_generation").is_none()
+        }),
+        "a removed entry looked spendable: {report}"
+    );
+
+    // The completed document on disk, its replay, and the forced
+    // run the driver makes next all name the same mutations. A
+    // forced run reads this report beside the legacy ones, so a
+    // duplicate there would show up as a second retirement.
+    let recorded = crate::restore::read_report(
+        &registry
+            .join("restore/reports")
+            .join(format!("{BOOT}.json")),
+    )
+    .unwrap();
+    assert_eq!(recorded["agents"], report["agents"], "{recorded}");
+    assert_eq!(
+        recorded["removed_lane_custody"], report["removed_lane_custody"],
+        "{recorded}"
+    );
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+    assert_eq!(
+        again["removed_lane_custody"], report["removed_lane_custody"],
+        "the replay dropped a gone lane's retirement: {again}"
+    );
+    let forced = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            force: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(forced["complete"], true, "{forced}");
+    for (name, mutations) in &expected_rows {
+        assert_eq!(
+            agent_row(&forced, name)["retired_switch_journals"],
+            *mutations,
+            "the forced run lost or duplicated {name}'s retirement: {forced}"
+        );
+    }
+    assert_eq!(
+        agent_row(&forced, "winner-lane")["orphan_custody_unrestored"],
+        json!(["new-1"]),
+        "{forced}"
+    );
+    assert_eq!(
+        forced["removed_lane_custody"], report["removed_lane_custody"],
+        "the forced run rewrote the removed entries: {forced}"
+    );
+}
+
+#[test]
+fn a_resumed_row_keeps_a_retirement_only_another_location_recorded() {
+    // #3437 loser retirement, review blocker 5, the resumed
+    // half. Only the strict current report resumes a lane, so
+    // it's the one row a display union can still miss: the lane
+    // comes back alive, its row lands in the completed report,
+    // and a retirement a legacy attempt recorded has to land
+    // there with it or every replay loses the mutation. The
+    // clean and replacement shapes ride along, since neither
+    // holds an id that could carry the retirement in.
+    let fixture = Fixture::new();
+    let resumed = alive_named_lane(&fixture, "resumed-lane");
+    let clean = alive_named_lane(&fixture, "clean-resumed");
+    let replacement = alive_named_lane(&fixture, "replacement-resumed");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "resumed-lane", &resumed.token, &["old-1"]);
+    let first = saved_retirement("111111111111", 'a', &["journal-1"]);
+    let legacy_only = saved_retirement("222222222222", 'b', &[]);
+    let clean_mutation = saved_retirement("333333333333", 'c', &[]);
+    let replacement_one = saved_retirement("444444444444", 'd', &["old-journal"]);
+    let replacement_two = saved_retirement("555555555555", 'e', &[]);
+    prior_attempt_at(
+        &fixture,
+        &registry.join("restore/reports"),
+        json!({"agents": [
+            {"name": "resumed-lane", "action": "revived", "pane_id": resumed.pane_id,
+             "orphan_custody_unrestored": ["old-1"],
+             "orphan_custody_consumable": ["old-1"],
+             "orphan_custody_generation": crate::subagents::token_marker(&resumed.token),
+             "retired_switch_journals": [first.clone()]},
+            {"name": "clean-resumed", "action": "revived", "pane_id": clean.pane_id,
+             "orphan_custody_consumable": [],
+             "orphan_custody_generation": crate::subagents::token_marker(&clean.token)},
+            {"name": "replacement-resumed", "action": "revived",
+             "pane_id": replacement.pane_id,
+             "orphan_custody_unrestored": ["old-9"],
+             "orphan_custody_consumable": ["old-9"],
+             "orphan_custody_generation":
+                 crate::subagents::token_marker("the-generation-that-died"),
+             "retired_switch_journals": [replacement_one.clone()]},
+        ]}),
+    );
+    prior_attempt_at(
+        &fixture,
+        &registry.join("restore-reports"),
+        json!({"agents": [
+            {"name": "resumed-lane", "action": "revived",
+             "orphan_custody_unrestored": ["stale-1"],
+             "retired_switch_journals": [first.clone(), legacy_only.clone()]},
+            {"name": "clean-resumed", "action": "revived",
+             "orphan_custody_unrestored": ["stale-clean"],
+             "retired_switch_journals": [clean_mutation.clone()]},
+            {"name": "replacement-resumed", "action": "revived",
+             "orphan_custody_unrestored": ["stale-9"],
+             "retired_switch_journals": [replacement_two.clone()]},
+        ]}),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = config_reading_every_report_location(&fixture);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+
+    assert_eq!(report["complete"], true, "{report}");
+    for (name, mutations) in [
+        ("resumed-lane", json!([first, legacy_only])),
+        ("clean-resumed", json!([clean_mutation])),
+        (
+            "replacement-resumed",
+            json!([replacement_one, replacement_two]),
+        ),
+    ] {
+        let row = agent_row(&report, name);
+        assert_eq!(row["action"], "revived", "{name}: {report}");
+        assert_eq!(row["resumed"], true, "{name} wasn't resumed: {report}");
+        assert_eq!(
+            row["retired_switch_journals"], mutations,
+            "{name} lost the retirement only the legacy report recorded: {report}"
+        );
+    }
+    assert_eq!(
+        agent_row(&report, "resumed-lane")["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "the legacy report's stale ids rode in with its retirement: {report}"
+    );
+    assert_eq!(
+        agent_row(&report, "resumed-lane")["orphan_custody_consumable"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    assert!(
+        !carry.exists(),
+        "completion didn't spend the resumed lane's carry"
+    );
+    for name in ["clean-resumed", "replacement-resumed"] {
+        let row = agent_row(&report, name);
+        assert!(
+            row.get("orphan_custody_unrestored").is_none(),
+            "{name} kept ids nobody proved were its own: {report}"
+        );
+        assert_eq!(row["orphan_custody_consumable"], json!([]), "{report}");
+    }
+
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(
+        again["agents"], report["agents"],
+        "the replay lost a resumed lane's retirement: {again}"
+    );
+}
+
+#[test]
+fn a_prior_reports_planned_retirements_keep_nothing_standing() {
+    // #3437 loser retirement, second review blocker 4, on the
+    // real path. The unit test pins the readers; this is the
+    // report the owner meets, where a gated attempt seeds the
+    // unjudged entries, the retry rows the lanes, and the replay
+    // and forced run follow. A plan beside a real retirement, two
+    // plans for one journal under different digests, an empty-id
+    // plan alone in a row, an unjudged entry and removed entries
+    // all stand in the prior reports, because every saved
+    // retirement the earlier tests planted was real.
+    let fixture = Fixture::new();
+    for name in ["planned-lane", "empty-planned", "gated-planned"] {
+        alive_named_lane(&fixture, name);
+    }
+    let registry = fixture.root.join("registry");
+    let real = saved_retirement("111111111111", 'a', &["journal-1"]);
+    let gone_real = saved_retirement("555555555555", 'f', &[]);
+    let shadow_real = saved_retirement("999999999999", '3', &[]);
+    prior_attempt_at(
+        &fixture,
+        &registry.join("restore/reports"),
+        json!({"agents": [
+            {"name": "planned-lane", "action": "refused", "reason": "it refused then",
+             "orphan_custody_unrestored": ["new-1"],
+             "warnings": ["an unrelated warning",
+                 "superseded switch journal retirement: a real run would retire a copy"],
+             "retired_switch_journals": [real.clone(),
+                 saved_planned_retirement("222222222222", 'b', &["planned-1"])]},
+            {"name": "empty-planned", "action": "refused", "reason": "it refused then",
+             "orphan_custody_display_unbound": true,
+             "retired_switch_journals": [saved_planned_retirement("444444444444", 'e', &[])]},
+        ],
+        "unjudged_lane_custody": [
+            {"name": "gated-planned",
+             "retired_switch_journals": [saved_planned_retirement("666666666666", '0', &[])]},
+        ],
+        "removed_lane_custody": [
+            {"name": "gone-lane", "orphan_custody_unrestored": ["new-gone"],
+             "retired_switch_journals": [gone_real.clone(),
+                 saved_planned_retirement("777777777777", '1', &[])]},
+            {"name": "dry-gone",
+             "retired_switch_journals": [saved_planned_retirement("888888888888", '2', &[])]},
+            {"name": "shadow-gone",
+             "retired_switch_journals": [saved_planned_retirement("aaaaaaaaaaaa", '4', &[])]},
+        ]}),
+    );
+    prior_attempt_at(
+        &fixture,
+        &registry.join("restore-reports"),
+        json!({"agents": [
+            {"name": "planned-lane", "action": "refused",
+             "orphan_custody_unrestored": ["stale-1"],
+             "retired_switch_journals": [saved_planned_retirement("222222222222", 'c', &["planned-2"])]},
+        ],
+        "removed_lane_custody": [
+            {"name": "gone-lane",
+             "retired_switch_journals": [saved_planned_retirement("bbbbbbbbbbbb", '5', &[])]},
+            {"name": "shadow-gone", "retired_switch_journals": [shadow_real.clone()]},
+        ]}),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = config_reading_every_report_location(&fixture);
+
+    // Herdr staying down is where the seeding can be seen whole:
+    // the strict rows stand in the incomplete final, the unjudged
+    // entries stand beside them, and no plan may be in either.
+    let mut down_config = restore_config.clone();
+    down_config.herdr_wait_seconds = 0;
+    fixture.client.fail_panes.store(true, Ordering::Relaxed);
+    let down = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &down_config,
+        &options(None),
+    )
+    .unwrap();
+    fixture.client.fail_panes.store(false, Ordering::Relaxed);
+    assert_eq!(down["complete"], false, "{down}");
+    assert!(
+        !down.to_string().contains("\"dry_run\":true")
+            && !down.to_string().contains("would retire"),
+        "a gated attempt seeded a plan: {down}"
+    );
+    assert_eq!(
+        down["unjudged_lane_custody"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect::<Vec<_>>(),
+        vec!["planned-lane"],
+        "a plan alone kept an unjudged entry standing: {down}"
+    );
+    assert_eq!(
+        down["unjudged_lane_custody"][0]["retired_switch_journals"],
+        json!([real.clone()]),
+        "{down}"
+    );
+    let seeded = agent_row(&down, "planned-lane");
+    assert_eq!(
+        seeded["retired_switch_journals"],
+        json!([real.clone()]),
+        "{down}"
+    );
+    assert!(
+        seeded["warnings"]
+            .to_string()
+            .contains("an unrelated warning"),
+        "scrubbing the plan took an unrelated warning: {down}"
+    );
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    assert!(
+        !report.to_string().contains("\"dry_run\":true")
+            && !report.to_string().contains("would retire"),
+        "the completed report kept a plan: {report}"
+    );
+    let row = agent_row(&report, "planned-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([real]),
+        "two plans for one journal rode beside the real retirement: {report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["new-1"]),
+        "{report}"
+    );
+    for name in ["empty-planned", "gated-planned"] {
+        let row = agent_row(&report, name);
+        assert_eq!(row["action"], "skipped", "{name}: {report}");
+        assert!(
+            row.get("retired_switch_journals").is_none()
+                && row.get("orphan_custody_display_unbound").is_none()
+                && row.get("orphan_custody_generation").is_none(),
+            "{name} kept a plan or a claim over no prompt: {report}"
+        );
+    }
+    let removed = report["removed_lane_custody"].as_array().unwrap();
+    assert_eq!(
+        removed
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect::<Vec<_>>(),
+        vec!["gone-lane", "shadow-gone"],
+        "{report}"
+    );
+    let entry = |name: &str| removed.iter().find(|entry| entry["name"] == name).unwrap();
+    assert_eq!(
+        entry("gone-lane")["retired_switch_journals"],
+        json!([gone_real])
+    );
+    assert_eq!(
+        entry("shadow-gone")["retired_switch_journals"],
+        json!([shadow_real]),
+        "the dry entry shadowed the real one: {report}"
+    );
+
+    // The replay and the forced run the driver makes next name
+    // the same real mutations and no plan at all.
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+    assert_eq!(
+        again["removed_lane_custody"],
+        report["removed_lane_custody"]
+    );
+    let forced = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            force: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(forced["complete"], true, "{forced}");
+    assert!(
+        !forced.to_string().contains("\"dry_run\":true"),
+        "the forced run found a plan again: {forced}"
+    );
+    assert_eq!(
+        agent_row(&forced, "planned-lane")["retired_switch_journals"],
+        report["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "planned-lane")
+            .unwrap()["retired_switch_journals"]
+    );
+    assert_eq!(
+        forced["removed_lane_custody"],
+        report["removed_lane_custody"]
+    );
+}
+
+#[test]
+fn a_completed_reports_planned_retirements_dont_replay() {
+    // #3437 loser retirement, second review blocker 4. A report
+    // an older build completed already holds its internal dry
+    // plans, so filtering the carry-forward readers alone would
+    // leave the replay quoting them for the rest of the boot. The
+    // recorded outcomes and real mutations stand exactly; entries
+    // standing only on a plan drop out, and a reason's retirement
+    // segment is rebuilt from the real rows that remain.
+    let fixture = Fixture::new();
+    alive_named_lane(&fixture, "planned-lane");
+    let registry = fixture.root.join("registry");
+    let real = saved_retirement("111111111111", 'a', &["journal-1"]);
+    let gone_real = saved_retirement("555555555555", 'f', &[]);
+    let note = "superseded switch journal retirement: a real run would retire a copy";
+    let reason = format!(
+        "it refused then; [superseded journal retirement {}: {note}]",
+        note.len()
+    );
+    let reports = fixture.root.join("reports");
+    prior_attempt_at(
+        &fixture,
+        &reports,
+        json!({"agents": [
+            {"name": "planned-lane", "action": "refused", "reason": reason,
+             "orphan_custody_unrestored": ["new-1"],
+             "warnings": ["an unrelated warning", note],
+             "retired_switch_journals": [real.clone(),
+                 saved_planned_retirement("222222222222", 'b', &["planned-1"])]},
+            {"name": "empty-planned", "action": "refused", "reason": "it refused then",
+             "orphan_custody_display_unbound": true,
+             "retired_switch_journals": [saved_planned_retirement("444444444444", 'e', &[])]},
+        ],
+        "refused": 2, "refused_lanes": ["planned-lane", "empty-planned"],
+        "removed_lane_custody": [
+            {"name": "dry-gone",
+             "retired_switch_journals": [saved_planned_retirement("888888888888", '2', &[])]},
+            {"name": "gone-lane", "retired_switch_journals": [gone_real.clone()]},
+        ],
+        "unjudged_lane_custody": [
+            {"name": "gated-planned",
+             "retired_switch_journals": [saved_planned_retirement("666666666666", '0', &[])]},
+        ]}),
+    );
+    let path = reports.join(format!("{BOOT}.json"));
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["complete"] = json!(true);
+    document["in_progress"] = json!(false);
+    fs::write(&path, document.to_string()).unwrap();
+
+    let replayed = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &config(&fixture, None),
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(replayed["action"], "already-restored", "{replayed}");
+    assert!(
+        !replayed.to_string().contains("\"dry_run\":true")
+            && !replayed.to_string().contains("would retire"),
+        "the replay quoted a plan as a mutation: {replayed}"
+    );
+    let row = agent_row(&replayed, "planned-lane");
+    assert_eq!(row["action"], "refused", "{replayed}");
+    assert_eq!(row["retired_switch_journals"], json!([real]), "{replayed}");
+    assert!(
+        row["reason"].to_string().contains("retired interrupted")
+            && row["warnings"].to_string().contains("an unrelated warning"),
+        "the reason or warnings lost the real retirement: {replayed}"
+    );
+    let row = agent_row(&replayed, "empty-planned");
+    assert!(
+        row["action"] == "refused"
+            && row.get("retired_switch_journals").is_none()
+            && row.get("orphan_custody_display_unbound").is_none(),
+        "{replayed}"
+    );
+    assert_eq!(
+        replayed["removed_lane_custody"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect::<Vec<_>>(),
+        vec!["gone-lane"],
+        "{replayed}"
+    );
+    assert!(
+        replayed.get("unjudged_lane_custody").is_none(),
+        "{replayed}"
+    );
+}
+
+#[test]
+fn an_internal_plans_retirement_goes_once_the_loser_does() {
+    // #3437 loser retirement, second review blocker 4, in the
+    // sequence that needed no race at all. Restore's internal
+    // plan is a dry revive, so a proved loser beside an owed
+    // switch plans as a retirement and then blocks on the owed
+    // journal, and that blocked row is what the persisted report
+    // holds. The attempt that made the plan may quote it; once a
+    // real owner route has retired the file, no replay or later
+    // attempt may go on saying a real run would.
+    let fixture = Fixture::new();
+    let lane = dead_named(&fixture, "owed-lane");
+    former_token_in_lineage(&fixture, "owed-lane");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "owed-lane", &lane.token, &["old-1"]);
+    let journal = write_former_switch_journal(&registry, "owed-lane", &["journal-1"]);
+    let journal_bytes = fs::read(&journal).unwrap();
+    let owed = write_switch_journal(
+        &registry,
+        "owed-lane",
+        &lane.token,
+        "owed-session",
+        &["owed-1"],
+    );
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let blocked = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&blocked, "owed-lane");
+    assert_eq!(row["action"], "refused", "{blocked}");
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "former-generation",
+            &journal_bytes,
+            &["journal-1"],
+            true,
+        )]),
+        "the blocked attempt didn't name its own plan: {blocked}"
+    );
+    assert!(journal.is_file() && owed.is_file(), "{blocked}");
+
+    // A replay judged nothing, so the recorded refusal stands
+    // without the plan that attempt made.
+    let replayed = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(replayed["action"], "already-restored", "{replayed}");
+    assert!(
+        agent_row(&replayed, "owed-lane")
+            .get("retired_switch_journals")
+            .is_none()
+            && !replayed.to_string().contains("would retire"),
+        "the replay promised a retirement nobody judged: {replayed}"
+    );
+
+    // A real owner route retires the loser and still fences the
+    // owed switch, which is the switch rerun's to finish. The
+    // next restore therefore finds no loser to produce a real
+    // row that could clear the plan on identity alone.
+    let error = fixture
+        .manager()
+        .revive("owed-lane", false, None, Duration::from_secs(30))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("owed-1"), "{error}");
+    assert!(!journal.exists() && owed.is_file(), "{error}");
+    assert_eq!(
+        fs::read(quarantine_at(
+            &registry,
+            "former-generation",
+            &journal_bytes
+        ))
+        .unwrap(),
+        journal_bytes
+    );
+    assert_eq!(carry_ids(&carry), json!(["old-1", "journal-1"]));
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            force: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    let row = agent_row(&again, "owed-lane");
+    assert_eq!(row["action"], "refused", "{again}");
+    assert!(
+        row.get("retired_switch_journals").is_none() && !again.to_string().contains("would retire"),
+        "a later attempt quoted the plan for a file already gone: {again}"
+    );
+    for id in ["old-1", "journal-1", "owed-1"] {
+        assert!(
+            row["orphan_custody_unrestored"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|named| named == id),
+            "the refusal lost {id}: {again}"
+        );
+    }
+}
+
+#[test]
+fn custody_landing_after_the_plan_takes_its_retirement_with_it() {
+    // #3437 loser retirement, second review blocker 4. The plan
+    // judges a loser, queue custody lands beside it after the
+    // real revive judges it again, and the recheck proves the
+    // run mustn't make that retirement. Composition used to clone
+    // the plan's dry row through the outcome, so the refusal
+    // promised exactly what it had just refused to do.
+    let fixture = Fixture::new();
+    let lane = dead_named(&fixture, "loser-lane");
+    former_token_in_lineage(&fixture, "loser-lane");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "loser-lane", &lane.token, &["old-1"]);
+    let journal = write_former_switch_journal(&registry, "loser-lane", &["journal-1"]);
+    let journal_bytes = fs::read(&journal).unwrap();
+    // `loser-judged` runs only on a real judgement, after the
+    // proof and before the carry, so the dry plan ahead of it
+    // really did plan this retirement.
+    let custody = registry.join(".restarts/custody/former-generation.json");
+    let arrived = custody.clone();
+    super::super::revive::act_once("loser-judged", move || {
+        agent::create_private_directory(arrived.parent().unwrap(), "test custody", false, false)
+            .unwrap();
+        agent::atomic_json(&arrived, &json!({"prompts": []})).unwrap();
+    });
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &config(&fixture, None),
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "loser-lane");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("changed after it was judged"),
+        "{report}"
+    );
+    assert!(
+        row.get("retired_switch_journals").is_none()
+            && !report.to_string().contains("would retire"),
+        "the refusal quoted the retirement it proved it mustn't make: {report}"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert!(custody.is_file());
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    assert!(!registry.join(".restarts/custody/retired").exists());
+    assert_eq!(
+        fixture.manager().load("loser-lane").unwrap().token,
+        lane.token
+    );
+}
+
+#[test]
+fn a_replacements_retirement_alone_unbinds_no_later_settle() {
+    // #3437 loser retirement, second review blocker 4, the
+    // binding half. A retirement is a record that a file moved,
+    // not a prompt a generation could owe, so a replacement
+    // holding only its predecessor's retirement takes neither a
+    // marker nor the unbound flag. A prompt that settles later
+    // under the replacement's own token therefore binds to it,
+    // instead of inheriting a flag manufactured out of a mutation
+    // record and being shown again beside the next lane.
+    let fixture = Fixture::new();
+    let lane = alive_named_lane(&fixture, "replacement-lane");
+    let registry = fixture.root.join("registry");
+    let retirement = saved_retirement("888888888888", '1', &["old-journal"]);
+    prior_attempt_at(
+        &fixture,
+        &registry.join("restore/reports"),
+        json!({"agents": [
+            {"name": "replacement-lane", "action": "refused", "reason": "it refused then",
+             "orphan_custody_unrestored": ["old-9"],
+             "orphan_custody_generation":
+                 crate::subagents::token_marker("the-generation-that-died"),
+             "retired_switch_journals": [retirement.clone()]},
+        ]}),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = config_reading_every_report_location(&fixture);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "replacement-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(row["retired_switch_journals"], json!([retirement.clone()]));
+    assert!(
+        row.get("orphan_custody_unrestored").is_none()
+            && row.get("orphan_custody_generation").is_none()
+            && row.get("orphan_custody_display_unbound").is_none(),
+        "the retirement alone claimed a generation: {report}"
+    );
+
+    super::unrestored_carry(&registry, "replacement-lane", &lane.token, &["settled-1"]);
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            force: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    let row = agent_row(&again, "replacement-lane");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["settled-1"]),
+        "{again}"
+    );
+    assert_eq!(
+        row["orphan_custody_generation"],
+        json!(crate::subagents::token_marker(&lane.token)),
+        "a manufactured flag kept the settle from its generation: {again}"
+    );
+    assert!(
+        row.get("orphan_custody_display_unbound").is_none(),
+        "{again}"
+    );
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([retirement]),
+        "{again}"
+    );
+}
+
+#[test]
+fn a_restore_revive_debt_retires_its_loser_before_the_settlement() {
+    // #3437 loser retirement. The batch prelude narrowed to
+    // debts, and restore's debt plan is the route that still has
+    // to move: a settlement beside the standing copy answers
+    // `journal-standing` on every attempt, so the debt would
+    // never clear. The dry row plans the same retirement beside
+    // the debt, and the real one retires, settles, and plans
+    // again on the alive lane.
+    let fixture = Fixture::new();
+    let lane = alive_named_lane(&fixture, "debt-lane");
+    former_token_in_lineage(&fixture, "debt-lane");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "debt-lane", &lane.token, &["old-1"]);
+    let journal = write_former_switch_journal(&registry, "debt-lane", &["journal-1"]);
+    let journal_bytes = fs::read(&journal).unwrap();
+    let debts = registry.join(".revive-debts");
+    fs::create_dir_all(&debts).unwrap();
+    fs::set_permissions(&debts, fs::Permissions::from_mode(0o700)).unwrap();
+    let debt = debts.join(format!("{}.json", lane.token));
+    agent::atomic_json(
+        &debt,
+        &json!({
+            "schema": "agentctl-revive-debt/v1",
+            "name": "debt-lane",
+            "journal": "old-generation.json",
+            "published_token": lane.token,
+            "archive_identity": "old-generation",
+            "old_tokens": ["old-generation"],
+            "owed_at": 100.0,
+        }),
+    )
+    .unwrap();
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let before = registry_files(&registry);
+    let dry = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &RestoreOptions {
+            dry_run: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    let row = agent_row(&dry, "debt-lane");
+    assert_eq!(row["action"], "revive-debt", "{dry}");
+    assert_eq!(row["dry_run"], true, "{dry}");
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "former-generation",
+            &journal_bytes,
+            &["journal-1"],
+            true,
+        )]),
+        "the debt plan didn't plan the retirement: {dry}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{dry}"
+    );
+    assert_eq!(
+        registry_files(&registry),
+        before,
+        "a dry debt row moved a file"
+    );
+
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    let row = agent_row(&report, "debt-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(row["revive_debts"][0]["outcome"], "amended", "{report}");
+    assert_eq!(
+        row["retired_switch_journals"],
+        json!([expected_retirement(
+            &registry,
+            "former-generation",
+            &journal_bytes,
+            &["journal-1"],
+            false,
+        )]),
+        "the settlement lost the retirement that let it run: {report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{report}"
+    );
+    assert!(
+        row.get("orphan_custody_consumable").is_none(),
+        "a skip looked spendable: {report}"
+    );
+    assert!(!debt.exists(), "the debt didn't settle");
+    assert!(!journal.exists(), "the loser still pins the lane");
+    assert_eq!(
+        fs::read(quarantine_at(
+            &registry,
+            "former-generation",
+            &journal_bytes
+        ))
+        .unwrap(),
+        journal_bytes
+    );
+    // Nothing launched, so nothing spends the carry: the whole
+    // union stands there for whoever finishes the lane.
+    assert_eq!(carry_ids(&carry), json!(["old-1", "journal-1"]));
+}
+
+#[test]
+fn a_blocked_journal_plan_unbinds_its_union_without_a_revive() {
+    // #3437 review: the journal-union test above never exercised
+    // the inference its comment describes, since its first row
+    // came from a real revive error, which unbinds outright. Here
+    // the candidate's copy is already damaged when the plan runs,
+    // so the plan blocks with its transaction phase documented and
+    // no revive reaches the row at all — the launch count pins
+    // that, since a refused action alone can't tell a blocked plan
+    // from a failed finish. The pure clause test in restore.rs
+    // holds each signal alone; this is the row those signals build.
+    let (fixture, alpha, _beta) = pending_and_dead_lanes();
+    let registry = fixture.root.join("registry");
+    let new_token = pending_journal_new_token(&registry, &alpha.token);
+    let new_carry = super::unrestored_carry(&registry, "alpha", &new_token, &["old-9"]);
+    fs::write(&new_carry, "{ not json\n").unwrap();
+    let path = registry.join("agents/alpha/agent.json");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace(&alpha.token, "replacement-generation")).unwrap();
+    let winner_carry =
+        super::unrestored_carry(&registry, "alpha", "replacement-generation", &["winner-1"]);
+    // The plan itself first, so the row below can't be credited to
+    // a shape nobody checked.
+    let plan = fixture
+        .manager()
+        .revive("alpha", true, None, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(plan["action"], "blocked", "{plan}");
+    assert!(
+        plan["transaction_phase"].is_string(),
+        "the blocked plan documented no journal: {plan}"
+    );
+    assert!(
+        plan["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unrestored replace queue custody carry"),
+        "{plan}"
+    );
+    let launches = fixture.client.environments.lock().unwrap().len();
+    let journal = registry.join(format!(".revives/{}.json", alpha.token));
+    let journal_bytes = fs::read(&journal).unwrap();
+    let restore_config = RestoreConfig {
+        agents: Some(vec!["alpha".to_owned()]),
+        ..config(&fixture, None)
+    };
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.client.environments.lock().unwrap().len(),
+        launches,
+        "a real revive ran past the blocked plan: {report}"
+    );
+    let row = agent_row(&report, "alpha");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unrestored replace queue custody carry"),
+        "{report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "winner-1"]),
+        "the blocked union didn't name both generations: {report}"
+    );
+    assert!(
+        row.get("orphan_custody_generation").is_none(),
+        "one token's marker claimed the journal's union: {report}"
+    );
+    assert_eq!(row["orphan_custody_display_unbound"], true, "{report}");
+    assert!(
+        row.get("orphan_custody_consumable").is_none(),
+        "a blocked row claimed a consumable subset: {report}"
+    );
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert_eq!(carry_ids(&winner_carry), json!(["winner-1"]));
+
+    // And the flag does its work on the next attempt, once the
+    // journal goes and the winner's carry breaks: the prior row is
+    // the only place either prompt is named, and a plain
+    // single-record shape mustn't stamp its token over them.
+    fs::remove_file(&journal).unwrap();
+    fs::write(&winner_carry, "{ not json\n").unwrap();
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &restore_config,
+        &RestoreOptions {
+            force: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    let row = agent_row(&again, "alpha");
+    assert_eq!(row["action"], "refused", "{again}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "winner-1"]),
+        "the damaged carry's attempt lost the blocked union: {again}"
+    );
+    assert!(
+        row.get("orphan_custody_generation").is_none(),
+        "the single standing token got stamped over the old union: {again}"
+    );
+    assert_eq!(row["orphan_custody_display_unbound"], true, "{again}");
+    assert!(row.get("orphan_custody_consumable").is_none(), "{again}");
+    assert_eq!(
+        fixture.manager().read_record("alpha").unwrap().token,
+        "replacement-generation"
+    );
+}
+
+#[test]
+fn a_row_asks_the_disk_what_stands_past_its_token() {
+    // #3437 review: a plan's shape can't answer for the windows
+    // after it, a promote has no plan at all, and the sound
+    // former-token switch journal the guide named as the residual
+    // stood in all three unions. Each row now asks the disk what
+    // stands when it reads the union. Nothing here spends
+    // anything: the carries and the journal stand whole, since no
+    // row below is an owner route that could retire the loser.
+    //
+    // A stopped lane's skip beside a former journal, where the
+    // journal-free plan used to take a bound marker.
+    let fixture = Fixture::new();
+    let mut stopped = dead_named(&fixture, "stopped-lane");
+    stopped.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&stopped).unwrap();
+    former_token_in_lineage(&fixture, "stopped-lane");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "stopped-lane", &stopped.token, &["old-1"]);
+    let journal = write_former_switch_journal(&registry, "stopped-lane", &["journal-1"]);
+    let restore_config = RestoreConfig {
+        agents: Some(vec!["stopped-lane".to_owned()]),
+        ..config(&fixture, None)
+    };
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "stopped-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{report}"
+    );
+    assert!(
+        row.get("orphan_custody_generation").is_none(),
+        "a former journal's prompts took a bound marker: {report}"
+    );
+    assert_eq!(row["orphan_custody_display_unbound"], true, "{report}");
+    assert!(row.get("orphan_custody_consumable").is_none(), "{report}");
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    assert!(journal.is_file());
+
+    // The same shape with no journal keeps the marker the skip was
+    // added for, so the probe isn't unbinding every row it meets.
+    // A fresh registry pins it, since the prior union above still
+    // contributes unbound to any later attempt on that lane.
+    let fixture = Fixture::new();
+    let mut stopped = dead_named(&fixture, "stopped-lane");
+    stopped.lifecycle = "stopped".to_owned();
+    fixture.manager().save(&stopped).unwrap();
+    former_token_in_lineage(&fixture, "stopped-lane");
+    let registry = fixture.root.join("registry");
+    super::unrestored_carry(&registry, "stopped-lane", &stopped.token, &["old-1"]);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &RestoreConfig {
+            agents: Some(vec!["stopped-lane".to_owned()]),
+            ..config(&fixture, None)
+        },
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "stopped-lane");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(
+        row["orphan_custody_generation"],
+        json!(crate::subagents::token_marker(&stopped.token)),
+        "the probe unbound a lane nothing stands past: {report}"
+    );
+    assert!(
+        row.get("orphan_custody_display_unbound").is_none(),
+        "{report}"
+    );
+
+    // A promote beside the same proved loser, which has no plan
+    // whose shape could answer. Promote isn't an owner route —
+    // revive, plain restart and the switch or replace claim are
+    // the routes that may judge a lineage under their locks — so
+    // restore may not walk past the pin here or retire the copy
+    // itself (#3437 loser retirement). The fence refuses the lane
+    // and names the Rust route that clears a superseded copy,
+    // while the row still asks the disk for the whole union, takes
+    // no marker over it, and spends nothing.
+    let fixture = Fixture::new();
+    let slotted = promotable_slotted(&fixture, "slotted", "slotted-slot");
+    former_token_in_lineage(&fixture, "slotted");
+    let host = ScriptedHost::new();
+    let root = fixture.root.display().to_string();
+    host.answer(
+        "image status",
+        0,
+        &format!("work/slotted-slot at {root} (ready)\n"),
+        "",
+    );
+    host.answer("findmnt", 0, &format!("{root} /dev/loop0\n"), "");
+    script_slot_transfer(&host, "slotted-slot", "slotted");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "slotted", &slotted.token, &["old-1"]);
+    let journal = write_former_switch_journal(&registry, "slotted", &["journal-1"]);
+    let journal_bytes = fs::read(&journal).unwrap();
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, None),
+        &options(Some("/opt/wrkslots")),
+    )
+    .unwrap();
+    let row = agent_row(&report, "slotted");
+    assert_eq!(row["action"], "refused", "{report}");
+    let reason = row["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("promote refused")
+            && reason.contains("pending restart journal")
+            && reason
+                .contains("a Rust revive, restart, or switch rerun of its own lane retires it"),
+        "the promote fence didn't name the pin and its remedy: {report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "the refused promote's row didn't ask the disk for the union: {report}"
+    );
+    assert!(
+        row.get("orphan_custody_generation").is_none(),
+        "a refused promote claimed a former journal's prompts: {report}"
+    );
+    assert_eq!(row["orphan_custody_display_unbound"], true, "{report}");
+    assert!(row.get("orphan_custody_consumable").is_none(), "{report}");
+    assert!(
+        row.get("retired_switch_journals").is_none(),
+        "a promote retired a journal it doesn't own: {report}"
+    );
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert!(!registry.join(".restarts/custody/retired").exists());
+    assert_eq!(
+        fixture.manager().read_record("slotted").unwrap().lifecycle,
+        "launch_failed",
+        "the fence promoted the lane anyway"
+    );
+    // The remedy the fence names, run rather than quoted. The
+    // revive retires the loser under its locks and then refuses
+    // this launch_failed lane on its own terms, since a missing
+    // pane doesn't prove its harness dead; the promote that
+    // couldn't run beside the pin finishes on the next restore.
+    let error = fixture
+        .manager()
+        .revive("slotted", false, None, Duration::from_secs(30))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("retired interrupted harness switch")
+            && error.contains("death is unverifiable"),
+        "{error}"
+    );
+    assert!(!journal.exists(), "{error}");
+    assert_eq!(
+        fs::read(quarantine_at(
+            &registry,
+            "former-generation",
+            &journal_bytes
+        ))
+        .unwrap(),
+        journal_bytes
+    );
+    assert_eq!(carry_ids(&carry), json!(["old-1", "journal-1"]));
+    host.answer(
+        "image status",
+        0,
+        &format!("work/slotted-slot at {root} (ready)\n"),
+        "",
+    );
+    host.answer("findmnt", 0, &format!("{root} /dev/loop0\n"), "");
+    script_slot_transfer(&host, "slotted-slot", "slotted");
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, None),
+        &RestoreOptions {
+            force: true,
+            ..options(Some("/opt/wrkslots"))
+        },
+    )
+    .unwrap();
+    let row = agent_row(&report, "slotted");
+    assert_eq!(
+        row["action"], "promoted",
+        "the named remedy didn't clear the promote: {report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "{report}"
+    );
+    assert_eq!(row["orphan_custody_consumable"], json!([]), "{report}");
+    assert_eq!(carry_ids(&carry), json!(["old-1", "journal-1"]));
+
+    // The same promote with no journal beside it still succeeds,
+    // and its row keeps the terms the refused shape can't pin:
+    // the marker of the token the promote was bound to, an
+    // explicit empty subset, and no unbound flag over a carry
+    // nothing stands past.
+    let fixture = Fixture::new();
+    let slotted = promotable_slotted(&fixture, "slotted", "slotted-slot");
+    former_token_in_lineage(&fixture, "slotted");
+    let host = ScriptedHost::new();
+    let root = fixture.root.display().to_string();
+    host.answer(
+        "image status",
+        0,
+        &format!("work/slotted-slot at {root} (ready)\n"),
+        "",
+    );
+    host.answer("findmnt", 0, &format!("{root} /dev/loop0\n"), "");
+    script_slot_transfer(&host, "slotted-slot", "slotted");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "slotted", &slotted.token, &["old-1"]);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config(&fixture, None),
+        &options(Some("/opt/wrkslots")),
+    )
+    .unwrap();
+    let row = agent_row(&report, "slotted");
+    assert_eq!(row["action"], "promoted", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "{report}"
+    );
+    assert_eq!(
+        row["orphan_custody_generation"],
+        json!(crate::subagents::token_marker(&slotted.token)),
+        "a successful promote lost its generation marker: {report}"
+    );
+    assert!(
+        row.get("orphan_custody_display_unbound").is_none(),
+        "the probe unbound a promote nothing stands past: {report}"
+    );
+    assert_eq!(row["orphan_custody_consumable"], json!([]), "{report}");
+    assert!(row.get("retired_switch_journals").is_none(), "{report}");
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+
+    // A journal that arrives after the plan, in the sweep and lock
+    // wait the fresh-start refusal's standing union exists to
+    // catch. The plan agreed with the status and documented no
+    // journal, so only the probe can see this one.
+    let fixture = Fixture::new();
+    let old = dead_claude_agent(&fixture);
+    let claude = fixture.root.join("claude-config");
+    fs::create_dir_all(claude.join("projects")).unwrap();
+    let _roots = pretend_claude_roots(vec![claude]);
+    former_token_in_lineage(&fixture, "lane");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
+    let arrived = registry.clone();
+    super::super::revive::act_once("fresh-mark-before-locks", move || {
+        write_former_switch_journal(&arrived, "lane", &["journal-1"]);
+    });
+    super::super::revive::fail_once("fresh-mark-before-locks");
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &ScriptedHost::new(),
+        &config(&fixture, None),
+        &options(None),
+    )
+    .unwrap();
+    let row = agent_row(&report, "lane");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("a fresh start was refused"),
+        "{report}"
+    );
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1", "journal-1"]),
+        "the refusal missed the journal that arrived after its plan: {report}"
+    );
+    assert!(
+        row.get("orphan_custody_generation").is_none(),
+        "the plan's token claimed a journal it never saw: {report}"
+    );
+    assert_eq!(row["orphan_custody_display_unbound"], true, "{report}");
+    assert!(row.get("orphan_custody_consumable").is_none(), "{report}");
+    assert_eq!(carry_ids(&carry), json!(["old-1"]));
+    assert_eq!(fixture.manager().load("lane").unwrap().token, old.token);
+}
+
+#[test]
+fn standing_damage_beyond_the_carry_reaches_the_replayed_report() {
+    // #3437 review: the standing reader fell back from a journal list
+    // it couldn't read without saying so, and a record nothing could
+    // load contributed silence. An excluded or refused agent doesn't
+    // block completion, so both rows used to land clean-looking in a
+    // report every later run replays.
+    let fixture = Fixture::new();
+    let excluded = dead_named(&fixture, "excluded-lane");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "excluded-lane", &excluded.token, &["old-9"]);
+    let revives = registry.join(".revives");
+    agent::create_private_directory(&revives, "revive journal directory", false, false).unwrap();
+    fs::write(revives.join("stray"), "not a journal\n").unwrap();
+    prior_partial_report(
+        &fixture,
+        Value::Null,
+        json!([{"name": "excluded-lane", "action": "revived", "pane_id": excluded.pane_id,
+                "orphan_custody_unrestored": ["old-2"]}]),
+    );
+    let host = ScriptedHost::new();
+    let restore_config = RestoreConfig {
+        exclude: vec!["excluded-lane".to_owned()],
+        ..config(&fixture, None)
+    };
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    let row = agent_row(&report, "excluded-lane");
+    assert_eq!(row["action"], "excluded", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-2", "old-9"]),
+        "the record fallback stopped naming its carry: {report}"
+    );
+    let warnings = row["warnings"].to_string();
+    assert!(
+        warnings.contains("may stand unnamed")
+            && warnings.contains("unexpected entry in revive journal directory"),
+        "the journal list's damage went unnamed: {report}"
+    );
+    assert_eq!(warnings.matches("may stand unnamed").count(), 1, "{report}");
+    assert_eq!(carry_ids(&carry), json!(["old-9"]));
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+
+    // No journal answers for a corrupt record, and parsing a token
+    // out of it wouldn't be honest, so the warning is the whole
+    // custody report this lane gets.
+    let fixture = Fixture::new();
+    let broken = dead_named(&fixture, "broken");
+    let registry = fixture.root.join("registry");
+    let carry = super::unrestored_carry(&registry, "broken", &broken.token, &["old-8"]);
+    fs::write(registry.join("agents/broken/agent.json"), "{ not json\n").unwrap();
+    let host = ScriptedHost::new();
+    let restore_config = config(&fixture, None);
+    let report = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    let row = agent_row(&report, "broken");
+    assert_eq!(row["action"], "refused", "{report}");
+    assert!(
+        row["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cannot derive"),
+        "{report}"
+    );
+    assert!(
+        row.get("orphan_custody_unrestored").is_none() && !row.to_string().contains("old-8"),
+        "a corrupt record invented ids: {report}"
+    );
+    assert!(
+        row["warnings"].to_string().contains("may stand unnamed"),
+        "the record's damage read as a clean queue: {report}"
+    );
+    assert_eq!(carry_ids(&carry), json!(["old-8"]));
+    let again = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &restore_config,
+        &options(None),
+    )
+    .unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["agents"], report["agents"], "{again}");
+    assert!(
+        agent_row(&again, "broken")["warnings"]
+            .to_string()
+            .contains("may stand unnamed"),
+        "{again}"
+    );
+}
+
 #[test]
 fn early_unit_failure_dry_run_and_certificate_gate_keep_todays_rules() {
     // #1975: a failed early start is a row only, a dry run starts
@@ -567,6 +7036,92 @@ fn write_agents_apply_preserves_early_units() {
     let loaded = RestoreConfig::load(&registry).unwrap();
     assert_eq!(loaded.early_units, ["bridge.service"]);
     assert_eq!(loaded.units, ["late.service"]);
+}
+
+#[test]
+fn write_agents_refuses_a_config_it_cant_reread_and_keeps_a_valid_edit() {
+    // #3437 review: the re-read after the census turned every
+    // refusal into absence, then atomically replaced the file
+    // with schema, coordinator and agents — `exclude`, units and
+    // unknown keys gone, in a command whose initial load had
+    // judged the file strict. The hook swaps the file at the
+    // census itself, so no timing is involved. The pipe leg's
+    // hang is covered on a thread beside the document helper;
+    // this test is about what the command writes.
+    use std::os::unix::fs::FileTypeExt;
+
+    for shape in ["pipe", "dangling", "invalid", "gone", "edited"] {
+        let fixture = Fixture::new();
+        dead_agent(&fixture);
+        let registry = fixture.root.join("registry");
+        fs::create_dir_all(&registry).unwrap();
+        let path = registry.join("restore.json");
+        fs::write(
+            &path,
+            json!({"schema": "agentctl-restore/v1",
+                   "exclude": ["held-lane"],
+                   "units": ["bridge.service"],
+                   "future_key": {"kept": true}})
+            .to_string(),
+        )
+        .unwrap();
+        let swapped = path.clone();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        *fixture.client.on_panes.lock().unwrap() = Some(Box::new(move || {
+            if done.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            fs::remove_file(&swapped).unwrap();
+            match shape {
+                "pipe" => crate::restore::pipe_at(&swapped),
+                "dangling" => {
+                    std::os::unix::fs::symlink(swapped.with_file_name("gone"), &swapped).unwrap();
+                }
+                "invalid" => fs::write(&swapped, "{ not json").unwrap(),
+                "gone" => {}
+                _ => fs::write(
+                    &swapped,
+                    json!({"schema": "agentctl-restore/v1",
+                           "exclude": ["held-lane", "other-lane"],
+                           "units": ["bridge.service"],
+                           "future_key": {"kept": true}})
+                    .to_string(),
+                )
+                .unwrap(),
+            }
+        }));
+        let result = crate::restore::spec_write_agents(&fixture.client, &registry, true);
+        if shape == "edited" {
+            let written = result.unwrap();
+            assert_eq!(written["action"], "written", "{written}");
+            let document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(document["agents"], json!(["lane"]), "{document}");
+            assert_eq!(document["exclude"], json!(["held-lane", "other-lane"]));
+            assert_eq!(document["units"], json!(["bridge.service"]));
+            assert_eq!(document["future_key"], json!({"kept": true}));
+            continue;
+        }
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("restore.json"),
+            "{shape} didn't refuse by name: {error}"
+        );
+        match shape {
+            "pipe" => assert!(
+                fs::symlink_metadata(&path).unwrap().file_type().is_fifo(),
+                "the pipe was overwritten"
+            ),
+            "dangling" => assert!(
+                fs::symlink_metadata(&path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the dangling link was overwritten"
+            ),
+            "invalid" => assert_eq!(fs::read(&path).unwrap(), b"{ not json"),
+            _ => assert!(!path.exists(), "a disappeared file was recreated"),
+        }
+    }
 }
 
 #[test]
@@ -2929,14 +9484,22 @@ fn restore_refuses_an_expired_certificate_and_revives_nothing() {
 
 /// A host that closes every pane on its first sleep (the post-launch
 /// startup delay), as a harness dying on first use would present.
+/// Only the first sleep kills (#3437 review), and the user manager
+/// comes from the inner host, so a retry on this same host stays in
+/// the epoch the incomplete report was written under instead of
+/// reading as a manager restart.
 struct KillOnSleepHost<'a> {
     inner: ScriptedHost,
     client: &'a Fake,
+    killed: Cell<bool>,
 }
 
 impl Host for KillOnSleepHost<'_> {
     fn boot_id(&self) -> crate::subagents::Result<String> {
         self.inner.boot_id()
+    }
+    fn user_manager_id(&self) -> Option<String> {
+        self.inner.user_manager_id()
     }
     fn boot_time(&self) -> Option<u64> {
         self.inner.boot_time()
@@ -2945,15 +9508,17 @@ impl Host for KillOnSleepHost<'_> {
         self.inner.now()
     }
     fn sleep(&self, duration: Duration) {
-        let panes: Vec<String> = self
-            .client
-            .panes
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|pane| pane.pane_id.clone())
-            .collect();
-        self.client.herdr_closed.lock().unwrap().extend(panes);
+        if !self.killed.replace(true) {
+            let panes: Vec<String> = self
+                .client
+                .panes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|pane| pane.pane_id.clone())
+                .collect();
+            self.client.herdr_closed.lock().unwrap().extend(panes);
+        }
         self.inner.sleep(duration);
     }
     fn run(&self, argv: &[String], cwd: Option<&Path>, timeout: Duration) -> CommandOutcome {
@@ -2970,6 +9535,7 @@ fn restore_reports_a_lane_that_died_right_after_launch_and_stays_incomplete() {
     let host = KillOnSleepHost {
         inner: ScriptedHost::new(),
         client: &fixture.client,
+        killed: Cell::new(false),
     };
     let registry = fixture.root.join("registry");
     let config = config(&fixture, None);
@@ -3155,6 +9721,9 @@ fn restore_refuses_a_slot_lane_whose_bind_is_missing_and_revives_the_rest() {
     );
     host.answer("findmnt", 1, "", "");
     let registry = fixture.root.join("registry");
+    // No revive runs past the refused bind (#3437 review), so the
+    // row has to name the standing set itself.
+    super::unrestored_carry(&registry, "slotted", &slotted.token, &["old-1"]);
     let report = restore(
         &fixture.client,
         &registry,
@@ -3173,6 +9742,15 @@ fn restore_refuses_a_slot_lane_whose_bind_is_missing_and_revives_the_rest() {
         "{row}"
     );
     assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "a slot-bind refusal named nothing: {report}"
+    );
+    assert!(
+        carry_at(&registry, &slotted.token).is_file(),
+        "a refused lane's carry was consumed"
+    );
+    assert_eq!(
         fixture.manager().load("slotted").unwrap().token,
         slotted.token
     );
@@ -3185,7 +9763,7 @@ fn restore_promotes_and_transfers_a_slot_lane_whose_bind_is_present() {
     // #1130: with the bind verified, the lane revives and the slot owner
     // moves to the revived harness in the same run.
     let fixture = Fixture::new();
-    promotable_slotted(&fixture, "slotted", "slotted-slot");
+    let slotted = promotable_slotted(&fixture, "slotted", "slotted-slot");
     let host = ScriptedHost::new();
     let root = fixture.root.display().to_string();
     // Real wrkslots reports a usable mounted image as phase `ready`.
@@ -3198,6 +9776,9 @@ fn restore_promotes_and_transfers_a_slot_lane_whose_bind_is_present() {
     host.answer("findmnt", 0, &format!("{root} /dev/loop0\n"), "");
     script_slot_transfer(&host, "slotted-slot", "slotted");
     let registry = fixture.root.join("registry");
+    // A promote runs no revive (#3437 review), so its row names the
+    // standing set and its carry stays for whoever finishes it.
+    super::unrestored_carry(&registry, "slotted", &slotted.token, &["old-1"]);
     let report = restore(
         &fixture.client,
         &registry,
@@ -3210,6 +9791,16 @@ fn restore_promotes_and_transfers_a_slot_lane_whose_bind_is_present() {
     assert_eq!(row["action"], "promoted", "{report}");
     assert_eq!(row["slot_bind"]["action"], "verified", "{report}");
     assert_eq!(row["slot_owner"]["action"], "transferred", "{report}");
+    assert_eq!(
+        row["orphan_custody_unrestored"],
+        json!(["old-1"]),
+        "a promoted row named nothing: {report}"
+    );
+    assert_eq!(report["complete"], true, "{report}");
+    assert!(
+        carry_at(&registry, &slotted.token).is_file(),
+        "a promotion consumed a carry no revive had published"
+    );
     let commands = host.commands();
     let findmnt = commands.iter().position(|c| c.contains("findmnt")).unwrap();
     let transfer = commands
@@ -6907,6 +13498,9 @@ fn restore_starts_a_claude_agent_fresh_when_its_transcript_is_gone_and_says_so()
     let _roots = pretend_claude_roots(vec![claude]);
     let host = ScriptedHost::new();
     let registry = fixture.root.join("registry");
+    // A fresh start is its own revive site (#3437 review), so its
+    // carry has to reach the report and leave with it too.
+    super::unrestored_carry(&registry, "lane", &old.token, &["old-1"]);
     let report = restore(
         &fixture.client,
         &registry,
@@ -6917,6 +13511,8 @@ fn restore_starts_a_claude_agent_fresh_when_its_transcript_is_gone_and_says_so()
     .unwrap();
     let row = &report["agents"][0];
     assert_eq!(row["action"], "revived-fresh", "{report:#}");
+    assert_eq!(row["orphan_custody_unrestored"], json!(["old-1"]), "{row}");
+    assert_ne!(published_carry_gone(&fixture, "lane", &report), old.token);
     let session = row["session"].as_str().unwrap().to_owned();
     assert_ne!(session, old_session);
     assert!(row["warning"].as_str().unwrap().contains("FRESH"), "{row}");
@@ -9206,7 +15802,12 @@ fn refused_restore_watch_world() -> (Fixture, ScriptedHost, RestoreConfig, Strin
     fs::write(
         reports.join(format!("{BOOT}.json")),
         json!({
-            "schema": "agentctl-restore-report/v1", "boot_id": BOOT,
+            "schema": "agentctl-restore-report/v1",
+            // `policy_fixture` registers under `.agentctl`, and the
+            // identity has to name that registry: stamping a
+            // `registry` directory nobody here uses made every
+            // reader refuse this report as another team's.
+            "registry_id": crate::restore::team_key(&fixture.root.join(".agentctl")), "boot_id": BOOT,
             "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-a"},
             "complete": false, "in_progress": false,
             "coordinator": {"name": "coord", "action": "refused",
@@ -10813,6 +17414,7 @@ fn restore_restarted_midway_resumes_revived_lanes_and_finishes() {
         reports.join(format!("{BOOT}.json")),
         json!({
             "schema": "agentctl-restore-report/v1",
+            "registry_id": crate::restore::team_key(&fixture.root.join("registry")),
             "boot_id": BOOT,
             "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-a"},
             "started_at": 1_999_999_000.0,
@@ -10889,6 +17491,7 @@ fn restore_never_resumes_a_lane_whose_plan_only_skips_its_lifecycle() {
         reports.join(format!("{BOOT}.json")),
         json!({
             "schema": "agentctl-restore-report/v1",
+            "registry_id": crate::restore::team_key(&fixture.root.join("registry")),
             "boot_id": BOOT,
             "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-a"},
             "started_at": 1_999_999_000.0,
@@ -11689,7 +18292,8 @@ fn restore_does_not_strand_a_reboot_hold_on_a_live_headless_lane() {
     let bin = fixture.root.join("bin/wrkslots");
     let config = config(&fixture, None);
     let earlier = json!({
-        "schema": "agentctl-restore-report/v1", "boot_id": BOOT, "complete": true,
+        "schema": "agentctl-restore-report/v1",
+            "registry_id": crate::restore::team_key(&fixture.root.join("registry")), "boot_id": BOOT, "complete": true,
         "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-0"},
         "agents": [],
     });
@@ -11929,7 +18533,8 @@ fn a_live_lane_the_bind_check_refuses_still_loses_its_reboot_hold() {
         fs::write(
             reports.join(format!("{BOOT}.json")),
             json!({
-                "schema": "agentctl-restore-report/v1", "boot_id": BOOT, "complete": true,
+                "schema": "agentctl-restore-report/v1",
+            "registry_id": crate::restore::team_key(&fixture.root.join("registry")), "boot_id": BOOT, "complete": true,
                 "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-0"},
                 "agents": [],
             })
@@ -12107,7 +18712,8 @@ fn answering_headless_hold(
     fs::write(
         reports.join(format!("{BOOT}.json")),
         json!({
-            "schema": "agentctl-restore-report/v1", "boot_id": BOOT, "complete": true,
+            "schema": "agentctl-restore-report/v1",
+            "registry_id": crate::restore::team_key(&fixture.root.join("registry")), "boot_id": BOOT, "complete": true,
             "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-0"},
             "agents": [],
         })
@@ -12407,7 +19013,8 @@ fn restore_releases_a_shell_only_lanes_standing_hold_through_its_pin() {
     fs::write(
         reports.join(format!("{BOOT}.json")),
         json!({
-            "schema": "agentctl-restore-report/v1", "boot_id": BOOT, "complete": true,
+            "schema": "agentctl-restore-report/v1",
+            "registry_id": crate::restore::team_key(&fixture.root.join("registry")), "boot_id": BOOT, "complete": true,
             "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-0"},
             "agents": [],
         })

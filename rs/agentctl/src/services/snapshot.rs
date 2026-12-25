@@ -218,11 +218,26 @@ pub fn prove(host: &dyn Host, snapshot: &Snapshot) -> Result<(), String> {
     Ok(())
 }
 
+/// A file a snapshot build cannot proceed without, on the checked
+/// reader's terms (#3437 review): absence and a pipe both refuse by
+/// name, where a plain read of the pipe would wait for a writer.
+pub(crate) fn read_required(path: &Path) -> Result<Vec<u8>, String> {
+    match crate::subagents::read_regular_file(path) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(format!("{}: no such file", path.display())),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
 /// Read one snapshot directory; `None` when it has no readable `snapshot.json`.
-/// This is an inventory read, not a health proof: see [`prove`].
+/// This is an inventory read, not a health proof: see [`prove`]. A
+/// pipe at the manifest degrades to no snapshot here, as damaged
+/// JSON always did, rather than hanging every listing (#3437 review).
 #[must_use]
 pub fn read(path: &Path) -> Option<Snapshot> {
-    let bytes = fs::read(path.join("snapshot.json")).ok()?;
+    let bytes = crate::subagents::read_regular_file(&path.join("snapshot.json"))
+        .ok()
+        .flatten()?;
     let document: Value = serde_json::from_slice(&bytes).ok()?;
     if document["schema"] != SNAPSHOT_SCHEMA {
         return None;
@@ -461,7 +476,7 @@ fn archive(checkout: &Path, commit: &str, destination: &Path) -> Result<(), Stri
 
 /// Copy `source` to `destination` (created new) with `mode`.
 fn install(source: &Path, destination: &Path, mode: u32) -> Result<(), String> {
-    let bytes = fs::read(source).map_err(|error| format!("{}: {error}", source.display()))?;
+    let bytes = read_required(source)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -702,8 +717,7 @@ fn build_in(
         return Err(format!("cargo build failed ({status})"));
     }
     let manifest_path = source.join("rs/chat-subscription-slack/manifest.json");
-    let manifest = fs::read(&manifest_path)
-        .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+    let manifest = read_required(&manifest_path)?;
     let cargo_version = Command::new(&options.cargo)
         .arg("--version")
         .output()
@@ -760,5 +774,44 @@ mod tests {
                 "{name} must be removed"
             );
         }
+    }
+
+    #[test]
+    fn a_piped_snapshot_manifest_degrades_and_a_build_input_refuses() {
+        // #3437 review: inventory was always best-effort, so a pipe
+        // answers no snapshot there; a file a build needs refuses
+        // by name instead. Neither waits for a writer.
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-snapshot-pipe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let snapshot = root.join("snapshots/aaaaaaaaaaaa");
+        fs::create_dir_all(&snapshot).unwrap();
+        let manifest = snapshot.join("snapshot.json");
+        crate::restore::pipe_at(&manifest);
+        let listed = root.clone();
+        let found = crate::restore::without_hanging(
+            "snapshot inventory",
+            std::slice::from_ref(&manifest),
+            move || list(&listed),
+        );
+        assert!(found.is_empty(), "{found:?}");
+        let needed = manifest.clone();
+        let error = crate::restore::without_hanging(
+            "snapshot build input",
+            std::slice::from_ref(&manifest),
+            move || read_required(&needed).unwrap_err(),
+        );
+        assert!(
+            error.contains(&format!("{}: not a regular file", manifest.display())),
+            "{error}"
+        );
+        let error = read_required(&root.join("absent")).unwrap_err();
+        assert!(error.contains("absent: no such file"), "{error}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

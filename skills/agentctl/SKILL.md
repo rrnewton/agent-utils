@@ -234,8 +234,9 @@ Use the installed command as the authority:
   send you shouldn't make, since unrelated work sent to a running lane makes every later turn
   carry context that doesn't help. A lane that isn't idle refuses, `--when-idle` waits, and
   `--force` interrupts the turn and stops its background items. Prompts queued for the old
-  task refuse until `--cancel-pending` or `--finish-pending-first`, chat bindings and children
-  don't follow unless `--keep-bindings`, and a slotted lane's slot is recycled through
+  task refuse until `--cancel-pending` or `--finish-pending-first` (a replace that then
+  refuses before its exit commits puts every cancelled prompt back exactly as it stood, a rerun after a kill included),
+  chat bindings and children don't follow unless `--keep-bindings`, and a slotted lane's slot is recycled through
   wrkslots with caches kept and a fresh branch, though that path still needs its real-lane proof.
   Name the new lane for its harness (`mu-…`, `cl-…`, `cx-…`). #3137)
 - `agentctl progress NAME --file STATUS --matching TEXT --hours H` (declare what progress looks
@@ -245,7 +246,11 @@ Use the installed command as the authority:
 - `agentctl adv delivery answer NAME --option N` or `--text TEXT` (recognized forms only)
 - `agentctl move NAME`
 - `agentctl adv ops tabs enable` (turn tab gardening on for the registry: dry run first, keeper by
-  default, `--timer` fallback, verified before it reports success; `agentctl adv ops tabs check` proves
+  default, `--timer` fallback, verified before it reports success. You usually don't need it, since
+  a Rust start, adopt or coordinator designation installs the tab-only timer itself when the duty
+  is on, nobody pinned an opt-out and no runner exists, through the same dry-run gate, and it
+  warns rather than failing the start where a pin, an existing runner, a host without systemd or
+  an unsafe census stands; `AGENTCTL_TABS_DEFAULT_TIMER=0` turns that off. `agentctl adv ops tabs check` proves
   the tab invariants read-only, and `status`/`list` carry the `tab_hygiene` state — when they warn
   it is off, run `tabs enable`)
 - `agentctl userguide`

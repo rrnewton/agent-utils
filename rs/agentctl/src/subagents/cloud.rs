@@ -6602,4 +6602,223 @@ exit 0
             .unwrap();
         assert_eq!(fixture.record()["agentcloud"]["endpoint"], ENDPOINT);
     }
+
+    /// A strictly proved loser for the cloud lane: the filename and
+    /// document token are a former generation the lineage names, no
+    /// marker names its session, and no queue custody stands beside
+    /// it. The cloud fixture has its own record type, so this copies
+    /// the launch-spec planter's document shape rather than sharing it.
+    fn plant_cloud_loser(fixture: &Fixture, former: &str, ids: &[&str]) -> PathBuf {
+        let path = fixture.root.join("registry/agents/sub-worker/agent.json");
+        let mut document = fixture.record();
+        let mut tokens = document["former_tokens"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !tokens.contains(&json!(former)) {
+            tokens.push(json!(former));
+        }
+        document["former_tokens"] = json!(tokens);
+        document.as_object_mut().unwrap().remove("harness_switch");
+        agent::atomic_json(&path, &document).unwrap();
+        let journal = fixture
+            .root
+            .join(format!("registry/.restarts/{former}.json"));
+        agent::create_private_directory(
+            journal.parent().unwrap(),
+            "test restart journals",
+            false,
+            false,
+        )
+        .unwrap();
+        agent::atomic_json(
+            &journal,
+            &json!({
+                "schema": "agentctl-restart/v1", "name": "sub-worker",
+                "token": former, "session": "superseded-session", "phase": "exited",
+                "discarded_queued_input": [], "stopped_background_items": [],
+                "harness_switch": {"from": "muse", "from_session": "old-session",
+                    "harness": "codex", "profile": "codex-fast",
+                    "session": "superseded-session"},
+                "replace": {"brief": "the superseded brief", "digest": "0".repeat(64)},
+                "old_record": document,
+                "orphan_custody_unrestored": ids,
+            }),
+        )
+        .unwrap();
+        journal
+    }
+
+    fn cloud_loser_row(fixture: &Fixture, token: &str, bytes: &[u8], ids: &[&str]) -> Value {
+        let registry = fixture.root.join("registry");
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        json!({
+            "journal": format!("{}/{}.json", registry.join(".restarts").display(),
+                super::super::token_marker(token)),
+            "journal_sha256": digest,
+            "quarantine": format!("{}/{}.json",
+                registry.join(".restarts/custody/retired").display(),
+                super::super::token_marker(&format!("{token}.{digest}"))),
+            "operation": "interrupted replace",
+            "phase": "exited",
+            "unrestored": ids,
+            "dry_run": false,
+        })
+    }
+
+    #[test]
+    fn a_cloud_restart_reports_a_real_retirement_and_keeps_its_carry() {
+        // #3437 loser retirement. A cloud lane never reaches the
+        // restart's locked block, so the unconditional early cluster
+        // is the only retirement it gets. Nothing publishes a
+        // generation here, which means the carry stands unspent and
+        // a second restart names the prompt again without a
+        // retirement field. An empty set takes the judged branch
+        // instead, and an owed journal beside the loser still
+        // refuses in the cloud route's own pin check.
+        let fixture = Fixture::new();
+        fixture.list_row(true);
+        fixture.start(None).unwrap();
+        let token = fixture.record()["token"].as_str().unwrap().to_owned();
+        let loser = plant_cloud_loser(&fixture, "former-generation", &["journal-1"]);
+        let bytes = fs::read(&loser).unwrap();
+        let result = fixture
+            .manager()
+            .restart(
+                "sub-worker",
+                false,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(result["action"], "restarted", "{result}");
+        assert_eq!(
+            result["retired_switch_journals"],
+            json!([cloud_loser_row(
+                &fixture,
+                "former-generation",
+                &bytes,
+                &["journal-1"]
+            )]),
+            "{result}"
+        );
+        assert_eq!(
+            result["orphan_custody_unrestored"],
+            json!(["journal-1"]),
+            "{result}"
+        );
+        assert!(
+            !result.to_string().contains("former-generation"),
+            "{result}"
+        );
+        let verbs = fixture.verbs();
+        assert_eq!(&verbs[verbs.len() - 2..], ["halt", "resume"], "{verbs:?}");
+        assert!(!loser.exists());
+        let retired: Vec<_> = fs::read_dir(fixture.root.join("registry/.restarts/custody/retired"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(retired.len(), 1, "{retired:?}");
+        assert_eq!(fs::read(&retired[0]).unwrap(), bytes);
+        let carry = fixture.root.join(format!(
+            "registry/.restarts/custody/{token}.unrestored.json"
+        ));
+        let doc: Value = serde_json::from_slice(&fs::read(&carry).unwrap()).unwrap();
+        assert_eq!(
+            doc["orphan_custody_unrestored"],
+            json!(["journal-1"]),
+            "{doc}"
+        );
+        let again = fixture
+            .manager()
+            .restart(
+                "sub-worker",
+                false,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(
+            again["orphan_custody_unrestored"],
+            json!(["journal-1"]),
+            "{again}"
+        );
+        assert!(again.get("retired_switch_journals").is_none(), "{again}");
+
+        // Empty set: the row alone, no custody field.
+        let fixture = Fixture::new();
+        fixture.list_row(true);
+        fixture.start(None).unwrap();
+        let loser = plant_cloud_loser(&fixture, "former-generation", &[]);
+        let bytes = fs::read(&loser).unwrap();
+        let result = fixture
+            .manager()
+            .restart(
+                "sub-worker",
+                false,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(result["action"], "restarted", "{result}");
+        assert_eq!(
+            result["retired_switch_journals"],
+            json!([cloud_loser_row(&fixture, "former-generation", &bytes, &[])]),
+            "{result}"
+        );
+        assert!(
+            result.get("orphan_custody_unrestored").is_none(),
+            "{result}"
+        );
+        assert!(!loser.exists());
+
+        // Owed beside it: the loser retires, then the pin check
+        // refuses before any halt, naming the mutation.
+        let fixture = Fixture::new();
+        fixture.list_row(true);
+        fixture.start(None).unwrap();
+        let token = fixture.record()["token"].as_str().unwrap().to_owned();
+        let loser = plant_cloud_loser(&fixture, "former-generation", &["journal-1"]);
+        let document = fixture.record();
+        let owed = fixture
+            .root
+            .join(format!("registry/.restarts/{token}.json"));
+        agent::atomic_json(
+            &owed,
+            &json!({
+                "schema": "agentctl-restart/v1", "name": "sub-worker",
+                "token": token, "session": "owed-session", "phase": "exited",
+                "discarded_queued_input": [], "stopped_background_items": [],
+                "harness_switch": {"from": "muse", "from_session": "old-session",
+                    "harness": "codex", "profile": "codex-fast", "session": "owed-session"},
+                "replace": Value::Null, "old_record": document,
+                "orphan_custody_unrestored": ["owed-1"],
+            }),
+        )
+        .unwrap();
+        let before = fixture.calls().len();
+        let error = fixture
+            .manager()
+            .restart(
+                "sub-worker",
+                false,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("superseded switch journal retirement:"),
+            "{error}"
+        );
+        assert!(!loser.exists(), "the loser wasn't retired: {error}");
+        assert!(owed.exists(), "the owed journal moved");
+        assert_eq!(
+            fixture.calls().len(),
+            before,
+            "a cloud verb ran past the pin: {:?}",
+            fixture.verbs()
+        );
+    }
 }

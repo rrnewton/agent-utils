@@ -432,29 +432,42 @@ pub fn notify_message(get: impl Fn(&str) -> Option<String>) -> String {
     )
 }
 
+/// One coordinator name from one registry file, or `None` when
+/// the file or the key isn't there. Damage refuses by name
+/// (#3437 review): a pipe or invalid JSON at `restore.json`
+/// mustn't hang the notify, and it mustn't quietly fall through
+/// to another recipient either.
+fn coordinator_name(path: &Path, key: &str) -> Result<Option<String>, String> {
+    let Some(text) = crate::restore::read_config_text(path).map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let document: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("invalid {}: {error}", path.display()))?;
+    Ok(document[key].as_str().map(str::to_owned))
+}
+
 /// Who a registry's turnover reports go to (#1220): an explicit recipient
-/// wins, else that registry's designated coordinator — its restore.json
-/// `coordinator`, else the name in its coordinator.json — else
-/// `coordinator`. Each registry's phases route to its own coordinator, so
-/// no team needs a file written into its registry.
-#[must_use]
-pub fn notify_recipient(registry: Option<&Path>, explicit: Option<&str>) -> String {
+/// wins without reading anything, else that registry's designated
+/// coordinator — its restore.json `coordinator`, else the name in its
+/// coordinator.json — else `coordinator`. Each registry's phases route
+/// to its own coordinator, so no team needs a file written into its
+/// registry. A registry file this run couldn't judge refuses by name
+/// rather than routing the report somewhere else (#3437 review).
+pub fn notify_recipient(registry: Option<&Path>, explicit: Option<&str>) -> Result<String, String> {
     if let Some(to) = explicit.filter(|to| !to.is_empty()) {
-        return to.to_owned();
+        return Ok(to.to_owned());
     }
-    let designated = registry.and_then(|registry| {
-        let from_restore = fs::read(registry.join("restore.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|document| document["coordinator"].as_str().map(str::to_owned));
-        from_restore.or_else(|| {
-            fs::read(registry.join("coordinator.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .and_then(|document| document["name"].as_str().map(str::to_owned))
-        })
-    });
-    designated.unwrap_or_else(|| "coordinator".to_owned())
+    let Some(registry) = registry else {
+        return Ok("coordinator".to_owned());
+    };
+    if let Some(name) = coordinator_name(&registry.join("restore.json"), "coordinator")? {
+        return Ok(name);
+    }
+    Ok(
+        coordinator_name(&registry.join("coordinator.json"), "name")?
+            .unwrap_or_else(|| "coordinator".to_owned()),
+    )
 }
 
 /// Why a notify environment must not be sent (#1292): a wrapper run
@@ -487,7 +500,7 @@ pub fn run_turnover_notify(to: Option<&str>, agent: &str) -> Result<i32, String>
         .ok()
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let recipient = notify_recipient(registry.as_deref(), to);
+    let recipient = notify_recipient(registry.as_deref(), to)?;
     let file = std::env::temp_dir().join(format!(
         "agentctl-turnover-notify-{}.txt",
         std::process::id()
@@ -678,8 +691,14 @@ struct Pins {
 }
 
 fn pin_reason(host: &dyn Host, path: &Path) -> Result<Option<String>, String> {
-    let Some(bytes) = host.read_file(path) else {
-        return Ok(None);
+    // Refuse, as verify does and as an empty pin always did here
+    // (#3437 review): a pipe can't hang turnover, and a dangling
+    // link isn't an absent pin, since calling it absent would
+    // restart a unit somebody pinned.
+    let Some(bytes) = host.read_file_checked(path)? else {
+        // A dangling `turnover-pins/` collection answers not
+        // found at the leaf too, so absence takes prune's walk.
+        return super::prune::absent_pin(path);
     };
     let reason = String::from_utf8_lossy(&bytes).trim().to_owned();
     if reason.is_empty() {
@@ -1134,7 +1153,7 @@ pub(crate) fn move_global_binary(
     ));
     let link_target = fs::read_link(global).ok();
     if link_target.is_none() {
-        let bytes = fs::read(global).map_err(|error| format!("{}: {error}", global.display()))?;
+        let bytes = snapshot::read_required(global)?;
         write_private(&backup, &bytes, 0o755)?;
     }
     let moved = (|| -> Result<(), String> {
@@ -1146,8 +1165,7 @@ pub(crate) fn move_global_binary(
             fs::rename(&temporary, global)
                 .map_err(|error| format!("{}: {error}", global.display()))?;
         } else {
-            let bytes =
-                fs::read(&source).map_err(|error| format!("{}: {error}", source.display()))?;
+            let bytes = snapshot::read_required(&source)?;
             write_private(global, &bytes, 0o755)?;
         }
         match host.binary_commit(global).as_deref() {
@@ -1168,8 +1186,7 @@ pub(crate) fn move_global_binary(
                     .and_then(|()| fs::rename(&temporary, global))
                     .map_err(|restore| format!("{}: {restore}", global.display()))
             }
-            None => fs::read(&backup)
-                .map_err(|read| format!("{}: {read}", backup.display()))
+            None => snapshot::read_required(&backup)
                 .and_then(|bytes| write_private(global, &bytes, 0o755)),
         };
         return Err(match restored {

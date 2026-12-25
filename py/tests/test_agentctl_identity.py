@@ -411,9 +411,9 @@ def test_crash_after_journal_blocks_both_names_and_rerun_completes(
         manager.start("new", cwd=str(tmp_path), harness="claude")
     assert str(refused.value) == (
         "start refused: the name is reserved, because 'new' carries a pending "
-        "rename journal ('old' to 'new'), which pins its exact record bytes; "
-        "rerun `agentctl rename old new` to finish it first, because rewriting "
-        "the record would make completion refuse bytes it can no longer prove; "
+        "rename journal ('old' to 'new'), which reserves both names and "
+        "still owes its rename; rerun `agentctl rename old new` to finish "
+        "it first; "
         "nothing was created")
     with pytest.raises(AgentDeliveryError, match="rerun exactly"):
         manager.rename("old", "other")

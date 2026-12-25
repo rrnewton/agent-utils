@@ -94,7 +94,9 @@ struct FakeUnit {
 /// One recorded turnover notify invocation.
 type NotifyCall = (PathBuf, Vec<(String, String)>);
 
-type Hook = Box<dyn FnOnce()>;
+/// Send, so a fixture built on the test thread can hand its fake
+/// manager to the one operation a hang budget wraps (#3437 review).
+type Hook = Box<dyn FnOnce() + Send>;
 
 struct Fake {
     units: RefCell<BTreeMap<String, FakeUnit>>,
@@ -684,7 +686,10 @@ impl Host for Fake {
     }
 
     fn file_sha256(&self, path: &Path) -> Option<String> {
-        fs::read(path).ok().map(|bytes| content_sha256(&bytes))
+        crate::subagents::read_regular_file(path)
+            .ok()
+            .flatten()
+            .map(|bytes| content_sha256(&bytes))
     }
 
     fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
@@ -1206,7 +1211,10 @@ impl Host for ConcurrentHost {
             .then(|| NEW.to_owned())
     }
     fn file_sha256(&self, path: &Path) -> Option<String> {
-        fs::read(path).ok().map(|bytes| content_sha256(&bytes))
+        crate::subagents::read_regular_file(path)
+            .ok()
+            .flatten()
+            .map(|bytes| content_sha256(&bytes))
     }
     fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
         fs::read(path).ok()
@@ -2857,6 +2865,77 @@ fn turnover_report_decides_per_unit_and_names_pins() {
 }
 
 #[test]
+fn a_piped_or_dangling_turnover_pin_refuses_the_run() {
+    // #3437 review: turnover read the same pins verify refuses
+    // through the host's degrading read, so a FIFO hung the run
+    // and a dangling link read as absence — the unit somebody
+    // pinned restarted. Each case gets its own world, because
+    // `read_pins` reads the registry pin first: a dangling
+    // `turnover.pin` can only ever name itself, so asking its
+    // error for the collection left the collection uncovered and
+    // the assertion impossible. Fixture setup stands outside the
+    // hang budget, which wraps the piped turnover alone.
+    let turnover_world = || {
+        let world = world();
+        let (checkout, old, _new) = turnover_checkout(&world._temporary.0);
+        world
+            .fake
+            .commits
+            .borrow_mut()
+            .insert(PathBuf::from("/state/bin/agentctl-old"), old);
+        let options = turnover_options(&world, checkout);
+        (world, options)
+    };
+
+    let (world, options) = turnover_world();
+    let pin = world.registry.join("turnover.pin");
+    crate::restore::pipe_at(&pin);
+    let piped = crate::restore::without_hanging(
+        "turnover piped pin",
+        std::slice::from_ref(&pin),
+        move || turnover(&world.fake, &Tables, &options).unwrap_err(),
+    );
+    assert!(
+        piped.contains(&format!(
+            "cannot read {}: not a regular file",
+            pin.display()
+        )),
+        "{piped}"
+    );
+
+    // A dangling registry pin refuses by its own name, and only
+    // that name: nothing in this error can supply the plural.
+    let (world, options) = turnover_world();
+    let pin = world.registry.join("turnover.pin");
+    std::os::unix::fs::symlink(world.registry.join("gone"), &pin).unwrap();
+    let dangling = turnover(&world.fake, &Tables, &options).unwrap_err();
+    assert!(
+        dangling.contains(&format!("cannot read {}", pin.display())),
+        "{dangling}"
+    );
+    assert!(!dangling.contains("turnover-pins"), "{dangling}");
+
+    // A dangling collection is the case prune's walk exists for:
+    // the registry pin is genuinely absent, each unit leaf under
+    // the moved directory answers absent too, and only the walk
+    // can say the collection doesn't resolve.
+    let (world, options) = turnover_world();
+    assert!(!world.registry.join("turnover.pin").exists());
+    let collection = world.registry.join("turnover-pins");
+    std::os::unix::fs::symlink(world.registry.join("gone"), &collection).unwrap();
+    let dangling = turnover(&world.fake, &Tables, &options).unwrap_err();
+    assert!(
+        dangling.contains(&format!("pin {}/", collection.display()))
+            && dangling.contains(".pin cannot be read:")
+            && dangling.contains(&format!(
+                "{} does not resolve to a directory",
+                collection.display()
+            )),
+        "{dangling}"
+    );
+}
+
+#[test]
 fn turnover_report_is_unchanged_when_only_unrelated_paths_moved() {
     // Reply 274: no affecting change, no restart; the row says since when.
     let world = world();
@@ -2965,17 +3044,63 @@ fn turnover_notify_routes_to_each_registry_designated_coordinator() {
     )
     .unwrap();
     fs::write(ours.join("coordinator.json"), r#"{"name": "coordinator"}"#).unwrap();
-    assert_eq!(notify_recipient(Some(&ours), None), "coordinator");
+    assert_eq!(notify_recipient(Some(&ours), None).unwrap(), "coordinator");
     let other = base.join("other-a/.agentctl");
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("coordinator.json"), r#"{"name": "coord-b"}"#).unwrap();
-    assert_eq!(notify_recipient(Some(&other), None), "coord-b");
+    assert_eq!(notify_recipient(Some(&other), None).unwrap(), "coord-b");
     let third = base.join("other-b/.agentctl");
     fs::create_dir_all(&third).unwrap();
     fs::write(third.join("restore.json"), r#"{"coordinator": "coord-c"}"#).unwrap();
-    assert_eq!(notify_recipient(Some(&third), None), "coord-c");
-    assert_eq!(notify_recipient(Some(&third), Some("owner")), "owner");
-    assert_eq!(notify_recipient(None, None), "coordinator");
+    assert_eq!(notify_recipient(Some(&third), None).unwrap(), "coord-c");
+    assert_eq!(
+        notify_recipient(Some(&third), Some("owner")).unwrap(),
+        "owner"
+    );
+    assert_eq!(notify_recipient(None, None).unwrap(), "coordinator");
+}
+
+#[test]
+fn turnover_notify_refuses_a_piped_coordinator_file() {
+    // #3437 review: damage refuses by name in both files the
+    // routing reads, so a report can't hang and can't quietly
+    // fall through to another recipient. An explicit recipient
+    // still reads nothing at all.
+    let world = world();
+    let registry = world._temporary.0.join("piped/.agentctl");
+    fs::create_dir_all(&registry).unwrap();
+    let restore = registry.join("restore.json");
+    let designation = registry.join("coordinator.json");
+    crate::restore::pipe_at(&restore);
+    fs::write(&designation, r#"{"name": "coord-b"}"#).unwrap();
+    let read_registry = registry.clone();
+    let error = crate::restore::without_hanging(
+        "notify_recipient",
+        std::slice::from_ref(&restore),
+        move || notify_recipient(Some(&read_registry), None).unwrap_err(),
+    );
+    assert!(error.contains("not a regular file"), "{error}");
+    assert_eq!(
+        notify_recipient(Some(&registry), Some("owner")).unwrap(),
+        "owner",
+        "an explicit recipient read a pipe"
+    );
+    fs::remove_file(&restore).unwrap();
+    fs::remove_file(&designation).unwrap();
+    crate::restore::pipe_at(&designation);
+    let read_registry = registry.clone();
+    let error = crate::restore::without_hanging(
+        "notify_recipient fallback",
+        std::slice::from_ref(&designation),
+        move || notify_recipient(Some(&read_registry), None).unwrap_err(),
+    );
+    assert!(error.contains("coordinator.json"), "{error}");
+    fs::remove_file(&designation).unwrap();
+    fs::write(&restore, "{ not json").unwrap();
+    assert!(notify_recipient(Some(&registry), None).is_err());
+    fs::remove_file(&restore).unwrap();
+    std::os::unix::fs::symlink(registry.join("gone"), &restore).unwrap();
+    assert!(notify_recipient(Some(&registry), None).is_err());
 }
 
 #[test]

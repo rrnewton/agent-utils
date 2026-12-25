@@ -1289,6 +1289,93 @@ def test_a_revive_carry_reads_prompts_through_the_queue_reader(
     assert manager.status("worker")["queued_archived_undelivered"] == 2
 
 
+def test_a_revive_carry_refuses_a_source_that_doesnt_name_its_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Rust judges the source id in every carry lane before that
+    # lane copies anything, because the queue readers reject that
+    # shape in the live queue. This reader accepted a missing id
+    # and never compared a present one with the file name, so a
+    # bare Python revive moved either shape in under the stem and
+    # the next Rust carry refused the queue's own copy for good.
+    # Each lane that can copy gets a leg, the fresh supersede and
+    # the processed replace brief included, and fixing the source
+    # is what lets the same carry finish.
+    from agentctl import revive
+
+    shapes: tuple[tuple[str, str, str | None, dict[str, object], bool, tuple[str, int] | None], ...] = (
+        # (shape, lane, document id, extra fields, fresh, brief)
+        ("failed-missing", "failed", None, {}, False, None),
+        ("acknowledged-barrier", "failed-archive-2026-12-24", "somebody-else",
+         {"delivery_order": {"kind": "barrier", "sequence": 0}}, False, None),
+        ("inflight-mismatched", "inflight", "somebody-else", {}, False, None),
+        ("pending-missing", "inbox", None, {}, False, None),
+        ("pending-v2-mismatched", "inbox.v2", "somebody-else", {}, False, None),
+        ("fresh-supersede", "inbox", None,
+         {"delivery_order": {"kind": "barrier", "sequence": 0}}, True, None),
+        ("cancelled-missing", "cancelled", None,
+         {"cancel_reason": "expired", "cancel_detail": "too late"}, False, None),
+        ("processed-brief", "processed", "somebody-else", {}, False, ("brief-1", 0)),
+    )
+    for shape, lane, named, extra, fresh, brief in shapes:
+        root = tmp_path / shape
+        root.mkdir()
+        manager, _fake = setup(root, monkeypatch)
+        manager.start("worker", cwd=str(root))
+        archive = root / "archive"
+        old = archive / "queue"
+        identifier = "brief-1" if brief else "poison-1"
+        document: dict[str, object] = {"text": "poisoned work", "queued_at": 1.0, **extra}
+        if named is not None:
+            document["id"] = named
+        path = old / lane / f"{identifier}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(document), encoding="utf-8")
+        (old / "inbox").mkdir(parents=True, exist_ok=True)
+        (old / "inbox/later.json").write_text(json.dumps(
+            {"id": "later", "text": "later work", "queued_at": 2.0}), encoding="utf-8")
+
+        with pytest.raises(AgentDeliveryError) as raised:
+            revive._carry_over_queue(manager, "worker", archive, fresh=fresh, brief=brief)
+        assert f"doesn't name message {identifier} in its document" in str(raised.value), shape
+        assert "won't copy or repair anything from it" in str(raised.value), shape
+        new = Path(manager._queue("worker"))
+        assert not list(new.rglob(f"{identifier}.json")), (shape, list(new.rglob("*.json")))
+        assert json.loads(path.read_text()) == document, shape
+
+        document["id"] = identifier
+        path.write_text(json.dumps(document), encoding="utf-8")
+        carried = revive._carry_over_queue(
+            manager, "worker", archive, fresh=fresh, brief=brief)
+        rows = carried["carried"] + carried["archived"]
+        assert identifier in [row["id"] for row in rows], (shape, carried)
+        assert (new / "inbox/later.json").exists(), shape
+
+    # What copies nothing stays forensic on Rust's terms too: a
+    # digest and an ordinary acknowledged failure don't stop the
+    # carry, whatever their documents name.
+    root = tmp_path / "forensic"
+    root.mkdir()
+    manager, _fake = setup(root, monkeypatch)
+    manager.start("worker", cwd=str(root))
+    archive = root / "archive"
+    old = archive / "queue"
+    for relative, document in {
+            "failed/failed-digest-1.json": {"text": "a digest", "queued_at": 1.0},
+            "failed/digest-flag.json": {
+                "text": "a digest", "queued_at": 1.0, "failed_digest": True},
+            "failed-archive-2026-12-24/ordinary.json": {
+                "text": "acknowledged work", "queued_at": 1.0},
+            "inbox/later.json": {"id": "later", "text": "later work", "queued_at": 2.0},
+    }.items():
+        path = old / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(document), encoding="utf-8")
+    carried = revive._carry_over_queue(manager, "worker", archive)
+    assert [row["id"] for row in carried["carried"]] == ["later"]
+    assert carried["archived"] == []
+
+
 def test_a_turn_runner_pair_that_cannot_queue_never_launches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1563,8 +1650,11 @@ def _assert_restart_journal_fences_revive(
     refusal = (
         "revive refused: 'worker' also carries a pending restart journal "
         "(an interrupted restart, harness switch, or replace); rerun that "
-        "restart, switch, or replace with the same flags in the Rust "
-        "edition first; nothing was changed")
+        "restart, switch, or replace for 'worker' with the same flags in "
+        "the Rust edition first; if it's a superseded switch or replace "
+        "copy no operation can finish, a Rust revive, restart, or switch "
+        "rerun of 'worker' retires it into `.restarts/custody/retired/` "
+        "and reports it; this edition won't retire it; nothing was changed")
     registry = cast(Sessions, manager).registry
     before = {str(path.relative_to(registry)): path.read_bytes()
               for path in sorted(registry.rglob("*"))
@@ -1631,6 +1721,38 @@ def test_a_failed_python_carry_keeps_the_journal_for_a_rerun(
     assert fake.submitted == ["the teaching", "carried work"], result
     assert "orientation" not in result
     assert not list((cast(Sessions, manager).registry / ".revives").glob("*.json"))
+
+
+def test_a_python_revive_keeps_its_journal_over_a_source_without_an_id(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The bare revive the review reached this through: no restart
+    # journal stands, so nothing fences this edition's finish, and
+    # copying the document would have left the live queue holding
+    # a prompt the next Rust carry refuses on every rerun.
+    manager, fake, old = _published_revive(
+        tmp_path, monkeypatch, None,
+        [("m-1", "carried work", None),
+         ("teach-1", "the teaching", delivery.DeliveryBarrier(0))])
+    registry = cast(Sessions, manager).registry
+    archived = registry / "archive" / f"worker-{old.token}" / "queue/inbox/m-1.json"
+    document = json.loads(archived.read_text())
+    del document["id"]
+    archived.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(AgentDeliveryError) as raised:
+        cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert "doesn't name message m-1 in its document" in str(raised.value)
+    assert "revive state retained" in str(raised.value)
+    assert list((registry / ".revives").glob("*.json")), "the carry took the journal"
+    live = Path(cast(Sessions, manager)._queue("worker"))
+    assert not list(live.rglob("m-1.json")), "the live queue took the poisoned copy"
+    assert fake.submitted == []
+
+    document["id"] = "m-1"
+    archived.write_text(json.dumps(document), encoding="utf-8")
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert fake.submitted == ["the teaching", "carried work"], result
+    assert not list((registry / ".revives").glob("*.json"))
 
 
 def test_python_leaves_a_replace_pair_to_rust_and_orders_its_published_brief_alone(
@@ -1715,6 +1837,12 @@ def test_python_carry_keeps_an_acknowledged_barrier_and_a_fresh_revive_supersede
     # revive's own drain and a second one type nothing behind it.
     assert (queue / _ACKED / "teach-1.json").is_file(), result
     assert (queue / _ACKED / "teach-1.json.error").is_file(), result
+    # The revive's own drain says why the carried work is pending,
+    # as the Rust wrapper does, instead of leaving m-1 looking
+    # like ordinary pending work.
+    drain = cast(dict[str, object], result["queued_drain"])
+    assert drain["pending"] == ["m-1"] and drain["cancelled"] == [], result
+    assert "m-1 waits for barrier prompt teach-1" in str(drain["blocked"]), result
     assert fake.submitted == [], result
     assert cast(Sessions, manager).drain("worker").delivered == ()
     assert fake.submitted == []
@@ -3962,3 +4090,949 @@ def test_a_lone_misnamed_filing_counts_as_reclassification_work(
     delivery._atomic_json(str(unnamed / "failed" / "a-1.json"),
                           {"text": "the prompt", "queued_at": time.time() - 60})
     assert not delivery._has_reclassification_work(str(unnamed), None)
+
+
+def _damage_when_the_drain_starts(
+        monkeypatch: pytest.MonkeyPatch, damage: Callable[[Path], None]) -> None:
+    """Land ``damage`` between the carry and the drain, once.
+
+    Rust's tests reach the same window with a checkpoint; this
+    edition's producer is the one function, so wrapping it puts the
+    damage exactly where a peer's hand or a failing disk could.
+    The real producer still judges the queue afterwards.
+    """
+    from agentctl import revive as recovery
+
+    real = recovery._deliver_carried
+
+    def deliver(manager: ManagedAgents, name: str, result: dict[str, object], *,
+                always_report: bool = False) -> None:
+        monkeypatch.setattr(recovery, "_deliver_carried", real)
+        damage(Path(manager._queue(name)))
+        real(manager, name, result, always_report=always_report)
+
+    monkeypatch.setattr(recovery, "_deliver_carried", deliver)
+
+
+def test_a_python_restart_names_the_barrier_holding_its_queue(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The Rust test of this name, in the edition that had the
+    # stronger form of the bug. The drain computed the blocked
+    # sentence and the restart then built a result with no drain
+    # field at all, so an operator didn't even get the pending id.
+    # No race reaches it: a dead lane skips the idle proof that
+    # wants an empty queue, and its old conversation's order,
+    # failed barrier and all, carries straight in.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    manager, fake, _old = prepare_revive(tmp_path, monkeypatch)
+    queue = manager._directory("worker") / "queue"
+    delivery.enqueue(str(queue), "carried work", message_id="m-1")
+    _edit(queue / "inbox" / "m-1.json", queued_at=time.time() - 3600)
+    _queue_doc(queue, "failed", "teach-1", "the teaching", delivery_attempts=3,
+               delivery_error="the paste may have been submitted",
+               delivery_order={"kind": "barrier", "sequence": 0})
+    delivery._atomic_json(str(queue / "failed" / "teach-1.json.error"),
+                          {"error": "the paste may have been submitted"})
+
+    result = cast(Sessions, manager).restart("worker")
+
+    assert result["action"] == "restarted", result
+    drain = cast(dict[str, object], result["drain"])
+    assert drain["delivered"] == [] and drain["pending"] == ["m-1"], result
+    assert drain["cancelled"] == [] and drain["quarantined"] == [], result
+    assert drain["outcome"] == "pending", result
+    blocked = str(drain["blocked"])
+    assert "m-1 waits for barrier prompt teach-1" in blocked, result
+    assert "cancel verb always releases it" in blocked, result
+    assert result["queued_pending"] == ["m-1"], result
+    assert result["queued_delivered"] == [], result
+    assert result["replayed_prompts"] == [
+        {"old_id": "m-1", "new_id": "m-1", "lane": "inbox"}], result
+    assert "teach-1" in [str(row["id"]) for row in
+                         cast(list[dict[str, object]], result["queued_archived"])], result
+    assert "queued_drain_error" not in result, result
+    # The notice queued behind the hold, which is where it belongs.
+    # Nothing typed, and the receipt agrees with the report.
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    notices = sorted((queue / "inbox").glob("restart-*.json"))
+    assert len(notices) == 1 and fake.submitted == [], result
+    assert cast(Sessions, manager).receipt("worker", "m-1")[0]["state"] == "held"
+
+    # The escape the sentence names is the escape that works. This
+    # edition has no cancel verb, so the leg records the release
+    # stamp the Rust cancel writes on the filing, and then the held
+    # prompt and the notice behind it type in order.
+    _edit(queue / "failed" / "teach-1.json",
+          delivery_order_released_at=time.time(),
+          delivery_order_release_reason="the operator set it aside")
+    drained = cast(Sessions, manager).drain("worker")
+    assert drained.blocked is None, drained
+    assert drained.delivered == ("m-1", notices[0].stem), drained
+    assert fake.submitted[0] == "carried work"
+    assert "You were restarted in place" in fake.submitted[1]
+
+
+def test_a_paused_queue_that_wont_read_is_the_restart_reports_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A paused lane not draining isn't damage, but a queue nobody
+    # can judge is. Globbing the inboxes called damage an empty
+    # queue here, and the restart dropped the drain anyway, so the
+    # re-arm notice crossed a queue no read had judged. This
+    # edition has no restart journal for Rust's rerun to finish
+    # from, so the result is where the error and its recovery live.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    def paused(root: Path, *, carry: bool = True) -> tuple[object, FakeManagedClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        manager, fake, old = prepare_revive(root, monkeypatch)
+        old.paused = True
+        manager._save(old)
+        if carry:
+            delivery.enqueue(str(manager._directory("worker") / "queue"),
+                             "carried work", message_id="m-1")
+        return manager, fake
+
+    # The sound control first, because a pending list that names
+    # m-1 is what makes the damaged legs mean anything.
+    manager, fake = paused(tmp_path / "sound")
+    result = cast(Sessions, manager).restart("worker")
+    assert cast(dict[str, object], result["drain"])["outcome"] == "paused", result
+    assert cast(dict[str, object], result["drain"])["pending"] == ["m-1"], result
+    assert result["queued_pending"] == ["m-1"] and "queued_drain_error" not in result
+    assert result["notified"] is True, result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    assert len(list((queue / "inbox").glob("restart-*.json"))) == 1
+    assert fake.submitted == []
+
+    # Damage in a lane the pending list never reads. The whole
+    # queue validates first, so a sound inbox can't launder it.
+    manager, fake = paused(tmp_path / "damaged")
+
+    def inflight_is_a_file(queue: Path) -> None:
+        os.replace(queue / "inflight", queue / "inflight-held")
+        (queue / "inflight").write_text("not a directory", encoding="utf-8")
+
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).restart("worker")
+    assert result["action"] == "restarted" and result["drain"] is None, result
+    assert "inflight" in str(result["queued_drain_error"]), result
+    assert result["queued_pending"] == ["m-1"], result
+    assert result["notified"] is False, result
+    notes = cast(list[str], result["notes"])
+    assert "paused queue couldn't be read" in notes[0], result
+    assert "`agentctl resume worker`" in notes[0], result
+    assert "`agentctl drain worker`" in notes[0], result
+    assert "that notice is still owed" in notes[0], result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    assert (queue / "inbox" / "m-1.json").is_file()
+    assert not list((queue / "inbox").glob("restart-*.json")), result
+
+    # The recovery the note names, run rather than assumed.
+    (queue / "inflight").unlink()
+    os.replace(queue / "inflight-held", queue / "inflight")
+    cast(Sessions, manager).pause("worker", paused=False)
+    assert cast(Sessions, manager).drain("worker").delivered == ("m-1",)
+    assert fake.submitted == ["carried work"]
+
+    # Nothing carried isn't nothing to judge. Rust's restart drains
+    # again whatever the wrapper did, so an empty carry meeting a
+    # damaged lane still owes the operator that error.
+    manager, fake = paused(tmp_path / "empty", carry=False)
+
+    def cancel_is_a_file(queue: Path) -> None:
+        (queue / "cancel").write_text("not a directory", encoding="utf-8")
+
+    _damage_when_the_drain_starts(monkeypatch, cancel_is_a_file)
+    result = cast(Sessions, manager).restart("worker")
+    assert result["drain"] is None and "cancel" in str(result["queued_drain_error"]), result
+    assert result["notified"] is False, result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    (queue / "cancel").unlink()
+    cast(Sessions, manager).pause("worker", paused=False)
+    assert cast(Sessions, manager).drain("worker").delivered == ()
+    assert fake.submitted == []
+
+
+def test_a_revive_all_row_keeps_a_paused_queues_drain_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The same producer, where no restart tail follows it. A batch
+    # row reporting a clean paused drain over a sealed inbox was
+    # the only record left, because the bare revive's journal had
+    # already gone when the drain ran.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch)
+    old.paused = True
+    manager._save(old)
+    delivery.enqueue(str(manager._directory("worker") / "queue"),
+                     "carried work", message_id="m-1")
+    _damage_when_the_drain_starts(
+        monkeypatch, lambda queue: (queue / "inbox").chmod(0))
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    try:
+        report = cast(Sessions, manager).revive_all()
+        (row,) = [row for row in cast(list[dict[str, object]], report["agents"])
+                  if row.get("name") == "worker"]
+        assert row["revived"] is True and report["revived"] == 1, report
+        assert "inbox" in str(row["queued_drain_error"]), report
+        assert "queued_drain" not in row, report
+        assert not list((manager.registry / ".revives").glob("*.json")), report
+    finally:
+        (queue / "inbox").chmod(0o700)
+    assert (queue / "inbox" / "m-1.json").is_file()
+    cast(Sessions, manager).pause("worker", paused=False)
+    assert cast(Sessions, manager).drain("worker").delivered == ("m-1",)
+    assert fake.submitted == ["carried work"]
+
+
+def test_pending_identifiers_validates_the_whole_queue(tmp_path: Path) -> None:
+    # The reader under both paused arms, shape by shape. Only a
+    # proved absence is empty; a sealed root is the leg a lexists
+    # check would still swallow, since it can't look at the lanes.
+    assert delivery._pending_identifiers(str(tmp_path / "absent")) == []
+
+    def standing(name: str) -> Path:
+        queue = tmp_path / name
+        _queue_doc(queue, "inbox", "m-1", "work")
+        _queue_doc(queue, "inbox.v2", "m-1", "work")
+        _queue_doc(queue, "inbox.v2", "a-1", "later work")
+        queue.chmod(0o700)
+        return queue
+
+    assert delivery._pending_identifiers(str(standing("sound"))) == ["a-1", "m-1"]
+
+    queue = tmp_path / "a-file"
+    queue.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(AgentDeliveryError, match="unsafe queue directory"):
+        delivery._pending_identifiers(str(queue))
+
+    def cancel_is_a_file(queue: Path) -> None:
+        (queue / "cancel").write_text("x", encoding="utf-8")
+
+    shapes: tuple[tuple[str, Callable[[Path], None]], ...] = (
+        ("sealed-root", lambda q: q.chmod(0)),
+        ("sealed-inbox", lambda q: (q / "inbox").chmod(0)),
+        ("open-inbox", lambda q: (q / "inbox").chmod(0o755)),
+        ("cancel-file", cancel_is_a_file),
+        ("cancelled-link", lambda q: (q / "cancelled").symlink_to(q / "inbox")))
+    for name, damage in shapes:
+        queue = standing(name)
+        damage(queue)
+        try:
+            with pytest.raises(AgentDeliveryError):
+                delivery._pending_identifiers(str(queue))
+        finally:
+            queue.chmod(0o700)
+            if (queue / "inbox").is_dir():
+                (queue / "inbox").chmod(0o700)
+
+
+def test_a_python_restart_keeps_its_drain_error_and_its_undrained_queue(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The two shapes beside the barrier and the paused queue. A
+    # drain that raised used to vanish into a clean restart result,
+    # and carried inbox.v2/ work, which this edition won't drain at
+    # all, had no field saying it was still waiting.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    (tmp_path / "damaged").mkdir(parents=True)
+    manager, fake, _old = prepare_revive(tmp_path / "damaged", monkeypatch)
+    delivery.enqueue(str(manager._directory("worker") / "queue"),
+                     "carried work", message_id="m-1")
+
+    def inflight_is_a_file(queue: Path) -> None:
+        os.replace(queue / "inflight", queue / "inflight-held")
+        (queue / "inflight").write_text("not a directory", encoding="utf-8")
+
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).restart("worker")
+    assert result["drain"] is None and "inflight" in str(result["queued_drain_error"]), result
+    assert result["queued_pending"] == ["m-1"] and result["notified"] is False, result
+    notes = cast(list[str], result["notes"])
+    assert "queue couldn't be drained" in notes[0], result
+    assert "`agentctl drain worker`" in notes[0] and "still owed" in notes[0], result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    assert not list((queue / "inbox").glob("restart-*.json")), result
+    (queue / "inflight").unlink()
+    os.replace(queue / "inflight-held", queue / "inflight")
+    assert cast(Sessions, manager).drain("worker").delivered == ("m-1",)
+    assert fake.submitted == ["carried work"]
+
+    (tmp_path / "v2").mkdir(parents=True)
+    manager, fake, _old = prepare_revive(tmp_path / "v2", monkeypatch)
+    queue = manager._directory("worker") / "queue"
+    _queue_doc(queue, "inbox.v2", "m-1", "carried work",
+               not_after=int((time.time() + 3600) * 1000))
+    result = cast(Sessions, manager).restart("worker")
+    assert result["drain"] is None and "queued_drain_error" not in result, result
+    assert result["queued_pending"] == ["m-1"], result
+    assert result["replayed_prompts"] == [
+        {"old_id": "m-1", "new_id": "m-1", "lane": "inbox.v2"}], result
+    assert any("waits for the Rust drainer" in note
+               for note in cast(list[str], result["notes"])), result
+    # The notice hit the same lane refusal, so nothing stands in
+    # inbox/ and the note has to owe it in words. Without that, a
+    # later Rust drain types the carried work to a lane nobody
+    # told what its restart stopped.
+    assert result["notified"] is False, result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    assert (queue / "inbox.v2" / "m-1.json").is_file()
+    assert not list((queue / "inbox").glob("restart-*.json")), result
+    assert any("its re-arm notice didn't queue here either" in note
+               and "that notice is still owed" in note
+               for note in cast(list[str], result["notes"])), result
+    assert fake.submitted == []
+
+
+def test_a_paused_empty_revive_still_judges_its_queue(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Rust's wrapper takes the paused arm before it asks what
+    # carried, so every finished paused revive gets a drain or its
+    # error. This edition used to return first when nothing
+    # carried and no orientation stood, unless a restart had asked
+    # for a report anyway, and that left a bare revive and a
+    # `revive --all` row silent over damage with the journal
+    # already gone. The restart's empty leg above is how it
+    # slipped past, so each caller gets its own leg here.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    def paused(root: Path) -> tuple[ManagedAgents, FakeManagedClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        manager, fake, old = prepare_revive(root, monkeypatch)
+        old.paused = True
+        manager._save(old)
+        return manager, fake
+
+    def inflight_is_a_file(queue: Path) -> None:
+        os.replace(queue / "inflight", queue / "inflight-held")
+        (queue / "inflight").write_text("not a directory", encoding="utf-8")
+
+    paused_detail = ("the agent is paused, so nothing drained; the queue waits, "
+                     "ordered, until it resumes")
+
+    # The sound control, whole, because it's the shape Rust
+    # reports and the cross differential now pins beside it.
+    manager, fake = paused(tmp_path / "sound")
+    result = cast(Sessions, manager).revive("worker")
+    assert result["revived"] is True, result
+    assert result["queued_drain"] == {
+        "delivered": [], "pending": [], "outcome": "paused",
+        "detail": paused_detail}, result
+    assert result["queued_pending"] == [] and result["queued_delivered"] == []
+    assert "queued_drain_error" not in result and fake.submitted == []
+
+    # A prompt queued in the window is pending in the drain, even
+    # though it isn't carried work and `queued_pending` won't
+    # claim it. Both editions read it that way.
+    manager, fake = paused(tmp_path / "window")
+
+    def queue_in_the_window(queue: Path) -> None:
+        delivery.enqueue(str(queue), "queued in the window", message_id="w-1")
+
+    _damage_when_the_drain_starts(monkeypatch, queue_in_the_window)
+    result = cast(Sessions, manager).revive("worker")
+    assert cast(dict[str, object], result["queued_drain"])["pending"] == ["w-1"], result
+    assert result["queued_pending"] == [] and fake.submitted == []
+    cast(Sessions, manager).pause("worker", paused=False)
+    assert cast(Sessions, manager).drain("worker").delivered == ("w-1",)
+    assert fake.submitted == ["queued in the window"]
+
+    # Damage in that same window, bare first. The journal's gone,
+    # so the error field is the only record there is.
+    manager, fake = paused(tmp_path / "damaged")
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).revive("worker")
+    assert result["revived"] is True and "queued_drain" not in result, result
+    assert "inflight" in str(result["queued_drain_error"]), result
+    assert result["queued_pending"] == [] and fake.submitted == []
+    assert not list((manager.registry / ".revives").glob("*.json")), result
+
+    # Then the batch row, sound and damaged, since a row reporting
+    # revived with nothing blocked was the quieter form of it.
+    manager, fake = paused(tmp_path / "all-sound")
+    report = cast(Sessions, manager).revive_all()
+    (row,) = [row for row in cast(list[dict[str, object]], report["agents"])
+              if row.get("name") == "worker"]
+    assert report["revived"] == 1 and report["blocked"] == 0, report
+    assert row["queued_drain"] == {
+        "delivered": [], "pending": [], "outcome": "paused",
+        "detail": paused_detail}, report
+    assert fake.submitted == []
+
+    manager, fake = paused(tmp_path / "all-damaged")
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    report = cast(Sessions, manager).revive_all()
+    (row,) = [row for row in cast(list[dict[str, object]], report["agents"])
+              if row.get("name") == "worker"]
+    assert report["revived"] == 1 and report["blocked"] == 0, report
+    assert "queued_drain" not in row, report
+    assert "inflight" in str(row["queued_drain_error"]), report
+    assert fake.submitted == []
+
+    # The unpaused empty shape stays silent, damage and all, as
+    # long as no brief stands either. Rust's wrapper genuinely
+    # drains nothing there, so inventing a report here would
+    # split the editions instead of joining them. A brief on its
+    # own is the third entry condition, and it gets its own test
+    # below.
+    (tmp_path / "unpaused").mkdir(parents=True)
+    manager, fake, _old = prepare_revive(tmp_path / "unpaused", monkeypatch)
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).revive("worker")
+    assert result["revived"] is True, result
+    assert "queued_drain" not in result and "queued_drain_error" not in result, result
+
+
+def test_carried_v2_work_still_gets_its_queue_judged(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Refusing to drain inbox.v2/ is right, but this producer is
+    # where damage gets named, and the v2 arm used to sit outside
+    # it. A restart over a lane replaced by a file reported
+    # exactly what the sound leg reported, and a bare revive said
+    # even less.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    def carried_v2(root: Path, *, paused: bool = False) -> tuple[ManagedAgents, FakeManagedClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        manager, fake, old = prepare_revive(root, monkeypatch)
+        if paused:
+            old.paused = True
+            manager._save(old)
+        _queue_doc(manager._directory("worker") / "queue", "inbox.v2", "m-1",
+                   "carried work", not_after=int((time.time() + 3600) * 1000))
+        return manager, fake
+
+    def inflight_is_a_file(queue: Path) -> None:
+        os.replace(queue / "inflight", queue / "inflight-held")
+        (queue / "inflight").write_text("not a directory", encoding="utf-8")
+
+    manager, fake = carried_v2(tmp_path / "bare")
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).revive("worker")
+    assert result["revived"] is True and "queued_drain" not in result, result
+    assert "inflight" in str(result["queued_drain_error"]), result
+    assert result["queued_pending"] == ["m-1"] and fake.submitted == []
+
+    # The restart withholds its notice over the damage, and its
+    # recovery names the Rust drainer: the error only names the
+    # lane, and this edition's drain would refuse the v2 work
+    # again once the queue was sound.
+    manager, fake = carried_v2(tmp_path / "restart")
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).restart("worker")
+    assert result["drain"] is None and "inflight" in str(result["queued_drain_error"]), result
+    assert result["queued_pending"] == ["m-1"] and result["notified"] is False, result
+    notes = cast(list[str], result["notes"])
+    assert "queue couldn't be judged" in notes[0], result
+    assert "`agentctl drain worker` in the Rust edition" in notes[0], result
+    assert "that notice is still owed" in notes[0], result
+    assert not any("waits for the Rust drainer" in note for note in notes), result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    assert (queue / "inbox.v2" / "m-1.json").is_file()
+    assert not list((queue / "inbox").glob("restart-*.json")) and fake.submitted == []
+
+    # A sealed inbox beside the v2 work is damage too, since the
+    # whole queue validates before either inbox lists.
+    manager, fake = carried_v2(tmp_path / "sealed")
+    _damage_when_the_drain_starts(
+        monkeypatch, lambda queue: (queue / "inbox").chmod(0))
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    try:
+        result = cast(Sessions, manager).restart("worker")
+        assert result["drain"] is None and "inbox" in str(result["queued_drain_error"]), result
+        assert result["queued_pending"] == ["m-1"], result
+        assert result["notified"] is False, result
+    finally:
+        (queue / "inbox").chmod(0o700)
+    assert (queue / "inbox.v2" / "m-1.json").is_file() and fake.submitted == []
+
+    # Paused v2 work takes the paused arm instead, and there the
+    # notice does queue internally. The owed wording mustn't
+    # appear where nothing's owed.
+    manager, fake = carried_v2(tmp_path / "paused", paused=True)
+    result = cast(Sessions, manager).restart("worker")
+    assert cast(dict[str, object], result["drain"])["outcome"] == "paused", result
+    assert cast(dict[str, object], result["drain"])["pending"] == ["m-1"], result
+    assert "queued_drain_error" not in result and result["notified"] is True, result
+    assert not any("still owed" in note
+                   for note in cast(list[str], result["notes"])), result
+    queue = Path(cast(Sessions, manager)._queue("worker"))
+    assert len(list((queue / "inbox").glob("restart-*.json"))) == 1
+    assert fake.submitted == []
+
+
+def test_a_brief_alone_still_reaches_the_drain_producer(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Rust's wrapper drains when carried ids, an orientation or a
+    # brief exist, and its finish names a brief whenever the
+    # journal does. This edition's finish knew the same brief and
+    # then dropped it on the floor, so a brief standing only in
+    # the new queue -- where an earlier finish's ensure leaves it,
+    # and so with no carried row of its own -- typed nothing, with
+    # the journal gone and the result carrying neither drain
+    # field. A brief in the archive and a newly queued one both
+    # join the rows, which is how this one slipped past.
+    taught = orientation.render("worker", None, ["DONE:", "BLOCKED:"])
+    brief = (f"[from coordinator via agentctl]\n[agentctl replace] You are worker.\n\n"
+             f"{taught}\n\n## Your task\n\nNew work")
+    named: dict[str, object] = {"session": "fresh-session", "reason": "replace",
+                                "brief_id": "brief-1"}
+
+    def published(root: Path, fresh: dict[str, object] | None = None,
+                  ) -> tuple[object, FakeManagedClient, AgentRecord, Path]:
+        manager, fake, old = _published_revive(
+            root, monkeypatch, named if fresh is None else fresh, [])
+        return manager, fake, old, Path(cast(Sessions, manager)._queue("worker"))
+
+    def brief_in_the_new_queue(queue: Path) -> None:
+        delivery.enqueue(str(queue), brief, message_id="brief-1",
+                         delivery_order=delivery.DeliveryBarrier(0),
+                         no_derived_sender=True)
+
+    def inflight_is_a_file(queue: Path) -> None:
+        os.replace(queue / "inflight", queue / "inflight-held")
+        (queue / "inflight").write_text("not a directory", encoding="utf-8")
+
+    def queue_in_the_window(queue: Path) -> None:
+        delivery.enqueue(str(queue), "queued in the window", message_id="w-1")
+
+    # The lane gets its task on a bare revive, and the internal key
+    # that carried the brief id to the producer isn't in the
+    # result a caller sees: Rust keeps it beside the result.
+    manager, fake, old, queue = published(tmp_path / "bare")
+    brief_in_the_new_queue(queue)
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert result["revived"] is True and result["queued_carried"] == [], result
+    assert "orientation" not in result and "_finished_brief_id" not in result, result
+    assert fake.submitted == [brief], result
+    drain = cast(dict[str, object], result["queued_drain"])
+    assert drain["delivered"] == ["brief-1"] and drain["pending"] == [], result
+    assert "queued_drain_error" not in result, result
+    assert (queue / "processed" / "brief-1.json").is_file()
+    assert not list((cast(Sessions, manager).registry / ".revives").glob("*.json"))
+
+    # Then the batch row, since a row reporting revived with
+    # nothing blocked was the quieter form of it.
+    manager, fake, _old, queue = published(tmp_path / "all")
+    brief_in_the_new_queue(queue)
+    report = cast(Sessions, manager).revive_all()
+    (row,) = [row for row in cast(list[dict[str, object]], report["agents"])
+              if row.get("name") == "worker"]
+    assert report["revived"] == 1 and report["blocked"] == 0, report
+    assert "_finished_brief_id" not in row, report
+    assert fake.submitted == [brief], report
+    assert cast(dict[str, object], row["queued_drain"])["delivered"] == ["brief-1"], report
+
+    # Damage in the window names itself rather than reading clean,
+    # and the brief stays where a later drain can still type it.
+    manager, fake, old, queue = published(tmp_path / "damaged")
+    brief_in_the_new_queue(queue)
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert result["revived"] is True and "queued_drain" not in result, result
+    assert "inflight" in str(result["queued_drain_error"]), result
+    assert (queue / "inbox" / "brief-1.json").is_file() and fake.submitted == []
+
+    # The gone switch journal can name a brief that stands nowhere
+    # at all, and Rust still drains for it. Sound, that's a real
+    # empty drain, and it types work queued in the window.
+    manager, fake, old, queue = published(tmp_path / "nowhere")
+    _damage_when_the_drain_starts(monkeypatch, queue_in_the_window)
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert result["queued_carried"] == [] and "_finished_brief_id" not in result, result
+    assert fake.submitted == ["queued in the window"], result
+    assert cast(dict[str, object], result["queued_drain"])["delivered"] == ["w-1"], result
+
+    manager, fake, old, queue = published(tmp_path / "nowhere-quiet")
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    drain = cast(dict[str, object], result["queued_drain"])
+    assert drain["delivered"] == [] and drain["pending"] == [], result
+    assert "queued_drain_error" not in result and fake.submitted == []
+
+    manager, fake, old, queue = published(tmp_path / "nowhere-damaged")
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert "queued_drain" not in result, result
+    assert "inflight" in str(result["queued_drain_error"]), result
+    assert fake.submitted == []
+
+    # A brief already delivered in the new queue still opens the
+    # producer, since Rust asks whether the journal named one and
+    # not where it stands now.
+    manager, fake, old, queue = published(tmp_path / "delivered")
+    _queue_doc(queue, "processed", "brief-1", brief,
+               delivery_order={"kind": "barrier", "sequence": 0})
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert "inflight" in str(result["queued_drain_error"]), result
+
+    # Where the brief stands doesn't decide it either. A copy in
+    # inbox.v2/ takes its barrier in inbox/ at the finish and
+    # types, a failed copy still meets the drain that names its
+    # hold, and a paused lane lists it in the paused drain.
+    manager, fake, old, queue = published(tmp_path / "v2-brief")
+    _queue_doc(queue, "inbox.v2", "brief-1", brief,
+               not_after=int((time.time() + 3600) * 1000))
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert fake.submitted == [brief], result
+    assert cast(dict[str, object], result["queued_drain"])["delivered"] == ["brief-1"], result
+
+    manager, fake, old, queue = published(tmp_path / "failed-brief")
+    _queue_doc(queue, "failed", "brief-1", brief, delivery_attempts=3,
+               delivery_error="the paste may have been submitted",
+               delivery_order={"kind": "barrier", "sequence": 0})
+    delivery._atomic_json(str(queue / "failed" / "brief-1.json.error"),
+                          {"error": "the paste may have been submitted"})
+    _damage_when_the_drain_starts(monkeypatch, queue_in_the_window)
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    drain = cast(dict[str, object], result["queued_drain"])
+    assert drain["pending"] == ["w-1"] and "brief-1" in str(drain["blocked"]), result
+    assert fake.submitted == [], result
+
+    # Newer v2 work in the window refuses this edition's drain by
+    # name, which is still a report where silence used to be.
+    manager, fake, old, queue = published(tmp_path / "newer-v2")
+    _damage_when_the_drain_starts(
+        monkeypatch,
+        lambda q: _queue_doc(q, "inbox.v2", "w-1", "newer work",
+                             not_after=int((time.time() + 3600) * 1000)))
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert "inbox.v2" in str(result["queued_drain_error"]), result
+    assert "Rust" in str(result["queued_drain_error"]) and fake.submitted == [], result
+
+    # The control beside them. A replace journal naming no brief
+    # leaves a gap in words and nothing to drain for, so Rust
+    # drains nothing there and the editions agree in silence,
+    # damage and all.
+    manager, fake, old, queue = published(
+        tmp_path / "gap", {"session": "fresh-session", "reason": "replace"})
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    result = cast(Sessions, manager).revive("worker", expected_token=old.token)
+    assert result["revived"] is True and "orientation_gap" in result, result
+    assert "queued_drain" not in result and "queued_drain_error" not in result, result
+    assert "_finished_brief_id" not in result and fake.submitted == []
+
+
+def test_a_carried_v2_document_nobody_can_load_stays_named(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Judging the v2 arm's queue validated its structure and then
+    # discarded the reader's pending list, while `queued_pending`
+    # came from a load-based scan that answers None for anything
+    # it can't load. A carried item torn in the window therefore
+    # dropped out of the report whole, and the restart's notes
+    # were gated on that same empty list, so it read clean -- no
+    # error, no Rust drainer, no owed notice -- over work nobody
+    # can load, with the notice send refusing the lane anyway.
+    # The reader lists by name, so its list names the undrained
+    # work and defers it to the Rust drainer, whose drain
+    # quarantines a torn item at its own turn.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    def carried(root: Path, *, paused: bool = False, ordinary: bool = False,
+                ) -> tuple[ManagedAgents, FakeManagedClient, AgentRecord]:
+        root.mkdir(parents=True, exist_ok=True)
+        manager, fake, old = prepare_revive(root, monkeypatch)
+        if paused:
+            old.paused = True
+            manager._save(old)
+        queue = manager._directory("worker") / "queue"
+        if ordinary:
+            delivery.enqueue(str(queue), "ordinary work", message_id="a-1")
+        _queue_doc(queue, "inbox.v2", "m-1", "carried work",
+                   not_after=int((time.time() + 3600) * 1000))
+        return manager, fake, old
+
+    def tear(queue: Path, lane: str = "inbox.v2", identifier: str = "m-1") -> None:
+        (queue / lane / f"{identifier}.json").write_text("{torn", encoding="utf-8")
+
+    def inflight_is_a_file(queue: Path) -> None:
+        os.replace(queue / "inflight", queue / "inflight-held")
+        (queue / "inflight").write_text("not a directory", encoding="utf-8")
+
+    # Every unloadable shape, through the restart that used to say
+    # nothing at all. None of them is a drain error: the Rust
+    # drainer settles a torn item itself, so the report names the
+    # work, defers it and owes the notice in words instead of
+    # asking the operator to fix the queue by hand.
+    def sealed(queue: Path) -> None:
+        (queue / "inbox.v2" / "m-1.json").chmod(0)
+
+    def symlinked(queue: Path) -> None:
+        (queue / "elsewhere.json").write_text("{}", encoding="utf-8")
+        (queue / "inbox.v2" / "m-1.json").unlink()
+        (queue / "inbox.v2" / "m-1.json").symlink_to(queue / "elsewhere.json")
+
+    def a_directory(queue: Path) -> None:
+        (queue / "inbox.v2" / "m-1.json").unlink()
+        (queue / "inbox.v2" / "m-1.json").mkdir(mode=0o700)
+
+    def no_text(queue: Path) -> None:
+        delivery._atomic_json(str(queue / "inbox.v2" / "m-1.json"), {"id": "m-1"})
+
+    shapes: tuple[tuple[str, Callable[[Path], None]], ...] = (
+        ("torn", tear), ("sealed", sealed), ("symlinked", symlinked),
+        ("directory", a_directory), ("no-text", no_text))
+    for name, damage in shapes:
+        manager, fake, _old = carried(tmp_path / name)
+        _damage_when_the_drain_starts(monkeypatch, damage)
+        queue = Path(cast(Sessions, manager)._queue("worker"))
+        try:
+            result = cast(Sessions, manager).restart("worker")
+        finally:
+            item = queue / "inbox.v2" / "m-1.json"
+            if item.is_file() and not item.is_symlink():
+                item.chmod(0o600)
+        assert result["drain"] is None and "queued_drain_error" not in result, result
+        assert result["queued_pending"] == ["m-1"], (name, result)
+        assert result["notified"] is False and fake.submitted == [], result
+        notes = cast(list[str], result["notes"])
+        assert any("waits for the Rust drainer" in note
+                   and "that notice is still owed" in note for note in notes), (name, result)
+        assert os.path.lexists(queue / "inbox.v2" / "m-1.json"), result
+
+    # The bare revive and the batch row name it too, since neither
+    # has a restart tail to say it in words.
+    manager, fake, _old = carried(tmp_path / "bare")
+    _damage_when_the_drain_starts(monkeypatch, tear)
+    result = cast(Sessions, manager).revive("worker")
+    assert result["revived"] is True and "queued_drain" not in result, result
+    assert result["queued_pending"] == ["m-1"] and fake.submitted == [], result
+
+    manager, fake, _old = carried(tmp_path / "all")
+    _damage_when_the_drain_starts(monkeypatch, tear)
+    report = cast(Sessions, manager).revive_all()
+    (row,) = [row for row in cast(list[dict[str, object]], report["agents"])
+              if row.get("name") == "worker"]
+    assert report["revived"] == 1 and report["blocked"] == 0, report
+    assert row["queued_pending"] == ["m-1"], report
+
+    # An ordinary carried item torn beside the v2 work is the same
+    # scan dropping the same work, so the name-based list covers
+    # the whole undrained queue rather than one lane of it. A
+    # carried item a concurrent drain left in flight isn't in
+    # either inbox, and it stays named as well.
+    manager, fake, _old = carried(tmp_path / "ordinary", ordinary=True)
+    _damage_when_the_drain_starts(monkeypatch, lambda q: tear(q, "inbox", "a-1"))
+    result = cast(Sessions, manager).restart("worker")
+    assert result["queued_pending"] == ["a-1", "m-1"], result
+    assert any("waits for the Rust drainer" in note
+               for note in cast(list[str], result["notes"])), result
+
+    manager, fake, _old = carried(tmp_path / "inflight")
+
+    def torn_in_flight(queue: Path) -> None:
+        os.replace(queue / "inbox.v2" / "m-1.json", queue / "inflight" / "m-1.json")
+        tear(queue, "inflight")
+
+    _damage_when_the_drain_starts(monkeypatch, torn_in_flight)
+    result = cast(Sessions, manager).revive("worker")
+    assert result["queued_pending"] == ["m-1"] and fake.submitted == [], result
+
+    # Structural damage beside it keeps its error and doesn't
+    # unname the work still visible next to that error.
+    manager, fake, _old = carried(tmp_path / "structural")
+
+    def torn_beside_damage(queue: Path) -> None:
+        tear(queue)
+        inflight_is_a_file(queue)
+
+    _damage_when_the_drain_starts(monkeypatch, torn_beside_damage)
+    result = cast(Sessions, manager).restart("worker")
+    assert "inflight" in str(result["queued_drain_error"]), result
+    assert result["queued_pending"] == ["m-1"] and result["notified"] is False, result
+    notes = cast(list[str], result["notes"])
+    assert "queue couldn't be judged" in notes[0], result
+    assert "`agentctl drain worker` in the Rust edition" in notes[0], result
+    assert "that notice is still owed" in notes[0], result
+
+    # Settled work stays settled. A concurrent Rust drain that
+    # processed the item, or filed its torn bytes failed at its
+    # own turn, leaves nothing pending here and lets the notice
+    # type normally.
+    for lane in ("processed", "failed"):
+        manager, fake, _old = carried(tmp_path / lane)
+
+        def settled(queue: Path, lane: str = lane) -> None:
+            (queue / lane).mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.replace(queue / "inbox.v2" / "m-1.json", queue / lane / "m-1.json")
+            if lane == "failed":
+                tear(queue, lane)
+
+        _damage_when_the_drain_starts(monkeypatch, settled)
+        result = cast(Sessions, manager).restart("worker")
+        assert result["queued_pending"] == [], (lane, result)
+        assert result["notified"] is True, (lane, result)
+        assert not any("Rust drainer" in note or "still owed" in note
+                       for note in cast(list[str], result["notes"])), result
+        assert len(fake.submitted) == 1 and "restarted in place" in fake.submitted[0]
+
+    # Newer v2 work can still refuse the notice after a concurrent
+    # drain settled everything carried, and that notice is owed
+    # in words even where no carried work is left to name.
+    manager, fake, _old = carried(tmp_path / "newer")
+
+    def settled_beside_newer(queue: Path) -> None:
+        (queue / "processed").mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.replace(queue / "inbox.v2" / "m-1.json", queue / "processed" / "m-1.json")
+        _queue_doc(queue, "inbox.v2", "w-1", "newer work",
+                   not_after=int((time.time() + 3600) * 1000))
+
+    _damage_when_the_drain_starts(monkeypatch, settled_beside_newer)
+    result = cast(Sessions, manager).restart("worker")
+    assert result["queued_pending"] == [] and result["notified"] is False, result
+    notes = cast(list[str], result["notes"])
+    assert any("that notice is still owed" in note for note in notes), result
+    assert not any("pending work in this report" in note for note in notes), result
+
+    # A notice already standing answers the restart, torn work or
+    # structural damage either way, while a failed copy of it
+    # answers nothing.
+    for name, lane, damage in (
+            ("notice-standing", "inbox", tear),
+            ("notice-standing-damaged", "inbox", torn_beside_damage),
+            ("notice-failed", "failed", tear)):
+        manager, fake, old = carried(tmp_path / name)
+        assert old.native_session is not None
+        notice_id = f"restart-{old.native_session["value"][:8]}"
+        queue = manager._directory("worker") / "queue"
+        if lane == "inbox":
+            _queue_doc(queue, lane, notice_id, "an earlier restart notice")
+        else:
+            _queue_doc(queue, lane, notice_id, "an earlier restart notice",
+                       delivery_attempts=3,
+                       delivery_error="the paste may have been submitted")
+        _damage_when_the_drain_starts(monkeypatch, damage)
+        result = cast(Sessions, manager).restart("worker")
+        notes = cast(list[str], result["notes"])
+        assert "m-1" in cast(list[str], result["queued_pending"]), (name, result)
+        if lane == "inbox":
+            assert not any("still owed" in note for note in notes), (name, result)
+        else:
+            assert any("that notice is still owed" in note for note in notes), result
+
+    # A misnamed or newly expired document waits on the same
+    # terms, a torn copy beside a processed one still stands
+    # pending, and an item gone entirely leaves the notice free
+    # to type.
+    def misnamed(queue: Path) -> None:
+        _queue_doc(queue, "inbox.v2", "m-1", "carried work", id="other-1",
+                   not_after=int((time.time() + 3600) * 1000))
+
+    def expired(queue: Path) -> None:
+        _queue_doc(queue, "inbox.v2", "m-1", "carried work",
+                   not_after=int((time.time() - 3600) * 1000))
+
+    def torn_beside_processed(queue: Path) -> None:
+        _queue_doc(queue, "processed", "m-1", "carried work")
+        tear(queue)
+
+    for name, damage in (("misnamed", misnamed), ("expired", expired),
+                         ("torn-beside-processed", torn_beside_processed)):
+        manager, fake, _old = carried(tmp_path / name)
+        _damage_when_the_drain_starts(monkeypatch, damage)
+        result = cast(Sessions, manager).restart("worker")
+        assert result["queued_pending"] == ["m-1"], (name, result)
+        assert any("waits for the Rust drainer" in note
+                   and "that notice is still owed" in note
+                   for note in cast(list[str], result["notes"])), result
+
+    manager, fake, _old = carried(tmp_path / "gone")
+    _damage_when_the_drain_starts(
+        monkeypatch, lambda q: (q / "inbox.v2" / "m-1.json").unlink())
+    result = cast(Sessions, manager).restart("worker")
+    assert result["queued_pending"] == [] and result["notified"] is True, result
+    assert not any("still owed" in note
+                   for note in cast(list[str], result["notes"])), result
+
+    # A paused torn item isn't this arm's to change: both editions
+    # list it pending by name in the paused drain, and the notice
+    # queues internally there.
+    manager, fake, _old = carried(tmp_path / "paused", paused=True)
+    _damage_when_the_drain_starts(monkeypatch, tear)
+    result = cast(Sessions, manager).restart("worker")
+    drain = cast(dict[str, object], result["drain"])
+    assert drain["outcome"] == "paused" and drain["pending"] == ["m-1"], result
+    assert result["notified"] is True, result
+    assert not any("still owed" in note
+                   for note in cast(list[str], result["notes"])), result
+
+    # A fresh orientation beside the torn work keeps its own
+    # pending state, with the carried item named next to it.
+    notice = "You are worker, restarted fresh after an outage."
+    manager2, fake, old = _published_revive(
+        tmp_path / "orientation", monkeypatch,
+        {"session": "fresh-session",
+         "reason": "Muse conversation was not recorded", "notice": notice}, [])
+    archive = (cast(Sessions, manager2).registry / "archive"
+               / f"worker-{old.token}" / "queue")
+    _queue_doc(archive, "inbox.v2", "m-1", "carried work",
+               not_after=int((time.time() + 3600) * 1000))
+    _damage_when_the_drain_starts(monkeypatch, tear)
+    result = cast(Sessions, manager2).revive("worker", expected_token=old.token)
+    assert result["queued_pending"] == ["m-1"], result
+    orientation_result = cast(dict[str, object], result["orientation"])
+    assert orientation_result["state"] == "pending", result
+    assert orientation_result["delivered"] is False and fake.submitted == [], result
+
+
+def test_the_restart_shapes_the_differential_pins_on_purpose(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    # The decisions in cross/herdr_agent_differential.py, from this
+    # edition's side. The outcome reads `pending` in the stable
+    # spelling both queue packages share, and `queued_pending`
+    # stands beside `queued_delivered`, so neither is a shape a
+    # restart differential has to discover. This restart's drain
+    # does name the carried id, deliberately: Python runs one
+    # producer where Rust's wrapper types the carry before its
+    # restart drain runs, and `queued_delivered` is the shared
+    # carried answer. Damage keeps its result here, since there's
+    # no restart journal to rerun from, but the CLI exits 75 as
+    # Rust's refusal does.
+    from .test_agentctl_lifecycle import prepare_revive
+
+    def dead_lane(root: Path) -> tuple[ManagedAgents, FakeManagedClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        manager, fake, _old = prepare_revive(root, monkeypatch)
+        delivery.enqueue(str(manager._directory("worker") / "queue"),
+                         "carried work", message_id="m-1")
+        return manager, fake
+
+    def inflight_is_a_file(queue: Path) -> None:
+        os.replace(queue / "inflight", queue / "inflight-held")
+        (queue / "inflight").write_text("not a directory", encoding="utf-8")
+
+    def run_cli(manager: ManagedAgents, *arguments: str) -> tuple[int, dict[str, object]]:
+        monkeypatch.setattr(cli, "Sessions", lambda *_a, **_k: manager)
+        code = cli.main(["--registry", str(manager.registry), *arguments])
+        return code, cast(dict[str, object], json.loads(capsys.readouterr().out))
+
+    manager, fake = dead_lane(tmp_path / "clean")
+    code, result = run_cli(manager, "restart", "worker")
+    assert code == 0, result
+    drain = cast(dict[str, object], result["drain"])
+    assert drain["delivered"] == ["m-1"] and drain["outcome"] == "delivered", result
+    assert result["queued_delivered"] == ["m-1"] and result["queued_pending"] == [], result
+    assert result["notified"] is True and fake.submitted[0] == "carried work"
+
+    # The harness stays relaunched and the printed document is the
+    # whole record, so the exit code is where the editions meet.
+    manager, fake = dead_lane(tmp_path / "damaged")
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    code, result = run_cli(manager, "restart", "worker")
+    assert code == 75, result
+    assert result["action"] == "restarted" and result["drain"] is None, result
+    assert "inflight" in str(result["queued_drain_error"]), result
+    assert result["queued_pending"] == ["m-1"] and result["notified"] is False, result
+    assert any("that notice is still owed" in note
+               for note in cast(list[str], result["notes"])), result
+    assert fake.submitted == []
+
+    # A bare revive keeps its zero in both editions, since its
+    # drain error rides a result either way.
+    manager, fake = dead_lane(tmp_path / "revive-damaged")
+    _damage_when_the_drain_starts(monkeypatch, inflight_is_a_file)
+    code, result = run_cli(manager, "revive", "worker")
+    assert code == 0 and "inflight" in str(result["queued_drain_error"]), result
+    assert result["queued_pending"] == ["m-1"], result

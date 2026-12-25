@@ -732,6 +732,47 @@ def test_guidance_reads_the_nodes_it_names(
             f"'agentctl --registry {registry} park {' '.join(names)} ") in message
     assert "no counted report can move yet" in message
     assert "--takes-reports" not in message and "delegate --to" not in message
+    # Journalled reports carry the conditional remedy every
+    # journal refusal carries, worded for the list and naming the
+    # journal's own lane, because guidance hands over no sources.
+    # Guidance can't say whether either journal is a superseded
+    # copy, so saying only that completion rejudges the carried
+    # record would leave the operator waiting for a completion
+    # such a copy never has. Two lanes, because the singular
+    # wording can't prove the sentence survives a list of names.
+    for name in names:
+        _record(registry, name, managed_by=_edge(registry, "coord"))
+    restarts = registry / ".restarts"
+    restarts.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(restarts, 0o700)
+    planted = []
+    for name in ("report-a", "report-b"):
+        path = restarts / f"tok-{name}.json"
+        path.write_text(json.dumps({
+            "schema": "agentctl-restart/v1", "name": name,
+            "token": f"tok-{name}", "session": "session-1",
+            "started_at": 1.0, "phase": "exited",
+            "harness_switch": {"from_harness": "claude",
+                               "harness": "muse", "arguments": [],
+                               "brief": None, "old_record": {}},
+            "replace": {"new_name": f"{name}-next", "profile": None,
+                        "cwd": None, "model": None, "purpose": "the span",
+                        "managed_by": None, "takes_reports": False},
+        }), encoding="utf-8")
+        os.chmod(path, 0o600)
+        planted.append(path)
+    with pytest.raises(AgentRefused) as raised:
+        manager._check_direct_report_cap("ninth")
+    message = str(raised.value)
+    assert ("report-a, report-b carry a pending revive, rename, or "
+            "restart journal and can't move or park until completion "
+            "rejudges the carried record; for each such journal, if "
+            "it's a superseded switch or replace copy no operation "
+            "can finish, a Rust revive, restart, or switch rerun of "
+            "its own lane retires it into `.restarts/custody/retired/` "
+            "and reports it; this edition won't retire it") in message
+    for path in planted:
+        path.unlink()
     # An unreadable journal pins every name guidance might print,
     # since nobody can say which record it pins.
     for name in names:
