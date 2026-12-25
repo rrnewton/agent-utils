@@ -119,6 +119,25 @@ function paintBanner() {
     return;
   }
   const age = Math.max(0, Date.now() - shown.generatedMs);
+  const indicator = main.querySelector?.("[data-connection-state]");
+  if (indicator) {
+    const snapshotState = indicator.dataset.connectionState;
+    let state = snapshotState;
+    if (problem) state = "disconnected";
+    else if (snapshotState === "connected" && shown.source === "live" &&
+             age >= STALE_AFTER_MS) state = "reconnecting";
+    indicator.dataset.displayState = state;
+    indicator.textContent = {
+      connected: "Connected · Healthy",
+      reconnecting: "Reconnecting",
+      disconnected: "Disconnected",
+    }[state];
+  }
+  const lastPoll = main.querySelector?.("[data-server-poll-ms]");
+  if (lastPoll && shown.source === "live") {
+    const elapsed = Math.max(0, Date.now() - Number(lastPoll.dataset.serverPollMs));
+    lastPoll.textContent = ageWords(elapsed) + " ago";
+  }
   if (problem) {
     stale.hidden = false;
     stale.textContent = problem.text + " Showing the last snapshot " +

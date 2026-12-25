@@ -2338,16 +2338,20 @@ fn dashboard_provider_with_controls(
         ));
     }
     let (timeout, cfg, choice) = live_source(o)?;
+    let client = client_config(o)?;
     let server_target = match &choice {
         BackendChoice::Reference { addr, .. } => Some(addr.clone()),
         #[cfg(not(windows))]
         BackendChoice::HtCondor(_) => Some("HTCondor".into()),
-        BackendChoice::MachineService { .. } => client_config(o)
-            .ok()
-            .flatten()
-            .and_then(|c| c.server)
+        BackendChoice::MachineService { .. } => client
+            .as_ref()
+            .and_then(|c| c.server.clone())
             .or_else(|| Some("farmd-client service".into())),
     };
+    let viewer_os_user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" })
+        .ok()
+        .filter(|s| !s.is_empty());
+    let last_server_poll = std::sync::Mutex::new(None);
     #[cfg(not(windows))]
     let veto_file = cfg.as_ref().and_then(|c| c.veto_file.clone());
     #[cfg(windows)]
@@ -2368,6 +2372,13 @@ fn dashboard_provider_with_controls(
             let tiers = dashboard::storage_not_configured();
             let mut d = dashboard::build(snapshot, cfg.as_ref(), tiers);
             d.server_target = server_target.clone();
+            {
+                let mut last = last_server_poll.lock().unwrap();
+                if d.health.backend.reachable && !dashboard::health_busy(&d.health) {
+                    *last = Some(d.health.generated_ms);
+                }
+                d.last_server_poll_ms = *last;
+            }
             let now = now_ms();
             let cur_ctrl = if let Some(path) = &control_path {
                 let loaded = tray::ControlState::load(path, now);
@@ -2381,6 +2392,12 @@ fn dashboard_provider_with_controls(
                 .as_deref()
                 .map(crate::policy::ModePolicy::load_beside_control);
             if let BackendChoice::MachineService { endpoint } = &choice {
+                d.install_scope = Some("machine".into());
+                if let Ok(service) = crate::machine_service::read_endpoint(endpoint) {
+                    d.install_scope = service.install_scope.or(d.install_scope);
+                    d.worker_os_user = service.worker_os_user;
+                }
+                d.viewer_os_user = viewer_os_user.clone();
                 if let Ok((current, policy, presence)) =
                     crate::machine_service::client_fetch_state(endpoint)
                 {
@@ -2390,11 +2407,11 @@ fn dashboard_provider_with_controls(
                     d.control = Some(current);
                     d.mode_policy = Some(policy);
                 }
-            }
-            if let BackendChoice::MachineService { endpoint } = &choice {
                 d.update_status = endpoint
                     .parent()
                     .and_then(crate::machine_update::load_status);
+            } else {
+                d.install_scope = client.as_ref().and_then(|c| c.install_scope.clone());
             }
             if let Some(record_dir) = control_path.as_deref().and_then(Path::parent) {
                 d.last_update = crate::self_update::load_recent_update_record(record_dir, now)
@@ -2694,6 +2711,21 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
     let machine_endpoint = tray_client_cfg
         .as_ref()
         .and_then(|c| c.client.machine_service_endpoint.clone());
+    #[cfg(windows)]
+    let _machine_tray_lock = if machine_endpoint.is_some()
+        && !o.flag("once")
+        && !o.flag("dump-menu")
+        && o.get("invoke").is_none()
+    {
+        match crate::win32::MachineTrayLock::acquire()
+            .map_err(|e| format!("machine tray lock: {e}"))?
+        {
+            Some(lock) => Some(lock),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
     let mut control = machine_endpoint
         .as_deref()
         .and_then(|ep| crate::machine_service::client_fetch_state(ep).ok())
@@ -2818,17 +2850,6 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if !o.flag("once") && !o.flag("dump-menu") {
-        #[cfg(windows)]
-        let _machine_tray_lock = if machine_endpoint.is_some() {
-            match crate::win32::MachineTrayLock::acquire()
-                .map_err(|e| format!("machine tray lock: {e}"))?
-            {
-                Some(lock) => Some(lock),
-                None => return Ok(()),
-            }
-        } else {
-            None
-        };
         if let Ok(exe) = std::env::current_exe() {
             crate::self_update::cleanup_prev_binary(&exe);
         }
@@ -3848,7 +3869,8 @@ fn remove_old_installs(old_installs: &[sandbox_install::UserInstall], keep: &Pat
             &old.units_dir,
             Some(&token_file),
             false,
-        );
+        )
+        .expect("per-user cleanup does not manage the machine tray task");
         eprintln!(
             "farmd install: replaced the older install at {} ({} files removed)",
             old.prefix.display(),
@@ -4044,6 +4066,12 @@ fn apply_machine_install(
     {
         let bin = public_request.prefix.join("bin").join("farmd.exe");
         crate::machine_service::install_windows_service(&bin, &service_cfg_path)?;
+        let client_path = public_request.config_dir.join("client.json");
+        crate::machine_service::configure_windows_tray_task(
+            public_request
+                .tray_autostart
+                .then_some((&bin, &client_path)),
+        )?;
         // Wait briefly for the service to bind its loopback bridge and write service-endpoint.json.
         for _ in 0..40 {
             if endpoint_path.is_file() {
@@ -5319,7 +5347,7 @@ fn remove_managed_install(
     config_dir: &Path,
     units_dir: &Path,
     token_file: Option<&Path>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let is_machine = config_dir.join("service.json").is_file()
         || PathBuf::from(machine_install_defaults().config_dir) == config_dir;
     remove_managed_install_with_scope(prefix, config_dir, units_dir, token_file, is_machine)
@@ -5331,9 +5359,10 @@ fn remove_managed_install_with_scope(
     units_dir: &Path,
     token_file: Option<&Path>,
     all_users: bool,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     #[cfg(windows)]
     if all_users {
+        crate::machine_service::configure_windows_tray_task(None)?;
         let _ = crate::machine_service::remove_windows_service();
     }
     stop_installed_processes(prefix);
@@ -5429,7 +5458,7 @@ fn remove_managed_install_with_scope(
     ] {
         let _ = std::fs::remove_dir(&dir);
     }
-    removed
+    Ok(removed)
 }
 
 fn uninstall_cli(rest: &[String]) -> Result<(), String> {
@@ -5484,7 +5513,7 @@ fn uninstall_cli(rest: &[String]) -> Result<(), String> {
         &units_dir,
         token_from_cfg.as_deref(),
         all_users,
-    );
+    )?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -6171,6 +6200,16 @@ fn install_gui(
                             ),
                         };
                         let mut s = session.lock().unwrap();
+                        let removed = match removed {
+                            Ok(removed) => removed,
+                            Err(e) => {
+                                s.error = e;
+                                return page(
+                                    "application/json",
+                                    &serde_json::to_string(&*s).unwrap(),
+                                );
+                            }
+                        };
                         s.tray_launched = false;
                         s.health = None;
                         s.health_hint.clear();

@@ -40,6 +40,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import xml.etree.ElementTree as ET
 
 FIXTURES = pathlib.Path(__file__).parent / "tests" / "fixtures"
 failures: list[str] = []
@@ -66,6 +67,112 @@ def run(farmd: pathlib.Path, *args: str, timeout: float = 30) -> subprocess.Comp
         [str(farmd), *args], capture_output=True, text=True,
         encoding="utf-8", timeout=timeout
     )
+
+
+def smoke_machine_tray_task(farmd: pathlib.Path, root: pathlib.Path) -> None:
+    prefix = root / "Program Files & tools"
+    config = root / "ProgramData & tools" / "config"
+    units = root / "Startup"
+    client = config / "client.json"
+    token = root / "credentials" / "client.token"
+    token.parent.mkdir(parents=True)
+    token.write_text("smoke-machine-client", encoding="utf-8")
+    token.chmod(0o600)
+    acl = subprocess.run(
+        ["icacls", str(token), "/inheritance:r", "/grant:r",
+         "*S-1-5-18:F", "*S-1-5-32-544:F"],
+        capture_output=True, timeout=10,
+    )
+    check("machine tray fixture token is private", acl.returncode == 0)
+    with socket.socket() as port_reservation:
+        port_reservation.bind(("127.0.0.1", 0))
+        port = port_reservation.getsockname()[1]
+        request = root / "request.json"
+        request.write_text(json.dumps({
+            "schema": "farmd/install-request/v1", "prefix": str(prefix),
+            "config_dir": str(config), "units_dir": str(units), "tray_autostart": True,
+            "client": {"server": f"127.0.0.1:{port}", "server_key": SERVER_KEY,
+                       "token_file": str(token), "auto_update": False},
+        }), encoding="utf-8")
+        exe = prefix / "bin" / "farmd.exe"
+        env = {**os.environ, "LOCALAPPDATA": str(root / "local"),
+               "APPDATA": str(root / "roaming"), "PROGRAMDATA": str(root / "machine-data"),
+               "PROGRAMFILES": str(root / "machine-programs")}
+        install = [str(farmd), "install", "apply", "--scope", "machine", "--request", str(request)]
+        uninstall = ["uninstall", "--scope", "machine", "--prefix", str(prefix),
+                     "--config-dir", str(config), "--units-dir", str(units)]
+
+        def query(*opts: str) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(["schtasks", "/Query", "/TN", r"\farmd-tray", *opts],
+                                  capture_output=True, timeout=10)
+
+        try:
+            for attempt in ("install", "reinstall"):
+                applied = subprocess.run(install, env=env, capture_output=True,
+                                         text=True, encoding="utf-8", timeout=45)
+                check(f"machine {attempt} reaches farm health after task setup",
+                      applied.returncode == 0 or "install-health-failed" in applied.stderr,
+                      applied.stderr.strip()[:250])
+                exported = query("/XML")
+                check(f"machine {attempt} registers tray task", exported.returncode == 0)
+                if exported.returncode != 0:
+                    return
+                xml = exported.stdout
+                if xml.startswith((b"\xff\xfe", b"\xfe\xff")):
+                    xml = xml.decode("utf-16").encode("utf-8")
+                elif xml[:2] == b"<\0":
+                    xml = xml.decode("utf-16-le").encode("utf-8")
+                task = ET.fromstring(xml.decode("utf-8-sig"))
+                ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+                triggers = task.findall("t:Triggers/*", ns)
+                registered = [(t.tag.split("}")[-1], t.findtext("t:StateChange", namespaces=ns))
+                              for t in triggers]
+                check("machine task has three unfiltered triggers", sorted(registered) == [
+                    ("LogonTrigger", None), ("SessionStateChangeTrigger", "ConsoleConnect"),
+                    ("SessionStateChangeTrigger", "SessionUnlock"),
+                ] and all(not t.findtext("t:UserId", namespaces=ns) for t in triggers))
+                principal = task.find("t:Principals/t:Principal", ns)
+                check("machine task uses the interactive Users group at least privilege",
+                      principal is not None and
+                      principal.findtext("t:GroupId", namespaces=ns) in (
+                          "S-1-5-32-545", r"BUILTIN\Users") and
+                      principal.findtext("t:RunLevel", namespaces=ns) == "LeastPrivilege")
+                check("machine task allows multiple sessions",
+                      task.findtext("t:Settings/t:MultipleInstancesPolicy", namespaces=ns) == "Parallel")
+                check("machine task launches the installed tray without a shell",
+                      task.findtext("t:Actions/t:Exec/t:Command", namespaces=ns) == str(exe) and
+                      task.findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns) ==
+                      f'tray --client-config "{client}" --detach-console')
+
+            endpoint = config.parent / "state" / "service-endpoint.json"
+            service = json.loads(endpoint.read_bytes()) if endpoint.is_file() else {}
+            check("machine endpoint records the SCM account",
+                  service.get("install_scope") == "machine"
+                  and service.get("worker_os_user", "").upper() == "SYSTEM")
+
+            # Hold the same session mutex as an existing tray. This tests the
+            # duplicate path even when the runner has no interactive Explorer.
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+            kernel.CreateMutexW.restype = ctypes.c_void_p
+            kernel.CloseHandle.argtypes = kernel.ReleaseMutex.argtypes = (ctypes.c_void_p,)
+            lock = kernel.CreateMutexW(None, 1, r"Local\agent-utils-farmd-machine-tray")
+            if lock:
+                try:
+                    check("a duplicate machine tray exits successfully",
+                          run(exe, "tray", "--client-config", str(client), timeout=12).returncode == 0)
+                finally:
+                    kernel.ReleaseMutex(lock)
+                    kernel.CloseHandle(lock)
+            else:
+                check("open the per-session tray mutex", False)
+        finally:
+            for attempt in ("uninstall", "repeat uninstall"):
+                removed = subprocess.run([str(farmd), *uninstall], env=env, capture_output=True,
+                                         text=True, encoding="utf-8", timeout=30)
+                check(f"machine {attempt} leaves no tray task",
+                      removed.returncode == 0 and query().returncode != 0,
+                      removed.stderr.strip()[:250])
 
 
 def pe_imports(exe: pathlib.Path) -> list[str]:
@@ -635,6 +742,9 @@ def main() -> int:
                       "still running 10s after WM_CLOSE")
                 tray.kill()
                 tray.wait(timeout=10)
+
+    with tempfile.TemporaryDirectory(prefix="farmd-machine-smoke-") as directory:
+        smoke_machine_tray_task(farmd, pathlib.Path(directory))
 
     if failures:
         print(f"windows-smoke FAIL: {failures}", file=sys.stderr)

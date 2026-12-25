@@ -43,6 +43,18 @@ main {
   font-weight: 600;
 }
 #stale[hidden] { display: none; }
+.connection-card {
+  padding: 12px 16px;
+  margin: 0 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+}
+.connection-card h2, .connection-card p { margin: 0; }
+.connection-card p + p { margin-top: 4px; }
+[data-connection-state="connected"]:not([data-display-state]), [data-display-state="connected"] { color: var(--green); }
+[data-connection-state="reconnecting"]:not([data-display-state]), [data-display-state="reconnecting"] { color: var(--amber); }
+[data-connection-state="disconnected"]:not([data-display-state]), [data-display-state="disconnected"] { color: var(--red); }
 .page-header {
   display: flex;
   align-items: center;

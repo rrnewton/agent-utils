@@ -103,6 +103,33 @@ function load(handler, hash = "#token=sekret", prepare = () => {}) {
   return env;
 }
 
+test("server connection ages and follows stale and failed dashboard polls", async () => {
+  const indicator = { dataset: { connectionState: "connected" } };
+  const lastPoll = { dataset: {} };
+  const env = load((e) => {
+    if (e.calls.at(-1).url === "/api/session") return { ok: true };
+    const polls = e.calls.filter((c) => c.url === "/api/dashboard.html").length;
+    if (polls === 2) return hung(e.calls.at(-1).opts);
+    lastPoll.dataset.serverPollMs = String(e.now);
+    return page(e.now);
+  }, "#token=sekret", (main) => {
+    main.querySelector = (selector) =>
+      selector === "[data-connection-state]" ? indicator : lastPoll;
+  });
+  await env.advance(0);
+  assert.equal(indicator.textContent, "Connected · Healthy");
+  await env.advance(15000);
+  assert.equal(indicator.textContent, "Reconnecting");
+  assert.equal(indicator.dataset.displayState, "reconnecting");
+  assert.equal(lastPoll.textContent, "15 seconds ago");
+  await env.advance(30000);
+  assert.equal(indicator.textContent, "Disconnected");
+  assert.equal(lastPoll.textContent, "45 seconds ago");
+  await env.advance(10000);
+  assert.equal(indicator.textContent, "Connected · Healthy");
+  assert.equal(lastPoll.textContent, "0 seconds ago");
+});
+
 test("a dead dashboard doesn't leave a green page saying nothing", async () => {
   const env = load((e, _n, opts) => {
     if (e.calls.at(-1).url === "/api/session") return { ok: true, status: 200, json: async () => ({ ok: true }) };
