@@ -67,6 +67,7 @@ state["calls"].append({"words": words, "registry": str(registry),
              "AGENTCTL_TERM_BACKEND", "AGENTCTL_MUSE_BIN",
              "AGENTCTL_HEADLESS_CGROUP", "AGENTCTL_ALLOW_STALE",
              "AGENTCTL_TARGET_LOCK_ROOT", "AGENTCTL_CHAT_BRIDGE_INDEX",
+             "AGENTCTL_TABS_DEFAULT_TIMER",
              "AGENTCLOUD_SESSION_ID", "TMUX", "TMUX_PANE",
              "WRKSLOTS_BOX", "WRKSLOTS_SLOT", "WRKSLOTS_PROJECT_ROOT",
              "SUBAGENTS_HERDR_WORKSPACE")}})
@@ -254,6 +255,11 @@ if verb == "receipt":
     message = words[2]
     states = {"delivered": (0, "no: it was delivered"),
         "pending": (75, "no: it is still queued"),
+        "inflight": (75, "no: it is in flight with the wrapper"),
+        "held": (75, "no: it is held by a delivery order, and the wrapper "
+                     "delivers it when that order allows; the reason names "
+                     "what has to change first, and a failed barrier needs "
+                     "an operator"),
         "failed": (76, "decide by reading the agent's transcript: "
                        "its journal records no pane"),
         "cancelled": (65, "only if still wanted: it was set aside untyped")}
@@ -261,21 +267,57 @@ if verb == "receipt":
         state["note_receipts"] += 1
         if SCENARIO.get("cancel") == "pending-forever":
             state_name = "pending"
-        elif SCENARIO.get("cancel") == "pending" and state["note_receipts"] < 2:
-            state_name = "pending"
+        elif SCENARIO.get("cancel") in ("pending", "inflight", "held", "moving-cancelled", "moving-error", "error-forever") and state["note_receipts"] < 2:
+            state_name = SCENARIO["cancel"] if SCENARIO["cancel"] in ("inflight", "held") else "pending"
+        elif SCENARIO.get("cancel") in ("moving-cancelled", "moving-error") and state["note_receipts"] < 3:
+            state_name = SCENARIO["cancel"]
+        elif SCENARIO.get("cancel") == "error-forever":
+            state_name = "moving-error"
         elif SCENARIO.get("receipt") == "cancelled":
             state_name = "failed"
         else:
             state_name = "cancelled"
     else:
         state_name = "failed" if SCENARIO.get("receipt") == "echo" else "delivered"
+    if state_name == "moving-error":
+        # The rename landed between the producer's two unlocked reads,
+        # so it opened a path that no longer stands and printed no
+        # document at all.
+        print("agentctl: queue copy drill-note-1.json vanished while "
+              "the receipt read it", file=sys.stderr)
+        save(); raise SystemExit(1)
+    if state_name == "moving-cancelled":
+        out({"message_id": message, "sender": "unknown", "pane": None,
+             "record": str(registry / "agents" / lane / "queue" / "cancelled"
+                           / f"{message}.json"),
+             "recipient_agent": lane, "recipient_token": "sha256:0123456789ab",
+             "state": "cancelled", "reason": "cancelled",
+             "detail": "drill receipt check",
+             "resend": "only if still wanted: it was set aside untyped",
+             "agent": lane}, 65)
     code, resend = states[state_name]
-    out({"message_id": message, "state": state_name, "resend": resend,
+    body = {"message_id": message, "state": state_name, "resend": resend,
          "agent": lane,
          "recipient_agent": "other" if SCENARIO.get("receipt") == "incoherent" else lane,
-         "recipient_token": "sha256:0123456789ab"}, code)
+         "recipient_token": "sha256:0123456789ab"}
+    if state_name in ("pending", "inflight", "held"):
+        # In transit the producer answers with the queue reader's own
+        # document, pane and deadline standing as null, where the
+        # settled phases below keep the slim one.
+        where = "inflight" if state_name == "inflight" else "inbox"
+        body.update({"sender": "unknown", "pane": None,
+            "record": str(registry / "agents" / lane / "queue" / where
+                          / f"{message}.json"),
+            "queued_at": 1798165000.25, "deadline": None})
+        if state_name != "inflight":
+            body.update({"reason": "a barrier stands" if state_name == "held" else None,
+                         "blocked_reason": None, "blocked_passes": None})
+    out(body, code)
 if verb == "cancel":
     outcome_name = {"pending": "pending", "pending-forever": "pending",
+        "inflight": "pending", "held": "pending",
+        "moving-cancelled": "pending", "moving-error": "pending",
+        "error-forever": "pending",
         "too-late": "too_late"}.get(SCENARIO.get("cancel"), "set_aside")
     out({"name": lane, "message_id": words[2],
          "reason": "somebody else's reason"
@@ -398,6 +440,7 @@ def test_a_clean_drill_stops_before_it_reports(tmp_path: Path) -> None:
         "AGENTCTL_HEADLESS_CGROUP": "off", "AGENTCTL_ALLOW_STALE": "1",
         "AGENTCTL_TARGET_LOCK_ROOT": "/elsewhere/locks",
         "AGENTCTL_CHAT_BRIDGE_INDEX": "/elsewhere/index",
+        "AGENTCTL_TABS_DEFAULT_TIMER": "1",
         "AGENTCLOUD_SESSION_ID": "session", "SUBAGENTS_HERDR_WORKSPACE": "w1"})
     assert done.returncode == 0, done.stderr
     evidence = json.loads(done.stdout)
@@ -431,6 +474,9 @@ def test_a_clean_drill_stops_before_it_reports(tmp_path: Path) -> None:
         # Herdr here too, because the detached wrapper doesn't
         # inherit the flags and keeps ensuring its own tab.
         assert call["env"]["AGENTCTL_TERM_BACKEND"] == "herdr"
+        # The drill sets the tab timer off itself, because dropping
+        # the AGENTCTL_ family dropped validation's off-switch with it.
+        assert call["env"]["AGENTCTL_TABS_DEFAULT_TIMER"] == "0"
         assert call["env"]["AGENTCTL_HOME"].endswith("/root/agentctl-home")
         assert call["registry"].endswith("/root/registry")
 
@@ -772,6 +818,59 @@ def test_a_pending_cancel_waits_for_its_receipt(tmp_path: Path) -> None:
     evidence = json.loads(done.stdout)
     assert evidence["cancel"]["outcome"] == "pending"
     assert evidence["cancelled_receipt"]["body"]["state"] == "cancelled"
+
+
+def test_an_inflight_cancel_waits_for_its_receipt(tmp_path: Path) -> None:
+    # The wrapper had claimed the note when the tombstone landed, so
+    # the receipt is the queue reader's in-flight document -- no pane,
+    # no deadline, no reason -- before the next scan files it cancelled.
+    done = _run(tmp_path, "--clean", scenario={"cancel": "inflight"})
+    assert done.returncode == 0, done.stderr
+    evidence = json.loads(done.stdout)
+    assert evidence["cancel"]["outcome"] == "pending"
+    assert evidence["cancelled_receipt"]["body"]["state"] == "cancelled"
+
+
+def test_a_held_note_isnt_this_drills_lane(tmp_path: Path) -> None:
+    # The drill queues no delivery order, so a held receipt can't be
+    # waited through as ordinary backlog.
+    done = _run(tmp_path, scenario={"cancel": "held"})
+    assert done.returncode == 1
+    assert "isn't this lane's" in done.stderr
+    assert _calls(tmp_path)[-1] == "stop"
+
+
+@pytest.mark.parametrize("moving", ["moving-cancelled", "moving-error"])
+def test_a_receipt_that_moved_between_reads_gets_reread(
+        tmp_path: Path, moving: str) -> None:
+    # The producer takes no lock and reads the queue twice, so the
+    # scan filing the tombstone can land between those reads and
+    # leave the queue reader's cancelled document, or no document.
+    # The poll reads again and judges the settled slim one.
+    done = _run(tmp_path, "--clean", scenario={"cancel": moving})
+    assert done.returncode == 0, done.stderr
+    evidence = json.loads(done.stdout)
+    assert evidence["cancelled_receipt"]["body"] == {
+        "message_id": "drill-note-1", "state": "cancelled",
+        "resend": "only if still wanted: it was set aside untyped",
+        "agent": evidence["lane"], "recipient_agent": evidence["lane"],
+        "recipient_token": "sha256:0123456789ab"}
+
+
+def test_a_persistent_receipt_error_is_named_at_the_deadline(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str]) -> None:
+    module = _script()
+    monkeypatch.setattr(module, "CANCEL_TIMEOUT", 0.3)
+    monkeypatch.setattr(module, "POLL_SECONDS", 0.05)
+    binary = _fake(tmp_path, cancel="error-forever")
+    assert module.main(
+        ["--agentctl", str(binary), "--root", str(tmp_path / "root"),
+         "--model", "live-model", "--clean"]) == 1
+    err = capfd.readouterr().err
+    assert "wasn't cancelled within" in err
+    assert "queue copy drill-note-1.json vanished" in err
+    assert _calls(tmp_path)[-1] == "stop"
 
 
 def test_a_cancel_that_never_lands_refuses_by_name(

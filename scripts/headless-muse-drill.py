@@ -114,6 +114,19 @@ class _DrillError(RuntimeError):
     """A live check didn't hold, in words a caller can act on."""
 
 
+class _CommandTimeout(_DrillError):
+    """One command didn't answer within the time it was given."""
+
+
+class _ReceiptMoving(_DrillError):
+    """The queue item moved between the receipt producer's two reads.
+
+    Only the cancel poll may reread one of these, and only under the
+    deadline it already holds. A JSON document that stands still and
+    doesn't cohere isn't one, however it got that way.
+    """
+
+
 class _Terminated(KeyboardInterrupt):
     """A SIGTERM, which cleans up as an interrupt does and exits 143."""
 
@@ -530,6 +543,12 @@ class _Drill:
         env["HERDR_SOCKET_PATH"] = str(self.root / "no-herdr.sock")
         env["AGENTCTL_HOME"] = str(self.root / "agentctl-home")
         env["AGENTCTL_REGISTRY"] = str(self.registry)
+        # A start ensures the tab-only timer unless this says no, and
+        # dropping every AGENTCTL_ name dropped validation's off-switch
+        # too. The dead Herdr binary keeps anything from installing,
+        # but the start would still ask the real user manager about
+        # runners, which a throwaway registry has no business doing.
+        env["AGENTCTL_TABS_DEFAULT_TIMER"] = "0"
         return env
 
     def create_root(self) -> None:
@@ -581,7 +600,7 @@ class _Drill:
         caps = {"stdout": _MAX_OUTPUT, "stderr": _MAX_STDERR}
         held: dict[str, bytes] = {"stdout": b"", "stderr": b""}
         deadline = time.monotonic() + timeout
-        failure: str | None = None
+        failure: str | _CommandTimeout | None = None
         with selectors.DefaultSelector() as selector:
             for name, stream in (("stdout", child.stdout),
                                  ("stderr", child.stderr)):
@@ -592,7 +611,7 @@ class _Drill:
                 while selector.get_map() and failure is None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        failure = f"{what} didn't answer within {timeout:g} s"
+                        failure = _CommandTimeout(f"{what} didn't answer within {timeout:g} s")
                         break
                     for key, _ in selector.select(remaining):
                         name = str(key.data)
@@ -613,7 +632,7 @@ class _Drill:
                     try:
                         child.wait(timeout=max(0.0, deadline - time.monotonic()))
                     except subprocess.TimeoutExpired:
-                        failure = f"{what} didn't answer within {timeout:g} s"
+                        failure = _CommandTimeout(f"{what} didn't answer within {timeout:g} s")
             except KeyboardInterrupt:
                 child.kill()
                 child.wait()
@@ -622,7 +641,8 @@ class _Drill:
             if child.poll() is None:
                 child.kill()
             child.wait()
-            raise _DrillError(failure)
+            raise failure if isinstance(failure, _CommandTimeout) \
+                else _DrillError(failure)
         if child.returncode == -signal.SIGINT:
             # A terminal sends the signal to the command as well as
             # to this drill, and the command can report it first.
@@ -940,30 +960,121 @@ class _Drill:
         return sent
 
     #: The receipt states the producer writes, each with its exit and
-    #: its resend words (subagents.rs receipt).
+    #: its resend words (subagents.rs receipt). ``held`` isn't here on
+    #: purpose: this drill queues no delivery order and stands under
+    #: no rename or revive journal, so a held note is evidence the
+    #: lane isn't the clean one the drill started.
     _RECEIPTS = {
         "delivered": (0, "no: it was delivered"),
         "pending": (75, "no: it is still queued"),
-        "inflight": (75, "no: it is being delivered now"),
+        "inflight": (75, "no: it is in flight with the wrapper"),
         "failed": (76, "decide by reading the agent's transcript: "
                        "its journal records no pane"),
         "cancelled": (65, "only if still wanted: it was set aside untyped"),
         "unknown": (1, "unknown: this agent holds no prompt with this id"),
     }
 
-    def _receipt(self, message_id: str,
-                 timeout: float | None = None) -> dict[str, JsonValue]:
-        code, stdout, _ = self.command(
-            "receipt", self.lane, message_id,
-            expect=tuple(sorted({c for c, _ in self._RECEIPTS.values()})),
-            timeout=timeout)
+    def _receipt(self, message_id: str, timeout: float | None = None,
+                 *, moving_ok: bool = False) -> dict[str, JsonValue]:
+        # The producer takes no lock and reads the queue twice -- the
+        # phase first, then the copies -- so a wrapper scan filing the
+        # tombstone between those reads can leave it no document at
+        # all, seeing an id twice or opening a path that's gone. That
+        # isn't evidence about the lane, and the cancel poll rereads
+        # it; a document that does stand, malformed or incoherent,
+        # still refuses where it stands.
+        try:
+            code, stdout, stderr = self.command(
+                "receipt", self.lane, message_id,
+                expect=tuple(sorted({c for c, _ in self._RECEIPTS.values()})),
+                timeout=timeout)
+        except _CommandTimeout:
+            raise
+        except _DrillError as exc:
+            if moving_ok:
+                raise _ReceiptMoving(str(exc)) from exc
+            raise
+        if moving_ok and not stdout.strip():
+            raise _ReceiptMoving(_bounded(stderr.strip())
+                                 or f"receipt {self.lane} exited {code} "
+                                    "with no document")
         body = _parse_json(stdout, f"receipt {self.lane}")
         state = body.get("state")
         known = self._RECEIPTS.get(state) if isinstance(state, str) else None
         problems = _mismatches(body, {
             "message_id": message_id, "agent": self.lane,
             "recipient_agent": self.lane, "recipient_token": self.token})
-        problems += _present(body, ("archived", "pane", "reason"))
+        if state in ("pending", "inflight"):
+            # In transit, the receipt is the queue reader's own
+            # document rather than the settled phases' slim one, so
+            # the fields stand with the values this drill can actually
+            # produce: no pane and nothing archived, no deadline,
+            # because the wrapper honours not_after alone and the drill
+            # sets none, and the queue copy itself under this registry.
+            # A pending item also names why it waits, which is nothing
+            # yet for a note queued behind a busy turn; an in-flight
+            # one carries no reason, since there's no delivery order
+            # or journal here to name.
+            problems += _mismatches(body, {"pane": None, "deadline": None})
+            problems += _present(body, ("archived", "pane_source"))
+            record = body.get("record")
+            if not (isinstance(record, str)
+                    and Path(record).is_relative_to(self.registry)
+                    and Path(record).name == f"{message_id}.json"):
+                problems.append(f"record={record!r}")
+            sender = body.get("sender")
+            if not (isinstance(sender, str) and sender):
+                problems.append(f"sender={sender!r}")
+            if not _number(body.get("queued_at")):
+                problems.append(f"queued_at={body.get('queued_at')!r}")
+            if state == "pending":
+                for key in ("reason", "blocked_reason"):
+                    if key not in body or not (body[key] is None
+                                               or isinstance(body[key], str)):
+                        problems.append(f"{key}={body.get(key, 'missing')!r}")
+                if "blocked_passes" not in body or not (
+                        body["blocked_passes"] is None
+                        or _int(body["blocked_passes"])):
+                    problems.append(
+                        f"blocked_passes={body.get('blocked_passes', 'missing')!r}")
+            else:
+                problems += _present(
+                    body, ("reason", "blocked_reason", "blocked_passes"))
+        elif state == "cancelled" and "record" in body:
+            # The queue reader's cancelled document, which the producer
+            # leaves as written when the scan filed the tombstone
+            # between its two reads. Judge it as this lane's moving
+            # copy first, since an incoherent one shouldn't be retried
+            # past, and then let the poll read the settled slim
+            # document the next read prints.
+            problems += _mismatches(body, {
+                "pane": None, "reason": "cancelled",
+                "detail": "drill receipt check"})
+            problems += _present(body, (
+                "archived", "pane_source", "queued_at", "deadline",
+                "blocked_reason", "blocked_passes"))
+            record = body.get("record")
+            if not (isinstance(record, str)
+                    and Path(record).is_relative_to(self.registry)
+                    and Path(record).name == f"{message_id}.json"):
+                problems.append(f"record={record!r}")
+            sender = body.get("sender")
+            if not (isinstance(sender, str) and sender):
+                problems.append(f"sender={sender!r}")
+            if not problems and moving_ok and known is not None \
+                    and known[0] == code and body.get("resend") == known[1]:
+                raise _ReceiptMoving(
+                    f"the queue reader's cancelled document for {message_id}, "
+                    "filed between the producer's two reads")
+            problems.append("queue-reader cancelled document")
+        else:
+            # Settled phases keep the slim document, because the queue
+            # reader's would claim a pane and a typing proof a wrapper
+            # never recorded.
+            problems += _present(body, (
+                "archived", "pane", "pane_source", "reason", "detail",
+                "record", "sender", "queued_at", "deadline",
+                "blocked_reason", "blocked_passes"))
         if known is None or known[0] != code or body.get("resend") != known[1]:
             problems.append(f"state={state!r} at exit {code} "
                             f"resend={body.get('resend')!r}")
@@ -989,24 +1100,45 @@ class _Drill:
         held, tombstone already written, and the wrapper's next scan
         files the note cancelled. Refusing that answer on the spot
         failed a correct lane on lock timing, which is exactly the
-        hot-machine race a drill shouldn't depend on.
+        hot-machine race a drill shouldn't depend on. The receipt
+        itself takes no lock and reads the queue twice, so the same
+        scan can also land between those reads and leave a
+        queue-reader cancelled document or no document at all; the
+        poll rereads either under this deadline, while a held or
+        otherwise incoherent document still refuses on the spot.
         """
         deadline = time.monotonic() + CANCEL_TIMEOUT
+        moving: _ReceiptMoving | None = None
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                last = f" (last read: {moving})" if moving is not None else ""
                 raise _DrillError(
                     f"the receipt for {message_id} wasn't cancelled within "
-                    f"{CANCEL_TIMEOUT:g} s of its tombstone")
+                    f"{CANCEL_TIMEOUT:g} s of its tombstone{last}")
             try:
-                body = self._receipt(message_id,
-                                     timeout=min(COMMAND_TIMEOUT, remaining))
-            except _DrillError as exc:
-                if "didn't answer within" not in str(exc):
-                    raise
+                body = self._receipt(
+                    message_id, timeout=min(COMMAND_TIMEOUT, remaining),
+                    moving_ok=True)
+            except _CommandTimeout as exc:
+                # The last short read can time out on a hot machine,
+                # and that shouldn't hide the producer error the poll
+                # kept meeting before it.
+                last = f"; last read before it: {moving}" if moving else ""
                 raise _DrillError(
                     f"the receipt for {message_id} wasn't cancelled within "
-                    f"{CANCEL_TIMEOUT:g} s of its tombstone ({exc})") from exc
+                    f"{CANCEL_TIMEOUT:g} s of its tombstone ({exc}{last})") from exc
+            except _ReceiptMoving as exc:
+                # The scan filed the note between the producer's two
+                # unlocked reads. Its next read sees the settled
+                # phase, so wait on the same cadence rather than
+                # failing a correct lane on that window; a binary
+                # that stays broken still gets named at the deadline.
+                moving = exc
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(POLL_SECONDS, remaining))
+                continue
             if body.get("state") == "cancelled":
                 return body
             if body.get("state") not in ("pending", "inflight"):

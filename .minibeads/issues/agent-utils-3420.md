@@ -81,7 +81,17 @@ byte. That survey is local, so publication wants the same recheck.
   naming their generation, and a stop whose archive sits under this
   registry with exactly one of asked and recorded true, which is
   what `--clean` rests on. A cancel that answers pending under the
-  delivery lock gets a bounded wait for its receipt, and the idle
+  delivery lock gets a bounded wait for its receipt, in the shape the
+  producer actually writes in transit: a pending or in-flight headless
+  receipt is the queue reader's own document, with no pane, no deadline
+  and the queue copy under this registry, while settled phases keep the
+  slim one and a held note refuses, because this drill queues no
+  delivery order and stands under no journal. The receipt takes no
+  lock and reads the queue twice, so the same scan can land between
+  those reads and leave the queue reader's cancelled document or no
+  document at all; the poll rereads either under its deadline and
+  names a persistent error when the deadline runs out, while an
+  incoherent document still refuses on the spot. The idle
   interrupt is the producer's one exact line on stderr. The tail's
   text still isn't proof of the echo, because it contains the prompt
   as well as the answer, and counts like pids and turn numbers are
@@ -120,6 +130,9 @@ byte. That survey is local, so publication wants the same recheck.
   tmux routing opened the viewer, and the terminal, box and agentctl
   routing families don't reach the lane as a class, since the
   detached wrapper inherits the environment rather than the flags.
+  The drill also turns the tab-only timer off itself, because dropping
+  the `AGENTCTL_` family dropped validation's off-switch with it and a
+  throwaway registry shouldn't ask the real user manager about runners.
   The children get no stdin. The lane still shares
   the owner's Muse home, because an isolated home would have no
   credentials to echo with; that's the drill's stated reason for fixed
@@ -156,8 +169,11 @@ The committed cases drive a fake agentctl that answers in the Rust
 producers' shapes, under a root short enough for a Unix socket. They
 cover a clean drill whose stop precedes its report beside the dropped
 environment and the pinned backend, each unchecked-evidence shape
-above still stopping its lane, a failed echo, a pending cancel that
-lands and one that doesn't, dirty doctor at exit 1, a stop that proved
+above still stopping its lane, a failed echo, pending and in-flight
+cancels in the queue reader's shapes landing, a receipt that moved
+between the producer's reads reread in both its shapes, a persistent
+receipt error named at the deadline and a held note refusing,
+one pending cancel that never lands, dirty doctor at exit 1, a stop that proved
 nothing keeping the root, boolean and float spellings of counts in
 the status, wrapper, doctor and stop, and signals in the work, the
 stop, the removal, setup and the reporting itself, SIGTERM at 143 in
