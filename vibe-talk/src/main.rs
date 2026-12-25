@@ -54,6 +54,7 @@ USAGE:
                                           --help` shows its arguments
     vibe-talk cache-stats PATH
     vibe-talk unknown-terms-report [--days N] [--json] PATH
+    vibe-talk understanding-report [--days N] [--json] STATE_DIR
     vibe-talk wtf-replay run|compare ...
 
 COMMANDS:
@@ -96,6 +97,10 @@ COMMANDS:
                           (default 7) from the debug log at PATH (the .jsonl file, its
                           directory, or the state directory). See
                           `vibe-talk unknown-terms-report --help`
+    understanding-report  what Daily Discuss understood over the last N days (default 7),
+                          per channel, from the records under STATE_DIR: unknown terms with
+                          their messages and words, grounded, dangling by reason,
+                          capped/ineligible and recurring; panel links are unmeasured. Local files only
     wtf-replay            re-run logged WTF lookups, misses first, against a LOCAL test
                           server (loopback only, [summaries] wtf_probe = true) and compare
                           two runs' hit rate and lookup time. See `vibe-talk wtf-replay --help`
@@ -447,6 +452,7 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("unknown-terms-report") => return unknown_terms_report(argv),
+        Some("understanding-report") => return understanding_report(argv),
         Some("wtf-replay") => {
             let printed = vibe_talk::wtf_replay::run_cli(argv.collect()).await?;
             print!("{printed}");
@@ -1600,6 +1606,30 @@ fn unknown_terms_report(args: impl Iterator<Item = String>) -> anyhow::Result<()
         "{}",
         vibe_talk::unknown_terms_log::run_report(&options, &now)
     );
+    Ok(())
+}
+
+/// `vibe-talk understanding-report`. `#3447 daily-understanding-metric`.
+fn understanding_report(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let Some(options) =
+        vibe_talk::understanding::parse_report_args(args).map_err(anyhow::Error::msg)?
+    else {
+        return Ok(());
+    };
+    let (records, torn) = vibe_talk::understanding::read_records_counted(&options.state_dir);
+    print!(
+        "{}",
+        vibe_talk::understanding::run_report_counted(
+            &records,
+            torn,
+            options.days,
+            options.json,
+            jiff::Timestamp::now().as_millisecond(),
+        )
+    );
+    if options.json {
+        println!();
+    }
     Ok(())
 }
 
