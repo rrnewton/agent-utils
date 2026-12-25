@@ -368,6 +368,20 @@
     color: inherit;
   }
 
+  /* `#3448 reader-bar-view-buttons`: Pace compact, Read with a real
+     minimum. They measured 77.9px and 80.3px, which read as equals; Pace
+     opens a popover a reader adjusts rarely, and Read is why the row
+     exists. The word stays on both — a compact button isn't an icon the
+     reader has to guess at. */
+  #control-pane #read-speed {
+    padding: 0 0.4rem;
+    column-gap: 0.25rem;
+  }
+
+  #control-pane #read-aloud {
+    min-width: 5.75rem;
+  }
+
   /* The tooltip on KEYBOARD focus too: `title` shows only under a mouse, and
      below 1200px the button is its icon alone. Drawn from `data-tip`, above
      the button; the screen reader's name stays the aria-label. */

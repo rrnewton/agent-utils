@@ -22,7 +22,7 @@ import { cycleView, BASE_CSS, BOTTOM_SLACK_PX, CHANNEL, CODER, COLLAPSE_OVER_CHA
   settingsGroup, showDiscord, shownIds, signIn, sourceConstant, speakRelay, splitPost, sseMessage,
   startTalking, takesASide, tallChannel, test, threadBadge, threadButton, threadData, threadOptions,
   threadPage, timelineAnswer, turnSummariesOn, turnTodoOn, unreadChip, viewOf, wavHeader, whoOf,
-  withLiveChannel, chooseReadMode, enterChannel, enterDocs, enterVoice} from "./fixture.mjs";
+  withLiveChannel, chooseMode, chooseReadMode, enterChannel, enterDocs, enterVoice} from "./fixture.mjs";
 
 // Device speech is selected by the backend; cloud audio remains covered by the existing tests.
 const DEVICE_SPEECH = { backend: "browser", label: "Device voice", playback: "browser", local_only: true };
@@ -2791,7 +2791,7 @@ test("`#442 read-strip-order`: the phone tile gives Stop a fourth column on Paus
   // On Read's LEFT: Read, the Pause reached for without looking, keeps the edge under the thumb,
   // so a blind tap to pause never lands on a Stop that has just appeared where Read was.
   assert.match(cssBlock("#control-pane:has(> #read-aloud-stop:not([hidden]))"),
-    /grid-template-columns:\s*3\.5rem 1fr 1fr 1fr;/, "the tile has no column for Stop");
+    /grid-template-columns:\s*3\.5rem 3\.5rem 1fr 1fr;/, "the tile has no column for Stop beside Pace's narrow one (#3448)");
   const stop = cssBlock("#control-pane #read-aloud-stop");
   assert.match(stop, /grid-column:\s*3;/, "Stop is not beside Pause, on its left");
   assert.match(stop, /grid-row:\s*1 \/ span 2;/);
@@ -8469,4 +8469,34 @@ test("#3416 reverse-autoplay-unread: a thread that arrives read or holding only 
     "Back past an empty thread said nothing about the row below it");
   await stranded.el("autoplay-turn-go").click(); await stranded.settle();
   assert.equal(deviceWords(stranded).at(-1), "Later plain unread.");
+});
+
+test("`#3448 reader-bar-view-buttons`: the document jumps belong to the open document, in both directions of every switch", async () => {
+  // The owner found Mention and Discussion beside Pace in Channel and
+  // couldn't tell what either did there, because neither belongs there:
+  // the Documents view showed them on an open and hid them only on its
+  // own list, so every other view inherited them. One owner decides the
+  // pane now, and this walks each switch away and back.
+  const page = devicePage();
+  await openWiredDocument(page);
+  assert.equal(page.el("doc-jumps").hidden, false, "the open document lost its jumps");
+  for (const view of ["discord", "voice", "transcripts", "discord"]) {
+    await chooseMode(page, view);
+    await page.settle();
+    assert.equal(page.el("doc-jumps").hidden, true,
+      `the jumps leaked into ${view} with the document still open behind it`);
+    await chooseMode(page, "docs");
+    await page.settle();
+    assert.equal(page.el("doc-jumps").hidden, false,
+      `coming back from ${view} left the reader without its jumps`);
+    assert.equal(page.el("docs-reader").hidden, false, `coming back from ${view} lost the reader`);
+  }
+  // The list isn't the reader, and a switch from the list carries nothing.
+  await page.el("doc-back").click();
+  await page.settle();
+  if (page.tab() !== "docs") { await chooseMode(page, "docs"); await page.settle(); }
+  assert.equal(page.el("doc-jumps").hidden, true, "the Documents list kept the reader's jumps");
+  await chooseMode(page, "discord");
+  await page.settle();
+  assert.equal(page.el("doc-jumps").hidden, true, "Channel grew jumps from the list");
 });

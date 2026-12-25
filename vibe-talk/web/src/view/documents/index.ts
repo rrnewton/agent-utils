@@ -73,6 +73,12 @@ export interface DocumentsViewDependencies {
    */
   internalLinkHosts?(): readonly string[];
   onStatus?(text: string): unknown;
+  /**
+   * `#3448 reader-bar-view-buttons`: a refusal in the error panel, which
+   * stays, with one named next step where there is one. The status line
+   * takes itself away, so it isn't where a jump says it went nowhere.
+   */
+  onError?(text: string, options?: { readonly actionLabel?: string; readonly onAction?: () => unknown }): unknown;
   /** The open levels changed (a document opened or closed): sync the history. */
   onLevelChange?(): unknown;
   /**
@@ -377,6 +383,8 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     onOpenDocument: (key) => openDocument(key),
     onOutlineChange: () => deps.onLevelChange?.(),
     onDocumentReact: (react) => reactToDocument(react),
+    onDocumentRow: (key, row) => takeDocumentRow(key, row),
+    onDocumentLoadFailed: (key) => documentLoadFailed(key),
   });
   const list = createDocumentsList({
     api: deps.api,
@@ -427,6 +435,10 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
    * fresh landing, since its recorded place names another channel's cards.
    */
   function applyChannelScope(): boolean {
+    // `#3448`: the reader's jumps answer for the scope standing now,
+    // however it changed — a return adopting another channel, a choice
+    // behind the reader, a removed channel falling back to All.
+    syncJumpTargets();
     if (!list.setChannelFilter(channelScope.scope())) return false;
     search.scopeChanged();
     freshList = true;
@@ -515,14 +527,65 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
 
   // ---- React and the discussion jumps (`#2006`) ---------------------------------------------
   //
-  // The open document's row, held for its mentions: the list drew it, and
-  // a document opened by a link the list has not drawn has none, which
-  // both jumps and React say so for rather than guessing a channel.
-  let currentRow: import("./types.ts").DocumentRow | null = null;
+  // The open document's mentions, which arrive only with its answer
+  // (`#3448`, mu-shadow's three blockers). The list's row carries only
+  // its read's channel and can predate the current filter, a reload or a
+  // deep link has no list row at all, and an old document sits outside
+  // the newest-100 window anyway — so that row contributes the name it
+  // drew and nothing else, rather than half the mentions standing as
+  // knowledge through a terminal failure. The answer's mentions stay
+  // unscoped, because a return can adopt another channel behind an open
+  // reader nobody re-reads; the scope at use time filters them. Null
+  // means no row has landed, and `currentRowFailed` says none is coming.
+  let currentRow: Pick<import("./types.ts").DocumentRow, "mentions"> & {
+    title?: string; file_name?: string;
+  } | null = null;
+  let currentName: { title?: string; file_name?: string } | null = null;
+  let currentRowFailed = false;
+
+  /** The name the list drew for `key`, where it drew one. */
+  function drawnName(key: string): { title?: string; file_name?: string } | null {
+    const row = list.rowFor(key);
+    return row === null ? null : { title: row.title, file_name: row.file_name };
+  }
+
+  /**
+   * `#3448`: the row a document answer carried, the one source of
+   * mentions. Its mentions stay unscoped here, with `lastMention` applying
+   * `#3417`'s scope at use time. Only the document the chain stands on,
+   * while it's standing: a fetch landing after Back to the list
+   * repopulates nothing behind a hidden reader.
+   */
+  function takeDocumentRow(key: string, row: {
+    title?: string; file_name?: string;
+    mentions: import("./types.ts").DocumentMention[];
+  }): void {
+    if (!readingNow || chain[chain.length - 1]?.key !== key) return;
+    currentRow = row;
+    currentRowFailed = false;
+    syncJumpTargets();
+  }
+
+  /** `#3448`: loading ended in a failure; no row is coming for it. */
+  function documentLoadFailed(key: string): void {
+    if (!readingNow || chain[chain.length - 1]?.key !== key) return;
+    if (currentRow !== null) return;
+    currentRowFailed = true;
+    syncJumpTargets();
+  }
+
+  /** Where no mention stands: this channel under a scope, else anywhere. */
+  function noMentionWords(): string {
+    return channelScope.scope() === null
+      ? "No message has mentioned this document yet"
+      : "No message in this channel has mentioned this document yet";
+  }
 
   /** The most recent mention of the open document, or null where none is held. */
   function lastMention(): import("./types.ts").DocumentMention | null {
-    const mentions = currentRow?.mentions ?? [];
+    const scope = channelScope.scope();
+    const mentions = (currentRow?.mentions ?? [])
+      .filter((mention) => scope === null || mention.channel_id === scope);
     let best: import("./types.ts").DocumentMention | null = null;
     for (const mention of mentions) {
       if (best === null || (mention.posted_ms ?? -1) >= (best.posted_ms ?? -1)) best = mention;
@@ -533,7 +596,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   /** The name a discussion root calls this document: its title, else its file name. */
   function discussionName(): string {
     const doc = reader.current();
-    return (currentRow?.title || currentRow?.file_name || doc?.title || "document").trim() || "document";
+    return (currentName?.title || currentName?.file_name || currentRow?.title || currentRow?.file_name || doc?.title || "document").trim() || "document";
   }
 
   /** The discussion root's exact words (`#2006` policy B). */
@@ -578,7 +641,9 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   function reactToDocument(react: { key: string; block: number; text: string; box: { top: number; bottom: number; left: number; right: number } | null }): string | null {
     const mention = lastMention();
     if (mention === null) {
-      return "React has nowhere to post: no message has mentioned this document yet.";
+      if (currentRowFailed) return "React has nowhere to post: this document's mentions couldn't be read.";
+      if (currentRow === null) return "React has nowhere to post yet: this document is still loading.";
+      return `React has nowhere to post: ${noMentionWords()[0]!.toLowerCase()}${noMentionWords().slice(1)}.`;
     }
     const policy = deps.reactPolicy();
     const name = discussionName();
@@ -613,11 +678,55 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     return null;
   }
 
+  /**
+   * `#3448 reader-bar-view-buttons`: whether each jump has somewhere to
+   * go, said on the button before it's pressed. A discussion root is
+   * only known once it's looked for, so Discussion stands live while a
+   * mention exists and explains a missing root on the press; with no
+   * mention at all, neither jump pretends. The tooltip says why, and a
+   * press still answers in the panel rather than doing nothing.
+   */
+  function syncJumpTargets(): void {
+    // A row that hasn't landed proves nothing, so the jumps stand as
+    // drawn until it does; only a known row can say there's no mention.
+    const unavailable = currentRowFailed || (currentRow !== null && lastMention() === null);
+    const why = noMentionWords();
+    const words: Record<string, { title: string; tip: string }> = currentRowFailed
+      ? {
+        "doc-jump-mention": { title: "Last mention: this document's mentions couldn't be read", tip: "Mentions couldn't be read" },
+        "doc-jump-discussion": { title: "Discussion: this document's mentions couldn't be read", tip: "Mentions couldn't be read" },
+      }
+      : unavailable
+      ? {
+        "doc-jump-mention": { title: `Last mention: ${why[0]!.toLowerCase()}${why.slice(1)}`,
+          tip: channelScope.scope() === null ? "No mention yet" : "No mention in this channel" },
+        "doc-jump-discussion": { title: `Discussion: ${why[0]!.toLowerCase()}${why.slice(1)}`,
+          tip: channelScope.scope() === null ? "No mention yet" : "No mention in this channel" },
+      }
+      : {
+        "doc-jump-mention": { title: "Jump to last mention: go to the message that mentioned this document last", tip: "Jump to last mention" },
+        "doc-jump-discussion": { title: "Jump to discussion: go to this document's discussion", tip: "Jump to discussion" },
+      };
+    for (const [id, said] of Object.entries(words)) {
+      try {
+        const button = deps.byId(id);
+        button.title = said.title;
+        // The focus tip too, or a keyboard reader is offered a jump
+        // the button itself says has nowhere to go.
+        button.setAttribute("data-tip", said.tip);
+        if (unavailable) button.setAttribute("aria-disabled", "true");
+        else button.removeAttribute("aria-disabled");
+      } catch {
+        // A host without the jump buttons keeps the reader as it was.
+      }
+    }
+  }
+
   /** Jump to last mention: the mentioning message, through the page's jump. */
   function jumpToLastMention(): void {
     const mention = lastMention();
     if (mention === null) {
-      deps.onStatus?.("This document has not been mentioned yet.");
+      deps.onError?.(currentRowFailed ? "This document's mentions couldn't be read, so there's no mention to jump to." : currentRow === null ? "This document is still loading, so its mentions aren't known yet." : `${noMentionWords()}, so there's no mention to jump to.`);
       return;
     }
     deps.onJumpToMention?.(mention);
@@ -627,13 +736,16 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   async function jumpToDiscussion(): Promise<void> {
     const mention = lastMention();
     if (mention === null) {
-      deps.onStatus?.("This document has not been mentioned yet.");
+      deps.onError?.(currentRowFailed ? "This document's mentions couldn't be read, so it has no discussion to jump to." : currentRow === null ? "This document is still loading, so its mentions aren't known yet." : `${noMentionWords()}, so it has no discussion to jump to.`);
       return;
     }
     if (deps.reactPolicy() === "discussion") {
       const root = await findDiscussionRoot(mention.channel_id);
       if (root === null) {
-        deps.onStatus?.("No discussion yet — use Mention for the last mention.");
+        deps.onError?.("No discussion of this document yet. The last mention is where it was talked about.", {
+          actionLabel: "Jump to last mention",
+          onAction: () => { deps.onJumpToMention?.(mention); },
+        });
         return;
       }
       deps.onJumpToMention?.({
@@ -692,11 +804,10 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     if (wasReading) deps.onLevelChange?.();
     reader.close();
     currentRow = null;
-    try {
-      deps.byId("doc-jumps").hidden = true;
-    } catch {
-      // A host without the jump buttons keeps the list as it was.
-    }
+    currentName = null;
+    currentRowFailed = false;
+    // `#3448`: the jumps' visibility is the control pane's draw, which
+    // the level change above has already run with no reader standing.
     deps.byId("docs-reader").hidden = true;
     deps.byId("docs-list-view").hidden = false;
     markDocs("list");
@@ -749,6 +860,12 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     }
     chain.pop();
     const previous = chain[chain.length - 1] as { key: string; scrollTop: number; anchor: ReaderAnchor | null };
+    // `#3448`: the earlier document's own row, not the one being left —
+    // its mentions are what React and the jumps act on.
+    currentRow = null;
+    currentName = drawnName(previous.key);
+    currentRowFailed = false;
+    syncJumpTargets();
     // The depth changed before the reopen lands, so its entry syncs at once.
     deps.onLevelChange?.();
     // Stop the reading of the document being left, as reaching the list does.
@@ -781,16 +898,16 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
       captureListPlace();
       chain = [{ key, scrollTop: 0, anchor: null }];
     }
-    currentRow = list.rowFor(key);
+    currentRow = null;
+    currentName = drawnName(key);
+    currentRowFailed = false;
     deps.byId("docs-list-view").hidden = true;
     deps.byId("docs-reader").hidden = false;
     markDocs("reader");
-    // The reader's jumps stand with it (`#2006`).
-    try {
-      deps.byId("doc-jumps").hidden = false;
-    } catch {
-      // A host without the jump buttons keeps the reader as it was.
-    }
+    // The reader's jumps stand with it (`#2006`), drawn by the control
+    // pane on the level change below (`#3448`); whether they have
+    // somewhere to go is this view's to say.
+    syncJumpTargets();
     // Fetch is the list's button and Outline the reader's (`#1544`): never both.
     deps.byId("docs-fetch").hidden = true;
     try {

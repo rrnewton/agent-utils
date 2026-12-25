@@ -3,7 +3,7 @@
 
 Against the REAL server (release binary, --fake-discord, one seeded paste
 document with headings, mentioned by one channel message): at 1280x800
-(mouse) the reader controls -- the two jumps (Mention, Discussion), the
+(mouse) the reader controls -- the two jumps (Last mention, Discussion), the
 device/cloud audio toggle, Pace and Read -- stand in ONE row inside the
 bottom bar, in one centred box named Reader, each jump a compact button with
 an icon, one word, a tooltip and an aria-label, and the tooltip drawn on
@@ -212,7 +212,7 @@ def check_jump_names(page: Page, words: bool) -> None:
       }
       return out;
     }"""))
-    expected = {"doc-jump-mention": ("Jump to last mention", "Mention"),
+    expected = {"doc-jump-mention": ("Jump to last mention", "Last mention"),
                 "doc-jump-discussion": ("Jump to discussion", "Discussion")}
     for jump, (label, word) in expected.items():
         got = names[jump]
@@ -386,7 +386,7 @@ def check_phone(page: Page, mention_id: str) -> None:
       discussion: document.querySelector('#doc-jump-discussion .doc-jump-word').innerText.trim()})"""))
     check(words["pace"] == "Pace" and words["read"] == "Read",
           f"Pace or Read lost its word on the phone: {words}")
-    check(words["mention"].lower() == "mention" and words["discussion"].lower() == "discussion",
+    check(words["mention"].lower() == "last mention" and words["discussion"].lower() == "discussion",
           f"a phone jump lost its caption: {words}")
     page.tap("#doc-outline-open")
     page.wait_for_selector("#doc-outline-pop", state="visible", timeout=20_000)

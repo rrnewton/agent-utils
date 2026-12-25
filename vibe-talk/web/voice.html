@@ -5159,7 +5159,10 @@ writable = true</pre>
             it has work to do, as the chips were; with none, a line says so. Choosing one closes it.
           -->
           <div id="action-menu" role="group" aria-label="Channel actions" hidden>
-            <!-- The pair. Collapse all shipped alone, which made the fold a one-way door at the
+            <!-- `#3448 reader-bar-view-buttons`: the folding actions together, Expand all,
+                 Collapse all and Fold read, and promotion restores this order whenever it moves
+                 anything (MENU_ORDER), so a resize can't scatter them again.
+                 The pair. Collapse all shipped alone, which made the fold a one-way door at the
                  list level: you could put every message away and then had to open them one at a
                  time. Each is present only when it has work to do, so at rest neither is here, in a
                  fully-folded list only Expand is, and in a mixed list both are. -->
@@ -5169,11 +5172,21 @@ writable = true</pre>
             <button id="collapse-all" class="tray-button" type="button" hidden>
               <span id="collapse-all-label" class="tray-label">Collapse all</span>
             </button>
+            <!-- `#1355 phone-bar-discuss-slot`, `#1168 read-toggle-two-way`: Fold read in the
+                 hamburger menu, a binary toggle (Show read off, Fold read on). Same
+                 #todo-filter id, label state and `h` key as the reader-row control it
+                 replaces; choosing it closes the menu as other items do. -->
+            <button id="todo-filter" class="tray-button" type="button" aria-pressed="false" data-read-mode="show" hidden>
+              <svg class="control-icon read-mode-icon" data-mode="show" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" /><circle cx="12" cy="12" r="2.6" /></svg>
+              <svg class="control-icon read-mode-icon" data-mode="fold" hidden viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16M4 19h16" /><path d="M7 12h.01M12 12h.01M17 12h.01" stroke-width="2.6" /></svg>
+              <span id="todo-filter-label" class="tray-label"><span class="read-mode-verb">Show</span><span class="read-mode-noun"> read</span></span>
+            </button>
             <!--
               `#49 cached-summaries`. Summary mode is OPT-IN and it is a mode, not a per-row
               control: collapsing to a prefix stays the default and costs nothing, and a button on
-              every long row would spend a model call every time a thumb slipped. It lives beside
-              "Collapse all" because the two act on the same thing — what a folded message shows.
+              every long row would spend a model call every time a thumb slipped. It stands after the
+              folding actions (`#3448 reader-bar-view-buttons`), which stay together: this mode changes
+              what a folded message shows, where those three fold and unfold the list itself.
             -->
             <button id="summarise" class="tray-button" type="button" aria-pressed="false" hidden>
               <span id="summarise-label" class="tray-label">Summaries</span>
@@ -5185,15 +5198,6 @@ writable = true</pre>
             <button id="discuss-menu-open" class="tray-button" type="button" hidden>
               <svg class="tray-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.7 4.8 4.8 1.7-4.8 1.7L12 16.5l-1.7-4.8L5.5 10l4.8-1.7z" /><path d="M19 2.8l.6 1.6 1.6.6-1.6.6L19 7.2l-.6-1.6-1.6-.6 1.6-.6z" /></svg>
               <span class="tray-label">Discuss</span>
-            </button>
-            <!-- `#1355 phone-bar-discuss-slot`, `#1168 read-toggle-two-way`: Fold read in the
-                 hamburger menu, a binary toggle (Show read off, Fold read on). Same
-                 #todo-filter id, label state and `h` key as the reader-row control it
-                 replaces; choosing it closes the menu as other items do. -->
-            <button id="todo-filter" class="tray-button" type="button" aria-pressed="false" data-read-mode="show" hidden>
-              <svg class="control-icon read-mode-icon" data-mode="show" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" /><circle cx="12" cy="12" r="2.6" /></svg>
-              <svg class="control-icon read-mode-icon" data-mode="fold" hidden viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16M4 19h16" /><path d="M7 12h.01M12 12h.01M17 12h.01" stroke-width="2.6" /></svg>
-              <span id="todo-filter-label" class="tray-label"><span class="read-mode-verb">Show</span><span class="read-mode-noun"> read</span></span>
             </button>
             <!--
               `#880 voice-page-menu-placement`. The reader's row of big buttons (Show read, Pace, Read)
@@ -5437,9 +5441,10 @@ writable = true</pre>
         </button>
 
         <!-- `#2006 vibe-talk-documents-react`. The Documents reader's jumps, in
-             its bottom toolbar: shown only while a document is open.
-             `#2242 vibe-talk-documents-reader-toolbar`: compact, an icon and one
-             word each, the owner's full words in the tooltip, in the focus tip
+             its bottom toolbar: shown only while a document is open, drawn by the control pane on every view switch (`#3448`).
+             `#2242 vibe-talk-documents-reader-toolbar`: compact, an icon and its
+             short words each (`#3448`: "Last mention", so the visible label says as
+             much as the accessible one), the owner's full words in the tooltip, in the focus tip
              (`data-tip`, drawn on keyboard focus) and to a screen reader. On a
              desk they stand in the one-row Reader box in the bottom bar, the
              word dropping below 1200px; on a phone they are the tile's second
@@ -5455,7 +5460,7 @@ writable = true</pre>
               <path d="M16 10.25H8.5" />
               <path d="M11 7.75 8.5 10.25 11 12.75" />
             </svg>
-            <span class="control-label doc-jump-word">Mention</span>
+            <span class="control-label doc-jump-word">Last mention</span>
           </button>
           <button id="doc-jump-discussion" class="control doc-jump" type="button"
                   aria-label="Jump to discussion"
