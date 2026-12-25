@@ -35,13 +35,21 @@ Usage:
 Only the default binary directory may skip the functional smoke. A
 directory somebody named, with `--bin-dir` or `$BIN_DIR`, has to hold
 every release binary, because falling through to another directory or
-to a skip answered a question nobody asked.
+to a skip answered a question nobody asked. A relative one means what
+it means in the caller's directory, in either spelling: the checker
+makes its candidate absolute before it runs the smoke from the
+repository root, where the spelling as given could name some other
+``bin`` entirely. The smoke gets the meter's own environment, too,
+rather than the caller's whole one, so an ordinary PATH no longer
+fails its environment flow however the tools do, and no variable
+naming an interpreter outright travels beside the scrub.
 
 Exit codes: 0 every dispatched tool matched its edition (or the
 self-test passed, or the default functional binaries aren't built and
-the smoke skipped by name), 1 the check failed, 2 a bad command line,
-which does no work. A functional smoke that runs answers with its own
-exit, mapped above 128 where a signal ended it.
+the smoke skipped by name), 1 the check failed, 2 a bad command line
+or a `$BIN_DIR` set but empty, which does no work. A functional smoke
+that runs answers with its own exit, mapped above 128 where a signal
+ended it.
 """
 
 from __future__ import annotations
@@ -77,7 +85,10 @@ def scrubbed_path(source_path: str, shim_dir: Path) -> str:
     Only absolute entries count, since an empty or relative one names
     wherever the caller happened to stand, and a name is claimed only
     once its link stands, so a broken first entry can't shadow a working
-    command further along the path.
+    command further along the path. Only an executable file counts
+    either, as it does in the smoke's scan, since command search
+    skips past a plain file and a shim that claimed the name for one
+    would hold a dead shell and nothing else.
     """
     seen: set[str] = set()
     for directory in source_path.split(os.pathsep):
@@ -91,7 +102,7 @@ def scrubbed_path(source_path: str, shim_dir: Path) -> str:
             if entry.name in seen or is_python_name(entry.name):
                 continue
             try:
-                if not entry.is_file():
+                if not entry.is_file() or not os.access(entry, os.X_OK):
                     continue
                 (shim_dir / entry.name).symlink_to(entry.resolve())
             except OSError:
@@ -251,7 +262,10 @@ def _probe_environ(shim: Path) -> dict[str, str]:
         and key not in ("AGENT_UTILS_PYTHON", "CI_HUB_PYTHON",
                         "WRKSLOTS_PYTHON_BIN", "VIRTUAL_ENV", "BASH_ENV", "ENV")
     }
-    environ["PATH"] = scrubbed_path(os.environ.get("PATH", ""), shim)
+    # No PATH at all means the system default a shell or an execvp
+    # search would use, rather than a shim with nothing in it; a PATH
+    # set but empty stays empty, because that caller said something.
+    environ["PATH"] = scrubbed_path(os.environ.get("PATH", os.defpath), shim)
     return environ
 
 
@@ -342,13 +356,27 @@ def run_functional(root: Path = REPO_ROOT, *, bin_dir: Path | None = None) -> in
     on podman or the network. There is no separate scheduler concept for
     environment-dependent steps in the DAG yet; that gap is recorded on
     #2131. Exit status is the smoke's own: 1 on any real flow failure.
+
+    The smoke itself never scrubs, so the checker does it here with the
+    meter's environment, and the candidate becomes absolute while the
+    caller's directory still gives a relative spelling its meaning.
+    The smoke then runs from the repository root, as it always has,
+    without that change of directory reinterpreting anything it was
+    handed. Judging the binaries and the named skip comes first,
+    though, since a run that does nothing needs no shell to do it with.
     """
+    root = root.absolute()
     smoke = root / "validation" / "rust-only" / "smoke.sh"
     fixtures = root / "validation" / "rust-only" / "fixtures"
+    if bin_dir is None and os.environ.get("BIN_DIR") == "":
+        print("check-rust-only: $BIN_DIR is set but empty; name a release "
+              "binary directory or unset it", file=sys.stderr)
+        return 2
     named = bin_dir if bin_dir is not None else (
         Path(os.environ["BIN_DIR"]) if "BIN_DIR" in os.environ else None)
     source = "--bin-dir" if bin_dir is not None else "$BIN_DIR"
-    candidate = named if named is not None else root / "rs" / "target" / "release"
+    candidate = (named if named is not None
+                 else root / "rs" / "target" / "release").absolute()
     missing = [name for name in FUNCTIONAL_BINARIES
                if not (candidate / name).is_file()
                or not os.access(candidate / name, os.X_OK)]
@@ -372,17 +400,20 @@ def run_functional(root: Path = REPO_ROOT, *, bin_dir: Path | None = None) -> in
               "smoke can't run", file=sys.stderr)
         return 1
     print(f"functional smoke: running {smoke} against {candidate}")
-    env = dict(os.environ)
-    env["BIN_DIR"] = str(candidate)
-    env["SMOKE_FIXTURES"] = str(fixtures)
-    try:
-        result = subprocess.run(
-            ["sh", str(smoke)], cwd=root, env=env, check=False, timeout=600,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        print(f"check-rust-only: the functional smoke couldn't run: {error}",
-              file=sys.stderr)
-        return 1
+    with tempfile.TemporaryDirectory(prefix="agent-utils-rust-only-") as directory:
+        shim = Path(directory) / "bin"
+        shim.mkdir()
+        env = _probe_environ(shim)
+        env["BIN_DIR"] = str(candidate)
+        env["SMOKE_FIXTURES"] = str(fixtures)
+        try:
+            result = subprocess.run(
+                ["sh", str(smoke)], cwd=root, env=env, check=False, timeout=600,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f"check-rust-only: the functional smoke couldn't run: {error}",
+                  file=sys.stderr)
+            return 1
     return result.returncode if result.returncode >= 0 else 128 - result.returncode
 
 
@@ -392,12 +423,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--functional",
         action="store_true",
-        help="run the #2131 functional smoke against built release binaries; "
-        "skips by name (exit 0) when they are absent",
+        help="run the #2131 functional smoke against built release binaries, "
+        "with Python scrubbed from PATH; skips by name (exit 0) when they "
+        "are absent",
     )
     parser.add_argument("--bin-dir", default=None, metavar="DIR",
-                        help="release binary directory for --functional; a named "
-                        "directory must hold every binary and never skips")
+                        help="release binary directory for --functional; a relative "
+                        "directory means the caller's, and a named one must hold "
+                        "every binary and never skips")
     args = parser.parse_args(argv)
     if args.self_test and (args.functional or args.bin_dir is not None):
         named = "--functional" if args.functional else "--bin-dir"

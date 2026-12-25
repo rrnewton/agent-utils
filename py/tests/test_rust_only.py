@@ -541,7 +541,10 @@ def test_meter_definition_is_pinned_to_the_shell_scan() -> None:
             Only absolute entries count, since an empty or relative one names
             wherever the caller happened to stand, and a name is claimed only
             once its link stands, so a broken first entry can't shadow a working
-            command further along the path.
+            command further along the path. Only an executable file counts
+            either, as it does in the smoke's scan, since command search
+            skips past a plain file and a shim that claimed the name for one
+            would hold a dead shell and nothing else.
             """
             seen: set[str] = set()
             for directory in source_path.split(os.pathsep):
@@ -555,7 +558,7 @@ def test_meter_definition_is_pinned_to_the_shell_scan() -> None:
                     if entry.name in seen or is_python_name(entry.name):
                         continue
                     try:
-                        if not entry.is_file():
+                        if not entry.is_file() or not os.access(entry, os.X_OK):
                             continue
                         (shim_dir / entry.name).symlink_to(entry.resolve())
                     except OSError:
@@ -747,3 +750,276 @@ def test_smoke_path_entry_that_cant_hand_the_shell_a_command(
     assert result is not None
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PASS environment" in result.stdout
+
+
+class Checker:
+    """The real checker and smoke, copied into a repository of their own.
+
+    The caller stands somewhere else with the fakes in its ``bin``,
+    while the repository root holds a complete ``bin`` of its own
+    whose tools answer nothing. A relative spelling that the checker
+    hands over as given therefore runs the decoy once the smoke starts
+    from the root, which is exactly the failure these cases exist to
+    catch; an absolute one can't.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.repo = root / "repo"
+        self.caller = root / "caller"
+        self.tools = root / "tools"
+        (self.repo / "scripts").mkdir(parents=True)
+        shutil.copy2(AU_ROOT / "scripts" / "check_rust_only.py",
+                     self.repo / "scripts" / "check_rust_only.py")
+        shutil.copytree(AU_ROOT / "validation" / "rust-only",
+                        self.repo / "validation" / "rust-only")
+        self.caller.mkdir()
+        self.tools.mkdir()
+        (root / "t").mkdir()
+        self.tmp = root / "t"
+        for tool in (*CORE_TOOLS, "sh"):
+            found = shutil.which(tool)
+            assert found is not None, tool
+            (self.tools / tool).symlink_to(found)
+        self.bin = self.caller / "bin"
+        self.bin.mkdir()
+        (self.caller / "sub").mkdir()
+        (self.caller / "link").symlink_to(self.bin)
+        decoy = self.repo / "bin"
+        decoy.mkdir()
+        (self.repo / "sub").mkdir()
+        (self.repo / "link").symlink_to(decoy)
+        for name, body in FAKES.items():
+            fake = self.bin / name
+            fake.write_text("#!/bin/sh\n" + body)
+            fake.chmod(0o755)
+            wrong = decoy / name
+            wrong.write_text("#!/bin/sh\nexit 0\n")
+            wrong.chmod(0o755)
+
+    def interpreter(self, directory: Path, name: str = "python3") -> None:
+        path = directory / name
+        path.write_text("#!/bin/sh\necho leaked\n")
+        path.chmod(0o755)
+
+    def guard_environment(self) -> None:
+        """Make one flow fail on any interpreter the checker let through.
+
+        The smoke's own environment flow reads PATH alone, so an
+        absolute interpreter variable, an engine switch or a shell
+        startup file would travel past a PATH-only scrub unnoticed.
+        """
+        names = ("AGENT_UTILS_PYTHON", "CI_HUB_PYTHON", "WRKSLOTS_PYTHON_BIN",
+                  "DAGRUN_ENGINE", "AGENT_UTILS_ENGINE", "PYTHONPATH",
+                  "VIRTUAL_ENV", "BASH_ENV", "ENV", "PYTHONXYZ", "SOMETHING_ENGINE")
+        guards = "".join(
+            f'[ -z "${{{name}-}}" ] || exit 9\n' for name in names)
+        guards += "command -v python3 >/dev/null && exit 9\n"
+        guards += "command -v pypy3 >/dev/null && exit 9\n"
+        path = self.bin / "dirsize"
+        path.write_text("#!/bin/sh\n" + guards + FAKES["dirsize"])
+        path.chmod(0o755)
+
+    def run(
+        self,
+        *args: str,
+        env: dict[str, str | None] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        environ = {
+            "PATH": str(self.tools),
+            "TMPDIR": str(self.tmp),
+            "HOME": str(self.caller),
+        }
+        for key, value in (env or {}).items():
+            if value is None:
+                environ.pop(key, None)
+            else:
+                environ[key] = value
+        return subprocess.run(
+            [sys.executable,
+             str(self.repo / "scripts" / "check_rust_only.py"),
+             "--functional", *args],
+            cwd=self.caller,
+            env=environ,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+
+
+@pytest.fixture
+def checker(tmp_path: Path) -> Checker:
+    return Checker(tmp_path)
+
+
+def test_checker_functional_scrubs_an_ordinary_path(checker: Checker) -> None:
+    """The DAG's own shape: built binaries and a PATH nobody scrubbed.
+
+    Interpreters sit in the same directory as the ordinary tools, in
+    several of the meter's spellings, and the variables that name one
+    outright ride along. The checker used to hand the smoke that
+    environment whole, so the environment flow failed however the
+    tools did.
+    """
+    for name in ("python3", "python3.12", "python3-config", "pypy3"):
+        checker.interpreter(checker.tools, name)
+    checker.guard_environment()
+    leaked = str(checker.tools / "python3")
+    result = checker.run(
+        "--bin-dir", str(checker.bin),
+        env={"AGENT_UTILS_PYTHON": leaked, "CI_HUB_PYTHON": leaked,
+             "WRKSLOTS_PYTHON_BIN": leaked, "DAGRUN_ENGINE": "python",
+             "AGENT_UTILS_ENGINE": "python", "PYTHONPATH": str(checker.caller),
+             "VIRTUAL_ENV": str(checker.caller),
+             "BASH_ENV": str(checker.caller / "bash-env"),
+             "ENV": str(checker.caller / "env"),
+             "SMOKE_FIXTURES": "/nonexistent", "PYTHONXYZ": leaked,
+             "SOMETHING_ENGINE": "python"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PASS environment" in result.stdout
+    assert "13 flows passed, 1 help-only excluded, 0 failed" in result.stdout
+    assert list(checker.tmp.iterdir()) == []
+
+
+def test_checker_functional_drops_the_entries_the_scrub_drops(
+        checker: Checker) -> None:
+    """Empty, relative and unreadable entries can't smuggle one in.
+
+    An empty entry names the smoke's own directory and a relative one
+    names wherever it stands, so both hold a python3 here, beside an
+    unreadable entry the scrub can't iterate and the smoke couldn't
+    have proved clean on its own.
+    """
+    checker.interpreter(checker.tools)
+    checker.interpreter(checker.repo)
+    relative = checker.repo / "relative"
+    relative.mkdir()
+    checker.interpreter(relative)
+    unreadable = checker.caller / "unreadable"
+    unreadable.mkdir()
+    checker.interpreter(unreadable)
+    unreadable.chmod(0o111)
+    try:
+        result = checker.run(
+            "--bin-dir", str(checker.bin),
+            env={"PATH": f":{checker.tools}:relative:{unreadable}"},
+        )
+    finally:
+        unreadable.chmod(0o755)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PASS environment" in result.stdout
+
+
+@pytest.mark.parametrize(("how", "directory"), [
+    ("arg", "bin"), ("env", "bin"),
+    ("arg", "sub/../bin"), ("env", "sub/../bin"),
+    ("arg", "link"), ("env", "link"),
+])
+def test_checker_relative_directory_means_the_callers(
+        checker: Checker, how: str, directory: str) -> None:
+    """A relative directory is the caller's, not the root's decoy.
+
+    The checker judged its candidate from the caller's directory and
+    then ran the smoke from the repository root with the spelling as
+    given, so ``--bin-dir`` and ``$BIN_DIR`` alike meant the caller's
+    only from the root itself.
+    """
+    if how == "arg":
+        result = checker.run("--bin-dir", directory)
+    else:
+        result = checker.run(env={"BIN_DIR": directory})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"against {checker.caller}/" in result.stdout
+    assert "13 flows passed, 1 help-only excluded, 0 failed" in result.stdout
+
+
+def test_checker_default_binaries_run_from_another_directory(
+        checker: Checker) -> None:
+    """The default directory stays the root's, and the PATH still scrubs."""
+    checker.interpreter(checker.tools)
+    shutil.copytree(checker.bin, checker.repo / "rs" / "target" / "release")
+    result = checker.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PASS environment" in result.stdout
+    assert "13 flows passed" in result.stdout
+
+
+def test_checker_missing_relative_directory_is_named_absolute(
+        checker: Checker) -> None:
+    result = checker.run("--bin-dir", "nope")
+    assert result.returncode == 1
+    assert f"--bin-dir {checker.caller / 'nope'}" in result.stderr
+    assert "PASS" not in result.stdout
+
+
+def test_checker_empty_bin_dir_refuses_and_the_argument_wins(
+        checker: Checker) -> None:
+    """Set but empty names nothing, rather than the caller's directory."""
+    result = checker.run(env={"BIN_DIR": ""})
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "$BIN_DIR is set but empty" in result.stderr
+    assert "PASS" not in result.stdout and "SKIP" not in result.stdout
+    result = checker.run("--bin-dir", "bin", env={"BIN_DIR": ""})
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_checker_functional_without_a_path_uses_the_system_default(
+        checker: Checker) -> None:
+    """No PATH at all means the system default, not an empty shim."""
+    result = checker.run("--bin-dir", "bin", env={"PATH": None})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PASS environment" in result.stdout
+
+
+def test_checker_skip_needs_no_shell_and_a_run_without_one_fails_by_name(
+        checker: Checker) -> None:
+    """The named skip comes first, since it runs nothing at all."""
+    empty = checker.caller / "empty"
+    empty.mkdir()
+    result = checker.run(env={"PATH": str(empty)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SKIP functional smoke" in result.stdout
+    result = checker.run("--bin-dir", "bin", env={"PATH": str(empty)})
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "the functional smoke couldn't run" in result.stderr
+    assert "PASS environment" not in result.stdout
+
+
+def test_checker_a_dead_file_cant_shadow_a_working_tool(
+        checker: Checker) -> None:
+    """A plain file first on PATH isn't a command, in either reader.
+
+    Command search skips past a non-executable ``sh`` to the real one,
+    and the smoke's scan already counts only executable files, but
+    the scrub claimed the name for any regular file and left the shim
+    holding a dead shell and nothing else. The meter inherited that
+    quietly; the functional smoke runs real flows through the shim.
+    """
+    checker.interpreter(checker.tools)
+    shadow = checker.caller / "shadow"
+    shadow.mkdir()
+    for name in ("sh", "mktemp", "grep"):
+        (shadow / name).write_text("not a program\n")
+        (shadow / name).chmod(0o644)
+    result = checker.run(
+        "--bin-dir", "bin", env={"PATH": f"{shadow}:{checker.tools}"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "13 flows passed" in result.stdout
+
+
+def test_checker_relative_root_means_the_callers_too(
+        checker: Checker, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str]) -> None:
+    """The internal API can name a relative root; the CLI never does."""
+    spec = importlib.util.spec_from_file_location(
+        "check_rust_only_copied", checker.repo / "scripts" / "check_rust_only.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.chdir(checker.caller.parent)
+    monkeypatch.setenv("PATH", str(checker.tools))
+    monkeypatch.setenv("TMPDIR", str(checker.tmp))
+    monkeypatch.delenv("BIN_DIR", raising=False)
+    assert module.run_functional(Path("repo"), bin_dir=Path("caller/bin")) == 0
+    assert "PASS environment" in capfd.readouterr().out

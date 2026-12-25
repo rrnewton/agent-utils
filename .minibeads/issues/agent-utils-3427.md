@@ -1,6 +1,6 @@
 ---
 title: 'rust-only-smoke-cli: the functional smoke judges a known answer whole, and a relative binary directory works'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-shadow
@@ -8,7 +8,8 @@ labels:
 - cli
 - validation
 created_at: 2026-12-24T03:43:17+00:00
-updated_at: 2026-12-25T05:07:13+00:00
+updated_at: 2026-12-25T10:04:51+00:00
+closed_at: 2026-12-25T10:04:51+00:00
 ---
 
 # Description
@@ -316,3 +317,48 @@ on the environment flow whenever the staged tree happens to hold release
 binaries and the step's PATH is ordinary, and the gate above avoided that red
 only by skipping. Close this issue when the checker fix lands with its cases,
 or when that work gets its own issue and this file names it.
+
+## The checker fix, in this change
+
+[galaxy-preview] `run_functional` now gives the smoke the meter's own
+environment rather than the caller's whole one, and it makes its
+candidate absolute while the caller's directory still gives a relative
+spelling its meaning, so this issue closes with the change that carries
+the fix. The smoke's PATH is a shim of symlinks to everything ordinary
+on the caller's absolute entries except the interpreters in
+`is_python_name`, and no engine switch, interpreter variable or shell
+startup file travels beside it, because a PATH-only scrub would have
+left an absolute `$AGENT_UTILS_PYTHON` in reach of the very run that
+claims no Python is present. Empty, relative and unreadable entries
+drop out with the scrub, and the scrub now claims a name only for an
+executable file, as the smoke's scan already did, since a plain file
+named `sh` first on PATH used to leave the shim holding a dead shell
+where command search would have skipped past it; the pinned definition
+in the test moved with it, which aligns the two readers rather than
+drifting them, and a missing PATH means the system default a
+shell would use instead of an empty shim, and the named skip still
+comes first, since a run that does nothing needs no shell to do it
+with. The root becomes absolute beside the candidate, so the fixtures
+and the smoke itself can't be reinterpreted by the change of
+directory either, and a `$BIN_DIR` set but empty refuses at exit 2
+rather than quietly naming the caller's directory, while `--bin-dir`
+still wins over it. Nothing else moves: `--functional` keeps its argv,
+the default directory, the smoke's own exit with signals mapped above
+128, and the Containerfile, whose image has no interpreter to scrub.
+
+The cases drive the real checker and the real smoke from another
+directory, which the ones above couldn't do. The repository root holds
+a complete `bin` of its own whose tools answer nothing, so `bin`,
+`sub/../bin` and a link to it each have to mean the caller's in either
+spelling or the decoy runs and the tool flows fail. Interpreters in
+several spellings sit in the same directory as the ordinary tools for
+the DAG's own shape, an ordinary PATH with the default binaries
+included, and one flow fails on any interpreter variable the checker
+let through, since the smoke's environment flow reads PATH alone.
+Scripted fakes are still the committed evidence, though. No run
+against built release binaries has happened in either spelling, and
+the slim container and cpuset-alloc's real scope refusal stay unshown;
+a gate whose staged tree happens to hold release binaries would now
+run the default spelling for real instead of skipping or redding on
+the environment, and whoever judges that gate should say which of the
+two it did.
