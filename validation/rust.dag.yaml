@@ -310,7 +310,9 @@ steps:
       WRKSLOTS_LOCK_ORDER_CHECK=1 RUST_TEST_THREADS=4 scripts/with-private-tmp --host-temp python3 scripts/case_timings.py run-cargo -- cargo test --locked --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p wrkslotsd ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
-    labels: [validation-workspace, validation-rust-workspace-tests, component-wrkslots]
+    # needs-user-namespace: the crate's real_python_fixtures_run_in_a_pid_namespace test panics
+    # without a user namespace unless WRKSLOTS_TEST_ALLOW_HOST_CENSUS=1 (#3460).
+    labels: [validation-workspace, validation-rust-workspace-tests, component-wrkslots, needs-user-namespace]
     timeout: 9600
     # 1800 (was 1200): measured on this host with /usr/bin/time -v,
     # nice -n 10, one at a time (#2000): main 1065-1068 CPU-s for this

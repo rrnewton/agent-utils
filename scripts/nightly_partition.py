@@ -18,6 +18,9 @@ import json
 import sys
 from pathlib import Path
 
+#: Declared by ci_plan.py, the same requirement the per-push workflow reads.
+USER_NAMESPACE_LABEL = "needs-user-namespace"
+
 
 def partition(plan: dict[str, object]) -> list[dict[str, str]]:
     phases, options, graph = plan.get("phases"), plan.get("options"), plan.get("graph")
@@ -77,11 +80,26 @@ def partition(plan: dict[str, object]) -> list[dict[str, str]]:
             found = found or amount > 0
         return found
 
+    def userns(final: set[str]) -> bool:
+        # The shard's own closure, as for the browser: the job runs those steps, so it is the one
+        # that must allow user namespaces first (#3460). Every node is read, so a malformed
+        # label list can't hide behind another step's yes.
+        found = False
+        for tag in sorted(final):
+            node = graph[tag]
+            labels = node.get("labels") if isinstance(node, dict) else None
+            if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
+                raise SystemExit(f"nightly_partition: {tag} has no honest labels")
+            found = found or USER_NAMESPACE_LABEL in labels
+        return found
+
     rows = []
     for name in sorted({s.split(".")[0] for s in steps}):
         own = {s for s in steps if s.split(".")[0] == name}
+        closed = closure(own)
         rows.append({"name": name, "steps": ",".join(sorted(own)),
-                     "browser": str(browser(closure(own))).lower()})
+                     "browser": str(browser(closed)).lower(),
+                     "userns": str(userns(closed)).lower()})
     return rows
 
 

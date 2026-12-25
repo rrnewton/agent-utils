@@ -137,7 +137,11 @@ steps:
     desc: install only wrkslots in a clean environment and run a whole slot lifecycle
     cmd: scripts/with-private-tmp --host-temp python3 scripts/check_standalone.py --subset wrkslots
     jobs_flag: ""
-    labels: [validation-packages, validation-python-packages, component-wrkslots]
+    # needs-user-namespace: the scenario runs under pid_namespace_init.py in an unprivileged user
+    # namespace and refuses without one, so a hosted job that chooses this step allows those on
+    # its runner first (#3460). The label is the whole declaration; a contract test derives the set
+    # from the commands.
+    labels: [validation-packages, validation-python-packages, component-wrkslots, needs-user-namespace]
     timeout: 2400
     # A hang guard, not a speed budget (owner rule 346): about twice the hot-host p90. Passing
     # gates from 2026-11-26 to 11-28 spent p50 215, p90 261, max 288 CPU-s (46 runs), within 4%

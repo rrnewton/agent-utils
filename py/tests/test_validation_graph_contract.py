@@ -2609,11 +2609,24 @@ def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixt
         assert final == expect, row["name"]
         # Validate's own needs for that shard, not the partitioner's word.
         assert row["browser"] == str(shard["needs"]["browser"]).lower(), row["name"]
+        # The same for the runner's user-namespace setup (#3460): the shard's own plan decides
+        # whether any step it runs carries the label, not the partitioner's word.
+        wants = any(module.USER_NAMESPACE_LABEL in shard["graph"][tag]["labels"] for tag in final)
+        assert row["userns"] == str(wants).lower(), row["name"]
         finals.append(final)
     assert set().union(*finals) == whole
     # Chromium and its libraries are the expensive setup; most shards skip it.
     assert sum(s["browser"] == "true" for s in shards) < len(shards)
+    # The user-namespace setup is wanted by the shards that run a namespace step, and only those.
+    assert 0 < sum(s["userns"] == "true" for s in shards) < len(shards)
+    # The shards that hold the wrkslotsd library tests (`rust`, `repository`), the standalone
+    # check (`packages`) and the namespace shards (`python`, `python-lifecycle`) all ask.
+    by_name = {s["name"]: s["userns"] for s in shards}
+    for name in ("rust", "repository", "packages", "python", "python-lifecycle"):
+        assert by_name[name] == "true", (name, by_name)
     conditions = {s.get("name"): s.get("if") for s in _steps(contract)}
+    assert conditions["allow unprivileged user namespaces for the steps that need them"] == \
+        "matrix.shard.userns == 'true'"
     assert conditions["Chromium only for a shard that opens one"] == \
         "matrix.shard.browser == 'true'"
     assert conditions["keep the benchmark measurements"] == \
@@ -2628,6 +2641,10 @@ def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixt
         assert "vibe-talk.setup.contract-tools" in steps[consumer]["deps"], consumer
     malformed = json.loads(json.dumps(real))
     malformed["graph"]["rust.farmd.test"]["resources"]["browser"] = "1"
+    unlabelled = json.loads(json.dumps(real))
+    unlabelled["graph"]["rust.farmd.test"]["labels"] = "needs-user-namespace"
+    unreadable = json.loads(json.dumps(real))
+    del unreadable["graph"]["python.wrkslots.shard-0"]["labels"]
     for wrong in ({**real, "mode": "groups"},
                   {**real, "options": {**real["options"], "cross_all": False}},
                   {**real, "phases": {**real["phases"], "extra_phase": ["rust.x"]}},
@@ -2635,7 +2652,7 @@ def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixt
                   {**real, "phases": {"main": ["rust.x", "rust.x"], "gate_exclusive": []}},
                   {**real, "phases": {"main": [], "gate_exclusive": []}},
                   {**real, "options": {**real["options"], "include_disabled": True}},
-                  {**real, "graph": {}}, malformed):
+                  {**real, "graph": {}}, malformed, unlabelled, unreadable):
         with pytest.raises(SystemExit):
             module.partition(wrong)
     # Exact flags only, because gate.py sniffs this command.
@@ -3751,6 +3768,9 @@ def test_makefile_observers_are_an_inventory() -> None:
         "py/tests/test_pid_namespace_init.py", "rs/wrkslotsd/src/tests.rs",
         "py/wrkviz/render.py", "py/wrkviz/multi_team.py",
         "py/wrkviz/transcript_export.py",
+        # The namespace-creator inventory lists the root file as an allowed fallback and scans
+        # it (#3460); neither observes its targets.
+        "scripts/ci_plan.py", "py/tests/test_ci_plan.py",
         "scripts/validate.py"}
     # Every workflow run that mentions make, with its job and step gates.
     found = []

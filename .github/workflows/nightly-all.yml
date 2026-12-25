@@ -140,6 +140,17 @@ jobs:
           npm install --no-audit --no-fund
           npx playwright install --with-deps chromium
 
+      # Only a shard whose steps include one that needs the namespace shape of a runner that
+      # allows unprivileged user namespaces gets this: the standalone wrkslots check and the
+      # wrkslotsd library tests refuse without one, and the namespace shards fall back to the
+      # host shape until #2685 slice 2 removes that. nightly_partition.py reads the
+      # needs-user-namespace label into `userns`, per shard. The script changes one kernel
+      # setting and nothing else, and fails the job when it can't: see
+      # scripts/ci_runner_userns.py (#3460).
+      - name: allow unprivileged user namespaces for the steps that need them
+        if: matrix.shard.userns == 'true'
+        run: python3 scripts/ci_runner_userns.py
+
       # `--all` rather than the selector: selection is a convenience for the edit-run loop, and
       # this job exists precisely to run what selection would have skipped.
       #
@@ -157,11 +168,21 @@ jobs:
       # boxed validation.
       # Hosted runners also have fewer than eight CPUs, so the CPA planner's memory-cap check
       # (which needs a core budget of eight) is skipped as eight-cpu and is covered locally.
-      # Unprivileged user namespaces are likewise the runner image's to grant or refuse
-      # (kernel, sysctl and AppArmor policy), and no hosted run has proved them either way:
-      # if both engines refuse them, the live pid-namespace check is a listed pid-namespace
-      # skip here and stays required locally. A probe timeout is a no-result failure in the
-      # harness, so this allowance cannot hide a hang.
+      # Unprivileged user namespaces are the runner image's to grant or refuse (kernel, sysctl
+      # and AppArmor policy). One probe, on 2026-12-25, found image ubuntu26/20261214.36.1
+      # refusing them (kernel.apparmor_restrict_unprivileged_userns=1) and `sudo -n sysctl -w`
+      # of that key to 0 lifting the refusal, so a shard that needs them sets it first, above,
+      # on its disposable runner and fails when it can't, or when a namespace still can't be
+      # made. That is one image on one day, and no real shard had run on it when this was
+      # written. The maps in the log are the setup probe's, from the shards' own command in
+      # its own namespace; no shard prints them, and a shard that goes green before #2685
+      # slice 2 removes the host-shape fallback doesn't show by itself which shape it took,
+      # so that proof waits for the tree without the fallback. The standalone check and the
+      # wrkslotsd tests refuse without a namespace, so their green does show theirs. In a
+      # shard that relaxes the setting, tests that merely skip without a namespace
+      # (scripts/ci_plan.py lists them) now run instead. The pid-namespace skip stays listed
+      # for the shards that choose no such step; a probe timeout is a no-result failure in
+      # the harness, so the allowance cannot hide a hang.
       #
       # `make validate-all` plus --keep-going: one failed step no longer aborts every independent
       # one, so a red night names all of its failures rather than the first and "131 not

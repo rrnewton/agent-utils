@@ -496,7 +496,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: &wrkslots_test_hint
@@ -523,7 +523,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -545,7 +545,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -567,7 +567,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     # #2318: this shard peaked at 1.03 GiB in gate 1795735968490717874-2a1df79c on f775efd9
@@ -595,7 +595,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -617,7 +617,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -639,7 +639,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -661,7 +661,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     # #2318: this shard peaked at 0.83 GiB in gate 1795735968490717874-2a1df79c on f775efd9
@@ -688,7 +688,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -710,7 +710,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -732,7 +732,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -754,7 +754,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -776,7 +776,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -798,7 +798,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -820,7 +820,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint
@@ -842,7 +842,7 @@ steps:
       - step: wrkslots.build-rust
         artifact: wrkslotsd-adapter
     jobs_flag: ""
-    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
+    labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots, needs-user-namespace]
     timeout: 19200
     cpu_timeout: 2400
     hint: *wrkslots_test_hint

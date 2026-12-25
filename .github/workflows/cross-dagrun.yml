@@ -30,6 +30,7 @@ jobs:
       python: ${{ steps.select.outputs.python }}
       rust: ${{ steps.select.outputs.rust }}
       msrv_shards: ${{ steps.select.outputs.msrv_shards }}
+      userns: ${{ steps.select.outputs.userns }}
     steps:
       # Every job tests the pull request's head, not GitHub's merge commit.
       # That means a pull request passing alone can still break once main's
@@ -112,6 +113,11 @@ jobs:
       - name: install Python fixture dependencies
         run: python -m pip install -c validation/python-tools.txt pytest
       - uses: dtolnay/rust-toolchain@1.85.0
+      # Only the crate shard that holds a test refusing without a namespace (wrkslotsd) asks for
+      # this: ci_plan.py sets `userns` per shard from NAMESPACE_CRATES (#3460).
+      - name: allow unprivileged user namespaces for the crate shard that needs them
+        if: matrix.userns == 'true'
+        run: python3 scripts/ci_runner_userns.py
       - name: test ${{ matrix.name }} targets on the declared MSRV
         env:
           CRATES: ${{ matrix.crates }}
@@ -162,6 +168,16 @@ jobs:
         run: |
           npm install --no-package-lock --no-audit --no-fund
           npx playwright install --with-deps chromium
+      # A step that needs the namespace shape of a runner that allows unprivileged user
+      # namespaces carries the needs-user-namespace label: the standalone wrkslots check and
+      # the wrkslotsd library tests refuse without one, and the namespace shards fall back to
+      # the host shape until #2685 slice 2 removes that. ci_plan.py reads the label into
+      # `userns`, and only a job whose graph chooses one reaches this step. The script changes
+      # one kernel setting and nothing else, and fails the job when it can't: see
+      # scripts/ci_runner_userns.py (#3460).
+      - name: allow unprivileged user namespaces for the steps that need them
+        if: needs.plan.outputs.userns == 'true'
+        run: python3 scripts/ci_runner_userns.py
       - name: run the selected flattened validation graph
         env:
           # Hosted runners do not consistently delegate cgroup v2. Wall limits and the runner's
@@ -174,11 +190,23 @@ jobs:
           # local boxed validation.
           # Hosted runners also have fewer than eight CPUs, so the CPA planner's memory-cap check
           # (which needs a core budget of eight) is skipped as eight-cpu and is covered locally.
-          # Unprivileged user namespaces are likewise the runner image's to grant or refuse
-          # (kernel, sysctl and AppArmor policy), and no hosted run has proved them either way:
-          # if both engines refuse them, the live pid-namespace check is a listed pid-namespace
-          # skip here and stays required locally. A probe timeout is a no-result failure in the
-          # harness, so this allowance cannot hide a hang.
+          # Unprivileged user namespaces are the runner image's to grant or refuse (kernel, sysctl
+          # and AppArmor policy). One probe, on 2026-12-25, found image ubuntu26/20261214.36.1
+          # refusing them (kernel.apparmor_restrict_unprivileged_userns=1: the shards' own
+          # unshare failed on /proc/self/uid_map) and `sudo -n sysctl -w` of that key to 0
+          # lifting the refusal, so the step above sets it on this disposable runner, prints the
+          # value before and after, and fails the job when it can't, or when a namespace still
+          # can't be made. That is one image on one day, and no real shard had run on it when
+          # this was written. The maps in the log are the setup probe's, from the shards' own
+          # command in its own namespace; no shard prints them, and a shard that goes green
+          # before #2685 slice 2 removes the host-shape fallback doesn't show by itself which
+          # shape it took, so that proof waits for the tree without the fallback. The
+          # standalone check and the wrkslotsd tests refuse without a namespace, so their green
+          # does show theirs. In a job that relaxes the setting, tests that merely skip without
+          # a namespace (scripts/ci_plan.py lists them) now run instead. The pid-namespace
+          # skip stays listed for a graph that chooses no such step (the setup is skipped
+          # then); a probe timeout is a no-result failure in the harness, so the allowance
+          # cannot hide a hang.
           AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,pid-namespace
           VALIDATE_ARGS: ${{ needs.plan.outputs.validate_args }}
         # --keep-going: one failed step no longer aborts the independent ones, so a run names
