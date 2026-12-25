@@ -62,6 +62,12 @@ copying its manual.
 
 ## Shared practice skills
 
+- `big-picture` — answer what a topic means from evidence that already exists: fetch first, then
+  wiki and plans, issues, code, validation ledgers, live state and chat last for facts, keeping
+  landed code, a gated tree, live enabling and unverified claims apart. It composes with
+  `vibe-talk-history` and `vibe-talk-recap`, which answer what was said and what's unread, and it
+  writes nothing.
+
 - `shared-chats` — audit every post to a chat shared with people outside the team: topical,
   concise, self-contained, checked and safe, with the collaborator's questions answered first.
 
