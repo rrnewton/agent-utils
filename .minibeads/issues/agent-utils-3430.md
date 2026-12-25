@@ -177,9 +177,25 @@ place, the lenient decode at the capture site, and this producer
 carries the same change now; a later review that moves the shape
 again wants the same change here. It also catches what the base
 cache raises, while #3428 adapter-cache-cli makes the cache's own limits refuse by name and
-teaches its summary to report an unusable cap instead of raising;
-whoever lands second should check the combined tree still exits 1
-cleanly for a bad limit rather than trusting either slice alone.
+teaches its summary to report an unusable cap instead of raising.
+The combined tree settles that coupling in the cache's own terms
+rather than this issue's first guess: a bad limit doesn't exit 1
+through the producer, because the cache never fails a build, so on a
+miss the build runs while the cache judges all four limits before any
+prune or write, nothing is published or pruned, and the summary's
+event names the variable. Only a bad byte cap makes the summary say
+the cap is unusable, because that's the one limit the summary reads,
+and a hit or a restored bundle doesn't judge the limits at all; the
+cited case proves a bad free-space floor on the miss and then a bad
+byte cap in the summary, as two steps rather than one
+(`test_a_bad_limit_still_lets_the_build_run_and_prunes_nothing`).
+#3415 build-stamped-cli landed between this slice's review and its
+batch, and its stamp judge refuses a file nobody can execute. That
+slice made the two older adapter fakes in this file executable; the
+landing delta keeps both of those lines and gives this slice's own
+fake-binary helper the same mode, since a fake Cargo reporting an
+executable should produce one.
+
 The wrkviz producer still ignores its arguments, and its file is
 carried by 23 recent branches, so it stays a follow-up once it's
 free.
