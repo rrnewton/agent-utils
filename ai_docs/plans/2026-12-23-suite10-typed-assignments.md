@@ -649,47 +649,82 @@ three separate installations:
    it, reads included) and the new `assignments/` directory, and `list --json` means what it
    meant. Of the core commands, only `list` is compared at this layer; `show`, `create`, and
    `close` run again in the rollback step.
-3. **Core plus assignments plus disk.** This step is larger than adding a writable set, and
+3. **Core plus assignments plus a writable set, with no scratch root.** The script calls this
+   layer 1b. On the same root-less store, a second assignment declares a writable set and a
+   byte bound and nothing else, with no allocation and no build directory, and the walk runs
+   the whole door. `check-writable` must refuse an out-of-set path with exit 65, naming that
+   path and no other, and accept the in-set path. The typed finish must pass the writable-set
+   guard; the build-output guard may be absent or not-applicable, and the walk doesn't pin
+   which. After the close, a recycle runs under the plan's hash. The plan has no entries, and
+   its own `safe` verdict reads false, which the walk doesn't assert either way. The recycle
+   must leave the declared output and the out-of-set file with their contents intact, and the
+   record must name no recycled allocation. Nothing scratch-shaped may exist anywhere under
+   the temp root (no path component named `scratch` or `allocations`, no allocation marker
+   file), the assignment configuration must be unchanged, the layer-1 assignment must fold to
+   the same JSON as before, and the human issues must not have moved by a byte. This is the
+   walk that would find out if a writable set secretly depended on the root.
+4. **Core plus assignments plus disk.** This step is larger than adding a writable set, and
    the document shouldn't claim less than the script does. It first re-runs `assignment init`
    on the same store with a scratch root. The receipt must name exactly the root it added, the
    store's creation facts must not move, an identical re-init must write nothing, and a
    different root must refuse as `scratch-root-conflict` without touching the config. The
    scratch root belongs to allocations: with none configured, the prototype records an
-   allocation name but creates nothing and won't remove anything. A writable set alone needs
-   no root, since a dispatch declaring one is accepted on a store without one. Both facts come
-   from a probe against the debug `mb` on 2026-12-24, not from the eval, which never walks a
-   writable-set-only assignment; so "no store migration" is demonstrated for writable sets by
-   that probe, and for allocations the upgrade is one in-place config merge that rewrites no
-   record. The writable-set-only walk is an open item for the eval. A second assignment then
-   declares a writable set, a build directory with byte bounds, and an allocation.
+   allocation name but creates nothing and won't remove anything. That fact still comes from a
+   probe, not from the eval. On 2026-12-24, against the debug `mb` at `633cd32`, a store
+   initialized without a scratch root accepted `assignment create --allocation
+   lonely-scratch`, `assignment recycle-plan` kept that allocation with the reason that no
+   scratch root is configured, and nothing scratch-shaped appeared on disk. The writable-set
+   half of the upgrade is walked, though. The previous step ran a writable set on the
+   root-less store, and this step folds that assignment again once the root has arrived and
+   requires the same JSON, so "no store migration" is demonstrated for writable sets by the
+   eval. For allocations, the upgrade is one in-place config merge that rewrites no record.
+   The walk doesn't cover an allocation declared before the root exists, and that is the open
+   item that remains. A third assignment then declares a writable set, a build directory with
+   byte bounds, and an allocation.
    `check-writable` must refuse an out-of-set path with exit 65 naming it, and accept the
    in-set path. The assignment then records a harvest, finishes with the writable-set and
    build-output guards passed, and closes. The recycle plan must be safe with exactly one
    entry, and recycling under that plan's hash must remove the allocation and the build tree.
    The record must name the recycled allocation, the journal must still hold the refused
-   check, the layer-1 assignment must fold to the same JSON as before, and the human issues
-   must not have moved by a byte. The refusal in this walk happens at `check-writable`. The
+   check, the layer-1 and layer-1b assignments must each fold to the same JSON as before, and
+   the human issues must not have moved by a byte. The refusal in this walk happens at `check-writable`. The
    eval never attempts a finish with a missing or failed check, so the door's own refusal
    (exit 75) is covered by the Rust tests, for example
    `empty_writable_check_is_recorded_failed_and_the_finish_stays_shut`, and not by this eval.
-4. **Rollback, exercised.** Copy the store, delete `assignments/` in the copy, and run `list`
+5. **Rollback, exercised.** Copy the store, delete `assignments/` in the copy, and run `list`
    (equal to the earlier list), `show`, `create`, and `close` there. The copy's original
    issue and config files must still match the layer-0 snapshot byte for byte, and
    `assignments/` must not come back. That is lighter than "the core eval still passes": it
    doesn't repeat step 1's file allowlist, and the store is the eval's own synthetic one, not
    a copy of a real store. The drills script's rollback is lighter still, a `list` on a copy
    of its own synthetic store. This proves our experimental rollback works. It isn't a
-   downgrade promise, and the eval's wording says so.
+   downgrade promise, and the eval's wording says so. A rollback on a copy of the real store
+   is a separate drill and no part of this eval: on 2026-12-24 the assignment
+   `suite10-realrollback` deleted `assignments/` from a copy of this repository's own store,
+   and the exit packet records what it checked. Its human hash is the sha256 of the sorted
+   per-file sha256sums of the 2,985 files under `issues/` and `comments/`, from `find
+   .minibeads/issues .minibeads/comments -type f | sort | xargs sha256sum | sha256sum`, run
+   from the directory that holds `.minibeads`. It reads
+   `6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500` on the real store,
+   as recomputed in this worktree on 2026-12-24. Whether that drill satisfies the exit
+   review's rollback row below is the review's call, not this document's.
 
-Each layer prints one PASS line. A failure names the layer and the step and keeps the temp
-root, and exit 0 means all four held. The validation graph runs the walk as
+Each layer prints one PASS line, five in all. A failure names the layer and the step and
+keeps the temp root, and exit 0 means all five held. The validation graph runs the walk as
 `repository.minibeads.layer-eval` against the pinned `mb`, and
 `py/tests/test_suite10_layer_eval.py` tests the helpers where the eval could lie: an
 inherited token, a filesystem check that waves hidden state through, a failure that doesn't
-name its step. Receipt for this audit: `python3 -I scripts/suite10_layer_eval.py --mb
-ext/minibeads/target/debug/mb` at `0815b23d5e`, with a debug binary newer than every file
-under `ext/minibeads/src`, exited 0 with four PASS lines and the closing "not covered" line,
-on 2026-12-24.
+name its step, a missing guard mistaken for a malformed finish record, a scratch-shaped path
+on a root-less store, and a survival check that crashes on a deletion instead of failing.
+Given a built `mb` in `SUITE10_LAYER_EVAL_MB`, the same file also runs the live walk and four
+faulty wrappers around it (a scratch directory appears, a recycle eats the declared output, a
+writable check accepts everything, a new scratch root migrates the layer-1b record), and each
+must make the walk fail naming its layer and step. Without that variable those tests skip,
+and a skip is no evidence. Receipt for this audit: `python3 -I scripts/suite10_layer_eval.py
+--mb ext/minibeads/target/debug/mb` at `f37643efa9` plus the uncommitted layer-1b edits to
+the script and its test, with `ext/minibeads` at `633cd32` (the closed-pipe fix) and a debug
+binary newer than every file under `ext/minibeads/src` and `ext/minibeads/tests`, exited 0
+with five PASS lines and the closing "not covered" line, on 2026-12-24.
 
 The session manager's core eval is a different product's eval, and the layer eval doesn't
 stand in for it. It is `scripts/agentctl_core_eval.py`, run in the validation graph as

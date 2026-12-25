@@ -1,0 +1,46 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-8bd02bc9f51bd4f886e10479b53b3d95def4efd155a73b8c35b4f10fbc996c56",
+  "op_id": "op-staledoc-create",
+  "op_fingerprint": "127e5afce663d07ea08ae6121542338cabaf74df6a4ffe4ceb7dd8485f907638",
+  "assignment_id": "suite10-staledoc",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 352,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-25T00:00:26.637557813Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Update design doc for layer 1b and pipe",
+        "parent": "suite10-round4",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "doc-update"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "ai_docs/plans/2026-12-23-suite10-typed-assignments.md"
+          ]
+        },
+        "allocations": [],
+        "dependencies": []
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "421350ceafb7f11084395c23f93a27731faf96abec9c32a009981ea60977e3f1"
+}

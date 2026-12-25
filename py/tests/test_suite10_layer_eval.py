@@ -161,6 +161,58 @@ def test_guard_status_reads_the_finish_record() -> None:
         ev.guard_status(assignment, "pushed_head", "l", "s")
 
 
+def test_optional_guard_status_tells_absent_from_malformed() -> None:
+    # A dispatch that never declared a build tree may carry no build-output
+    # guard at all, and that is an answer. A broken finish record isn't.
+    assignment: dict[str, object] = {"finish": {"guards": [
+        {"name": "writable_set", "status": "passed"},
+        {"name": "build_output", "status": "not-applicable"},
+    ]}}
+    assert ev.optional_guard_status(assignment, "writable_set", "l", "s") \
+        == "passed"
+    assert ev.optional_guard_status(assignment, "build_output", "l", "s") \
+        == "not-applicable"
+    assert ev.optional_guard_status(assignment, "pushed_head", "l", "s") \
+        is None
+    with pytest.raises(ev.EvalFailure, match="missing 'finish'"):
+        ev.optional_guard_status({}, "writable_set", "l", "s")
+    with pytest.raises(ev.EvalFailure, match="guards isn't a list"):
+        ev.optional_guard_status({"finish": {"guards": {}}}, "x", "l", "s")
+
+
+@pytest.mark.parametrize("path", [
+    "allocations/eval-scratch-1/scratch.txt",
+    "allocations",
+    "work/.minibeads/assignments/scratch/walk-1/note.md",
+    "xdg-data/scratch",
+    "work/anywhere/at/all/.mb-assignment-allocation.json",
+])
+def test_scratch_artifacts_flags_allocation_shaped_state(path: str) -> None:
+    assert ev.scratch_artifacts(["work/.minibeads/issues/eval-1.md", path]) \
+        == [path]
+
+
+def test_scratch_artifacts_leaves_ordinary_paths_alone() -> None:
+    # Component equality, not substring: a file that merely mentions the
+    # word doesn't count, and neither do the walk's own outputs.
+    assert ev.scratch_artifacts([
+        "work/.minibeads/assignments/config.json",
+        "work/walk-out/result.txt",
+        "work/walk-stray.txt",
+        "work/notes-on-scratchpads.txt",
+        "tmp/preallocations/x",
+    ]) == []
+    assert ev.scratch_artifacts([]) == []
+
+
+def test_read_text_or_none_reads_a_deletion_as_none(tmp_path: Path) -> None:
+    kept = tmp_path / "kept.txt"
+    kept.write_text("ü\n", encoding="utf-8")
+    assert ev.read_text_or_none(kept) == "ü\n"
+    kept.unlink()
+    assert ev.read_text_or_none(kept) is None
+
+
 def test_scratch_upgrade_requires_a_real_merge(tmp_path: Path) -> None:
     root = tmp_path / "allocations"
     before: dict[str, object] = {
@@ -241,6 +293,10 @@ def test_live_layer_eval_against_a_real_mb(tmp_path: Path) -> None:
     for needle in ("layer 0 (core alone): PASS",
                    "layer 1 (core + assignments): PASS — init with no "
                    "scratch root",
+                   "layer 1b (core + assignments + writable set, no "
+                   "scratch root): PASS — a writable set and a byte "
+                   "bound, with no allocation and no build tree",
+                   "nothing scratch-shaped exists",
                    "layer 2 (core + assignments + disk): PASS — re-init "
                    "added scratch root",
                    "an identical re-init wrote nothing",
@@ -252,6 +308,77 @@ def test_live_layer_eval_against_a_real_mb(tmp_path: Path) -> None:
         assert needle in proc.stdout, needle
     assert not (tmp_path / "eval-root" / "allocations"
                 / "eval-scratch-1").exists()
+    # The writable-set-only walk has to run on the root-less store, so it
+    # reports before the layer that adds the root.
+    assert proc.stdout.index("layer 1b (") < proc.stdout.index("layer 2 (")
+
+
+# Each fault wraps the real binary and breaks one thing the layer-1b walk (or
+# the layer-2 re-fold of its record) claims to check. The expectation is the
+# layer and step that must name it, so a check that quietly stopped biting
+# shows up here instead of as a green eval.
+FAULTY_MB = '''\
+import json, os, subprocess, sys
+args = sys.argv[1:]
+beads = args[args.index("--mb-beads-dir") + 1] if "--mb-beads-dir" in args else ""
+flag = os.path.join(os.path.dirname(beads), "root-arrived.flag")
+proc = subprocess.run([REAL] + args, capture_output=True, text=True)
+out, ok = proc.stdout, proc.returncode == 0
+writable = "eval-writable" in args
+if FAULT == "scratch-appears" and ok and "create" in args and writable:
+    os.makedirs(os.path.join(beads, "assignments", "scratch"), exist_ok=True)
+elif FAULT == "recycle-eats-output" and ok and "recycle" in args and writable:
+    os.remove(os.path.join(os.getcwd(), "walk-out", "result.txt"))
+elif FAULT == "check-accepts-all" and "check-writable" in args and writable:
+    out, proc.stderr, proc.returncode = "eval-writable: fine\\n", "", 0
+elif FAULT == "root-migrates-record":
+    if ok and "--scratch-root" in args:
+        open(flag, "w").close()
+    if "show" in args and "--json" in args and writable \\
+            and os.path.exists(flag):
+        doc = json.loads(out)
+        doc["migrated_by_scratch_root"] = True
+        out = json.dumps(doc, indent=2)
+sys.stdout.write(out)
+sys.stderr.write(proc.stderr)
+sys.exit(proc.returncode)
+'''
+
+
+def _faulty_mb(tmp_path: Path, real: Path, fault: str) -> Path:
+    path = tmp_path / f"mb-{fault}"
+    path.write_text(
+        f"#!{sys.executable}\nREAL = {str(real)!r}\nFAULT = {fault!r}\n"
+        + FAULTY_MB, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize(("fault", "failure"), [
+    ("scratch-appears", "layer 1b (core + assignments + writable set, no "
+                        "scratch root) step no-scratch-anywhere"),
+    ("recycle-eats-output", "layer 1b (core + assignments + writable set, "
+                            "no scratch root) step recycle"),
+    ("check-accepts-all", "layer 1b (core + assignments + writable set, no "
+                          "scratch root) step check-writable-refusal"),
+    ("root-migrates-record", "layer 2 (core + assignments + disk) step "
+                             "earlier-writable-fold"),
+])
+def test_the_writable_only_walk_fails_by_name(
+        tmp_path: Path, fault: str, failure: str) -> None:
+    mb = os.environ.get("SUITE10_LAYER_EVAL_MB")
+    if not mb:
+        pytest.skip("SUITE10_LAYER_EVAL_MB doesn't name a built mb; "
+                    "the faulty-binary eval didn't run")
+    wrapper = _faulty_mb(tmp_path, Path(mb).resolve(), fault)
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--mb", str(wrapper), "--root",
+         str(tmp_path / "eval-root")],
+        capture_output=True, text=True, check=False, timeout=600)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert f"FAIL {failure}:" in proc.stderr, proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert "eval root kept for inspection" in proc.stderr
 
 
 def test_the_graph_builds_the_pinned_mb_and_runs_this_walk() -> None:

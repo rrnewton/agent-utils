@@ -14,17 +14,28 @@ meant before:
   disk fields through claim, the typed finish door, and close. The human
   issue files must stay byte-identical, and core ``list --json`` must mean
   exactly what it meant.
+- Layer 1b, a writable set and nothing else: on that same store, still with
+  no scratch root, one dispatch declares a writable set and a byte bound but
+  no allocation and no build directory. A writable set alone needs no
+  scratch root, so the walk runs the whole door on a root-less store:
+  ``check-writable`` refuses an out-of-set path and accepts the in-set one,
+  the typed finish passes the writable-set guard, and the close and a
+  recycle follow. The recycle has nothing to remove, so the declared
+  outputs and the out-of-set file must come through untouched. Nothing
+  scratch-shaped may appear anywhere under the temp root, the layer-1 record
+  must fold as it did, and the human issues must not move by a byte.
 - Layer 2, disk: a second ``assignment init`` adds the scratch root the
   store lacked, because a team that adopted assignments first shouldn't
   have to rebuild anything to gain disk declarations later. The receipt
   names what it added, the original creation facts stay put, an identical
   re-init writes nothing, and a different scratch root refuses by name
-  without touching the config. A second assignment then carries a writable
+  without touching the config. A third assignment then carries a writable
   set and a scratch allocation. ``check-writable`` must refuse an
   out-of-set path (that refusal is expected, not faked), accept the in-set
   path, and the assignment then finishes, closes, and recycles. The
-  allocation must be gone, while the layer-1 record still folds to the same
-  JSON and the human issues still haven't moved by a byte.
+  allocation must be gone, while the layer-1 and layer-1b records still
+  fold to the same JSON, which is what "no store migration" means for a
+  writable set, and the human issues still haven't moved by a byte.
 - Rollback, exercised: the store is copied, ``assignments/`` is deleted in
   the copy, and core reads and writes pass there. That's prototype rollback
   for its authors. It isn't a supported downgrade path, and nothing here
@@ -150,6 +161,19 @@ def snapshot_files(root: Path) -> dict[str, bytes]:
     return files
 
 
+def read_text_or_none(path: Path) -> str | None:
+    """A file's text, or None once it's gone.
+
+    A check that a file survived has to treat a deletion as a failed check.
+    Letting the read raise would turn the very failure it looks for into a
+    crash with no layer or step in it.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
 def is_core_store_path(relative_to_store: str) -> bool:
     return (relative_to_store in CORE_STORE_FILES
             or relative_to_store.startswith(CORE_STORE_DIRS))
@@ -230,8 +254,13 @@ def field(mapping: Mapping[str, object], key: str, layer: str, step: str) -> obj
     return mapping[key]
 
 
-def guard_status(assignment: Mapping[str, object], name: str,
-                 layer: str, step: str) -> str:
+def optional_guard_status(assignment: Mapping[str, object], name: str,
+                          layer: str, step: str) -> str | None:
+    """A finish guard's status, or None when the record carries no such guard.
+
+    A guard the dispatch never declared may be absent or not-applicable, and
+    the eval shouldn't pin which. A malformed finish record still fails.
+    """
     finish = as_mapping(field(assignment, "finish", layer, step),
                         layer, step, "finish")
     guards = field(finish, "guards", layer, step)
@@ -243,7 +272,38 @@ def guard_status(assignment: Mapping[str, object], name: str,
             status = guard.get("status")
             if isinstance(status, str):
                 return status
-    raise EvalFailure(layer, step, f"no {name!r} guard in the finish record")
+    return None
+
+
+def guard_status(assignment: Mapping[str, object], name: str,
+                 layer: str, step: str) -> str:
+    status = optional_guard_status(assignment, name, layer, step)
+    if status is None:
+        raise EvalFailure(layer, step,
+                          f"no {name!r} guard in the finish record")
+    return status
+
+
+# What a prototype allocation leaves behind: the directory it makes under a
+# scratch root, and the marker that recycling later checks.
+SCRATCH_DIR_NAMES = frozenset({"scratch", "allocations"})
+ALLOCATION_MARKER = ".mb-assignment-allocation.json"
+
+
+def scratch_artifacts(relative_paths: Sequence[str]) -> list[str]:
+    """Paths that look like allocation state, from POSIX paths under the root.
+
+    The root-less layers prove a negative, so the check has to be about
+    shape and not about the one directory name the eval happens to configure
+    later: any path component named like a scratch root, or any allocation
+    marker, is something a store with no scratch root shouldn't have made.
+    """
+    found: list[str] = []
+    for name in sorted(relative_paths):
+        parts = name.split("/")
+        if parts[-1] == ALLOCATION_MARKER or SCRATCH_DIR_NAMES & set(parts):
+            found.append(name)
+    return found
 
 
 def scratch_upgrade_problems(before: Mapping[str, object],
@@ -483,8 +543,142 @@ class LayerEval:
               "byte-identical.")
         return self.fold(layer, "fold", "eval-plain")
 
+    def layer1b_writable_only(self, state: Mapping[str, bytes],
+                              issues: object, plain_fold: object) -> object:
+        layer = "layer 1b (core + assignments + writable set, no scratch root)"
+        # The same declaration layer 2 makes, minus every field that needs a
+        # scratch root or a build tree, on the store that still lacks the
+        # root. If a writable set secretly depended on the root, this is the
+        # walk that would find out.
+        config = self.assignment_config(layer, "precondition")
+        require("scratch_root" not in config, layer, "precondition",
+                f"layer 1b needs a store with no scratch root: {config!r}")
+        out = self.work / "walk-out"
+        out.mkdir()
+        (out / "result.txt").write_text("result\n", encoding="utf-8")
+        stray = self.work / "walk-stray.txt"
+        stray.write_text("nope\n", encoding="utf-8")
+        lane = "eval-worker-writable"
+        self.assignment(layer, "dispatch", "assignment", "create",
+                        "eval-writable", "--op", "op-writable-create",
+                        "--task-ref", "eval-1", "--role", "worker",
+                        "--summary", "writable-set-only assignment",
+                        "--deliverable", "writable-out",
+                        "--writable", "walk-out/", "--byte-bound", "1048576")
+        dispatched = self.show_assignment(layer, "show-dispatched",
+                                          "eval-writable")
+        facts = as_mapping(field(dispatched, "facts", layer, "show-dispatched"),
+                           layer, "show-dispatched", "facts")
+        writable = as_mapping(field(facts, "writable_set", layer,
+                                    "show-dispatched"),
+                              layer, "show-dispatched", "writable_set")
+        require(writable.get("prefixes") == ["walk-out/"]
+                and writable.get("byte_bound") == 1048576
+                and facts.get("allocations") == []
+                and "build_output" not in facts,
+                layer, "show-dispatched",
+                f"the dispatch didn't record a writable set and nothing "
+                f"else: {facts!r}")
+        claim = self.assignment(layer, "claim", "assignment", "claim",
+                                "eval-writable", "--op", "op-writable-claim",
+                                lane=lane)
+        require("generation=1" in claim.stdout, layer, "claim",
+                f"claim didn't land at generation 1: {claim.stdout!r}")
+        refused = self.assignment(
+            layer, "check-writable-refusal", "assignment", "check-writable",
+            "eval-writable", "--op", "op-writable-check-refused",
+            "--claim-generation", "1", "--root", str(self.work),
+            "walk-out/result.txt", "walk-stray.txt", lane=lane, expect=65)
+        refusal = (refused.stdout + refused.stderr).strip()
+        require("walk-stray.txt" in refusal and "outside" in refusal
+                and "result.txt" not in refusal,
+                layer, "check-writable-refusal",
+                "the refusal should name the out-of-set path and only that "
+                f"path: {refusal!r}")
+        self.assignment(layer, "check-writable", "assignment",
+                        "check-writable", "eval-writable",
+                        "--op", "op-writable-check-good",
+                        "--claim-generation", "1", "--root", str(self.work),
+                        "walk-out/result.txt", lane=lane)
+        self.assignment(layer, "harvest", "assignment", "evidence",
+                        "eval-writable", "--op", "op-writable-harvest",
+                        "--claim-generation", "1", "--kind", "harvest",
+                        "--ref", "walk-out/result.txt",
+                        "--text", "declared output collected", lane=lane)
+        done = self.finish_and_close(layer, "eval-writable", lane,
+                                     "writable-out")
+        shown = self.show_assignment(layer, "show", "eval-writable")
+        require(field(shown, "state", layer, "show") == "closed",
+                layer, "show",
+                f"eval-writable isn't closed: {shown.get('state')!r}")
+        require(guard_status(shown, "writable_set", layer, "show") == "passed",
+                layer, "show", "the writable-set finish guard didn't pass")
+        build_guard = optional_guard_status(shown, "build_output", layer,
+                                            "show")
+        require(build_guard in (None, "not-applicable"), layer, "show",
+                f"a dispatch with no build tree got a build-output guard "
+                f"that says {build_guard!r}")
+        plan_proc = self.assignment(layer, "recycle-plan", "--json",
+                                    "assignment", "recycle-plan",
+                                    "eval-writable")
+        plan = as_mapping(parse_json(plan_proc.stdout, layer, "recycle-plan"),
+                          layer, "recycle-plan", "recycle plan")
+        # Not asserted: the plan's own "safe" verdict. An empty plan reads
+        # false because nothing to remove isn't a green light to remove it,
+        # and the eval only needs the plan to be empty and to stay that way.
+        require(field(plan, "entries", layer, "recycle-plan") == []
+                and plan.get("build_output", []) == [],
+                layer, "recycle-plan",
+                f"a writable-set-only plan should have nothing to remove: "
+                f"{plan!r}")
+        plan_hash = field(plan, "plan_hash", layer, "recycle-plan")
+        require(isinstance(plan_hash, str) and bool(plan_hash), layer,
+                "recycle-plan", f"the plan carries no hash: {plan!r}")
+        self.assignment(layer, "recycle", "assignment", "recycle",
+                        "eval-writable", "--op", "op-writable-recycle",
+                        "--plan-hash", plan_hash if isinstance(plan_hash, str) else "")
+        survivors = {"walk-out/result.txt": read_text_or_none(out / "result.txt"),
+                     "walk-stray.txt": read_text_or_none(stray)}
+        require(survivors == {"walk-out/result.txt": "result\n",
+                              "walk-stray.txt": "nope\n"},
+                layer, "recycle",
+                "recycling a writable-set-only assignment touched the "
+                f"declared output or the file outside the set: {survivors!r}")
+        recycled = self.show_assignment(layer, "show-recycled",
+                                        "eval-writable")
+        require(field(recycled, "recycled_allocations", layer,
+                      "show-recycled") == [], layer, "show-recycled",
+                "the record names a recycled allocation that never existed")
+        journal = json.dumps(self.fold(layer, "journal", "eval-writable"))
+        require("walk-stray.txt" in journal, layer, "journal",
+                "the refused writable check isn't in the journal")
+        stray_state = scratch_artifacts(
+            [path.relative_to(self.root).as_posix()
+             for path in self.root.rglob("*")])
+        require(not stray_state, layer, "no-scratch-anywhere",
+                f"scratch state exists on a store with no scratch root: "
+                f"{stray_state}")
+        require(self.assignment_config(layer, "config-unchanged") == config,
+                layer, "config-unchanged",
+                "a writable-set-only walk rewrote the assignment config")
+        require(self.fold(layer, "earlier-fold", "eval-plain") == plain_fold,
+                layer, "earlier-fold",
+                "the layer-1 record folds differently after a writable set")
+        self.require_core_unchanged(layer, "core-unchanged", state, issues)
+        print(f"{layer}: PASS — a writable set and a byte bound, with no "
+              "allocation and no build tree, went through dispatch and "
+              f"claim on a store with no scratch root; the writable set "
+              f"refused walk-stray.txt (exit 65: {refusal}), accepted "
+              f"walk-out/result.txt, finished ({done}) with the "
+              "writable-set guard passed, and closed; a recycle with "
+              f"plan safe={plan.get('safe')!r} and no entries left the "
+              "declared output and the out-of-set file as they were; "
+              "nothing scratch-shaped exists, the config is unchanged, and "
+              "the layer-1 fold and human issues are unchanged.")
+        return self.fold(layer, "fold", "eval-writable")
+
     def layer2_disk(self, state: Mapping[str, bytes], issues: object,
-                    plain_fold: object) -> None:
+                    plain_fold: object, writable_fold: object) -> None:
         layer = "layer 2 (core + assignments + disk)"
         # The owner377 upgrade on the same store: disk config arrives after
         # assignments are already in use, so nothing gets rebuilt.
@@ -604,6 +798,10 @@ class LayerEval:
         require(self.fold(layer, "earlier-fold", "eval-plain") == plain_fold,
                 layer, "earlier-fold",
                 "the layer-1 record folds differently after disk arrived")
+        require(self.fold(layer, "earlier-writable-fold", "eval-writable")
+                == writable_fold, layer, "earlier-writable-fold",
+                "the writable-set-only record folds differently after the "
+                "scratch root arrived, so adding the root migrated it")
         self.require_core_unchanged(layer, "core-unchanged", state, issues)
         print(f"{layer}: PASS — re-init added scratch root "
               f"{self.scratch_root} to the same store, an identical "
@@ -611,8 +809,8 @@ class LayerEval:
               "scratch-root-conflict; then the writable set refused "
               f"elsewhere.txt (exit 65: {refusal}), accepted "
               f"out/result.txt, finished ({done}), closed, and recycled "
-              "eval-scratch-1 under its plan hash; the layer-1 fold and "
-              "human issues are unchanged.")
+              "eval-scratch-1 under its plan hash; the layer-1 and layer-1b "
+              "folds and the human issues are unchanged.")
 
     def rollback(self, state: Mapping[str, bytes], issues: object) -> None:
         layer = "rollback (copy without assignments/)"
@@ -644,7 +842,8 @@ class LayerEval:
         prepare_root(self.root)
         state, issues = self.layer0_core()
         plain_fold = self.layer1_assignments(state, issues)
-        self.layer2_disk(state, issues, plain_fold)
+        writable_fold = self.layer1b_writable_only(state, issues, plain_fold)
+        self.layer2_disk(state, issues, plain_fold, writable_fold)
         self.rollback(state, issues)
         print("not covered here: agentctl, which scripts/agentctl_core_eval.py "
               "maps on its own.")

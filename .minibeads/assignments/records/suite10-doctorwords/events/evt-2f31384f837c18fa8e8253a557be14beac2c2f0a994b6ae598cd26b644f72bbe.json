@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-2f31384f837c18fa8e8253a557be14beac2c2f0a994b6ae598cd26b644f72bbe",
+  "op_id": "op-docw-harvest",
+  "op_fingerprint": "ae156b282af56a4e2bffb491e5aa9de1544968fd183d5abf0a664914bb5dea34",
+  "assignment_id": "suite10-doctorwords",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 334,
+  "causal_predecessors": [
+    "evt-4522f65db849c372118549e7a5ea77b9f07a0914fc22b97a286d5745dffd5d92"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-docw-worker",
+    "agent_generation_digest": "sha256:docw-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:50:30.840928248Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-9c34db298ebc",
+        "kind": "harvest",
+        "reference": "docw-scratch/handoff-docw.md",
+        "text": "Handoff for commit 6db5b52 in ext/minibeads; superproject pointer not bumped."
+      }
+    }
+  },
+  "hash": "0d25b7822c4af4df30eaaca5860573c0234ba193c3e5a82a84ce54b0d9d3a60c"
+}
