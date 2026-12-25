@@ -6,12 +6,13 @@ as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
 0.51.1 through 0.51.11 and 0.51.13 are breaking patches, which doesn't contradict that
-rule. 0.51.0 through 0.51.15 are one unlanded stack over 0.50.9, so nobody
-received an intermediate version, and the minor 0.51.0 earned already
-carries every break in the stack against the last landed version. Each
-review commit still takes its own patch and entry, because there's no
-batch exception, and each entry names any breaks as breaking against the
-commit below it. Once 0.51 lands, a breaking change needs a new minor
+rule. 0.51.0 through 0.51.15 landed as one stack over 0.50.9, so nobody
+received an intermediate version, and the minor 0.51.0 earned carries
+every break in that stack against 0.50.9. Each review commit still took
+its own patch and entry, because there's no batch exception, and each
+entry names any breaks as breaking against the commit below it. That
+stack has landed, and 0.51.16 stands outside it as an ordinary patch, so
+the stack covers nothing later: a breaking change now needs a new minor
 again.
 
 ## [Unreleased]
