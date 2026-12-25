@@ -1,0 +1,35 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-b57e301fc782a6bb7dc0741dbacf7d356da88ea4c945b430e9f9de8350db9f53",
+  "op_id": "op-staledoc-check",
+  "op_fingerprint": "edecd78bdcf6cf54945196ab5c7364e058c0d49c2a5ff755997975a817aaef48",
+  "assignment_id": "suite10-staledoc",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 354,
+  "causal_predecessors": [
+    "evt-2e57a01cf39ac17557c331a886f3650f7ee12f975a6080735b5969cca42c081c"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-staledoc-worker",
+    "agent_generation_digest": "sha256:staledoc-worker-20261224"
+  },
+  "recorded_at": "2026-12-25T00:06:06.456464526Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "ai_docs/plans/2026-12-23-suite10-typed-assignments.md"
+      ],
+      "violations": [],
+      "byte_total": 61190,
+      "passed": true,
+      "source_violations": [],
+      "build_violations": [],
+      "judged_set": "aa4eddbd7a17a49d6c34dd16684055c5a6a6d2396574394013a29f07757e58c7"
+    }
+  },
+  "hash": "884cf8cafbae12347b419b6ea6cc046c88aee75f8d275f9b3e8b0d7f15d017d3"
+}

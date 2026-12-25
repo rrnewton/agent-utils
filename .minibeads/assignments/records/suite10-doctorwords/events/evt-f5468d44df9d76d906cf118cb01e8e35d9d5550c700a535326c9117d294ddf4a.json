@@ -1,0 +1,80 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-f5468d44df9d76d906cf118cb01e8e35d9d5550c700a535326c9117d294ddf4a",
+  "op_id": "op-docw-finish",
+  "op_fingerprint": "4607e11bc81d42ac71e740615ff62f8ec31e86b600367562127e8980e640a292",
+  "assignment_id": "suite10-doctorwords",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 335,
+  "causal_predecessors": [
+    "evt-2f31384f837c18fa8e8253a557be14beac2c2f0a994b6ae598cd26b644f72bbe"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-docw-worker",
+    "agent_generation_digest": "sha256:docw-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:50:37.160861787Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "wording"
+        ],
+        "handoff_ref": ".minibeads/assignments/scratch/docw-scratch/handoff-docw.md",
+        "validation_refs": [
+          "cargo test --offline --locked --lib --bins --test assignment_cli (271 library, 454 binary, 23 CLI); clippy -D warnings; fmt",
+          ".minibeads/assignments/scratch/docw-scratch/handoff-docw.md"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "Audit items 1-4 fixed in commit 6db5b52 (ext/minibeads): doctor says 'in the outbox', conflicts keeps the caller in attempted_by and derives holder from the claim, --claim-generation help is per verb, state help says what released is. Light tests only; conflicts --json changes meaning for holder and adds attempted_by. Items 5-14 not done."
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "6 paths inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: cargo test --offline --locked --lib --bins --test assignment_cli (271 library, 454 binary, 23 CLI); clippy -D warnings; fmt, .minibeads/assignments/scratch/docw-scratch/handoff-docw.md"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: cargo test --offline --locked --lib --bins --test assignment_cli (271 library, 454 binary, 23 CLI); clippy -D warnings; fmt, .minibeads/assignments/scratch/docw-scratch/handoff-docw.md"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: cargo test --offline --locked --lib --bins --test assignment_cli (271 library, 454 binary, 23 CLI); clippy -D warnings; fmt, .minibeads/assignments/scratch/docw-scratch/handoff-docw.md"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "721b313e1e9480c4708cf562ec7a9906792d4cb4d5b09f767955e1e50648bed6"
+}

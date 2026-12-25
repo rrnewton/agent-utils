@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-8de615abcdaa44e977e9d64f24732cc37098aad5ef55b993f6e8a6e395ff0c49",
+  "op_id": "op-realr-evidence",
+  "op_fingerprint": "2b0b0c86a278ce3d75b141d8fd61cbdec2996065db9ba7ad44caa1674b1e66b5",
+  "assignment_id": "suite10-realrollback",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 329,
+  "causal_predecessors": [
+    "evt-1c7417b5675ada79c9323d4399f97fd4ebf4c4be0fd04b78ecf924ac059e9045"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-realr-worker",
+    "agent_generation_digest": "sha256:realr-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:44:20.364212731Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-cf576c94cc4e",
+        "kind": "rollback-receipt",
+        "reference": ".minibeads/assignments/scratch/realr-scratch/handoff-realr.md",
+        "text": "Copy of the real .minibeads without scratch (19M, 2,878 issues, 2,985 human files) deleted its assignments/: human hash 6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500 held on the real store before and after and on the copy before and after the delete; mb list byte-identical (2,878 of 2,878), mb show agent-utils-1 identical, mb assignment list refused and wrote nothing; mb create made agent-utils-3403 and mb close closed it, the only new file, original 2,985 paths still 6ee6d228. Pinned mb 0.32.0 d2f30a1 (f06e5d15) is the build of record; a mid-task rebuild from a tree with another lane's uncommitted edits (4d1e6134) also passed. First copy attempt mis-anchored an rsync exclude and recursed into its own allocation; stopped, partial copy deleted, rerun clean."
+      }
+    }
+  },
+  "hash": "4e41a2fcef0174d6973343c4876d31b68afce3f185effb3194d8654ff9220c25"
+}

@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-907b1d001a3bcceedac00edf97c69415d4c2673ecbf3bb710b96c3082208fe87",
+  "op_id": "op-walk-evidence",
+  "op_fingerprint": "3151ede981cbda6aaf06f75929e55d813086e81ebb91407d00f5c40b67e29daa",
+  "assignment_id": "suite10-walk",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 343,
+  "causal_predecessors": [
+    "evt-33430910b5cf241ac8d7f4c4e11dfdc01c12a00589a798f75c448432e698d149"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-walk-worker",
+    "agent_generation_digest": "sha256:walk-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:58:26.384666239Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-2b8ad3cd37d7",
+        "kind": "audit",
+        "reference": ".minibeads/assignments/scratch/walk-scratch/handoff-walk.md",
+        "text": "Layer 1b walks a writable-set-only assignment on a root-less store; eval exit 0 (5 PASS lines); pytest 39 passed 1 skipped with the binary, 28 passed 5 skipped without; strict mypy clean; 4 mutant binaries each fail by layer and step; plan doc paragraph on the open item is now stale and outside my set"
+      }
+    }
+  },
+  "hash": "3040e96b9a5141681bc266895be838bc599a52f18a3e8816933bbc29ef684ea5"
+}
