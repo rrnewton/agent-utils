@@ -1164,8 +1164,9 @@ fn file_row(dir: &std::path::Path, row: &vibe_talk::glossary_dynamic::DynamicEnt
 }
 
 /// `#3465`: the page always sends the channel it selected, empty before it
-/// has one. Without one the route serves no learned rows at all, where it
-/// used to serve every channel's together.
+/// has one. Without a real one the route serves no learned rows at all,
+/// where it used to serve every channel's together; spaces and an unknown
+/// id aren't empty, so they need the check rather than the filter alone.
 #[tokio::test]
 async fn terms_without_a_channel_serve_no_learned_rows() {
     let backend = backend_with(vec![message(1, "nothing relevant here")]);
@@ -1187,7 +1188,16 @@ async fn terms_without_a_channel_serve_no_learned_rows() {
         &learned_row("legacy slug", "an unchannelled job", None),
     );
     let app = vibe_talk::http::router(state);
-    for path in ["/api/v1/glossary/terms", "/api/v1/glossary/terms?channel="] {
+    // The legacy row beside them is what makes this bite: an unknown id
+    // used to take it through `for_channel`, because a legacy row matches
+    // any channel string nobody checked.
+    let mut defaults = None;
+    for path in [
+        "/api/v1/glossary/terms",
+        "/api/v1/glossary/terms?channel=",
+        "/api/v1/glossary/terms?channel=%20%20",
+        "/api/v1/glossary/terms?channel=nope",
+    ] {
         let (status, body) = get(&app, path, READ_TOKEN).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(
@@ -1198,6 +1208,12 @@ async fn terms_without_a_channel_serve_no_learned_rows() {
                 .all(|t| t["origin"] != json!("dynamic")),
             "{path} served learned rows: {body}"
         );
+        match &defaults {
+            // An unknown id gets the reviewed defaults, not whatever an
+            // empty channel label happened to select.
+            Some(held) => assert_eq!(&body, held, "{path} didn't serve the defaults"),
+            None => defaults = Some(body),
+        }
     }
     let (_, body) = get(
         &app,
@@ -1457,4 +1473,43 @@ async fn reply_extraction_refuses_usage_the_model_calls_defined() {
     .await;
     assert_eq!(body["state"], json!("unresolved"), "{body}");
     assert!(vibe_talk::glossary_dynamic::load_entries(dir.path()).is_empty());
+}
+
+/// `#3452`: the bullet list the pending question asks for, through the
+/// real extraction route. This is where a miss costs most, because the
+/// agent already answered and a refused reply rides the question to its
+/// expiry; a hyphenated modifier and a verb term were both refused here
+/// while a negation in the same reply would have filed.
+#[tokio::test]
+async fn reply_extraction_learns_the_bullet_list_it_asked_for() {
+    let reply = message(
+        9,
+        "Here you go:\n- zephyr: in-memory cache for runners\n- frob: to rebuild runner caches\n- moonbase: not the runner cache, despite the name",
+    );
+    let backend = backend_with(vec![message(1, "zephyr and frob and moonbase"), reply]);
+    let (state, summarizer, dir) = cached_state(backend, true).await;
+    fill(&state).await;
+    let app = vibe_talk::http::router(state);
+    for (term, definition, wanted) in [
+        ("zephyr", "in-memory cache for runners", "found"),
+        ("frob", "to rebuild runner caches", "found"),
+        ("moonbase", "the runner cache", "unresolved"),
+    ] {
+        summarizer.answer_with(&format!(
+            "{{\"defined\":true,\"definition\":{definition:?}}}"
+        ));
+        let (_, body) = post(
+            &app,
+            &format!("/api/v1/channels/{WRITE_CHANNEL}/glossary/extract"),
+            Some(WRITE_TOKEN),
+            &json!({"selected":term,"term":term,"asked_ms":base_ms()+2000}),
+        )
+        .await;
+        assert_eq!(body["state"], json!(wanted), "{term}: {body}");
+    }
+    let learned: Vec<String> = vibe_talk::glossary_dynamic::load_entries(dir.path())
+        .into_iter()
+        .map(|row| row.norm)
+        .collect();
+    assert_eq!(learned, ["zephyr", "frob"], "only the answers landed");
 }

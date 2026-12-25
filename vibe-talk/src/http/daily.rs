@@ -1023,10 +1023,15 @@ async fn learn_terms(
         }
     }
     let mut unresolved = Vec::new();
-    // One resolution for the batch, under one resource budget. Daily
-    // still decides how many terms it sends and in what order, and the
-    // resolver's per-term retrieval caps keep a pathological first term
-    // from spending what the later ones were given.
+    // One resolution for the batch. Daily still decides how many terms
+    // it sends and in what order; only the model calls form a shared
+    // pool, and retrieval searches and time stay caps on each term, so
+    // a pathological first term can't spend what the later ones were
+    // given and leave them reading as misses. Batching does move the
+    // lookup logs, though: they write after the whole batch in seed
+    // order rather than between terms, which can carry a record across
+    // a UTC day file and loses the batch's records to a crash
+    // mid-cycle, where the learned rows themselves already landed.
     let seeds: Vec<crate::glossary_resolver::Seed> = candidates
         .iter()
         .map(|term| crate::glossary_resolver::Seed {
@@ -1107,6 +1112,12 @@ async fn learn_terms(
         } else if answer.state == SeedState::Found {
             outcomes.push((term.clone(), TermOutcome::FoundPrefix));
             unresolved.push(term);
+        } else if answer.state == SeedState::Unattempted {
+            // Daily gives the batch one model call per term, so this
+            // can't arise today. It still mustn't fold into a miss if
+            // that changes: Daily caps a term nobody looked up rather
+            // than asking the coding agent about it as unknown.
+            outcomes.push((term, TermOutcome::Capped));
         } else {
             // A usage-only term lands here with its source messages held
             // on the resolver's node, which is what a definition request

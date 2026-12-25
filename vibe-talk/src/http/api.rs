@@ -4038,19 +4038,30 @@ pub async fn glossary_extract(
 /// `#2156 vibe-talk-wtf-glossary-lookup`. READ scope: definitions already
 /// served to Discuss, plus reader-learned ones.
 ///
-/// Learned rows need a channel (`#3465`). The page always sends the one
-/// it selected, empty before it has one, and omitting it used to serve
+/// Learned rows need a real channel (`#3465`). The page always sends the
+/// one it selected, empty before it has one, and omitting it used to serve
 /// every channel's learned rows together — one project's slug glossing
 /// another's words, which exact-channel scope exists to prevent. A
 /// request without a channel therefore gets the reviewed defaults
 /// alone, rather than an error a page that hasn't selected anything yet
-/// would have to handle.
+/// would have to handle, and so does one naming spaces or a channel this
+/// server doesn't hold: `channel=nope` isn't empty, so without the check
+/// it would take the legacy learned rows through `for_channel` and pick
+/// its reviewed entries from an empty label, which may not be the
+/// defaults at all. A learned row whose source moved still serves here,
+/// as it still feeds the warm-up; `#3461` and `#3462` own those two
+/// surfaces, and until they land the metric can call a definition
+/// ungrounded while this route links it.
 pub async fn glossary_terms(
     State(state): State<AppState>,
     _scope: ReadScope,
     Query(query): Query<GlossaryTermsQuery>,
 ) -> Result<Response, ApiError> {
-    let channel = query.channel.as_deref().filter(|held| !held.is_empty());
+    let channel = query
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|held| !held.is_empty() && state.channel(held).is_some());
     let mut terms: Vec<crate::contract::GlossaryTermView> = Vec::new();
     for entry in crate::glossary_resolver::reviewed_entries(&state, channel) {
         terms.push(crate::contract::GlossaryTermView {
@@ -4089,7 +4100,8 @@ pub async fn glossary_terms(
 #[derive(Debug, Default, Deserialize)]
 pub struct GlossaryTermsQuery {
     /// The channel whose reviewed and learned terms the page should link.
-    /// Absent or empty serves reviewed terms alone.
+    /// Absent, empty or not a channel this server holds serves the
+    /// reviewed defaults alone.
     pub channel: Option<String>,
 }
 

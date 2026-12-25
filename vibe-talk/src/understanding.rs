@@ -40,12 +40,37 @@ pub const RECORD_VERSION: u32 = 2;
 /// The series a record belongs to: candidate extractor plus the
 /// grounding rules its snapshot was taken under.
 ///
-/// `v3` (`#3452`) keeps the extractor's output exactly — same matching,
-/// same wrong-case keys, same timing — but a learned entry now counts
-/// as sourced only while its source still links, where `v2` trusted
-/// the row for naming one. Grounded rates across that change aren't
-/// comparable, so the series split rather than pool. The record shape
-/// didn't change, so [`RECORD_VERSION`] didn't move.
+/// `v3` (`#3452`) counts a learned entry as sourced only while its
+/// source still links, where `v2` trusted the row for naming one.
+/// Grounded rates across that change aren't comparable, so the series
+/// split rather than pool. The record shape didn't change, so
+/// [`RECORD_VERSION`] didn't move. Three qualifications travel with
+/// the split, because "the extractor moved unchanged" only holds
+/// under conditions worth naming:
+///
+/// - Candidates are unchanged for the same snapshot — same matching,
+///   same wrong-case keys, same timing, and a row whose source moved
+///   stays in the snapshot unsourced so the set doesn't shrink. A
+///   deployment that rotated before this change now recovers its
+///   backup rows into the snapshot (`#3465`), so its candidates grow
+///   on the first `v3` run. That's the rotation fix working, and the
+///   split covers the comparability.
+/// - Dangling reasons move in one direction. The old closure recursed
+///   only through definitions and scanned unknowns afterward, and
+///   only where nothing else had decided the node; the shared one
+///   makes unknowns real edges and recurses through a reported name
+///   whose exact case didn't match. Some nodes that read
+///   `missing_dependency` therefore read `cycle` now — every changed
+///   node in the review's 20,000-graph probe moved that way, with no
+///   grounded verdict among them — and a cycle reached through
+///   lowercase `row` pointing at case-sensitive `Row` is arguably
+///   worse information than the missing dependency it replaced.
+/// - One grounded verdict does change, and the new answer is right.
+///   An unknown reported as `frob  cache` with two spaces keys to
+///   `frob cache`; the old text scan looked for the uncollapsed
+///   spelling in the parent, found nothing, and grounded the parent
+///   on a term the model had just reported unknown. Flagging by key
+///   closes that.
 pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v3";
 /// State subdirectory.
 pub const RECORD_SUBDIR: &str = "understanding";

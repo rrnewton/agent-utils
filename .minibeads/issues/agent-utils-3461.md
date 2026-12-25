@@ -26,3 +26,7 @@ One calibration module owns pending replies, learning, the question's intent and
 - Warm-up fixtures prove closures arrive whole or the term is omitted with a reason, and the fingerprint moves when selection does.
 - The two-day learning loop, idempotency and no-retry tests still pass through the real handler.
 - Daily's receipt names what calibration spent and what it left unattempted.
+
+## Note from the #3452 cold review
+
+A moved source stops the lookup cache and the metric, and nothing else. `discuss_warmup` still feeds that row to the summarizer, so until warm-up assembly moves here the metric can call a definition ungrounded while the warm-up tells the model what the term means.

@@ -88,23 +88,33 @@ pub struct Definition {
 ///
 /// The caps used to be a term count in Daily and constants scattered
 /// through the lookup. Daily still decides how many terms it sends,
-/// because its sequencing isn't this slice's to change, but what those
-/// terms may spend — model calls, all-channel retrieval searches and
-/// retrieval time — is enforced here across the seeds, with the old
-/// per-lookup retrieval caps inside it. There is no definition-request budget because
-/// the resolver can't post one; the pending question and the manual
-/// Ask keep their own existing bounds.
+/// because its sequencing isn't this slice's to change. Model calls
+/// are enforced here across the seeds, because a call either happened
+/// or it didn't, so a shared count can't overrun. Retrieval searches
+/// and retrieval time stay caps on each seed, as they were on each
+/// lookup before the resolver: the time cap is only consulted before
+/// a search starts, so a shared pool would let a slow first term —
+/// its thread fetch, recent-history scan and any search already
+/// running all finish on their own — charge the batch more than its
+/// share and starve the later terms, which would then read as misses
+/// nobody had finished searching for. [`Spend`] reports what the
+/// whole resolution spent all the same. There is no
+/// definition-request budget because the resolver can't post one; the
+/// pending question and the manual Ask keep their own existing
+/// bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     /// Model calls across the whole resolution.
     pub model_calls: usize,
-    /// All-channel searches across the whole resolution. The thread and
+    /// All-channel searches one seed may run. The thread and
     /// recent-channel scans and the fetched-document search are
     /// cache-only reads of bounded windows, so they don't spend this,
     /// exactly as the query budget counted before.
     pub retrieval_searches: usize,
-    /// Retrieval time in milliseconds, checked before each search. A
-    /// search already running finishes.
+    /// Retrieval time in milliseconds for one seed, checked before
+    /// each search. A search already running finishes, and the
+    /// overrun stays with that seed rather than coming out of a later
+    /// seed's cap.
     pub retrieval_ms: u64,
 }
 
@@ -123,19 +133,29 @@ impl Budget {
         }
     }
 
-    /// One lookup's budget for each of `terms` terms, shared across the
-    /// batch. The per-term retrieval caps still apply inside the
-    /// resolver, so a pathological first term can't spend the searches
-    /// or retrieval time the later terms were given.
+    /// One lookup's budget for each of `terms` terms. Only the model
+    /// calls scale, because only they form a pool the batch shares;
+    /// the retrieval caps already belong to each seed, so a
+    /// pathological first term can't spend the searches or retrieval
+    /// time the later terms were given, however long its own scans
+    /// and searches took.
     #[must_use]
     pub fn for_terms(self, terms: usize) -> Self {
         Self {
             model_calls: self.model_calls.saturating_mul(terms),
-            retrieval_searches: self.retrieval_searches.saturating_mul(terms),
-            retrieval_ms: self
-                .retrieval_ms
-                .saturating_mul(u64::try_from(terms).unwrap_or(u64::MAX)),
+            ..self
         }
+    }
+
+    /// What one seed's retrieval may spend: the old per-lookup caps,
+    /// narrowed by this budget and by nothing another seed did. The
+    /// spend so far isn't an input on purpose, since that's exactly
+    /// the starvation this shape exists to prevent.
+    fn retrieval_caps(self, state_ms: u64) -> (usize, u64) {
+        (
+            crate::glossary_query::QUERY_BUDGET.min(self.retrieval_searches),
+            state_ms.min(self.retrieval_ms),
+        )
     }
 
     /// What reply extraction spent before: five search pages and three
@@ -384,8 +404,10 @@ pub enum SeedState {
     NotFound,
     /// A retrieval probe held strong evidence and stopped there.
     Evidence,
-    /// The budget ran out before this seed's turn. Never a miss: it
-    /// says nothing about whether a definition stands.
+    /// The shared model-call budget ran out before this seed's turn.
+    /// Retrieval can't produce this state, since its caps belong to
+    /// each seed. Never a miss: it says nothing about whether a
+    /// definition stands.
     Unattempted,
     /// This seed couldn't be answered at all; `error` says why. Other
     /// seeds in the batch still ran, as Daily's loop always continued.
@@ -518,7 +540,12 @@ pub fn learned_entries(state: &AppState) -> Vec<crate::glossary_dynamic::Dynamic
 /// the copy would call every document moved after a restart. With no
 /// cache open at all the server can't say either way, so a configured
 /// channel's message keeps its link rather than every row dangling at
-/// once on a storage decision.
+/// once on a storage decision. That carve-out covers only the closed
+/// cache, though. An open cache that doesn't route the channel, a
+/// message held only as a partial push, or a transiently failing
+/// cache file all come back as no message, and the routing case makes
+/// that channel-wide: every learned row for the channel dangles at
+/// once, and Daily relearns or asks about them again.
 pub async fn source_still_links(state: &AppState, source: &GlossarySource) -> bool {
     match source {
         GlossarySource::Message {
@@ -588,7 +615,15 @@ impl DefinitionSnapshot {
 ///
 /// Daily calls this at exactly the point it built its definition list
 /// before — after pending replies, before summarising — so the
-/// metric's timing doesn't move with the code.
+/// metric's timing doesn't move with the code. Daily isn't the only
+/// caller, though, and the cost isn't Daily's alone: `resolve` and
+/// `extract_reply` take a snapshot too, each source check is its own
+/// `spawn_blocking`, and a snapshot pays one per learned row in the
+/// channel on every WTF? press, not just for the pressed term. The
+/// batch snapshot also can't see a row another surface files while
+/// Daily runs, where the old per-term reread could, so a concurrent
+/// press no longer short-circuits a later seed and Daily's append can
+/// land on top of it.
 pub async fn snapshot(state: &AppState, channel_id: &str) -> DefinitionSnapshot {
     let reviewed = reviewed_entries(state, Some(channel_id));
     let rows = crate::glossary_dynamic::scoped_to_channel(learned_entries(state), channel_id);
@@ -691,11 +726,14 @@ pub struct CandidateSet {
 /// unknown even where it occurs zero times.
 ///
 /// `unknowns` is `None` where the model reported no heading at all,
-/// which is a different fact from an empty list and stays one. The
-/// extractor's output didn't change in the move — same matching rule,
-/// same wrong-case keys, same order. The metric's series still split,
-/// because its snapshot now checks whether a learned source links;
-/// see [`crate::understanding::EXTRACTOR`].
+/// which is a different fact from an empty list and stays one. For
+/// the same snapshot the extractor's output didn't change in the move
+/// — same matching rule, same wrong-case keys, same order — though a
+/// store that had rotated now recovers its backup rows into that
+/// snapshot. The metric's series still split, because its snapshot
+/// now checks whether a learned source links; see
+/// [`crate::understanding::EXTRACTOR`] for that and the closure's two
+/// label changes.
 #[must_use]
 pub fn candidates(
     shown: &[ShownEntry],
@@ -971,38 +1009,291 @@ pub fn closure(
     closure_with(BTreeMap::new(), definitions, undefined, &flagged, seeds)
 }
 
-/// Words that open a status report rather than a gloss. "Row 7: still
-/// broken" has a definitional cue and defines nothing, which is why a
-/// cue alone was never enough.
-const STATUS_FIRST: &[&str] = &[
-    "again",
+/// Status words. "Row 7: still broken" has a definitional cue and
+/// defines nothing, which is why a cue alone was never enough. The
+/// same word can modify a noun, though — "frob: green build marker
+/// for the gate" is a gloss, and a bullet list in a coding agent's
+/// reply is exactly where that shape turns up — so what follows the
+/// word and what cue carried it both matter.
+const STATUS_WORDS: &[&str] = &[
+    "blocked", "broken", "deployed", "done", "down", "failed", "failing", "finished", "flaky",
+    "green", "landed", "merged", "passed", "passing", "ready", "red", "shipped",
+];
+
+/// Words that can stand in front of a gloss without changing what the
+/// clause does. The check steps over them, so "is now the runner cache
+/// sweep" defines while "is still not the runner cache" and "is still
+/// broken" don't.
+const GLOSS_FILLERS: &[&str] = &[
+    "actually",
     "already",
-    "blocked",
-    "broken",
+    "also",
+    "basically",
+    "certainly",
     "currently",
-    "deployed",
-    "done",
-    "down",
-    "failed",
-    "failing",
-    "finished",
-    "flaky",
-    "green",
+    "definitely",
+    "essentially",
     "just",
-    "landed",
-    "merged",
+    "merely",
     "now",
-    "passed",
-    "passing",
-    "ready",
-    "red",
-    "shipped",
-    "soon",
+    "really",
+    "simply",
     "still",
+];
+
+/// Time words that open a status report in their own right.
+const TEMPORAL_FIRST: &[&str] = &[
+    "again",
+    "becoming",
+    "formerly",
+    "previously",
+    "soon",
     "today",
     "tomorrow",
     "yesterday",
 ];
+
+/// Modals that put the gloss in the future or in doubt: "frob: will be
+/// the runner cache after the rename" names what the term isn't yet.
+const MODAL_FIRST: &[&str] = &[
+    "could", "gonna", "may", "might", "must", "should", "will", "would",
+];
+
+/// Hedges. A clause carrying one of these before the term, or a gloss
+/// opening with one, is somebody guessing rather than a source
+/// defining anything, however clean the shape looks.
+const HEDGE_WORDS: &[&str] = &[
+    "allegedly",
+    "arguably",
+    "apparently",
+    "assumed",
+    "believed",
+    "guess",
+    "guessing",
+    "hypothetically",
+    "maybe",
+    "perhaps",
+    "possibly",
+    "presumably",
+    "probably",
+    "reportedly",
+    "seemingly",
+    "suppose",
+    "supposedly",
+    "supposing",
+    "thought",
+    "unclear",
+    "unsure",
+];
+
+/// Hedge wording no single token carries, matched against the clause
+/// in front of the term.
+const HEDGE_PHRASES: &[&str] = &[
+    "could be",
+    "false that",
+    "i think",
+    "is not true",
+    "isn't true",
+    "isn\u{2019}t true",
+    "looks like",
+    "may be",
+    "might be",
+    "not sure",
+    "seems like",
+    "sounds like",
+    "they think",
+    "we think",
+    "wrong that",
+];
+
+/// Conditional words, judged only in the clause segment the term sits
+/// in: "if frob is the runner cache, the sweep would have cleared it"
+/// defines nothing, while a document saying what happens if a runner
+/// restarts can still define frob in its next clause.
+const CONDITIONALS: &[&str] = &["if", "unless", "whether"];
+
+/// Corrections inside the defining sentence. A source can contrast a
+/// gloss with what the term isn't, so a bare `but` or `not` later in
+/// the sentence isn't enough; these are the shapes that take the
+/// gloss back.
+const CORRECTIONS: &[&str] = &[
+    " but actually",
+    " but in fact",
+    " but it is",
+    " but it's",
+    " but it\u{2019}s",
+    " but now",
+    " but really",
+    " but that",
+    " but today",
+    ", actually",
+    "; actually",
+    " \u{2014} actually",
+    " correction:",
+    " in fact it",
+    " in fact, it",
+    " is not true",
+    " is wrong",
+    " isn't true",
+    " isn\u{2019}t true",
+    " not true",
+    " or rather",
+    " scratch that",
+    " was wrong",
+    " which is false",
+    " which is wrong",
+];
+
+/// Event nouns a status section counts: "Frob" over "Twelve failures
+/// in the runner cache since Tuesday" is a heading over a report, and
+/// a document title over its snippet takes the same shape.
+const EVENT_WORDS: &[&str] = &[
+    "alerts",
+    "breakages",
+    "crashes",
+    "defects",
+    "errors",
+    "failures",
+    "incidents",
+    "issues",
+    "outages",
+    "problems",
+    "regressions",
+    "retries",
+    "tickets",
+];
+
+/// Count words that can open such a section.
+const COUNT_WORDS: &[&str] = &[
+    "dozen",
+    "eight",
+    "eleven",
+    "fifteen",
+    "five",
+    "forty",
+    "four",
+    "fourteen",
+    "hundred",
+    "many",
+    "nine",
+    "nineteen",
+    "one",
+    "several",
+    "seven",
+    "seventeen",
+    "six",
+    "sixteen",
+    "sixty",
+    "ten",
+    "thirteen",
+    "thirty",
+    "thousand",
+    "three",
+    "twelve",
+    "twenty",
+    "two",
+];
+
+/// What can't follow a status word being read as a modifier, because
+/// a modifier needs a noun after it.
+const NON_NOUN: &[&str] = &[
+    "a",
+    "after",
+    "again",
+    "ahead",
+    "already",
+    "an",
+    "and",
+    "as",
+    "at",
+    "before",
+    "behind",
+    "but",
+    "by",
+    "for",
+    "from",
+    "here",
+    "in",
+    "it",
+    "now",
+    "of",
+    "on",
+    "or",
+    "over",
+    "since",
+    "soon",
+    "still",
+    "than",
+    "that",
+    "the",
+    "then",
+    "there",
+    "this",
+    "to",
+    "today",
+    "tomorrow",
+    "under",
+    "until",
+    "with",
+    "yesterday",
+];
+
+/// How a gloss reached the term, because the refusals aren't the same
+/// for every shape. `to <verb>` is the natural gloss for a verb term
+/// after `means` or a colon, while "frob is to rebuild the cache" says
+/// what frob ought to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlossKind {
+    /// `means`, `refers to`, `stands for`, `defined as`, `i.e.`.
+    Strong,
+    /// `is`, `are`, `was`, `were`, and a relative clause's copula.
+    Copula,
+    /// A colon, dash, equals or table pipe, bullets included.
+    Separator,
+    /// The term alone as a heading, glossed by the line under it.
+    Heading,
+    /// An appositive, a parenthetical, or a relative clause.
+    Appositive,
+    /// A descriptive heading whose preposition opening is its shape.
+    Descriptive,
+    /// The gloss stands in front: `called`, `aka`, an acronym's paren.
+    Reverse,
+}
+
+/// One gloss and the shape that carried it.
+struct Gloss {
+    text: String,
+    kind: GlossKind,
+    /// The reply shape "Frob? It's the runner cache sweep.", where the
+    /// question mark belongs to the question the gloss answers rather
+    /// than to the gloss itself.
+    answered_question: bool,
+}
+
+impl Gloss {
+    fn new(text: String, kind: GlossKind) -> Self {
+        Self {
+            text,
+            kind,
+            answered_question: false,
+        }
+    }
+}
+
+/// Folded words with their internal hyphens kept, so `in-memory` and
+/// `done-task` stay modifiers instead of dissolving into a preposition
+/// and a status word.
+fn gloss_tokens(text: &str) -> Vec<&str> {
+    text.split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c: char| {
+                !c.is_alphanumeric() && c != '-' && c != '\'' && c != '\u{2019}'
+            })
+            .trim_matches(['-', '\'', '\u{2019}'])
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
 
 /// Words a definition may add around its gloss without the gloss
 /// having to carry them.
@@ -1023,110 +1314,247 @@ fn gloss_words(text: &str) -> Vec<String> {
 
 /// Folded quote text for pattern matching, line breaks kept because a
 /// term standing alone as a heading defines by the line under it.
-/// Emphasis marks go, and a spaced hyphen becomes an em dash before
-/// folding would read it as a space.
+/// Emphasis marks go, and a spaced or doubled hyphen becomes an em
+/// dash. Hyphens inside a word stay, which is why this doesn't use
+/// `match_fold`: that reads them as spaces, and `in-memory cache`
+/// then opened its gloss with the preposition `in` while `anti-frob`
+/// handed `frob` a word boundary it never had.
 fn pattern_text(text: &str) -> String {
     text.lines()
         .map(|line| {
-            crate::glossary_query::match_fold(&line.replace(" - ", " — ").replace(['*', '`'], ""))
+            crate::search_query::fold(
+                &line
+                    .replace(['\u{2010}', '\u{2011}'], "-")
+                    .replace(" -- ", " \u{2014} ")
+                    .replace("--", "\u{2014}")
+                    .replace(" - ", " \u{2014} ")
+                    .replace(['*', '`'], ""),
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
+/// Whether the character at this edge glues the term to another word, as in
+/// `anti-frob`, `non-frob` or `runner_frob`. A bullet's hyphen has a
+/// space after it and a dash has been folded away, so neither counts.
+fn joins_word(edge: Option<char>, beyond: Option<char>) -> bool {
+    matches!(edge, Some('-' | '_')) && beyond.is_some_and(char::is_alphanumeric)
+}
+
+/// Where the folded `needle` stands in `text` as its own words. A space
+/// in the needle matches a hyphen in the text, so a term written
+/// `zephyr cache` still finds `zephyr-cache`, and a trailing plural `s`
+/// belongs to the span. The term itself may not be half of a compound.
 fn bounded_spans(text: &str, needle: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     if needle.is_empty() {
         return out;
     }
-    let mut from = 0;
-    while let Some(found) = text[from..].find(needle) {
-        let start = from + found;
-        let mut end = start + needle.len();
-        let before_ok = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let mut after = text[end..].chars();
-        let after_ok = match after.next() {
-            None => true,
-            Some('s') if after.next().is_none_or(|c| !c.is_alphanumeric()) => {
-                end += 1;
+    for (start, _) in text.char_indices() {
+        let mut end = start;
+        let mut rest = text[start..].chars();
+        let matched = needle.chars().all(|want| match rest.next() {
+            Some(got) if got == want || (want == ' ' && got == '-') => {
+                end += got.len_utf8();
                 true
             }
-            Some(c) => !c.is_alphanumeric(),
-        };
-        if before_ok && after_ok {
-            out.push((start, end));
+            _ => false,
+        });
+        if !matched {
+            continue;
         }
-        from = start + text[start..].chars().next().map_or(1, char::len_utf8);
-        if from >= text.len() {
-            break;
+        let mut before = text[..start].chars().rev();
+        let edge = before.next();
+        let before_ok =
+            edge.is_none_or(|c| !c.is_alphanumeric()) && !joins_word(edge, before.next());
+        if !before_ok {
+            continue;
+        }
+        // Step over a plural first, then judge the edge it leaves.
+        let mut after = text[end..].chars();
+        let mut edge = after.next();
+        if edge == Some('s') && after.clone().next().is_none_or(|c| !c.is_alphanumeric()) {
+            end += 1;
+            edge = after.next();
+        }
+        if edge.is_none_or(|c| !c.is_alphanumeric()) && !joins_word(edge, after.next()) {
+            out.push((start, end));
         }
     }
     out
 }
 
 /// The gloss one occurrence of a term carries, where the words around
-/// it define rather than use it. The bool says the gloss came from a
-/// descriptive heading, whose preposition opening is its shape rather
-/// than a status ("Memory safety in guest-memory access, which …").
-fn gloss_at(text: &str, start: usize, end: usize) -> Option<(String, bool)> {
+/// it define rather than use it, with the shape that carried it. A
+/// descriptive heading's preposition opening is its shape rather than
+/// a status ("Memory safety in guest-memory access, which …"), and
+/// the other kinds answer to their own refusals in [`gloss_refused`].
+fn gloss_at(text: &str, start: usize, end: usize) -> Option<Gloss> {
     let before = &text[..start];
-    let tail = text[end..].trim_start_matches(['"', '\'', '”', '’']);
+    // Quotes around the term go, but the apostrophe of "frob's the
+    // runner cache sweep" is the copula, so it stays.
+    let tail = text[end..].trim_start_matches(['"', '\u{201d}']);
+    let tail = match tail.strip_prefix(['\'', '\u{2019}']) {
+        Some(rest) if !rest.starts_with("s ") => rest,
+        _ => tail,
+    };
     let line_before = before.rsplit('\n').next().unwrap_or_default();
     let heading = line_before
         .trim_matches(|c: char| c.is_whitespace() || "#->".contains(c))
         .is_empty();
     // A term alone as a heading, defined by what follows it.
     if heading && tail.starts_with('\n') {
-        return Some((tail[1..].to_owned(), false));
+        return Some(Gloss::new(tail[1..].to_owned(), GlossKind::Heading));
     }
-    for cue in [
-        " means is ",
-        " is short for ",
-        " refers to ",
-        " refer to ",
-        " stands for ",
-        " short for ",
-        " we mean ",
-        " denotes ",
-        " describes ",
-        " means ",
-        " mean ",
-        " names ",
-        " is ",
-        " are ",
-        " was ",
-        " were ",
+    // The reply that restates the question before answering it:
+    // "Frob? It's the runner cache sweep." The question mark is the
+    // question's, and the answer still has to survive every refusal.
+    if let Some(rest) = tail.strip_prefix('?') {
+        let answer = rest.trim_start_matches([' ', '\n']);
+        for cue in [
+            "it's ",
+            "it\u{2019}s ",
+            "it is ",
+            "that's ",
+            "that\u{2019}s ",
+            "that is ",
+            "this is ",
+            "it means ",
+        ] {
+            if let Some(gloss) = answer.strip_prefix(cue) {
+                let kind = if cue == "it means " {
+                    GlossKind::Strong
+                } else {
+                    GlossKind::Copula
+                };
+                return Some(Gloss {
+                    answered_question: true,
+                    ..Gloss::new(gloss.to_owned(), kind)
+                });
+            }
+        }
+        // Anything else after the mark is the question standing, not
+        // an answer a check can recognise.
+        return None;
+    }
+    for (cues, kind) in [
+        (
+            &[
+                " means is ",
+                " is defined as ",
+                " defined as ",
+                " is short for ",
+                " is the name for ",
+                " is a name for ",
+                " refers to ",
+                " refer to ",
+                " stands for ",
+                " short for ",
+                " expands to ",
+                " we mean ",
+                " denotes ",
+                " describes ",
+                " means ",
+                " mean ",
+                " names ",
+            ][..],
+            GlossKind::Strong,
+        ),
+        (&[" is ", " are ", " was ", " were "][..], GlossKind::Copula),
     ] {
-        if let Some(gloss) = tail.strip_prefix(cue) {
-            return Some((gloss.to_owned(), false));
+        for cue in cues {
+            if let Some(gloss) = tail.strip_prefix(cue) {
+                return Some(Gloss::new(gloss.to_owned(), kind));
+            }
+        }
+    }
+    // A contracted copula, where an article says it isn't a possessive:
+    // "frob's the runner cache sweep", never "frob's cache is cold".
+    for cue in [
+        "'s the ",
+        "'s a ",
+        "'s an ",
+        "\u{2019}s the ",
+        "\u{2019}s a ",
+        "\u{2019}s an ",
+    ] {
+        if let Some(rest) = tail.strip_prefix(cue) {
+            let article = cue.split_whitespace().nth(1).unwrap_or_default();
+            return Some(Gloss::new(format!("{article} {rest}"), GlossKind::Copula));
         }
     }
     if let Some(rest) = tail.strip_prefix(" (").or_else(|| tail.strip_prefix('(')) {
         if let Some(close) = rest.find(')') {
-            return Some((rest[..close].to_owned(), false));
+            return Some(Gloss::new(rest[..close].to_owned(), GlossKind::Appositive));
         }
     }
-    for separator in [":", " =", "=", " —", " –", " |"] {
+    // The bullet list a coding agent answers in stands here, with the
+    // dash spaced or not and doubled hyphens already folded to one.
+    for separator in [
+        ":",
+        " =",
+        "=",
+        " \u{2014}",
+        "\u{2014}",
+        " \u{2013}",
+        "\u{2013}",
+        " |",
+    ] {
         if let Some(gloss) = tail.strip_prefix(separator) {
-            return Some((gloss.trim_start().to_owned(), false));
+            return Some(Gloss::new(
+                gloss.trim_start().to_owned(),
+                GlossKind::Separator,
+            ));
         }
     }
-    for cue in [", i.e. ", ", that is ", ", which ", ", who "] {
+    for cue in [", i.e. ", ", that is "] {
         if let Some(gloss) = tail.strip_prefix(cue) {
-            return Some((gloss.to_owned(), false));
+            return Some(Gloss::new(gloss.to_owned(), GlossKind::Strong));
+        }
+    }
+    // A relative clause defines where the term is its subject. "We
+    // shipped frob, which platform rebuilt last week" reports what
+    // somebody else did to it, and the noun in front of the verb is
+    // the only sign a structural check gets.
+    for cue in [", which ", ", who "] {
+        if let Some(gloss) = tail.strip_prefix(cue) {
+            for copula in ["is ", "are ", "was ", "were "] {
+                if let Some(rest) = gloss.strip_prefix(copula) {
+                    return Some(Gloss::new(rest.to_owned(), GlossKind::Copula));
+                }
+            }
+            let first = gloss_tokens(gloss).first().copied().unwrap_or_default();
+            if first.ends_with('s')
+                || first.ends_with("ed")
+                || [
+                    "built", "can", "found", "has", "held", "kept", "made", "ran", "read", "sent",
+                    "took", "wrote",
+                ]
+                .contains(&first)
+            {
+                return Some(Gloss::new(gloss.to_owned(), GlossKind::Appositive));
+            }
+            return None;
         }
     }
     // An appositive: "Row 7, the alpha gate test, is green".
-    for cue in [", a ", ", an ", ", the "] {
+    for (cue, article) in [
+        (", or the ", "the"),
+        (", or a ", "a"),
+        (", or an ", "an"),
+        (", a ", "a"),
+        (", an ", "an"),
+        (", the ", "the"),
+    ] {
         if let Some(rest) = tail.strip_prefix(cue) {
-            let article = cue.trim_matches(|c: char| c == ',' || c == ' ');
             // The appositive ends at its closing comma; what follows is
             // the sentence resuming, often a status.
             let rest = rest.split(',').next().unwrap_or_default();
-            return Some((format!("{article} {rest}"), false));
+            return Some(Gloss::new(
+                format!("{article} {rest}"),
+                GlossKind::Appositive,
+            ));
         }
     }
     // A descriptive heading with a relative clause. The clause is what
@@ -1141,22 +1569,288 @@ fn gloss_at(text: &str, start: usize, end: usize) -> Option<(String, bool)> {
             .any(|cue| tail.contains(cue))
     {
         let gloss = tail.split([':', '\n']).next().unwrap_or_default();
-        return Some((gloss.trim_start().to_owned(), true));
+        return Some(Gloss::new(
+            gloss.trim_start().to_owned(),
+            GlossKind::Descriptive,
+        ));
     }
-    // The reverse shapes, where the gloss stands in front.
-    for cue in ["called ", "known as ", "named "] {
+    // The reverse shapes, where the gloss stands in front. "We reset
+    // the runner cache and called frob done" shares the cue and none of
+    // the meaning, so the words on both sides of the name have to read
+    // as a naming: no conjunction or pronoun left dangling in front,
+    // and no status handed to the term after it.
+    let tail_first = gloss_tokens(tail).first().copied();
+    let named = !matches!(
+        tail_first,
+        Some(word) if STATUS_WORDS.contains(&word)
+            || TEMPORAL_FIRST.contains(&word)
+            || ["complete", "off", "out", "over"].contains(&word)
+    ) || tail.starts_with([',', '.', ';', ':', ')', '\n']);
+    for cue in [
+        "called the ",
+        "called ",
+        "known as the ",
+        "known as ",
+        "named the ",
+        "named ",
+        "a.k.a. ",
+        "aka ",
+    ] {
         if let Some(head) = before.strip_suffix(cue) {
             let gloss = head
                 .rsplit(['.', '\n', ';'])
                 .next()
                 .unwrap_or_default()
+                .trim()
+                .trim_end_matches(',');
+            let last = gloss_tokens(gloss).last().copied().unwrap_or_default();
+            if named
+                && !gloss.is_empty()
+                && ![
+                    "and", "but", "he", "i", "it", "or", "she", "so", "then", "they", "to", "we",
+                    "you",
+                ]
+                .contains(&last)
+            {
+                return Some(Gloss::new(gloss.to_owned(), GlossKind::Reverse));
+            }
+            return None;
+        }
+    }
+    // "We call the runner cache sweep the frob", where the gloss sits
+    // between the verb and the name. Two content words at least, or
+    // "I call the team frob" would gloss a nickname from a noun.
+    let sentence = clause_before(text, start);
+    for cue in [" call ", " calls "] {
+        if let Some(at) = sentence.rfind(cue) {
+            let gloss = sentence[at + cue.len()..].trim();
+            let gloss = [" the", " a", " an"]
+                .iter()
+                .find_map(|article| gloss.strip_suffix(article))
+                .unwrap_or(gloss)
                 .trim();
-            if !gloss.is_empty() {
-                return Some((gloss.to_owned(), false));
+            if named && gloss_words(gloss).len() >= 2 && !gloss.contains(',') {
+                return Some(Gloss::new(gloss.to_owned(), GlossKind::Reverse));
+            }
+        }
+    }
+    // A name in parentheses after what it names: "Continuous
+    // integration checks (CI) run on every change".
+    if tail.starts_with(')') {
+        if let Some(head) = before.trim_end().strip_suffix('(') {
+            let gloss = head
+                .rsplit(['.', '\n', ';'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if gloss_words(gloss).len() >= 2 {
+                return Some(Gloss::new(gloss.to_owned(), GlossKind::Reverse));
             }
         }
     }
     None
+}
+
+/// The sentence the term sits in, up to the term. A line break bounds
+/// it too, because these sources are messages and snippets rather than
+/// wrapped books.
+fn clause_before(text: &str, start: usize) -> &str {
+    let before = &text[..start];
+    match before.rfind(['.', '!', '?', ';', '\n']) {
+        Some(at) => &before[at + 1..],
+        None => before,
+    }
+}
+
+/// Whether the clause in front of the term guesses, conditions or
+/// denies rather than stating. Nothing used to look at these words at
+/// all, so "maybe frob is the runner cache" and "if frob is the runner
+/// cache, the sweep would have cleared it" filed as cleanly as a
+/// definition did.
+fn clause_hedges(before: &str) -> bool {
+    let tokens = gloss_tokens(before);
+    if tokens.iter().any(|word| HEDGE_WORDS.contains(word))
+        || HEDGE_PHRASES.iter().any(|phrase| before.contains(phrase))
+    {
+        return true;
+    }
+    // A conditional governs the segment it's in, which is the part
+    // after the sentence's last comma.
+    let segment = before.rsplit(',').next().unwrap_or_default();
+    gloss_tokens(segment)
+        .iter()
+        .any(|word| CONDITIONALS.contains(word))
+}
+
+/// Whether the defining sentence asks rather than states, or takes its
+/// gloss back — in the sentence itself, or in the one right after it.
+/// The scan starts where the gloss does, so a heading's gloss line and
+/// a reply's answer are what's judged.
+fn clause_asks_or_corrects(text: &str, end: usize, gloss: &Gloss) -> bool {
+    let mut from = end;
+    if gloss.answered_question {
+        from += text[from..].find('?').map_or(0, |at| at + 1);
+    }
+    if text[from..].starts_with('\n') {
+        from += 1;
+    }
+    let rest = &text[from..];
+    let stop = rest.find(['.', '!', '?', '\n']).unwrap_or(rest.len());
+    let sentence = &rest[..stop];
+    if rest[stop..].starts_with('?') {
+        return true;
+    }
+    if CORRECTIONS.iter().any(|phrase| sentence.contains(phrase)) {
+        return true;
+    }
+    // "Frob is the runner cache. Actually it schedules retries."
+    let next = rest[stop..]
+        .strip_prefix('.')
+        .unwrap_or_default()
+        .trim_start();
+    [
+        "actually",
+        "correction",
+        "in fact",
+        "no,",
+        "nope",
+        "rather,",
+        "scratch that",
+        "that is wrong",
+        "that was wrong",
+    ]
+    .iter()
+    .any(|opener| {
+        next.strip_prefix(opener)
+            .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+    })
+}
+
+/// Whether the gloss itself refuses to define: it negates, hedges,
+/// reports a status, counts a status section's failures, or names an
+/// owner instead of a meaning. Each refusal reads the shape that
+/// carried the gloss, because the same opening word isn't the same
+/// claim after a copula and after a colon.
+fn gloss_refused(gloss: &Gloss, bounded: &str) -> bool {
+    let tokens = gloss_tokens(bounded);
+    let mut at = 0;
+    while tokens
+        .get(at)
+        .is_some_and(|word| GLOSS_FILLERS.contains(word))
+    {
+        at += 1;
+    }
+    let Some(&first) = tokens.get(at) else {
+        return true;
+    };
+    let next = tokens.get(at + 1).copied();
+    let kind = gloss.kind;
+    let defining_cue = matches!(
+        kind,
+        GlossKind::Strong | GlossKind::Separator | GlossKind::Heading
+    );
+    if HEDGE_WORDS.contains(&first)
+        || TEMPORAL_FIRST.contains(&first)
+        || MODAL_FIRST.contains(&first)
+        || ["likely", "going", "seems", "seemed"].contains(&first)
+    {
+        return true;
+    }
+    // Negation in front of the gloss, which the word support could
+    // never see: `not` is a stopword there, so "frob is not the runner
+    // cache" supported "the runner cache" perfectly. A verb term can
+    // still mean not doing something after a defining cue.
+    let negated_verb = defining_cue && next.is_some_and(|word| word.ends_with("ing"));
+    match first {
+        "not" | "never" if !negated_verb => return true,
+        "neither" | "nor" => return true,
+        "no" if kind == GlossKind::Copula
+            || kind == GlossKind::Appositive
+            || matches!(next, Some("longer" | "more" | "the" | "a" | "an")) =>
+        {
+            return true;
+        }
+        "isn't" | "isn\u{2019}t" | "aren't" | "aren\u{2019}t" | "wasn't" | "wasn\u{2019}t"
+        | "weren't" | "weren\u{2019}t" | "can't" | "can\u{2019}t" | "cannot" | "won't"
+        | "won\u{2019}t" => return true,
+        _ => {}
+    }
+    // A reverse gloss is negated at its far end, just in front of the
+    // naming cue: "the runner cache is not called frob".
+    if kind == GlossKind::Reverse
+        && tokens.iter().rev().take(3).any(|word| {
+            [
+                "aren't",
+                "aren\u{2019}t",
+                "isn't",
+                "isn\u{2019}t",
+                "longer",
+                "never",
+                "not",
+                "wasn't",
+                "wasn\u{2019}t",
+                "weren't",
+                "weren\u{2019}t",
+            ]
+            .contains(word)
+        })
+    {
+        return true;
+    }
+    if STATUS_WORDS.contains(&first) {
+        // After a copula the word is the claim. Elsewhere it may modify
+        // a noun, and then a noun has to follow inside a phrase long
+        // enough to be one: "green build marker for the gate" passes,
+        // "down for maintenance" and "green again" don't.
+        let modifier = kind != GlossKind::Copula
+            && tokens.len() - at >= 3
+            && next.is_some_and(|word| !NON_NOUN.contains(&word) && !STATUS_WORDS.contains(&word));
+        if !modifier {
+            return true;
+        }
+    }
+    if kind != GlossKind::Descriptive
+        && ["in", "on", "at", "under", "over", "behind", "ahead", "to"].contains(&first)
+    {
+        // `in-memory` never reaches here, since hyphens survive the
+        // fold. What's left is a place or a direction, except for the
+        // verb term's own shape: "frob means to rebuild the runner
+        // cache" and "- frob: to rebuild runner caches".
+        let to_verb = first == "to"
+            && (defining_cue || kind == GlossKind::Reverse)
+            && next.is_some_and(|word| {
+                ![
+                    "a", "an", "it", "that", "the", "them", "this", "those", "these",
+                ]
+                .contains(&word)
+                    && !NON_NOUN.contains(&word)
+                    && !word.ends_with("ing")
+            });
+        if !to_verb {
+            return true;
+        }
+    }
+    if matches!(kind, GlossKind::Heading | GlossKind::Separator) {
+        let counted = first.chars().all(|c| c.is_ascii_digit()) || COUNT_WORDS.contains(&first);
+        if (counted && next.is_some_and(|word| EVENT_WORDS.contains(&word)))
+            || (EVENT_WORDS.contains(&first) && tokens.contains(&"since"))
+        {
+            return true;
+        }
+        // An owner in front of the gloss is a status section, not a
+        // meaning: "frob: platform team owns the migration". A
+        // relative clause ends the reach, so "the cache that the
+        // platform team owns" still defines.
+        if tokens[at + 1..]
+            .iter()
+            .take(4)
+            .take_while(|word| !["that", "which", "who"].contains(word))
+            .any(|word| ["own", "owns"].contains(word))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Bound a gloss to the clause that carries it: a definition's words
@@ -1169,15 +1863,14 @@ fn bounded_gloss(gloss: &str) -> &str {
             end = end.min(at + usize::from(mark == ". "));
         }
     }
-    // One line, unless the gloss opened on the line under a heading and
-    // that line is the definition. Either way the first line holds it,
-    // because sources here are messages and snippets, not wrapped books.
+    // One line, however short it is. Sources here are messages and
+    // snippets, not wrapped books, and keeping the next line where the
+    // first held under three words let "frob: a cache" over an
+    // unrelated packaging line support a definition about packaging.
+    // The sentence bound above never covered that, since the line
+    // under a short gloss is a sentence of its own.
     if let Some(at) = gloss.find('\n') {
-        // Keep a following line only where the first is too short to be
-        // a gloss at all, as with a heading over a short lead-in.
-        if gloss[..at].split_whitespace().count() >= 3 {
-            end = end.min(at);
-        }
+        end = end.min(at);
     }
     &gloss[..end]
 }
@@ -1187,57 +1880,74 @@ fn bounded_gloss(gloss: &str) -> &str {
 ///
 /// `source` is the part of the chosen source the model was actually
 /// shown, so a source that fell off the evidence cut can't define
-/// anything. Code checks three things, because each one alone has a
-/// hole the old lookup fell through. The term stands in the source on
-/// word boundaries. The words around it take a defining shape, with
-/// status openings refused, so "Row 7: still broken" and "the
+/// anything. Code checks four things, because each one alone has a
+/// hole the old lookup fell through. The term stands in the source as
+/// its own words, never as half of `anti-frob`. The words around it
+/// take a defining shape — the bullet a coding agent answers in, a
+/// heading, `means to <verb>`, an `aka` — and the clause carrying that
+/// shape states rather than negates, asks, hedges or corrects itself,
+/// so "Row 7: still broken", "frob is not the runner cache" and "the
 /// frobnicator exploded again" are usages however confidently the
-/// model answers. And at least two thirds of the definition's content
+/// model answers. The gloss stops at its own sentence and its own
+/// line. And more than two thirds of the definition's distinct content
 /// words come from that gloss, so a real definition can't launder an
-/// invented meaning.
+/// invented meaning and repeats can't dilute the words that weren't
+/// there.
 ///
-/// This is a structural check, not understanding. A status written as
-/// a noun phrase ("Row 7: the broken widget build, again") can still
-/// pass, and a genuine definition in a shape nobody listed — "the
-/// Zephyr cache keeps runner results", say — becomes a miss carrying
-/// its sources. Both failures are visible and neither files a coinage
-/// from bare usage, which is the trade this slice makes on purpose.
+/// This is a structural check, not understanding, and its residuals
+/// are named in the fixtures rather than hidden. The property copula
+/// still passes: "frob is owned by the platform team", "is expensive
+/// because each run rebuilds images" and "was deleted from the runner
+/// cache" all read as a copula over a supported phrase, and telling
+/// them from "is used by runners to cache results" takes the
+/// understanding this check doesn't have. So do a status written as a
+/// noun phrase ("Row 7: the broken widget build, again"), an action
+/// item after a colon, which is spelled exactly like a verb term's
+/// answer, and a parenthetical instance. In the other direction a
+/// genuine definition in a shape nobody listed — "the Zephyr cache
+/// keeps runner results", a gloss whose substance sits in its second
+/// sentence, a paraphrase that shares few words with its source —
+/// becomes a miss carrying its sources. A miss can be asked about; a
+/// filed coinage can't, which is the trade this slice makes on purpose.
 #[must_use]
 pub fn explicit_definition(term: &str, definition: &str, source: &str) -> bool {
     let text = pattern_text(source);
     let needle = crate::glossary_query::match_fold(term);
     let term_words = gloss_words(term);
-    let wanted: Vec<String> = gloss_words(definition)
+    // Distinct words, or one invention rides in behind repeats of the
+    // gloss: "runner runner runner cache cache cache scheduler".
+    let wanted: BTreeSet<String> = gloss_words(definition)
         .into_iter()
         .filter(|word| !term_words.contains(word))
         .collect();
-    if wanted.len() < 2 {
+    if wanted.is_empty() {
         return false;
     }
     bounded_spans(&text, &needle)
         .into_iter()
         .any(|(start, end)| {
-            let Some((gloss, descriptive)) = gloss_at(&text, start, end) else {
+            let Some(gloss) = gloss_at(&text, start, end) else {
                 return false;
             };
-            let gloss = bounded_gloss(&gloss).to_owned();
-            let first = gloss
-                .split(|c: char| !c.is_alphanumeric())
-                .find(|word| !word.is_empty())
-                .unwrap_or_default();
-            if STATUS_FIRST.contains(&first)
-                || (!descriptive
-                    && ["in", "on", "at", "under", "over", "behind", "ahead", "to"]
-                        .contains(&first))
+            if clause_hedges(clause_before(&text, start))
+                || clause_asks_or_corrects(&text, end, &gloss)
             {
                 return false;
             }
-            let held = gloss_words(&gloss);
-            if held.len() < 2 {
+            let bounded = bounded_gloss(&gloss.text);
+            if gloss_refused(&gloss, bounded) {
                 return false;
             }
-            let supported = wanted.iter().filter(|word| held.contains(word)).count();
-            supported >= 2 && supported * 3 >= wanted.len() * 2
+            let held: BTreeSet<String> = gloss_words(bounded).into_iter().collect();
+            if held.is_empty() {
+                return false;
+            }
+            // A one-content-word gloss stands where it's exact, since
+            // "TBH means honestly" and "the AI cache" have no longer
+            // honest shape. More than two thirds everywhere else, so
+            // one invented word among three doesn't ride through.
+            let supported = wanted.iter().filter(|word| held.contains(*word)).count();
+            supported >= 1 && supported * 3 > wanted.len() * 2
         })
 }
 
@@ -1454,9 +2164,10 @@ fn glossary_and_list(items: &[String]) -> String {
 /// global searches planned head-first ([`crate::glossary_query::plan`]),
 /// twelve candidates in all. Searching stops early once enough strong
 /// candidates are held, and never runs more than
-/// [`crate::glossary_query::QUERY_BUDGET`] all-channel searches, the
-/// resolution's remaining searches, or past the tighter of the state's
-/// time budget and the resolution's remaining retrieval time. Every
+/// [`crate::glossary_query::QUERY_BUDGET`] all-channel searches or
+/// this seed's own search cap, or past the tighter of the state's
+/// time budget and this seed's own retrieval time. Another seed's
+/// overrun never narrows either cap. Every
 /// search and candidate is recorded in `trace`, and what it spent
 /// joins `spend`.
 #[allow(clippy::too_many_arguments)]
@@ -1474,16 +2185,12 @@ async fn glossary_retrieval(
     use crate::glossary_lookup_log::LoggedQuery;
     use crate::glossary_query as gq;
     let started = std::time::Instant::now();
-    // The old per-lookup caps, narrowed by what the resolution has left:
-    // a batch budget can't let its first term spend the rest.
-    let search_cap = crate::glossary_query::QUERY_BUDGET.min(
-        budget
-            .retrieval_searches
-            .saturating_sub(spend.retrieval_searches),
-    );
-    let time_cap = state
-        .glossary_time_budget_ms
-        .min(budget.retrieval_ms.saturating_sub(spend.retrieval_ms));
+    // This seed's own caps. `spend` still gathers what the batch
+    // spent, but nothing here reads it back: the thread fetch and the
+    // recent-history scan below run before the time cap is ever
+    // consulted, so charging them to a shared pool would starve
+    // later terms and turn them into misses nobody searched for.
+    let (search_cap, time_cap) = budget.retrieval_caps(state.glossary_time_budget_ms);
     let split = gq::split_head(selected);
     trace.head = split.head.clone();
     trace.qualifier = split.qualifier.clone();
@@ -2458,9 +3165,11 @@ fn chosen_source(state: &AppState, chosen: &ShownSource, term: &str) -> Glossary
 /// fetched beyond the snapshot and the seeds themselves: the extractor
 /// that could name unregistered pidgin inside a definition doesn't
 /// exist yet, so a closure here means no registered or supplied term
-/// is left, and the metric's extractor version says the same. A budget
-/// that runs out mid-chain leaves the later seed unattempted and its
-/// parent unattempted with it, never unknown.
+/// is left, and the metric's extractor version says the same. A model
+/// budget that runs out mid-chain leaves the later seed unattempted
+/// and its parent unattempted with it, never unknown; retrieval caps
+/// belong to each seed, so a slow term can't leave a later one
+/// half-searched and reading as a miss.
 pub async fn resolve(
     state: &AppState,
     channel_id: &str,
@@ -2613,17 +3322,12 @@ pub async fn extract_reply(
     let mut below_ms = None;
     let mut reached = false;
     let started = std::time::Instant::now();
-    let pages = 5.min(
-        budget
-            .retrieval_searches
-            .saturating_sub(spend.retrieval_searches),
-    );
+    // Retrieval caps belong to this term, as in `resolve`: an earlier
+    // term's slow search isn't this one's debt. Only the model calls
+    // further down answer to the shared spend.
+    let pages = 5.min(budget.retrieval_searches);
     for _ in 0..pages {
-        if spend
-            .retrieval_ms
-            .saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
-            >= budget.retrieval_ms
-        {
+        if u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX) >= budget.retrieval_ms {
             break;
         }
         let answer = crate::server_search::search(
@@ -2925,6 +3629,544 @@ mod tests {
                 "{term}: {source}"
             );
         }
+    }
+
+    /// The cold review's probe cases, kept as fixtures because five
+    /// passes and seven refusals weren't enough surface for a check
+    /// that gates three writers. A careful model won't propose most of
+    /// these, and the code check exists for the model that doesn't.
+    #[test]
+    fn a_clause_that_negates_asks_or_reports_status_defines_nothing() {
+        for (term, definition, source) in [
+            // Negation governing the gloss, in every shape that carried
+            // it. `not` is a stopword in the word support, so these all
+            // supported "the runner cache" perfectly before.
+            ("frob", "the runner cache", "Frob is not the runner cache."),
+            (
+                "frob",
+                "the runner cache",
+                "Frob is never the runner cache; keep them apart.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob: not the runner cache, despite the name",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob is not yet the runner cache.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob is no longer the runner cache.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob is still not the runner cache.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "The runner cache is not called frob.",
+            ),
+            // Questions, hedges, conditions and corrections.
+            (
+                "frob",
+                "the runner cache",
+                "Maybe frob is the runner cache? Nobody here knows.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob is the runner cache, right?",
+            ),
+            ("frob", "the runner cache", "Frob: the runner cache?"),
+            (
+                "frob",
+                "the runner cache",
+                "I thought frob is the runner cache, but actually it schedules retries.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "If frob is the runner cache, the sweep would have cleared it.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "The ticket says frob is the runner cache, which is wrong.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob is the runner cache. Actually it schedules retries.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob is probably the runner cache.",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob might be the runner cache, nobody checked.",
+            ),
+            // Half of a compound isn't the term.
+            (
+                "frob",
+                "the runner cache blocker",
+                "Anti-frob is the runner cache blocker.",
+            ),
+            (
+                "frob",
+                "the runner cache case",
+                "The non-frob is the runner cache case we already handle.",
+            ),
+            (
+                "frob",
+                "the runner cache job",
+                "The runner_frob is the runner cache job.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "The frob-cache is the runner cache sweep.",
+            ),
+            // Status sections under a heading or a colon, a future
+            // rename, a relative clause about somebody else, and a
+            // term somebody called done.
+            (
+                "frob",
+                "twelve failures in the runner cache",
+                "Frob\nTwelve failures in the runner cache since Tuesday.",
+            ),
+            (
+                "frob",
+                "twelve failures in the runner cache",
+                "Frob\nTwelve failures in the runner cache since Tuesday, all in one lane.",
+            ),
+            (
+                "frob",
+                "platform team owns the runner cache migration",
+                "Frob\nPlatform team owns the runner cache migration and reports Friday.",
+            ),
+            (
+                "frob",
+                "platform team owns the migration",
+                "Frob: platform team owns the migration",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob: will be the runner cache after the rename",
+            ),
+            (
+                "frob",
+                "platform rebuilt last week",
+                "We shipped frob, which platform rebuilt last week, to everyone.",
+            ),
+            (
+                "frob",
+                "reset the runner cache",
+                "We reset the runner cache and called frob done.",
+            ),
+            ("frob", "red again today", "Frob is red again today."),
+            ("frob", "down for maintenance", "Frob: down for maintenance"),
+            // Word support: one invented word among three, repeats
+            // diluting two inventions, and the short first line handing
+            // its next line's words to the gloss.
+            (
+                "frob",
+                "runner cache scheduler",
+                "Frob is the runner cache.",
+            ),
+            (
+                "frob",
+                "runner runner runner cache cache cache scheduler orchestrator",
+                "Frob is the runner cache.",
+            ),
+            (
+                "frob",
+                "a cache for packaging installer results",
+                "Frob: a cache\nPackaging installer results ran later in another lane",
+            ),
+        ] {
+            assert!(
+                !explicit_definition(term, definition, source),
+                "{term} shouldn't file from {source:?}"
+            );
+        }
+    }
+
+    /// The other half of the probe. The miss side matters most in reply
+    /// extraction, where the coding agent already answered: a refused
+    /// reply rides the pending question to its seven-day expiry without
+    /// ever being learned, so the shapes that path produces come first.
+    #[test]
+    fn the_shapes_a_reply_answers_in_still_define() {
+        for (term, definition, source) in [
+            // A hyphenated modifier, which folding used to dissolve
+            // into a preposition or a status word before any check saw
+            // it, and a verb term's `to <verb>`.
+            (
+                "frob",
+                "in-memory cache for runners",
+                "- frob: in-memory cache for runners",
+            ),
+            (
+                "frob",
+                "to rebuild runner caches",
+                "- frob: to rebuild runner caches",
+            ),
+            (
+                "zephyr",
+                "in-memory cache for runner results",
+                "Zephyr: in-memory cache for runner results",
+            ),
+            (
+                "zephyr",
+                "in-memory cache for runner results",
+                "Zephyr\nIn-memory cache for runner results.",
+            ),
+            (
+                "frob",
+                "to rebuild the runner cache",
+                "Frob means to rebuild the runner cache.",
+            ),
+            (
+                "frob",
+                "to rebuild the runner cache",
+                "Frob: to rebuild the runner cache",
+            ),
+            (
+                "frob",
+                "green build marker for the gate",
+                "Frob: green build marker for the gate",
+            ),
+            (
+                "frob",
+                "done-task queue for runners",
+                "Frob: done-task queue for runners",
+            ),
+            (
+                "frob",
+                "down-level cache for runners",
+                "Frob: down-level cache for runners",
+            ),
+            // The rest of what a reply and a document write.
+            ("frob", "retrying", "Frob means retrying."),
+            ("tbh", "honestly", "TBH means honestly."),
+            ("frob", "the AI cache", "Frob is the AI cache."),
+            (
+                "frob",
+                "now the runner cache sweep",
+                "Frob is now the runner cache sweep.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "The runner cache sweep, aka frob, runs nightly.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "The runner cache sweep is known as the frob.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "We call the runner cache sweep the frob.",
+            ),
+            (
+                "CI",
+                "continuous integration checks",
+                "Continuous integration checks (CI) run on every change.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "Frob's the runner cache sweep.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "Frob -- the runner cache sweep",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "Frob\u{2014}the runner cache sweep",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "Frob, or the runner cache sweep, runs nightly.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "Frob? It's the runner cache sweep.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "That would be frob, the thing that sweeps runner caches.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "| frob | the runner cache sweep |",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "- frob: the runner cache sweep\n- zephyr: other thing",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "**Frob** \u{2014} the runner cache sweep.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "1. Frob: the runner cache sweep",
+            ),
+            // Shapes the refusals have to leave alone: a term that
+            // means not doing something, a contrast after the gloss, a
+            // conditional in the clause before, an owner inside a
+            // relative clause, a question the gloss doesn't sit in, and
+            // the descriptive heading the thread fixture rides on.
+            (
+                "quiesce",
+                "not accepting new cache work",
+                "Quiesce means not accepting new cache work.",
+            ),
+            (
+                "quiesce",
+                "no new cache work accepted",
+                "- quiesce: no new cache work accepted",
+            ),
+            (
+                "frob",
+                "the runner cache",
+                "Frob is the runner cache, not the scheduler.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "If a runner restarts, frob is the runner cache sweep.",
+            ),
+            (
+                "frob",
+                "the cache that the platform team owns",
+                "Frob: the cache that the platform team owns",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "Questions? Frob is the runner cache sweep.",
+            ),
+            (
+                "frob",
+                "the runner cache sweep",
+                "Frob is the runner cache sweep. Questions?",
+            ),
+            (
+                "Memory safety",
+                "guest-memory access safety that makes record and replay trustworthy",
+                "Memory safety in guest-memory access, which makes record and replay trustworthy: Alpha fix",
+            ),
+            (
+                "pair",
+                "two workers sharing one slot",
+                "Pair\nTwo workers sharing one slot.",
+            ),
+            (
+                "frob",
+                "the sweep that clears runner caches",
+                "We shipped frob, which clears runner caches nightly, to everyone.",
+            ),
+        ] {
+            assert!(
+                explicit_definition(term, definition, source),
+                "{term} should file from {source:?}"
+            );
+        }
+    }
+
+    /// What a structural check still can't tell apart, said plainly. If
+    /// one of these starts failing, the check learned something and the
+    /// fixture should move; until then nobody should read the refusals
+    /// above as covering them.
+    #[test]
+    fn the_property_copula_and_its_neighbours_are_named_residuals() {
+        for (term, definition, source) in [
+            // The property copula: ownership, cost, a deletion and a
+            // schedule all read as a copula over a supported phrase.
+            (
+                "frob",
+                "owned by the platform team",
+                "Frob is owned by the platform team this quarter.",
+            ),
+            (
+                "frob",
+                "expensive because each run rebuilds images",
+                "Frob is expensive because each run rebuilds images.",
+            ),
+            (
+                "frob",
+                "deleted from the runner cache",
+                "Frob was deleted from the runner cache yesterday.",
+            ),
+            (
+                "frob",
+                "scheduled after the runner cache sweep",
+                "Frob is scheduled after the runner cache sweep.",
+            ),
+            // A status written as a noun phrase, an action item spelled
+            // like a verb term's answer, and a parenthetical instance.
+            (
+                "frob",
+                "the regression from Tuesday",
+                "Frob is the regression from Tuesday, not a service.",
+            ),
+            (
+                "frob",
+                "rerun the sweep after the cache clears",
+                "Frob: rerun the sweep after the cache clears",
+            ),
+            (
+                "frob",
+                "the 3am runner cache run",
+                "Frob (the 3am runner cache run) failed again.",
+            ),
+            (
+                "frob",
+                "the runner cache migration",
+                "We deployed frob, the runner cache migration incident, yesterday.",
+            ),
+            // Case, which this check never sees: whether `Row` answers
+            // only to its exact spelling is a row's own flag, and no
+            // caller passes one in here.
+            (
+                "Row",
+                "a spreadsheet line",
+                "row is a spreadsheet line here",
+            ),
+        ] {
+            assert!(
+                explicit_definition(term, definition, source),
+                "residual, not a definition, and it still passes: {source:?}"
+            );
+        }
+        // The misses that stay misses, each carrying its sources for
+        // whoever asks the coding agent.
+        for (term, definition, source) in [
+            (
+                "frob",
+                "the sweep that clears runner caches nightly",
+                "Frob is the sweep. It clears runner caches nightly.",
+            ),
+            (
+                "frob",
+                "the nightly cleanup of runner caches",
+                "Frob is the sweep that clears build caches each night.",
+            ),
+            (
+                "frob",
+                "rebuilds runner caches",
+                "Frob rebuilds runner caches every night; that's its whole job.",
+            ),
+        ] {
+            assert!(
+                !explicit_definition(term, definition, source),
+                "a real definition this check still misses: {source:?}"
+            );
+        }
+    }
+
+    /// The review's arithmetic, as a fixture. Under a shared retrieval
+    /// pool a first term taking 6,000 ms of a 4,000 ms cap left the
+    /// second 2,000, a 9,000 ms opener left it zero, and five terms
+    /// behind a 9,000 ms opener got 4,000/4,000/3,000/0. Retrieval caps
+    /// belong to each seed now, so the spend another seed ran up isn't
+    /// even an input, and no wall clock has to run to prove it.
+    #[test]
+    fn a_slow_first_term_cant_spend_the_later_terms_retrieval() {
+        let one = Budget {
+            model_calls: 1,
+            retrieval_searches: crate::glossary_query::QUERY_BUDGET,
+            retrieval_ms: 4_000,
+        };
+        for terms in [1, 2, 5, 12] {
+            let batch = one.for_terms(terms);
+            assert_eq!(batch.model_calls, terms, "only model calls pool");
+            assert_eq!(
+                batch.retrieval_caps(4_000),
+                (crate::glossary_query::QUERY_BUDGET, 4_000),
+                "every one of {terms} terms keeps a whole lookup's caps"
+            );
+        }
+        // The caps still narrow to whichever bound is tighter, and they
+        // don't widen past the state's budget or the query budget.
+        assert_eq!(one.retrieval_caps(2_500).1, 2_500);
+        assert_eq!(
+            Budget {
+                retrieval_searches: 2,
+                retrieval_ms: 9_000,
+                ..one
+            }
+            .retrieval_caps(4_000),
+            (2, 4_000)
+        );
+        assert_eq!(
+            Budget {
+                retrieval_searches: usize::MAX,
+                ..one
+            }
+            .retrieval_caps(4_000)
+            .0,
+            crate::glossary_query::QUERY_BUDGET
+        );
+        // Spend still reports the batch whole, overruns included.
+        let mut spend = Spend::default();
+        spend.retrieval_ms = spend.retrieval_ms.saturating_add(9_000);
+        assert_eq!(spend.retrieval_ms, 9_000);
+        assert_eq!(one.for_terms(5).retrieval_caps(4_000).1, 4_000);
+    }
+
+    /// The one grounded verdict the shared closure changes. The old
+    /// text scan looked for the uncollapsed spelling in the parent and
+    /// grounded it on a term the model had just reported unknown.
+    #[test]
+    fn an_unknown_reported_with_two_spaces_still_flags_its_key() {
+        let definitions = vec![
+            defined("alpha lane", "the crew that runs the frob cache"),
+            defined("frob cache", "a cache for runner results"),
+        ];
+        let shown = vec![ShownEntry {
+            id: MessageId("1".into()),
+            body: "the alpha lane warmed the frob cache".into(),
+            settled: false,
+            configured_owner: false,
+            cut: false,
+        }];
+        let set = candidates(&shown, &definitions, Some(&["frob  cache".to_owned()]));
+        assert!(
+            set.unknowns.contains_key("frob cache"),
+            "the key collapses the spacing: {:?}",
+            set.unknowns
+        );
+        let closed = closure(&set.definitions, &set.unknowns, &["alpha lane".into()]);
+        assert_eq!(
+            closed.nodes["alpha lane"].status,
+            Status::Dangling(Dangling::MissingDependency),
+            "a term reported unknown can't ground its parent"
+        );
     }
 
     #[test]

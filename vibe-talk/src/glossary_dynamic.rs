@@ -245,9 +245,22 @@ pub fn row_line(row: &DynamicEntry) -> String {
 /// view bigger than the cap stays whole and compacts again on the next
 /// append, which is dearer than an append and cheaper than forgetting.
 ///
+/// The replacement is synced before and after the rename, the pattern
+/// Daily's receipt already uses. Without that a power loss could
+/// persist the rename without the data, and compaction would turn the
+/// old code's worst loss — one append — into the whole standing view,
+/// tombstones included.
+///
 /// One process lock covers the read, the decision and the write, so two
 /// threads can't compact over each other's row. Another process sharing
-/// the state directory still isn't coordinated, as it never was.
+/// the state directory still isn't coordinated, as it never was, and
+/// compaction widens what that costs: two processes reading the same
+/// old store and both renaming lose one side's row outright, where
+/// `O_APPEND` used to keep both until rotation. A standing view past
+/// the cap also means every append reads and rewrites the whole store
+/// under a lock that's global across paths, on the async worker's
+/// thread. That's cheap at the size anyone has today and unbounded in
+/// principle; both are residuals this slice names rather than fixes.
 ///
 /// Best-effort by contract, like the unknown-terms log: callers warn and
 /// continue on error; a lookup never fails because the glossary write did.
@@ -276,13 +289,29 @@ pub fn append_row(path: &Path, row: &DynamicEntry, max_bytes: u64) -> std::io::R
         }
         // Beside the live file, so the rename stays on one filesystem,
         // and named for this process so a neighbour's temp isn't ours.
+        // Write, sync, rename, then sync the directory: an atomic
+        // rename alone doesn't make the replacement durable.
         let temp = path.with_extension(format!("compacting-{}", std::process::id()));
-        std::fs::write(&temp, text)?;
-        std::fs::rename(&temp, path)?;
+        let written = std::fs::File::create(&temp).and_then(|mut file| {
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+        });
+        written.inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })?;
+        std::fs::rename(&temp, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })?;
         // The live file holds every latest row now, so the backup can
         // only mislead a reader that finds it later. A failure here is
         // harmless: load reads the backup first and the live row wins.
         let _ = std::fs::remove_file(&backup);
+        // One directory sync after both names settle, so the rename
+        // and the backup's removal reach disk together. A store whose
+        // parent can't be named was refused by the write above.
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent).and_then(|dir| dir.sync_all())?;
+        }
         return Ok(());
     }
     let mut file = std::fs::OpenOptions::new()
@@ -462,6 +491,15 @@ mod tests {
         append_row(&path, &scoped("extra", "one more gloss", "c1"), 10).unwrap();
         assert!(!path.with_file_name(GLOSSARY_BACKUP).exists());
         assert_eq!(load_entries(dir.path()).len(), 3);
+        // The syncs around the rename aren't something a fixture can
+        // watch, since nothing here pulls the power. What it can pin is
+        // that the synced replacement is the only file left standing.
+        let held: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(held, [GLOSSARY_FILE], "no temp file outlives compaction");
     }
 }
 

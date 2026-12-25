@@ -26,3 +26,7 @@ The response carries bounded dependencies with term, status, reason, origin and 
 - Phone and desktop stills in both themes show grounded, dangling and unattempted dependencies.
 - Page tests prove the popover never presents a dangling definition as understood.
 - The generated contract is regenerated through its generator, never by hand.
+
+## Note from the #3452 cold review
+
+The terms route still serves a learned row whose source moved, without checking it, so page linking can present a dangling definition as known while the metric calls it ungrounded. Grounding the popover alone won't close that; the route has to answer for it too.

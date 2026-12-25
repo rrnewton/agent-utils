@@ -37,3 +37,7 @@ Enabling Daily enables the whole cycle, with the switch kept as a kill switch. A
 - A fake-provider loop proves the whole thing: a daily run asks, the bridge admits and renders it, an agent answers in the thread, extraction files the sourced definition, and the next warm-up carries it. Prose-only and "not a term" answers have cases too.
 - A pending request survives its week, a late answer counts, a recurring term may be asked once more with its attempt count, and nothing nags forever.
 - Without a writable channel, a classable thread and a configured sender class, no request posts and the record says why.
+
+## Note from the #3452 cold review
+
+A usage miss carries every retrieved source, including ones past the 6,000-character evidence cut the model never saw and link-target hits that may not mention the term at all. Whoever builds the request wants that set narrowed before it points a coding agent at it.
