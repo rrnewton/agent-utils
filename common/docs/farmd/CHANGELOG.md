@@ -9,6 +9,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ### Fixed
 
+- The Windows reinstall wizard defaults to reusing a detected farm connection. Choose **New connection or worker rename** to show the connection-code box.
 - Use a native absolute path in the Windows redirected-install test and make the Linux container and launcher fixtures portable across CI runners.
 
 ## [0.65.0] - 2026-12-24

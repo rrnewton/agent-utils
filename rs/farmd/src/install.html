@@ -38,12 +38,26 @@
 </section>
 <section class="setup-card">
 <h2>Connect to Your Farm</h2>
+<div id="connection-choice" role="radiogroup" aria-label="Farm connection" hidden>
+  <div class="scope-options">
+    <label class="scope-choice" for="connection-reuse">
+      <input id="connection-reuse" name="connection" type="radio" value="reuse" checked>
+      <strong>Reuse existing connection</strong>
+    </label>
+    <label class="scope-choice" for="connection-new">
+      <input id="connection-new" name="connection" type="radio" value="new" aria-controls="connection-code-fields">
+      <strong>New connection or worker rename</strong>
+    </label>
+  </div>
+</div>
+<div id="connection-code-fields" hidden>
 <label for="f-connection-code">Connection code (from Step 2 on your farm portal)</label>
 <div class="code-row">
   <input id="f-connection-code" type="text" autocomplete="off" placeholder="Paste farmd1_... connection code here">
   <button id="paste-code-btn" type="button" class="secondary-btn">Paste</button>
 </div>
 <p id="pairing-status" class="muted">Paste the one-time connection code from your farm portal. farmd redeems it for a private long-lived credential and connects directly over HTTPS.</p>
+</div>
 
 <details class="sub-details">
 <summary>Advanced connection, SSH tunnel &amp; install folders</summary>
