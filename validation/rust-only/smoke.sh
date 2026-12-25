@@ -146,10 +146,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # The environment itself: no Python interpreter on PATH, in the
-# spellings the meter's is_python_name removes, for ASCII names.
-# That's python itself, anything at all after python3., and dots
-# anywhere around at least one digit -- python.12 counts, while
-# dots alone, python3-config and python3x don't. An empty PATH
+# spellings the meter's is_python_name removes. That's python or
+# pypy, an optional version of digits separated by single dots,
+# and an optional single lowercase letter, -config or -dbg --
+# pypy3, python3-config and python3x count, while python.12,
+# python..3, python3. and pythonic don't. Digits and letters are
+# spelled out rather than ranged, since a range follows the
+# locale's collation and the meter's ASCII classes don't. An empty PATH
 # entry means the current directory, trailing colon included, so it
 # isn't skipped, and a name that isn't an executable file isn't an
 # interpreter anyone can run. The split runs with pathname
@@ -177,15 +180,24 @@ for _d in $_path; do
         _unreadable=$_d
         break
     fi
-    for _f in "$_d"/python*; do
+    for _f in "$_d"/python* "$_d"/pypy*; do
         _name=${_f##*/}
         case $_name in
-            python|python3.*) ;;
-            python*)
-                case ${_name#python} in *[!0-9.]*) continue ;; esac
-                case ${_name#python} in *[0-9]*) ;; *) continue ;; esac
-                ;;
+            python*) _rest=${_name#python} ;;
+            pypy*) _rest=${_name#pypy} ;;
             *) continue ;;
+        esac
+        # At most one suffix comes off, so a second one stays behind
+        # and fails the version check. What's left has to be empty
+        # or digits separated by single dots: no other character,
+        # no leading or trailing dot, and no dot beside another.
+        case $_rest in
+            *-config) _rest=${_rest%-config} ;;
+            *-dbg) _rest=${_rest%-dbg} ;;
+            *[abcdefghijklmnopqrstuvwxyz]) _rest=${_rest%?} ;;
+        esac
+        case $_rest in
+            *[!0123456789.]*|.*|*.|*..*) continue ;;
         esac
         if [ -f "$_f" ] && [ -x "$_f" ]; then pyfound=$_f; break 2; fi
     done

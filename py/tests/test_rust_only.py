@@ -7,18 +7,38 @@ known-answer assertions, driven here by scripted fakes.
 
 from __future__ import annotations
 
+import ast
+import importlib.util
+import inspect
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
 
 AU_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _meter() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "check_rust_only", AU_ROOT / "scripts" / "check_rust_only.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+METER = _meter()
 
 
 def test_rust_only_self_test_passes() -> None:
@@ -336,32 +356,254 @@ def test_smoke_missing_binary_is_a_flow_failure(smoke: Smoke) -> None:
     assert "FAIL dirsize" in result.stdout
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "python",
-        "python2",
-        "python3",
-        "python3.12",
-        "python311",
-        "python2.7",
-        # The meter's is_python_name counts these too: dots anywhere
-        # around a digit, and anything at all after python3.
-        "python.12",
-        "python.3",
-        "python..3",
-        "python2.",
-        "python3.",
-        "python3.12-config",
-    ],
+def test_meter_definition_is_pinned_to_the_shell_scan() -> None:
+    """The pinned interpreter definition can't move quietly.
+
+    The smoke can't import the meter, since its whole job is running
+    where no interpreter exists, so the shell scan is a second copy
+    of the definition whether anyone likes it or not. The corpus
+    below proves the current translation, but a corpus catches a
+    redefinition only where the redefinition crosses a name the
+    corpus already holds: a `-abi3` or `-static` suffix, a `cpython`
+    stem, or an extra acceptance in the body of `is_python_name`
+    would move no name the corpus holds, and the next shape is by
+    definition one nobody listed. The predicate alone doesn't carry
+    the alarm either, because `scrubbed_path` is its sole caller and
+    decides what the scrub removes: a `graalpy` condition there, a
+    separate continue, or normalising case or a `.exe` suffix where
+    the name arrives would drop names the smoke keeps while the
+    predicate stood still. A wrapper would do the same work from
+    outside, and `inspect.getsource` unwraps `functools.wraps` by
+    design, so it'll happily show the original function while the
+    wrapper runs. The compiled pattern at runtime doesn't carry it
+    either, because the gate runs Linux. An `.exe` suffix or
+    case-insensitive flags added only where `os.name` reads `nt`
+    still shows exactly the pinned pattern and flags here, whether
+    the branch sits in the one assignment itself, in a variable it
+    reads, or in a helper that compiles for it, and a pattern read
+    from the environment with the pinned one as its default does
+    the same.
+
+    So this pins the assignment that compiles the expression as
+    its syntax tree beside the runtime expression and flags, the
+    predicate whole, the bindings of all three names, and every
+    filter in the scrub. The scrub goes in as its whole syntax
+    tree rather than as a list of the conditions known today,
+    which means a new condition, a seeded `seen`, a helper call or
+    a deletion before the return can't slip between the checks,
+    while comments and formatting there don't red. It isn't a pin
+    on the whole meter, on purpose: `_probe_environ` and the rest
+    of the probe environment sit outside the alarm, so changing
+    what PATH the probe hands the scrub, or unlinking names from
+    the shim afterwards, won't red here. Deliberately dynamic
+    moves sit outside it too -- a `setattr` or `exec` rebinding, or
+    replacing a builtin or import the pinned code resolves, isn't
+    how an innocent edit drifts, and chasing those would pin the
+    whole file. Formatting the predicate does red, though, and so
+    do a caching wrapper over a pinned name and moving the pattern
+    into a named constant, since the assignment has to hold the
+    compile itself. That's the alarm working.
+    """
+    resync = (
+        "the meter's interpreter definition moved: re-sync the shell "
+        "scan in validation/rust-only/smoke.sh and update this pin in "
+        "the same change"
+    )
+    pattern = r"(?:python|pypy)(?:[0-9]+(?:\.[0-9]+)*)?(?:[a-z]|-(?:config|dbg))?"
+    assert isinstance(getattr(METER, "_INTERPRETER", None), re.Pattern), resync
+    assert METER._INTERPRETER.pattern == pattern, resync
+    assert METER._INTERPRETER.flags == re.UNICODE, resync
+    assert inspect.getsource(METER.is_python_name) == (
+        "def is_python_name(name: str) -> bool:\n"
+        '    """Interpreter names the scrub removes: python, python3.12,\n'
+        '    python3.12-config, pypy3, and their kin, never pythonic."""\n'
+        "    return _INTERPRETER.fullmatch(name) is not None\n"
+    ), resync
+
+    # Exactly one binding each, anywhere in the file and in the
+    # runtime-binding forms the walk below names, so a conditional
+    # or runtime rebind counts even where the gate's Linux never
+    # runs it. A type parameter isn't one of them, since its scope
+    # is the annotations and it can't rebind the runtime global
+    # (`ast.TypeVar` doesn't exist on 3.10, either). Attribute and
+    # string-subscript stores join the list, since
+    # `globals()["is_python_name"] = ...` is the same rebinding
+    # spelled sideways. The scrub's own name is protected beside the
+    # predicate's: a wraps wrapper over either function would leave
+    # the pinned source standing while other code ran.
+    tree = ast.parse(
+        (AU_ROOT / "scripts" / "check_rust_only.py").read_text(encoding="utf-8")
+    )
+    protected = ("_INTERPRETER", "is_python_name", "scrubbed_path")
+    bindings: list[tuple[str, str]] = []
+    for node in ast.walk(tree):
+        bound: list[tuple[str, str]] = []
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound = [(node.id, "name")]
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            bound = [(node.name, "definition")]
+        elif isinstance(node, ast.arg):
+            bound = [(node.arg, "parameter")]
+        elif isinstance(node, ast.alias):
+            # A star import could bind any of the three, so it counts
+            # against all of them rather than against none.
+            bound = (
+                [(name, "import") for name in protected]
+                if node.name == "*"
+                else [(node.asname or node.name.split(".")[0], "import")]
+            )
+        elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+            bound = [(node.name, "except")]
+        elif (
+            isinstance(node, (ast.MatchAs, ast.MatchStar))
+            and node.name is not None
+        ):
+            bound = [(node.name, "match")]
+        elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+            bound = [(node.rest, "match")]
+        elif isinstance(node, ast.Attribute) and isinstance(
+            node.ctx, (ast.Store, ast.Del)
+        ):
+            bound = [(node.attr, "attribute")]
+            if isinstance(node.value, ast.Name):
+                # `is_python_name.__code__ = ...` redefines the pinned
+                # function without ever storing to its name.
+                bound.append((node.value.id, "attribute"))
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            bound = [(node.slice.value, "subscript")]
+        bindings.extend(item for item in bound if item[0] in protected)
+    assert sorted(bindings) == [
+        ("_INTERPRETER", "name"),
+        ("is_python_name", "definition"),
+        ("scrubbed_path", "definition"),
+    ], resync
+
+    # The one binding each has to be the top-level definition, not a
+    # nested or conditional one the runtime checks couldn't see move.
+    definitions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in protected
+    }
+    assert sorted(definitions) == ["is_python_name", "scrubbed_path"], resync
+    assignments = [
+        node
+        for node in tree.body
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "_INTERPRETER"
+        )
+        or (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "_INTERPRETER"
+        )
+    ]
+    assert len(assignments) == 1, resync
+
+    # The assignment's right side whole, tree against tree, because
+    # the runtime checks above see only what Linux compiled. Only
+    # the compile itself passes, with an explicit `re.UNICODE` as
+    # its one other form, so a platform branch can't hide where the
+    # walk wouldn't look for one: a check for branches or for the
+    # names the right side mentions would miss a helper that
+    # compiles for the assignment and a pattern read from the
+    # environment, since neither carries a branch here. Comments,
+    # layout and an annotation on the assignment stay free.
+    assignment_value = assignments[0].value
+    assert assignment_value is not None, resync
+    accepted_values = {
+        ast.dump(ast.parse(source, mode="eval").body)
+        for source in (
+            f"re.compile({pattern!r})",
+            f"re.compile({pattern!r}, re.UNICODE)",
+        )
+    }
+    assert ast.dump(assignment_value) in accepted_values, resync
+
+    # The scrub whole, tree against tree. Parsing the expected source
+    # on the running interpreter keeps this honest across the
+    # supported Pythons, whose syntax trees don't all carry the same
+    # fields, and it leaves comments and layout in the scrub free.
+    expected = ast.parse(textwrap.dedent('''\
+        def scrubbed_path(source_path: str, shim_dir: Path) -> str:
+            """A PATH of symlinks to everything on `source_path` except interpreters.
+
+            Only absolute entries count, since an empty or relative one names
+            wherever the caller happened to stand, and a name is claimed only
+            once its link stands, so a broken first entry can't shadow a working
+            command further along the path.
+            """
+            seen: set[str] = set()
+            for directory in source_path.split(os.pathsep):
+                if not directory or not Path(directory).is_absolute():
+                    continue
+                try:
+                    entries = sorted(Path(directory).iterdir())
+                except OSError:
+                    continue
+                for entry in entries:
+                    if entry.name in seen or is_python_name(entry.name):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        (shim_dir / entry.name).symlink_to(entry.resolve())
+                    except OSError:
+                        continue
+                    seen.add(entry.name)
+            return str(shim_dir)
+        ''')).body[0]
+    assert ast.dump(definitions["scrubbed_path"]) == ast.dump(expected), resync
+
+
+# The meter sorts this corpus, because restating its verdict here
+# is how the cases and the shell scan once agreed with each other
+# after the meter had moved, and the pin above is what makes the
+# pinned definition's movement loud rather than the sorting, since
+# a new shape the corpus doesn't hold moves no name between the two
+# tests below.
+# The names probe both stems, a version that's absent, dotted or
+# malformed, and every suffix shape beside its near misses,
+# `-abi3`, `-static` and a `cpython` stem among them, so together
+# they prove the translation the pin freezes.
+INTERPRETER_CANDIDATES = (
+    "python", "pypy", "python2", "python3", "pypy3", "python2.7",
+    "python3.12", "python311", "python3.12.4", "pypy3.10",
+    "python-config", "python3-config", "python2.7-config",
+    "python3.12-config", "pypy3-config", "python3-dbg", "pypy-dbg",
+    "pythonx", "python3x", "python3.12x", "pypy3x",
+    "pythonic", "pypyic", "python.", "python..", "python.12",
+    "python.3", "python..3", "python2.", "python3.", "python3..12",
+    "python3.12.", "pypy.3", "pypy3.", "python3xy", "python3X",
+    "Python3", "python3-configx", "python3-conf", "python3-dbgx",
+    "python3-", "python-3", "python3_12", "python3.12-config-config",
+    "python3-abi3", "python3-static", "cpython3",
+    "python\u0663", "python3\u00e9",
 )
+INTERPRETERS = tuple(n for n in INTERPRETER_CANDIDATES if METER.is_python_name(n))
+KEPT_NAMES = tuple(n for n in INTERPRETER_CANDIDATES if not METER.is_python_name(n))
+
+
+@pytest.mark.parametrize("name", INTERPRETERS)
 def test_smoke_interpreter_spellings(smoke: Smoke, name: str) -> None:
+    """One interpreter at a time, since one found would mask one missed."""
     path = smoke.tools / name
     path.write_text("#!/bin/sh\n")
     path.chmod(0o755)
     result = smoke.run()
     assert result.returncode == 1
     assert "FAIL environment" in result.stdout
+    assert str(path) in result.stdout, result.stdout
 
 
 @pytest.mark.parametrize("path", ["{tools}:", ":{tools}", "{tools}::{tools}"])
@@ -391,22 +633,19 @@ def test_smoke_scratch_does_not_survive(smoke: Smoke) -> None:
     assert list((smoke.root / "t").iterdir()) == []
 
 
-def test_smoke_pythonic_is_not_an_interpreter(smoke: Smoke) -> None:
-    path = smoke.tools / "pythonic"
-    path.write_text("#!/bin/sh\n")
-    path.chmod(0o755)
-    assert "PASS environment" in smoke.run().stdout
+def test_smoke_names_the_meter_keeps_are_not_interpreters(smoke: Smoke) -> None:
+    """Kept names can share a run, unlike interpreters.
 
-
-@pytest.mark.parametrize(
-    "name", ["python.", "python..", "python3-config", "python3x", "python2.7-config"]
-)
-def test_smoke_names_the_meter_keeps_are_not_interpreters(smoke: Smoke, name: str) -> None:
-    """Dots alone aren't a version, and a suffix only counts after python3."""
-    path = smoke.tools / name
-    path.write_text("#!/bin/sh\n")
-    path.chmod(0o755)
-    assert "PASS environment" in smoke.run().stdout
+    A scan that counts any one of them names it in the failure,
+    while separate runs couldn't show more.
+    """
+    assert INTERPRETERS and KEPT_NAMES
+    for name in KEPT_NAMES:
+        path = smoke.tools / name
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+    result = smoke.run()
+    assert "PASS environment" in result.stdout, result.stdout
 
 
 @pytest.mark.parametrize("holding", ["a[1]", "a1"])

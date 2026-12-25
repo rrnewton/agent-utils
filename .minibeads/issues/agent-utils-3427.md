@@ -112,12 +112,46 @@ exists to give. The scratch directory is checked before it's
 used, and an interrupt or a termination exits with its own status
 instead of cleaning up and carrying on.
 
-The interpreter scan follows the spellings the base meter's
-`is_python_name` removes, for ASCII names: `python` itself, anything
-at all after `python3.`, and dots anywhere around at least one
-digit, so `python.12` counts while dots alone, `python3-config` and
-`python3x` don't. Empty PATH entries are included, trailing colon
-and all, and the split runs with pathname expansion off, because an
+The interpreter scan follows the spellings the meter's
+`is_python_name` removes, as #3405 check-cli-residue redefined it:
+`python` or `pypy`, an optional version of digits separated by single
+dots, and an optional single lowercase letter, `-config` or `-dbg`,
+so `pypy3`, `python3-config` and `python3x` count while
+`python.12`, `python..3` and `python3.` don't. The smoke can't import
+the meter, since its whole job is running where no interpreter exists,
+so the scan is a second copy and the test has to make drift loud. It
+imports the meter to sort its candidate names rather than restating the
+verdict, and it pins the definition the shell was written against:
+the assignment that compiles the expression as its syntax tree
+beside the runtime expression and flags, the predicate whole, the
+bindings of `_INTERPRETER`, `is_python_name` and `scrubbed_path`,
+and every filter in the scrub that calls the predicate, which goes
+in as its whole syntax tree rather than as a list of the conditions
+known today.
+Sorting alone wouldn't do it, because a corpus catches a redefinition
+only where the redefinition crosses a name the corpus already holds:
+a `-abi3` or `-static` suffix, a `cpython` stem, or an extra acceptance
+in the function's body moves no name the corpus holds. The predicate
+alone wouldn't either, since the scrub is its sole caller and a
+`graalpy` condition there, a separate continue, or normalising case
+or a `.exe` suffix where the name arrives would drop names the smoke
+keeps, while a `functools.wraps` wrapper over either function would
+leave the pinned source standing and run other code. The compiled
+pattern at runtime wouldn't carry the alarm either, because the gate
+runs Linux: an `.exe` suffix or case-insensitive flags added only
+where `os.name` reads `nt` would show exactly the pinned pattern
+here, whether the branch sat in the one assignment itself, in a
+variable it reads or in a helper that compiles for it, so the
+assignment has to hold the compile itself, with an explicit
+`re.UNICODE` as its one other form. So a move in the
+pinned definition reds by name until somebody re-syncs the scan and
+updates the pin together, while the corpus proves the current
+translation. This isn't a pin on the whole meter, on purpose:
+`_probe_environ` and the rest of the probe environment sit outside the
+alarm, as do deliberately dynamic moves such as a `setattr` rebinding
+or replacing a builtin or import the pinned code resolves, because
+those aren't how an innocent edit drifts.
+Empty PATH entries are included, trailing colon and all, and the split runs with pathname expansion off, because an
 entry called `a[1]` is that directory rather than whichever sibling
 an expansion lands on. Only an executable file counts, because a
 name nobody can run isn't an interpreter, and `pythonic` stays
@@ -130,12 +164,10 @@ the smoke couldn't read the entry, rather than claiming it found an
 interpreter it didn't see. Nothing else moves: a
 readable-but-unsearchable entry, an entry with neither permission,
 a missing entry and a file entry can't hand the shell a command,
-and the scrub already drops a directory it can't iterate. The ASCII
-limit is real if narrow: the meter's Python
-`isdigit` also scrubs a non-ASCII digit suffix, and a POSIX shell in
-an environment chosen for having no interpreter can't classify that
-locale-independently. No installed interpreter spells its name that
-way, and a scrubbed PATH has already lost it either way.
+and the scrub already drops a directory it can't iterate. The shell
+spells its digits and letters out rather than ranging them, since a
+range follows the locale's collation and the meter's ASCII classes
+don't, so a non-ASCII digit or letter stays kept in any locale.
 
 Compatibility is the point for a script the DAG and the container
 both call, so the argv, the defaults, the environment variables,
@@ -158,9 +190,14 @@ refusal where the fixtures aren't there.
 - Help runs nothing and makes no scratch, and a command line the
   script can't use refuses at exit 2 before any flow.
 - An empty PATH entry finds an interpreter in the current directory,
-  the base meter's ASCII spellings all count and the names it keeps
-  don't, a PATH entry isn't pathname-expanded into its sibling, and
-  an unrunnable name doesn't count. A searchable but unreadable
+  the spellings the imported meter removes all count and the names
+  it keeps don't, a move in the pinned definition -- the assignment
+  that compiles the expression, the predicate, their bindings or
+  every filter in the scrub -- reds on the pin in the test until
+  the scan and the pin are re-synced
+  together, with `_probe_environ` and the probe environment outside
+  the alarm on purpose, a PATH entry
+  isn't pathname-expanded into its sibling, and an unrunnable name doesn't count. A searchable but unreadable
   entry, an empty entry in an unreadable directory included, fails
   the environment flow by name without claiming an interpreter,
   while entries that can't hand the shell a command stay clean.
@@ -196,21 +233,25 @@ failure, or an environment red the base doesn't share, would be the
 real signal. Nobody should read the predicted red as a tool failure,
 or a skip as proof.
 
-The scan's claim is against the base meter, and #3405
-check-cli-residue changes that meter under it. The branch
-`mu-shadow/cli-check-residue` doesn't only carry the checker: it
-redefines `is_python_name` as a regular expression over `python` and
-`pypy`, with an optional dotted version and an optional
-single-letter, `-config` or `-dbg` suffix, without touching the
-smoke, and its `run_functional` still hands the smoke the caller's
-environment and the candidate as given. Against that meter the smoke
-would miss `pypy3`, `python3-config` and `python2.7-config`, while
-counting `python.12` and `python3.` that the meter keeps, so "the
-meter's spellings" stops being true the moment both slices sit in
-one tree. The paths don't overlap outside `CHANGELOG.md`, which is
-exactly why nobody would notice. This slice doesn't chase an
-unlanded definition or pay the fifth path; whoever lands second
-re-syncs the scan and its cases in the same combined tree.
+The coupling this issue recorded is settled in the combined tree.
+#3405 check-cli-residue redefined `is_python_name` as a regular
+expression over `python` and `pypy`, with an optional dotted version
+and an optional single-letter, `-config` or `-dbg` suffix, without
+touching the smoke, and the paths don't overlap outside
+`CHANGELOG.md`, which is exactly why nobody would have noticed: the
+old scan missed `pypy3`, `python3-config` and `python2.7-config`
+while counting `python.12` and `python3.` that the meter keeps, and
+its cases hardcoded the old spellings, so a green gate would have
+shown none of it. Whoever landed second owed the re-sync, and this
+batch is second, so the scan now follows the new meter in POSIX
+shell, while the cases read the meter and pin the assignment that
+compiles the expression, the predicate, their bindings and every
+filter in the scrub, since reading the meter alone would let a shape
+the corpus doesn't hold -- or a filter in the predicate's sole
+caller, or a platform branch the gate's Linux never compiles --
+sail through green. Its `run_functional`
+still hands the smoke the caller's environment and the candidate as
+given, which is the checker fix above and stays owed.
 
 Whoever lands this still owes one run against built binaries,
 including the relative spelling, with PATH scrubbed of Python so the
