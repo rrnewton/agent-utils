@@ -25,6 +25,182 @@ pub struct InputRef {
     pub output: String,
 }
 
+fn default_cas_publish() -> bool {
+    true
+}
+
+fn default_artifact_ttl_secs() -> u64 {
+    86_400
+}
+
+fn default_required_true() -> bool {
+    true
+}
+
+/// Minimum retention TTL (seconds) for CAS-published DAG outputs.
+pub const MIN_ARTIFACT_TTL_SECS: u64 = 60;
+/// Maximum retention TTL (seconds) for CAS-published DAG outputs.
+pub const MAX_ARTIFACT_TTL_SECS: u64 = 7 * 86_400;
+
+/// Content-addressed artifact output declaration on a producer graph node.
+///
+/// Outputs with `cas_publish = true` are hashed on completion and published
+/// under the opaque zero-leak CAS key `blobs/sha256/<first2>/<64hex>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactOutput {
+    /// Output filename/relative path produced by this node (e.g. `bins-web.tar.zst`).
+    pub name: String,
+    /// Whether the worker publishes this output into content-addressed storage.
+    #[serde(default = "default_cas_publish")]
+    pub cas_publish: bool,
+    /// Ephemeral CAS retention TTL in seconds (default 24h; allowed 60s..=7d).
+    #[serde(default = "default_artifact_ttl_secs")]
+    pub ttl_secs: u64,
+    /// Optional MIME / media type hint (e.g. `application/zstd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+}
+
+/// Content-addressed artifact input edge on a consumer graph node.
+///
+/// Either references an upstream node's declared output (`from_node` + `output`,
+/// which also implies a DAG dependency edge) or a pre-pinned content digest
+/// (`sha256`, 64 lowercase hex), or both (upstream edge + pinned digest check).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactInput {
+    /// Upstream node name in the same graph (implies dependency edge when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_node: Option<String>,
+    /// Declared output name produced by `from_node`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Optional pre-pinned 64-lowercase-hex SHA-256 content handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Read-only mount/stage path visible to the consumer (e.g. `/inputs/bins-web.tar.zst`).
+    pub mount_as: String,
+    /// Whether this artifact must be present before the consumer starts.
+    #[serde(default = "default_required_true")]
+    pub required: bool,
+}
+
+/// Verified content-addressed artifact handle with zero-leak CAS blob key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactBlobHandle {
+    /// 64 lowercase hex SHA-256 digest of the artifact bytes.
+    pub sha256: String,
+    /// Exact byte length of the artifact.
+    pub bytes: u64,
+}
+
+impl ArtifactBlobHandle {
+    /// Build a validated handle, refusing malformed SHA-256 digests.
+    pub fn new(sha256: impl Into<String>, bytes: u64) -> Result<Self, String> {
+        let sha256 = sha256.into();
+        opaque_blob_key(&sha256)?;
+        Ok(Self { sha256, bytes })
+    }
+
+    /// Return the strictly opaque zero-leak CAS key `blobs/sha256/<ab>/<64hex>`.
+    pub fn blob_key(&self) -> Result<String, String> {
+        opaque_blob_key(&self.sha256)
+    }
+}
+
+/// Planned content-addressed artifact transfer edge produced by [`plan_artifact_edges`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedArtifactEdge {
+    /// Consumer node name receiving this artifact.
+    pub consumer_node: String,
+    /// Upstream producer node name (`None` for pre-pinned external CAS blobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_node: Option<String>,
+    /// Declared output name on the producer (`None` for external pre-pinned blobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    /// Pre-pinned SHA-256 digest if known at plan time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Opaque zero-leak CAS key (`blobs/sha256/<ab>/<64hex>`) when `sha256` is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_key: Option<String>,
+    /// Read-only destination path inside the consumer job.
+    pub mount_as: String,
+    /// Whether this input is required before the consumer starts.
+    pub required: bool,
+    /// Retention TTL in seconds inherited from the producer output (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Validate a 64-lowercase-hex SHA-256 digest and format its zero-leak CAS key
+/// (`blobs/sha256/<first2>/<64hex>`). Contains zero repo, branch, commit, or
+/// experiment identifiers so worker hosts and caches remain anonymous.
+pub fn opaque_blob_key(sha256: &str) -> Result<String, String> {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "bad-artifact-sha256: expected 64 lowercase hex chars, got {sha256:?}"
+        ));
+    }
+    Ok(format!("blobs/sha256/{}/{}", &sha256[..2], sha256))
+}
+
+fn validate_safe_artifact_relpath(path: &str, field: &str) -> Result<(), String> {
+    if path.is_empty() || path.len() > 256 {
+        return Err(format!(
+            "bad-artifact-path: {field} must be 1..=256 bytes, got len {}",
+            path.len()
+        ));
+    }
+    if path.starts_with('/') || path.contains('\\') || path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "bad-artifact-path: {field} {path:?} must be a clean relative path"
+        ));
+    }
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "bad-artifact-path: {field} {path:?} contains invalid path segment {seg:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_mount_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.len() > 256 {
+        return Err(format!(
+            "bad-artifact-path: mount_as must be 1..=256 bytes, got len {}",
+            path.len()
+        ));
+    }
+    if path.contains('\\') || path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "bad-artifact-path: mount_as {path:?} contains control chars or backslashes"
+        ));
+    }
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    if trimmed.is_empty() {
+        return Err("bad-artifact-path: mount_as cannot be root '/'".into());
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "bad-artifact-path: mount_as {path:?} contains invalid path segment {seg:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One node in a submitted dependency graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +214,13 @@ pub struct GraphNode {
     /// implies a dependency edge on `from_node`).
     #[serde(default)]
     pub input_refs: Vec<InputRef>,
+    /// Optional content-addressed artifact outputs published by this node.
+    #[serde(default)]
+    pub artifact_outputs: Vec<ArtifactOutput>,
+    /// Optional content-addressed artifact inputs consumed by this node (any
+    /// entry with `from_node` also implies a dependency edge on `from_node`).
+    #[serde(default)]
+    pub artifact_inputs: Vec<ArtifactInput>,
     /// Optional DAGMan retry count on non-zero exit (0 = no DAGMan retries).
     #[serde(default)]
     pub retries: u32,
@@ -70,6 +253,9 @@ pub struct GraphNodeLink {
     /// Optional output references from upstream nodes.
     #[serde(default)]
     pub input_refs: Vec<InputRef>,
+    /// Optional content-addressed artifact inputs consumed by this node.
+    #[serde(default)]
+    pub artifact_inputs: Vec<ArtifactInput>,
 }
 
 /// Effective dependency-resolved status of one node.
@@ -83,8 +269,9 @@ pub struct ResolvedNodeState {
     pub reason: String,
 }
 
-/// Normalized parent list for one node: union of `after` and
-/// `input_refs[].from_node`, deduplicated in deterministic order.
+/// Normalized parent list for one node: union of `after`,
+/// `input_refs[].from_node`, and `artifact_inputs[].from_node`, deduplicated
+/// in deterministic order.
 pub fn effective_parents(node: &GraphNode) -> Vec<String> {
     let mut set = BTreeSet::new();
     for p in &node.after {
@@ -92,6 +279,11 @@ pub fn effective_parents(node: &GraphNode) -> Vec<String> {
     }
     for r in &node.input_refs {
         set.insert(r.from_node.clone());
+    }
+    for a in &node.artifact_inputs {
+        if let Some(p) = &a.from_node {
+            set.insert(p.clone());
+        }
     }
     set.into_iter().collect()
 }
@@ -129,6 +321,23 @@ pub fn validate_graph(manifest: &GraphManifest) -> Result<Vec<String>, String> {
         if by_name.insert(n.node.as_str(), n).is_some() {
             return Err(format!("duplicate-graph-node: {:?}", n.node));
         }
+        // Validate content-addressed artifact_outputs declared on this node.
+        let mut seen_outputs: BTreeSet<&str> = BTreeSet::new();
+        for out in &n.artifact_outputs {
+            validate_safe_artifact_relpath(&out.name, "artifact_outputs[].name")?;
+            if !(MIN_ARTIFACT_TTL_SECS..=MAX_ARTIFACT_TTL_SECS).contains(&out.ttl_secs) {
+                return Err(format!(
+                    "bad-artifact-ttl: node {:?} output {:?} ttl_secs={} outside {}..={}",
+                    n.node, out.name, out.ttl_secs, MIN_ARTIFACT_TTL_SECS, MAX_ARTIFACT_TTL_SECS
+                ));
+            }
+            if !seen_outputs.insert(out.name.as_str()) {
+                return Err(format!(
+                    "duplicate-artifact-output: node {:?} declares {:?} twice",
+                    n.node, out.name
+                ));
+            }
+        }
     }
 
     let mut in_degree: BTreeMap<&str, usize> = BTreeMap::new();
@@ -139,6 +348,64 @@ pub fn validate_graph(manifest: &GraphManifest) -> Result<Vec<String>, String> {
     }
 
     for n in &manifest.nodes {
+        // Validate content-addressed artifact_inputs on this node (mount uniqueness,
+        // digest syntax, and upstream producer output binding).
+        let mut seen_mounts: BTreeSet<&str> = BTreeSet::new();
+        for art in &n.artifact_inputs {
+            validate_safe_mount_path(&art.mount_as)?;
+            if !seen_mounts.insert(art.mount_as.as_str()) {
+                return Err(format!(
+                    "duplicate-artifact-mount: node {:?} mounts {:?} twice",
+                    n.node, art.mount_as
+                ));
+            }
+            if let Some(sha) = &art.sha256 {
+                opaque_blob_key(sha)?;
+            }
+            match (&art.from_node, &art.output) {
+                (Some(from_node), Some(output)) => {
+                    validate_safe_artifact_relpath(output, "artifact_inputs[].output")?;
+                    if from_node == &n.node {
+                        return Err(format!(
+                            "graph-cycle: node {:?} cannot consume its own artifact {:?}",
+                            n.node, output
+                        ));
+                    }
+                    let Some(&parent_node) = by_name.get(from_node.as_str()) else {
+                        return Err(format!(
+                            "unknown-graph-parent: node {:?} artifact_input references missing parent {:?}",
+                            n.node, from_node
+                        ));
+                    };
+                    let in_art_outs = parent_node
+                        .artifact_outputs
+                        .iter()
+                        .any(|o| o.name == *output);
+                    let in_spec_outs = parent_node.spec.outputs.contains(output);
+                    if !in_art_outs && !in_spec_outs {
+                        return Err(format!(
+                            "unknown-parent-artifact: node {:?} requests {:?} from parent {:?}, which does not declare it",
+                            n.node, output, from_node
+                        ));
+                    }
+                }
+                (None, None) => {
+                    if art.sha256.is_none() {
+                        return Err(format!(
+                            "bad-artifact-input: node {:?} mount {:?} must set (from_node, output) and/or sha256",
+                            n.node, art.mount_as
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "bad-artifact-input: node {:?} mount {:?} must set both from_node and output together",
+                        n.node, art.mount_as
+                    ));
+                }
+            }
+        }
+
         let parents = effective_parents(n);
         for p in &parents {
             if p == &n.node {
@@ -209,6 +476,48 @@ pub fn validate_graph(manifest: &GraphManifest) -> Result<Vec<String>, String> {
         ));
     }
     Ok(order)
+}
+
+/// Validate a [`GraphManifest`] and return deterministic content-addressed
+/// artifact transfer edges ordered by topological consumer node then `mount_as`.
+pub fn plan_artifact_edges(manifest: &GraphManifest) -> Result<Vec<PlannedArtifactEdge>, String> {
+    let order = validate_graph(manifest)?;
+    let by_name: BTreeMap<&str, &GraphNode> = manifest
+        .nodes
+        .iter()
+        .map(|n| (n.node.as_str(), n))
+        .collect();
+    let mut edges = Vec::new();
+    for consumer_name in &order {
+        let consumer = by_name[consumer_name.as_str()];
+        let mut node_edges = Vec::with_capacity(consumer.artifact_inputs.len());
+        for art in &consumer.artifact_inputs {
+            let blob_key = match &art.sha256 {
+                Some(sha) => Some(opaque_blob_key(sha)?),
+                None => None,
+            };
+            let ttl_secs = match (&art.from_node, &art.output) {
+                (Some(p), Some(out_name)) => by_name
+                    .get(p.as_str())
+                    .and_then(|pn| pn.artifact_outputs.iter().find(|o| o.name == *out_name))
+                    .map(|o| o.ttl_secs),
+                _ => None,
+            };
+            node_edges.push(PlannedArtifactEdge {
+                consumer_node: consumer.node.clone(),
+                producer_node: art.from_node.clone(),
+                output_name: art.output.clone(),
+                sha256: art.sha256.clone(),
+                blob_key,
+                mount_as: art.mount_as.clone(),
+                required: art.required,
+                ttl_secs,
+            });
+        }
+        node_edges.sort_by(|a, b| a.mount_as.cmp(&b.mount_as));
+        edges.extend(node_edges);
+    }
+    Ok(edges)
 }
 
 /// Render an HTCondor DAGMan `.dag` file from a validated [`GraphManifest`]
@@ -393,6 +702,8 @@ mod tests {
                     node: "eval".into(),
                     after: vec!["train".into()],
                     input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
                     retries: 0,
                     spec: sample_spec("pipe-01-eval", &[]),
                 },
@@ -403,6 +714,8 @@ mod tests {
                         from_node: "prod_b".into(),
                         output: "out/b.bin".into(),
                     }],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
                     retries: 1,
                     spec: sample_spec("pipe-01-train", &["out/model.bin"]),
                 },
@@ -410,6 +723,8 @@ mod tests {
                     node: "prod_a".into(),
                     after: vec![],
                     input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
                     retries: 0,
                     spec: sample_spec("pipe-01-prod-a", &["out/a.bin"]),
                 },
@@ -417,6 +732,8 @@ mod tests {
                     node: "prod_b".into(),
                     after: vec![],
                     input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
                     retries: 0,
                     spec: sample_spec("pipe-01-prod-b", &["out/b.bin"]),
                 },
@@ -478,24 +795,28 @@ mod tests {
                 job_id: "job-000001".into(),
                 parents: vec![],
                 input_refs: vec![],
+                artifact_inputs: vec![],
             },
             GraphNodeLink {
                 node: "prod_b".into(),
                 job_id: "job-000002".into(),
                 parents: vec![],
                 input_refs: vec![],
+                artifact_inputs: vec![],
             },
             GraphNodeLink {
                 node: "train".into(),
                 job_id: "job-000003".into(),
                 parents: vec!["prod_a".into(), "prod_b".into()],
                 input_refs: vec![],
+                artifact_inputs: vec![],
             },
             GraphNodeLink {
                 node: "eval".into(),
                 job_id: "job-000004".into(),
                 parents: vec!["train".into()],
                 input_refs: vec![],
+                artifact_inputs: vec![],
             },
         ];
 
@@ -541,5 +862,195 @@ mod tests {
         let r = resolve_dag_node_states(&links, &ready);
         assert_eq!(r["train"].state, "queued");
         assert_eq!(r["eval"].state, "waiting");
+    }
+
+    #[test]
+    fn validates_split_ci_artifact_edges_and_opaque_blob_keys() {
+        let pinned_sha = "ab".repeat(32);
+        let manifest = GraphManifest {
+            schema: GRAPH_SCHEMA.into(),
+            idempotency_key: "ci-split-01".into(),
+            nodes: vec![
+                GraphNode {
+                    node: "n0".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![
+                        ArtifactOutput {
+                            name: "bins-web.tar.zst".into(),
+                            cas_publish: true,
+                            ttl_secs: 86_400,
+                            media_type: Some("application/zstd".into()),
+                        },
+                        ArtifactOutput {
+                            name: "nextest.tar.zst".into(),
+                            cas_publish: true,
+                            ttl_secs: 86_400,
+                            media_type: Some("application/zstd".into()),
+                        },
+                    ],
+                    artifact_inputs: vec![],
+                    retries: 0,
+                    spec: sample_spec("ci-split-01-n0", &["build_result.json"]),
+                },
+                GraphNode {
+                    node: "n1".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![ArtifactInput {
+                        from_node: Some("n0".into()),
+                        output: Some("nextest.tar.zst".into()),
+                        sha256: None,
+                        mount_as: "/inputs/nextest.tar.zst".into(),
+                        required: true,
+                    }],
+                    retries: 0,
+                    spec: sample_spec("ci-split-01-n1", &["shard_result.json"]),
+                },
+                GraphNode {
+                    node: "n2".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![
+                        ArtifactInput {
+                            from_node: Some("n0".into()),
+                            output: Some("bins-web.tar.zst".into()),
+                            sha256: None,
+                            mount_as: "/inputs/bins-web.tar.zst".into(),
+                            required: true,
+                        },
+                        ArtifactInput {
+                            from_node: None,
+                            output: None,
+                            sha256: Some(pinned_sha.clone()),
+                            mount_as: "/inputs/weights.safetensors".into(),
+                            required: true,
+                        },
+                    ],
+                    retries: 0,
+                    spec: sample_spec("ci-split-01-n2", &["shard_result.json"]),
+                },
+            ],
+        };
+
+        let order = validate_graph(&manifest).unwrap();
+        assert_eq!(order, vec!["n0", "n1", "n2"]);
+        // artifact_inputs automatically imply DAG parent edges even when `after` is empty.
+        assert_eq!(effective_parents(&manifest.nodes[1]), vec!["n0"]);
+        assert_eq!(effective_parents(&manifest.nodes[2]), vec!["n0"]);
+
+        let edges = plan_artifact_edges(&manifest).unwrap();
+        assert_eq!(edges.len(), 3);
+        assert_eq!(edges[0].consumer_node, "n1");
+        assert_eq!(edges[0].output_name.as_deref(), Some("nextest.tar.zst"));
+        assert_eq!(edges[0].ttl_secs, Some(86_400));
+
+        // n2 never receives nextest.tar.zst; its pinned external blob has an opaque CAS key.
+        let n2_edges: Vec<&PlannedArtifactEdge> =
+            edges.iter().filter(|e| e.consumer_node == "n2").collect();
+        assert_eq!(n2_edges.len(), 2);
+        assert_eq!(n2_edges[0].output_name.as_deref(), Some("bins-web.tar.zst"));
+        assert_eq!(
+            n2_edges[1].blob_key.as_deref(),
+            Some(format!("blobs/sha256/ab/{pinned_sha}").as_str())
+        );
+
+        let handle = ArtifactBlobHandle::new(pinned_sha.clone(), 12345).unwrap();
+        let key = handle.blob_key().unwrap();
+        assert_eq!(key, format!("blobs/sha256/ab/{pinned_sha}"));
+        assert!(!key.contains("deepscry"));
+    }
+
+    #[test]
+    fn refuses_invalid_artifact_edges_digests_paths_and_cycles() {
+        let mut m = three_stage_manifest();
+        m.nodes[2].artifact_outputs.push(ArtifactOutput {
+            name: "bins-web.tar.zst".into(),
+            cas_publish: true,
+            ttl_secs: 86_400,
+            media_type: None,
+        });
+
+        // 1. Unknown parent artifact refused.
+        let mut bad_out = m.clone();
+        bad_out.nodes[0].artifact_inputs.push(ArtifactInput {
+            from_node: Some("prod_a".into()),
+            output: Some("nonexistent.tar.zst".into()),
+            sha256: None,
+            mount_as: "/inputs/a".into(),
+            required: true,
+        });
+        assert!(validate_graph(&bad_out)
+            .unwrap_err()
+            .starts_with("unknown-parent-artifact:"));
+
+        // 2. Malformed SHA-256 refused (uppercase or short).
+        let mut bad_sha = m.clone();
+        bad_sha.nodes[0].artifact_inputs.push(ArtifactInput {
+            from_node: None,
+            output: None,
+            sha256: Some("ABCDEF".into()),
+            mount_as: "/inputs/blob".into(),
+            required: true,
+        });
+        assert!(validate_graph(&bad_sha)
+            .unwrap_err()
+            .starts_with("bad-artifact-sha256:"));
+
+        // 3. Path traversal in mount_as refused.
+        let mut bad_mount = m.clone();
+        bad_mount.nodes[0].artifact_inputs.push(ArtifactInput {
+            from_node: Some("prod_a".into()),
+            output: Some("bins-web.tar.zst".into()),
+            sha256: None,
+            mount_as: "/inputs/../etc/passwd".into(),
+            required: true,
+        });
+        assert!(validate_graph(&bad_mount)
+            .unwrap_err()
+            .starts_with("bad-artifact-path:"));
+
+        // 4. Duplicate mount_as on same consumer refused.
+        let mut dup_mount = m.clone();
+        let edge = ArtifactInput {
+            from_node: Some("prod_a".into()),
+            output: Some("bins-web.tar.zst".into()),
+            sha256: None,
+            mount_as: "/inputs/same".into(),
+            required: true,
+        };
+        dup_mount.nodes[0].artifact_inputs.push(edge.clone());
+        dup_mount.nodes[0].artifact_inputs.push(edge);
+        assert!(validate_graph(&dup_mount)
+            .unwrap_err()
+            .starts_with("duplicate-artifact-mount:"));
+
+        // 5. Invalid TTL refused.
+        let mut bad_ttl = m.clone();
+        bad_ttl.nodes[2].artifact_outputs[0].ttl_secs = 10;
+        assert!(validate_graph(&bad_ttl)
+            .unwrap_err()
+            .starts_with("bad-artifact-ttl:"));
+
+        // 6. Cycle introduced solely via artifact_inputs refused.
+        let mut cyc = m.clone();
+        cyc.nodes[0].artifact_outputs.push(ArtifactOutput {
+            name: "eval.json".into(),
+            cas_publish: true,
+            ttl_secs: 3600,
+            media_type: None,
+        });
+        cyc.nodes[2].artifact_inputs.push(ArtifactInput {
+            from_node: Some("eval".into()),
+            output: Some("eval.json".into()),
+            sha256: None,
+            mount_as: "/inputs/eval.json".into(),
+            required: true,
+        });
+        assert!(validate_graph(&cyc)
+            .unwrap_err()
+            .starts_with("graph-cycle:"));
     }
 }
