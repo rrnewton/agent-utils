@@ -36,8 +36,11 @@
 //! than buffering a large output whole — the trait takes the directory
 //! precisely so it can).
 
+use crate::cas_resolver::{estimate_transfer_weight, PeerLease, ResolutionTier};
+use crate::dag::ArtifactBlobHandle;
 use crate::*;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 /// The client verbs, in CLI order. The trait below has these methods and
@@ -310,6 +313,209 @@ pub fn evaluate_queue_health(
         recommended_submit_slot_hours: round2(recommended),
         action,
     }
+}
+
+/// Worker locality and slot availability snapshot used for content-addressed
+/// DAG artifact scheduling (`FARMD_DAG_ARTIFACT_ROUTING_SPEC_20261226.md` §4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerLocality {
+    /// Worker identity.
+    pub worker_id: String,
+    /// Optional locality zone (`eu-hel1`, `home-lan-<hash8>`, `us-ash`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_zone: Option<String>,
+    /// Verified SHA-256 digests already warm in this worker's local CAS (Tier 0).
+    #[serde(default)]
+    pub local_digests: BTreeSet<String>,
+    /// Currently busy slots on this worker (secondary tie-breaker after transfer weight).
+    pub busy_slots: u64,
+    /// Currently claimable free slots on this worker.
+    pub free_slots: u64,
+}
+
+impl WorkerLocality {
+    /// Build a [`WorkerLocality`] view from a live [`WorkerRecord`] and its warm local digests.
+    pub fn from_worker_record(rec: &WorkerRecord, local_digests: BTreeSet<String>) -> Self {
+        let free_slots = if rec.ad.can_claim && !rec.ad.vetoed {
+            rec.ad.slots.saturating_sub(rec.ad.running)
+        } else {
+            0
+        };
+        Self {
+            worker_id: rec.id.clone(),
+            net_zone: rec.ad.net_zone.clone(),
+            local_digests,
+            busy_slots: rec.ad.running,
+            free_slots,
+        }
+    }
+}
+
+/// Content-addressed artifact requirement for locality-aware scheduling.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRequirement {
+    /// Required 64-lowercase-hex SHA-256 digest.
+    pub sha256: String,
+    /// Exact artifact byte size used to estimate transfer weight.
+    pub bytes: u64,
+    /// Network zones currently holding a live, unexpired Tier 1 peer lease for `sha256`.
+    #[serde(default)]
+    pub peer_zones: BTreeSet<String>,
+}
+
+impl ArtifactRequirement {
+    /// Construct an [`ArtifactRequirement`] from a verified [`ArtifactBlobHandle`]
+    /// and the current set of [`PeerLease`] records at `now_unix_secs`.
+    pub fn from_peers(
+        handle: &ArtifactBlobHandle,
+        peers: &[PeerLease],
+        now_unix_secs: u64,
+    ) -> Self {
+        let peer_zones = peers
+            .iter()
+            .filter(|p| p.expires_unix_secs >= now_unix_secs && !p.net_zone.is_empty())
+            .map(|p| p.net_zone.clone())
+            .collect();
+        Self {
+            sha256: handle.sha256.clone(),
+            bytes: handle.bytes,
+            peer_zones,
+        }
+    }
+}
+
+/// Deterministic locality score for placing a DAG node on a candidate worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerLocalityScore {
+    /// Candidate worker identity.
+    pub worker_id: String,
+    /// Total estimated transfer weight across all required artifacts (lower is better).
+    pub estimated_transfer_weight: u64,
+    /// Count of artifacts satisfied by Tier 0 (`LocalCas`).
+    pub local_hits: usize,
+    /// Count of artifacts satisfied by Tier 1 (`SameZonePeer`).
+    pub same_zone_hits: usize,
+    /// Count of artifacts requiring Tier 2 (`PresignedRemote`).
+    pub remote_fetches: usize,
+    /// Best resolved tier per required artifact SHA-256.
+    pub best_tiers: Vec<(String, ResolutionTier)>,
+}
+
+/// Deterministic locality score for a pull worker selecting among ready DAG jobs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobLocalityScore {
+    /// Candidate job/node identifier.
+    pub job_id: String,
+    /// Total estimated transfer weight for this worker to fetch the job's artifacts.
+    pub estimated_transfer_weight: u64,
+    /// Count of Tier 0 (`LocalCas`) hits.
+    pub local_hits: usize,
+    /// Count of Tier 1 (`SameZonePeer`) hits.
+    pub same_zone_hits: usize,
+    /// Count of Tier 2 (`PresignedRemote`) fetches.
+    pub remote_fetches: usize,
+}
+
+/// Estimate the total content-addressed artifact transfer weight for running
+/// a node with `requirements` on `worker`.
+pub fn score_worker_locality(
+    worker: &WorkerLocality,
+    requirements: &[ArtifactRequirement],
+) -> WorkerLocalityScore {
+    let mut weight: u64 = 0;
+    let mut local_hits = 0usize;
+    let mut same_zone_hits = 0usize;
+    let mut remote_fetches = 0usize;
+    let mut best_tiers = Vec::with_capacity(requirements.len());
+
+    for req in requirements {
+        let tier = if worker.local_digests.contains(&req.sha256) {
+            local_hits += 1;
+            ResolutionTier::LocalCas
+        } else if worker
+            .net_zone
+            .as_deref()
+            .is_some_and(|z| req.peer_zones.contains(z))
+        {
+            same_zone_hits += 1;
+            ResolutionTier::SameZonePeer
+        } else {
+            remote_fetches += 1;
+            ResolutionTier::PresignedRemote
+        };
+        weight = weight.saturating_add(estimate_transfer_weight(req.bytes, tier));
+        best_tiers.push((req.sha256.clone(), tier));
+    }
+
+    WorkerLocalityScore {
+        worker_id: worker.worker_id.clone(),
+        estimated_transfer_weight: weight,
+        local_hits,
+        same_zone_hits,
+        remote_fetches,
+        best_tiers,
+    }
+}
+
+/// Rank candidate workers by lowest artifact transfer weight, breaking ties by
+/// fewest busy slots and then deterministically by `worker_id`.
+pub fn rank_workers_by_locality(
+    workers: &[WorkerLocality],
+    requirements: &[ArtifactRequirement],
+) -> Vec<WorkerLocalityScore> {
+    let mut scored: Vec<(WorkerLocalityScore, u64)> = workers
+        .iter()
+        .map(|w| (score_worker_locality(w, requirements), w.busy_slots))
+        .collect();
+    scored.sort_by(|(sa, busy_a), (sb, busy_b)| {
+        sa.estimated_transfer_weight
+            .cmp(&sb.estimated_transfer_weight)
+            .then_with(|| busy_a.cmp(busy_b))
+            .then_with(|| sa.worker_id.cmp(&sb.worker_id))
+    });
+    scored.into_iter().map(|(s, _)| s).collect()
+}
+
+/// Select the best claimable (`free_slots > 0`) worker for a DAG node's artifacts.
+pub fn select_best_worker_for_artifacts(
+    workers: &[WorkerLocality],
+    requirements: &[ArtifactRequirement],
+) -> Option<WorkerLocalityScore> {
+    let claimable: Vec<WorkerLocality> = workers
+        .iter()
+        .filter(|w| w.free_slots > 0)
+        .cloned()
+        .collect();
+    rank_workers_by_locality(&claimable, requirements)
+        .into_iter()
+        .next()
+}
+
+/// Pull-worker locality ranking: rank ready DAG jobs for `worker` so heavy
+/// artifacts stick to local/same-zone workers before spilling cross-zone.
+pub fn rank_jobs_for_worker_locality(
+    worker: &WorkerLocality,
+    jobs: &[(String, Vec<ArtifactRequirement>)],
+) -> Vec<JobLocalityScore> {
+    let mut scored: Vec<JobLocalityScore> = jobs
+        .iter()
+        .map(|(job_id, reqs)| {
+            let s = score_worker_locality(worker, reqs);
+            JobLocalityScore {
+                job_id: job_id.clone(),
+                estimated_transfer_weight: s.estimated_transfer_weight,
+                local_hits: s.local_hits,
+                same_zone_hits: s.same_zone_hits,
+                remote_fetches: s.remote_fetches,
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        a.estimated_transfer_weight
+            .cmp(&b.estimated_transfer_weight)
+            .then_with(|| a.job_id.cmp(&b.job_id))
+    });
+    scored
 }
 
 /// One scheduler backend, as the farmd client CLI sees it.
@@ -958,5 +1164,102 @@ mod tests {
         assert_eq!(qh.grade, "OK");
         assert_eq!(qh.runway_hours, 5.0);
         assert_eq!(qh.recommended_submit_slot_hours, 0.0);
+    }
+
+    #[test]
+    fn locality_scheduler_prefers_local_cas_then_same_zone_then_remote_and_pull_ranks_jobs() {
+        use super::{
+            rank_jobs_for_worker_locality, select_best_worker_for_artifacts, ArtifactRequirement,
+            WorkerLocality,
+        };
+        use crate::cas_resolver::{sha256_hex_bytes, PeerLease, ResolutionTier};
+        use crate::dag::ArtifactBlobHandle;
+        use std::collections::BTreeSet;
+
+        let bins_sha = sha256_hex_bytes(b"bins-web-260mb");
+        let nextest_sha = sha256_hex_bytes(b"nextest-1540mb");
+        let bins_handle = ArtifactBlobHandle::new(&bins_sha, 260_000_000).unwrap();
+        let nextest_handle = ArtifactBlobHandle::new(&nextest_sha, 1_540_000_000).unwrap();
+
+        let now = 1_800_000_000u64;
+        let eu_peer = PeerLease {
+            worker_id: "farm-b-eu".into(),
+            net_zone: "eu-hel1".into(),
+            peer_base_url: "http://10.0.0.10:18998".into(),
+            bearer_token: "tok".into(),
+            expires_unix_secs: now + 600,
+        };
+        let req_nextest =
+            ArtifactRequirement::from_peers(&nextest_handle, std::slice::from_ref(&eu_peer), now);
+        let req_bins = ArtifactRequirement::from_peers(&bins_handle, &[eu_peer], now);
+
+        let us_idle = WorkerLocality {
+            worker_id: "wgpc-us".into(),
+            net_zone: Some("us-ash".into()),
+            local_digests: BTreeSet::new(),
+            busy_slots: 0,
+            free_slots: 4,
+        };
+        let eu_busy = WorkerLocality {
+            worker_id: "farm-s-eu".into(),
+            net_zone: Some("eu-hel1".into()),
+            local_digests: BTreeSet::new(),
+            busy_slots: 2,
+            free_slots: 1,
+        };
+        let mut warm_set = BTreeSet::new();
+        warm_set.insert(nextest_sha.clone());
+        let eu_warm = WorkerLocality {
+            worker_id: "farm-warm-eu".into(),
+            net_zone: Some("eu-hel1".into()),
+            local_digests: warm_set,
+            busy_slots: 3,
+            free_slots: 1,
+        };
+        let eu_full = WorkerLocality {
+            worker_id: "farm-full-eu".into(),
+            net_zone: Some("eu-hel1".into()),
+            local_digests: [nextest_sha.clone()].into_iter().collect(),
+            busy_slots: 4,
+            free_slots: 0,
+        };
+
+        // 1. Warm LocalCas wins (weight 0), ignoring full workers with 0 free_slots.
+        let best = select_best_worker_for_artifacts(
+            &[
+                us_idle.clone(),
+                eu_busy.clone(),
+                eu_warm.clone(),
+                eu_full.clone(),
+            ],
+            std::slice::from_ref(&req_nextest),
+        )
+        .unwrap();
+        assert_eq!(best.worker_id, "farm-warm-eu");
+        assert_eq!(best.estimated_transfer_weight, 0);
+        assert_eq!(best.local_hits, 1);
+        assert_eq!(best.best_tiers[0].1, ResolutionTier::LocalCas);
+
+        // 2. Without warm worker, same-zone EU worker beats idle cross-zone US worker.
+        let best_no_warm = select_best_worker_for_artifacts(
+            &[us_idle.clone(), eu_busy.clone()],
+            std::slice::from_ref(&req_nextest),
+        )
+        .unwrap();
+        assert_eq!(best_no_warm.worker_id, "farm-s-eu");
+        assert_eq!(best_no_warm.same_zone_hits, 1);
+        assert_eq!(best_no_warm.estimated_transfer_weight, 1_540_000_000 / 20);
+
+        // 3. Pull-worker ranking on US desktop prefers light bins-web (260 MB) over heavy nextest (1.54 GB).
+        let pull_order = rank_jobs_for_worker_locality(
+            &us_idle,
+            &[
+                ("job-nextest".into(), vec![req_nextest]),
+                ("job-bins".into(), vec![req_bins]),
+            ],
+        );
+        assert_eq!(pull_order[0].job_id, "job-bins");
+        assert_eq!(pull_order[1].job_id, "job-nextest");
+        assert!(pull_order[0].estimated_transfer_weight < pull_order[1].estimated_transfer_weight);
     }
 }

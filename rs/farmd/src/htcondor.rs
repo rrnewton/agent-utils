@@ -1762,6 +1762,7 @@ impl HtCondorScheduler {
                     budget_percent,
                     budget_reason,
                     mode_offer: None,
+                    net_zone: None,
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.

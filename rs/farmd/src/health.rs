@@ -1203,6 +1203,7 @@ mod tests {
                 budget_reason: None,
                 mode_offer: None,
                 gpu_tflops: None,
+                net_zone: None,
             },
         }
     }
