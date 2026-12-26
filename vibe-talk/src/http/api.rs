@@ -687,6 +687,13 @@ pub const MAX_HINT_BODY_BYTES: usize = 1_024;
 /// permits the retry again. Producers and consumers must therefore tolerate an occasional duplicate.
 /// A producer must keep at most one request per channel in flight and settle an uncertain result
 /// before sending a later event, because the opaque event id carries no ordering information.
+///
+/// An event the hub can only hold in memory, because the state store wouldn't answer the
+/// classification it needed, answers `503 store_unavailable` with a `Retry-After` rather than
+/// an acknowledgement (`#3470`). The contract already says a producer retries a `5xx` and
+/// settles it before sending anything later for the channel, so the adapter keeps
+/// responsibility for the one message nothing here can read again, and its retry under the
+/// same event id deduplicates where the drain published the held copy first.
 pub async fn ingest_event(
     State(state): State<AppState>,
     request: Request,
@@ -822,9 +829,8 @@ pub async fn ingest_event(
     // (`#3470`), which holds a publish it would otherwise drop while the
     // store is away. This route is the case that matters most, since it
     // refuses a channel this server polls: nothing here will read the
-    // message again, and an adapter told its definition answer was a
-    // duplicate wouldn't send it again either. A delete classes nothing
-    // and always goes through, so it carries no failure.
+    // message again. A delete classes nothing and always goes through,
+    // so it carries no failure.
     let unclassed = if kind == crate::live::LiveKind::Delete {
         message.content_html = String::new();
         message.heading = None;
@@ -843,7 +849,7 @@ pub async fn ingest_event(
     if kind != crate::live::LiveKind::Create {
         state.read_ahead.forget(&channel_id, &message.id);
     }
-    let accepted = state.live.publish_ingested_inner(
+    let published = state.live.publish_ingested_inner(
         event_id,
         kind,
         historical,
@@ -851,6 +857,19 @@ pub async fn ingest_event(
         message,
         unclassed,
     );
+    if published == crate::live::Published::Held {
+        // Held in memory alone (`#3470`), and this channel's only source
+        // is the caller. The drain may well publish the copy first, but
+        // an acknowledgement would promise what a restart can't keep, so
+        // the adapter retries under the same event id instead.
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "store_unavailable",
+            "the state store could not answer, so this event is not accepted yet; retry it under the same event id",
+        )
+        .with_retry_after(std::time::Duration::from_secs(5)));
+    }
+    let accepted = published == crate::live::Published::New;
     let status = if accepted {
         StatusCode::ACCEPTED
     } else {
@@ -3506,69 +3525,57 @@ pub struct TranscriptDayQuery {
 const TRANSCRIPT_WINDOW: u16 = 50;
 
 /// `GET /api/v1/transcripts`: the Transcripts index — classed day-threads,
-/// newest day first, then agent. Store-only; no upstream read. A thread
+/// newest day first, then agent. No upstream read: each channel this
+/// server answers for resolves from its store rows and the copy's own
+/// evidence, in memory, and the index lists what that view classes
+/// (`#3470`). Reading store rows first and resolving only the channels
+/// they named made this the one surface whose answer depended on what
+/// you opened first — layout already hid a trace standing in the copy,
+/// while the index didn't include it, so for a while it was nowhere, and
+/// without a store it stayed nowhere. The routing rule runs both ways
+/// now: every raw surface excludes exactly what this lists. A thread
 /// with a system row isn't listed whatever transcript row it also holds
 /// (`#3453`), surfaced included, because the resolved view never calls it a
-/// transcript and its home is the channel it stands in.
+/// transcript and its home is the channel it stands in. A trace root no
+/// thread has claimed yet isn't listed either, since there's no thread
+/// to open; a join promotes it and it appears then.
 pub async fn transcripts(
     State(state): State<AppState>,
     ReadScope(caller): ReadScope,
     Query(query): Query<TranscriptsQuery>,
 ) -> Result<Json<crate::contract::TranscriptsResponse>, ApiError> {
     let _ = query.limit;
-    let channels = ops::channels(&state).await;
-    let by_id: std::collections::HashMap<String, crate::model::ChannelInfo> = channels
-        .into_iter()
-        .map(|channel| (channel.id.as_str().to_owned(), channel))
-        .collect();
-    let rows = match state.store.transcript_threads().await {
-        Ok(rows) => rows,
-        Err(crate::store::StoreError::Unavailable(_)) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    // There's no all-channels system query, so the channels the rows name
-    // are asked one at a time. Deriving them from the rows keeps a disabled
-    // store answering an empty index, while a backend failure after the
-    // transcript read succeeded propagates rather than listing infrastructure.
-    let mut classed_system: std::collections::HashSet<(String, String)> =
-        std::collections::HashSet::new();
-    let mut asked: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for row in &rows {
-        if by_id.contains_key(row.channel.as_str()) && asked.insert(row.channel.0.clone()) {
-            // The resolved view, not store rows alone (`#3470` cold
-            // review): a title-only system thread with a transcript row
-            // listed here and then refused on open, which is exactly the
-            // case the doc comment claims can't happen.
-            let classification = ops::resolved_classification(
-                &state,
-                &row.channel,
-                ops::Writes::in_memory_for(caller),
-            )
-            .await?;
-            for thread in classification
-                .system_thread_ids()
-                .into_iter()
-                .chain(classification.surfaced_thread_ids())
-            {
-                classed_system.insert((row.channel.0.clone(), thread));
-            }
+    let mut transcripts = Vec::new();
+    // One resolve per channel, since the copy's evidence is a channel's
+    // own. A configured store that can't answer propagates, as loading
+    // does everywhere: guessing empty would list nothing beside raw
+    // surfaces that refuse to guess at all. An unavailable store isn't
+    // that case, and the copy classes what it proves.
+    for channel in ops::channels(&state).await {
+        let classification =
+            ops::resolved_classification(&state, &channel.id, ops::Writes::in_memory_for(caller))
+                .await?;
+        for (thread_id, class) in classification.transcripts() {
+            transcripts.push(crate::contract::TranscriptThreadInfo {
+                channel: channel.clone(),
+                thread_id: thread_id.clone(),
+                agent: class.agent.clone(),
+                team: class.team.clone(),
+                day: class.day.clone(),
+                source: class.source.as_str(),
+            });
         }
     }
-    let transcripts = rows
-        .into_iter()
-        .filter(|row| !classed_system.contains(&(row.channel.0.clone(), row.thread_id.clone())))
-        .filter_map(|row| {
-            let channel = by_id.get(row.channel.as_str())?.clone();
-            Some(crate::contract::TranscriptThreadInfo {
-                channel,
-                thread_id: row.thread_id,
-                agent: row.class.agent,
-                team: row.class.team,
-                day: row.class.day,
-                source: row.class.source.as_str(),
-            })
-        })
-        .collect();
+    // The store query's own order, with the channel last so two identical
+    // copies answer identically where a day, an agent and a thread id tie.
+    transcripts.sort_by(|left, right| {
+        right
+            .day
+            .cmp(&left.day)
+            .then_with(|| left.agent.cmp(&right.agent))
+            .then_with(|| left.thread_id.cmp(&right.thread_id))
+            .then_with(|| left.channel.id.cmp(&right.channel.id))
+    });
     Ok(Json(crate::contract::TranscriptsResponse {
         transcripts,
         untrusted_content_notice: untrusted::NOTICE,

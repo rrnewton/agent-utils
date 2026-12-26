@@ -21,6 +21,7 @@ use http_body_util::BodyExt as _;
 use serde_json::{json, Value};
 use slack_fake::{plain, thread, ts, Fake, FakeState, TOKEN};
 use tower::ServiceExt as _;
+use vibe_talk::chat::{ChatClient as _, SelfAuthor};
 use vibe_talk::model::{ChannelId, MessageId};
 use vibe_talk::providers::ChatRouter;
 use vibe_talk::state::AppState;
@@ -696,4 +697,398 @@ async fn one_of_his_put_back_before_its_live_decision_landed_stays_put_back() {
     assert!(todo(&b.state, WRITE_CHANNEL, WRITE_TOKEN)
         .await
         .contains(&pushed.0));
+}
+
+// --- `#3470`: the account this server posts as, once an identity read teaches it ------------
+//
+// The real Discord-protocol client's `self_author_id` reads its token
+// alone, while `self_author` also takes an identity read that already
+// landed. The accounts behind surfacing used to come from the id alone,
+// so the pending gate failed closed and then opened onto a set that
+// didn't name the bot — and a bridge, whose identity read answers without
+// a pending window at all, wasn't covered by waiting in the first place.
+// The unit test beside the client asserts those enums (token `"abc"`,
+// posting identity `"42"`); these follow the same shapes through the real
+// router, where surfacing is terminal. `FakeDiscord` models the client's
+// facts rather than the enum, so a fixture can't ask for a state that
+// client can't be in.
+
+const SYSTEM_T0: i64 = 1_787_054_400_000;
+const SYSTEM_MINUTE: i64 = 60_000;
+/// Ada, seeded first because the fake numbers authors as it meets them and
+/// the configuration has to name her before the server starts.
+const SYSTEM_OWNER: &str = "2000000000000000001";
+/// The bot this server posts as, seeded second.
+const SYSTEM_BOT: &str = "2000000000000000002";
+const WEEKLY: &str = "3000000000000000009";
+const DEFINITION_ANSWER: &str = "Definition answer: a gate is the validation run.";
+const OWNER_THANKS: &str = "Thanks, that definition works for me.";
+
+struct Weekly {
+    state: AppState,
+    fake: Arc<vibe_talk::discord::fake::FakeDiscord>,
+    store: Arc<FakeStore>,
+    channel: ChannelId,
+    title: String,
+    root: MessageId,
+    answer: MessageId,
+}
+
+/// Ordinary work either side of a weekly thread holding only the bot's own
+/// answer, with the bot configured as one of the owner's accounts beside
+/// Ada herself. That owner side is the whole question: the strict inbound
+/// test excludes selves first, precisely so an owner who called a shared
+/// bot account his own shouldn't have every agent answer surface the
+/// thread, and an accounts set that doesn't name the bot has nothing
+/// there to exclude.
+fn weekly_bot_answer() -> Weekly {
+    let text = testing::config_toml()
+        + &format!("\n[owner]\nuser_ids = [\"{SYSTEM_OWNER}\", \"{SYSTEM_BOT}\"]\n");
+    let (state, fake, store) = testing::state_with_store_from_toml(&text);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    fake.seed_at(&channel, "Ada", "ordinary before", SYSTEM_T0);
+    let root = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        &title,
+        WEEKLY,
+        true,
+        None,
+        Some(SYSTEM_T0 + 10 * SYSTEM_MINUTE),
+    );
+    let answer = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        DEFINITION_ANSWER,
+        WEEKLY,
+        false,
+        Some(&root),
+        Some(SYSTEM_T0 + 12 * SYSTEM_MINUTE),
+    );
+    fake.seed_at(
+        &channel,
+        "Ada",
+        "ordinary after",
+        SYSTEM_T0 + 20 * SYSTEM_MINUTE,
+    );
+    assert_eq!(
+        fake.author_id("Ada").map(|id| id.0),
+        Some(SYSTEM_OWNER.to_owned()),
+        "the fixture's owner"
+    );
+    assert_eq!(
+        fake.author_id("agent-bot").map(|id| id.0),
+        Some(SYSTEM_BOT.to_owned()),
+        "the fixture's bot"
+    );
+    // The identity read names the bot the fixture seeded from.
+    fake.set_identity_id(SYSTEM_BOT);
+    Weekly {
+        state,
+        fake,
+        store,
+        channel,
+        title,
+        root,
+        answer,
+    }
+}
+
+fn message_texts(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| message["content"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn weekly_detail(w: &Weekly) -> Value {
+    get(
+        &w.state,
+        &format!(
+            "/api/v1/channels/{WRITE_CHANNEL}/timeline?view=thread&thread_id={WEEKLY}&limit=50"
+        ),
+        WRITE_TOKEN,
+    )
+    .await
+}
+
+async fn weekly_main(w: &Weekly) -> Value {
+    get(
+        &w.state,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await
+}
+
+/// The weekly thread stays infrastructure: detail says nothing, Main holds
+/// only the ordinary work, the store's row carries no surfacing, and the
+/// bot's system messages took no read state. Detail goes first, because
+/// that's the read that meets the answer itself; Main follows, since a
+/// surfacing either of them derived would show in the other and in the row.
+async fn weekly_stays_hidden(w: &Weekly, when: &str) {
+    let detail = weekly_detail(w).await;
+    assert!(
+        message_texts(&detail).is_empty(),
+        "{when}: detail showed the weekly thread: {detail}"
+    );
+    let main = weekly_main(w).await;
+    assert_eq!(
+        message_texts(&main),
+        ["ordinary before", "ordinary after"],
+        "{when}: Main: {main}"
+    );
+    weekly_row_unsurfaced(w, when).await;
+}
+
+/// No surfacing written, and nothing decided: what a hidden thread's row
+/// and read state have to say, for a read that didn't go through Main.
+async fn weekly_row_unsurfaced(w: &Weekly, when: &str) {
+    let row = w
+        .store
+        .system_thread(&w.channel, WEEKLY)
+        .await
+        .expect("reads")
+        .unwrap_or_else(|| panic!("{when}: the read classed no weekly thread"));
+    assert_eq!(row.surfaced_ms, None, "{when}: surfacing is terminal here");
+    assert!(
+        w.store
+            .own_decided(&w.channel, &[w.root.clone(), w.answer.clone()])
+            .await
+            .expect("decided")
+            .is_empty(),
+        "{when}: system traffic took read state"
+    );
+}
+
+/// Ada joins the weekly thread herself, in the chat app.
+fn owner_joins(w: &Weekly) -> MessageId {
+    w.fake.seed_thread_at(
+        &w.channel,
+        "Ada",
+        OWNER_THANKS,
+        WEEKLY,
+        false,
+        Some(&w.root),
+        Some(SYSTEM_T0 + 15 * SYSTEM_MINUTE),
+    )
+}
+
+/// The whole exchange is ordinary work now, the row says when, and Ada's
+/// reply took the read state a still-system sighting would have denied it.
+async fn weekly_surfaced(w: &Weekly, thanks: &MessageId, when: &str) {
+    let detail = weekly_detail(w).await;
+    assert_eq!(
+        message_texts(&detail),
+        [w.title.as_str(), DEFINITION_ANSWER, OWNER_THANKS],
+        "{when}: detail: {detail}"
+    );
+    let main = weekly_main(w).await;
+    assert!(
+        message_texts(&main).iter().any(|text| text == &w.title),
+        "{when}: Main didn't bring the root back: {main}"
+    );
+    let row = w
+        .store
+        .system_thread(&w.channel, WEEKLY)
+        .await
+        .expect("reads")
+        .expect("the weekly row");
+    assert!(row.surfaced_ms.is_some(), "{when}: no surfacing recorded");
+    assert!(
+        w.store
+            .own_decided(&w.channel, std::slice::from_ref(thanks))
+            .await
+            .expect("decided")
+            .contains(thanks),
+        "{when}: her reply wasn't decided at its first ordinary sight"
+    );
+}
+
+#[tokio::test]
+async fn a_self_learned_from_an_identity_read_doesnt_surface_its_own_answer() {
+    // The blocker's own shape, in order. Nothing has taught the account yet,
+    // so surfacing waits; then the identity read startup spawns lands, and
+    // the gate opens onto accounts that have to name the bot it just learned.
+    // Before the fix this second pair of reads showed the whole exchange and
+    // wrote `surfaced_ms`, beside pending and token-known controls that
+    // stayed hidden.
+    let w = weekly_bot_answer();
+    w.fake.start_without_a_self_account();
+    assert_eq!(w.fake.self_author(), SelfAuthor::Pending);
+    weekly_stays_hidden(&w, "pending").await;
+
+    assert_eq!(w.fake.identity().await.expect("identity").id, SYSTEM_BOT);
+    assert_eq!(
+        w.fake.self_author(),
+        SelfAuthor::Known(SYSTEM_BOT.to_owned())
+    );
+    assert_eq!(
+        w.fake.self_author_id(),
+        None,
+        "the token still carries nothing, which is what the accounts can't rest on"
+    );
+    weekly_stays_hidden(&w, "learned, the bot's answer alone").await;
+
+    // And the guard isn't simply refusing everything from here on.
+    let thanks = owner_joins(&w);
+    weekly_surfaced(&w, &thanks, "Ada joined after the self landed").await;
+}
+
+#[tokio::test]
+async fn a_reply_made_while_the_self_was_pending_surfaces_once_it_lands() {
+    // Waiting records no negative, in any of the three consumers: the read
+    // that met Ada's reply while the account was pending surfaced nothing
+    // and decided nothing, so the first read after the identity lands asks
+    // again and brings the whole exchange back.
+    let w = weekly_bot_answer();
+    w.fake.start_without_a_self_account();
+    let thanks = owner_joins(&w);
+    weekly_stays_hidden(&w, "pending, Ada already in the thread").await;
+    assert!(
+        w.store
+            .own_decided(&w.channel, std::slice::from_ref(&thanks))
+            .await
+            .expect("decided")
+            .is_empty(),
+        "own-read decided a still-system sighting"
+    );
+
+    w.fake.identity().await.expect("identity");
+    weekly_surfaced(&w, &thanks, "the self landed").await;
+}
+
+#[tokio::test]
+async fn a_token_known_self_and_a_bridge_self_keep_their_answers_hidden() {
+    // The control that always worked: a bot token carries its account, so
+    // there's no pending window and no identity read to rest on.
+    let w = weekly_bot_answer();
+    w.fake.carry_self_account_in_token(SYSTEM_BOT);
+    assert_eq!(w.fake.self_author_id().as_deref(), Some(SYSTEM_BOT));
+    assert_eq!(w.fake.posting_identity(), None);
+    weekly_stays_hidden(&w, "token-known").await;
+    let thanks = owner_joins(&w);
+    weekly_surfaced(&w, &thanks, "token-known, Ada joined").await;
+
+    // A bridge reaches known more plainly, and without ever having been
+    // pending: its token isn't a snowflake, nothing promises its
+    // `/users/@me` will answer, and then it does. No read goes through the
+    // router in the unavailable state, deliberately — a bridge with no self
+    // at all still surfaces on this server's own request, which #3470 names
+    // as a residual rather than something this guard claims.
+    let w = weekly_bot_answer();
+    w.fake.be_a_bridge();
+    w.fake.start_without_a_self_account();
+    assert!(!w.fake.is_discord_itself());
+    assert_eq!(w.fake.self_author(), SelfAuthor::Unavailable);
+    assert_eq!(w.fake.identity().await.expect("identity").id, SYSTEM_BOT);
+    assert_eq!(
+        w.fake.self_author(),
+        SelfAuthor::Known(SYSTEM_BOT.to_owned())
+    );
+    assert_eq!(w.fake.self_author_id(), None);
+    weekly_stays_hidden(&w, "bridge, learned without a pending window").await;
+    let thanks = owner_joins(&w);
+    weekly_surfaced(&w, &thanks, "bridge, Ada joined").await;
+}
+
+#[tokio::test]
+async fn a_learned_selfs_ordinary_messages_start_done_as_a_token_known_ones_do() {
+    // Own-read takes the same accounts, and here the bot is configured as
+    // nobody: not the owner, not a coding agent, and no who-is-who choice.
+    // The account this server posts as is his by that rule alone, so how the
+    // server learned it shouldn't decide whether its ordinary words start
+    // read. While it's pending nothing is decided either way, which is what
+    // leaves the next sight free.
+    let text = testing::config_toml() + &format!("\n[owner]\nuser_ids = [\"{SYSTEM_OWNER}\"]\n");
+    let (state, fake, store) = testing::state_with_store_from_toml(&text);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let his = fake.seed_at(&channel, "Ada", "a question", SYSTEM_T0);
+    let bots = fake.seed_at(
+        &channel,
+        "agent-bot",
+        "posted through this server",
+        SYSTEM_T0 + SYSTEM_MINUTE,
+    );
+    fake.set_identity_id(SYSTEM_BOT);
+    fake.start_without_a_self_account();
+
+    assert_eq!(
+        todo(&state, WRITE_CHANNEL, WRITE_TOKEN).await,
+        set_of([&bots])
+    );
+    assert!(
+        store
+            .own_decided(&channel, std::slice::from_ref(&bots))
+            .await
+            .expect("decided")
+            .is_empty(),
+        "a message from an account nobody knows yet was decided once"
+    );
+
+    fake.identity().await.expect("identity");
+    assert_eq!(fake.self_author_id(), None);
+    assert!(
+        todo(&state, WRITE_CHANNEL, WRITE_TOKEN).await.is_empty(),
+        "the learned self's ordinary message didn't start Done"
+    );
+    assert_eq!(held(&store, WRITE_CHANNEL).await, set_of([&his, &bots]));
+}
+
+#[tokio::test]
+async fn the_timeline_and_slow_harnesses_carry_the_self_account_state() {
+    // `#3471` taught both wrappers its three new forwards and neither got
+    // `self_author`, so teaching the fake alone would have let the state
+    // vanish in the harness most timeline tests read through. The timeline
+    // half goes through the router rather than stopping at the enum: a
+    // wrapper that dropped the state would answer `Unavailable` from the
+    // trait's default, and the bot's answer would surface the thread.
+    let mut w = weekly_bot_answer();
+    w.fake.start_without_a_self_account();
+    w.state
+        .replace_chat(Arc::new(testing::TimelineChat::new(w.fake.clone())));
+    assert_eq!(w.state.chat.self_author(), SelfAuthor::Pending);
+    let detail = weekly_detail(&w).await;
+    assert!(
+        message_texts(&detail).is_empty(),
+        "pending through TimelineChat: {detail}"
+    );
+    weekly_row_unsurfaced(&w, "pending through TimelineChat").await;
+
+    // The identity read goes through the router and the harness too.
+    assert_eq!(
+        w.state.chat.identity().await.expect("identity").id,
+        SYSTEM_BOT
+    );
+    assert_eq!(
+        w.state.chat.self_author(),
+        SelfAuthor::Known(SYSTEM_BOT.to_owned())
+    );
+    assert_eq!(w.state.chat.self_author_id(), None);
+    let detail = weekly_detail(&w).await;
+    assert!(
+        message_texts(&detail).is_empty(),
+        "learned through TimelineChat, the bot's answer alone: {detail}"
+    );
+    weekly_row_unsurfaced(&w, "learned through TimelineChat").await;
+
+    // `SlowChat` serves no timeline, so its half is the state itself, in
+    // each shape the fake can be in.
+    let slow = testing::SlowChat::new(w.fake.clone(), std::time::Duration::ZERO);
+    assert_eq!(slow.self_author(), SelfAuthor::Known(SYSTEM_BOT.to_owned()));
+    assert_eq!(slow.self_author_id(), None);
+    w.fake.start_without_a_self_account();
+    assert_eq!(slow.self_author(), SelfAuthor::Pending);
+    w.fake.carry_self_account_in_token(SYSTEM_BOT);
+    assert_eq!(slow.self_author_id().as_deref(), Some(SYSTEM_BOT));
+    w.fake.be_a_bridge();
+    w.fake.start_without_a_self_account();
+    assert_eq!(slow.self_author(), SelfAuthor::Unavailable);
+    assert!(!slow.is_discord_itself());
 }

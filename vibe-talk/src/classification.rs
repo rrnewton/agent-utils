@@ -59,7 +59,10 @@ use crate::own_read::{Accounts, Choice};
 use crate::store::{
     merge_system_thread, now_ms, StateStore, StoreError, SystemThreadRecord, SystemThreadRow,
 };
-use crate::system_threads::{definition_week_of_root, definition_week_of_summary, SystemThread};
+use crate::system_threads::{
+    definition_week_of_root, definition_week_of_summary, held_name_of_summary, HeldNameObservation,
+    SystemThread,
+};
 use crate::threads::{MessageThread, ThreadSummary, TimelinePage};
 use crate::transcripts::{class_of_title, ClassSource, ThreadClass};
 
@@ -169,6 +172,22 @@ pub struct Classification {
     /// can't answer for a bare copy of its root; it never stands beside a
     /// surfaced one.
     root_only: BTreeMap<String, RootOnly>,
+    /// Transcript roots in that same state, by their own message id, with
+    /// the class their whole title proved (`#3470`).
+    ///
+    /// A Discord root whose entries live in a thread the provider created
+    /// apart from it arrives with no thread record, and an unanswered one
+    /// has no thread at all yet. The first classes through the join a reply
+    /// or a cache record names, whichever half this view met first; the
+    /// second hides by its own id here, exactly as its weekly twin does,
+    /// because a trace nobody has answered is still a trace and showing it
+    /// would make the answer depend on whether the bridge had spoken yet.
+    /// It can't join the Transcripts index in this state, since the index
+    /// lists threads and there's no thread to open. The moment anything
+    /// names both halves the ordinary class takes over, class kept, and a
+    /// system row for that thread vetoes it as it vetoes any other
+    /// transcript class.
+    transcript_root_only: BTreeMap<String, ThreadClass>,
     /// Which thread each root this view has seen named belongs to, by root
     /// message id. A reply read before its root is ordinary provider state,
     /// and without this the root would arrive threadless and stay that way,
@@ -201,6 +220,7 @@ impl Classification {
             unrecorded_transcripts: HashSet::new(),
             unrecorded_system: HashSet::new(),
             root_only: BTreeMap::new(),
+            transcript_root_only: BTreeMap::new(),
             joins: BTreeMap::new(),
         }
     }
@@ -349,17 +369,32 @@ impl Classification {
             })
     }
 
-    /// The weekly roots no thread has claimed in this view yet, sorted by
-    /// id. What a resolver asks the message cache to join from its thread
-    /// records ([`Self::observe_thread_root`]): a reply the copy holds wrote
-    /// a record naming both halves, even where no read in hand carries the
+    /// The classed roots no thread has claimed in this view yet, weekly and
+    /// transcript alike, sorted by id. What a resolver asks the message
+    /// cache to join from its thread records
+    /// ([`Self::observe_thread_root`]): a reply the copy holds wrote a
+    /// record naming both halves, even where no read in hand carries the
     /// reply itself.
     #[must_use]
     pub fn root_only_message_ids(&self) -> Vec<MessageId> {
-        self.root_only
+        let mut ids: Vec<MessageId> = self
+            .root_only
             .keys()
+            .chain(self.transcript_root_only.keys())
             .map(|id| MessageId(id.clone()))
-            .collect()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// The thread a root belongs to where a join names both halves, however
+    /// the row standing for either half records it. Every row accessor below
+    /// asks this beside the row's own thread and root, since a validated
+    /// system row may refuse the root a join proves and a transcript row
+    /// doesn't carry one at all (`#3470`).
+    fn joined_thread(&self, message_id: &str) -> Option<&str> {
+        self.joins.get(message_id).map(String::as_str)
     }
 
     /// Whether `thread_id` was system until the owner joined it. Such a
@@ -392,15 +427,22 @@ impl Classification {
     }
 
     /// The system stamp a held row earns, from the two things it knows about
-    /// itself: its thread's, or the row whose root it is. What a message pin
-    /// asks, since its snapshot holds ids rather than a whole message.
+    /// itself: its thread's, the thread a join puts its root in, or the row
+    /// whose root it is. What a message pin asks, since its snapshot holds
+    /// ids rather than a whole message.
     #[must_use]
     pub fn system_stamp_row(
         &self,
         thread_id: Option<&str>,
         message_id: &str,
     ) -> Option<SystemThread> {
-        if let Some(row) = thread_id.and_then(|thread| self.system.get(thread)) {
+        if let Some(row) = thread_id
+            .and_then(|thread| self.system.get(thread))
+            .or_else(|| {
+                self.joined_thread(message_id)
+                    .and_then(|t| self.system.get(t))
+            })
+        {
             return Some(row.system.clone());
         }
         self.system
@@ -418,7 +460,13 @@ impl Classification {
     /// being that thread's root, when it has.
     #[must_use]
     pub fn surfaced_ms_row(&self, thread_id: Option<&str>, message_id: &str) -> Option<i64> {
-        if let Some(row) = thread_id.and_then(|thread| self.surfaced.get(thread)) {
+        if let Some(row) = thread_id
+            .and_then(|thread| self.surfaced.get(thread))
+            .or_else(|| {
+                self.joined_thread(message_id)
+                    .and_then(|thread| self.surfaced.get(thread))
+            })
+        {
             return row.surfaced_ms;
         }
         self.surfaced
@@ -470,18 +518,36 @@ impl Classification {
     pub fn is_surfaced_row(&self, thread_id: Option<&str>, message_id: &str) -> bool {
         thread_id.is_some_and(|thread| self.is_surfaced(thread))
             || self
+                .joined_thread(message_id)
+                .is_some_and(|thread| self.is_surfaced(thread))
+            || self
                 .surfaced
                 .values()
                 .any(|row| row.root_message_id.as_ref().map(MessageId::as_str) == Some(message_id))
     }
 
-    /// Whether `message` stands in a transcript thread.
+    /// Whether a held row stands in a transcript, from the two things it
+    /// knows about itself: its thread, the thread a join puts its root in,
+    /// or a trace root no thread has claimed yet (`#3470`). A threadless
+    /// root answered no to all of these while only its own thread record
+    /// was asked, which is the shape a Discord trace arrives in.
+    #[must_use]
+    pub fn is_transcript_row(&self, thread_id: Option<&str>, message_id: &str) -> bool {
+        thread_id.is_some_and(|thread| self.is_transcript(thread))
+            || self
+                .joined_thread(message_id)
+                .is_some_and(|thread| self.is_transcript(thread))
+            || self.transcript_root_only.contains_key(message_id)
+    }
+
+    /// Whether `message` stands in a transcript thread, or is a trace root
+    /// no thread has claimed yet.
     #[must_use]
     pub fn is_transcript_message(&self, message: &Message) -> bool {
-        message
-            .thread
-            .as_ref()
-            .is_some_and(|thread| self.is_transcript(&thread.id))
+        self.is_transcript_row(
+            message.thread.as_ref().map(|thread| thread.id.as_str()),
+            message.id.as_str(),
+        )
     }
 
     /// The unsurfaced system row for `thread_id`, when one stands.
@@ -502,6 +568,16 @@ impl Classification {
         self.transcripts.get(thread_id)
     }
 
+    /// This channel's transcript threads and their classes, by thread id.
+    /// What the Transcripts index lists (`#3470`), so it includes exactly
+    /// what every raw surface excludes, whether or not a store recorded
+    /// any of it. A trace root no thread has claimed yet isn't here, since
+    /// there's no thread to open.
+    #[must_use]
+    pub fn transcripts(&self) -> &BTreeMap<String, ThreadClass> {
+        &self.transcripts
+    }
+
     /// This channel's transcript thread ids.
     #[must_use]
     pub fn transcript_thread_ids(&self) -> HashSet<String> {
@@ -514,7 +590,10 @@ impl Classification {
         self.system.keys().cloned().collect()
     }
 
-    /// The root message ids of the unsurfaced system threads that know one.
+    /// The root message ids of the unsurfaced system threads that know one,
+    /// the roots only a join names included: a validated row refuses the
+    /// root a weaker sighting brings, and leaving that root to the row's own
+    /// column let a bare copy of it stand in a view its thread had left.
     #[must_use]
     pub fn system_root_message_ids(&self) -> HashSet<String> {
         self.system
@@ -522,6 +601,12 @@ impl Classification {
             .filter_map(|row| row.root_message_id.as_ref())
             .map(|id| id.as_str().to_owned())
             .chain(self.root_only.keys().cloned())
+            .chain(
+                self.joins
+                    .iter()
+                    .filter(|(_, thread)| self.system.contains_key(*thread))
+                    .map(|(root, _)| root.clone()),
+            )
             .collect()
     }
 
@@ -554,6 +639,9 @@ impl Classification {
                 .filter(|(_, thread)| self.transcripts.contains_key(*thread))
                 .map(|(root, _)| root.clone()),
         );
+        excluded
+            .root_message_ids
+            .extend(self.transcript_root_only.keys().cloned());
         excluded
     }
 
@@ -600,16 +688,23 @@ impl Classification {
             self.joins
                 .insert(root.as_str().to_owned(), row.thread_id.clone());
         }
+        // The veto reaches a trace root this view knows only by its own id
+        // too, whichever half named it. Keeping one beside the system row
+        // would hide the root even with system messages shown, and again
+        // after the owner joined the thread.
+        let joined: Vec<String> = self
+            .joins
+            .iter()
+            .filter(|(_, thread)| *thread == &row.thread_id)
+            .map(|(root, _)| root.clone())
+            .collect();
+        for root in &joined {
+            self.transcript_root_only.remove(root);
+        }
         if row.surfaced_ms.is_some() {
             // The owner joined it, so no threadless copy of its root stays
             // infrastructure beside the ordinary thread — including the
             // one a validated row missing its root kept in memory.
-            let joined: Vec<String> = self
-                .joins
-                .iter()
-                .filter(|(_, thread)| *thread == &row.thread_id)
-                .map(|(root, _)| root.clone())
-                .collect();
             for root in joined {
                 self.root_only.remove(&root);
             }
@@ -631,7 +726,10 @@ impl Classification {
     /// root this view knows only by its own id promotes here to an ordinary
     /// row under the thread — week kept, recorded when `record` — so its
     /// replies, its thread detail, its pin and an owner's reply in it all
-    /// answer as they would for a thread that was never split. A thread that
+    /// answer as they would for a thread that was never split. A trace root
+    /// in that state promotes the same way, class kept, unless the thread
+    /// already holds a system row, where the veto drops the class rather
+    /// than leaving the root hidden as a transcript. A thread that
     /// already has a row learns the root it was missing, at the title's rank
     /// ([`Self::backfill_root`]); where a validated row refuses that, an
     /// unsurfaced threadless root stays in memory beside it and a surfaced
@@ -670,6 +768,31 @@ impl Classification {
                 self.root_only.remove(root.as_str());
             }
             return Ok(());
+        }
+        // The weekly half goes first above, so a root that somehow earned
+        // both entries — its text edited between two reads of one view,
+        // say — promotes as system and this class never lands. Taking the
+        // entry out before applying it is what lets a system row already
+        // standing for the thread veto the class whole, instead of the
+        // root staying hidden beside a shown or surfaced thread.
+        if let Some(class) = self.transcript_root_only.remove(root.as_str()) {
+            self.apply_transcript(store, thread_id, &class, record)
+                .await?;
+        } else if record {
+            // A promotion an earlier pass made in memory alone reaches the
+            // store on the first recording pass over the same join, as a
+            // system row does through the backfill below. Without this the
+            // entry's removal would be the one decision a later recording
+            // read couldn't see again.
+            if let Some(class) = self
+                .unrecorded_transcripts
+                .contains(thread_id)
+                .then(|| self.transcripts.get(thread_id).cloned())
+                .flatten()
+            {
+                self.apply_transcript(store, thread_id, &class, record)
+                    .await?;
+            }
         }
         self.backfill_root(store, thread_id, root.clone(), record)
             .await
@@ -894,9 +1017,19 @@ impl Classification {
                 // have given a thread to yet. Where a reply or a record
                 // already named its thread it records as the ordinary row;
                 // otherwise it stands in memory by its own id, week kept,
-                // unless a row already names that root.
+                // unless a row already names that root. A trace title gets
+                // the same reading, through the same joins: asking only the
+                // weekly title here dropped the candidate and the join the
+                // resolver had just taught this view, so a Discord trace
+                // root leaked whole beside a threaded twin that hid.
+                // Weekly first, as everywhere, and each parser wants the
+                // root's whole text, so a long root discussing traces
+                // classes nothing however it opens.
                 if let Some(week) = definition_week_of_root(message) {
                     self.observe_definition_root_only(store, &message.id, &week, record)
+                        .await?;
+                } else if let Some(class) = class_of_title(&message.content) {
+                    self.observe_transcript_root_only(store, &message.id, &class, record)
                         .await?;
                 }
                 continue;
@@ -957,7 +1090,12 @@ impl Classification {
     /// root answer first and counts the title only when the root can't
     /// explain it: a long root with the fixed title on its first line, or
     /// under a quote, classes nothing, while a name the provider holds
-    /// separately — a Discord forum thread's, say — still does.
+    /// separately — a Discord forum thread's, say — still does. The
+    /// transcript title answers in that same order and under that same
+    /// guard, since a forum trace carries its title as the held name and
+    /// its first entry as the root; nothing in the transcript design
+    /// reserves the title fallback for roots a provider happened to give
+    /// the title to as text.
     ///
     /// The message cache keeps a name the root can't explain on the thread
     /// record itself (`#3470`), and a resolver feeds those names back
@@ -1043,16 +1181,34 @@ impl Classification {
                 .await?;
         }
         // Neither `summary.system` nor its root's is read, as in
-        // `observe_messages`. The transcript title comes from the root when
-        // there is one, and from a rootless summary's name otherwise.
-        match &summary.root {
-            Some(root) => {
-                self.observe_transcript_title(store, &summary.id, &root.content, record)
+        // `observe_messages`. The transcript title answers in the weekly
+        // title's order (`#3470`): the root's whole text first, then a name
+        // the provider holds separately where the root can't explain it.
+        // Reading the root alone where one stood missed a Discord forum
+        // trace whole, since Discord holds that title as the thread's name
+        // and the root is its first entry. `held_name_of_summary` is the
+        // guard rather than a second copy of it, so a long root with the
+        // trace title on its first line, or under a quote, classes nothing
+        // however this server or a bridge derived the summary's title from
+        // it, and a rootless name stands on the obligation that function
+        // states. The system half above has already landed either way, so
+        // a forum weekly name whose root is a trace title — and the mirror
+        // — stays system through the veto.
+        let rooted = summary
+            .root
+            .as_ref()
+            .filter(|root| root.thread.as_ref().is_none_or(|thread| thread.is_root))
+            .and_then(|root| class_of_title(&root.content));
+        match rooted {
+            Some(class) => {
+                self.apply_transcript(store, &summary.id, &class, record)
                     .await?;
             }
             None => {
-                self.observe_transcript_title(store, &summary.id, &summary.title, record)
-                    .await?;
+                if let HeldNameObservation::Named(name) = held_name_of_summary(summary) {
+                    self.observe_transcript_title(store, &summary.id, &name, record)
+                        .await?;
+                }
             }
         }
         match &summary.root {
@@ -1170,6 +1326,10 @@ impl Classification {
             }
             None => {
                 if self.thread_of_root(root.as_str()).is_none() {
+                    // System wins a root whose text moved between the two
+                    // titles inside one view, as it wins a thread holding
+                    // both rows.
+                    self.transcript_root_only.remove(root.as_str());
                     self.root_only.insert(
                         root.as_str().to_owned(),
                         RootOnly {
@@ -1180,6 +1340,45 @@ impl Classification {
                             week: week.to_owned(),
                         },
                     );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// File a trace root that arrived without a thread, under
+    /// [`Self::observe_definition_root_only`]'s rule (`#3470`).
+    ///
+    /// Where a join already names its thread — a reply, a summary, or a
+    /// cache record this view was taught first — the class lands on that
+    /// thread and records as the ordinary one, with the system veto in
+    /// [`Self::apply_transcript`] deciding it whole. Where nothing names a
+    /// thread, the root hides by its own id and the class waits with it, so
+    /// a join met in a later call promotes it instead of finding a root
+    /// that has forgotten which agent and day it was for. A weekly entry or
+    /// a system row already naming the root refuses the entry, and a class
+    /// already standing keeps the title's stickiness: only the owner's
+    /// override changes one, and a title never is that.
+    async fn observe_transcript_root_only(
+        &mut self,
+        store: &dyn StateStore,
+        root: &MessageId,
+        class: &ThreadClass,
+        record: bool,
+    ) -> Result<(), StoreError> {
+        match self.joins.get(root.as_str()).cloned() {
+            Some(thread_id) => {
+                self.transcript_root_only.remove(root.as_str());
+                self.apply_transcript(store, &thread_id, class, record)
+                    .await
+            }
+            None => {
+                if !self.root_only.contains_key(root.as_str())
+                    && self.thread_of_root(root.as_str()).is_none()
+                {
+                    self.transcript_root_only
+                        .entry(root.as_str().to_owned())
+                        .or_insert_with(|| class.clone());
                 }
                 Ok(())
             }
@@ -1264,6 +1463,11 @@ impl Classification {
         if let Some(root) = &sighting.root_message_id {
             self.joins
                 .insert(root.as_str().to_owned(), sighting.thread_id.clone());
+            // Before the unchanged-row return below, which is exactly the
+            // validated row that refuses this root: the sighting still
+            // proves the thread is system, so no trace entry for its root
+            // may stand beside that.
+            self.transcript_root_only.remove(root.as_str());
         }
         let standing = self
             .system
@@ -2675,15 +2879,41 @@ mod tests {
         // And a root that's only a quote of the title derives the bare title
         // too, which a naive first-line check wouldn't see.
         let only_quote = summary("d3", &title, Some(root("r3", "d3", &format!("> {title}"))));
-        // A provider's transcript name gains no such power by riding along.
-        let trace_named = summary(
-            "d4",
-            "coordx main session trace, 2026-12-25 ET",
-            Some(root("r4", "d4", "thinking")),
+        // A forum trace stands in the weekly thread's own shape (`#3470`):
+        // Discord holds the trace title as the thread's name and the root
+        // is its first entry, so reading the root alone missed it whole.
+        let trace = "coordx main session trace, 2026-12-25 ET";
+        let trace_named = summary("d4", trace, Some(root("r4", "d4", "thinking")));
+        // Its derived controls, in the weekly controls' shapes: a long
+        // root discussing traces with the title on its first line, and a
+        // root that's only a quote of it.
+        let trace_talk = summary(
+            "d5",
+            trace,
+            Some(root("r5", "d5", &format!("{trace}\nand why traces leak"))),
         );
-        view.observe_summaries(&store, &[forum, quoted, only_quote, trace_named], true)
-            .await
-            .expect("observe");
+        let trace_quote = summary("d6", trace, Some(root("r6", "d6", &format!("> {trace}"))));
+        // Both titles on one thread, each way round. The system half lands
+        // first inside one summary, so neither may write the transcript
+        // row the veto exists to prevent.
+        let weekly_name_trace_root = summary("d7", &title, Some(root("r7", "d7", trace)));
+        let trace_name_weekly_root = summary("d8", trace, Some(root("r8", "d8", &title)));
+        view.observe_summaries(
+            &store,
+            &[
+                forum,
+                quoted,
+                only_quote,
+                trace_named,
+                trace_talk,
+                trace_quote,
+                weekly_name_trace_root,
+                trace_name_weekly_root,
+            ],
+            true,
+        )
+        .await
+        .expect("observe");
         assert!(
             view.is_system("d1"),
             "the forum name didn't class its thread"
@@ -2707,7 +2937,45 @@ mod tests {
             !view.is_system("d3"),
             "a quoted title is still conversation"
         );
-        assert!(!view.is_transcript("d4"));
+        assert!(
+            view.is_transcript("d4"),
+            "the held trace name didn't class its thread"
+        );
+        assert_eq!(
+            store
+                .thread_class(&channel(), "d4")
+                .await
+                .expect("read")
+                .map(|class| (class.agent, class.day, class.source)),
+            Some((
+                "coordx".to_owned(),
+                "2026-12-25".to_owned(),
+                ClassSource::Title
+            )),
+            "the forum trace wasn't recorded from its name"
+        );
+        assert!(
+            !view.is_transcript("d5") && !view.is_transcript("d6"),
+            "a derived trace title classed conversation about traces"
+        );
+        for thread in ["d7", "d8"] {
+            assert!(
+                view.is_system(thread) && !view.is_transcript(thread),
+                "{thread} didn't stay system"
+            );
+            assert!(
+                store
+                    .thread_class(&channel(), thread)
+                    .await
+                    .expect("read")
+                    .is_none(),
+                "{thread} wrote the transcript row the veto prevents"
+            );
+            assert!(
+                !view.excluded(true).contains_thread(thread),
+                "{thread} stayed hidden with system messages shown"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2977,5 +3245,179 @@ mod tests {
             .expect("the cache record");
         assert_eq!(view.excluded(true).root_message_id_list(), ["t-root"]);
         assert_eq!(view.excluded(false).root_message_id_list(), ["t-root"]);
+    }
+
+    #[tokio::test]
+    async fn a_threadless_trace_title_classes_through_the_joins_in_either_order() {
+        // `#3470`, the delta-2 blocker. The resolver handed this view the
+        // candidate and the join together, and the threadless branch asked
+        // only the weekly title, so the Discord shape the transcript
+        // phrase was added for was the one shape that leaked. Every order
+        // a join can arrive in gets a view of its own here, because a
+        // shared one could pass through a class an earlier order recorded.
+        let title = "coordx main session trace, 2026-12-25 ET";
+        let bare = |id: &str| message(id, "bridge", title, None);
+        let entry = |id: &str, thread: &str, root: &str| {
+            let mut reply = reply(id, "agent", thread, "a trace entry");
+            reply.thread.as_mut().expect("thread").root_message_id =
+                Some(MessageId(root.to_owned()));
+            reply
+        };
+
+        // The join first, as the resolver teaches the copy's records, and
+        // a reply first in its own call and in one page ahead of its root.
+        for order in ["record", "reply", "one page"] {
+            let store = FakeStore::new();
+            let mut view = Classification::empty(&channel());
+            match order {
+                "record" => {
+                    view.observe_thread_roots(
+                        &store,
+                        &[("trace".to_owned(), MessageId("100".to_owned()))],
+                        true,
+                    )
+                    .await
+                    .expect("the cache record");
+                    assert!(!view.is_transcript("trace"), "a join classes nothing");
+                    view.observe_messages(&store, &[bare("100")], true)
+                        .await
+                        .expect("the candidate");
+                }
+                "reply" => {
+                    view.observe_messages(&store, &[entry("101", "trace", "100")], true)
+                        .await
+                        .expect("the entry alone");
+                    view.observe_messages(&store, &[bare("100")], true)
+                        .await
+                        .expect("the root, in a later call");
+                }
+                _ => {
+                    view.observe_messages(
+                        &store,
+                        &[entry("101", "trace", "100"), bare("100")],
+                        true,
+                    )
+                    .await
+                    .expect("one page, entry ahead of its root");
+                }
+            }
+            assert!(
+                view.is_transcript("trace"),
+                "{order}: the root didn't class"
+            );
+            assert!(view.is_transcript_message(&bare("100")), "{order}");
+            assert!(view.is_transcript_message(&entry("101", "trace", "100")));
+            assert_eq!(view.excluded(true).thread_id_list(), ["trace"], "{order}");
+            assert_eq!(
+                view.excluded(true).root_message_id_list(),
+                ["100"],
+                "{order}"
+            );
+            assert_eq!(
+                store
+                    .thread_class(&channel(), "trace")
+                    .await
+                    .expect("read")
+                    .map(|class| (class.agent, class.source)),
+                Some(("coordx".to_owned(), ClassSource::Title)),
+                "{order}: the ordinary class wasn't recorded"
+            );
+        }
+
+        // The root first and unanswered, beside conversation about traces.
+        // It hides by its own id like its weekly twin, in both flag states,
+        // and a layout-shaped pass that records nothing still promotes it
+        // when a join arrives — after which the first recording pass over
+        // that same join is what writes the class.
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        let talk = message(
+            "102",
+            "bridge",
+            &format!("{title}\nand why a long root discussing traces isn't one"),
+            None,
+        );
+        let quoted = message("103", "bridge", &format!("> {title}"), None);
+        view.observe_messages(&store, &[bare("100"), talk.clone(), quoted], false)
+            .await
+            .expect("the unanswered root");
+        assert!(view.is_transcript_message(&bare("100")));
+        assert!(!view.is_transcript_message(&talk), "conversation classed");
+        assert_eq!(view.root_only_message_ids(), [MessageId("100".to_owned())]);
+        for shown in [false, true] {
+            assert!(view.excluded(shown).covers(None, "100"), "shown: {shown}");
+            assert!(!view.excluded(shown).covers(None, "102"), "shown: {shown}");
+            assert!(!view.excluded(shown).covers(None, "103"), "shown: {shown}");
+        }
+        assert!(
+            view.transcript_thread_ids().is_empty(),
+            "no thread stands yet, so the index has nothing to open"
+        );
+        view.observe_thread_root(&store, "trace", &MessageId("100".to_owned()), false)
+            .await
+            .expect("a join, in memory alone");
+        assert!(view.is_transcript("trace"));
+        assert!(view.root_only_message_ids().is_empty());
+        assert!(store
+            .thread_class(&channel(), "trace")
+            .await
+            .expect("read")
+            .is_none());
+        view.observe_thread_root(&store, "trace", &MessageId("100".to_owned()), true)
+            .await
+            .expect("the same join, recording");
+        assert!(
+            store
+                .thread_class(&channel(), "trace")
+                .await
+                .expect("read")
+                .is_some(),
+            "the in-memory promotion never reached the store"
+        );
+
+        // A system row already standing for the thread vetoes the promotion
+        // whole, and a weekly title met afterwards wins a root that held a
+        // trace entry: neither may leave the root hidden as a transcript
+        // with system messages shown.
+        let store = FakeStore::new();
+        let weekly = glossary_definition_title("2026-12-21");
+        let mut view = Classification::empty(&channel());
+        view.observe_summaries(
+            &store,
+            &[summary(
+                "both",
+                &weekly,
+                Some(root("r7", "both", "what does gate mean?")),
+            )],
+            true,
+        )
+        .await
+        .expect("the forum weekly name");
+        view.observe_messages(&store, &[bare("100")], true)
+            .await
+            .expect("a trace root nobody has claimed");
+        view.observe_thread_root(&store, "both", &MessageId("100".to_owned()), true)
+            .await
+            .expect("the join puts it in the weekly thread");
+        assert!(view.is_system("both") && !view.is_transcript("both"));
+        assert!(!view.is_transcript_message(&bare("100")));
+        assert!(view.excluded(true).is_empty(), "{:?}", view.excluded(true));
+        assert!(store
+            .thread_class(&channel(), "both")
+            .await
+            .expect("read")
+            .is_none());
+
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        view.observe_messages(&store, &[bare("100")], true)
+            .await
+            .expect("the trace title first");
+        view.observe_messages(&store, &[message("100", "bridge", &weekly, None)], true)
+            .await
+            .expect("the root edited to the weekly title");
+        assert!(view.is_system_message(&bare("100")));
+        assert!(!view.is_transcript_message(&bare("100")));
+        assert!(view.excluded(true).is_empty());
     }
 }

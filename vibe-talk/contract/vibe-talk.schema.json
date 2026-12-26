@@ -5536,7 +5536,7 @@
       "type": "object"
     },
     "TranscriptsResponse": {
-      "description": "`GET /api/v1/transcripts`: every classed transcript thread, newest day\nfirst, then agent. Store-only: no upstream read (design section 5).",
+      "description": "`GET /api/v1/transcripts`: every classed transcript thread, newest day\nfirst, then agent. No upstream read (design section 5): each channel\nresolves from its store rows and the copy's own evidence, in memory,\nso the index doesn't depend on what you opened first (`#3470`).",
       "properties": {
         "transcripts": {
           "description": "The classed transcript threads.",

@@ -7966,7 +7966,7 @@ const quoteOwner = createQuoting({
   inputKind: () => inputKinds.kind(),
   drawReplyLabel: (button) => drawReplyLabel(button),
   selectedChannelId: () => String(selectedChannelId() || ""),
-  replyRoute: (message, bound) => replyRoute(message, bound),
+  replyRoute: (message, bound, opened) => replyRoute(message, bound, opened),
   readOnly: (channel) => knownChannel(channel)?.writable === false,
   replyMarksRead: (message, text) => replyMarksRead(message, text),
   queueOutgoingMessage: (send) => queueOutgoingMessage(send),

@@ -800,7 +800,7 @@ test("`#1052 post-to-main`: dispatch does not place a ticked top-level reply, an
     token: () => "tok", identity: () => "me", online: () => true, serverBoot: () => "boot-test",
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
     renderOutgoing: () => {}, renderRows: () => {},
-    placeReplyTarget: async () => { placed += 1; return "thread"; },
+    placeReplyTarget: async (entry) => { placed += 1; return entry.replyTo === "m3" ? null : "thread"; },
     postsOnce: () => true, serviceOf: () => "upstream",
     readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
     refusalWords: () => "", redact: (text) => text, threadOf: () => null,
@@ -832,6 +832,21 @@ test("`#1052 post-to-main`: dispatch does not place a ticked top-level reply, an
   // Its destination is known, so dispatch never places it — the thread captured at queue
   // time is the only one its mark will ever have.
   assert.deepStrictEqual(marked.at(-1), { marksRead: "m1", marksReadThread: "weekly", threadId: null });
+  // Placement read the channel itself, so it corrects a guard captured earlier
+  // too. A root answers null, and that takes nothing away from a guard that
+  // already names the thread it heads.
+  await dispatch.queue({
+    channel: "c", threadId: null, replyTo: "m2", text: "stale", marksRead: "m2", marksReadThread: "stale-X",
+    placement: "unknown",
+  });
+  assert.deepStrictEqual(marked.at(-1), { marksRead: "m2", marksReadThread: "thread", threadId: "thread" },
+    "placement left a stale guard standing beside the thread it found");
+  await dispatch.queue({
+    channel: "c", threadId: null, replyTo: "m3", text: "root", marksRead: "m3", marksReadThread: "weekly",
+    placement: "unknown",
+  });
+  assert.deepStrictEqual(marked.at(-1), { marksRead: "m3", marksReadThread: "weekly", threadId: null },
+    "a root's null placement took its guard away");
 });
 
 test("`#1135 raw-message-page`: a raw ask rides the wire once, is pinned there, and reads back from the device", async () => {

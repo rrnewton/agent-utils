@@ -147,6 +147,8 @@ export interface Box {
 
 /** Where a reply to a message posts, as the page's `replyRoute` says. */
 export interface QuoteRoute {
+  /** The thread view the route was first decided in, or null (`#3470`); asking again hands it back. */
+  readonly viewThread: string | null;
   readonly thread: string | null;
   readonly branch: string | null;
   readonly into: string | null;
@@ -189,8 +191,8 @@ export interface QuotingDependencies {
   drawReplyLabel(button: HTMLElement): void;
   /** The channel on screen, or "". */
   selectedChannelId(): string;
-  /** Where a reply to `message` posts, with its thread bound where `bound`. */
-  replyRoute(message: Message, bound: boolean): QuoteRoute;
+  /** Where a reply to `message` posts, bound where `bound`; `opened` keeps the view it captured. */
+  replyRoute(message: Message, bound: boolean, opened?: QuoteRoute): QuoteRoute;
   /** Whether channel `channel` is known read-only. */
   readOnly(channel: string): boolean;
   /** What a reply to `message` with text `text` marks read once sent, or null. */
@@ -307,9 +309,10 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
   let selectionChipGap = SELECTION_CHIP_GAP_PX;
   /**
    * The quick reply open now, or null: the row and message it answers, its channel, the words it quotes,
-   * the key its draft is kept under, and the selection's box it stands under.
+   * the key its draft is kept under, the selection's box it stands under, and where it posts as opening
+   * decided it (`#3470 vibe-talk-system-messages`).
    */
-  let quickReply: { row: QuotedRow; message: Message; channel: string; quote: string; key: string; box: Box | null } | null = null;
+  let quickReply: { row: QuotedRow; message: Message; channel: string; quote: string; key: string; box: Box | null; route: QuoteRoute } | null = null;
   /** `#2006`. The Documents React open in the same box, where one is: its quote, box, context and post. */
   let documentReply: { quote: string; box: Box | null; context: string; send: (text: string) => Promise<void>; key: string; channel: string } | null = null;
   /** What was written in quick replies closed unsent, by message and quoted words (`quickReplyKey`). */
@@ -639,14 +642,20 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     if (quickReply) closeQuickReply();
     const channel = String(deps.selectedChannelId() || "");
     const key = quickReplyKey(channel, String(message.id), quote);
-    quickReply = { row, message, channel, quote, key, box };
+    // Where it posts, decided here (`#3470 vibe-talk-system-messages`): this is
+    // the moment the reader acted on the row, in whatever column drew it where
+    // the opener ran there (React, a draft, a floated reply). Send runs in the
+    // left column whatever opened the box, so a route read there alone took the
+    // other column's thread for an unplaced message and for a summary-only root
+    // alike, and Send doesn't ask the selection again.
+    const route = deps.replyRoute(message, true);
+    quickReply = { row, message, channel, quote, key, box, route };
     holdQuickReplyList(listOf(row));
     const form = deps.byId("quick-reply");
     setTextIfChanged(deps.byId("quick-reply-quote"), quote);
     deps.byId("quick-reply-text").value = quickReplyDrafts.get(key) || "";
     // `#1052 post-to-main`: offered only where this reply would join a thread; never ticked
     // on open, draft or none, so the destination is chosen each time.
-    const route = deps.replyRoute(message, true);
     deps.byId("quick-reply-to-main").checked = false;
     setHiddenIfChanged(deps.byId("quick-reply-to-main-row"), !(route.thread || route.into));
     setTextIfChanged(deps.byId("quick-reply-state"), "");
@@ -813,7 +822,17 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
       setTextIfChanged(deps.byId("quick-reply-state"), "This channel is read-only.");
       return;
     }
-    const route = deps.replyRoute(open.message, true);
+    // The route opening captured, with the store's facts read afresh where its
+    // channel is still the one on screen (`#3470`). Asking with `open.route`
+    // keeps the view the reader acted in, so a selection that moved meanwhile
+    // can't change the destination, the placement or the mark's guard, while a
+    // read that has since placed the message, an answered root and a removal
+    // still take effect. Another channel's store says nothing about this
+    // message, so its route stands as captured and dispatch places an unknown
+    // one from the entry's own channel.
+    const route = String(deps.selectedChannelId() || "") === open.channel
+      ? deps.replyRoute(open.message, true, open.route)
+      : open.route;
     if (route.removed) {
       setTextIfChanged(deps.byId("quick-reply-state"), "Not sent: the message you are answering was removed from the channel.");
       return;
@@ -833,11 +852,12 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
       marksRead: deps.replyMarksRead(open.message, text),
       // `#3470 vibe-talk-system-messages`: where the quoted message stands, as Reply captures
       // it. Post-to-main doesn't join that thread, so nothing surfaces it, and the destination
-      // above has already forgotten it. The message's own record comes first, since the route
-      // is read again here and the selection may have moved since the box opened; the bound
-      // route then names an answered root's thread in `into` and an unanswered one's in
-      // `branch`, summary-only roots included.
-      marksReadThread: open.message.thread?.id || route.thread || route.branch || route.into || null,
+      // above has already forgotten it. The captured route comes first now that Send can't
+      // re-read a moved selection: it names an answered root's thread in `into` and an
+      // unanswered one's in `branch`, summary-only roots included, from the store's copy
+      // where the row's is older. The message's own record still covers a route that names
+      // nothing, as a Slack root's does.
+      marksReadThread: route.thread || route.branch || route.into || open.message.thread?.id || null,
       ...(toMain ? { postToMain: true as const } : route.unknown ? { placement: "unknown" as const } : {}),
       ...(mentions.length > 0 ? { mentions } : {}),
     });

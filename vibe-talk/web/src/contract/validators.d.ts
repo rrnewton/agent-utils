@@ -4371,7 +4371,9 @@ export interface TranscriptThreadInfo {
 
 /**
  * `GET /api/v1/transcripts`: every classed transcript thread, newest day
- * first, then agent. Store-only: no upstream read (design section 5).
+ * first, then agent. No upstream read (design section 5): each channel
+ * resolves from its store rows and the copy's own evidence, in memory,
+ * so the index doesn't depend on what you opened first (`#3470`).
  */
 export interface TranscriptsResponse {
   /**

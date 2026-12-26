@@ -160,14 +160,26 @@ pub const CREATED_MEMORY: usize = 512;
 /// transcript (`#3470`). The same bound `own_read::Sightings` keeps, and
 /// for the same reason: a brief outage is the case being covered, while
 /// one long enough to fill this has stopped being a queue's problem. The
-/// channel of anything the bound lets go is marked unreconciled, so a page
+/// total is the only thing that's global, though. One entry stands for
+/// each waiting message, and the bound takes from the channel holding the
+/// most and then from that channel's largest thread
+/// ([`HeldPublishes::bound`]), so genuine transcript traffic can't spend
+/// the queue and evict a definition answer in another channel, or the one
+/// system answer beside thousands of its own channel's trace entries. The
+/// channel of anything it does let go is marked unreconciled, so a page
 /// hears that its copy may be missing messages rather than reading a
 /// short channel as a whole one.
 const HELD_PUBLISH_MEMORY: usize = 4_096;
 
 /// Why a channel the held-publish bound dropped something from isn't
-/// presented as complete.
-const HELD_PUBLISH_DROPPED: &str = "Some messages could not be kept while the state store was unavailable, and they have not been read again yet.";
+/// presented as complete. The sentence carries its own expiry, because
+/// nothing this process does later proves the recovery: the poller's
+/// cursor and its thread places have already moved past what the queue let
+/// go, a relist reads the newest page and recently active threads alone,
+/// and an ingest channel has no read at all. A hot walk is asked for when
+/// the bound drops something, and it may well refill the copy, but no
+/// completion signal reaches the hub to say so.
+const HELD_PUBLISH_DROPPED: &str = "Some messages could not be kept while the state store was unavailable. Later ordinary reads don't prove they were recovered, so this channel stays marked until this server restarts.";
 
 /// How old a pushed message may be, by its own id, and still be published as news before the
 /// poller has seeded the channel. `#452 slack-live-ingest`.
@@ -281,6 +293,11 @@ pub struct Unreconciled {
     pub noted_ms: i64,
     /// Whether it also waits for a relist of the channel ([`LiveHub::note_relisted`]).
     pub needs_relist: bool,
+    /// Whether the held-publish bound let something go (`#3470`). No live
+    /// read and no relist clears this half, because neither revisits what
+    /// the cursor already passed; the mark stands for this process's life,
+    /// and `why` says so.
+    pub held_dropped: bool,
     /// Why, as a sentence for the reader.
     pub why: &'static str,
 }
@@ -337,9 +354,11 @@ pub enum Published {
     /// reads, never announced.
     History,
     /// The producer couldn't class it and the funnel would have dropped it,
-    /// so the hub kept it for the drain instead (`#3470`). The server has
-    /// taken responsibility for the record, which is why a caller may move
-    /// its cursor past one of these as safely as past a new message.
+    /// so the hub kept it for the drain instead (`#3470`). A caller whose
+    /// record a later read can find again may move its cursor past one of
+    /// these. An adapter may not be told so, since its event has no other
+    /// source and the queue is only in memory; the ingest route answers a
+    /// retryable refusal for one of these instead of an acknowledgement.
     Held,
 }
 
@@ -350,16 +369,22 @@ pub enum Published {
 /// funnel drops is a transcript, and it should go on being dropped, while
 /// a drained one has just been classed by the drain itself and queueing it
 /// again would never let the queue empty. The drained answer carries one
-/// extra duty besides: a deletion that arrived while the publish waited
-/// must not be undone by it.
+/// extra duty besides: what the hub learned about the same message while
+/// the publish waited must not be undone by it, which the funnel decides
+/// from the tracked fate of exactly the held ids ([`HeldFate`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Classing {
     /// The producer classed it, or never owed it a classification.
     Done,
     /// The producer tried and the store wouldn't answer.
     Failed,
-    /// The drain has classed it now, after the store answered again.
-    Drained,
+    /// The drain has classed it now, after the store answered again. `seq`
+    /// is the waiting entry's own place in the held queue's order, so a
+    /// fate recorded before this copy was held doesn't answer for it, and
+    /// `merged` says more than one waiting copy folded into the entry,
+    /// which is what lets a pushed create carrying a later update still go
+    /// out as that update where the create alone was already known.
+    Drained { seq: u64, merged: bool },
 }
 
 impl Classing {
@@ -373,16 +398,26 @@ impl Classing {
 }
 
 /// One publish the funnel would have dropped while nobody could class it,
-/// kept whole for `ops::drain_held_publishes` (`#3470`).
+/// kept whole for `ops::drain_held_publishes` (`#3470`). One entry stands
+/// for each waiting message: a copy held later folds into it
+/// ([`merge_held`]) rather than spending the bound again on retries and
+/// edits of a message already waiting.
 ///
-/// Whole is the point. The drain puts it back through the funnel exactly
-/// as its producer offered it, so the read that found it still dates the
-/// cache offer, a correction is still checked against the copy readers
-/// were shown, an adapter's retry still deduplicates, and a create that
-/// would have been offered for clearing unread still is, once it goes out.
+/// Whole is the point. The drain puts it back through the funnel as its
+/// producers offered it, so the read that found the newest copy still
+/// dates the cache offer, a correction is still checked against the copy
+/// readers were shown, an adapter's retry still deduplicates, and a create
+/// that would have been offered for clearing unread still is, once it goes
+/// out.
 pub(crate) struct HeldPublish {
     pub(crate) channel: ChannelId,
     pub(crate) live: LiveMessage,
+    /// This entry's place in the held order, moved to the newest copy that
+    /// folded into it. The queue's own order keeps the entry where its
+    /// first copy stood; this is only what a recorded fate is weighed
+    /// against.
+    seq: u64,
+    merged: bool,
     deduplicate: bool,
     read: Option<crate::cache::ReadStart>,
     offer_to_cache: bool,
@@ -391,20 +426,304 @@ pub(crate) struct HeldPublish {
     clear_upstream: bool,
 }
 
-/// Let the oldest held publishes go until the queue is inside
-/// [`HELD_PUBLISH_MEMORY`], answering the channels that lost one.
-/// Oldest first, as a sighting queue bounds itself: the newest publish is
-/// the one a producer has just been told the server took responsibility
-/// for, and a channel read again after the outage reaches the oldest
-/// stretch first anyway.
-fn bound_held_publishes(queue: &mut VecDeque<HeldPublish>) -> BTreeSet<ChannelId> {
-    let mut dropped = BTreeSet::new();
-    while queue.len() > HELD_PUBLISH_MEMORY {
-        if let Some(held) = queue.pop_front() {
-            dropped.insert(held.channel);
+/// What the hub did with a message while a publish of it waited (`#3470`).
+///
+/// The held set is bounded and known, so this needs no bounded memory to
+/// answer for it, and that's the whole fix for a drain that used to publish
+/// what it had held stale. Created memory keeps 512 messages and a burst
+/// evicts a deletion from it; the newest edit may stand in no memory at
+/// all, since an update for a message with no created entry leaves none.
+/// A funnel that records what happens to held ids, and only held ids,
+/// forgets neither.
+#[derive(Clone)]
+enum HeldFate {
+    /// A deletion went out. An update after it doesn't revive the waiting
+    /// copy; a create after it does stand, and replaces this.
+    Deleted,
+    /// A newer copy went out normally — an edit, a reaction set, a
+    /// `changed` copy, a relist update, a correction, or a create of its
+    /// own, since every producer funnels through the one publish that
+    /// records this. `created` says subscribers already stand a create
+    /// for the message, because this publish was one or created memory
+    /// still held an earlier one when it ran.
+    Published { created: bool, newest: Box<Message> },
+}
+
+/// One tracked message: how many held entries still wait for it, in the
+/// queue or in a drain's hands, the newest held copy, and what the hub did
+/// with it meanwhile. The copy is kept here as well as in the queue so a
+/// relist can see a message a drain is classing right now, not only one
+/// still queued.
+struct HeldTracking {
+    unresolved: usize,
+    copy: Message,
+    copy_seq: u64,
+    fate: Option<(u64, HeldFate)>,
+}
+
+/// The held queue and the fate of every message waiting in it or in a
+/// drain's hands, under one lock (`#3470`).
+///
+/// Tracking outlives the queue entry on purpose. A drain takes the queue
+/// whole and classes it channel by channel, so a store that returns inside
+/// that window is exactly when a poller publishes the newer edit — the
+/// window the stale drain lived in. A copy held during the drain queues
+/// beside the in-flight one, which is why a message counts its unresolved
+/// entries rather than standing a boolean.
+///
+/// Lock order: the funnel takes this under the feed lock, for the drained
+/// decision and for recording a fate, so nothing may take the feed lock
+/// while holding this one. Holding, taking and restoring touch this alone,
+/// and the relist and the drain's deleted check read the feeds and this one
+/// after the other.
+#[derive(Default)]
+struct HeldPublishes {
+    queue: VecDeque<HeldPublish>,
+    tracked: BTreeMap<(ChannelId, MessageId), HeldTracking>,
+    next_seq: u64,
+}
+
+/// Fold `newer` into the entry already waiting for its message. The newest
+/// copy wins, keeping what it says nothing about — reactions and a thread
+/// record, as the held window's own merge keeps them — and a create either
+/// copy owed stays owed, under that create's event identity and check, so
+/// the drain still creates the message rather than updating one nobody has.
+/// The newest copy's read dates the cache offer, since it's the sighting
+/// being offered.
+fn merge_held(older: &mut HeldPublish, newer: HeldPublish) {
+    let create = if older.live.kind == LiveKind::Create {
+        Some((
+            older.live.event_id.clone(),
+            older.live.historical,
+            older.live.self_posted,
+            older.live.client_key.clone(),
+            older.deduplicate,
+            older.check,
+        ))
+    } else if newer.live.kind == LiveKind::Create {
+        Some((
+            newer.live.event_id.clone(),
+            newer.live.historical,
+            newer.live.self_posted,
+            newer.live.client_key.clone(),
+            newer.deduplicate,
+            newer.check,
+        ))
+    } else {
+        None
+    };
+    older.seq = newer.seq;
+    older.merged = true;
+    older.read = newer.read;
+    older.offer_to_cache = newer.offer_to_cache;
+    older.clear_upstream |= newer.clear_upstream;
+    // A create replaces nothing readers were shown, so the correction check
+    // a newer update carried would only refuse a message still owed its
+    // creation. Between updates the newest check is the one that matters.
+    older.replaces = if create.is_some() {
+        None
+    } else {
+        newer.replaces
+    };
+    let mut message = newer.live.message;
+    if message.reactions.is_none() {
+        message.reactions.clone_from(&older.live.message.reactions);
+    }
+    if message.thread.is_none() {
+        message.thread.clone_from(&older.live.message.thread);
+    }
+    match create {
+        Some((event_id, historical, self_posted, client_key, deduplicate, check)) => {
+            older.live = LiveMessage {
+                event_id,
+                kind: LiveKind::Create,
+                historical,
+                message,
+                self_posted,
+                client_key,
+            };
+            older.deduplicate = deduplicate;
+            older.check = check;
+        }
+        None => {
+            older.live = LiveMessage {
+                message,
+                ..newer.live
+            };
+            older.deduplicate = newer.deduplicate;
+            older.check = newer.check;
         }
     }
-    dropped
+}
+
+impl HeldPublishes {
+    fn next_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// Put `held` in the queue, folding it into the entry its message
+    /// already has there. Answers whether it folded, since a folded copy
+    /// leaves no extra entry to resolve. `held` is the newer copy wherever
+    /// the two meet: a hold is newer than the queue, and a restore puts its
+    /// own entries down before what arrived while the drain ran.
+    fn absorb(&mut self, held: HeldPublish) -> bool {
+        let key = (held.channel.clone(), held.live.message.id.clone());
+        let Some(existing) = self.queue.iter_mut().find(|waiting| {
+            waiting.channel == held.channel && waiting.live.message.id == held.live.message.id
+        }) else {
+            self.queue.push_back(held);
+            return false;
+        };
+        merge_held(existing, held);
+        if let Some(tracking) = self.tracked.get_mut(&key) {
+            tracking.copy = existing.live.message.clone();
+            tracking.copy_seq = existing.seq;
+        }
+        true
+    }
+
+    /// One held entry is resolved, drained or dropped by the bound. The
+    /// tracking goes with the last of them, so a fate never outlives the
+    /// messages it answers for.
+    fn finish(&mut self, channel: &ChannelId, id: &MessageId) {
+        let key = (channel.clone(), id.clone());
+        if let Some(tracking) = self.tracked.get_mut(&key) {
+            tracking.unresolved = tracking.unresolved.saturating_sub(1);
+            if tracking.unresolved == 0 {
+                self.tracked.remove(&key);
+            }
+        }
+    }
+
+    fn hold(&mut self, mut held: HeldPublish) -> BTreeSet<ChannelId> {
+        held.seq = self.next_seq();
+        let key = (held.channel.clone(), held.live.message.id.clone());
+        let tracking = self.tracked.entry(key.clone()).or_insert(HeldTracking {
+            unresolved: 0,
+            copy: held.live.message.clone(),
+            copy_seq: held.seq,
+            fate: None,
+        });
+        tracking.copy = held.live.message.clone();
+        tracking.copy_seq = held.seq;
+        // A copy held after a drain took the queue is a second unresolved
+        // entry; one that folded into the queue isn't.
+        if !self.absorb(held) {
+            if let Some(tracking) = self.tracked.get_mut(&key) {
+                tracking.unresolved += 1;
+            }
+        }
+        self.bound()
+    }
+
+    fn restore(&mut self, items: Vec<HeldPublish>) -> BTreeSet<ChannelId> {
+        let waiting = std::mem::take(&mut self.queue);
+        for held in items.into_iter().chain(waiting) {
+            let key = (held.channel.clone(), held.live.message.id.clone());
+            if self.absorb(held) {
+                // Two unresolved entries became one.
+                self.finish(&key.0, &key.1);
+            }
+        }
+        self.bound()
+    }
+
+    /// Record what a normal publish did with a tracked message, under the
+    /// feed lock and only where the funnel is really publishing it, so a
+    /// refused copy — a duplicate, an overtaken correction, a create
+    /// already known — answers for nothing. `created_standing` is read
+    /// before this publish touches created memory.
+    fn record(&mut self, channel: &ChannelId, live: &LiveMessage, created_standing: bool) {
+        let key = (channel.clone(), live.message.id.clone());
+        if !self.tracked.contains_key(&key) {
+            return;
+        }
+        let seq = self.next_seq();
+        let Some(tracking) = self.tracked.get_mut(&key) else {
+            return;
+        };
+        match live.kind {
+            LiveKind::Delete => tracking.fate = Some((seq, HeldFate::Deleted)),
+            LiveKind::Create => {
+                tracking.fate = Some((
+                    seq,
+                    HeldFate::Published {
+                        created: true,
+                        newest: Box::new(live.message.clone()),
+                    },
+                ));
+            }
+            LiveKind::Update => {
+                if matches!(tracking.fate, Some((_, HeldFate::Deleted))) {
+                    return;
+                }
+                let created = created_standing
+                    || matches!(
+                        tracking.fate,
+                        Some((_, HeldFate::Published { created: true, .. }))
+                    );
+                tracking.fate = Some((
+                    seq,
+                    HeldFate::Published {
+                        created,
+                        newest: Box::new(live.message.clone()),
+                    },
+                ));
+            }
+        }
+    }
+
+    /// Let publishes go until the queue is inside [`HELD_PUBLISH_MEMORY`],
+    /// answering the channels that lost one.
+    ///
+    /// Fairly, rather than oldest first across everything. The channel
+    /// holding the most pays, and inside it the largest thread pays, oldest
+    /// entry of that thread first. Genuine transcripts are what fills this
+    /// queue — thousands of entries in one thread of one channel, all of
+    /// them about to drop at the drain — so oldest-out evicted precisely
+    /// the definition answer the queue exists for, in its own channel and
+    /// in every quieter one too. Ties go to the oldest entry among the
+    /// groups that tied, which is the sighting queue's own rule where
+    /// nothing distinguishes them.
+    fn bound(&mut self) -> BTreeSet<ChannelId> {
+        let mut dropped = BTreeSet::new();
+        while self.queue.len() > HELD_PUBLISH_MEMORY {
+            let mut channels: BTreeMap<&ChannelId, usize> = BTreeMap::new();
+            for held in &self.queue {
+                *channels.entry(&held.channel).or_default() += 1;
+            }
+            let most_channel = channels.values().copied().max().unwrap_or(0);
+            // Every held message has a thread, since a transcript class
+            // needs one; a threadless copy would count under its own id.
+            let thread_of = |held: &HeldPublish| {
+                held.live.message.thread.as_ref().map_or_else(
+                    || held.live.message.id.0.clone(),
+                    |thread| thread.id.clone(),
+                )
+            };
+            let mut threads: BTreeMap<(&ChannelId, String), usize> = BTreeMap::new();
+            for held in &self.queue {
+                if channels.get(&held.channel) == Some(&most_channel) {
+                    *threads.entry((&held.channel, thread_of(held))).or_default() += 1;
+                }
+            }
+            let most_thread = threads.values().copied().max().unwrap_or(0);
+            let at = self
+                .queue
+                .iter()
+                .position(|held| {
+                    threads.get(&(&held.channel, thread_of(held))) == Some(&most_thread)
+                })
+                .unwrap_or(0);
+            let Some(held) = self.queue.remove(at) else {
+                break;
+            };
+            self.finish(&held.channel, &held.live.message.id);
+            dropped.insert(held.channel);
+        }
+        dropped
+    }
 }
 
 /// How a create is checked against the messages already created. `#452 slack-live-ingest`.
@@ -579,11 +898,11 @@ pub struct LiveHub {
     /// own-read-stored`. Fed under the feed lock, never waited on: see [`crate::own_read`].
     own_sightings: std::sync::Arc<crate::own_read::Sightings>,
     /// The publishes the funnel held because their producers couldn't class
-    /// them, oldest first, and the wake the drain sleeps on (`#3470`). Taken
-    /// on its own, never under the feed lock: holding one happens before
-    /// that lock is taken, and the drain empties the queue before it
-    /// publishes anything back through it.
-    held_publishes: Mutex<VecDeque<HeldPublish>>,
+    /// them, what happened to their messages while they waited, and the
+    /// wake the drain sleeps on (`#3470`). The funnel takes it under the
+    /// feed lock and nothing takes the feed lock under it; see
+    /// [`HeldPublishes`].
+    held_publishes: Mutex<HeldPublishes>,
     held_wake: tokio::sync::Notify,
     /// Each channel's newest window, kept current by every publish. `#210 voice-catchup-speed`.
     /// Here for the reason `upstream_clear` is: both producers reach the hub, and only the hub,
@@ -712,7 +1031,7 @@ impl LiveHub {
             upstream_clear: std::sync::Arc::new(crate::upstream_clear::Candidates::new()),
             history: std::sync::Arc::default(),
             own_sightings: std::sync::Arc::default(),
-            held_publishes: Mutex::new(VecDeque::new()),
+            held_publishes: Mutex::default(),
             held_wake: tokio::sync::Notify::new(),
             recent,
             cache: std::sync::OnceLock::new(),
@@ -921,42 +1240,116 @@ impl LiveHub {
     /// a sighting takes, because a producer that has just been refused by
     /// the store shouldn't wait on anything else here.
     fn hold_publish(&self, held: HeldPublish) {
-        let dropped = {
-            let mut queue = lock(&self.held_publishes);
-            queue.push_back(held);
-            bound_held_publishes(&mut queue)
-        };
+        let dropped = lock(&self.held_publishes).hold(held);
         self.note_held_dropped(dropped);
         self.held_wake.notify_one();
     }
 
-    /// Which of `ids` the hub remembers as deleted (`#3470`). The drain
-    /// keeps those copies out of its evidence, as a replay keeps deletes
-    /// out of its own: an owner's reply deleted while it waited shouldn't
-    /// surface its thread on its way to being refused by the funnel.
+    /// Bring the copies a drain is about to class up to what the hub
+    /// learned while they waited (`#3470`), so stale text doesn't teach the
+    /// classification either — the drain leaves the hub's own copies of
+    /// these ids out of its evidence, which is where the newer edit stood.
+    /// The funnel decides again under the feed lock, since more can arrive
+    /// while the drain classes another channel.
+    pub(crate) fn refresh_held_publishes(&self, items: &mut [HeldPublish]) {
+        let held = lock(&self.held_publishes);
+        for item in items {
+            if let Some((_, HeldFate::Published { newest, .. })) = held
+                .tracked
+                .get(&(item.channel.clone(), item.live.message.id.clone()))
+                .and_then(|tracking| tracking.fate.as_ref())
+                .filter(|(seq, _)| *seq > item.seq)
+            {
+                item.live.message = (**newest).clone();
+            }
+        }
+    }
+
+    /// Which of `items` the hub knows as deleted (`#3470`): a deletion
+    /// recorded against the waiting message itself, however much traffic
+    /// followed it, or one created memory still remembers. The drain keeps
+    /// those copies out of its evidence, as a replay keeps deletes out of
+    /// its own: an owner's reply deleted while it waited shouldn't surface
+    /// its thread on its way to being refused by the funnel.
     pub(crate) fn deleted_among(
         &self,
         channel: &ChannelId,
-        ids: &[MessageId],
+        items: &[HeldPublish],
     ) -> BTreeSet<MessageId> {
-        lock(&self.feeds)
+        // One lock after the other, never nested this way round; see
+        // [`HeldPublishes`].
+        let mut deleted: BTreeSet<MessageId> = lock(&self.feeds)
             .get(channel)
             .map(|feed| {
-                ids.iter()
-                    .filter(|id| feed.created.get(*id) == Some(&None))
-                    .cloned()
+                items
+                    .iter()
+                    .filter(|item| feed.created.get(&item.live.message.id) == Some(&None))
+                    .map(|item| item.live.message.id.clone())
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let held = lock(&self.held_publishes);
+        deleted.extend(
+            items
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        held.tracked
+                            .get(&(channel.clone(), item.live.message.id.clone()))
+                            .and_then(|tracking| tracking.fate.as_ref()),
+                        Some((_, HeldFate::Deleted))
+                    )
+                })
+                .map(|item| item.live.message.id.clone()),
+        );
+        deleted
+    }
+
+    /// What a relist has to see of `channel`'s waiting messages (`#3470`):
+    /// the newest copy known for each one, queued or in a drain's hands,
+    /// and the ones a deletion already answered for. A held create was
+    /// never given to readers, so the diff used to produce neither the
+    /// upstream edit nor the upstream deletion and the drain then published
+    /// the stale copy, or the deleted one. Seen here, the edit goes through
+    /// the funnel as any relist update does — recorded against the waiting
+    /// message, or folded into its entry where the relist couldn't class
+    /// it either — and the deletion goes out whole.
+    fn held_for_relist(
+        &self,
+        channel: &ChannelId,
+    ) -> (BTreeMap<MessageId, Message>, BTreeSet<MessageId>) {
+        let held = lock(&self.held_publishes);
+        let mut copies = BTreeMap::new();
+        let mut deleted = BTreeSet::new();
+        for ((held_channel, id), tracking) in &held.tracked {
+            if held_channel != channel {
+                continue;
+            }
+            match &tracking.fate {
+                Some((_, HeldFate::Deleted)) => {
+                    deleted.insert(id.clone());
+                }
+                Some((seq, HeldFate::Published { newest, .. })) if *seq > tracking.copy_seq => {
+                    copies.insert(id.clone(), (**newest).clone());
+                }
+                _ => {
+                    copies.insert(id.clone(), tracking.copy.clone());
+                }
+            }
+        }
+        (copies, deleted)
     }
 
     /// Everything the funnel has held, oldest first, for one drain pass.
+    /// The tracking stays behind, so what arrives while the pass classes
+    /// its channels is still recorded against these messages.
     pub(crate) fn take_held_publishes(&self) -> Vec<HeldPublish> {
-        lock(&self.held_publishes).drain(..).collect()
+        lock(&self.held_publishes).queue.drain(..).collect()
     }
 
     /// Put back publishes a drain pass couldn't class, ahead of anything
-    /// that arrived while it ran.
+    /// that arrived while it ran. A copy of the same message held meanwhile
+    /// folds into the restored entry rather than standing beside it.
     ///
     /// This deliberately doesn't wake the drain. The pass that put them
     /// back is the one that knows the store has just refused, so it sleeps
@@ -966,14 +1359,7 @@ impl LiveHub {
         if items.is_empty() {
             return;
         }
-        let dropped = {
-            let mut queue = lock(&self.held_publishes);
-            let mut restored: VecDeque<HeldPublish> = items.into_iter().collect();
-            restored.append(&mut queue);
-            let dropped = bound_held_publishes(&mut restored);
-            *queue = restored;
-            dropped
-        };
+        let dropped = lock(&self.held_publishes).restore(items);
         self.note_held_dropped(dropped);
     }
 
@@ -984,16 +1370,26 @@ impl LiveHub {
 
     /// Say that the bound let something go, in the log and on the channel
     /// itself. A store outage long enough to fill the queue is one the page
-    /// should hear about, and the channel stays marked until a live read
-    /// begun after the mark ends well.
+    /// should hear about. A hot walk is asked for, since re-reading the
+    /// stretch is the one thing that may refill the copy, but the mark
+    /// doesn't wait on it and no ordinary read clears it: the cursor is
+    /// already past what was let go, and the walk reports no completion
+    /// here to prove otherwise.
     fn note_held_dropped(&self, dropped: BTreeSet<ChannelId>) {
         for channel in dropped {
             tracing::warn!(
                 %channel,
                 "the held-publish queue filled while the state store was unavailable; \
-                 the oldest held publish of this channel was let go"
+                 a held publish of this channel was let go"
             );
-            self.note_unreconciled(&channel, self.reconciled_ms(&channel), HELD_PUBLISH_DROPPED);
+            self.request_rewalk(&channel);
+            self.mark(
+                &channel,
+                self.reconciled_ms(&channel),
+                HELD_PUBLISH_DROPPED,
+                false,
+                true,
+            );
         }
     }
 
@@ -1603,7 +1999,10 @@ impl LiveHub {
     /// `thread` is the thread the listing read, or `None` for the channel's own timeline, which
     /// lists thread roots and the messages nobody answered, never a reply: only those can be
     /// missing from it. What readers were given is the hub's own: the copies it published
-    /// ([`CREATED_MEMORY`]) and the channel's held window. The span runs from the listing's
+    /// ([`CREATED_MEMORY`]), the channel's held window, and the messages still waiting for
+    /// the store (`#3470`), which readers haven't been given yet and which the diff has to
+    /// see anyway — otherwise an upstream edit or deletion of a held create produces
+    /// neither, and the drain publishes the stale or deleted copy. The span runs from the listing's
     /// oldest message up to `proven_until_ms` (provider time), or to its newest message when
     /// that is later: a newest page lists everything from its oldest message to the instant its
     /// read began, and the caller holds that instant back by a settling margin, so a message
@@ -1688,6 +2087,21 @@ impl LiveHub {
         {
             if !deleted.contains(&message.id) {
                 given.insert(message.id.clone(), message);
+            }
+        }
+        // Waiting messages last (`#3470`), since the copy kept for each
+        // one is already the newest the hub knows — the held copy, or the
+        // newer one that went out while it waited, which an orphan update
+        // leaves in neither created memory nor the held window. One a
+        // deletion already answered for stays out however the bounded
+        // memories have moved since.
+        let (waiting, waiting_deleted) = self.held_for_relist(channel);
+        for id in &waiting_deleted {
+            given.remove(id);
+        }
+        for (id, message) in waiting {
+            if !deleted.contains(&id) {
+                given.insert(id, message);
             }
         }
         let listed_ids: BTreeSet<&MessageId> = listed.iter().map(|message| &message.id).collect();
@@ -1800,8 +2214,15 @@ impl LiveHub {
     /// back.
     pub fn forget_seeded(&self, channel: &ChannelId) {
         lock(&self.seeded).remove(channel);
-        // `#708 vt-live-push`: no poller is left to clear them.
-        lock(&self.unreconciled).remove(channel);
+        // `#708 vt-live-push`: no poller is left to clear them. A mark the
+        // held bound made stays (`#3470`), since a poller wasn't going to
+        // clear that one either and a channel that comes back seeds from
+        // its newest page, not from what the queue let go.
+        let mut marks = lock(&self.unreconciled);
+        if marks.get(channel).is_some_and(|held| !held.held_dropped) {
+            marks.remove(channel);
+        }
+        drop(marks);
         lock(&self.reread_held).remove(channel);
     }
 
@@ -1946,7 +2367,7 @@ impl LiveHub {
     /// ([`LiveHub::note_reconciled`]). An earlier mark stands: the channel is complete only as of
     /// the earliest.
     pub fn note_unreconciled(&self, channel: &ChannelId, since_ms: Option<i64>, why: &'static str) {
-        self.mark(channel, since_ms, why, false);
+        self.mark(channel, since_ms, why, false, false);
     }
 
     /// [`LiveHub::note_unreconciled`] for what the provider's event stream lost or could not
@@ -1962,10 +2383,17 @@ impl LiveHub {
         let relisted = self
             .relist_running
             .load(std::sync::atomic::Ordering::Relaxed);
-        self.mark(channel, since_ms, why, relisted);
+        self.mark(channel, since_ms, why, relisted, false);
     }
 
-    fn mark(&self, channel: &ChannelId, since_ms: Option<i64>, why: &'static str, relist: bool) {
+    fn mark(
+        &self,
+        channel: &ChannelId,
+        since_ms: Option<i64>,
+        why: &'static str,
+        relist: bool,
+        held_dropped: bool,
+    ) {
         let noted_ms = self.now_ms();
         let mut marks = lock(&self.unreconciled);
         match marks.get_mut(channel) {
@@ -1974,6 +2402,14 @@ impl LiveHub {
                 held.needs_relist |= relist;
                 if since_ms < held.since_ms {
                     held.since_ms = since_ms;
+                    // The dropped half keeps its sentence, since it's the
+                    // one that says when the mark ends.
+                    if !held.held_dropped {
+                        held.why = why;
+                    }
+                }
+                if held_dropped {
+                    held.held_dropped = true;
                     held.why = why;
                 }
             }
@@ -1985,6 +2421,7 @@ impl LiveHub {
                         noted_ms,
                         why,
                         needs_relist: relist,
+                        held_dropped,
                     },
                 );
             }
@@ -2035,17 +2472,18 @@ impl LiveHub {
 
     /// Note that a live read of `channel` that began at `began_ms` ended well, having read every
     /// thread it had to: a mark made before that read began is now read; one made while it ran
-    /// stands. `#708 vt-live-push`.
+    /// stands. `#708 vt-live-push`. A mark the held-publish bound made stands either way
+    /// (`#3470`), because an ordinary tick reads forward from a cursor that's already past
+    /// what the queue let go, and the thread places moved with it.
     pub fn note_reconciled(&self, channel: &ChannelId, began_ms: i64) {
         lock(&self.reconciled_ms)
             .entry(channel.clone())
             .and_modify(|held| *held = (*held).max(began_ms))
             .or_insert(began_ms);
         let mut marks = lock(&self.unreconciled);
-        if marks
-            .get(channel)
-            .is_some_and(|held| held.noted_ms < began_ms && !held.needs_relist)
-        {
+        if marks.get(channel).is_some_and(|held| {
+            held.noted_ms < began_ms && !held.needs_relist && !held.held_dropped
+        }) {
             marks.remove(channel);
         }
     }
@@ -2104,15 +2542,20 @@ impl LiveHub {
         message: Message,
     ) -> bool {
         self.publish_ingested_inner(event_id, kind, historical, channel, message, false)
+            == Published::New
     }
 
     /// [`LiveHub::publish_ingested`] where `unclassed` says the store
-    /// wouldn't answer the classification (`#3470`). A held event answers
-    /// `true`, because the server has taken responsibility for it: calling
-    /// it a duplicate is what told an adapter never to send a definition
-    /// answer again, on a channel no poller will ever read. A retry that
-    /// arrives while it's held queues beside it and deduplicates at the
-    /// drain, since holding happens before the dedupe window.
+    /// wouldn't answer the classification (`#3470`), answering what became
+    /// of the event rather than a boolean. [`Published::Held`] is neither
+    /// an acknowledgement nor a duplicate, and the route has to tell it
+    /// from both: calling it a duplicate is what told an adapter never to
+    /// send a definition answer again, while acknowledging it would take
+    /// the one message nothing can read again into memory alone, where a
+    /// restart loses it. The copy still waits here, so a drain may well
+    /// publish it first; the adapter's retry then folds into the waiting
+    /// entry, publishes normally, or deduplicates against the event id the
+    /// drain already sent.
     pub(crate) fn publish_ingested_inner(
         &self,
         event_id: String,
@@ -2121,7 +2564,7 @@ impl LiveHub {
         channel: &ChannelId,
         message: Message,
         unclassed: bool,
-    ) -> bool {
+    ) -> Published {
         let (self_posted, client_key) = if kind == LiveKind::Delete {
             (false, None)
         } else {
@@ -2135,16 +2578,13 @@ impl LiveHub {
             self_posted,
             client_key,
         };
-        matches!(
-            self.publish_inner(
-                channel,
-                live,
-                true,
-                None,
-                CreatedCheck::Unchecked,
-                Classing::of(unclassed),
-            ),
-            Published::New | Published::Held
+        self.publish_inner(
+            channel,
+            live,
+            true,
+            None,
+            CreatedCheck::Unchecked,
+            Classing::of(unclassed),
         )
     }
 
@@ -2250,9 +2690,16 @@ impl LiveHub {
     /// A real transcript drops here as it always has, and a definition
     /// answer goes out under its original `ReadStart`, so an edit or a
     /// deletion the cache learned of during the outage isn't undone by the
-    /// recovery. The funnel also refuses a message deleted while it waited,
-    /// under the feed lock, and a create that would have been offered for
+    /// recovery. What the hub itself learned meanwhile decides the rest,
+    /// under the feed lock: a message deleted while it waited doesn't come
+    /// back however much traffic evicted the deletion from created memory,
+    /// a newer copy that went out with a create makes this one nothing, and
+    /// a newer copy that went out as an update alone goes out once here as
+    /// the create still owed. A create that would have been offered for
     /// clearing unread is offered now that it's really out.
+    ///
+    /// Every entry the drain took comes through here, refusals included,
+    /// since this is where its tracking is resolved.
     pub(crate) fn publish_held(&self, held: HeldPublish) -> Published {
         let created = (held.clear_upstream && held.live.kind == LiveKind::Create).then(|| {
             (
@@ -2261,6 +2708,8 @@ impl LiveHub {
             )
         });
         let channel = held.channel.clone();
+        let id = held.live.message.id.clone();
+        let kind = held.live.kind;
         let published = self.publish_to_feed_offering(
             &held.channel,
             held.live,
@@ -2269,9 +2718,34 @@ impl LiveHub {
             held.offer_to_cache,
             held.replaces.as_ref(),
             held.check,
-            Classing::Drained,
+            Classing::Drained {
+                seq: held.seq,
+                merged: held.merged,
+            },
             held.clear_upstream,
         );
+        {
+            let mut state = lock(&self.held_publishes);
+            // A create this drain stood for a message whose newer copy had
+            // gone out as an update alone stands for any other entry still
+            // waiting for it, so the newest copy isn't created twice. A
+            // copy held after that update isn't answered for here: its own
+            // place in the held order is later than the fate, and the funnel
+            // weighs the two.
+            if kind == LiveKind::Create && matches!(published, Published::New | Published::Updated)
+            {
+                if let Some((seq, HeldFate::Published { created, .. })) = state
+                    .tracked
+                    .get_mut(&(channel.clone(), id.clone()))
+                    .and_then(|tracking| tracking.fate.as_mut())
+                {
+                    if *seq > held.seq {
+                        *created = true;
+                    }
+                }
+            }
+            state.finish(&channel, &id);
+        }
         if published == Published::New {
             if let Some((id, timestamp)) = created {
                 self.upstream_clear.offer_parts(&channel, &id, &timestamp);
@@ -2381,12 +2855,15 @@ impl LiveHub {
             // ingest, is the only source its channel will ever have.
             // Everything carrying a trace class waits, legitimate
             // transcripts included, and safe traffic may overtake what
-            // waited. That's the honest cost of an outage path, where the
-            // alternative was loss.
+            // waited in publish order. That's the honest cost of an outage
+            // path, where the alternative was loss; what it may not do is
+            // be undone by the drain, which the tracked fate below decides.
             if classing == Classing::Failed {
                 self.hold_publish(HeldPublish {
                     channel: channel.clone(),
                     live,
+                    seq: 0,
+                    merged: false,
                     deduplicate,
                     read,
                     offer_to_cache,
@@ -2398,12 +2875,78 @@ impl LiveHub {
             }
             return Published::Known;
         }
+        let mut feeds = lock(&self.feeds);
+        let mut read = read;
+        let mut offer_to_cache = offer_to_cache;
+        let mut replaces = replaces;
+        // What the hub learned about this message while it waited
+        // (`#3470`), decided here because the funnel is where every newer
+        // copy went out — an edit from the poller's `changed`, a reaction
+        // set, a relist update, a correction, a create of its own, a
+        // deletion — so no producer needs its own overtaken check. Under
+        // the feed lock, which is also where those publishes recorded the
+        // fate, so one racing the drain can't slip between the decision
+        // and the send.
+        if let Classing::Drained { seq, .. } = classing {
+            let fate = lock(&self.held_publishes)
+                .tracked
+                .get(&(channel.clone(), live.message.id.clone()))
+                .and_then(|tracking| tracking.fate.clone())
+                // A deletion is terminal, so it answers for a copy held
+                // after it too — a stale read that began before it landed.
+                // A published copy only answers for entries held before it,
+                // since one held later is the newer sighting.
+                .filter(|(at, fate)| *at > seq || matches!(fate, HeldFate::Deleted))
+                .map(|(_, fate)| fate);
+            match fate {
+                Some(HeldFate::Deleted) => return Published::Known,
+                Some(HeldFate::Published { created, newest }) => {
+                    if live.kind != LiveKind::Create || created {
+                        return Published::Known;
+                    }
+                    // The newer copy went out as an update alone, and an
+                    // update inserts nothing: the held window folds one in
+                    // only where it already holds the message, and the page
+                    // does the same before asking for a re-read, which may
+                    // not cover a hidden thread's row at all. So the create
+                    // this entry owed still goes out, once, carrying the
+                    // newest copy rather than the stale one. The drain's own
+                    // classification stands over the copy's stamps, since
+                    // it classed the channel after that update went out,
+                    // and what the newer copy says nothing about survives
+                    // from the held one. Nothing is offered to the cache:
+                    // the read or push that published the newer copy offered
+                    // it already, under its own fill.
+                    let stamp = live
+                        .message
+                        .thread
+                        .as_ref()
+                        .map(|thread| (thread.system.clone(), thread.class.clone()));
+                    let mut message = *newest;
+                    if message.reactions.is_none() {
+                        message.reactions.clone_from(&live.message.reactions);
+                    }
+                    match (&mut message.thread, stamp) {
+                        (Some(thread), Some((system, class))) => {
+                            thread.system = system;
+                            thread.class = class;
+                        }
+                        (None, _) => message.thread.clone_from(&live.message.thread),
+                        _ => {}
+                    }
+                    live.message = message;
+                    read = None;
+                    offer_to_cache = false;
+                    replaces = None;
+                }
+                None => {}
+            }
+        }
         // This copy's version on this server's clock: when the read that found it began, or now
         // for a change pushed to this server. `#473 replication-c7-server-versions`.
         let observed_ms = read
             .as_ref()
             .map_or_else(crate::store::now_ms, crate::cache::ReadStart::observed_ms);
-        let mut feeds = lock(&self.feeds);
         // A correction overtaken under this lock publishes nothing: the held window — raw
         // copies, as a serve hands back — now holds a copy of the message that is neither
         // what was served nor the correction, so a newer sighting of it has landed since.
@@ -2431,19 +2974,23 @@ impl LiveHub {
             }
         }
         let feed = feeds.entry(channel.clone()).or_insert_with(new_feed);
-        // Deleted while it waited for the store (`#3470`): the drain mustn't
-        // bring it back. The checked creates below already refused a late
+        // Deleted before it waited, where created memory still says so
+        // (`#3470`): the drain mustn't bring it back either, and the fate
+        // above answers for a deletion that arrived while it waited,
+        // however much traffic evicted that one from this memory. The
+        // checked creates below already refused a late
         // copy, but an adapter's create, a correction and a reaction update
         // are all unchecked, and they would have gone out over the top of a
         // deletion everybody had already been told about. Under the feed
         // lock, so a deletion racing the drain can't slip between the check
         // and the send.
-        if classing == Classing::Drained
+        if matches!(classing, Classing::Drained { .. })
             && live.kind != LiveKind::Delete
             && feed.created.get(&live.message.id) == Some(&None)
         {
             return Published::Known;
         }
+        let created_standing = matches!(feed.created.get(&live.message.id), Some(Some(_)));
         if deduplicate {
             if !feed.dedupe.insert(live.event_id.clone()) {
                 return Published::Known;
@@ -2456,13 +3003,21 @@ impl LiveHub {
             }
         }
         let mut outcome = Published::New;
-        if live.kind == LiveKind::Create && check != CreatedCheck::Unchecked {
+        // An entry more than one waiting copy folded into is checked as a
+        // read's create is, whatever its create arrived as (`#3470`): the
+        // create alone may already be known, which a pushed check would
+        // refuse whole, while the update it now carries still deserves to
+        // go out. The check itself stands, so the cache offer below keeps
+        // the fill the copy really came from.
+        let merged = matches!(classing, Classing::Drained { merged: true, .. });
+        if live.kind == LiveKind::Create && (check != CreatedCheck::Unchecked || merged) {
             if let Some(held) = feed.created.get(&live.message.id) {
                 let Some(held) = held else {
                     // Deleted since: a late copy brings nothing back.
                     return Published::Known;
                 };
-                if matches!(check, CreatedCheck::Pushed(_)) || same_to_a_reader(held, &live.message)
+                if (matches!(check, CreatedCheck::Pushed(_)) && !merged)
+                    || same_to_a_reader(held, &live.message)
                 {
                     return Published::Known;
                 }
@@ -2476,6 +3031,13 @@ impl LiveHub {
                 live.kind = LiveKind::Update;
                 outcome = Published::Updated;
             }
+        }
+        // This publish is going out, so it answers for a message still
+        // waiting for the store (`#3470`). Only tracked ids are recorded,
+        // and a drained publish records nothing: a copy held after it is
+        // newer than the one draining, and must still get its own turn.
+        if !matches!(classing, Classing::Drained { .. }) {
+            lock(&self.held_publishes).record(channel, &live, created_standing);
         }
         let remembered = match live.kind {
             LiveKind::Delete => Some(None),
@@ -3886,9 +4448,13 @@ async fn older_egress(
 /// one surfaced after the behind read stayed dropped until another read
 /// listed it. The event's own summaries teach the fresh view too, since a
 /// name a provider holds separately — a Discord forum thread's — may
-/// stand nowhere else this server can look. What the hub holds of each
-/// system thread the event names teaches it too, since an owner's reply
-/// published a moment ago may stand in no copy yet, and the held replies
+/// stand nowhere else this server can look. What the hub holds of every
+/// thread the event names teaches it too, unconditionally, as older and
+/// labels already ask: filtering to the threads the view already knew
+/// were system left a neutral, rootless summary of a thread only the hub
+/// held — its title root and answer published a moment ago, in no copy
+/// yet — going to a hidden subscriber whole, excerpt included. An owner's
+/// reply published a moment ago may stand in no copy yet either, and the held replies
 /// then get their say over anything that classes as system. Stamping before the
 /// retain is what clears a stale stamp and the reading facts beside it,
 /// whichever way the answer moved.
@@ -3908,13 +4474,14 @@ async fn threads_for_subscriber(
         classification
             .observe_summaries(&*app.store, &event.threads, writes.store())
             .await?;
-        let system: Vec<String> = event
+        let mut named: Vec<String> = event
             .threads
             .iter()
             .map(|summary| summary.id.clone())
-            .filter(|thread| classification.is_system(thread))
             .collect();
-        for thread in &system {
+        named.sort();
+        named.dedup();
+        for thread in &named {
             crate::ops::teach_hub_thread(
                 app,
                 &event.channel_id,
@@ -5727,9 +6294,9 @@ mod tests {
     async fn a_held_answer_classes_from_a_system_row_only_the_store_holds() {
         // `#3470`: the case a fallback view built during the outage would
         // still lose, since nothing in the copy, the hub or the batch names
-        // this thread. The adapter is told its event was accepted rather
-        // than that it sent a duplicate, a retry while it waits queues
-        // beside it, and the drain sends the answer once, marked.
+        // this thread. The event answers held rather than duplicate, a
+        // retry while it waits folds into the entry already there, and the
+        // drain sends the answer once, marked.
         let (state, _fake, store) = crate::testing::state_with_store();
         let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
         record_weekly(&store, &channel).await;
@@ -5746,7 +6313,7 @@ mod tests {
                 .await;
         assert!(unclassed, "the arrival hid the store's refusal");
         for _ in 0..2 {
-            assert!(
+            assert_eq!(
                 state.live.publish_ingested_inner(
                     "answer-1".to_owned(),
                     LiveKind::Create,
@@ -5755,7 +6322,8 @@ mod tests {
                     answer.clone(),
                     unclassed,
                 ),
-                "a held event read as a duplicate, so no adapter would send it again"
+                Published::Held,
+                "a held event read as a duplicate or an acknowledgement"
             );
         }
         assert!(
@@ -5770,7 +6338,11 @@ mod tests {
 
         assert!(crate::ops::drain_held_publishes(&state).await);
         let tail = state.live.subscribe(&channel, None).replay;
-        assert_eq!(tail.len(), 1, "the retry didn't deduplicate at the drain");
+        assert_eq!(
+            tail.len(),
+            1,
+            "the retry didn't fold into the waiting entry"
+        );
         assert_eq!(tail[0].message.content, "the definition answer");
         let thread = tail[0].message.thread.as_ref().expect("a thread");
         assert!(
@@ -5853,14 +6425,17 @@ mod tests {
             "weekly",
             false,
         ));
-        assert!(state.live.publish_ingested_inner(
-            "answer-1".to_owned(),
-            LiveKind::Create,
-            false,
-            &channel,
-            answer.clone(),
-            true,
-        ));
+        assert_eq!(
+            state.live.publish_ingested_inner(
+                "answer-1".to_owned(),
+                LiveKind::Create,
+                false,
+                &channel,
+                answer.clone(),
+                true,
+            ),
+            Published::Held
+        );
         let mut gone = answer;
         gone.content = String::new();
         assert!(state.live.publish_ingested(
@@ -6096,8 +6671,8 @@ mod tests {
     #[test]
     fn an_outage_that_fills_the_held_queue_marks_the_channel_unreconciled() {
         // `#3470`: a brief outage is what the queue covers. One long enough
-        // to fill it lets the oldest publish go, and the channel says so
-        // rather than reading short and whole at once.
+        // to fill it lets a publish go, and the channel says so rather than
+        // reading short and whole at once.
         let hub = LiveHub::new();
         let channel = ChannelId("1111".to_owned());
         for n in 0..=HELD_PUBLISH_MEMORY {
@@ -6119,11 +6694,11 @@ mod tests {
         );
     }
 
-    /// A provider that reads replies apart, holding one seed and then one
-    /// page with its replies and the changes it reported.
+    /// A provider that reads replies apart, holding one seed and then the
+    /// pages its ticks report, replies and changes included.
     struct ApartProvider {
         seed: Vec<Message>,
-        page: crate::chat::LiveRead,
+        pages: Mutex<VecDeque<crate::chat::LiveRead>>,
     }
 
     #[async_trait::async_trait]
@@ -6169,7 +6744,7 @@ mod tests {
                     messages: self.seed.clone(),
                     ..crate::chat::LiveRead::default()
                 },
-                Some(_) => self.page.clone(),
+                Some(_) => lock(&self.pages).pop_front().unwrap_or_default(),
             })
         }
     }
@@ -6197,7 +6772,7 @@ mod tests {
                 "already here",
                 1_000,
             ))],
-            page: crate::chat::LiveRead {
+            pages: Mutex::new(VecDeque::from([crate::chat::LiveRead {
                 messages: vec![
                     here(in_thread("100", "bot", &title, "weekly", true)),
                     here(crate::cache::fixtures::message(
@@ -6222,7 +6797,7 @@ mod tests {
                     "weekly",
                     false,
                 )))],
-            },
+            }])),
         };
         let mut cursor = None;
         poll_once_for_state(&state, &provider, &channel, 50, &mut cursor)
@@ -6262,6 +6837,574 @@ mod tests {
                 "a recovered copy arrived unmarked: {thread:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_newer_copy_published_while_a_create_waited_isnt_overtaken_by_it() {
+        // `#3470`, through the real tick and the window the review found:
+        // the store returns inside the drain's retry interval, the next
+        // tick's reported `changed` copy classes normally and goes out as
+        // an update, and the drain used to put the held create back last
+        // with the old text. Dropping the held copy instead wouldn't do
+        // either, since an update inserts nothing into the held window or
+        // the page. The create still owed carries the newest copy, its
+        // reactions included, exactly once.
+        let (state, _fake, store) = crate::testing::state_with_store();
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let here = |mut message: Message| {
+            message.channel_id = channel.clone();
+            message
+        };
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        let answer = here(trace_classed(in_thread(
+            "102",
+            "agent",
+            "answer v1",
+            "weekly",
+            false,
+        )));
+        let mut edited = answer.clone();
+        edited.content = "answer v2 edited".to_owned();
+        edited.reactions = Some(vec![Reaction {
+            emoji: "\u{1f44d}".to_owned(),
+            custom: false,
+            custom_id: None,
+            count: 1,
+            owner_reacted: false,
+        }]);
+        let provider = ApartProvider {
+            seed: vec![here(crate::cache::fixtures::message(
+                "99",
+                "someone",
+                "already here",
+                1_000,
+            ))],
+            pages: Mutex::new(VecDeque::from([
+                crate::chat::LiveRead {
+                    messages: vec![here(in_thread("100", "bot", &title, "weekly", true))],
+                    replies: vec![answer],
+                    ..crate::chat::LiveRead::default()
+                },
+                crate::chat::LiveRead {
+                    messages: vec![here(crate::cache::fixtures::message(
+                        "103",
+                        "someone",
+                        "newer ordinary",
+                        3_000,
+                    ))],
+                    changed: vec![edited],
+                    ..crate::chat::LiveRead::default()
+                },
+            ])),
+        };
+        let mut cursor = None;
+        poll_once_for_state(&state, &provider, &channel, 50, &mut cursor)
+            .await
+            .expect("the seed reads");
+        store.fail_next("the store is gone");
+        poll_once_for_state(&state, &provider, &channel, 50, &mut cursor)
+            .await
+            .expect("the walk reads");
+        // The store is back and the drain hasn't run yet.
+        poll_once_for_state(&state, &provider, &channel, 50, &mut cursor)
+            .await
+            .expect("the next tick reads");
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(
+            tail.iter()
+                .map(|live| (live.kind, live.message.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (LiveKind::Create, title.as_str()),
+                (LiveKind::Create, "newer ordinary"),
+                (LiveKind::Update, "answer v2 edited"),
+            ],
+            "the newer copy didn't go out as an update alone"
+        );
+
+        assert!(crate::ops::drain_held_publishes(&state).await);
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(
+            tail.iter()
+                .map(|live| (live.kind, live.message.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (LiveKind::Create, title.as_str()),
+                (LiveKind::Create, "newer ordinary"),
+                (LiveKind::Update, "answer v2 edited"),
+                (LiveKind::Create, "answer v2 edited"),
+            ],
+            "the drain published the stale held copy, or no create at all"
+        );
+        let created = &tail[3].message;
+        assert_eq!(
+            created.reactions.as_ref().map(|reactions| reactions.len()),
+            Some(1),
+            "the create lost the reaction set the update carried"
+        );
+        let thread = created.thread.as_ref().expect("a thread");
+        assert!(
+            thread.system.is_some() && thread.class.is_none(),
+            "the recovered create arrived unmarked: {thread:?}"
+        );
+        assert_eq!(
+            state
+                .live
+                .known_copy(&channel, &MessageId("102".to_owned()))
+                .map(|message| message.content),
+            Some("answer v2 edited".to_owned()),
+            "the hub's own copy went backwards"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_or_a_deletion_while_a_publish_waited_answers_for_it_whole() {
+        // `#3470`: the other two fates. A create that went out normally
+        // already stands for subscribers, so the held copy is nothing; a
+        // deletion answers for the waiting message itself rather than
+        // through created memory, which the burst below evicts it from.
+        for deleted in [false, true] {
+            let (state, _fake, store) = crate::testing::state_with_store();
+            let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+            record_weekly(&store, &channel).await;
+            let answer = trace_classed(in_thread(
+                "102",
+                "agent",
+                "the definition answer",
+                "weekly",
+                false,
+            ));
+            assert_eq!(
+                state.live.publish_ingested_inner(
+                    "answer-1".to_owned(),
+                    LiveKind::Create,
+                    false,
+                    &channel,
+                    answer.clone(),
+                    true,
+                ),
+                Published::Held
+            );
+            if deleted {
+                let mut gone = answer.clone();
+                gone.content = String::new();
+                assert!(state.live.publish_ingested(
+                    "gone-1".to_owned(),
+                    LiveKind::Delete,
+                    false,
+                    &channel,
+                    gone,
+                ));
+                // Past every bounded memory that remembered the deletion.
+                for n in 0..CREATED_MEMORY {
+                    state.live.publish(
+                        &channel,
+                        in_thread(&(1_000 + n).to_string(), "ada", "burst", "ordinary", false),
+                    );
+                }
+            } else {
+                let mut newer = system_stamped(answer.clone());
+                newer.content = "the answer, created normally".to_owned();
+                state.live.publish_reply(&channel, newer);
+            }
+            assert!(crate::ops::drain_held_publishes(&state).await);
+            let tail = tail_contents(&state.live, &channel);
+            assert!(
+                !tail.iter().any(|text| text == "the definition answer"),
+                "the drain resurrected or duplicated a message already answered for: {tail:?}"
+            );
+            if !deleted {
+                assert_eq!(tail, ["the answer, created normally".to_owned()]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_that_arrives_while_the_drain_classes_still_answers_for_the_entry() {
+        // `#3470`: tracking outlives the queue entry, since a drain takes
+        // the queue whole and classes it channel by channel. A store that
+        // returns inside that window is when the newer edit arrives.
+        let hub = LiveHub::new();
+        let channel = ChannelId("1111".to_owned());
+        assert_eq!(
+            hub.publish_reply_read(
+                &channel,
+                trace_classed(in_thread("102", "agent", "answer v1", "weekly", false)),
+                None,
+                true,
+            ),
+            Published::Held
+        );
+        let mut items = hub.take_held_publishes();
+        assert_eq!(items.len(), 1);
+        let mut edited = system_stamped(trace_classed(in_thread(
+            "102",
+            "agent",
+            "answer v2",
+            "weekly",
+            false,
+        )));
+        edited.thread.as_mut().expect("a thread").class = None;
+        assert_eq!(
+            hub.publish_update_read(&channel, edited, None, false),
+            Published::New
+        );
+        // What the drain does with the item once its channel classes.
+        hub.refresh_held_publishes(&mut items);
+        let mut item = items.pop().expect("the entry");
+        item.live.message = system_stamped(item.live.message);
+        item.live.message.thread.as_mut().expect("a thread").class = None;
+        assert_eq!(hub.publish_held(item), Published::New);
+        assert_eq!(
+            hub.subscribe(&channel, None)
+                .replay
+                .iter()
+                .map(|live| (live.kind, live.message.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (LiveKind::Update, "answer v2"),
+                (LiveKind::Create, "answer v2"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relist_sees_a_held_create_and_publishes_its_edit_or_deletion() {
+        // `#3470`: a held create was never given to readers, so the relist
+        // diff produced neither the upstream edit nor the upstream
+        // deletion, and the drain then taught and published the stale or
+        // deleted copy. The diff sees waiting messages now, and both
+        // changes go through the funnel as any relist change does.
+        for deleted in [false, true] {
+            let (state, _fake, store) = crate::testing::state_with_store();
+            let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+            record_weekly(&store, &channel).await;
+            assert_eq!(
+                state.live.publish_reply_read(
+                    &channel,
+                    trace_classed(in_thread("102", "agent", "answer v1", "weekly", false)),
+                    None,
+                    true,
+                ),
+                Published::Held
+            );
+            let (updates, deletes) = if deleted {
+                // The listing spans the held reply and hasn't got it.
+                state.live.publish_relisted(
+                    &channel,
+                    &[
+                        in_thread("100", "bot", "the root", "weekly", true),
+                        in_thread("103", "ada", "later reply", "weekly", false),
+                    ],
+                    Some("weekly"),
+                    i64::MAX / 2,
+                )
+            } else {
+                let mut edited = system_stamped(trace_classed(in_thread(
+                    "102",
+                    "agent",
+                    "answer v2 relisted",
+                    "weekly",
+                    false,
+                )));
+                edited.thread.as_mut().expect("a thread").class = None;
+                state
+                    .live
+                    .publish_relisted(&channel, &[edited], Some("weekly"), i64::MAX / 2)
+            };
+            assert_eq!(
+                (updates, deletes),
+                if deleted { (0, 1) } else { (1, 0) },
+                "the relist couldn't see the held create"
+            );
+            assert!(crate::ops::drain_held_publishes(&state).await);
+            let tail = state.live.subscribe(&channel, None).replay;
+            // A deletion's tombstone carries the copy internally; the wire
+            // renders only its ids.
+            assert!(
+                !tail.iter().any(
+                    |live| live.kind != LiveKind::Delete && live.message.content == "answer v1"
+                ),
+                "the drain published what the relist had already answered for: {tail:?}"
+            );
+            if deleted {
+                assert_eq!(
+                    tail.iter().map(|live| live.kind).collect::<Vec<_>>(),
+                    [LiveKind::Delete]
+                );
+            } else {
+                assert_eq!(
+                    tail.iter()
+                        .map(|live| (live.kind, live.message.content.as_str()))
+                        .collect::<Vec<_>>(),
+                    [
+                        (LiveKind::Update, "answer v2 relisted"),
+                        (LiveKind::Create, "answer v2 relisted"),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclassed_relist_edit_folds_into_the_held_create() {
+        // `#3470`: the relist can run inside the same outage. Its update
+        // can't class either, so the funnel holds it — into the entry the
+        // create already has, rather than beside a stale copy of it.
+        let (state, _fake, store) = crate::testing::state_with_store();
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        record_weekly(&store, &channel).await;
+        assert_eq!(
+            state.live.publish_reply_read(
+                &channel,
+                trace_classed(in_thread("102", "agent", "answer v1", "weekly", false)),
+                None,
+                true,
+            ),
+            Published::Held
+        );
+        assert_eq!(
+            state.live.publish_relisted_inner(
+                &channel,
+                &[trace_classed(in_thread(
+                    "102",
+                    "agent",
+                    "answer v2 relisted",
+                    "weekly",
+                    false,
+                ))],
+                Some("weekly"),
+                i64::MAX / 2,
+                true,
+            ),
+            (0, 0),
+            "a held relist update counted as gone out"
+        );
+        assert!(crate::ops::drain_held_publishes(&state).await);
+        assert_eq!(
+            state
+                .live
+                .subscribe(&channel, None)
+                .replay
+                .iter()
+                .map(|live| (live.kind, live.message.content.as_str()))
+                .collect::<Vec<_>>(),
+            [(LiveKind::Create, "answer v2 relisted")]
+        );
+    }
+
+    #[test]
+    fn transcript_traffic_cant_spend_the_held_bound_for_another_thread_or_channel() {
+        // `#3470`: one global oldest-out pool meant genuine trace entries,
+        // which is what fills this queue, evicted the definition answer
+        // ahead of them. The bound takes from the channel holding the most
+        // and then from its largest thread instead, and one entry stands
+        // for each waiting message however often it's held.
+        let hub = LiveHub::new();
+        let busy = ChannelId("1111".to_owned());
+        let quiet = ChannelId("2222".to_owned());
+        let hold = |channel: &ChannelId, id: &str, thread: &str| {
+            assert_eq!(
+                hub.publish_reply_read(
+                    channel,
+                    trace_classed(in_thread(id, "agent", "waiting", thread, false)),
+                    None,
+                    true,
+                ),
+                Published::Held
+            );
+        };
+        // The answer first, in the busy channel, then a trace thread's
+        // worth of entries behind it.
+        hold(&busy, "102", "weekly");
+        for n in 0..HELD_PUBLISH_MEMORY {
+            hold(&busy, &(1_000 + n).to_string(), "trace");
+        }
+        // And one in a quiet channel, while the busy one holds everything.
+        hold(&quiet, "102", "weekly");
+        {
+            let state = lock(&hub.held_publishes);
+            assert_eq!(state.queue.len(), HELD_PUBLISH_MEMORY);
+            assert_eq!(
+                state
+                    .queue
+                    .iter()
+                    .filter(|held| held.live.message.id.as_str() == "102")
+                    .count(),
+                2,
+                "trace traffic evicted a system answer"
+            );
+            assert_eq!(
+                state
+                    .queue
+                    .iter()
+                    .filter(|held| held.channel == busy)
+                    .count(),
+                HELD_PUBLISH_MEMORY - 1,
+                "the quiet channel paid for the busy one's transcripts"
+            );
+        }
+        assert!(hub.unreconciled(&busy).is_some());
+        assert!(
+            hub.unreconciled(&quiet).is_none(),
+            "a channel that lost nothing was marked"
+        );
+
+        // Retries and an edit of one waiting message spend one entry, and
+        // the create it was owed carries the newest copy.
+        let hub = LiveHub::new();
+        for _ in 0..10 {
+            assert_eq!(
+                hub.publish_reply_read(
+                    &busy,
+                    trace_classed(in_thread("102", "agent", "waiting", "weekly", false)),
+                    None,
+                    true,
+                ),
+                Published::Held
+            );
+        }
+        assert_eq!(
+            hub.publish_update_read(
+                &busy,
+                trace_classed(in_thread(
+                    "102",
+                    "agent",
+                    "edited while held",
+                    "weekly",
+                    false
+                )),
+                None,
+                true,
+            ),
+            Published::Held
+        );
+        let state = lock(&hub.held_publishes);
+        assert_eq!(state.queue.len(), 1, "one message spent the bound often");
+        let entry = &state.queue[0];
+        assert_eq!(entry.live.kind, LiveKind::Create);
+        assert_eq!(entry.live.message.content, "edited while held");
+    }
+
+    #[test]
+    fn an_ordinary_tick_doesnt_clear_what_the_held_bound_let_go() {
+        // `#3470`: `note_reconciled` used to clear the channel after any
+        // later live read that ended well, though the cursor and Slack's
+        // thread places had already moved past what the queue dropped, and
+        // a relist reads the newest page and recently active threads alone.
+        // The mark stands for this process's life and says so.
+        let hub = LiveHub::new();
+        let channel = ChannelId("1111".to_owned());
+        for n in 0..=HELD_PUBLISH_MEMORY {
+            assert_eq!(
+                hub.publish_reply_read(
+                    &channel,
+                    trace_classed(in_thread(
+                        &(1_000 + n).to_string(),
+                        "agent",
+                        "thinking",
+                        "trace",
+                        false,
+                    )),
+                    None,
+                    true,
+                ),
+                Published::Held
+            );
+        }
+        let mark = hub.unreconciled(&channel).expect("the bound marked it");
+        assert!(mark.held_dropped);
+        assert!(
+            mark.why.contains("until this server restarts"),
+            "the mark doesn't state its own expiry: {}",
+            mark.why
+        );
+        hub.note_relisted(&channel, mark.noted_ms + 1);
+        hub.note_reconciled(&channel, mark.noted_ms + 2);
+        hub.forget_seeded(&channel);
+        assert_eq!(
+            hub.unreconciled(&channel).map(|mark| mark.why),
+            Some(mark.why),
+            "an ordinary read presented the channel as complete again"
+        );
+        // The hot walk that may refill the copy was asked for, even though
+        // nothing reports its completion here.
+        assert!(hub.take_rewalk_requests().contains(&channel));
+    }
+
+    #[tokio::test]
+    async fn threads_egress_asks_the_hub_about_a_thread_it_doesnt_know_yet() {
+        // `#3470`: threads egress taught the hub only for threads the view
+        // already knew were system, where older and labels ask
+        // unconditionally. With no store — a queued cache offer taken to
+        // its limit — a title root and its answer in the hub and a neutral,
+        // rootless summary went to a hidden subscriber whole.
+        let (mut state, _fake, _store) = crate::testing::state_with_store();
+        state.store = std::sync::Arc::new(crate::store::disabled::DisabledStore);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        state
+            .live
+            .publish(&channel, in_thread("100", "bot", &title, "weekly", true));
+        state.live.publish_reply(
+            &channel,
+            in_thread("102", "agent", "the definition answer", "weekly", false),
+        );
+        let summary = |id: &str, title: &str| crate::threads::ThreadSummary {
+            class: None,
+            system: None,
+            id: id.to_owned(),
+            root: None,
+            title: title.to_owned(),
+            reply_count: Some(1),
+            reply_count_exact: true,
+            updated_at: "2026-12-21T12:00:00Z".to_owned(),
+            display_name: None,
+            summary: None,
+            hue: None,
+            unread_count: Some(3),
+            unread_exact: true,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: Some("excerpt of the answer".to_owned()),
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        };
+        let event = crate::contract::LiveThreadsEvent {
+            channel_id: channel.clone(),
+            threads: vec![summary("weekly", "Weekly"), summary("ordinary", "Ordinary")],
+            next_before: Some("way-back".to_owned()),
+            has_more: true,
+            observed_ms: 7,
+        };
+        let hidden = threads_for_subscriber(&state, event.clone(), false, Writes::Store)
+            .await
+            .expect("no store still answers");
+        assert_eq!(
+            hidden
+                .threads
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ordinary"],
+            "a hub-only weekly summary reached a hidden subscriber"
+        );
+        let shown = threads_for_subscriber(&state, event, true, Writes::Store)
+            .await
+            .expect("no store still answers");
+        assert!(
+            shown
+                .threads
+                .iter()
+                .any(|thread| thread.id == "weekly" && thread.system.is_some()),
+            "the shown summary lost its mark: {:?}",
+            shown.threads
+        );
     }
 
     #[tokio::test]

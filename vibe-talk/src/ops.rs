@@ -1743,10 +1743,13 @@ pub async fn run_held_publishes(state: AppState) {
 /// drain hiding it.
 ///
 /// What goes back through the funnel is the publish as its producer
-/// offered it. A legitimate transcript drops there, a definition answer
-/// goes out under its original `ReadStart`, a correction overtaken
-/// meanwhile publishes nothing, and a message deleted while it waited
-/// doesn't come back. Safe traffic will have overtaken what waited, so an
+/// offered it, reconciled there against what the hub learned while it
+/// waited, this pass's own classing window included. A legitimate
+/// transcript drops there, a definition answer goes out under its
+/// original `ReadStart`, a newer edit or reaction set that went out
+/// normally isn't put back under the stale copy, and a message deleted
+/// while it waited doesn't come back however much traffic followed the
+/// deletion. Safe traffic will have overtaken what waited, so an
 /// answer can reach a page after ordinary messages that followed it;
 /// that's worth saying plainly rather than building ordering machinery
 /// for an outage path, and nothing leaks meanwhile, since egress ends a
@@ -1769,16 +1772,15 @@ pub(crate) async fn drain_held_publishes(state: &AppState) -> bool {
     }
     let mut drained = true;
     for (channel, mut items) in by_channel {
+        // The newest copy the hub knows for each one, so stale text
+        // doesn't teach the view where the hub's own copy of the id is
+        // left out below. The funnel decides again under its lock, since
+        // more can arrive while this channel classes.
+        state.live.refresh_held_publishes(&mut items);
         // Deleted while they waited, these teach the view nothing, as a
         // replay's deletes teach it nothing. They still go back through
         // the funnel below, which is what refuses them under its lock.
-        let deleted = state.live.deleted_among(
-            &channel,
-            &items
-                .iter()
-                .map(|held| held.live.message.id.clone())
-                .collect::<Vec<_>>(),
-        );
+        let deleted = state.live.deleted_among(&channel, &items);
         let messages: Vec<Message> = items
             .iter()
             .map(|held| held.live.message.clone())

@@ -343,15 +343,18 @@ async fn accepted_events_are_typed_stamped_and_duplicate_retries_are_no_ops() {
 }
 
 #[tokio::test]
-async fn a_store_outage_holds_a_pushed_answer_instead_of_calling_it_a_duplicate() {
+async fn a_store_outage_refuses_a_pushed_answer_retryably_rather_than_acknowledging_it() {
     // `#3470`, through the route itself rather than the funnel beneath it.
-    // This handler used to discard what classing answered, so the held
-    // queue never saw the one producer that needs it most: the route
-    // refuses a channel this server polls, which means nothing here will
-    // read the message again, and an adapter told its answer was a
-    // duplicate won't send it again either. The weekly row stands in the
-    // store alone, with no root in the copy or the hub, since that's the
-    // case a fallback view built during the outage would still lose.
+    // The route refuses a channel this server polls, which means nothing
+    // here will read the message again, so neither answer the funnel used
+    // to be able to give will do: a duplicate tells the adapter never to
+    // send its definition answer again, and an acknowledgement takes the
+    // one message with no other source into memory alone, where a restart
+    // loses it. The contract says a producer retries a 5xx and settles it
+    // before sending anything later for the channel, so that's what a held
+    // event gets. The weekly row stands in the store alone, with no root
+    // in the copy or the hub, since that's the case a fallback view built
+    // during the outage would still lose.
     use vibe_talk::store::StateStore as _;
     let text = format!(
         "{}\n[ingest]\ntoken = \"{INGEST_TOKEN}\"\n",
@@ -374,11 +377,8 @@ async fn a_store_outage_holds_a_pushed_answer_instead_of_calling_it_a_duplicate(
         )
         .await
         .expect("this server's own root");
-    // The production drain, running beside the router as it does at
-    // startup, so the answer arrives by the path a deployment uses.
-    let drain = tokio::spawn(vibe_talk::ops::run_held_publishes(state.clone()));
     let mut subscription = state.live.subscribe(&channel, None);
-    let app = router(state);
+    let app = router(state.clone());
 
     let mut event = create("answer-1", "102", false);
     event["message"]["content"] = json!("the definition answer");
@@ -392,14 +392,19 @@ async fn a_store_outage_holds_a_pushed_answer_instead_of_calling_it_a_duplicate(
     });
     // One refused operation, and classing is the first store read the
     // handler makes, so the outage lands exactly where it's aimed.
-    store.fail_next("the store is gone");
-    let (status, payload) = post(&app, Some(INGEST_TOKEN), event).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{payload}");
-    assert_eq!(
-        payload,
-        json!({"accepted": true, "duplicate": false}),
-        "a held event read as a duplicate, so no adapter would send it again"
-    );
+    for _ in 0..2 {
+        store.fail_next("the store is gone");
+        let (status, payload) = post(&app, Some(INGEST_TOKEN), event.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the server acknowledged what it could only hold in memory: {payload}"
+        );
+        assert_eq!(payload["error"], "store_unavailable", "{payload}");
+    }
+    // The copy still waits here, and the production drain may well publish
+    // it before the adapter's next retry, by the path a deployment uses.
+    let drain = tokio::spawn(vibe_talk::ops::run_held_publishes(state));
 
     let answer = tokio::time::timeout(Duration::from_secs(10), subscription.receiver.recv())
         .await
@@ -412,6 +417,17 @@ async fn a_store_outage_holds_a_pushed_answer_instead_of_calling_it_a_duplicate(
         thread.system.is_some() && thread.class.is_none(),
         "the store's row didn't veto the trace class: {thread:?}"
     );
+
+    // The retry the 503 asked for deduplicates against the event id the
+    // drain already sent, rather than creating the answer twice.
+    assert_eq!(
+        post(&app, Some(INGEST_TOKEN), event).await,
+        (
+            StatusCode::OK,
+            json!({"accepted": false, "duplicate": true})
+        )
+    );
+    assert!(subscription.receiver.try_recv().is_err());
 
     // A delete classes nothing, so an outage doesn't hold it either.
     store.fail_next("the store is gone again");

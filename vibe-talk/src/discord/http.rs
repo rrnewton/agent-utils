@@ -2325,6 +2325,11 @@ mod tests {
             SelfAuthor::Known("42".to_owned()),
             "an identity read already made answers where the token didn't"
         );
+        // The shape `accounts_of` has to take its selves from: the token
+        // (`"abc"`) still carries nothing, so an accounts set built from
+        // the id alone wouldn't name this bot. The router test in
+        // `tests/own_read.rs` follows it past the enum.
+        assert_eq!(client.self_author_id(), None);
 
         for thread_api in [
             crate::threads::ThreadApi::Bridge,
@@ -2338,6 +2343,22 @@ mod tests {
                 SelfAuthor::Unavailable,
                 "{thread_api:?} against a bridge's address"
             );
+            // And its `/users/@me` may well answer, since the posting
+            // check comes before the Discord-itself one: a bridge reaches
+            // known without ever having been pending, which is why
+            // failing closed only while an account is pending was never
+            // the whole guard.
+            *client.posting.lock().expect("posting") = Some(ChatIdentity {
+                id: "42".to_owned(),
+                username: "bot".to_owned(),
+                workspace: None,
+            });
+            assert_eq!(
+                client.self_author(),
+                SelfAuthor::Known("42".to_owned()),
+                "{thread_api:?} once its identity read answered"
+            );
+            assert_eq!(client.self_author_id(), None);
         }
 
         // `#3471 provider-name-from-backend` widened what counts as

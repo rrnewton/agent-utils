@@ -739,13 +739,25 @@ pub(crate) fn accounts_for_surfacing(state: &AppState, channel: &ChannelId) -> O
 }
 
 /// The configured accounts, and the accounts this server posts as.
+///
+/// The selves come from [`crate::chat::ChatClient::self_author`] rather
+/// than `self_author_id` (`#3470` delta review). The Discord-protocol
+/// client's id reads its token alone, while its self also takes an
+/// identity read that already landed, so a client whose token carries no
+/// snowflake — pending until that read, or a bridge that was never pending
+/// at all — would otherwise lift the surfacing gate onto accounts that
+/// don't name the bot. The strict inbound test would then read the bot's
+/// own answer as the owner's wherever the owner side names that account,
+/// and surfacing is terminal where a store stands. Own-read takes the
+/// same accounts, which is what makes a learned self's ordinary messages
+/// start Done exactly as a token-known one's do.
 pub(crate) fn accounts_of(state: &AppState) -> Accounts {
     let selves = state
         .providers
         .entries()
         .iter()
-        .filter_map(|entry| entry.client.self_author_id())
-        .chain(state.chat.self_author_id());
+        .filter_map(|entry| entry.client.self_author().id().map(str::to_owned))
+        .chain(state.chat.self_author().id().map(str::to_owned));
     Accounts::of(&state.config, selves)
 }
 

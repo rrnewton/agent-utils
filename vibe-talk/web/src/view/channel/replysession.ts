@@ -181,7 +181,7 @@ export interface OfferedDraft {
 /** The reply session, as the page calls it. */
 export interface ReplySession {
   readonly replyState: ReplyState<ReplyColumnLike, ReplyMessageLike>;
-  replyRoute(message: ReplyMessageLike, bound?: boolean): ReplyRouting;
+  replyRoute(message: ReplyMessageLike, bound?: boolean, opened?: Pick<ReplyRouting, "viewThread">): ReplyRouting;
   replyBoundForThread(): boolean;
   rememberDraft(): void;
   draftMarker(messages: ReplyMessageLike[], li: Element): HTMLButtonElement | null;
@@ -270,18 +270,34 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * (`placeReplyTarget`). `#315 removed-reply-target`: its bare copy used to read as a message on the
    * main channel, and a reply to it went there.
    *
+   * `#3470 vibe-talk-system-messages`. The view is evidence about the message only
+   * when the reader acts on its row there, so the route captures that thread
+   * (`viewThread`) and asking again hands the opened route back. A redraw inside
+   * the other column, or a selection that has moved since, therefore can't settle
+   * an unplaced reply onto whatever thread a background read is working on. The
+   * store's own facts are still read afresh, which is how a message a read has
+   * since placed, a root somebody has answered and a removal all take effect. A
+   * held record naming another thread beats the view besides: a pin or a search
+   * hit drawn while a thread is selected stands in its own thread, summary-only
+   * roots included, while the thread's own root and replies still post in it.
+   *
    * @param {object} message
    * @param {boolean} [bound] the reader has chosen to start this message's thread with the reply
+   * @param {{viewThread: string | null}} [opened] the route as opening decided it, where this asks again
    */
-  function replyRoute(message: ReplyMessageLike, bound = false): ReplyRouting {
-    /** @type {{ thread: string | null, branch: string | null, into: string | null, unknown: boolean, removed: boolean, note: string }} */
-    const route = { thread: null, branch: null, into: null, unknown: false, removed: false, note: "" };
+  function replyRoute(message: ReplyMessageLike, bound = false,
+      opened?: Pick<ReplyRouting, "viewThread">): ReplyRouting {
+    const viewThread = opened
+      ? opened.viewThread ?? null
+      : deps.selection().view === "thread" && deps.selection().threadId ? String(deps.selection().threadId) : null;
+    const route: ReplyRouting =
+      { viewThread, thread: null, branch: null, into: null, unknown: false, removed: false, note: "" };
     if (!deps.providerFacts.threading()) return { ...route, thread: deps.threadOf(message) };
     if (deps.removedUpstream(message.id)) return { ...route, unknown: true, removed: true, note: REPLY_TO_REMOVED };
-    if (deps.selection().view === "thread" && deps.selection().threadId) {
-      return { ...route, thread: String(deps.selection().threadId), note: "Posts in this thread." };
-    }
     const record = deps.heldThreadRecord(message);
+    if (viewThread && (!record || String(record.id) === viewThread)) {
+      return { ...route, thread: viewThread, note: "Posts in this thread." };
+    }
     const scope = deps.channelStore.current().scope;
     if (scope) return { ...route, thread: record && String(record.id) === scope ? scope : null };
     if (record && record.is_root !== true) {
@@ -796,7 +812,10 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     noteDraft("reply", id, channel, false);
     renderDraftMarkers();
     const row = deps.paneRowFor(deps.channelPane, id) || deps.paneRowFor(deps.sidePane, id) || before;
-    deps.quoteOwner().openFloatedReply(row as HTMLElement, target, quote, written, toMain);
+    // In the column the docked reply was opened from, which Cmd+D doesn't run in:
+    // the floating box decides its route there, as docking it back down does.
+    deps.inColumn(replyState.column,
+      () => deps.quoteOwner().openFloatedReply(row as HTMLElement, target, quote, written, toMain));
     // `#2859`: the picks move with the words into the floating box's draft.
     if (deps.quoteOwner().quickReplyOpen()) {
       deps.mentionPicksMove(id, deps.quoteOwner().quickReplyKey(channel, id, quote));
@@ -1974,25 +1993,37 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    */
   function followReplyStore(): void {
     if (!replyState.docked || !replyState.target) return;
+    // The store this would ask is the selected channel's, so a reply whose channel
+    // isn't the one on screen keeps the route it was opened with (`#3470`).
+    if (replyState.channelId && String(replyState.channelId) !== String(deps.selectedChannelId())) return;
     let moved = false;
+    // Asked in the column Reply was opened from, as `openReply` asked it, and with
+    // the route opening decided (`#3470 vibe-talk-system-messages`). Every read
+    // redraws the navigation inside its own column, so the unknown half asking the
+    // active selection settled a docked reply in Main onto whichever thread the
+    // right column was reading, dropping `placement:"unknown"` and naming that
+    // thread as the mark's guard. The column alone wouldn't quite hold it either,
+    // since a column's selection is whatever it shows now; `viewThread` is what
+    // the reader acted in.
+    const askAgain = (bound = false): ReplyRouting => deps.inColumn(replyState.column,
+      () => replyRoute(replyState.target as ReplyMessageLike, bound, replyState.routing));
     // `#315 removed-reply-target`. Removed upstream since Reply was opened, wherever it was going: Send
     // refuses it now, and the note says so.
     if (!replyState.routing.removed && deps.removedUpstream(replyState.target.id)) {
-      replyState.routing = replyRoute(replyState.target);
+      replyState.routing = askAgain();
       deps.el("reply-branch").checked = false;
       deps.el("reply-branch-row").hidden = true;
       moved = true;
     } else if (replyState.routing.unknown) {
-      const settled = replyRoute(replyState.target);
+      const settled = askAgain();
       if (!settled.unknown || settled.removed !== replyState.routing.removed) {
         replyState.routing = settled;
         deps.el("reply-branch").checked = false;
         deps.el("reply-branch-row").hidden = !settled.branch;
       }
     } else if (replyState.routing.branch || replyState.routing.into) {
-      // Asked in the column Reply was opened from, as `openReply` asked it: the route reads the view.
       const bound = replyBoundForThread();
-      const settled = deps.inColumn(replyState.column, () => replyRoute(replyState.target as ReplyMessageLike, bound));
+      const settled = askAgain(bound);
       if (settled.branch !== replyState.routing.branch || settled.into !== replyState.routing.into) {
         replyState.routing = settled;
         deps.el("reply-branch").checked = Boolean(settled.branch) && bound;

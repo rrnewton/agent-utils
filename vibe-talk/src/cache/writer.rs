@@ -2258,11 +2258,30 @@ impl Writer<'_> {
             }
             next.is_root = message.thread.as_ref().map_or(held.is_root, |t| t.is_root);
             next.numeric_id = rows::numeric_id(message).or(held.numeric_id);
-            let thread = self.root_count_floor(
+            let mut thread = self.root_count_floor(
                 held.row_id,
                 message.thread.clone(),
                 held_extra.thread.as_ref(),
             )?;
+            // A copy that could not see trace metadata never takes the
+            // class away either (`#3470`), as it doesn't take an entry's
+            // `sent` references below. The class is sticky everywhere else
+            // in the design, and replacing `extra.thread` whole was the one
+            // place a transport dropping metadata could bring a renamed
+            // trace back whole — for good, where no store had recorded it.
+            // Only the same thread's class stands, since a class belongs to
+            // a thread rather than to the message that happened to carry
+            // it, and a class the copy does carry wins as a newer copy's
+            // other facts do.
+            if let Some(record) = &mut thread {
+                if record.class.is_none() {
+                    record.class = held_extra
+                        .thread
+                        .as_ref()
+                        .filter(|held| held.id == record.id)
+                        .and_then(|held| held.class.clone());
+                }
+            }
             next.extra = serde_json::to_string(&Extra {
                 timestamp: message.timestamp.clone(),
                 thread: thread.or(held_extra.thread),
@@ -2522,15 +2541,21 @@ impl Writer<'_> {
     /// held name, where it proved anything (`#3470`).
     ///
     /// A record counted at no replies and carrying no name isn't a thread
-    /// yet, so it doesn't create one: a nameless zero-reply record would
-    /// inflate `thread_totals` for a channel of ordinary top-level
-    /// messages, and a clearing observation has nothing to clear where no
-    /// record stands. Where a record does stand, that same summary still
-    /// updates it as any other would, because it's often the read that
-    /// first names the root of a thread an earlier rootless summary kept a
-    /// weekly name for. An unanswered thread with a name keeps its record
-    /// either way, since a Discord forum thread exists before anybody
-    /// answers it and the name is the only evidence of what it is.
+    /// yet, so silence about the name doesn't create one. A clearing
+    /// observation is different (`#3470`): it proved nobody holds a name
+    /// apart from the root at one instant, and throwing that away where no
+    /// record stood left no freshness clock for an older page to lose to,
+    /// so a read that began before a rename created the weekly name
+    /// afterwards. The record it leaves carries the clock and the join and
+    /// nothing more, and the counting readers skip a record in that state
+    /// ([`super::reader::THREAD_COUNTED`]), which is what keeps a channel
+    /// of ordinary top-level messages from inflating `thread_totals`.
+    /// Where a record does stand, that same summary still updates it as
+    /// any other would, because it's often the read that first names the
+    /// root of a thread an earlier rootless summary kept a weekly name
+    /// for. An unanswered thread with a name keeps its record either way,
+    /// since a Discord forum thread exists before anybody answers it and
+    /// the name is the only evidence of what it is.
     ///
     /// The name goes in afterwards and apart, for the reasons
     /// `thread_name_update` states. Only an observation that answered the
@@ -2547,6 +2572,7 @@ impl Writer<'_> {
     ) -> rusqlite::Result<()> {
         let unanswered_nameless = record.reply_count == Some(0) && record.held_name.is_none();
         let standing = !unanswered_nameless
+            || record.held_name_observed
             || self
                 .hot
                 .thread_exists

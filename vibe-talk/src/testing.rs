@@ -574,6 +574,18 @@ impl crate::chat::ChatClient for SlowChat {
         self.inner.discord_itself_for(channel)
     }
 
+    fn self_author_id(&self) -> Option<String> {
+        self.inner.self_author_id()
+    }
+
+    fn self_author(&self) -> crate::chat::SelfAuthor {
+        // Beside the id, as the trait asks of a wrapper (`#3470`): the
+        // default would turn the fake's pending account unavailable and
+        // its learned one into nothing, in a harness that already
+        // forwards the identity read that teaches it.
+        self.inner.self_author()
+    }
+
     async fn identity(&self) -> Result<crate::chat::ChatIdentity, crate::chat::ChatError> {
         self.inner.identity().await
     }
@@ -772,6 +784,17 @@ impl crate::chat::ChatClient for TimelineChat {
 
     fn discord_itself_for(&self, channel: &crate::model::ChannelId) -> bool {
         self.inner.discord_itself_for(channel)
+    }
+
+    fn self_author_id(&self) -> Option<String> {
+        self.inner.self_author_id()
+    }
+
+    fn self_author(&self) -> crate::chat::SelfAuthor {
+        // As `SlowChat` (`#3470`): most timeline tests read through this
+        // harness, so a fake taught a pending or learned account mustn't
+        // watch it vanish here.
+        self.inner.self_author()
     }
 
     fn supports_threading(&self) -> bool {

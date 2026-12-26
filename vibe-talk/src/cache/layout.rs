@@ -14,6 +14,7 @@ use super::coverage::covers;
 use super::coverage::Interval;
 use super::reader::{
     cached, chan_id, coverage_by_id, head_by_id, scoped, HeadRecord, MESSAGE_COLUMNS,
+    THREAD_COUNTED,
 };
 use super::rows::{CachedMessage, Scope};
 use super::ChanKey;
@@ -597,7 +598,9 @@ fn all_rows_read(
     // excluded by the same predicate its rows are (`#3470`): its thread, the root it names where
     // the classification knows only that root, or a held root row the view leaves out through a
     // NULL column. Filtering the thread id alone left a short hidden thread making a whole
-    // visible view inexact, in both flag states.
+    // visible view inexact, in both flag states. A record carrying only a name clock isn't a
+    // thread for this count either, or an ordinary unanswered summary would make every whole
+    // view inexact.
     let main = coverage_by_id(connection, id, &Scope::Main.key())?;
     let main_head = head_by_id(connection, id, &Scope::Main.key())?;
     let record_out = {
@@ -622,7 +625,7 @@ fn all_rows_read(
     let short: i64 = connection.query_row(
         &format!(
             "SELECT COUNT(*) FROM thread t
-             WHERE t.chan = ?1 AND ?3 IS NOT NULL {record_out}
+             WHERE t.chan = ?1 AND ?3 IS NOT NULL {record_out} AND {THREAD_COUNTED}
                AND NOT (t.reply_count_exact = 1 AND t.reply_count IS NOT NULL
                         AND t.reply_count <= (SELECT COUNT(*) FROM message m
                                               WHERE m.chan = t.chan AND m.thread_id = t.thread_id

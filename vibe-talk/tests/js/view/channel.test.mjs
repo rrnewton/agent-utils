@@ -1919,7 +1919,7 @@ test("`#624 voice-page-modularity`: the open reply's record starts with no reply
   const state = createReplyState(main);
   assert.deepStrictEqual(state, {
     target: null, channelId: null,
-    routing: { thread: null, branch: null, into: null, unknown: false, removed: false, note: "" },
+    routing: { viewThread: null, thread: null, branch: null, into: null, unknown: false, removed: false, note: "" },
     column: main, docked: false, pending: null, focusTaken: false, quote: null, list: null, gathered: false, anchor: null,
   });
   // The page writes it as the reply opens and moves; a second record shares nothing with the first.
@@ -3171,6 +3171,322 @@ test("`#624 voice-page-modularity`: the reply session routes, words the destinat
   // send whose provider mark needs the guard.
   assert.deepStrictEqual(queued, [{ channel: "C1", threadId: null, postToMain: true, replyTo: "m1",
     text: "promoted", marksRead: null, marksReadThread: "t1" }], "the ticked send did not go top-level with its answer kept");
+});
+
+/**
+ * `#3470 vibe-talk-system-messages`: the two columns, the channel store, the held
+ * thread record, the reply session and quoting, wired as the page wires them, on
+ * plain stand-in nodes. `threadOf` and `heldThreadRecord` are the page's own over
+ * one canon, so a summary-only root's copy names no thread here exactly as it
+ * doesn't on the page; nothing in the harness makes the two agree.
+ */
+async function replyRoutePage() {
+  const { createColumns, createColumnStateAccess, createColumnWork, createChannelViews,
+    createQuoting, createReplySession, freshComposerState, freshSelection, idsOf, rowMessages } = CHANNEL_VIEW;
+  const { createChannelStore, threadOf } = await moduleForTests("src/core/channels/index.ts");
+  const group = () => ({});
+  const columns = createColumns({
+    older: group, arrows: group, load: group, entry: group, pins: group, tools: group,
+    filter: group, list: group, rows: group, selection: (view) => freshSelection(view),
+    composer: () => freshComposerState(), done: group, place: group, gather: group,
+  });
+  columns.side.mode = "thread";
+  const columnWork = createColumnWork(columns);
+  const { inColumn } = columnWork;
+  const { selection } = createColumnStateAccess(columnWork);
+  const store = createChannelStore();
+  store.open("C1");
+  let channel = "C1";
+  const elements = {};
+  const element = (id) => (elements[id] ||= { id, checked: false, hidden: false, value: "", textContent: "",
+    children: [], parentNode: null, scrollTop: 0, scrollHeight: 100, clientHeight: 100,
+    style: { getPropertyValue: () => "", removeProperty() {} }, classList: { contains: () => false },
+    attrs: new Map(), setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    getAttribute(k) { return this.attrs.get(k) ?? null; }, hasAttribute(k) { return this.attrs.has(k); },
+    removeAttribute(k) { this.attrs.delete(k); },
+    toggleAttribute(k, on) { if (on) this.attrs.set(k, ""); else this.attrs.delete(k); },
+    focus() {}, blur() {}, append() {}, setSelectionRange() {},
+    getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }) });
+  element("discord-log").parentNode = element("pane-discord");
+  const views = createChannelViews({
+    deviceStorage: () => ({ getItem: () => null, setItem() {}, removeItem() {} }),
+    channelCanon: () => store.current(), selectedChannelId: () => channel, threadOf,
+    heldMessage: (id) => store.current().messages.find((held) => String(held.id) === String(id)) || null,
+    providersSize: () => 0, providerOfChannel: () => null, repliesInThreadCapability: () => false,
+  });
+  const queued = [];
+  const drafts = new Map();
+  const starts = new Set();
+  const gathered = { gathered: null };
+  const pane = (id) => ({ scroller: () => element(id), head: () => 0, foot: () => 100 });
+  let quoting = null;
+  const session = createReplySession({
+    el: element, leftEl: element, mainColumn: columns.main, columns, columnWork, inColumn,
+    eachColumn: (act) => { inColumn(columns.main, act); inColumn(columns.side, act); },
+    inThisColumn: (fn) => fn,
+    screens: { screen: () => "main", view: () => "discord" },
+    selection, selectedChannelId: () => channel, channelStore: store,
+    providerFacts: { threading: () => true },
+    threadOf, heldThreadRecord: views.heldThreadRecord,
+    unansweredThread: (message, record) => !(Number(record.reply_count) > 0) &&
+      !store.current().messages.some((held) => threadOf(held) === String(record.id) && String(held.id) !== String(message.id)),
+    channelRepliesInThread: views.channelRepliesInThread,
+    removedUpstream: (id) => store.current().channel === channel && store.current().removed.has(String(id)),
+    threadReplies: views.threadReplies, openThreadRootId: () => null,
+    knownChannel: () => ({ writable: true }), setStatus() {}, nudge() {}, intoView() {},
+    setTextIfChanged: (node, text) => { node.textContent = text; },
+    setHiddenIfChanged: (node, hidden) => { node.hidden = hidden; },
+    replyDrafts: { get: (id) => drafts.get(id), set: (id, text) => drafts.set(id, text),
+      delete: (id) => drafts.delete(id), has: (id) => drafts.has(id), ids: () => [...drafts.keys()],
+      startsThread: (id) => starts.has(id),
+      setStartsThread: (id, on) => { if (on) starts.add(id); else starts.delete(id); },
+      save: () => true, load() {} },
+    draftLedger: { has: () => false, touch() {}, drop() {}, save() {} },
+    draftQueries: { draftsHere: () => [], draftsEverywhere: () => [], draftHeld: () => false, draftLive: () => null },
+    draftRound: { next: () => null }, replySight: { keep() {}, crossed: () => false },
+    quoteOwner: () => quoting,
+    dictation: { stop() {}, quietKeyboard() {}, start() {}, showKeyboard() {} },
+    sideColumnUp: () => true, channelInSight: () => true,
+    queueOutgoingMessage: (entry) => { queued.push(entry); return Promise.resolve(); },
+    mentionPicksFor: () => [], mentionPicksDelete() {}, mentionPicksMove() {},
+    replyMarksRead: (target) => String(target.id), quoteBlock: (quote) => `> ${quote}\n\n`,
+    fitGrowingBox() {}, scheduleBackSync() {}, markCardBesideReply() {},
+    gatherState: () => gathered, gatheredParent: () => null, putRepliesBack() {}, rowsChosen: () => false,
+    renderChannelRows() {}, renderScrollTools() {}, renderOutgoingEverywhere() {}, renderOutgoingMessages() {},
+    outbox: { storageOkay: () => true, values: () => [] }, closeThread() {},
+    jumpToMessageLink: async () => true, jumpToDrawnMessage: async () => true,
+    jumpToThread: async () => true, jumpToChannel: async () => true, openDraftsList() {},
+    jumpToMessageInPlace: async () => true, openReadRun() {}, focusAtEnd() {}, focusList() {},
+    followFoot() {}, atBottom: () => false, restoreScroll() {}, captureScroll: () => null,
+    shownNode: () => true, sideShowing: () => true, pinsView: () => ({ only: false }),
+    channelContexts: { values: () => [] }, rowMessages, idsOf,
+    channelPane: pane("scroll-area"), sidePane: pane("side-scroll"), rowShown: () => true,
+    paneRowFor: () => null, nodeWithin: () => false, paneColumn: () => null,
+    layoutShown: { columns: () => true }, gatherReport: () => ({ gathered: 0 }),
+    channelContextKey: () => "k", focusLost: () => false, isComposer: () => false,
+    repliesTo: () => new Set(), rowIn: () => null,
+  });
+  const quickDrafts = new Map();
+  quoting = createQuoting({
+    byId: element, inputKind: () => "touch", drawReplyLabel() {},
+    selectedChannelId: () => channel,
+    replyRoute: (message, bound, opened) => session.replyRoute(message, bound, opened),
+    readOnly: () => false, replyMarksRead: (message) => String(message.id),
+    queueOutgoingMessage: async (entry) => { queued.push(entry); },
+    toStream() {}, drafts: { get: (key) => quickDrafts.get(key), set: (key, text) => quickDrafts.set(key, text),
+      delete: (key) => quickDrafts.delete(key), save: () => true },
+    noteDraft() {}, mentionPicksFor: () => [], mentionPicksDelete() {}, mentionPicksMove() {}, closed() {},
+  });
+  return { columns, inColumn, store, session, quoting, queued, element, threadOf, views,
+    canon: () => store.current(),
+    show(column, view, threadId = null) { column.selection.view = view; column.selection.threadId = threadId; },
+    moveChannel(next) { channel = next; store.open(next); },
+    sent: () => queued.map(({ channel: where, threadId, replyTo, marksRead, marksReadThread, placement, postToMain }) =>
+      ({ channel: where, threadId, replyTo, marksRead, marksReadThread,
+        placement: placement ?? null, postToMain: postToMain ?? false })) };
+}
+
+/** Run `act` with the window the floating box and the dock measure against. */
+async function withReplyWindow(act) {
+  const was = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = { documentElement: { clientWidth: 800 }, activeElement: null };
+  globalThis.window = { innerHeight: 800, visualViewport: undefined, document: globalThis.document };
+  try { return await act(); } finally { globalThis.document = was.document; globalThis.window = was.window; }
+}
+
+test("`#3470 vibe-talk-system-messages`: a background thread read can't settle an unknown reply onto its thread", async () => {
+  await withReplyWindow(async () => {
+    // Main holds a message the stream left unplaced, and the right column is
+    // reading an ordinary thread. Every read redraws the navigation inside its
+    // own column, which is exactly the call made here in the right one.
+    const page = await replyRoutePage();
+    const answer = { id: "sys-answer", author: "bot" };
+    page.canon().messages = [answer];
+    page.canon().unplaced.add("sys-answer");
+    page.show(page.columns.side, "thread", "ordinary-X");
+    page.session.openReply([answer]);
+    assert.deepStrictEqual(
+      [page.session.replyState.routing.unknown, page.session.replyState.routing.thread], [true, null]);
+    page.inColumn(page.columns.side, () => page.session.followReplyStore());
+    assert.deepStrictEqual(
+      [page.session.replyState.routing.unknown, page.session.replyState.routing.thread], [true, null],
+      "the right column's read settled Main's unknown reply onto its thread");
+    // The reply's own column moving since wouldn't do it either: the route
+    // captured the view the reader acted in, not merely which column it was.
+    page.show(page.columns.main, "thread", "ordinary-X");
+    page.inColumn(page.columns.side, () => page.session.followReplyStore());
+    page.element("reply-text").value = "answer";
+    await page.session.sendReply();
+    assert.deepStrictEqual(page.sent(), [{ channel: "C1", threadId: null, replyTo: "sys-answer",
+      marksRead: "sys-answer", marksReadThread: null, placement: "unknown", postToMain: false }],
+      "the send lost its placement, or named another thread as the mark's guard");
+
+    // A read that genuinely places it still settles it, in that same redraw.
+    const placed = await replyRoutePage();
+    placed.canon().messages = [answer];
+    placed.canon().unplaced.add("sys-answer");
+    placed.show(placed.columns.side, "thread", "ordinary-X");
+    placed.session.openReply([answer]);
+    placed.canon().messages = [{ ...answer, thread: { id: "weekly", is_root: false } }];
+    placed.canon().unplaced.delete("sys-answer");
+    placed.inColumn(placed.columns.side, () => placed.session.followReplyStore());
+    placed.element("reply-text").value = "answer";
+    await placed.session.sendReply();
+    assert.deepStrictEqual(placed.sent(), [{ channel: "C1", threadId: "weekly", replyTo: "sys-answer",
+      marksRead: "sys-answer", marksReadThread: "weekly", placement: null, postToMain: false }],
+      "a placement the store learnt didn't take effect");
+
+    // The control: a reply opened inside a thread view posts in that thread,
+    // for a member no read has placed and for the thread's own summary root.
+    for (const [message, arrange] of [
+      [{ id: "member", author: "ada" }, (one) => one.canon().unplaced.add("member")],
+      [{ id: "root1", author: "bot" }, (one) => { one.canon().threads =
+        [{ id: "ordinary-X", root: { id: "root1" }, reply_count: 3, reply_count_exact: true }]; }],
+    ]) {
+      const inside = await replyRoutePage();
+      inside.canon().messages = [message];
+      arrange(inside);
+      inside.show(inside.columns.side, "thread", "ordinary-X");
+      inside.inColumn(inside.columns.side, () => inside.session.openReply([message]));
+      inside.show(inside.columns.side, "thread", "weekly");
+      inside.session.followReplyStore();
+      inside.element("reply-text").value = "answer";
+      await inside.session.sendReply();
+      assert.deepStrictEqual(inside.sent(), [{ channel: "C1", threadId: "ordinary-X", replyTo: message.id,
+        marksRead: message.id, marksReadThread: "ordinary-X", placement: null, postToMain: false }],
+        `a reply opened in a thread view didn't post there for ${message.id}`);
+    }
+
+    // Its neighbours keep working: a ticked new thread somebody answers first
+    // becomes a reply in that same thread, whichever column redraws.
+    const branch = await replyRoutePage();
+    const root = { id: "root1", author: "ada" };
+    branch.canon().messages = [root];
+    branch.canon().threads = [{ id: "weekly", root: { id: "root1" }, reply_count: 0, reply_count_exact: true }];
+    branch.show(branch.columns.side, "thread", "ordinary-X");
+    branch.session.openReply([root]);
+    assert.equal(branch.session.replyState.routing.branch, "weekly");
+    branch.element("reply-branch").checked = true;
+    branch.canon().threads[0].reply_count = 1;
+    branch.inColumn(branch.columns.side, () => branch.session.followReplyStore());
+    branch.element("reply-text").value = "answer";
+    await branch.session.sendReply();
+    assert.deepStrictEqual(branch.sent(), [{ channel: "C1", threadId: "weekly", replyTo: "root1",
+      marksRead: "root1", marksReadThread: "weekly", placement: null, postToMain: false }]);
+  });
+});
+
+test("`#3470 vibe-talk-system-messages`: a quoted reply keeps the route opening decided, whatever selection Send runs under", async () => {
+  await withReplyWindow(async () => {
+    const quote = async (page, message, column, beforeSend) => {
+      const row = { messages: [message], parentNode: null,
+        getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 300, width: 300, height: 40 }) };
+      page.inColumn(column, () => page.quoting.openSentenceReply(row, String(message.id), "quoted words", null));
+      assert.equal(page.quoting.quickReplyOpen(), true, "the box didn't open");
+      beforeSend(page);
+      page.element("quick-reply-text").value = "my answer";
+      await page.quoting.sendQuickReply();
+      return page.sent();
+    };
+    const moveToX = (page) => { page.show(page.columns.main, "thread", "ordinary-X");
+      page.show(page.columns.side, "thread", "ordinary-X"); };
+    const summaryRoot = async () => {
+      const page = await replyRoutePage();
+      const root = { id: "root1", author: "bot" };
+      page.canon().messages = [root];
+      page.canon().threads = [{ id: "weekly", root: { id: "root1" }, reply_count: 3, reply_count_exact: true }];
+      // The premise the author's fixtures couldn't show: the copy names nothing.
+      assert.equal(page.threadOf(root), null);
+      assert.equal(page.views.heldThreadRecord(root).id, "weekly");
+      return { page, root };
+    };
+
+    // A summary-only root: only the held summary names its thread, so nothing
+    // but the captured route protects the destination or the guard.
+    {
+      const { page, root } = await summaryRoot();
+      assert.deepStrictEqual(await quote(page, root, page.columns.main, moveToX),
+        [{ channel: "C1", threadId: "weekly", replyTo: "root1", marksRead: "root1",
+          marksReadThread: "weekly", placement: null, postToMain: false }]);
+    }
+    // Post to main stays post to main, and its mark still names the weekly
+    // thread the send doesn't join.
+    {
+      const { page, root } = await summaryRoot();
+      assert.deepStrictEqual(await quote(page, root, page.columns.main, (one) => {
+        moveToX(one); one.element("quick-reply-to-main").checked = true;
+      }), [{ channel: "C1", threadId: null, replyTo: "root1", marksRead: "root1",
+        marksReadThread: "weekly", placement: null, postToMain: true }]);
+    }
+    // A pin or a search hit drawn while another thread is selected stands in
+    // its own thread even at open, because its record contradicts the view.
+    {
+      const { page, root } = await summaryRoot();
+      moveToX(page);
+      assert.deepStrictEqual((await quote(page, root, page.columns.main, () => {}))[0].threadId, "weekly");
+    }
+
+    // An unplaced message keeps its placement, and names no guard at all.
+    const unplaced = await replyRoutePage();
+    const answer = { id: "sys-answer", author: "bot" };
+    unplaced.canon().messages = [answer];
+    unplaced.canon().unplaced.add("sys-answer");
+    assert.deepStrictEqual(await quote(unplaced, answer, unplaced.columns.main, moveToX),
+      [{ channel: "C1", threadId: null, replyTo: "sys-answer", marksRead: "sys-answer",
+        marksReadThread: null, placement: "unknown", postToMain: false }]);
+
+    // One the store places while the box stands open still places, since Send
+    // reads the store's facts afresh with the captured view.
+    const learnt = await replyRoutePage();
+    learnt.canon().messages = [answer];
+    learnt.canon().unplaced.add("sys-answer");
+    assert.deepStrictEqual(await quote(learnt, answer, learnt.columns.main, (page) => {
+      page.canon().messages = [{ ...answer, thread: { id: "weekly", is_root: false } }];
+      page.canon().unplaced.delete("sys-answer");
+      moveToX(page);
+    }), [{ channel: "C1", threadId: "weekly", replyTo: "sys-answer", marksRead: "sys-answer",
+      marksReadThread: "weekly", placement: null, postToMain: false }]);
+
+    // A placed message keeps its thread, destination included.
+    const placed = await replyRoutePage();
+    const member = { id: "a1", author: "bot", thread: { id: "weekly", is_root: false } };
+    placed.canon().messages = [member];
+    assert.deepStrictEqual(await quote(placed, member, placed.columns.main, moveToX),
+      [{ channel: "C1", threadId: "weekly", replyTo: "a1", marksRead: "a1",
+        marksReadThread: "weekly", placement: null, postToMain: false }]);
+
+    // The control, and the shape React really has: the box opens in the right
+    // column's thread on a member no record places, and Send runs in the left.
+    const inside = await replyRoutePage();
+    const bare = { id: "member", author: "ada" };
+    inside.canon().messages = [bare];
+    inside.canon().unplaced.add("member");
+    inside.show(inside.columns.side, "thread", "ordinary-X");
+    assert.deepStrictEqual(await quote(inside, bare, inside.columns.side, (page) =>
+      page.show(page.columns.main, "thread", "weekly")),
+      [{ channel: "C1", threadId: "ordinary-X", replyTo: "member", marksRead: "member",
+        marksReadThread: "ordinary-X", placement: null, postToMain: false }]);
+
+    // Another channel's store isn't consulted about this message, even where
+    // it holds the same id in a thread of its own.
+    const moved = await replyRoutePage();
+    moved.canon().messages = [answer];
+    moved.canon().unplaced.add("sys-answer");
+    assert.deepStrictEqual(await quote(moved, answer, moved.columns.main, (page) => {
+      page.moveChannel("C2");
+      page.canon().messages = [{ ...answer, thread: { id: "ordinary-X", is_root: false } }];
+      moveToX(page);
+    }), [{ channel: "C1", threadId: null, replyTo: "sys-answer", marksRead: "sys-answer",
+      marksReadThread: null, placement: "unknown", postToMain: false }]);
+
+    // A removal the store learns meanwhile still refuses the send.
+    const gone = await replyRoutePage();
+    gone.canon().messages = [answer];
+    gone.canon().unplaced.add("sys-answer");
+    assert.deepStrictEqual(await quote(gone, answer, gone.columns.main, (page) => {
+      page.canon().removed.set("sys-answer", 1); moveToX(page);
+    }), [], "a quoted reply to a message removed since it opened went out");
+  });
 });
 
 test("`#624 voice-page-modularity`: a reply that did not go is reported in the column it was sent from, and the unseen one is let go when it goes", () => {

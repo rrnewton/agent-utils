@@ -13287,3 +13287,578 @@ async fn a_threadless_discord_root_adopts_its_replies_until_the_owner_joins_it()
         "layout still priced the joined thread as infrastructure: {layout}"
     );
 }
+
+// --- `#3470` delta-2: Discord trace shapes and the index first ----------
+
+/// Internal Discord fills for the trace fixtures below. Those reads class
+/// nothing, so whatever a surface hides afterwards it derived itself;
+/// `threads_first` fills the thread scopes before Main, which is the order
+/// that leaves a trace root standing in the copy without a thread record.
+async fn fill_discord_trace(
+    state: &AppState,
+    clock: &ManualClock,
+    threads: &[&str],
+    threads_first: bool,
+) {
+    clock.advance(MINUTE);
+    let detail = |thread: &str| vibe_talk::threads::TimelineRequest {
+        view: TimelineView::Thread,
+        limit: 50,
+        thread_id: Some(thread.to_owned()),
+        ..Default::default()
+    };
+    let mut requests = Vec::new();
+    if threads_first {
+        requests.extend(threads.iter().map(|thread| detail(thread)));
+    }
+    requests.push(ask(TimelineView::Threads, 50));
+    requests.push(ask(TimelineView::Main, 50));
+    if !threads_first {
+        requests.extend(threads.iter().map(|thread| detail(thread)));
+    }
+    for request in requests {
+        in_band(state, WRITE_CHANNEL, request).await;
+    }
+    filled(state).await;
+}
+
+/// The Transcripts index as `(thread_id, agent, day, source)` rows.
+fn index_rows(body: &Value) -> Vec<(String, String, String, String)> {
+    body["transcripts"]
+        .as_array()
+        .expect("transcripts")
+        .iter()
+        .map(|row| {
+            (
+                row["thread_id"].as_str().expect("an id").to_owned(),
+                row["agent"].as_str().expect("an agent").to_owned(),
+                row["day"].as_str().expect("a day").to_owned(),
+                row["source"].as_str().expect("a source").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_threadless_discord_trace_hides_where_its_threaded_twin_does() {
+    // The delta-2 blocker, in the shape the transcript phrase was added
+    // for: Discord gives the trace root no thread record, its entry names
+    // both halves, and the evidence carried the candidate and the join
+    // together while the classifier asked only the weekly title. A
+    // threaded twin beside it hid correctly, which is what makes the
+    // comparison clean, and there's no store at all, so every surface
+    // below derives the decision again rather than leaning on a row an
+    // earlier one wrote.
+    let (mut state, fake, _store) = testing::state_with_store_from_toml(&testing::config_toml());
+    state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let trace = "3000000000000000001";
+    let twin = "3000000000000000002";
+    let talk =
+        "coordx main session trace, 2026-12-25 ET\nand why a long root discussing traces isn't one";
+    let before = fake.seed_at(&channel, "Ada", "ordinary before", T0);
+    let ordinary = fake.seed_thread_at(
+        &channel,
+        "Ada",
+        "ordinary root",
+        "9001",
+        true,
+        None,
+        Some(T0 + MINUTE),
+    );
+    let ordinary_reply = fake.seed_thread_at(
+        &channel,
+        "someone",
+        "ordinary reply",
+        "9001",
+        false,
+        Some(&ordinary),
+        Some(T0 + 2 * MINUTE),
+    );
+    let talk_id = fake.seed_at(&channel, "Ada", talk, T0 + 8 * MINUTE);
+    let root = fake.seed_at(
+        &channel,
+        "agent-bot",
+        "coordx main session trace, 2026-12-25 ET",
+        T0 + 10 * MINUTE,
+    );
+    let entry = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "SECRET TRACE ENTRY",
+        trace,
+        false,
+        Some(&root),
+        Some(T0 + 12 * MINUTE),
+    );
+    // Nobody has answered this one, so no join can save it: it hides by
+    // its own id, as its weekly twin already did.
+    let unanswered = fake.seed_at(
+        &channel,
+        "agent-bot",
+        "solo main session trace, 2026-12-25 ET",
+        T0 + 13 * MINUTE,
+    );
+    let twin_root = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "coordx main session trace, 2026-12-24 ET",
+        twin,
+        true,
+        None,
+        Some(T0 + 14 * MINUTE),
+    );
+    fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "TWIN ENTRY",
+        twin,
+        false,
+        Some(&twin_root),
+        Some(T0 + 15 * MINUTE),
+    );
+    let after = fake.seed_at(&channel, "Ada", "ordinary after", T0 + 20 * MINUTE);
+    let dir = TempDir::new("trace-discord-threadless");
+    let clock = ManualClock::at(T0 + HOUR);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    fill_discord_trace(&state, &clock, &[trace, "9001", twin], true).await;
+
+    // Guards, so a hidden trace means the join classed it rather than the
+    // copy never holding the shape.
+    let held_root = state
+        .message_cache
+        .held_message(&channel, &root)
+        .await
+        .expect("the copy holds the root");
+    assert!(
+        held_root.thread.is_none(),
+        "the fixture's root gained a thread: {held_root:?}"
+    );
+    let held_entry = state
+        .message_cache
+        .held_message(&channel, &entry)
+        .await
+        .expect("the copy holds the entry");
+    assert_eq!(
+        held_entry
+            .thread
+            .as_ref()
+            .map(|thread| (thread.id.as_str(), thread.root_message_id.clone())),
+        Some((trace, Some(root.clone()))),
+        "{held_entry:?}"
+    );
+    assert!(state
+        .message_cache
+        .held_message(&channel, &unanswered)
+        .await
+        .is_some());
+
+    // Layout first, in both views and both flag states: it holds no rows,
+    // so only the resolved view can take the traces out of its counts.
+    let layout = |query: &str| path(WRITE_CHANNEL, &format!("/layout{query}"));
+    for flag in ["", "&include_system=true"] {
+        let main = ok(&state, &layout(&format!("?view=main{flag}")), READ_TOKEN).await;
+        assert_eq!(
+            layout_ids(&main),
+            [
+                after.0.clone(),
+                talk_id.0.clone(),
+                ordinary.0.clone(),
+                before.0.clone()
+            ],
+            "flag {flag}: {main}"
+        );
+        assert_eq!(main["total"], 4, "flag {flag}: {main}");
+        let flat = ok(&state, &layout(&format!("?view=flat{flag}")), READ_TOKEN).await;
+        assert_eq!(
+            layout_ids(&flat),
+            [
+                after.0.clone(),
+                talk_id.0.clone(),
+                ordinary_reply.0.clone(),
+                ordinary.0.clone(),
+                before.0.clone()
+            ],
+            "flag {flag}: a trace entry stood in All's layout: {flat}"
+        );
+        assert_eq!(flat["total"], 5, "flag {flag}: {flat}");
+    }
+    let thread_layout = ok(
+        &state,
+        &path(WRITE_CHANNEL, &format!("/threads/{trace}/layout")),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        thread_layout["entries"],
+        serde_json::json!([]),
+        "{thread_layout}"
+    );
+
+    let timeline = |query: String| path(WRITE_CHANNEL, &format!("/timeline?{query}"));
+    let main = ok(
+        &state,
+        &timeline("view=main&limit=50".to_owned()),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        texts(&main),
+        ["ordinary before", "ordinary root", talk, "ordinary after"],
+        "{main}"
+    );
+    assert_eq!(main["channel_summary"]["thread_count"], 1, "{main}");
+    filled(&state).await;
+    let flat = ok(
+        &state,
+        &timeline("view=flat&limit=50".to_owned()),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        texts(&flat),
+        [
+            "ordinary before",
+            "ordinary root",
+            "ordinary reply",
+            talk,
+            "ordinary after"
+        ],
+        "{flat}"
+    );
+    filled(&state).await;
+    let list = ok(
+        &state,
+        &timeline("view=threads&limit=50".to_owned()),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(thread_ids(&list), ["9001"], "{list}");
+    assert_eq!(list["channel_summary"]["thread_count"], 1, "{list}");
+    filled(&state).await;
+
+    for thread in [trace, twin] {
+        let detail = ok(
+            &state,
+            &timeline(format!("view=thread&thread_id={thread}&limit=50")),
+            WRITE_TOKEN,
+        )
+        .await;
+        assert!(
+            texts(&detail).is_empty(),
+            "{thread} leaked in detail: {detail}"
+        );
+        assert_eq!(detail["channel_summary"]["thread_count"], 1, "{detail}");
+        filled(&state).await;
+    }
+    // Around the entry and around the unanswered root, which are the two
+    // targets a bare id reaches without a thread to name.
+    for target in [&entry, &unanswered, &root] {
+        let around = ok(
+            &state,
+            &timeline(format!("view=flat&around={}&below=5&above=5", target.0)),
+            WRITE_TOKEN,
+        )
+        .await;
+        assert!(
+            texts(&around).is_empty(),
+            "around {target} leaked: {around}"
+        );
+        assert_eq!(around["around"]["held"], false, "around {target}: {around}");
+        assert_eq!(
+            around["has_threads"], true,
+            "hiding the target took the ordinary thread with it: {around}"
+        );
+        filled(&state).await;
+    }
+
+    // And the index includes exactly the threads those surfaces excluded.
+    // The unanswered root isn't there, since there's no thread to open.
+    let index = ok(&state, "/api/v1/transcripts", WRITE_TOKEN).await;
+    assert_eq!(
+        index_rows(&index),
+        [
+            (
+                trace.to_owned(),
+                "coordx".to_owned(),
+                "2026-12-25".to_owned(),
+                "title".to_owned()
+            ),
+            (
+                twin.to_owned(),
+                "coordx".to_owned(),
+                "2026-12-24".to_owned(),
+                "title".to_owned()
+            ),
+        ],
+        "{index}"
+    );
+}
+
+#[tokio::test]
+async fn a_forum_trace_named_by_its_thread_hides_and_the_weekly_name_still_wins() {
+    // The same hole one surface over (`#3470`): held-name evidence
+    // searched only the weekly phrase, and a rooted summary read the
+    // transcript title from the root's text rather than the name Discord
+    // holds. The weekly side treats that name as the primary Discord
+    // signal, so a forum trace hides like its weekly twin now — while a
+    // long root discussing traces stays conversation, and a forum weekly
+    // name whose root is itself a trace title stays system. No store, so
+    // each surface derives it from the copy again.
+    use vibe_talk::chat::ChatClient as _;
+    let (mut state, fake, _store) = testing::state_with_store_from_toml(&testing::config_toml());
+    state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    fake.mark_thread_container(&channel);
+    let weekly = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let trace_title = "coordx main session trace, 2026-12-25 ET";
+    let talk_title = "solo main session trace, 2026-12-24 ET";
+    let talk = format!("{talk_title}\nand why a long root discussing traces isn't one");
+    let ordinary = fake
+        .open_thread(&channel, "Weekly planning", "plan here", None)
+        .await
+        .expect("the forum opens it");
+    let ordinary_reply = fake.seed_thread_at(
+        &channel,
+        "someone",
+        "ordinary reply",
+        &ordinary.id.0,
+        false,
+        Some(&ordinary.id),
+        None,
+    );
+    let trace = fake
+        .open_thread(&channel, trace_title, "first trace entry text", None)
+        .await
+        .expect("the forum opens it");
+    let trace_reply = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "SECRET FORUM TRACE ENTRY",
+        &trace.id.0,
+        false,
+        Some(&trace.id),
+        None,
+    );
+    let conversation = fake
+        .open_thread(&channel, talk_title, &talk, None)
+        .await
+        .expect("the forum opens it");
+    let conversation_reply = fake.seed_thread_at(
+        &channel,
+        "someone",
+        "traces are interesting",
+        &conversation.id.0,
+        false,
+        Some(&conversation.id),
+        None,
+    );
+    let both = fake
+        .open_thread(&channel, &weekly, trace_title, None)
+        .await
+        .expect("the forum opens it");
+    let both_reply = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "definition answer",
+        &both.id.0,
+        false,
+        Some(&both.id),
+        None,
+    );
+    let dir = TempDir::new("trace-discord-forum");
+    let clock = ManualClock::at(T0 + HOUR);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    fill_discord_trace(
+        &state,
+        &clock,
+        &[&ordinary.id.0, &trace.id.0, &conversation.id.0, &both.id.0],
+        false,
+    )
+    .await;
+    assert_eq!(
+        state
+            .message_cache
+            .held_message(&channel, &trace.id)
+            .await
+            .expect("the copy holds the forum root")
+            .content,
+        "first trace entry text",
+        "the root's own words could class it, so this isn't the name's case"
+    );
+    assert!(state
+        .message_cache
+        .held_message(&channel, &trace_reply)
+        .await
+        .is_some());
+
+    let layout = |query: &str| path(WRITE_CHANNEL, &format!("/layout{query}"));
+    let hidden = ok(&state, &layout("?view=flat"), READ_TOKEN).await;
+    assert_eq!(
+        layout_ids(&hidden),
+        [
+            conversation_reply.0.clone(),
+            conversation.id.0.clone(),
+            ordinary_reply.0.clone(),
+            ordinary.id.0.clone()
+        ],
+        "{hidden}"
+    );
+    assert_eq!(hidden["total"], 4, "{hidden}");
+    // Shown brings the weekly thread back and nothing else, which is the
+    // veto and the trace in one answer.
+    let shown = ok(
+        &state,
+        &layout("?view=flat&include_system=true"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        layout_ids(&shown),
+        [
+            both_reply.0.clone(),
+            both.id.0.clone(),
+            conversation_reply.0.clone(),
+            conversation.id.0.clone(),
+            ordinary_reply.0.clone(),
+            ordinary.id.0.clone()
+        ],
+        "{shown}"
+    );
+    let system_bit = u64::from(vibe_talk::channel_layout::FLAG_SYSTEM);
+    for (id, flags) in layout_ids(&shown).iter().zip(layout_flags(&shown)) {
+        assert_eq!(
+            flags & system_bit != 0,
+            id == &both.id.0 || id == &both_reply.0,
+            "{id}: {shown}"
+        );
+    }
+
+    let timeline = |query: String| path(WRITE_CHANNEL, &format!("/timeline?{query}"));
+    let main = ok(
+        &state,
+        &timeline("view=main&limit=50".to_owned()),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(texts(&main), ["plan here", talk.as_str()], "{main}");
+    assert_eq!(main["channel_summary"]["thread_count"], 2, "{main}");
+    filled(&state).await;
+    let shown = ok(
+        &state,
+        &timeline("view=main&limit=50&include_system=true".to_owned()),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        texts(&shown),
+        ["plan here", talk.as_str(), trace_title],
+        "{shown}"
+    );
+    filled(&state).await;
+
+    let detail = ok(
+        &state,
+        &timeline(format!("view=thread&thread_id={}&limit=50", trace.id.0)),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        texts(&detail).is_empty(),
+        "the forum trace leaked in detail: {detail}"
+    );
+    filled(&state).await;
+    let shown = ok(
+        &state,
+        &timeline(format!(
+            "view=thread&thread_id={}&limit=50&include_system=true",
+            both.id.0
+        )),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        texts(&shown).iter().any(|text| text == "definition answer"),
+        "the weekly name didn't win its trace root: {shown}"
+    );
+    filled(&state).await;
+    let around = ok(
+        &state,
+        &timeline(format!(
+            "view=flat&around={}&below=5&above=5",
+            trace_reply.0
+        )),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        texts(&around).is_empty(),
+        "around the entry leaked: {around}"
+    );
+    assert_eq!(around["around"]["held"], false, "{around}");
+
+    let index = ok(&state, "/api/v1/transcripts", WRITE_TOKEN).await;
+    assert_eq!(
+        index_rows(&index),
+        [(
+            trace.id.0.clone(),
+            "coordx".to_owned(),
+            "2026-12-25".to_owned(),
+            "title".to_owned()
+        )],
+        "{index}"
+    );
+}
+
+#[tokio::test]
+async fn the_transcripts_index_first_lists_what_the_copy_already_classes() {
+    // `#3470`, the delta-2 major. The index read store rows first and
+    // resolved only the channels they named, so opening it first answered
+    // no transcripts beside a layout that had already hidden the trace —
+    // the routing rule broken in the other direction. The index is the
+    // first HTTP read of each deployment here, and the store-less one is
+    // the half that never healed at all. Neither read records anything,
+    // since resolving a view shouldn't turn an index into a writing one.
+    for stored in [true, false] {
+        let tag = if stored {
+            "transcript-index-first"
+        } else {
+            "transcript-index-first-no-store"
+        };
+        let (state, _fake, _clock, _dir) = held_transcript_deployment(tag, stored).await;
+        let trace = slack_fake::ts(600, 0);
+
+        let index = ok(&state, "/api/v1/transcripts", WRITE_TOKEN).await;
+        assert_eq!(
+            index_rows(&index),
+            [(
+                trace.clone(),
+                "liaison".to_owned(),
+                "2026-11-18".to_owned(),
+                "metadata".to_owned()
+            )],
+            "stored {stored}: the index first didn't list the trace: {index}"
+        );
+        assert_eq!(
+            index["transcripts"][0]["channel"]["id"], SLACK_CH,
+            "{index}"
+        );
+        if stored {
+            assert!(
+                stored_transcript(&state, &trace).await.is_none(),
+                "an index read recorded the class it derived"
+            );
+        }
+
+        // Layout agrees afterwards, and the index still does: the two
+        // halves of the routing rule, in the order that used to split them.
+        let layout = ok(&state, &channel_layout_path("?view=main"), READ_TOKEN).await;
+        assert_eq!(layout["total"], 3, "stored {stored}: {layout}");
+        assert!(!layout_ids(&layout).contains(&system_id(600).0), "{layout}");
+        let again = ok(&state, "/api/v1/transcripts", WRITE_TOKEN).await;
+        assert_eq!(index_rows(&again), index_rows(&index), "stored {stored}");
+        if stored {
+            assert!(stored_transcript(&state, &trace).await.is_none());
+        }
+    }
+}

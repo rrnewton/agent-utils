@@ -10,6 +10,13 @@
  * (`followReplyStore`).
  */
 export interface ReplyRouting {
+  /**
+   * The thread view this route was first decided in, or null where it wasn't one
+   * (`#3470 vibe-talk-system-messages`). Asking again hands the route back, so the
+   * store can place the message without whichever selection is active then — a
+   * background read in the other column included — standing in for its thread.
+   */
+  viewThread: string | null;
   thread: string | null;
   branch: string | null;
   into: string | null;
@@ -64,7 +71,7 @@ export function createReplyState<Column, Message>(column: Column): ReplyState<Co
   return {
     target: null,
     channelId: null,
-    routing: { thread: null, branch: null, into: null, unknown: false, removed: false, note: "" },
+    routing: { viewThread: null, thread: null, branch: null, into: null, unknown: false, removed: false, note: "" },
     column,
     docked: false,
     pending: null,

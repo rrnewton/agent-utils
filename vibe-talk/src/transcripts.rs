@@ -15,7 +15,11 @@
 //!    before its root still classes its thread.
 //! 2. Root-title fallback, for posts made before #832 and transports that
 //!    drop metadata: a root whose whole text is
-//!    `<agent> main session trace, YYYY-MM-DD ET`.
+//!    `<agent> main session trace, YYYY-MM-DD ET`. A name the provider
+//!    holds separately for the thread counts the same way where the root
+//!    can't explain it (`#3470`), because a Discord forum trace carries
+//!    the title as its thread name and its first entry as the root; the
+//!    classification owns that guard, beside the weekly title's.
 
 use serde::{Deserialize, Serialize};
 

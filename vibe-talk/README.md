@@ -6399,7 +6399,12 @@ per channel in memory. A retry is idempotent only while its id remains in that w
 server process: a restart or 1,024 later events permits it again, so consumers must still tolerate
 an occasional duplicate. An accepted event answers `202`; a known retry answers `200` with
 `{"accepted":false,"duplicate":true}`. A producer retries only a transport failure, `429`, or `5xx`,
-never a permanent `4xx` refusal.
+never a permanent `4xx` refusal. An event the server can only hold in memory, because its state
+store wouldn't answer the classification the event needed, is one of those `5xx` answers —
+`503 store_unavailable` with a `Retry-After` — rather than an acknowledgement (`#3470`). A restart
+would lose a held event, and an adapter channel is the one source nothing here can read again, so
+the producer keeps responsibility for it and retries under the same event id; where the server's
+drain published the held copy first, that retry answers as the known duplicate.
 
 Delivery order is request-acceptance order. The adapter must keep at most one request per channel in
 flight, wait for its response, and settle an uncertain result before sending the next event for that

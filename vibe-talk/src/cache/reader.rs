@@ -446,6 +446,27 @@ const THREAD_KEPT: &str = "t.thread_id NOT IN (SELECT value FROM json_each(?2)) 
                            AND (t.root_id IS NULL \
                                 OR t.root_id NOT IN (SELECT value FROM json_each(?3)))";
 
+/// A thread record a count may describe as a thread, as SQL over a
+/// `thread t` row (`#3470`).
+///
+/// A clearing read that finds no record leaves one carrying a name clock
+/// and nothing else — no replies, no held name — since the clock is the
+/// only thing an older page can lose to. That record isn't a thread yet,
+/// so totals, `has_threads`, the unlisted count and All's exactness all
+/// skip it, exactly as the writer once refused to create it. The clock in
+/// the predicate is what keeps the refusal narrow: a zero-reply record no
+/// name observation ever touched is an inventory state a provider's list
+/// can leave behind, and it goes on counting. A held reply rescues a
+/// clock record too, because a reply-derived record keeps the clearing
+/// read's count of none until some read counts the thread again, and the
+/// thread plainly exists by then.
+pub(crate) const THREAD_COUNTED: &str = "NOT (t.reply_count IS 0 AND t.held_name IS NULL \
+                                          AND t.held_name_ms IS NOT NULL \
+                                          AND NOT EXISTS (SELECT 1 FROM message rm \
+                                            WHERE rm.chan = t.chan \
+                                              AND rm.thread_id = t.thread_id \
+                                              AND rm.is_root = 0))";
+
 /// `excluded` as the two JSON lists [`THREAD_KEPT`] binds, sorted so two
 /// identical views build identical queries.
 fn excluded_json(excluded: &Excluded) -> (String, String) {
@@ -478,7 +499,10 @@ pub(crate) fn shadow_view(
     // the rows it is served with, never as of some later fill.
     let (threads, roots) = excluded_json(excluded);
     let has_threads: bool = snapshot.query_row(
-        &format!("SELECT EXISTS (SELECT 1 FROM thread t WHERE t.chan = ?1 AND {THREAD_KEPT})"),
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM thread t WHERE t.chan = ?1 AND {THREAD_KEPT} \
+               AND {THREAD_COUNTED})"
+        ),
         params![chan_id, threads, roots],
         |row| row.get(0),
     )?;
@@ -718,11 +742,10 @@ pub(crate) fn definition_title_candidates(
 /// because the classification already judges a root for both titles and
 /// only the weekly one ever reached it from the copy: a Discord or bridge
 /// trace root carries no metadata for anybody to form a class from, and a
-/// Slack row a newer classless copy overwrote has lost the class it had,
-/// since the writer replaces `extra.thread` whole where the offered copy
-/// has one. Neither is a new policy, and neither is visible to the carried
-/// classes beside them, which is why this is a second query rather than a
-/// wider index.
+/// copy written before the writer learned to keep a held class may hold a
+/// Slack row a classless re-read stripped. Neither is a new policy, and
+/// neither is visible to the carried classes beside them, which is why
+/// this is a second query rather than a wider index.
 fn title_candidates(
     connection: &Connection,
     chan: &ChanKey,
@@ -776,12 +799,16 @@ const THREAD_COLUMNS: &str =
 /// copy holds one.
 pub(crate) type HeldNameRow = (ThreadRecord, Option<(CachedMessage, String)>);
 
-/// Thread records whose held name might be the fixed weekly title (`#3470`),
+/// Thread records whose held name might be either fixed title (`#3470`),
 /// each with its root where the copy holds that root whole and the root's
 /// home scope key: what a resolver judges through
-/// `definition_week_of_summary`, so a forum thread classes without a store
-/// and without a fresh provider read. `thread` narrows to one thread, for
-/// live egress.
+/// `definition_week_of_summary` and the transcript title's guard beside
+/// it, so a forum thread classes without a store and without a fresh
+/// provider read. `thread` narrows to one thread, for live egress. The
+/// transcript phrase belongs here for the reason its candidate query
+/// exists: Discord holds a forum trace's title as the thread's name while
+/// its root is the first entry, so a weekly-only question left the copy
+/// holding the one piece of evidence nobody asked it for.
 ///
 /// Only plausible names come back — the copy keeps every forum name, and a
 /// resolve shouldn't carry them all — and a name is only ever a candidate,
@@ -801,8 +828,9 @@ pub(crate) fn held_name_records(
     let records = {
         let mut statement = connection.prepare(&format!(
             "SELECT {THREAD_COLUMNS} FROM thread t
-             WHERE t.chan = ?1 AND t.held_name IS NOT NULL AND instr(t.held_name, ?2) > 0
-               AND (?3 IS NULL OR t.thread_id = ?3)
+             WHERE t.chan = ?1 AND t.held_name IS NOT NULL
+               AND (instr(t.held_name, ?2) > 0 OR instr(t.held_name, ?3) > 0)
+               AND (?4 IS NULL OR t.thread_id = ?4)
              ORDER BY t.thread_id"
         ))?;
         let rows = statement
@@ -810,6 +838,7 @@ pub(crate) fn held_name_records(
                 params![
                     chan_id,
                     crate::system_threads::DEFINITION_TITLE_SEARCH_PHRASE,
+                    crate::transcripts::TITLE_SEARCH_PHRASE,
                     thread
                 ],
                 |row| thread_record(row, 0),
@@ -2077,9 +2106,11 @@ pub(crate) fn pinned_threads(
 /// vibe-talk-one-page-complete-rows`). `(0, None)` for a channel the file does not hold.
 /// `excluded` threads are left out of both halves, by thread id or by
 /// the root their record names (`#3453`; transcripts counted here until
-/// then, whatever the rows beside the total said). A caller using the
+/// then, whatever the rows beside the total said), and so is a record
+/// carrying only a name clock ([`THREAD_COUNTED`]). A caller using the
 /// total as a scan bound passes an empty set instead, since a filtered
-/// bound would under-scan.
+/// bound would under-scan; the clock records stay out either way, since a
+/// list couldn't carry one and the bound still covers everything it could.
 pub(crate) fn thread_totals(
     connection: &Connection,
     chan: &ChanKey,
@@ -2092,7 +2123,7 @@ pub(crate) fn thread_totals(
     connection.query_row(
         &format!(
             "SELECT COUNT(*), MAX(t.last_activity_ms) FROM thread t \
-             WHERE t.chan = ?1 AND {THREAD_KEPT}"
+             WHERE t.chan = ?1 AND {THREAD_KEPT} AND {THREAD_COUNTED}"
         ),
         params![chan_id, threads, roots],
         |row| {
@@ -2131,7 +2162,7 @@ pub(crate) fn thread_unlisted(
                COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM message m \
                  WHERE m.chan = t.chan AND m.message_id = t.root_id AND m.is_root = 1) \
                  AND COALESCE(t.reply_count, 1) = 0 THEN 1 ELSE 0 END), 0) \
-             FROM thread t WHERE t.chan = ?1 AND {THREAD_KEPT}"
+             FROM thread t WHERE t.chan = ?1 AND {THREAD_KEPT} AND {THREAD_COUNTED}"
         ),
         params![chan_id, threads, roots],
         |row| {

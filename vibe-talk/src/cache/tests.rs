@@ -2070,6 +2070,225 @@ async fn a_carried_class_nobody_can_read_costs_its_row_rather_than_the_channel()
 }
 
 #[tokio::test]
+async fn a_classless_reread_doesnt_erase_a_renamed_trace() {
+    // `#3470`, the delta-2 major. The writer replaced `extra.thread`
+    // whole where the offered copy had one, while `sent_refs` beside it
+    // survived a copy that couldn't see them, so a renamed trace re-read
+    // through a transport that drops metadata answered no classes and no
+    // joins with its record still counting. The title can't rescue this
+    // fixture: the root was renamed before the copy ever held it.
+    let fx = Fixture::new("cache-classless-reread");
+    let class = carried_class("liaison");
+    let entry = |id: &str, at: i64| {
+        let mut entry = reply(id, "trace", "thinking", at);
+        entry.thread.as_mut().expect("thread").root_message_id = Some(mid("trace-root"));
+        entry
+    };
+    fx.list(
+        vec![
+            threaded_root("ordinary-root", "ordinary", "ordinary work", T0, 1),
+            classed(
+                threaded_root(
+                    "trace-root",
+                    "trace",
+                    "liaison's day, renamed",
+                    T0 + STEP,
+                    2,
+                ),
+                class.clone(),
+            ),
+            classed(
+                threaded_root(
+                    "moved-root",
+                    "before",
+                    "another renamed day",
+                    T0 + 2 * STEP,
+                    1,
+                ),
+                carried_class("coordx"),
+            ),
+        ],
+        T0 + 4 * STEP,
+        None,
+    );
+    let mut first = classed(entry("trace-1", T0 + 2 * STEP), class.clone());
+    first.sent_refs = vec![crate::transcripts::SentRef {
+        thread: "ordinary".to_owned(),
+        msg: "ordinary-root".to_owned(),
+        ts: "1".to_owned(),
+        chars: 10,
+    }];
+    fx.list_scope(
+        Scope::Thread("trace".to_owned()),
+        vec![
+            first,
+            classed(entry("trace-2", T0 + 3 * STEP), class.clone()),
+        ],
+        T0 + 4 * STEP,
+        None,
+    );
+
+    // A newer read through a transport that drops metadata: the root
+    // first, then every entry, which is the order that used to strip the
+    // evidence a row at a time until none was left.
+    fx.list(
+        vec![
+            threaded_root(
+                "trace-root",
+                "trace",
+                "liaison's day, renamed",
+                T0 + STEP,
+                2,
+            ),
+            // The same message under another thread's record. A class
+            // belongs to its thread, so this one mustn't travel.
+            threaded_root(
+                "moved-root",
+                "after",
+                "another renamed day",
+                T0 + 2 * STEP,
+                1,
+            ),
+        ],
+        T0 + 10 * STEP,
+        None,
+    );
+    fx.list_scope(
+        Scope::Thread("trace".to_owned()),
+        vec![
+            entry("trace-1", T0 + 2 * STEP),
+            entry("trace-2", T0 + 3 * STEP),
+        ],
+        T0 + 11 * STEP,
+        None,
+    );
+
+    for id in ["trace-root", "trace-1", "trace-2"] {
+        let held = held(&fx, id).expect("the copy holds the row");
+        assert_eq!(
+            held.message
+                .thread
+                .as_ref()
+                .and_then(|thread| thread.class.clone()),
+            Some(class.clone()),
+            "{id} lost its class to a classless copy"
+        );
+    }
+    assert_eq!(
+        held(&fx, "trace-1").expect("entry").message.sent_refs.len(),
+        1,
+        "the class survived where its neighbour didn't"
+    );
+    assert!(
+        held(&fx, "moved-root")
+            .expect("root")
+            .message
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.id == "after" && thread.class.is_none()),
+        "a class travelled to another thread"
+    );
+    let evidence = fx
+        .cache
+        .classification_evidence(&fx.chan, &[])
+        .served()
+        .expect("served");
+    assert!(
+        evidence
+            .transcripts
+            .iter()
+            .any(|carried| carried.thread_id == "trace"),
+        "the evidence lost the trace: {:?}",
+        evidence.transcripts
+    );
+    assert!(
+        evidence
+            .joins
+            .contains(&("trace".to_owned(), mid("trace-root"))),
+        "{:?}",
+        evidence.joins
+    );
+    let view = classification_from_copy(&fx).await;
+    assert!(view.is_transcript("trace"));
+    assert!(!view.is_transcript("after") && !view.is_transcript("ordinary"));
+    assert!(view.excluded(true).covers(None, "trace-root"));
+}
+
+#[tokio::test]
+async fn a_forum_trace_name_reaches_the_evidence_with_its_root() {
+    // `#3470`. Held-name evidence searched only the weekly phrase, so the
+    // copy held a forum trace's title and nobody asked it for that. The
+    // veto and the derived-title control stand beside it, since widening
+    // the question is only right while the guard still decides the answer.
+    let fx = Fixture::new("cache-forum-trace-name");
+    let weekly = crate::system_threads::glossary_definition_title("2026-12-21");
+    let trace = "coordx main session trace, 2026-12-25 ET";
+    offer_summaries(
+        &fx,
+        vec![
+            forum_summary(
+                "trace",
+                trace,
+                Some(threaded_root(
+                    "trace-root",
+                    "trace",
+                    "first trace entry",
+                    T0,
+                    1,
+                )),
+                Some(1),
+            ),
+            forum_summary(
+                "both",
+                &weekly,
+                Some(threaded_root("both-root", "both", trace, T0 + STEP, 1)),
+                Some(1),
+            ),
+            forum_summary(
+                "talk",
+                trace,
+                Some(threaded_root(
+                    "talk-root",
+                    "talk",
+                    &format!("{trace}\nand why traces leak"),
+                    T0 + 2 * STEP,
+                    1,
+                )),
+                Some(1),
+            ),
+        ],
+        Vec::new(),
+        T0 + 10 * STEP,
+    );
+
+    let evidence = fx
+        .cache
+        .classification_evidence(&fx.chan, &[])
+        .served()
+        .expect("served");
+    assert_eq!(
+        evidence
+            .held_names
+            .iter()
+            .map(|(record, root)| (
+                record.thread_id.as_str(),
+                record.held_name.as_deref(),
+                root.as_ref().map(|root| root.message.id.as_str())
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("both", Some(weekly.as_str()), Some("both-root")),
+            ("trace", Some(trace), Some("trace-root")),
+        ],
+        "the trace name didn't arrive, or a derived one did"
+    );
+    let view = classification_from_copy(&fx).await;
+    assert!(view.is_transcript("trace"));
+    assert!(view.is_system("both") && !view.is_transcript("both"));
+    assert!(!view.is_transcript("talk") && !view.is_system("talk"));
+}
+
+#[tokio::test]
 async fn two_records_naming_one_long_root_both_get_it() {
     // `#3470` delta review, a plain bug whatever the data looks like. The
     // held-name read took each root out of its map as it handed it over, so
@@ -2342,12 +2561,12 @@ async fn a_held_names_clock_moves_on_every_answer_and_only_on_answers() {
 }
 
 #[tokio::test]
-async fn an_unanswered_forum_thread_renamed_to_its_root_clears_without_inventing_records() {
+async fn an_unanswered_forum_thread_renamed_to_its_root_clears_without_counting_clocks() {
     // The clearing observation is counted at no replies with no name, which
     // is the record the writer used to filter out before it ever saw one.
-    // It has to reach a record that stands without creating records for
-    // ordinary top-level messages, since a nameless zero-reply record
-    // would inflate the channel's thread totals.
+    // It has to reach a record that stands, and the clock an ordinary
+    // unanswered summary leaves mustn't inflate the channel's thread
+    // totals, since that record isn't a thread yet.
     let fx = Fixture::new("cache-held-name-unanswered");
     let weekly = crate::system_threads::glossary_definition_title("2026-12-21");
     let rootless_weekly = crate::system_threads::glossary_definition_title("2026-12-28");
@@ -2370,7 +2589,7 @@ async fn an_unanswered_forum_thread_renamed_to_its_root_clears_without_inventing
             // record has until a later read brings the root with it.
             forum_summary("rootless", &rootless_weekly, None, Some(0)),
             // An ordinary unanswered thread whose root explains its title:
-            // no thread yet, and no record should appear for it.
+            // no thread yet, and only a name clock should stand for it.
             forum_summary(
                 "ordinary",
                 "plan here",
@@ -2387,13 +2606,19 @@ async fn an_unanswered_forum_thread_renamed_to_its_root_clears_without_inventing
         Vec::new(),
         T0 + 10 * STEP,
     );
-    assert!(
+    assert_eq!(
+        held_name_and_clock(&fx, "ordinary"),
+        (None, Some(T0 + 10 * STEP)),
+        "a clearing summary left no clock where no record stood"
+    );
+    assert_eq!(
         fx.cache
-            .thread(&fx.chan, "ordinary")
+            .thread_totals(&fx.chan, &Excluded::default())
             .served()
             .expect("served")
-            .is_none(),
-        "a nameless unanswered summary invented a thread record"
+            .0,
+        2,
+        "the clock record counted beside the two named threads"
     );
     let view = classification_from_copy(&fx).await;
     assert!(view.is_system("unanswered") && view.is_system("rootless"));
@@ -2476,14 +2701,174 @@ async fn an_unanswered_forum_thread_renamed_to_its_root_clears_without_inventing
         held_name_and_clock(&fx, "unanswered"),
         (None, Some(T0 + 14 * STEP))
     );
+    assert_eq!(
+        held_name_and_clock(&fx, "ordinary"),
+        (None, Some(T0 + 10 * STEP)),
+        "the ordinary clock moved without an observation of its own"
+    );
+    assert_eq!(
+        fx.cache
+            .thread_totals(&fx.chan, &Excluded::default())
+            .served()
+            .expect("served")
+            .0,
+        0,
+        "cleared unanswered threads went on counting"
+    );
+}
+
+#[tokio::test]
+async fn a_clearing_read_that_finds_no_record_still_leaves_its_clock() {
+    // `#3470`, the delta-2 major. Two reads that began either side of a
+    // rename are enough, and a fresh copy is the ordinary way to have no
+    // record: the newer clearing read landed first and left nothing, so
+    // the older page created the weekly name afterwards. Each shape gets a
+    // copy of its own, since a shared one could pass through a clock an
+    // earlier shape left.
+    let weekly = crate::system_threads::glossary_definition_title("2026-12-21");
+    let cleared = |replies| {
+        forum_summary(
+            "forum",
+            "what does gate mean?",
+            Some(threaded_root(
+                "froot",
+                "forum",
+                "what does gate mean?",
+                T0,
+                0,
+            )),
+            replies,
+        )
+    };
+    let stale = |replies| {
+        forum_summary(
+            "forum",
+            &weekly,
+            Some(threaded_root(
+                "froot",
+                "forum",
+                "what does gate mean?",
+                T0,
+                0,
+            )),
+            replies,
+        )
+    };
+    let totals = |fx: &Fixture| {
+        fx.cache
+            .thread_totals(&fx.chan, &Excluded::default())
+            .served()
+            .expect("served")
+            .0
+    };
+
+    // Unanswered, the shape that left no clock at all. A blank title
+    // beside it answers nothing and still creates nothing.
+    let fx = Fixture::new("cache-clock-clear-first");
+    offer_summaries(
+        &fx,
+        vec![
+            cleared(Some(0)),
+            forum_summary(
+                "blank",
+                "   ",
+                Some(threaded_root("broot", "blank", "plan here", T0, 0)),
+                Some(0),
+            ),
+        ],
+        Vec::new(),
+        T0 + 20 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (None, Some(T0 + 20 * STEP)),
+        "the clearing read left no clock"
+    );
     assert!(
         fx.cache
-            .thread(&fx.chan, "ordinary")
+            .thread(&fx.chan, "blank")
             .served()
             .expect("served")
             .is_none(),
-        "an ordinary unanswered thread gained a record along the way"
+        "silence about a name invented a record"
     );
+    assert_eq!(totals(&fx), 0, "a clock inflated the totals");
+    assert_eq!(
+        fx.cache
+            .thread_unlisted(&fx.chan, &Excluded::default())
+            .served()
+            .expect("served"),
+        (0, 0),
+        "a clock made the list say it was missing a thread"
+    );
+    let view = fx
+        .cache
+        .shadow_view(
+            &fx.chan,
+            &shadow::Query::Newest {
+                scope: Scope::Main,
+                limit: 10,
+            },
+            &Excluded::default(),
+        )
+        .served()
+        .expect("served");
+    assert!(!view.has_threads, "a clock said the channel has threads");
+    offer_summaries(&fx, vec![stale(Some(0))], Vec::new(), T0 + 10 * STEP);
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (None, Some(T0 + 20 * STEP)),
+        "the older page created the weekly name"
+    );
+    assert!(!classification_from_copy(&fx).await.is_system("forum"));
+    assert_eq!(totals(&fx), 0);
+
+    // The reply-derived shape: the clearing read goes first, a reply the
+    // copy holds derives the record without saying anything about the
+    // name, and only then does the older weekly page land. The reply also
+    // makes it a thread a count may describe, whatever count the clearing
+    // read left behind.
+    let fx = Fixture::new("cache-clock-reply-derived");
+    offer_summaries(&fx, vec![cleared(Some(0))], Vec::new(), T0 + 20 * STEP);
+    let mut answer = reply("f-1", "forum", "first answer", T0 + STEP);
+    answer.thread.as_mut().expect("thread").root_message_id = Some(mid("froot"));
+    fx.list_scope(
+        Scope::Thread("forum".to_owned()),
+        vec![answer],
+        T0 + 21 * STEP,
+        None,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (None, Some(T0 + 20 * STEP)),
+        "a reply moved the name's clock"
+    );
+    assert_eq!(totals(&fx), 1, "a thread with a held reply didn't count");
+    offer_summaries(&fx, vec![stale(Some(0))], Vec::new(), T0 + 10 * STEP);
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (None, Some(T0 + 20 * STEP)),
+        "the older page won through a reply-derived record"
+    );
+    assert!(!classification_from_copy(&fx).await.is_system("forum"));
+
+    // Answered and count-less twins already kept their clock, and they go
+    // on counting as the threads they are.
+    for (tag, replies) in [("answered", Some(2)), ("countless", None)] {
+        let fx = Fixture::new(&format!("cache-clock-clear-{tag}"));
+        offer_summaries(&fx, vec![cleared(replies)], Vec::new(), T0 + 20 * STEP);
+        offer_summaries(&fx, vec![stale(replies)], Vec::new(), T0 + 10 * STEP);
+        assert_eq!(
+            held_name_and_clock(&fx, "forum"),
+            (None, Some(T0 + 20 * STEP)),
+            "{tag}"
+        );
+        assert!(
+            !classification_from_copy(&fx).await.is_system("forum"),
+            "{tag}"
+        );
+        assert_eq!(totals(&fx), 1, "{tag}");
+    }
 }
 
 #[test]

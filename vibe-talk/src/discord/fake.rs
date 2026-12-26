@@ -170,6 +170,8 @@ struct State {
     token_revoked: bool,
     /// The account `identity` answers as, when a test moved it (`#2962`).
     identity_id: Option<String>,
+    /// What this fake knows about the account it posts as (`#3470`).
+    self_account: SelfAccount,
     /// The credential material the fingerprint is made from (`#2962`): rotating it
     /// models a token rotation; `None` is the fake's standing token.
     credential_material: Option<String>,
@@ -185,6 +187,49 @@ struct State {
     fetches_by_channel: BTreeMap<ChannelId, usize>,
     /// The `X-RateLimit-*` accounting successful answers carry, when a test asked for any.
     bucket_headers: Headers,
+}
+
+/// The account this fake posts as, in the real client's own facts rather
+/// than as a [`crate::chat::SelfAuthor`] a test could set to a state that
+/// client can't be in (`#3470` delta review).
+///
+/// The real client reads `self_author_id` from its token alone, takes
+/// `self_author` from the token and then from an identity read that already
+/// landed, and calls what's left pending only where it's Discord itself (or
+/// native); a bridge's is unavailable, since nothing promises its
+/// `/users/@me` will name an account. This fake used to claim to be Discord
+/// itself beside a known posting identity while answering `Unavailable`
+/// from the trait's default, which is none of those states, so no fixture
+/// through it could reach the pending gate or the learned shape surfacing
+/// now depends on.
+#[derive(Debug)]
+struct SelfAccount {
+    /// The account the token itself carries, where it carries one.
+    token_id: Option<String>,
+    /// The account an identity read taught it, where one has landed.
+    posting: Option<ChatIdentity>,
+    /// Whether this fake talks to Discord's own API. A bridge fake stands
+    /// for the real client's bridge or threads-off shape against a bridge's
+    /// address, so there's no native leg to make its account pending.
+    discord_itself: bool,
+}
+
+impl Default for SelfAccount {
+    /// Discord itself, with the identity check startup spawns already
+    /// landed: the token carries nothing, and the posting identity answers.
+    /// That's the state a running server is usually in, and it's what the
+    /// fake's standing `posting_identity` always claimed.
+    fn default() -> Self {
+        Self {
+            token_id: None,
+            posting: Some(ChatIdentity {
+                id: FAKE_BOT_USER_ID.to_owned(),
+                username: FAKE_BOT_USERNAME.to_owned(),
+                workspace: None,
+            }),
+            discord_itself: true,
+        }
+    }
 }
 
 impl FakeDiscord {
@@ -840,6 +885,44 @@ impl FakeDiscord {
         self.lock().identity_id = Some(id.to_owned());
     }
 
+    /// Start before any identity read has landed, with a token that carries
+    /// no account (`#3470`).
+    ///
+    /// Discord itself is then pending, since the read the server already
+    /// makes will teach it, and a bridge
+    /// ([`FakeDiscord::be_a_bridge`]) is unavailable, since nothing promises
+    /// its `/users/@me` will name one. Call `identity` to land the read:
+    /// it records what it answered, as the real client's does, so the
+    /// account is known from the posting identity while `self_author_id`
+    /// still names nothing. [`FakeDiscord::set_identity_id`] says which
+    /// account that read names, which is how a fixture makes the learned
+    /// self the bot it seeded messages from.
+    pub fn start_without_a_self_account(&self) {
+        let mut state = self.lock();
+        state.self_account.token_id = None;
+        state.self_account.posting = None;
+    }
+
+    /// Carry `id` in the token itself, as a Discord bot token does, with no
+    /// identity read landed yet (`#3470`): `self_author_id` and `self_author`
+    /// both name it at once, and there's no pending window to wait out.
+    pub fn carry_self_account_in_token(&self, id: &str) {
+        let mut state = self.lock();
+        state.self_account.token_id = Some(id.to_owned());
+        state.self_account.posting = None;
+    }
+
+    /// Talk to a bridge's address rather than Discord's own API (`#3470`).
+    ///
+    /// Only what hangs on that fact moves, and the self account is why it
+    /// exists: with nothing learned yet a bridge's account is unavailable
+    /// rather than pending, and an identity read that answers makes it
+    /// known without it ever having been pending. The fake's messages,
+    /// refusals and provider name stay what they were.
+    pub fn be_a_bridge(&self) {
+        self.lock().self_account.discord_itself = false;
+    }
+
     /// Rotate the credential material the fingerprint is made from (`#2962`),
     /// without changing which account `identity` answers as.
     pub fn set_credential_material(&self, material: &str) {
@@ -1104,7 +1187,31 @@ impl ChatClient for FakeDiscord {
     }
 
     fn is_discord_itself(&self) -> bool {
-        true
+        self.lock().self_account.discord_itself
+    }
+
+    fn self_author_id(&self) -> Option<String> {
+        // The token alone, as the real client's: an identity read that
+        // landed doesn't put an account into a token that never held one.
+        self.lock().self_account.token_id.clone()
+    }
+
+    fn self_author(&self) -> crate::chat::SelfAuthor {
+        // The real client's order and its reasons (`#3470`): the token,
+        // then an identity read that already landed, then pending only
+        // where Discord itself will teach it. A bridge fake has no native
+        // leg, so what's left there is unavailable.
+        if let Some(id) = self.self_author_id() {
+            return crate::chat::SelfAuthor::Known(id);
+        }
+        if let Some(identity) = self.posting_identity() {
+            return crate::chat::SelfAuthor::Known(identity.id);
+        }
+        if self.is_discord_itself() {
+            crate::chat::SelfAuthor::Pending
+        } else {
+            crate::chat::SelfAuthor::Unavailable
+        }
     }
 
     fn supports_threading(&self) -> bool {
@@ -1470,11 +1577,7 @@ impl ChatClient for FakeDiscord {
     }
 
     fn posting_identity(&self) -> Option<ChatIdentity> {
-        Some(ChatIdentity {
-            id: FAKE_BOT_USER_ID.to_owned(),
-            username: FAKE_BOT_USERNAME.to_owned(),
-            workspace: None,
-        })
+        self.lock().self_account.posting.clone()
     }
 
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
@@ -1500,14 +1603,17 @@ impl ChatClient for FakeDiscord {
                     .identity_id
                     .clone()
                     .unwrap_or_else(|| FAKE_BOT_USER_ID.to_owned());
-                Ok(Attempt::Done(
-                    ChatIdentity {
-                        id: identity_id,
-                        username: FAKE_BOT_USERNAME.to_owned(),
-                        workspace: None,
-                    },
-                    self.success_headers(),
-                ))
+                let identity = ChatIdentity {
+                    id: identity_id,
+                    username: FAKE_BOT_USERNAME.to_owned(),
+                    workspace: None,
+                };
+                // Recorded, as the real client records it (`#3470`): this
+                // read is what teaches a pending or bridge account, and a
+                // fake that answered it and forgot it would leave both
+                // shapes unreachable past this call.
+                self.lock().self_account.posting = Some(identity.clone());
+                Ok(Attempt::Done(identity, self.success_headers()))
             })
             .await
     }
@@ -1920,6 +2026,59 @@ mod tests {
 
     fn channel() -> ChannelId {
         ChannelId("c1".to_owned())
+    }
+
+    /// `#3470`: every self-account state the real client can be in, and
+    /// none it can't. The fake used to answer `Unavailable` from the
+    /// trait's default beside Discord itself and a known posting identity,
+    /// so a fixture couldn't show pending or learned at all.
+    #[tokio::test]
+    async fn the_self_account_takes_the_real_clients_states() {
+        use crate::chat::SelfAuthor;
+
+        // The standing fake: Discord itself, identity check landed.
+        let fake = FakeDiscord::new();
+        assert!(fake.is_discord_itself());
+        assert_eq!(
+            fake.self_author(),
+            SelfAuthor::Known(FAKE_BOT_USER_ID.to_owned())
+        );
+        assert_eq!(fake.self_author_id(), None, "the token carries nothing");
+
+        // Before that read it's pending, and the read itself is what
+        // teaches it — a fake that answered `identity` and forgot it
+        // would leave the learned shape unreachable past the call.
+        fake.start_without_a_self_account();
+        assert_eq!(fake.self_author(), SelfAuthor::Pending);
+        assert_eq!(fake.posting_identity(), None);
+        // A failed ask teaches nothing.
+        fake.fail_identity_once(ChatError::Transport("down".to_owned()));
+        assert!(fake.identity().await.is_err());
+        assert_eq!(fake.self_author(), SelfAuthor::Pending);
+        fake.set_identity_id("42");
+        assert_eq!(fake.identity().await.expect("identity").id, "42");
+        assert_eq!(fake.self_author(), SelfAuthor::Known("42".to_owned()));
+        assert_eq!(
+            fake.posting_identity().map(|identity| identity.id),
+            Some("42".to_owned())
+        );
+        assert_eq!(fake.self_author_id(), None);
+
+        // A bot token answers at once, with no read landed.
+        fake.carry_self_account_in_token("42");
+        assert_eq!(fake.self_author_id().as_deref(), Some("42"));
+        assert_eq!(fake.self_author(), SelfAuthor::Known("42".to_owned()));
+        assert_eq!(fake.posting_identity(), None);
+
+        // Unavailable belongs to a bridge alone, and an identity read that
+        // answers makes that account known without a pending window.
+        fake.be_a_bridge();
+        fake.start_without_a_self_account();
+        assert!(!fake.is_discord_itself());
+        assert_eq!(fake.self_author(), SelfAuthor::Unavailable);
+        assert_eq!(fake.identity().await.expect("identity").id, "42");
+        assert_eq!(fake.self_author(), SelfAuthor::Known("42".to_owned()));
+        assert_eq!(fake.self_author_id(), None);
     }
 
     #[tokio::test]

@@ -603,9 +603,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       if (job.stopped) return;
       entry.threadId = thread;
       // `#3470 vibe-talk-system-messages`: placement's answer is the target's own thread
-      // where it stands in one, which is the first moment anything could name it. A root
-      // answers null, and the server's store row covers a root by its own id.
-      if (thread && !entry.marksReadThread) entry.marksReadThread = thread;
+      // where it stands in one, read from the store or the channel itself, so it
+      // corrects a guard captured earlier as well as filling an empty one. A root
+      // answers null, and that takes nothing away: the guard may already name the
+      // thread it heads, and the server's store row covers a root by its own id.
+      if (thread) entry.marksReadThread = thread;
       entry.placement = null;
     } finally {
       if (entry.state === "sending" && !job.stopped) entry.phase = "queued";
