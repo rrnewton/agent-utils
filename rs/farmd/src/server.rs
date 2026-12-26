@@ -525,6 +525,81 @@ fn claim_locality_weight(j: &Job, worker_id: &str, worker_zone: Option<&str>) ->
     })
 }
 
+/// Attach ephemeral Tier 1 same-zone peer CAS URLs and single-digest RFC 2104
+/// HMAC-SHA256 bearer tokens onto a claimed job's `resolved_artifact_inputs`.
+///
+/// Strict locality guard: credentials are minted ONLY when the claiming worker's
+/// `net_zone` is non-empty and matches the producer worker's `net_zone` (never
+/// cross-zone, never persisted to disk).
+fn attach_claim_cas_peers(
+    state: &Path,
+    cfg: &ServerConfig,
+    granted_job: &mut Job,
+    claimer_id: &str,
+    claimer_zone: Option<&str>,
+    workers: &[WorkerRecord],
+    now: u64,
+) {
+    let Some(zone) = claimer_zone else {
+        return;
+    };
+    if granted_job.resolved_artifact_inputs.is_empty() {
+        return;
+    }
+    let has_same_zone_peer = granted_job.resolved_artifact_inputs.iter().any(|art| {
+        art.peer_net_zone.as_deref() == Some(zone)
+            && art.peer_worker_id.as_deref() != Some(claimer_id)
+    });
+    if !has_same_zone_peer {
+        return;
+    }
+    let Ok(tokens) = token_records(state) else {
+        return;
+    };
+    let worker_map: BTreeMap<&str, &WorkerRecord> =
+        workers.iter().map(|w| (w.id.as_str(), w)).collect();
+    let token_map: BTreeMap<&str, &TokenRecord> = tokens
+        .iter()
+        .filter(|t| t.role == "worker")
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    let ttl_secs = (cfg.lease_ms / 1000).clamp(60, 900);
+    let expires = (now / 1000).saturating_add(ttl_secs);
+
+    for art in &mut granted_job.resolved_artifact_inputs {
+        art.peer_url = None;
+        art.peer_token = None;
+        art.peer_token_expires_unix_secs = None;
+        if art.peer_net_zone.as_deref() != Some(zone) {
+            continue;
+        }
+        let Some(peer_wid) = art.peer_worker_id.as_deref() else {
+            continue;
+        };
+        if peer_wid == claimer_id {
+            continue;
+        }
+        let Some(&pw) = worker_map.get(peer_wid) else {
+            continue;
+        };
+        if pw.ad.net_zone.as_deref() != Some(zone) {
+            continue;
+        }
+        let Some(peer_url) = pw.ad.cas_peer_url.as_deref() else {
+            continue;
+        };
+        let Some(&ptok) = token_map.get(peer_wid) else {
+            continue;
+        };
+        let secret = crate::cas_resolver::derive_peer_hmac_secret(&ptok.sha256);
+        if let Ok(tok) = crate::cas_resolver::mint_peer_token(&secret, &art.sha256, expires) {
+            art.peer_url = Some(peer_url.to_string());
+            art.peer_token = Some(tok);
+            art.peer_token_expires_unix_secs = Some(expires);
+        }
+    }
+}
+
 fn save_job(state: &Path, j: &Job) -> Result<(), String> {
     // Closed under our own writes: nothing reaches disk that the loader
     // would refuse, whatever a verb forgot to check.
@@ -705,6 +780,10 @@ fn reconcile_reference_graphs(
                             bytes,
                             peer_worker_id,
                             peer_net_zone,
+                            peer_url: None,
+                            peer_token: None,
+                            peer_token_expires_unix_secs: None,
+                            presigned_url: art.presigned_url.clone(),
                         });
                     }
                     (None, None) => {
@@ -726,6 +805,10 @@ fn reconcile_reference_graphs(
                                 bytes: None,
                                 peer_worker_id: None,
                                 peer_net_zone: None,
+                                peer_url: None,
+                                peer_token: None,
+                                peer_token_expires_unix_secs: None,
+                                presigned_url: art.presigned_url.clone(),
                             });
                         }
                     }
@@ -2712,6 +2795,10 @@ fn handle(
                                 bytes: None,
                                 peer_worker_id: None,
                                 peer_net_zone: None,
+                                peer_url: None,
+                                peer_token: None,
+                                peer_token_expires_unix_secs: None,
+                                presigned_url: art.presigned_url.clone(),
                             });
                         }
                     }
@@ -2938,9 +3025,19 @@ fn handle(
             validate_job(j)?;
             atomic_write(&state.join("logs").join(format!("{}.log", j.id)), b"")?;
             save_job(state, j)?;
+            let mut granted_job = j.clone();
+            attach_claim_cas_peers(
+                state,
+                cfg,
+                &mut granted_job,
+                &who.id,
+                ad.net_zone.as_deref(),
+                &workers,
+                now,
+            );
             // A worker has no use for the category, and one older than 0.65.0
             // refuses a job that carries it.
-            let mut granted = json!(j);
+            let mut granted = json!(granted_job);
             if let Some(spec) = granted["spec"].as_object_mut() {
                 spec.remove("category");
             }
@@ -5317,6 +5414,7 @@ mod tests {
                         sha256: None,
                         mount_as: "/inputs/bins-web.tar.zst".into(),
                         required: true,
+                        presigned_url: None,
                     }],
                     retries: 0,
                     spec: mk_spec("n1-shard", "ci-shard", vec![]),
@@ -5659,6 +5757,7 @@ mod tests {
                         sha256: None,
                         mount_as: "/inputs/bins-web.tar.zst".into(),
                         required: true,
+                        presigned_url: None,
                     }],
                     retries: 0,
                     spec: mk_spec("m-n1", vec![]),
@@ -5814,6 +5913,7 @@ mod tests {
                         sha256: None,
                         mount_as: "/inputs/art.bin".into(),
                         required: true,
+                        presigned_url: None,
                     }],
                     retries: 0,
                     spec: mk_spec(c_key, vec![]),
