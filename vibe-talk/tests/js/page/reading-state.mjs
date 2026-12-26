@@ -5017,7 +5017,7 @@ async function writeInThread(page, text, side = false) {
 
 /** The rule's own line in `sendChannelMessage` (web/src/view/composer/send.ts since
  * `#624 voice-page-modularity`), taken out for a negative control. */
-const STARTS_THREAD = "    marksRead: rootThisStarts(channel, selection().threadId),\n";
+const STARTS_THREAD = "    marksRead: rootThisStarts(channel, threadId),\n";
 
 test("`#300 reply-marks-read`: the first reply written in a thread nobody has answered marks its root read, here and at the provider; the next marks nothing", async () => {
   const { page, data } = await markerPage();
@@ -5029,7 +5029,9 @@ test("`#300 reply-marks-read`: the first reply written in a thread nobody has an
   assert.deepStrictEqual(page.repliesPosted.map((call) => sentWithoutKey(call.body)),
     [{ text: "the first reply, which starts the thread", thread_id: data.lone.id }], "the reply went elsewhere");
   assert.deepStrictEqual(page.dismissCalls, [{ messages: ["210"] }], "the root of the thread it started is not Done");
-  assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "210", after_reply: true }],
+  // `#3470 vibe-talk-system-messages`: the thread the root stands in rides with the mark,
+  // captured when the send was queued, so the server can guard a reply its copy can't place.
+  assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "210", thread_id: "spaces/A/threads/lone", after_reply: true }],
     "the provider's marker was not asked to move through the root, as a reply's mark");
   assert.equal(rowOf(page, "210").getAttribute("data-archived"), "true", "the root is not drawn read");
   assert.equal(doneButton(rowOf(page, "210")).text(), "Unarchive");
@@ -5063,7 +5065,7 @@ test("`#300 reply-marks-read`: in two columns the first reply in the right colum
   await writeInThread(page, "the first reply, from the right", true);
   assert.deepStrictEqual(sentWithoutKey(page.repliesPosted.at(-1).body), { text: "the first reply, from the right", thread_id: data.lone.id });
   assert.deepStrictEqual(page.dismissCalls, [{ messages: ["210"] }]);
-  assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "210", after_reply: true }]);
+  assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "210", thread_id: "spaces/A/threads/lone", after_reply: true }]);
   assert.equal(rowWithId(page, "210").getAttribute("data-archived"), "true", "Main does not draw the root read");
   assert.equal(sideRow(page, "210").getAttribute("data-archived"), "true", "the right column does not draw the root read");
 });
@@ -5093,7 +5095,7 @@ test("`#300 reply-marks-read`: two messages written at once in a thread nobody h
   const page = await run(SCRIPT);
   assert.deepStrictEqual(page.repliesPosted.map((call) => call.body.text), ["one", "two"], "the premise is two sends");
   assert.deepStrictEqual(page.dismissCalls, [{ messages: ["210"] }]);
-  assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "210", after_reply: true }],
+  assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "210", thread_id: "spaces/A/threads/lone", after_reply: true }],
     "the second message, a later one, asked the provider to mark the root again");
   // THE CONTROL: without the outbox counted, the second was taken for the first as well.
   const control = await run(await brokenModule([{ file: "src/view/channel/sentread.ts", find: "      if (entry.channel === String(channel) && (entry.threadId === key || entry.continueIn === key)) return null;\n", replace: "" }]));
@@ -5112,7 +5114,7 @@ test("`#300 reply-marks-read`: in a thread that has replies its box marks nothin
   assert.deepStrictEqual(sentWithoutKey(page.repliesPosted.at(-1).body),
     { text: "agreed, merging", reply_to: "202", thread_id: "spaces/A/threads/one & two" });
   assert.deepStrictEqual(page.dismissCalls, [{ messages: ["202"] }], "Reply in the thread did not mark what it answered");
-  assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "202", after_reply: true }]);
+  assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "202", thread_id: "spaces/A/threads/one & two", after_reply: true }]);
   assert.equal(rowOf(page, "201").getAttribute("data-archived"), "false", "Reply on a reply marked its root");
 });
 
@@ -5190,7 +5192,7 @@ test("`#300 reply-marks-read`: a Reply in a channel that is one thread of a larg
   // THE CONTROL: without the page's own check it asks, and only the server would stand in the way.
   const control = await run(await brokenModule([{ file: "src/view/channel/sentread.ts", find: "    if (channelIsOneThread(channel)) return", replace: "    if (false) return" }]));
   await replyAndSend(control, "302", "answering in the conversation");
-  assert.deepStrictEqual(control.upstreamReadCalls, [{ message_id: "302", after_reply: true }],
+  assert.deepStrictEqual(control.upstreamReadCalls, [{ message_id: "302", thread_id: "spaces/B/threads/linked", after_reply: true }],
     "with the check taken out nothing was asked, so this test cannot see it");
 });
 
@@ -5247,7 +5249,7 @@ test("`#300 reply-marks-read`: Quote reply, and Reply docked in either column, m
   await replyAndSend(two, "200", "noted");
   assert.deepStrictEqual(two.dismissCalls, [{ messages: ["202"] }, { messages: ["200"] }]);
   assert.deepStrictEqual(two.upstreamReadCalls,
-    [{ message_id: "202", after_reply: true }, { message_id: "200", after_reply: true }],
+    [{ message_id: "202", thread_id: "spaces/A/threads/one & two", after_reply: true }, { message_id: "200", after_reply: true }],
     "a reply docked in a column was not marked at the provider as Reply is");
 });
 
@@ -5457,7 +5459,7 @@ test("`#300 reply-marks-read`: an outbox entry saved by an earlier page marks wh
   assert.equal(page.upstreamReadCalls.length, 1);
   // And a new one is saved with what it marks.
   await replyAndSend(page, "1000000000000000001", "fresh");
-  assert.ok(savedOutgoing(page).some((entry) => entry.marksRead === "1000000000000000001"),
+  assert.ok(savedOutgoing(page).some((entry) => entry.marksRead === "1000000000000000001" && entry.marksReadThread === null),
     "the outbox does not keep what a send marks read across a reload");
 });
 

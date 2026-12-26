@@ -1016,6 +1016,7 @@ fn listing_a_threads_replies_again_rewrites_neither_its_rows_nor_its_record() {
                 reply_count_exact: true,
                 last_activity_ms: T0 + STEP + 2,
                 held_name: None,
+                held_name_observed: false,
             }],
             observed_ms: T0 + 60,
         },
@@ -1104,6 +1105,7 @@ fn thread_counts_leave_excluded_records_out_by_thread_or_root() {
         reply_count_exact: true,
         last_activity_ms: activity,
         held_name: None,
+        held_name_observed: false,
     };
     fx.offer(
         &fx.chan,
@@ -1406,6 +1408,7 @@ async fn a_forum_name_survives_in_the_copy_and_joins_its_root() {
                 held_name: Some(crate::system_threads::glossary_definition_title(
                     "2027-01-04",
                 )),
+                held_name_observed: true,
             }],
             observed_ms: T0 + 3 * STEP,
         },
@@ -1420,6 +1423,7 @@ async fn a_forum_name_survives_in_the_copy_and_joins_its_root() {
                 reply_count_exact: false,
                 last_activity_ms: T0,
                 held_name: None,
+                held_name_observed: false,
             }],
             observed_ms: T0 + 3 * STEP,
         },
@@ -1603,6 +1607,885 @@ async fn a_forum_name_survives_in_the_copy_and_joins_its_root() {
     assert_eq!(pinned.total, 1);
 }
 
+/// One trace's class, as Slack's metadata forms it.
+fn carried_class(agent: &str) -> crate::transcripts::ThreadClass {
+    crate::transcripts::ThreadClass {
+        agent: agent.to_owned(),
+        team: None,
+        day: "2026-12-25".to_owned(),
+        source: crate::transcripts::ClassSource::Metadata,
+    }
+}
+
+/// The same message, carrying `class` in its thread record as an ingested
+/// trace row does.
+fn classed(mut message: Message, class: crate::transcripts::ThreadClass) -> Message {
+    message.thread.as_mut().expect("a threaded row").class = Some(class);
+    message
+}
+
+/// A thread summary as a Discord thread list carries one, counting
+/// `replies` where it counts anything.
+fn forum_summary(
+    id: &str,
+    title: &str,
+    root: Option<Message>,
+    replies: Option<u64>,
+) -> crate::threads::ThreadSummary {
+    crate::threads::ThreadSummary {
+        class: None,
+        system: None,
+        hue: None,
+        id: id.to_owned(),
+        root,
+        title: title.to_owned(),
+        reply_count: replies,
+        reply_count_exact: replies.is_some(),
+        updated_at: crate::clock::iso_from_ms(T0 + STEP),
+        display_name: None,
+        summary: None,
+        unread_count: None,
+        unread_exact: false,
+        last_reply_at: None,
+        last_reply_author: None,
+        last_reply_author_id: None,
+        last_reply_excerpt: None,
+        participants: Vec::new(),
+        participants_more: 0,
+        pinned: None,
+        root_done: None,
+        replies_done: None,
+        binding: None,
+    }
+}
+
+/// One Discord thread list, observed at `observed_ms`, through the real
+/// observation code. Only a cache test can land a page observed earlier
+/// after one observed later, and that's the shape a held name's freshness
+/// clock exists for: a read that began first doesn't always finish first.
+fn offer_summaries(
+    fx: &Fixture,
+    summaries: Vec<crate::threads::ThreadSummary>,
+    partial: Vec<MessageId>,
+    observed_ms: i64,
+) {
+    let page = crate::threads::TimelinePage {
+        threads: summaries,
+        partial,
+        ..crate::threads::TimelinePage::default()
+    };
+    let request = crate::threads::TimelineRequest {
+        view: crate::threads::TimelineView::Threads,
+        limit: 50,
+        ..crate::threads::TimelineRequest::default()
+    };
+    for observation in super::observe::timeline(
+        super::observe::Shape::DiscordNative,
+        &request,
+        super::observe::TimelineRead::Newest,
+        &page,
+        observed_ms,
+    ) {
+        fx.offer(&fx.chan, observation);
+    }
+}
+
+/// What the copy alone classes, with no store to remember any of it. The
+/// order is the resolver's — joins, held names, candidates, carried
+/// classes, joins again — while the integration tests are what prove the
+/// resolver itself keeps it.
+async fn classification_from_copy(fx: &Fixture) -> crate::classification::Classification {
+    let store = crate::store::disabled::DisabledStore;
+    let evidence = fx
+        .cache
+        .classification_evidence(&fx.chan, &[])
+        .served()
+        .expect("served");
+    let mut view = crate::classification::Classification::empty(&ChannelId("C1".to_owned()));
+    view.observe_thread_roots(&store, &evidence.joins, true)
+        .await
+        .expect("joins");
+    let summaries: Vec<_> = evidence
+        .held_names
+        .iter()
+        .map(|(record, root)| {
+            forum_summary(
+                &record.thread_id,
+                record.held_name.as_deref().expect("a held name"),
+                root.as_ref().map(|root| root.message.clone()),
+                record.reply_count,
+            )
+        })
+        .collect();
+    view.observe_summaries(&store, &summaries, true)
+        .await
+        .expect("held names");
+    view.observe_messages(
+        &store,
+        &evidence
+            .candidates
+            .iter()
+            .map(|row| row.message.clone())
+            .collect::<Vec<_>>(),
+        true,
+    )
+    .await
+    .expect("candidates");
+    view.observe_transcripts(
+        &store,
+        &evidence
+            .transcripts
+            .iter()
+            .map(|carried| (carried.thread_id.clone(), carried.class.clone()))
+            .collect::<Vec<_>>(),
+        true,
+    )
+    .await
+    .expect("carried classes");
+    view.observe_thread_roots(&store, &evidence.joins, true)
+        .await
+        .expect("joins again");
+    view
+}
+
+/// The held name and its clock, straight from the file, since no read
+/// answers the clock and the tests below are about exactly that column.
+fn held_name_and_clock(fx: &Fixture, thread: &str) -> (Option<String>, Option<i64>) {
+    let record = fx
+        .cache
+        .thread(&fx.chan, thread)
+        .served()
+        .expect("served")
+        .expect("a record stands");
+    let clock = sql_count(
+        &fx.cache,
+        &format!("SELECT COALESCE(held_name_ms, -1) FROM thread WHERE thread_id = '{thread}'"),
+    );
+    (record.held_name, (clock >= 0).then_some(clock))
+}
+
+#[tokio::test]
+async fn a_trace_the_copy_carries_classes_before_anybody_records_it() {
+    // `#3470`, the delta review's first blocker. The class rode in each
+    // row's `extra` all along and nothing indexed it, so a trace nobody
+    // had recorded yet classed only on a read that happened to meet one of
+    // its rows, after that read's counts had been made. The root's text
+    // isn't the fixed title here on purpose: a title candidate would class
+    // it whatever the index did, and a root somebody edited after the
+    // bridge posted it is a real shape rather than a trick.
+    let fx = Fixture::new("cache-carried-transcript");
+    let class = carried_class("liaison");
+    fx.list(
+        vec![
+            threaded_root("ordinary-root", "ordinary", "ordinary work", T0, 1),
+            classed(
+                threaded_root(
+                    "trace-root",
+                    "trace",
+                    "liaison's day, renamed",
+                    T0 + STEP,
+                    25,
+                ),
+                class.clone(),
+            ),
+            // Nobody has answered this one, so its row has no thread column
+            // and no thread record. Its own `extra` is the only thing that
+            // names either half.
+            classed(
+                threaded_root(
+                    "unanswered-root",
+                    "unanswered",
+                    "a fresh day, renamed too",
+                    T0 + 2 * STEP,
+                    0,
+                ),
+                carried_class("coordx"),
+            ),
+            // A trace root with no class anywhere: a Discord or bridge
+            // root, or a Slack row a newer classless copy overwrote. The
+            // long root beside it is the control, since discussing the
+            // title isn't wearing it.
+            threaded_root(
+                "classless-root",
+                "classless",
+                "coordx main session trace, 2026-12-25 ET",
+                T0 + 3 * STEP,
+                1,
+            ),
+            threaded_root(
+                "long-root",
+                "long",
+                "about coordx main session trace, 2026-12-25 ET\nand why it hides",
+                T0 + 4 * STEP,
+                1,
+            ),
+        ],
+        T0 + 5 * STEP,
+        None,
+    );
+    let entries: Vec<Message> = (0..25_i64)
+        .map(|n| {
+            let mut entry = reply(
+                &format!("trace-entry-{n}"),
+                "trace",
+                &format!("thinking {n}"),
+                T0 + STEP + n,
+            );
+            entry.thread.as_mut().expect("thread").root_message_id = Some(mid("trace-root"));
+            classed(entry, class.clone())
+        })
+        .collect();
+    fx.list_scope(
+        Scope::Thread("trace".to_owned()),
+        entries,
+        T0 + 5 * STEP,
+        None,
+    );
+    // A trace the copy holds only as push snippets. A text no read has
+    // proven whole shouldn't class its thread, here as everywhere else.
+    for (message, home) in [
+        (
+            classed(
+                threaded_root(
+                    "partial-root",
+                    "partial",
+                    "a snippet of a day",
+                    T0 + STEP,
+                    1,
+                ),
+                carried_class("snippet"),
+            ),
+            Scope::Main,
+        ),
+        (
+            classed(
+                reply("partial-entry", "partial", "thinking", T0 + STEP + 1),
+                carried_class("snippet"),
+            ),
+            Scope::Thread("partial".to_owned()),
+        ),
+    ] {
+        fx.offer(
+            &fx.chan,
+            Observation::Push {
+                push: Push::Upsert {
+                    message: Box::new(Incoming::new(message, home)),
+                    update: false,
+                    partial: true,
+                },
+                observed_ms: T0 + 5 * STEP,
+            },
+        );
+    }
+    assert_eq!(
+        sql_count(
+            &fx.cache,
+            "SELECT COUNT(*) FROM message WHERE message_id = 'unanswered-root' AND thread_id IS NULL",
+        ),
+        1,
+        "the fixture's unanswered root gained a thread column"
+    );
+
+    let evidence = fx
+        .cache
+        .classification_evidence(&fx.chan, &[])
+        .served()
+        .expect("served");
+    let threads: Vec<&str> = evidence
+        .transcripts
+        .iter()
+        .map(|carried| carried.thread_id.as_str())
+        .collect();
+    assert_eq!(
+        threads,
+        ["trace", "trace", "unanswered"],
+        "twenty-five entries didn't collapse, a snippet taught, or the unanswered root stayed invisible: {:?}",
+        evidence.transcripts
+    );
+    // Two rows for the answered trace rather than one, because its root
+    // lives in Main and its entries live in the thread scope, and each has
+    // to answer for its own home below.
+    assert!(
+        evidence
+            .transcripts
+            .iter()
+            .all(|carried| carried.root_id.is_some()),
+        "a classed row lost the root it named: {:?}",
+        evidence.transcripts
+    );
+    assert_eq!(
+        evidence.transcripts[2].root_id,
+        Some(mid("unanswered-root")),
+        "the unanswered root didn't name itself"
+    );
+    let candidates: Vec<&str> = evidence
+        .candidates
+        .iter()
+        .map(|row| row.message.id.as_str())
+        .collect();
+    assert!(
+        candidates.contains(&"classless-root") && candidates.contains(&"long-root"),
+        "a classless trace title wasn't a candidate: {candidates:?}"
+    );
+    assert!(
+        !candidates.contains(&"trace-root"),
+        "the renamed root was a candidate, so this doesn't prove the index: {candidates:?}"
+    );
+    for join in [
+        ("trace".to_owned(), mid("trace-root")),
+        ("unanswered".to_owned(), mid("unanswered-root")),
+        ("classless".to_owned(), mid("classless-root")),
+    ] {
+        assert!(
+            evidence.joins.contains(&join),
+            "{join:?} didn't join: {:?}",
+            evidence.joins
+        );
+    }
+    let view = classification_from_copy(&fx).await;
+    for thread in ["trace", "unanswered", "classless"] {
+        assert!(view.is_transcript(thread), "{thread} didn't class");
+    }
+    assert!(
+        view.excluded(true).contains_root("unanswered-root"),
+        "the unanswered root didn't leave with its thread, so layout would keep it standing"
+    );
+    for thread in ["partial", "long", "ordinary"] {
+        assert!(
+            !view.is_transcript(thread) && !view.is_system(thread),
+            "{thread} classed on evidence that shouldn't teach"
+        );
+    }
+
+    // A blocked thread scope takes the entries that live there and leaves
+    // the Main root nobody doubted, which only works because the two
+    // arrived apart. The join goes with the blocked thread all the same.
+    fx.cache
+        .block_scope(&fx.chan, &Scope::Thread("trace".to_owned()));
+    let evidence = fx
+        .cache
+        .classification_evidence(&fx.chan, &[])
+        .served()
+        .expect("served");
+    assert_eq!(
+        evidence
+            .transcripts
+            .iter()
+            .filter(|carried| carried.thread_id == "trace")
+            .count(),
+        1,
+        "a doubted thread took its Main root with it, or kept its entries"
+    );
+    assert!(
+        !evidence.joins.iter().any(|(thread, _)| thread == "trace"),
+        "a blocked thread still joined: {:?}",
+        evidence.joins
+    );
+    assert!(classification_from_copy(&fx).await.is_transcript("trace"));
+    fx.cache
+        .unblock(&fx.chan, Some(&Scope::Thread("trace".to_owned())));
+
+    // The other way round: Main in doubt leaves the entries, so the trace
+    // still classes from the scope nobody questioned.
+    fx.cache.block_scope(&fx.chan, &Scope::Main);
+    let evidence = fx
+        .cache
+        .classification_evidence(&fx.chan, &[])
+        .served()
+        .expect("served");
+    assert_eq!(
+        evidence
+            .transcripts
+            .iter()
+            .map(|carried| carried.thread_id.as_str())
+            .collect::<Vec<_>>(),
+        ["trace"],
+        "Main in doubt discarded entries nobody doubted, or kept a Main root"
+    );
+    assert!(classification_from_copy(&fx).await.is_transcript("trace"));
+}
+
+#[tokio::test]
+async fn a_carried_class_nobody_can_read_costs_its_row_rather_than_the_channel() {
+    // The writer only ever serialises its own typed record, so these are
+    // corruption rather than a provider shape — but a resolve that failed
+    // on one row's evidence would take the whole channel away, and that's
+    // the worse answer. A class that does parse keeps standing even where
+    // the root beside it isn't text, since only the direct join is missing
+    // then.
+    let fx = Fixture::new("cache-carried-corrupt");
+    fx.list(
+        vec![
+            classed(
+                threaded_root("sound-root", "sound", "a renamed day", T0, 1),
+                carried_class("liaison"),
+            ),
+            threaded_root("number-root", "number", "ordinary", T0 + STEP, 1),
+            threaded_root("broken-root", "broken", "ordinary too", T0 + 2 * STEP, 1),
+            threaded_root(
+                "rootless-root",
+                "rootless",
+                "and ordinary",
+                T0 + 3 * STEP,
+                1,
+            ),
+        ],
+        T0 + 4 * STEP,
+        None,
+    );
+    let class = serde_json::to_string(&carried_class("coordx")).expect("a class is JSON");
+    rusqlite::Connection::open(fx.path())
+        .expect("open")
+        .execute_batch(&format!(
+            "UPDATE message SET extra = '{{\"thread\":{{\"id\":\"number\",\"class\":123}}}}'
+              WHERE message_id = 'number-root';
+             UPDATE message SET extra = '{{\"thread\":{{\"id\":\"broken\",\"class\":\"not a class\"}}}}'
+              WHERE message_id = 'broken-root';
+             UPDATE message SET extra = '{{\"thread\":{{\"id\":\"rootless\",\"class\":{class},\"root_message_id\":123}}}}', is_root = 0
+              WHERE message_id = 'rootless-root';"
+        ))
+        .expect("tamper with the evidence");
+
+    let evidence = fx
+        .cache
+        .classification_evidence(&fx.chan, &[])
+        .served()
+        .expect("one bad row refused the channel's evidence");
+    assert_eq!(
+        evidence
+            .transcripts
+            .iter()
+            .map(|carried| (
+                carried.thread_id.as_str(),
+                carried.root_id.as_ref().map(MessageId::as_str)
+            ))
+            .collect::<Vec<_>>(),
+        [("rootless", None), ("sound", Some("sound-root"))],
+        "{:?}",
+        evidence.transcripts
+    );
+    let view = classification_from_copy(&fx).await;
+    assert!(view.is_transcript("sound") && view.is_transcript("rootless"));
+    assert!(!view.is_transcript("number") && !view.is_transcript("broken"));
+}
+
+#[tokio::test]
+async fn two_records_naming_one_long_root_both_get_it() {
+    // `#3470` delta review, a plain bug whatever the data looks like. The
+    // held-name read took each root out of its map as it handed it over, so
+    // the second of two records naming one root got a rootless summary —
+    // and a rootless summary's name stands on its own, which classed a
+    // conversation the first record had correctly refused. No consistent
+    // provider writes duplicate records, and the fix doesn't depend on one
+    // doing so.
+    let fx = Fixture::new("cache-duplicate-records");
+    let weekly = crate::system_threads::glossary_definition_title("2026-12-21");
+    fx.list(
+        vec![message(
+            "long-root",
+            "bridge",
+            &format!("about it\n> {weekly}\nmore text"),
+            T0,
+        )],
+        T0 + STEP,
+        None,
+    );
+    offer_summaries(
+        &fx,
+        vec![
+            forum_summary("aaa", &weekly, None, Some(2)),
+            forum_summary("zzz", &weekly, None, Some(2)),
+        ],
+        Vec::new(),
+        T0 + STEP,
+    );
+    for thread in ["aaa", "zzz"] {
+        let mut answer = reply(&format!("{thread}-answer"), thread, "a reply", T0 + STEP);
+        answer.thread.as_mut().expect("thread").root_message_id = Some(mid("long-root"));
+        fx.list_scope(
+            Scope::Thread(thread.to_owned()),
+            vec![answer],
+            T0 + 2 * STEP,
+            None,
+        );
+    }
+
+    let evidence = fx
+        .cache
+        .classification_evidence(&fx.chan, &[])
+        .served()
+        .expect("served");
+    assert_eq!(
+        evidence
+            .held_names
+            .iter()
+            .map(|(record, root)| (
+                record.thread_id.as_str(),
+                root.as_ref().map(|root| root.message.id.as_str())
+            ))
+            .collect::<Vec<_>>(),
+        [("aaa", Some("long-root")), ("zzz", Some("long-root"))],
+        "one record took the root the other needed"
+    );
+    let view = classification_from_copy(&fx).await;
+    assert!(
+        !view.is_system("aaa") && !view.is_system("zzz"),
+        "a long root discussing the title classed a conversation"
+    );
+}
+
+#[tokio::test]
+async fn a_held_name_clears_and_an_older_page_cant_put_it_back() {
+    // `#3470` delta review. Renaming a forum thread to a title its root
+    // explains used to leave the weekly name standing, because the summary
+    // could only say nothing, and any different name could write whatever
+    // the count's clock said. Without a store that's permanent: the
+    // decision is supposed to follow the copy's evidence, and the copy
+    // couldn't be told the name had gone. A recorded system row in a store
+    // stays sticky by design, which is why the visibility half of this is
+    // store-less.
+    let fx = Fixture::new("cache-held-name-clears");
+    let weekly = crate::system_threads::glossary_definition_title("2026-12-21");
+    let root = || threaded_root("forum-root", "forum", "what does gate mean?", T0, 2);
+    let forum =
+        |title: &str, replies: Option<u64>| forum_summary("forum", title, Some(root()), replies);
+
+    offer_summaries(
+        &fx,
+        vec![forum(&weekly, Some(2))],
+        Vec::new(),
+        T0 + 10 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (Some(weekly.clone()), Some(T0 + 10 * STEP))
+    );
+    assert!(classification_from_copy(&fx).await.is_system("forum"));
+
+    // Nothing that didn't look at the name may move it. A reply derives a
+    // record with no count and no answer, a blank title hasn't said
+    // whether the provider is holding a name, and a root held only as a
+    // snippet can't reliably explain a title or fail to.
+    let mut answer = reply("forum-answer", "forum", "a definition", T0 + STEP);
+    answer.thread.as_mut().expect("thread").root_message_id = Some(mid("forum-root"));
+    fx.list_scope(
+        Scope::Thread("forum".to_owned()),
+        vec![answer],
+        T0 + 11 * STEP,
+        None,
+    );
+    offer_summaries(&fx, vec![forum("   ", Some(2))], Vec::new(), T0 + 12 * STEP);
+    offer_summaries(
+        &fx,
+        vec![forum("what does gate mean?", Some(2))],
+        vec![mid("forum-root")],
+        T0 + 13 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (Some(weekly.clone()), Some(T0 + 10 * STEP)),
+        "a reply, a blank title or a snippet moved a name none of them observed"
+    );
+
+    // The rename itself. The root explains this title whole, which proves
+    // no name stands apart from it, and the thread reads ordinary again.
+    offer_summaries(
+        &fx,
+        vec![forum("what does gate mean?", Some(2))],
+        Vec::new(),
+        T0 + 14 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (None, Some(T0 + 14 * STEP)),
+        "a summary proving there's no held name didn't clear one"
+    );
+    assert!(
+        !classification_from_copy(&fx).await.is_system("forum"),
+        "a renamed forum thread stayed hidden without a store"
+    );
+
+    // A page observed before the rename lands after it. It carries the
+    // weekly name, and it's exactly the read that mustn't win.
+    offer_summaries(
+        &fx,
+        vec![forum(&weekly, Some(2))],
+        Vec::new(),
+        T0 + 11 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (None, Some(T0 + 14 * STEP)),
+        "an older page restored a name somebody had renamed away"
+    );
+    assert!(!classification_from_copy(&fx).await.is_system("forum"));
+
+    // Renamed to an ordinary held name instead, and then the same older
+    // page again: the name the provider holds now is the one that stands.
+    offer_summaries(
+        &fx,
+        vec![forum("Weekly planning", Some(2))],
+        Vec::new(),
+        T0 + 15 * STEP,
+    );
+    offer_summaries(
+        &fx,
+        vec![forum(&weekly, Some(2))],
+        Vec::new(),
+        T0 + 12 * STEP,
+    );
+    let mut another = reply("forum-answer-2", "forum", "more", T0 + 2 * STEP);
+    another.thread.as_mut().expect("thread").root_message_id = Some(mid("forum-root"));
+    fx.list_scope(
+        Scope::Thread("forum".to_owned()),
+        vec![another],
+        T0 + 16 * STEP,
+        None,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (Some("Weekly planning".to_owned()), Some(T0 + 15 * STEP)),
+        "an older page or a reply took the ordinary name away"
+    );
+    assert!(!classification_from_copy(&fx).await.is_system("forum"));
+}
+
+#[tokio::test]
+async fn a_held_names_clock_moves_on_every_answer_and_only_on_answers() {
+    // The clock is the name's own because the count's couldn't do this
+    // work, and two shapes say why. A summary repeating the name already
+    // held still has to move it, or a page observed between the two could
+    // land afterwards with a different name and win. A summary counting
+    // nothing has to move it too, where `verified_ms` stands still — while
+    // a root row carrying a count advances `verified_ms` without saying
+    // anything about the name at all.
+    let fx = Fixture::new("cache-held-name-clock");
+    let weekly = crate::system_threads::glossary_definition_title("2026-12-21");
+    let root = || threaded_root("forum-root", "forum", "what does gate mean?", T0, 2);
+    let forum =
+        |title: &str, replies: Option<u64>| forum_summary("forum", title, Some(root()), replies);
+
+    offer_summaries(
+        &fx,
+        vec![forum("Weekly planning", Some(2))],
+        Vec::new(),
+        T0 + 10 * STEP,
+    );
+    // The same name again, much later, and then a page observed between
+    // the two. Skipping the same-name write is what would let it win.
+    offer_summaries(
+        &fx,
+        vec![forum("Weekly planning", Some(2))],
+        Vec::new(),
+        T0 + 20 * STEP,
+    );
+    offer_summaries(
+        &fx,
+        vec![forum(&weekly, Some(2))],
+        Vec::new(),
+        T0 + 15 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (Some("Weekly planning".to_owned()), Some(T0 + 20 * STEP)),
+        "a repeated name didn't advance its clock, so an intermediate page won"
+    );
+
+    // The later call at one instant stands, as it does for the count.
+    offer_summaries(
+        &fx,
+        vec![forum("Planning, again", Some(2))],
+        Vec::new(),
+        T0 + 20 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (Some("Planning, again".to_owned()), Some(T0 + 20 * STEP)),
+        "a rename observed at the same instant didn't stand"
+    );
+
+    // A count arrives on a root row, which moves the count's clock and
+    // says nothing about the name. A name observed before that row but
+    // after the last answer still has to land, and it wouldn't if the two
+    // shared a clock.
+    fx.list(vec![root()], T0 + 30 * STEP, None);
+    assert_eq!(
+        sql_count(
+            &fx.cache,
+            "SELECT verified_ms FROM thread WHERE thread_id = 'forum'"
+        ),
+        T0 + 30 * STEP,
+        "the fixture's root row didn't move the count's clock"
+    );
+    offer_summaries(
+        &fx,
+        vec![forum("Renamed meanwhile", None)],
+        Vec::new(),
+        T0 + 25 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (Some("Renamed meanwhile".to_owned()), Some(T0 + 25 * STEP)),
+        "a count's clock refused a name, or a summary counting nothing couldn't move one"
+    );
+    offer_summaries(
+        &fx,
+        vec![forum(&weekly, Some(2))],
+        Vec::new(),
+        T0 + 22 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "forum"),
+        (Some("Renamed meanwhile".to_owned()), Some(T0 + 25 * STEP)),
+        "an older page won after a summary counting nothing answered"
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_forum_thread_renamed_to_its_root_clears_without_inventing_records() {
+    // The clearing observation is counted at no replies with no name, which
+    // is the record the writer used to filter out before it ever saw one.
+    // It has to reach a record that stands without creating records for
+    // ordinary top-level messages, since a nameless zero-reply record
+    // would inflate the channel's thread totals.
+    let fx = Fixture::new("cache-held-name-unanswered");
+    let weekly = crate::system_threads::glossary_definition_title("2026-12-21");
+    let rootless_weekly = crate::system_threads::glossary_definition_title("2026-12-28");
+    offer_summaries(
+        &fx,
+        vec![
+            forum_summary(
+                "unanswered",
+                &weekly,
+                Some(threaded_root(
+                    "unanswered-root",
+                    "unanswered",
+                    "ask here",
+                    T0,
+                    0,
+                )),
+                Some(0),
+            ),
+            // Discord withheld this one's root, so the name is all the
+            // record has until a later read brings the root with it.
+            forum_summary("rootless", &rootless_weekly, None, Some(0)),
+            // An ordinary unanswered thread whose root explains its title:
+            // no thread yet, and no record should appear for it.
+            forum_summary(
+                "ordinary",
+                "plan here",
+                Some(threaded_root(
+                    "ordinary-root",
+                    "ordinary",
+                    "plan here",
+                    T0,
+                    0,
+                )),
+                Some(0),
+            ),
+        ],
+        Vec::new(),
+        T0 + 10 * STEP,
+    );
+    assert!(
+        fx.cache
+            .thread(&fx.chan, "ordinary")
+            .served()
+            .expect("served")
+            .is_none(),
+        "a nameless unanswered summary invented a thread record"
+    );
+    let view = classification_from_copy(&fx).await;
+    assert!(view.is_system("unanswered") && view.is_system("rootless"));
+
+    offer_summaries(
+        &fx,
+        vec![
+            forum_summary(
+                "unanswered",
+                "ask here",
+                Some(threaded_root(
+                    "unanswered-root",
+                    "unanswered",
+                    "ask here",
+                    T0,
+                    0,
+                )),
+                Some(0),
+            ),
+            forum_summary(
+                "rootless",
+                "requests go here",
+                Some(threaded_root(
+                    "rootless-root",
+                    "rootless",
+                    "requests go here",
+                    T0,
+                    0,
+                )),
+                Some(0),
+            ),
+        ],
+        Vec::new(),
+        T0 + 14 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "unanswered"),
+        (None, Some(T0 + 14 * STEP)),
+        "an unanswered forum thread couldn't be renamed away"
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "rootless"),
+        (None, Some(T0 + 14 * STEP))
+    );
+    assert_eq!(
+        fx.cache
+            .thread(&fx.chan, "rootless")
+            .served()
+            .expect("served")
+            .expect("the record stands")
+            .root_id,
+        Some(mid("rootless-root")),
+        "the read that first brought the root didn't name it"
+    );
+    let view = classification_from_copy(&fx).await;
+    assert!(
+        !view.is_system("unanswered") && !view.is_system("rootless"),
+        "a renamed unanswered thread stayed hidden without a store"
+    );
+
+    // And the older page that named both of them weekly, landing last.
+    offer_summaries(
+        &fx,
+        vec![forum_summary(
+            "unanswered",
+            &weekly,
+            Some(threaded_root(
+                "unanswered-root",
+                "unanswered",
+                "ask here",
+                T0,
+                0,
+            )),
+            Some(0),
+        )],
+        Vec::new(),
+        T0 + 11 * STEP,
+    );
+    assert_eq!(
+        held_name_and_clock(&fx, "unanswered"),
+        (None, Some(T0 + 14 * STEP))
+    );
+    assert!(
+        fx.cache
+            .thread(&fx.chan, "ordinary")
+            .served()
+            .expect("served")
+            .is_none(),
+        "an ordinary unanswered thread gained a record along the way"
+    );
+}
+
 #[test]
 fn absence_from_a_listing_of_another_scope_only_drops_that_membership() {
     let fx = Fixture::new("cache-membership");
@@ -1741,6 +2624,7 @@ fn a_complete_deltas_deletions_remove_ghosts_but_not_what_was_seen_after_it_star
                 reply_count_exact: true,
                 last_activity_ms: T0 + 9,
                 held_name: None,
+                held_name_observed: false,
             }],
             observed_ms: T0 + 500,
         },
@@ -1755,6 +2639,7 @@ fn a_complete_deltas_deletions_remove_ghosts_but_not_what_was_seen_after_it_star
                 reply_count_exact: true,
                 last_activity_ms: T0 + 5,
                 held_name: None,
+                held_name_observed: false,
             }],
             observed_ms: T0 + 450,
         },
@@ -2044,6 +2929,7 @@ fn thread_records_need_replies_and_their_activity_only_moves_forward() {
                 reply_count_exact: true,
                 last_activity_ms: T0,
                 held_name: None,
+                held_name_observed: false,
             }],
             observed_ms: T0 + 30,
         },

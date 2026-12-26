@@ -40,6 +40,8 @@ export interface OutgoingEntry {
   placement: "unknown" | null;
   replyTo: string | null;
   marksRead: string | null;
+  /** The thread `marksRead` stands in (`#3470`); null for an entry an earlier page saved. */
+  marksReadThread: string | null;
   originView: "main" | "threads" | "thread" | "flat";
   text: string;
   remaining: string;
@@ -118,6 +120,10 @@ export function outgoingFromSaved(saved: unknown, now: () => number): OutgoingEn
     // marks what it answers, as it always did.
     marksRead: typeof held.marksRead === "string" ? held.marksRead
       : held.marksRead === null ? null : typeof held.replyTo === "string" ? held.replyTo : null,
+    // `#3470 vibe-talk-system-messages`. The thread that message stands in, captured when
+    // the reader acted. An entry an earlier page saved has none to remember, and nothing
+    // here can reconstruct it: its mark rests on the server's placement alone.
+    marksReadThread: typeof held.marksReadThread === "string" && held.marksReadThread ? held.marksReadThread : null,
     originView: oneOf(ORIGIN_VIEWS, held.originView) ? held.originView : "main",
     text: held.text,
     remaining: typeof held.remaining === "string" ? held.remaining : held.text.trim(),

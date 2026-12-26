@@ -489,18 +489,61 @@ pub struct ThreadRecord {
     pub last_activity_ms: i64,
     /// The name the provider holds separately for this thread — a Discord
     /// forum thread's — where a summary's root couldn't explain it as a
-    /// derived title (`#3470`, schema 8). `None` where no provider read
-    /// gave one, including every record a reply derived: such a record
-    /// never erases a name the file already holds.
+    /// derived title (`#3470`, schema 8). On a record being written this
+    /// is only half the claim, and [`Self::held_name_observed`] is the
+    /// other half: `None` beside that flag says a summary proved no name
+    /// stands apart from the root, while `None` without it is every
+    /// record a reply derived, which never erases a name the file already
+    /// holds because it never looked at one.
     pub held_name: Option<String>,
+    /// Whether the observation behind this record actually answered the
+    /// held-name question, so [`Self::held_name`] may replace what the
+    /// file holds — clearing it included — and move the name's own
+    /// freshness clock (`#3470`, schema 9).
+    ///
+    /// This is a fact about one observation rather than about the thread,
+    /// so the file doesn't keep it and every read answers `false`. Only
+    /// the read that held a summary and its root together can set it,
+    /// which is the same reason that read is the only one that can tell a
+    /// forum name from a title derived out of the root.
+    pub held_name_observed: bool,
+}
+
+/// A transcript class the copy's own rows carry (`#3470`, schema 9): the
+/// thread it names, the class itself, and the root the row that carried
+/// it named, where that row named one a reader can take.
+///
+/// This is the evidence the resolver couldn't see before. Slack forms the
+/// class from trace metadata at ingest and the writer keeps it in a row's
+/// `extra`, but nothing indexed it, so a trace nobody had recorded yet
+/// classed only on a read that happened to meet one of its rows — and the
+/// counts beside that read had already been made. Without a store it never
+/// healed at all, since nothing remembered the decision between reads and
+/// layout holds no rows to be taught by. A partial expression index now
+/// answers for the classed rows alone, so an ordinary channel pays
+/// nothing for a resolve asking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedTranscript {
+    /// The thread the classed row names in its `extra`, rather than in its
+    /// thread column: an unanswered trace root hasn't got a column yet,
+    /// and it's exactly the row a column-only read would miss.
+    pub thread_id: String,
+    /// The class as the provider's metadata or the root's title formed it.
+    pub class: crate::transcripts::ThreadClass,
+    /// The root that row names — itself, where the row is the root, and
+    /// the root its thread record points at otherwise. `None` where the
+    /// record names no root a reader can take, which leaves the class
+    /// standing and only the direct join missing.
+    pub root_id: Option<MessageId>,
 }
 
 /// [`reader::classification_evidence`]'s answer, before the blocked scopes
-/// have had their say: each candidate and held root carries its home scope
-/// key.
+/// have had their say: each candidate, held root and carried class carries
+/// its home scope key.
 pub(crate) struct RawClassificationEvidence {
     pub(crate) candidates: Vec<(CachedMessage, String)>,
     pub(crate) held_names: Vec<reader::HeldNameRow>,
+    pub(crate) transcripts: Vec<(CarriedTranscript, String)>,
     pub(crate) joins: Vec<(String, MessageId)>,
 }
 
@@ -508,14 +551,27 @@ pub(crate) struct RawClassificationEvidence {
 /// ([`MessageCache::classification_evidence`], `#3470`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CacheClassificationEvidence {
-    /// Whole roots whose text might be the fixed weekly title.
+    /// Whole roots whose text might be the fixed weekly title, and then
+    /// the whole roots whose text might be a transcript's. The weekly
+    /// roots stand first so a system row lands before a transcript class
+    /// for the same thread can be written, and a root both questions
+    /// chose travels once.
     pub candidates: Vec<CachedMessage>,
-    /// Thread records whose held name might be it, each with its root where
-    /// the copy holds that root whole. The record names the root id either
-    /// way, so a rootless summary still joins.
+    /// Thread records whose held name might be the weekly title, each with
+    /// its root where the copy holds that root whole. The record names the
+    /// root id either way, so a rootless summary still joins.
     pub held_names: Vec<(ThreadRecord, Option<CachedMessage>)>,
+    /// The transcript classes whole rows carry in their own thread
+    /// records, collapsed over the entries that repeat one. A trace root
+    /// in Main and its entries in the thread scope still arrive as two of
+    /// these, because each answers for its own home and a blocked thread
+    /// scope shouldn't take the Main root nobody doubted with it.
+    pub transcripts: Vec<CarriedTranscript>,
     /// The `(thread_id, root_id)` joins the records name for the candidates,
-    /// the held names, and the threads the caller already knew.
+    /// the held names, the carried classes, and the threads the caller
+    /// already knew, with the pairs the classed rows name directly beside
+    /// them: an unanswered trace root has no record to join through, so
+    /// its own row is the only thing that places it.
     pub joins: Vec<(String, MessageId)>,
 }
 
@@ -2757,15 +2813,22 @@ impl MessageCache {
 
     /// Everything `chan`'s classification can learn from the copy, in one
     /// snapshot ([`reader::classification_evidence`], `#3470`): title
-    /// candidates, plausible held names, and the joins for either half plus
-    /// the `threads` the caller already knew from the store.
+    /// candidates, plausible held names, the transcript classes whole rows
+    /// carry, and the joins for any of them plus the `threads` the caller
+    /// already knew from the store.
     ///
     /// Blocked scopes answer as they do for the candidates alone. A row
     /// whose home is in doubt goes without discarding the rest, a thread
     /// whose own scope is blocked contributes no name and no join, and a
     /// held root in a blocked home leaves its name rootless rather than
     /// taking the record with it — the name is the thread's, and only the
-    /// root's text is in doubt.
+    /// root's text is in doubt. A carried class follows the candidate rule
+    /// rather than the held name's, because it's a fact about a row: a
+    /// blocked thread scope takes the trace entries that live there, while
+    /// the trace root standing in Main, which nobody doubted, still classes
+    /// its thread. Its join goes with the blocked thread all the same, and
+    /// layout's own SQL hides that root through the thread its `extra`
+    /// names, so the two surfaces don't come apart over it.
     #[must_use]
     pub fn classification_evidence(
         &self,
@@ -2785,6 +2848,12 @@ impl MessageCache {
                     .map(|(row, _)| row)
                     .collect(),
                 held_names: self.kept_held_names(chan, &blocked, raw.held_names),
+                transcripts: raw
+                    .transcripts
+                    .into_iter()
+                    .filter(|(_, home)| !self.scope_blocked(chan, home))
+                    .map(|(carried, _)| carried)
+                    .collect(),
                 joins: raw
                     .joins
                     .into_iter()

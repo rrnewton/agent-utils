@@ -1341,8 +1341,12 @@ test("Shift+E IN THE RIGHT COLUMN acts on the message selected there, and on not
   assert.equal(sideRow(page, "202").getAttribute("data-collapsed"), "false", "Enter did not open the answer");
   await pressHere(page, "E", { shiftKey: true });
   assert.deepStrictEqual(page.dismissCalls, [{ messages: ["202"] }], "Shift+E in the right column marked something else");
-  assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "202", after_reply: true }],
-    "Shift+E in the right column did not mark its message read in the chat service");
+  // `#3470 vibe-talk-system-messages`: the thread comes off the row the key acted on. The
+  // working column's lists don't hold 202 here, and its selection names no thread either,
+  // so a lookup when the request ran could only have named nothing.
+  assert.deepStrictEqual(page.upstreamReadCalls,
+    [{ message_id: "202", thread_id: "spaces/A/threads/one & two", after_reply: true }],
+    "Shift+E in the right column did not mark its message read in the chat service, with its thread");
   assert.equal(sideRow(page, "202").getAttribute("data-archived"), "true");
   assert.equal(sideRow(page, "202").getAttribute("data-collapsed"), "true", "Shift+E did not collapse the right column's message");
   assert.deepStrictEqual(rowStates(page), main, "Shift+E in the right column changed a message of Main");
@@ -1361,7 +1365,7 @@ const readCollapseMarked = (script = SCRIPT, arrange = null) =>
   readCollapseOnThree(script, (page) => { page.upstreamReadMarkSupported = true; if (arrange) arrange(page); });
 
 /** The line in `readAndCollapse` that asks the chat service, taken out for a negative control. */
-const ASKS_SERVICE = "    const mark = await deps.markReadInService(channel, ids[ids.length - 1] as string);\n";
+const ASKS_SERVICE = "    const mark = await deps.markReadInService(channel, id, threadId);\n";
 
 /**
  * Shift+E on message 3 with the server's floor, then again on it once opened, then e on message 4 and
@@ -1443,10 +1447,10 @@ test("Shift+E ON A MESSAGE ALREADY DONE writes no second Done, and asks the serv
     "with the already-Done check taken out the second press wrote no second Done, so this test cannot see it");
   const skipped = await readCollapseTwice(await brokenModule([{ file: "src/view/shell/readcollapse.ts", find: ASKS_SERVICE,
     replace: "    const mark = wasDone ? { service: \"Discord\", asked: false, marked: false, already: false, why: \"\" } " +
-    ": await deps.markReadInService(channel, ids[ids.length - 1] as string);\n" }]));
+    ": await deps.markReadInService(channel, id, threadId);\n" }]));
   assert.deepStrictEqual(skipped.asked, ["3"],
     "with a Done message asking nothing the message e marked was read in the service, so this test cannot see it");
-  const owner = await readCollapseTwice(await brokenModule([{ file: "src/view/channel/sentread.ts", find: "body: { message_id: String(id), after_reply: true }", replace: "body: { message_id: String(id) }" }]));
+  const owner = await readCollapseTwice(await brokenModule([{ file: "src/view/channel/sentread.ts", find: ", after_reply: true }", replace: " }" }]));
   assert.deepStrictEqual(owner.again.asked, ["3", "3"],
     "without after_reply the second press did not reach the service, so this fake cannot tell the floor is used");
 });
@@ -1579,7 +1583,8 @@ test("Shift+E on a channel that is one thread of a larger space marks it Done an
     "Marked read here, not in Discord: this channel is one thread of a larger space there, and its read marker covers the whole space.");
   // THE CONTROL: without the page's own check it asks.
   const control = await run(await brokenModule([{ file: "src/view/channel/sentread.ts", find: "    if (channelIsOneThread(channel)) return", replace: "    if (false) return" }]));
-  assert.deepStrictEqual(control.upstreamReadCalls, [{ message_id: "302", after_reply: true }],
+  assert.deepStrictEqual(control.upstreamReadCalls,
+    [{ message_id: "302", thread_id: "spaces/B/threads/linked", after_reply: true }],
     "with the check taken out nothing was asked, so this test cannot see it");
 });
 

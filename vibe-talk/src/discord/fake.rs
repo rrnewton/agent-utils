@@ -715,6 +715,25 @@ impl FakeDiscord {
         state.counted_threads.insert(id);
     }
 
+    /// Rename a thread the provider names apart from its first message, as
+    /// somebody renaming a forum thread in Discord would (`#3470`). The
+    /// root's own words don't move, which is the point: a thread renamed to
+    /// exactly those words no longer has a name standing apart from them,
+    /// and nothing in the messages themselves says so.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `thread_id` isn't a thread this fake holds a title for,
+    /// which is a mistake in the fixture.
+    pub fn rename_thread(&self, thread_id: &str, title: &str) {
+        let mut state = self.lock();
+        let held = state
+            .thread_titles
+            .get_mut(thread_id)
+            .unwrap_or_else(|| panic!("no thread title held for {thread_id}"));
+        *held = title.to_owned();
+    }
+
     /// Make `channel` one that contains only threads (`#2858`): known to the fake,
     /// threading on, its Main the thread roots alone and a top-level post refused,
     /// as a forum is. Messages seeded plain into it before stay held and unlisted.

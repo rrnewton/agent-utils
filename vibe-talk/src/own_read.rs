@@ -31,10 +31,11 @@
 //!   message that arrived while this server was down is decided at the first read that meets it.
 //! - **A post** through this server decides what it posted.
 //!
-//! A read-scope read writes nothing on its own account: it is answered as if the messages it meets
+//! A read-scope read writes no mark on its own account: it is answered as if the messages it meets
 //! that are not decided yet were decided now, and the next write-scope read or the hub decides them
 //! for real. (Before answering, any read lets the server decide what the hub has already queued:
-//! those are the server's own sightings, not the reader's.)
+//! those are the server's own sightings, not the reader's.) A surfacing it derives is noted in
+//! this process all the same (`#3470`), since the reply that proved it may not be there next time.
 //!
 //! A decision needs the owner's settings: when they cannot be read, nothing is decided, and the next
 //! sight decides. The record of decisions is bounded ([`crate::store::own_decided_bound`]), the
@@ -520,10 +521,18 @@ async fn decide(
     // is acted on. A read that fails here answers `None` for the settings'
     // reason, so `decide_waiting` puts the sightings back rather than
     // losing them; a disabled store is title-only, and a read-scope call
-    // surfaces in memory rather than recording anything.
+    // surfaces in memory rather than recording anything. Read scope is the
+    // only `false` that reaches here, since `settle` returns early for the
+    // test credential and the server's own settling always writes, so the
+    // pair below never has to name [`crate::ops::Writes::Nothing`].
+    let writes = if write {
+        crate::ops::Writes::Store
+    } else {
+        crate::ops::Writes::Memory
+    };
     let mut classification = match provided {
         Some(classification) => classification,
-        None => match crate::ops::resolved_classification(state, channel, write).await {
+        None => match crate::ops::resolved_classification(state, channel, writes).await {
             Ok(classification) => classification,
             Err(error) => {
                 tracing::warn!(channel = %channel, %error, "could not read the channel's classification");
@@ -597,15 +606,27 @@ async fn decide(
                 wanted.push(thread.clone());
             }
         }
+        let mut surfaced = Vec::new();
         for thread in wanted {
-            if let Err(error) = classification
+            match classification
                 .surface_thread(&*state.store, &thread, write)
                 .await
             {
-                note_failure(channel, &error, "surface a system thread the owner joined");
-                return None;
+                Ok(true) => surfaced.push(thread),
+                Ok(false) => {}
+                Err(error) => {
+                    note_failure(channel, &error, "surface a system thread the owner joined");
+                    return None;
+                }
             }
         }
+        // Settling notes what it surfaced itself (`#3470` delta review).
+        // Real callers usually surface before they settle, but the ones
+        // holding no view of their own don't, and without a store even a
+        // writing call is memory-only here: the clone came back ordinary
+        // and nothing in the process knew why, so deleting the owner's
+        // reply re-hid the exchange.
+        crate::ops::note_inbound_surfacing(state, channel, &classification, &surfaced, writes);
     }
     let mut his: Vec<MessageId> = sightings
         .iter()
@@ -960,6 +981,37 @@ mod tests {
                 .expect("reads")
                 .contains(&MessageId("200".to_owned())),
             "a sighting a failed decision held wasn't decided at the next sight"
+        );
+
+        // Settling on its own, with no store and no view handed to it
+        // (`#3470` delta review). Even a writing call is memory-only
+        // there, and the clone it surfaced the thread in used to be the
+        // only place that fact stood.
+        let (mut bare, _fake, _store) = crate::testing::state_with_store_from_toml(&text);
+        bare.store = std::sync::Arc::new(crate::store::disabled::DisabledStore);
+        let done = settle(
+            &bare,
+            crate::auth::Scope::Write,
+            &channel,
+            &[
+                in_weekly("100", &title, true),
+                in_weekly("102", "thanks", false),
+            ],
+            None,
+        )
+        .await;
+        assert!(
+            done.is_empty(),
+            "a server with no store has no Done to answer with"
+        );
+        assert_eq!(
+            bare.live
+                .surfaced_in_process(&channel)
+                .iter()
+                .map(|(thread, _)| thread.as_str())
+                .collect::<Vec<_>>(),
+            ["weekly"],
+            "settling left its own surfacing unnoted"
         );
     }
 }

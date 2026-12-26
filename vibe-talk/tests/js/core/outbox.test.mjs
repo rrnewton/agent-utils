@@ -180,6 +180,13 @@ test("`#624 voice-page-modularity`: an outbox entry read back from the device, f
   assert.deepStrictEqual(savedWire({ text: "w", postToMain: true }),
     { text: "w", replyTo: null, threadId: null, postToMain: true, raw: false });
   assert.equal(outgoingFromSaved({ ...base, replyTo: "r", marksRead: null }, now).marksRead, null);
+  // `#3470 vibe-talk-system-messages`: the thread the marked message stands in reads back
+  // beside it, post-to-main's null destination and all. An entry an earlier page saved has
+  // none to remember, and a damaged one reads as none rather than as a thread.
+  assert.equal(outgoingFromSaved({ ...base, replyTo: "r", marksRead: "r", marksReadThread: "weekly", postToMain: true }, now).marksReadThread, "weekly");
+  assert.equal(reply.marksReadThread, null);
+  assert.equal(outgoingFromSaved({ ...base, marksReadThread: 7 }, now).marksReadThread, null);
+  assert.equal(outgoingFromSaved({ ...base, marksReadThread: "" }, now).marksReadThread, null);
   assert.equal(savedWire({ text: 3 }), null);
 });
 
@@ -780,6 +787,7 @@ test("`#1052 post-to-main`: dispatch does not place a ticked top-level reply, an
   };
   const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
   const calls = [];
+  const marked = [];
   let placed = 0;
   const dispatch = createOutboxDispatch({
     store, observations: new Map(), now: () => 100000,
@@ -787,7 +795,7 @@ test("`#1052 post-to-main`: dispatch does not place a ticked top-level reply, an
     cancellation: { create: () => null }, random: () => 0.5,
     api: async (_path, options) => {
       calls.push(options.body);
-      return { parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] };
+      return { parts: [{ id: `p${calls.length}`, content: options.body.text, channel_id: "c", author_id: "me" }] };
     },
     token: () => "tok", identity: () => "me", online: () => true, serverBoot: () => "boot-test",
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
@@ -798,18 +806,32 @@ test("`#1052 post-to-main`: dispatch does not place a ticked top-level reply, an
     refusalWords: () => "", redact: (text) => text, threadOf: () => null,
     noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
     followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
-    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    scrollToNewest: () => {},
+    markSentRead: (entry) => marked.push({ marksRead: entry.marksRead, marksReadThread: entry.marksReadThread, threadId: entry.threadId }),
+    reportColumnReply: () => {},
     columnReplies: new Map(), quietly: (run) => run(),
   });
+  // `#3470 vibe-talk-system-messages`: a reply the stream left unplaced learns its target's
+  // thread from placement, the first moment anything could name it, and its mark carries it.
   await dispatch.queue({
-    channel: "c", threadId: null, replyTo: "m1", text: "promoted", marksRead: "m1",
+    channel: "c", threadId: null, replyTo: "m0", text: "placed", marksRead: "m0", marksReadThread: null,
+    placement: "unknown",
+  });
+  assert.equal(placed, 1, "the premise is an unplaced reply placed");
+  assert.deepStrictEqual(marked, [{ marksRead: "m0", marksReadThread: "thread", threadId: "thread" }],
+    "placement didn't teach the entry which thread its mark stands in");
+  await dispatch.queue({
+    channel: "c", threadId: null, replyTo: "m1", text: "promoted", marksRead: "m1", marksReadThread: "weekly",
     placement: "unknown", postToMain: true,
   });
-  const [entry] = [...store.values()];
-  assert.equal(placed, 0, "a post-to-main send was placed into a thread first");
-  assert.deepStrictEqual(calls, [{ text: "promoted", reply_to: "m1", post_to_main: true, idempotency_key: entry.id }]);
+  const entry = [...store.values()].find((one) => one.text === "promoted");
+  assert.equal(placed, 1, "a post-to-main send was placed into a thread first");
+  assert.deepStrictEqual(calls.at(-1), { text: "promoted", reply_to: "m1", post_to_main: true, idempotency_key: entry.id });
   assert.equal(entry.postToMain, true);
   assert.equal(entry.wire.postToMain, true);
+  // Its destination is known, so dispatch never places it — the thread captured at queue
+  // time is the only one its mark will ever have.
+  assert.deepStrictEqual(marked.at(-1), { marksRead: "m1", marksReadThread: "weekly", threadId: null });
 });
 
 test("`#1135 raw-message-page`: a raw ask rides the wire once, is pinned there, and reads back from the device", async () => {

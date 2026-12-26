@@ -69,8 +69,8 @@ export interface SentRead {
   rootThisStarts(channel: string, thread: string | null): string | null;
   channelIsOneThread(channel: string): boolean;
   serviceMarkNotAsked(outcome: unknown): string | null;
-  markReadInService(channel: string, id: string): Promise<ServiceMark>;
-  markSentRead(entry: { channel: string; marksRead: unknown }): Promise<void>;
+  markReadInService(channel: string, id: string, threadId: string | null): Promise<ServiceMark>;
+  markSentRead(entry: { channel: string; marksRead: unknown; marksReadThread?: string | null }): Promise<void>;
 }
 
 /** Make the sent-read chain from the page's columns, store and Done sets. */
@@ -325,22 +325,29 @@ export function createSentRead(deps: SentReadDependencies): SentRead {
    * while (Google Chat allows a bridge about two reads of its marker a minute) must not put a banner
    * over every mark.
    *
+   * `threadId` is the thread the caller captured when the reader acted (`#3470
+   * vibe-talk-system-messages`), never one looked up here. By the time this runs the row may
+   * have folded away, the other column may be active, or the channel may be off screen, and a
+   * lookup then names the wrong thread or none. The server takes it as a guard alone, so a
+   * message in its own system thread isn't marked past where its copy can't place it yet.
+   *
    * @param {string} channel
    * @param {string} id
+   * @param {string | null} threadId
    * @returns {Promise<{service: string, asked: boolean, marked: boolean, already: boolean, why: string}>}
    *   `asked`, whether this page asked the server at all; `marked`, whether the service's marker is
    *   through the message now; `already`, whether it was before this asked, by the server's answer that
    *   it had marked this message or a later one and asked the service nothing; `why`, the reason it is
    *   not marked, where there is one to say.
    */
-  async function markReadInService(channel: string, id: string): Promise<ServiceMark> {
+  async function markReadInService(channel: string, id: string, threadId: string | null): Promise<ServiceMark> {
     const service = deps.chatServiceOf(channel);
     const none = { service, asked: false, marked: false, already: false, why: "" };
     if (!channelMarksUpstream(channel)) return none;
     if (channelIsOneThread(channel)) return { ...none, why: serviceMarkNotAsked("thread_channel") || "" };
     try {
       const answer = await deps.api(`/api/v1/channels/${encodeURIComponent(channel)}/upstream-read`, {
-        method: "POST", body: { message_id: String(id), after_reply: true },
+        method: "POST", body: { message_id: String(id), ...(threadId ? { thread_id: threadId } : {}), after_reply: true },
       });
       const outcome = answer && answer.outcome;
       const why = serviceMarkNotAsked(outcome);
@@ -358,12 +365,17 @@ export function createSentRead(deps: SentReadDependencies): SentRead {
    * section note. `#300 reply-marks-read`. `#311 sent-read-waits-for-done`: nor while a Done the message
    * is drawn with already is still on its way, nor once that one has failed (`markAnsweredDone`).
    *
-   * @param {{channel: string, marksRead: string}} entry
+   * The thread comes off the entry too (`marksReadThread`, `#3470 vibe-talk-system-messages`),
+   * decided beside `marksRead` when the send was queued. A send can confirm long after it was
+   * written, for a channel that isn't on screen at all, so nothing here could still say where
+   * the answered message stands.
+   *
+   * @param {{channel: string, marksRead: string, marksReadThread?: string | null}} entry
    */
-  async function markSentRead(entry: { channel: string; marksRead: unknown }): Promise<void> {
+  async function markSentRead(entry: { channel: string; marksRead: unknown; marksReadThread?: string | null }): Promise<void> {
     const id = String(entry.marksRead);
     if (!(await markAnsweredDone(entry.channel, id))) return;
-    const mark = await markReadInService(entry.channel, id);
+    const mark = await markReadInService(entry.channel, id, entry.marksReadThread || null);
     // Nothing asked: the Done's own words already say it was not marked in the chat service.
     if (!mark.asked) return;
     // Said over the Done's own words, which say it was not marked in the chat service. Only for the

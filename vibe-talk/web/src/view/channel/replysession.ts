@@ -1012,6 +1012,17 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     const toMain = !deps.el("reply-to-main-row").hidden && deps.el("reply-to-main").checked;
     // `#2859`: the picks ride with the send; the outbox makes each one a real mention.
     const mentions = deps.mentionPicksFor(String(target.id));
+    // `#3470 vibe-talk-system-messages`: where the answered message stands, captured now
+    // beside `marksRead`. The destination won't do, since post-to-main nulls it while the
+    // target still stands in its thread, and by the time the send confirms this channel may
+    // be off screen. A branch or an `into` thread is the one the target roots, which is
+    // where it stands either way, so both serve where nothing better names it. The held
+    // record covers a root only its summary names, but it's the current channel's canon,
+    // so a reply whose channel has moved on takes the target's own record alone. An
+    // unplaced target names nothing yet; dispatch fills it in when it places the reply.
+    const held = String(channel) === String(deps.selectedChannelId()) ? deps.heldThreadRecord(target) : null;
+    const marksReadThread = route.thread || (held?.id ? String(held.id) : null) || deps.threadOf(target) ||
+      route.branch || route.into || null;
     const completion = deps.queueOutgoingMessage({
       channel, threadId: toMain ? null : branch || route.into || route.thread, replyTo: String(target.id), text,
       ...(mentions.length > 0 ? { mentions } : {}),
@@ -1025,6 +1036,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       // `#300 reply-marks-read`. A targeted reply marks the message it answers, wherever it goes, unless
       // its quote covers too little of it (`#728 vt-quote-read-threshold`).
       marksRead: deps.replyMarksRead(target, text),
+      marksReadThread,
       // Not where to post yet: the send reads the channel first. See `placeReplyTarget`.
       ...(route.unknown ? { placement: "unknown" } : {}),
     }, replyState.docked ? replyState.column : null);

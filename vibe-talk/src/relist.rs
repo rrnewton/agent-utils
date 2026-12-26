@@ -134,15 +134,33 @@ async fn relist_scope(
     // the weekly thread whose text moved would otherwise vanish as an
     // update, exactly as it did as a create, and an owner's reply in the
     // listing surfaces its thread at publish time. The stamp is the hub's
-    // own, which adds no transcript class a message didn't arrive with.
-    // A store that can't answer doesn't lose the relist: the hub still
-    // takes it, and egress fails closed on its own.
-    match crate::ops::classification_for_page(state, channel, &page, true).await {
-        Ok(classification) => classification.stamp_page_for_hub(&mut page),
-        Err(error) => {
-            tracing::warn!(%error, %channel, "a relist could not be classed; it is published unclassed");
+    // own, which adds no transcript class a message didn't arrive with,
+    // and the request decides how the page classes, so a thread-scoped
+    // relist reaches its held root where bridge replies name none and a
+    // channel listing reaches the roots only the hub holds.
+    // A store that can't answer doesn't lose the relist, though the hub
+    // was never what saved it: the funnel holds an update it would drop,
+    // where before the update came back only while the thread stayed
+    // recently active and the pass cleared its mark as though it had
+    // succeeded whole.
+    let unclassed = match crate::ops::classification_for_request_page(
+        state,
+        channel,
+        &request,
+        &page,
+        crate::ops::Writes::Store,
+    )
+    .await
+    {
+        Ok(classification) => {
+            classification.stamp_page_for_hub(&mut page);
+            false
         }
-    }
+        Err(error) => {
+            tracing::warn!(%error, %channel, "a relist could not be classed; the funnel holds what it would drop");
+            true
+        }
+    };
     // A page the provider served from a copy it could not bring up to date, or with a notice,
     // proves nothing past its own newest message.
     let proven_until_ms = if page.as_of.is_some() || page.notice.is_some() {
@@ -150,11 +168,12 @@ async fn relist_scope(
     } else {
         began_ms.saturating_sub(i64::try_from(settle.as_millis()).unwrap_or(i64::MAX))
     };
-    Ok(state.live.publish_relisted(
+    Ok(state.live.publish_relisted_inner(
         channel,
         &page.messages,
         request.thread_id.as_deref(),
         proven_until_ms,
+        unclassed,
     ))
 }
 
@@ -352,6 +371,84 @@ mod tests {
                 .as_ref()
                 .is_some_and(|thread| thread.system.is_some()),
             "the relist published its update unclassed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relist_classes_from_a_root_only_the_hub_holds() {
+        // `#3470`: the listing above carries its own root, which is why it
+        // passed while this one didn't. Here the root was pushed a moment
+        // ago, the provider's thread page reaches only the edited answer,
+        // and neither the store nor the copy knows the thread.
+        let (state, fake) = testing::state();
+        let channel = ChannelId(READ_CHANNEL.to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        let root_id = crate::model::MessageId("100".to_owned());
+        let mut root = crate::cache::fixtures::message("100", "ada", &title, 1_790_812_800_000);
+        root.channel_id = channel.clone();
+        root.thread = Some(crate::threads::MessageThread {
+            class: None,
+            system: None,
+            hue: None,
+            display_name: None,
+            summary: None,
+            id: "weekly".to_owned(),
+            root_message_id: Some(root_id.clone()),
+            is_root: true,
+            broadcast: false,
+            reply_count: Some(1),
+            reply_count_exact: true,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        });
+        state.live.publish(&channel, root);
+        let answer = fake.seed_thread_at(
+            &channel,
+            "agent",
+            "the answer",
+            "weekly",
+            false,
+            Some(&root_id),
+            None,
+        );
+        state
+            .live
+            .publish_reply(&channel, fake.message(&answer).expect("held"));
+        fake.edit(&answer, "the edited answer");
+
+        let (updates, deletes) = relist_scope(
+            &state,
+            &channel,
+            TimelineRequest {
+                view: TimelineView::Thread,
+                thread_id: Some("weekly".to_owned()),
+                limit: RELIST_LIMIT,
+                ..TimelineRequest::default()
+            },
+            Duration::ZERO,
+        )
+        .await
+        .expect("the thread relists");
+        assert_eq!((updates, deletes), (1, 0));
+        let tail = state.live.subscribe(&channel, None).replay;
+        let last = tail.last().expect("an update");
+        assert_eq!(last.message.content, "the edited answer");
+        assert!(
+            last.message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_some()),
+            "the relist never asked the hub for the root"
         );
     }
 }

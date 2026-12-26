@@ -22,7 +22,7 @@ export interface ChannelSendDependencies {
   threadContainer(): boolean;
   side(): boolean;
   rootThisStarts(channel: string, threadId: string | null): string | null;
-  queueOutgoingMessage(request: { channel: string; threadId: string | null; replyTo: null; text: string; marksRead: string | null; raw?: boolean; threadTitle?: string; mentions?: readonly MentionPick[] }): Promise<unknown>;
+  queueOutgoingMessage(request: { channel: string; threadId: string | null; replyTo: null; text: string; marksRead: string | null; marksReadThread: string | null; raw?: boolean; threadTitle?: string; mentions?: readonly MentionPick[] }): Promise<unknown>;
   /** The people picked to mention in draft `key` (`#2859`), and letting them go with the draft. */
   mentionPicksFor(key: string): MentionPick[];
   mentionPicksDelete(key: string): void;
@@ -139,9 +139,13 @@ async function sendChannelMessage() {
   // on the root would; a later one marks nothing, and the main channel's box never does.
   // `#2859`: the picks ride with the send; the outbox makes each one a real mention.
   const mentions = deps.mentionPicksFor(key);
+  // Taken once, with the send: the destination, the root it marks and that root's thread
+  // (`#3470 vibe-talk-system-messages`) all have to be the selection the reader sent from.
+  const threadId = selection().threadId;
   const completion = queueOutgoingMessage({
-    channel, threadId: selection().threadId, replyTo: null, text,
-    marksRead: rootThisStarts(channel, selection().threadId),
+    channel, threadId, replyTo: null, text,
+    marksRead: rootThisStarts(channel, threadId),
+    marksReadThread: threadId,
     ...(raw ? { raw: true } : {}),
     ...(opening ? { threadTitle } : {}),
     ...(mentions.length > 0 ? { mentions } : {}),

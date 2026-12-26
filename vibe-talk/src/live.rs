@@ -155,6 +155,20 @@ const INGEST_EVENT_PREFIX: &str = "push:";
 /// one poll interval, and a channel creates far fewer than this many messages in one.
 pub const CREATED_MEMORY: usize = 512;
 
+/// How many publishes the hub holds while the state store can't answer the
+/// classification that would tell a vetoed trace reply from a real
+/// transcript (`#3470`). The same bound `own_read::Sightings` keeps, and
+/// for the same reason: a brief outage is the case being covered, while
+/// one long enough to fill this has stopped being a queue's problem. The
+/// channel of anything the bound lets go is marked unreconciled, so a page
+/// hears that its copy may be missing messages rather than reading a
+/// short channel as a whole one.
+const HELD_PUBLISH_MEMORY: usize = 4_096;
+
+/// Why a channel the held-publish bound dropped something from isn't
+/// presented as complete.
+const HELD_PUBLISH_DROPPED: &str = "Some messages could not be kept while the state store was unavailable, and they have not been read again yet.";
+
 /// How old a pushed message may be, by its own id, and still be published as news before the
 /// poller has seeded the channel. `#452 slack-live-ingest`.
 ///
@@ -322,6 +336,75 @@ pub enum Published {
     /// A pushed message at or behind the poller's cursor, or too old to be news: history a page
     /// reads, never announced.
     History,
+    /// The producer couldn't class it and the funnel would have dropped it,
+    /// so the hub kept it for the drain instead (`#3470`). The server has
+    /// taken responsibility for the record, which is why a caller may move
+    /// its cursor past one of these as safely as past a new message.
+    Held,
+}
+
+/// How one publish stands with the classification its producer owed it
+/// (`#3470`).
+///
+/// Only the middle answer may queue anything. A classed publish that the
+/// funnel drops is a transcript, and it should go on being dropped, while
+/// a drained one has just been classed by the drain itself and queueing it
+/// again would never let the queue empty. The drained answer carries one
+/// extra duty besides: a deletion that arrived while the publish waited
+/// must not be undone by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Classing {
+    /// The producer classed it, or never owed it a classification.
+    Done,
+    /// The producer tried and the store wouldn't answer.
+    Failed,
+    /// The drain has classed it now, after the store answered again.
+    Drained,
+}
+
+impl Classing {
+    fn of(unclassed: bool) -> Self {
+        if unclassed {
+            Self::Failed
+        } else {
+            Self::Done
+        }
+    }
+}
+
+/// One publish the funnel would have dropped while nobody could class it,
+/// kept whole for `ops::drain_held_publishes` (`#3470`).
+///
+/// Whole is the point. The drain puts it back through the funnel exactly
+/// as its producer offered it, so the read that found it still dates the
+/// cache offer, a correction is still checked against the copy readers
+/// were shown, an adapter's retry still deduplicates, and a create that
+/// would have been offered for clearing unread still is, once it goes out.
+pub(crate) struct HeldPublish {
+    pub(crate) channel: ChannelId,
+    pub(crate) live: LiveMessage,
+    deduplicate: bool,
+    read: Option<crate::cache::ReadStart>,
+    offer_to_cache: bool,
+    replaces: Option<Message>,
+    check: CreatedCheck,
+    clear_upstream: bool,
+}
+
+/// Let the oldest held publishes go until the queue is inside
+/// [`HELD_PUBLISH_MEMORY`], answering the channels that lost one.
+/// Oldest first, as a sighting queue bounds itself: the newest publish is
+/// the one a producer has just been told the server took responsibility
+/// for, and a channel read again after the outage reaches the oldest
+/// stretch first anyway.
+fn bound_held_publishes(queue: &mut VecDeque<HeldPublish>) -> BTreeSet<ChannelId> {
+    let mut dropped = BTreeSet::new();
+    while queue.len() > HELD_PUBLISH_MEMORY {
+        if let Some(held) = queue.pop_front() {
+            dropped.insert(held.channel);
+        }
+    }
+    dropped
 }
 
 /// How a create is checked against the messages already created. `#452 slack-live-ingest`.
@@ -495,6 +578,13 @@ pub struct LiveHub {
     /// Every message published for the first time, for its first read state to be decided. `#549
     /// own-read-stored`. Fed under the feed lock, never waited on: see [`crate::own_read`].
     own_sightings: std::sync::Arc<crate::own_read::Sightings>,
+    /// The publishes the funnel held because their producers couldn't class
+    /// them, oldest first, and the wake the drain sleeps on (`#3470`). Taken
+    /// on its own, never under the feed lock: holding one happens before
+    /// that lock is taken, and the drain empties the queue before it
+    /// publishes anything back through it.
+    held_publishes: Mutex<VecDeque<HeldPublish>>,
+    held_wake: tokio::sync::Notify,
     /// Each channel's newest window, kept current by every publish. `#210 voice-catchup-speed`.
     /// Here for the reason `upstream_clear` is: both producers reach the hub, and only the hub,
     /// so this is the one place a change cannot bypass. See [`crate::recent`].
@@ -622,6 +712,8 @@ impl LiveHub {
             upstream_clear: std::sync::Arc::new(crate::upstream_clear::Candidates::new()),
             history: std::sync::Arc::default(),
             own_sightings: std::sync::Arc::default(),
+            held_publishes: Mutex::new(VecDeque::new()),
+            held_wake: tokio::sync::Notify::new(),
             recent,
             cache: std::sync::OnceLock::new(),
             store: std::sync::OnceLock::new(),
@@ -823,6 +915,86 @@ impl LiveHub {
     #[must_use]
     pub fn own_sightings(&self) -> &std::sync::Arc<crate::own_read::Sightings> {
         &self.own_sightings
+    }
+
+    /// Keep `held` for the drain and wake it (`#3470`). One brief lock, as
+    /// a sighting takes, because a producer that has just been refused by
+    /// the store shouldn't wait on anything else here.
+    fn hold_publish(&self, held: HeldPublish) {
+        let dropped = {
+            let mut queue = lock(&self.held_publishes);
+            queue.push_back(held);
+            bound_held_publishes(&mut queue)
+        };
+        self.note_held_dropped(dropped);
+        self.held_wake.notify_one();
+    }
+
+    /// Which of `ids` the hub remembers as deleted (`#3470`). The drain
+    /// keeps those copies out of its evidence, as a replay keeps deletes
+    /// out of its own: an owner's reply deleted while it waited shouldn't
+    /// surface its thread on its way to being refused by the funnel.
+    pub(crate) fn deleted_among(
+        &self,
+        channel: &ChannelId,
+        ids: &[MessageId],
+    ) -> BTreeSet<MessageId> {
+        lock(&self.feeds)
+            .get(channel)
+            .map(|feed| {
+                ids.iter()
+                    .filter(|id| feed.created.get(*id) == Some(&None))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Everything the funnel has held, oldest first, for one drain pass.
+    pub(crate) fn take_held_publishes(&self) -> Vec<HeldPublish> {
+        lock(&self.held_publishes).drain(..).collect()
+    }
+
+    /// Put back publishes a drain pass couldn't class, ahead of anything
+    /// that arrived while it ran.
+    ///
+    /// This deliberately doesn't wake the drain. The pass that put them
+    /// back is the one that knows the store has just refused, so it sleeps
+    /// before it asks again; a wake here would have it ask at once, and
+    /// then again, for as long as the store stayed away.
+    pub(crate) fn restore_held_publishes(&self, items: Vec<HeldPublish>) {
+        if items.is_empty() {
+            return;
+        }
+        let dropped = {
+            let mut queue = lock(&self.held_publishes);
+            let mut restored: VecDeque<HeldPublish> = items.into_iter().collect();
+            restored.append(&mut queue);
+            let dropped = bound_held_publishes(&mut restored);
+            *queue = restored;
+            dropped
+        };
+        self.note_held_dropped(dropped);
+    }
+
+    /// The wake the held-publish drain sleeps on, notified by every hold.
+    pub(crate) fn held_publish_wake(&self) -> &tokio::sync::Notify {
+        &self.held_wake
+    }
+
+    /// Say that the bound let something go, in the log and on the channel
+    /// itself. A store outage long enough to fill the queue is one the page
+    /// should hear about, and the channel stays marked until a live read
+    /// begun after the mark ends well.
+    fn note_held_dropped(&self, dropped: BTreeSet<ChannelId>) {
+        for channel in dropped {
+            tracing::warn!(
+                %channel,
+                "the held-publish queue filled while the state store was unavailable; \
+                 the oldest held publish of this channel was let go"
+            );
+            self.note_unreconciled(&channel, self.reconciled_ms(&channel), HELD_PUBLISH_DROPPED);
+        }
     }
 
     /// Queue one content-free request to poll `channel` now.
@@ -1059,27 +1231,131 @@ impl LiveHub {
     /// keeps. `#708 vt-live-push`.
     #[must_use]
     pub fn known_copy(&self, channel: &ChannelId, id: &MessageId) -> Option<Message> {
-        // The replay tail's copy first: it carries the version it went out as (`observed_ms`),
-        // which a caller weighs against the message cache's.
-        let published = lock(&self.feeds).get(channel).and_then(|feed| {
-            match feed.created.get(id) {
-                // Deleted since.
-                Some(None) => None,
-                held => feed
-                    .tail
-                    .iter()
-                    .rev()
-                    .find(|live| live.message.id == *id && live.kind != LiveKind::Delete)
-                    .map(|live| live.message.clone())
-                    .or_else(|| held.cloned().flatten()),
+        self.known_copies(channel, std::slice::from_ref(id))
+            .remove(id)
+    }
+
+    /// [`LiveHub::known_copy`] for a list of ids, by id (`#3470`).
+    ///
+    /// A page may name dozens of roots the hub alone holds, and asking one
+    /// at a time cloned the channel's held window on every miss. The feed
+    /// answers under one lock here, and the window is read once, only for
+    /// what the feed couldn't say. The replay tail's copy still wins where
+    /// both have one: it carries the version it went out as
+    /// (`observed_ms`), which a caller weighs against the message cache's.
+    /// A message the hub remembers as deleted answers nothing, whatever
+    /// an older window may still be holding.
+    pub(crate) fn known_copies(
+        &self,
+        channel: &ChannelId,
+        ids: &[MessageId],
+    ) -> BTreeMap<MessageId, Message> {
+        let mut found = BTreeMap::new();
+        let mut deleted = BTreeSet::new();
+        if let Some(feed) = lock(&self.feeds).get(channel) {
+            for id in ids {
+                match feed.created.get(id) {
+                    Some(None) => {
+                        deleted.insert(id.clone());
+                    }
+                    held => {
+                        if let Some(message) = feed
+                            .tail
+                            .iter()
+                            .rev()
+                            .find(|live| live.message.id == *id && live.kind != LiveKind::Delete)
+                            .map(|live| live.message.clone())
+                            .or_else(|| held.cloned().flatten())
+                        {
+                            found.insert(id.clone(), message);
+                        }
+                    }
+                }
             }
-        });
-        published.or_else(|| {
-            self.recent
-                .snapshot(channel)
-                .held
-                .and_then(|held| held.messages.into_iter().find(|message| message.id == *id))
-        })
+        }
+        let missing: BTreeSet<&MessageId> = ids
+            .iter()
+            .filter(|id| !found.contains_key(*id) && !deleted.contains(*id))
+            .collect();
+        if !missing.is_empty() {
+            if let Some(held) = self.recent.snapshot(channel).held {
+                for message in held.messages {
+                    if missing.contains(&message.id) {
+                        found.insert(message.id.clone(), message);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The newest copy the hub holds of each message of `thread`, oldest
+    /// first, with the root its replies name beside them (`#3470`).
+    ///
+    /// What a decision about a thread the copy can't answer for asks: an
+    /// older walk naming only a thread id, a labels event whose message
+    /// stands in one. The root rides along even where it arrived without
+    /// a thread record, since that's exactly the copy whose title classes
+    /// the thread, and a root whose own membership names another thread
+    /// proves nothing here, as it doesn't in `ops::observe_held_roots`.
+    /// Messages the hub remembers as deleted stay out, so a deleted
+    /// owner's reply can't surface a thread from this window.
+    pub(crate) fn known_thread(&self, channel: &ChannelId, thread: &str) -> Vec<Message> {
+        let in_thread = |message: &Message| match &message.thread {
+            Some(held) => held.id == thread,
+            None => message.id.as_str() == thread,
+        };
+        let mut copies: BTreeMap<MessageId, Message> = BTreeMap::new();
+        let mut deleted = BTreeSet::new();
+        if let Some(feed) = lock(&self.feeds).get(channel) {
+            deleted = feed
+                .created
+                .iter()
+                .filter(|(_, held)| held.is_none())
+                .map(|(id, _)| id.clone())
+                .collect();
+            // Created memory first, then the tail over it in publish
+            // order, so the copy that went out last is the one standing.
+            for message in feed.created.values().filter_map(Option::as_ref) {
+                if in_thread(message) {
+                    copies.insert(message.id.clone(), message.clone());
+                }
+            }
+            for live in &feed.tail {
+                if live.kind != LiveKind::Delete
+                    && !deleted.contains(&live.message.id)
+                    && in_thread(&live.message)
+                {
+                    copies.insert(live.message.id.clone(), live.message.clone());
+                }
+            }
+        }
+        if let Some(held) = self.recent.snapshot(channel).held {
+            for message in held.messages {
+                if in_thread(&message) && !deleted.contains(&message.id) {
+                    copies.entry(message.id.clone()).or_insert(message);
+                }
+            }
+        }
+        let mut roots: Vec<MessageId> = copies
+            .values()
+            .filter_map(|message| message.thread.as_ref()?.root_message_id.clone())
+            .filter(|root| !copies.contains_key(root) && !deleted.contains(root))
+            .collect();
+        roots.sort();
+        roots.dedup();
+        for (id, root) in self.known_copies(channel, &roots) {
+            if root
+                .thread
+                .as_ref()
+                .is_none_or(|held| held.id == thread && held.is_root)
+            {
+                copies.insert(id, root);
+            }
+        }
+        let mut messages: Vec<Message> = copies.into_values().collect();
+        sort_oldest_first(&mut messages);
+        messages
     }
 
     /// Publish one already-known message whose reactions changed, as a live update carrying its
@@ -1088,17 +1364,20 @@ impl LiveHub {
     /// Through the feed exactly as an ingested update goes — held window, message cache, replay
     /// tail and all — except that nothing is offered for clearing unread: the message is not new.
     pub fn publish_update(&self, channel: &ChannelId, message: Message) {
-        self.publish_update_read(channel, message, None);
+        self.publish_update_read(channel, message, None, false);
     }
 
-    /// [`LiveHub::publish_update`] for a copy a read that began at `read` found, as
-    /// [`LiveHub::publish_read`] publishes a new message.
-    fn publish_update_read(
+    /// [`LiveHub::publish_update`] for a copy a read that began at `read`
+    /// found, as [`LiveHub::publish_read`] publishes a new message.
+    /// `unclassed` says the store wouldn't answer the classification, so
+    /// the funnel holds an update it would otherwise drop (`#3470`).
+    pub(crate) fn publish_update_read(
         &self,
         channel: &ChannelId,
         message: Message,
         read: Option<crate::cache::ReadStart>,
-    ) {
+        unclassed: bool,
+    ) -> Published {
         let at = self
             .updates
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1114,7 +1393,7 @@ impl LiveHub {
             self_posted: false,
             client_key: None,
         };
-        self.publish_to_feed(channel, live, false, read);
+        self.publish_to_feed(channel, live, false, read, Classing::of(unclassed))
     }
 
     /// Publish one message to `channel`, and remember it for replay.
@@ -1122,7 +1401,7 @@ impl LiveHub {
     /// A publish with no subscribers is NOT a failure: the tail is what a page attaching a moment
     /// later reads, so the message is kept either way.
     pub fn publish(&self, channel: &ChannelId, message: Message) {
-        self.publish_read(channel, message, None);
+        self.publish_read(channel, message, None, false);
     }
 
     /// [`LiveHub::publish`] a message a read found, the read having begun at `read` (its time by
@@ -1138,6 +1417,7 @@ impl LiveHub {
         channel: &ChannelId,
         message: Message,
         read: Option<crate::cache::ReadStart>,
+        unclassed: bool,
     ) -> Published {
         let (self_posted, client_key) = self.self_posted_of(&message.id);
         let live = LiveMessage {
@@ -1148,7 +1428,14 @@ impl LiveHub {
             self_posted,
             client_key,
         };
-        self.publish_inner(channel, live, false, read, CreatedCheck::Read)
+        self.publish_inner(
+            channel,
+            live,
+            false,
+            read,
+            CreatedCheck::Read,
+            Classing::of(unclassed),
+        )
     }
 
     /// Publish one thread reply a provider read apart from the channel's own timeline, and
@@ -1161,7 +1448,7 @@ impl LiveHub {
     /// its instant, and a clear through it could mark read a message vibe-talk never received. The
     /// next message of the channel's own is offered as ever.
     pub fn publish_reply(&self, channel: &ChannelId, message: Message) {
-        self.publish_reply_read(channel, message, None);
+        self.publish_reply_read(channel, message, None, false);
     }
 
     /// [`LiveHub::publish_reply`] a reply a read found, the read having begun at `read`, as
@@ -1172,6 +1459,7 @@ impl LiveHub {
         channel: &ChannelId,
         message: Message,
         read: Option<crate::cache::ReadStart>,
+        unclassed: bool,
     ) -> Published {
         let (self_posted, client_key) = self.self_posted_of(&message.id);
         let live = LiveMessage {
@@ -1182,7 +1470,15 @@ impl LiveHub {
             self_posted,
             client_key,
         };
-        self.publish_checked(channel, live, false, read, CreatedCheck::Read)
+        self.publish_checked(
+            channel,
+            live,
+            false,
+            read,
+            CreatedCheck::Read,
+            Classing::of(unclassed),
+            false,
+        )
     }
 
     /// Publish one new message a provider's own event stream pushed with its text, without
@@ -1208,12 +1504,28 @@ impl LiveHub {
         reply: bool,
         now_ms: i64,
     ) -> Published {
+        self.publish_pushed_inner(channel, message, reply, now_ms, false)
+    }
+
+    /// [`LiveHub::publish_pushed`] where `unclassed` says the store
+    /// wouldn't answer the classification, so the funnel holds a create
+    /// it would otherwise drop and the stream's cursor may move past it
+    /// (`#3470`).
+    pub(crate) fn publish_pushed_inner(
+        &self,
+        channel: &ChannelId,
+        message: Message,
+        reply: bool,
+        now_ms: i64,
+        unclassed: bool,
+    ) -> Published {
         self.publish_stream_create(
             channel,
             message,
             reply,
             now_ms,
             crate::cache::ServerFill::Stream,
+            Classing::of(unclassed),
         )
     }
 
@@ -1223,6 +1535,7 @@ impl LiveHub {
         message: Message,
         reply: bool,
         now_ms: i64,
+        unclassed: bool,
     ) -> Published {
         self.publish_stream_create(
             channel,
@@ -1230,6 +1543,7 @@ impl LiveHub {
             reply,
             now_ms,
             crate::cache::ServerFill::Gateway,
+            Classing::of(unclassed),
         )
     }
 
@@ -1240,6 +1554,7 @@ impl LiveHub {
         reply: bool,
         now_ms: i64,
         source: crate::cache::ServerFill,
+        classing: Classing,
     ) -> Published {
         if self.is_history(channel, &message.id, reply, now_ms) {
             return Published::History;
@@ -1259,9 +1574,24 @@ impl LiveHub {
             client_key,
         };
         if reply {
-            self.publish_checked(channel, live, true, None, CreatedCheck::Pushed(source))
+            self.publish_checked(
+                channel,
+                live,
+                true,
+                None,
+                CreatedCheck::Pushed(source),
+                classing,
+                false,
+            )
         } else {
-            self.publish_inner(channel, live, true, None, CreatedCheck::Pushed(source))
+            self.publish_inner(
+                channel,
+                live,
+                true,
+                None,
+                CreatedCheck::Pushed(source),
+                classing,
+            )
         }
     }
 
@@ -1291,6 +1621,22 @@ impl LiveHub {
         listed: &[Message],
         thread: Option<&str>,
         proven_until_ms: i64,
+    ) -> (usize, usize) {
+        self.publish_relisted_inner(channel, listed, thread, proven_until_ms, false)
+    }
+
+    /// [`LiveHub::publish_relisted`] where `unclassed` says the store
+    /// wouldn't answer the classification, so the funnel holds an update
+    /// it would otherwise drop (`#3470`). A held update counts as neither
+    /// an update nor a deletion, because it hasn't gone out yet; the
+    /// deletes beside it still do, as a deletion always may.
+    pub(crate) fn publish_relisted_inner(
+        &self,
+        channel: &ChannelId,
+        listed: &[Message],
+        thread: Option<&str>,
+        proven_until_ms: i64,
+        unclassed: bool,
     ) -> (usize, usize) {
         let in_scope = |message: &Message| match thread {
             None => message.thread.as_ref().is_none_or(|held| held.is_root),
@@ -1389,6 +1735,8 @@ impl LiveHub {
                 offer,
                 Some(&held),
                 CreatedCheck::Unchecked,
+                Classing::of(unclassed),
+                false,
             );
             if published == Published::New {
                 match kind {
@@ -1755,6 +2103,25 @@ impl LiveHub {
         channel: &ChannelId,
         message: Message,
     ) -> bool {
+        self.publish_ingested_inner(event_id, kind, historical, channel, message, false)
+    }
+
+    /// [`LiveHub::publish_ingested`] where `unclassed` says the store
+    /// wouldn't answer the classification (`#3470`). A held event answers
+    /// `true`, because the server has taken responsibility for it: calling
+    /// it a duplicate is what told an adapter never to send a definition
+    /// answer again, on a channel no poller will ever read. A retry that
+    /// arrives while it's held queues beside it and deduplicates at the
+    /// drain, since holding happens before the dedupe window.
+    pub(crate) fn publish_ingested_inner(
+        &self,
+        event_id: String,
+        kind: LiveKind,
+        historical: bool,
+        channel: &ChannelId,
+        message: Message,
+        unclassed: bool,
+    ) -> bool {
         let (self_posted, client_key) = if kind == LiveKind::Delete {
             (false, None)
         } else {
@@ -1768,7 +2135,17 @@ impl LiveHub {
             self_posted,
             client_key,
         };
-        self.publish_inner(channel, live, true, None, CreatedCheck::Unchecked) == Published::New
+        matches!(
+            self.publish_inner(
+                channel,
+                live,
+                true,
+                None,
+                CreatedCheck::Unchecked,
+                Classing::of(unclassed),
+            ),
+            Published::New | Published::Held
+        )
     }
 
     fn publish_inner(
@@ -1778,12 +2155,15 @@ impl LiveHub {
         deduplicate: bool,
         read: Option<crate::cache::ReadStart>,
         check: CreatedCheck,
+        classing: Classing,
     ) -> Published {
         // Both producers reach this, so it is where a created message is noted for clearing at
-        // its provider: one map update and a wake-up, after the feed lock is released.
+        // its provider: one map update and a wake-up, after the feed lock is released. A held
+        // create carries that duty with it, since only this function knows it had one.
         let created = (live.kind == LiveKind::Create)
             .then(|| (live.message.id.clone(), live.message.timestamp.clone()));
-        let published = self.publish_checked(channel, live, deduplicate, read, check);
+        let published =
+            self.publish_checked(channel, live, deduplicate, read, check, classing, true);
         if published == Published::New {
             if let Some((id, timestamp)) = created {
                 self.upstream_clear.offer_parts(channel, &id, &timestamp);
@@ -1814,6 +2194,22 @@ impl LiveHub {
         message: Message,
         served_as: &Message,
     ) {
+        self.publish_correction_inner(channel, kind, message, served_as, false);
+    }
+
+    /// [`LiveHub::publish_correction`] where `unclassed` says the store
+    /// wouldn't answer the classification, so the funnel holds a correction
+    /// it would otherwise drop (`#3470`). The copy readers were shown rides
+    /// along, which is what stops the drain putting an older text back over
+    /// a newer sighting that landed while the correction waited.
+    pub(crate) fn publish_correction_inner(
+        &self,
+        channel: &ChannelId,
+        kind: LiveKind,
+        message: Message,
+        served_as: &Message,
+        unclassed: bool,
+    ) -> Published {
         let (self_posted, client_key) = if kind == LiveKind::Delete {
             (false, None)
         } else {
@@ -1843,7 +2239,45 @@ impl LiveHub {
             false,
             Some(served_as),
             CreatedCheck::Unchecked,
+            Classing::of(unclassed),
+            false,
+        )
+    }
+
+    /// Put one held publish back through the funnel, now that the drain has
+    /// classed it (`#3470`).
+    ///
+    /// A real transcript drops here as it always has, and a definition
+    /// answer goes out under its original `ReadStart`, so an edit or a
+    /// deletion the cache learned of during the outage isn't undone by the
+    /// recovery. The funnel also refuses a message deleted while it waited,
+    /// under the feed lock, and a create that would have been offered for
+    /// clearing unread is offered now that it's really out.
+    pub(crate) fn publish_held(&self, held: HeldPublish) -> Published {
+        let created = (held.clear_upstream && held.live.kind == LiveKind::Create).then(|| {
+            (
+                held.live.message.id.clone(),
+                held.live.message.timestamp.clone(),
+            )
+        });
+        let channel = held.channel.clone();
+        let published = self.publish_to_feed_offering(
+            &held.channel,
+            held.live,
+            held.deduplicate,
+            held.read,
+            held.offer_to_cache,
+            held.replaces.as_ref(),
+            held.check,
+            Classing::Drained,
+            held.clear_upstream,
         );
+        if published == Published::New {
+            if let Some((id, timestamp)) = created {
+                self.upstream_clear.offer_parts(&channel, &id, &timestamp);
+            }
+        }
+        published
     }
 
     fn publish_to_feed(
@@ -1852,7 +2286,8 @@ impl LiveHub {
         live: LiveMessage,
         deduplicate: bool,
         read: Option<crate::cache::ReadStart>,
-    ) -> bool {
+        classing: Classing,
+    ) -> Published {
         self.publish_to_feed_offering(
             channel,
             live,
@@ -1861,9 +2296,12 @@ impl LiveHub {
             true,
             None,
             CreatedCheck::Unchecked,
-        ) == Published::New
+            classing,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_checked(
         &self,
         channel: &ChannelId,
@@ -1871,8 +2309,20 @@ impl LiveHub {
         deduplicate: bool,
         read: Option<crate::cache::ReadStart>,
         check: CreatedCheck,
+        classing: Classing,
+        clear_upstream: bool,
     ) -> Published {
-        self.publish_to_feed_offering(channel, live, deduplicate, read, true, None, check)
+        self.publish_to_feed_offering(
+            channel,
+            live,
+            deduplicate,
+            read,
+            true,
+            None,
+            check,
+            classing,
+            clear_upstream,
+        )
     }
 
     /// `replaces`, for a correction, is the copy readers were shown: when the held window has
@@ -1881,7 +2331,9 @@ impl LiveHub {
     ///
     /// `check` says how a create is held against the messages already created (`#452
     /// slack-live-ingest`), under the feed lock, so a push and a read of the same message racing
-    /// each other publish it once.
+    /// each other publish it once. `classing` says whether the producer could class it at
+    /// all, and `clear_upstream` whether a new create is offered for clearing unread, which
+    /// only the caller above this funnel knows.
     #[allow(clippy::too_many_arguments)]
     fn publish_to_feed_offering(
         &self,
@@ -1892,6 +2344,8 @@ impl LiveHub {
         offer_to_cache: bool,
         replaces: Option<&Message>,
         check: CreatedCheck,
+        classing: Classing,
+        clear_upstream: bool,
     ) -> Published {
         // `#1886 vibe-talk-transcripts-view` (part A): an agent transcript
         // message is never live news. Every producer funnels through here,
@@ -1915,6 +2369,33 @@ impl LiveHub {
                 .is_none_or(|thread| thread.system.is_none())
             && transcript_class(&live.message).is_some()
         {
+            // Nobody could class this one (`#3470`), so the funnel can't
+            // tell a real transcript from a definition answer whose system
+            // row only the store holds, and dropping it here is what lost
+            // the answer: this check stands ahead of dedupe, created
+            // memory, the held window, the cache offer and both tails,
+            // while the producer's cursor, its thread places and its
+            // reaction sets had already moved. The queue is at the funnel
+            // rather than in each caller for that reason, since most
+            // callers can't rewind what they moved and one of them, adapter
+            // ingest, is the only source its channel will ever have.
+            // Everything carrying a trace class waits, legitimate
+            // transcripts included, and safe traffic may overtake what
+            // waited. That's the honest cost of an outage path, where the
+            // alternative was loss.
+            if classing == Classing::Failed {
+                self.hold_publish(HeldPublish {
+                    channel: channel.clone(),
+                    live,
+                    deduplicate,
+                    read,
+                    offer_to_cache,
+                    replaces: replaces.cloned(),
+                    check,
+                    clear_upstream,
+                });
+                return Published::Held;
+            }
             return Published::Known;
         }
         // This copy's version on this server's clock: when the read that found it began, or now
@@ -1950,6 +2431,19 @@ impl LiveHub {
             }
         }
         let feed = feeds.entry(channel.clone()).or_insert_with(new_feed);
+        // Deleted while it waited for the store (`#3470`): the drain mustn't
+        // bring it back. The checked creates below already refused a late
+        // copy, but an adapter's create, a correction and a reaction update
+        // are all unchecked, and they would have gone out over the top of a
+        // deletion everybody had already been told about. Under the feed
+        // lock, so a deletion racing the drain can't slip between the check
+        // and the send.
+        if classing == Classing::Drained
+            && live.kind != LiveKind::Delete
+            && feed.created.get(&live.message.id) == Some(&None)
+        {
+            return Published::Known;
+        }
         if deduplicate {
             if !feed.dedupe.insert(live.event_id.clone()) {
                 return Published::Known;
@@ -2392,7 +2886,7 @@ pub fn events(
                 &state.app,
                 &state.channel.clone(),
                 state.replay.iter(),
-                state.caller != crate::auth::Scope::TestRead,
+                crate::ops::Writes::for_caller(state.caller),
             )
             .await
             {
@@ -2485,7 +2979,14 @@ pub fn events(
                     older = state.older_receiver.recv() => {
                         match older {
                             Ok(event) if event.channel_id == state.channel => {
-                                match older_egress(&state.app, &event, state.show_system).await {
+                                match older_egress(
+                                    &state.app,
+                                    &event,
+                                    state.show_system,
+                                    crate::ops::Writes::in_memory_for(state.caller),
+                                )
+                                .await
+                                {
                                     Egress::Emit => return Some((Ok(older_event(&event)), state)),
                                     Egress::Suppress => {}
                                     Egress::Reset => {
@@ -2525,7 +3026,7 @@ pub fn events(
                                     &state.app,
                                     event,
                                     state.show_system,
-                                    state.caller != crate::auth::Scope::TestRead,
+                                    crate::ops::Writes::for_caller(state.caller),
                                 )
                                 .await
                                 {
@@ -2546,7 +3047,14 @@ pub fn events(
                     labels = state.labels_receiver.recv() => {
                         match labels {
                             Ok(event) if event.channel_id == state.channel => {
-                                match labels_egress(&state.app, &event, state.show_system).await {
+                                match labels_egress(
+                                    &state.app,
+                                    &event,
+                                    state.show_system,
+                                    crate::ops::Writes::in_memory_for(state.caller),
+                                )
+                                .await
+                                {
                                     Egress::Emit => return Some((Ok(labels_event(&event)), state)),
                                     Egress::Suppress => {}
                                     Egress::Reset => {
@@ -2583,7 +3091,7 @@ pub fn events(
                         &state.channel.clone(),
                         &mut held,
                         state.show_system,
-                        state.caller != crate::auth::Scope::TestRead,
+                        crate::ops::Writes::for_caller(state.caller),
                         &mut state.suppressed,
                     )
                     .await
@@ -2741,7 +3249,7 @@ pub fn all_events(
                         .iter()
                         .filter(|arrival| arrival.channel == channel)
                         .map(|arrival| &arrival.live),
-                    state.caller != crate::auth::Scope::TestRead,
+                    crate::ops::Writes::for_caller(state.caller),
                 )
                 .await
                 {
@@ -2777,7 +3285,14 @@ pub fn all_events(
                     older = state.older_receiver.recv() => {
                         match older {
                             Ok(event) if state.app.channel(event.channel_id.as_str()).is_some() => {
-                                match older_egress(&state.app, &event, state.show_system).await {
+                                match older_egress(
+                                    &state.app,
+                                    &event,
+                                    state.show_system,
+                                    crate::ops::Writes::in_memory_for(state.caller),
+                                )
+                                .await
+                                {
                                     Egress::Emit => return Some((Ok(older_event(&event)), state)),
                                     Egress::Suppress => {}
                                     Egress::Reset => {
@@ -2808,7 +3323,14 @@ pub fn all_events(
                     labels = state.labels_receiver.recv() => {
                         match labels {
                             Ok(event) if state.app.channel(event.channel_id.as_str()).is_some() => {
-                                match labels_egress(&state.app, &event, state.show_system).await {
+                                match labels_egress(
+                                    &state.app,
+                                    &event,
+                                    state.show_system,
+                                    crate::ops::Writes::in_memory_for(state.caller),
+                                )
+                                .await
+                                {
                                     Egress::Emit => return Some((Ok(labels_event(&event)), state)),
                                     Egress::Suppress => {}
                                     Egress::Reset => {
@@ -2878,7 +3400,7 @@ pub fn all_events(
                 &channel.id.clone(),
                 &mut arrival.live,
                 state.show_system,
-                state.caller != crate::auth::Scope::TestRead,
+                crate::ops::Writes::for_caller(state.caller),
                 &mut state.suppressed,
             )
             .await
@@ -3102,15 +3624,18 @@ fn egress_classed(
 /// was attached are suppressed before the owner's reply later in the same
 /// tail surfaces their thread, and the cursor then stands on that reply,
 /// so no resume can reach back for them. Together, the held roots, the
-/// tail's own titles and its owner replies all teach one view, with a cold
-/// cache and without a store included, since the view stands in memory for
-/// the burst. Deletes teach it nothing: a deleted copy's text shouldn't
-/// class or surface anything, and its frame carries only ids.
+/// tail's own titles, the stamps this server put on its copies and its
+/// owner replies all teach one view, with a cold cache and without a store
+/// included, since the view stands in memory for the burst. The stamps are
+/// what a forum thread needs here, since its root's text isn't the title
+/// and the copy's offer may still be queued. Deletes teach it nothing: a
+/// deleted copy's text shouldn't class or surface anything, and its frame
+/// carries only ids.
 async fn replay_classification<'a>(
     app: &AppState,
     channel: &ChannelId,
     tail: impl Iterator<Item = &'a LiveMessage>,
-    record: bool,
+    writes: crate::ops::Writes,
 ) -> Result<Option<crate::classification::Classification>, crate::ops::OpError> {
     let mut evidence: Vec<Message> = tail
         .filter(|live| live.kind != LiveKind::Delete)
@@ -3119,7 +3644,7 @@ async fn replay_classification<'a>(
     if evidence.is_empty() {
         return Ok(None);
     }
-    match crate::ops::classify_messages_with_held_roots(app, channel, &mut evidence, None, record)
+    match crate::ops::classify_hub_messages_with_held_roots(app, channel, &mut evidence, writes)
         .await
     {
         Ok(classification) => Ok(Some(classification)),
@@ -3155,7 +3680,11 @@ async fn replay_classification<'a>(
 /// and from what the message proves itself — a carried transcript class, a
 /// root title of either kind, a system root known by its own id — and a
 /// class learned here is recorded, so later reads know the thread even if
-/// no timeline read has carried it yet. A strict-owner reply then surfaces
+/// no timeline read has carried it yet. The stamp on the frame, and on a
+/// root the hub supplied, teaches it too, in memory alone (`#3470`): only
+/// this server stamps system, so a stamped forum copy is its own decision
+/// coming back, where an ordinary read goes on following the copy's
+/// evidence and a rename therefore still works there. A strict-owner reply then surfaces
 /// its thread before anything is suppressed, because the all-channels
 /// stream answers a suppressed message with a bare cursor and a race with
 /// the own-read task would lose the owner's own reply from a call for
@@ -3175,17 +3704,17 @@ async fn stream_egress(
     channel: &ChannelId,
     live: &mut LiveMessage,
     show_system: bool,
-    record: bool,
+    writes: crate::ops::Writes,
     suppressed: &mut SuppressedSystem,
 ) -> Egress {
     if live.kind == LiveKind::Delete {
         return Egress::Emit;
     }
-    let classification = match crate::ops::classification_for_message(
+    let classification = match crate::ops::classification_for_hub_message(
         app,
         channel,
         &live.message,
-        record,
+        writes,
         !live.self_posted,
     )
     .await
@@ -3218,9 +3747,18 @@ async fn labels_egress(
     app: &AppState,
     event: &crate::contract::LiveLabelsEvent,
     show_system: bool,
+    writes: crate::ops::Writes,
 ) -> Egress {
-    let classification = match crate::ops::resolved_classification(app, &event.channel_id, false)
-        .await
+    // The store isn't written here, as it wasn't before, but a surfacing
+    // this event derives is noted unless the subscriber is the test
+    // credential (`#3470`). The stream knows its caller, so that defence
+    // doesn't have to rest on which routes admit it.
+    let mut classification = match crate::ops::resolved_classification(
+        app,
+        &event.channel_id,
+        writes,
+    )
+    .await
     {
         Ok(classification) => classification,
         Err(error) => {
@@ -3228,46 +3766,69 @@ async fn labels_egress(
             return Egress::Reset;
         }
     };
-    // System only (`#3470`): a menu label is a record the owner made, not
-    // a view of the channel, so a transcript's labels arrive whatever its
-    // class says and only hidden system traffic follows the flag.
-    let excluded = classification.excluded_system(show_system);
-    // A root the store or a title candidate names is placed by its own id,
-    // whatever the copy holds, and a surfaced root is ordinary.
-    if excluded.covers(None, event.message_id.as_str()) {
-        return Egress::Suppress;
-    }
-    if classification.is_surfaced_row(None, event.message_id.as_str()) {
-        return Egress::Emit;
-    }
     let placed = crate::ops::placed_threads(
         app,
         &event.channel_id,
         std::slice::from_ref(&event.message_id),
     )
     .await;
-    let Some(thread) = placed.get(event.message_id.as_str()) else {
+    // A cache row that names no thread counts as present in
+    // `placed_threads`, so a fresher hub copy that does name one is asked
+    // here rather than read as threadless. A root the store or a title
+    // candidate names is placed by its own id, whatever the copy holds.
+    let copy = app.live.known_copy(&event.channel_id, &event.message_id);
+    let thread = placed
+        .get(event.message_id.as_str())
+        .cloned()
+        .flatten()
+        .or_else(|| {
+            copy.as_ref()
+                .and_then(|message| message.thread.as_ref().map(|thread| thread.id.clone()))
+        })
+        .or_else(|| classification.thread_of_root(event.message_id.as_str()));
+    // What the hub holds of that thread, before anything is decided
+    // (`#3470`): a root only the hub knows classes the labels, and an
+    // owner's reply only the hub holds surfaces the thread they stand in.
+    // Deciding from the resolved view first would have suppressed both.
+    let taught = match (&thread, &copy) {
+        (Some(thread), _) => {
+            crate::ops::teach_hub_thread(
+                app,
+                &event.channel_id,
+                &mut classification,
+                thread,
+                writes,
+            )
+            .await
+        }
+        (None, Some(copy)) => classification
+            .observe_messages(&*app.store, std::slice::from_ref(copy), writes.store())
+            .await
+            .map_err(crate::ops::OpError::from),
+        (None, None) => Ok(()),
+    };
+    if let Err(error) = taught {
+        tracing::warn!(%error, channel = %event.channel_id, "a labels event could not be classed; ending the stream with a reset");
+        return Egress::Reset;
+    }
+    // System only (`#3470`): a menu label is a record the owner made, not
+    // a view of the channel, so a transcript's labels arrive whatever its
+    // class says and only hidden system traffic follows the flag.
+    let excluded = classification.excluded_system(show_system);
+    if excluded.covers(thread.as_deref(), event.message_id.as_str()) {
+        return Egress::Suppress;
+    }
+    if classification.is_surfaced_row(thread.as_deref(), event.message_id.as_str()) {
+        return Egress::Emit;
+    }
+    if !placed.contains_key(event.message_id.as_str()) && copy.is_none() {
         return if show_system {
             Egress::Emit
         } else {
             Egress::Suppress
         };
-    };
-    // A cache row that names no thread counts as present in
-    // `placed_threads`, so a fresher hub copy that does name one is asked
-    // here rather than read as threadless.
-    let thread = match thread {
-        Some(thread) => Some(thread.clone()),
-        None => app
-            .live
-            .known_copy(&event.channel_id, &event.message_id)
-            .and_then(|message| message.thread.map(|thread| thread.id)),
-    };
-    if excluded.covers(thread.as_deref(), event.message_id.as_str()) {
-        Egress::Suppress
-    } else {
-        Egress::Emit
     }
+    Egress::Emit
 }
 
 /// Whether the end of an older-history walk goes out to this subscriber
@@ -3276,8 +3837,11 @@ async fn labels_egress(
 /// It carries no text, so what an unfiltered frame leaked was a system
 /// thread's existence, its activity and its cursor rather than its rows.
 /// A walk that names a thread is decided by that thread's fresh
-/// classification, transcripts included; a walk of the channel's own
-/// views names none and goes out as it always has. A store that can't
+/// classification, transcripts included, with what the hub holds of the
+/// thread teaching it beside the store and the copy (`#3470`): a thread
+/// only the hub knows used to leak its existence and its cursor here. A
+/// walk of the channel's own views names none and goes out as it always
+/// has. A store that can't
 /// answer resets the stream, for [`stream_egress`]'s reason, and a thread
 /// nothing classes stays ordinary here, which is the unknown-root
 /// residual the message path carries too.
@@ -3285,13 +3849,20 @@ async fn older_egress(
     app: &AppState,
     event: &crate::contract::LiveOlderEvent,
     show_system: bool,
+    writes: crate::ops::Writes,
 ) -> Egress {
     let Some(thread) = &event.thread_id else {
         return Egress::Emit;
     };
-    let classification = match crate::ops::resolved_classification(app, &event.channel_id, false)
-        .await
-    {
+    let classed = async {
+        let mut classification =
+            crate::ops::resolved_classification(app, &event.channel_id, writes).await?;
+        crate::ops::teach_hub_thread(app, &event.channel_id, &mut classification, thread, writes)
+            .await?;
+        Ok::<_, crate::ops::OpError>(classification)
+    }
+    .await;
+    let classification = match classed {
         Ok(classification) => classification,
         Err(error) => {
             tracing::warn!(%error, channel = %event.channel_id, "an older event could not be classed; ending the stream with a reset");
@@ -3315,8 +3886,10 @@ async fn older_egress(
 /// one surfaced after the behind read stayed dropped until another read
 /// listed it. The event's own summaries teach the fresh view too, since a
 /// name a provider holds separately — a Discord forum thread's — may
-/// stand nowhere else this server can look, and the held replies then get
-/// their say over anything that classes as system. Stamping before the
+/// stand nowhere else this server can look. What the hub holds of each
+/// system thread the event names teaches it too, since an owner's reply
+/// published a moment ago may stand in no copy yet, and the held replies
+/// then get their say over anything that classes as system. Stamping before the
 /// retain is what clears a stale stamp and the reading facts beside it,
 /// whichever way the answer moved.
 ///
@@ -3327,21 +3900,37 @@ async fn threads_for_subscriber(
     app: &AppState,
     mut event: crate::contract::LiveThreadsEvent,
     show_system: bool,
-    record: bool,
+    writes: crate::ops::Writes,
 ) -> Option<crate::contract::LiveThreadsEvent> {
     let classed = async {
         let mut classification =
-            crate::ops::resolved_classification(app, &event.channel_id, record).await?;
+            crate::ops::resolved_classification(app, &event.channel_id, writes).await?;
         classification
-            .observe_summaries(&*app.store, &event.threads, record)
+            .observe_summaries(&*app.store, &event.threads, writes.store())
             .await?;
+        let system: Vec<String> = event
+            .threads
+            .iter()
+            .map(|summary| summary.id.clone())
+            .filter(|thread| classification.is_system(thread))
+            .collect();
+        for thread in &system {
+            crate::ops::teach_hub_thread(
+                app,
+                &event.channel_id,
+                &mut classification,
+                thread,
+                writes,
+            )
+            .await?;
+        }
         let threads: Vec<String> = classification.system_thread_ids().into_iter().collect();
         crate::ops::surface_held_owner_replies(
             app,
             &event.channel_id,
             &mut classification,
             &threads,
-            record,
+            writes,
         )
         .await?;
         Ok::<_, crate::ops::OpError>(classification)
@@ -3617,17 +4206,25 @@ pub struct Tick {
 /// class here doesn't change what the funnel drops, unless a system row
 /// vetoes that class. A carried system stamp is scrubbed first, since
 /// only this server decides system. A store that can't answer doesn't
-/// lose the batch, for `prepare_arrival`'s reason: the hub and the cache
-/// still take it, and egress fails closed on its own. Single arrivals
-/// still go through `prepare_arrival` itself, which also prepares the
-/// spoken forms and the colour a batch producer handles its own way.
+/// lose the batch, though not for the reason this comment used to give:
+/// the hub doesn't take a trace-classed reply at all, and a cache offer
+/// beside the walk only sometimes saves a copy, since the `changed`
+/// copies and the reaction refresh have no offer of their own and a later
+/// page's error returns before the walk's offer runs. This answers
+/// whether classing failed instead, and every publish of the batch
+/// carries that bool to the funnel, which holds what it would drop.
+/// Refusing to advance the cursor wouldn't have done it — Slack's thread
+/// places and reaction sets already moved inside `fetch_live`, so the
+/// replies wouldn't come back. Single arrivals still go through
+/// `prepare_arrival` itself, which also prepares the spoken forms and the
+/// colour a batch producer handles its own way.
 pub(crate) async fn class_messages_for_hub(
     state: &AppState,
     channel: &ChannelId,
     messages: &mut [Message],
-) {
+) -> bool {
     if messages.is_empty() {
-        return;
+        return false;
     }
     let mut arrived = Vec::with_capacity(messages.len());
     for message in messages.iter_mut() {
@@ -3637,14 +4234,18 @@ pub(crate) async fn class_messages_for_hub(
         }
     }
     let classification = match crate::ops::classify_messages_with_held_roots(
-        state, channel, messages, None, true,
+        state,
+        channel,
+        messages,
+        None,
+        crate::ops::Writes::Store,
     )
     .await
     {
         Ok(classification) => classification,
         Err(error) => {
-            tracing::warn!(%error, %channel, "a live batch could not be classed; it is published unclassed");
-            return;
+            tracing::warn!(%error, %channel, "a live batch could not be classed; the funnel holds what it would drop");
+            return true;
         }
     };
     for (message, arrived) in messages.iter_mut().zip(arrived) {
@@ -3655,6 +4256,7 @@ pub(crate) async fn class_messages_for_hub(
             thread.class = class;
         }
     }
+    false
 }
 
 /// Colour the threads `messages` belong to, in the hub's store, and stamp the colours on.
@@ -3841,7 +4443,9 @@ async fn poll_tick(
         // after it can tell a set that moved from one never seen.
         // `#3470`: it classes what it met, though. Colouring is a browser's
         // seeding offer to win, while a weekly root nobody records leaves
-        // the replies behind it unknown to the funnel and to layout.
+        // the replies behind it unknown to the funnel and to layout. A
+        // failure here holds nothing, since the seed publishes nothing and
+        // offered its read to the cache before it classed anything.
         if let Some(state) = state {
             class_messages_for_hub(state, channel, &mut messages).await;
         }
@@ -3886,7 +4490,9 @@ async fn poll_tick(
     let mut walked_replies: Vec<Message> = Vec::new();
     // `#378 live-reactions`. What the provider says changed, and what this tick published new,
     // so a changed copy of a message already published here is never announced twice.
-    let mut reported_changed: Vec<Message> = Vec::new();
+    // Each with whether its own page could be classed: pages of one tick
+    // can stand either side of the store coming back.
+    let mut reported_changed: Vec<(Message, bool)> = Vec::new();
     let mut published_ids: BTreeSet<MessageId> = BTreeSet::new();
     let mut ran_out = false;
     for page in 0..MAX_PAGES_PER_TICK {
@@ -3917,9 +4523,9 @@ async fn poll_tick(
                 // `#378 live-reactions`. So did the reaction changes an earlier page reported:
                 // the provider already advanced its own memory past them, so leaving them
                 // unpublished here would lose them until the set moved again.
-                for message in reported_changed.drain(..) {
+                for (message, unclassed) in reported_changed.drain(..) {
                     if !published_ids.contains(&message.id) {
-                        hub.publish_update_read(channel, message, read_start.clone());
+                        hub.publish_update_read(channel, message, read_start.clone(), unclassed);
                     }
                 }
                 return Err(error);
@@ -3933,21 +4539,23 @@ async fn poll_tick(
         // trace-classed reply whose root stands in this same page would
         // meet the funnel with no stamp whenever the store or the cache
         // couldn't join them first.
-        if let Some(state) = state {
+        let unclassed = if let Some(state) = state {
             let message_count = messages.len();
             let reply_count = replies.len();
             let mut batch = std::mem::take(&mut messages);
             batch.append(&mut replies);
             batch.extend(changed);
-            class_messages_for_hub(state, channel, &mut batch).await;
+            let unclassed = class_messages_for_hub(state, channel, &mut batch).await;
             let mut rest = batch.split_off(message_count);
             messages = batch;
             let changed = rest.split_off(reply_count);
             replies = rest;
-            reported_changed.extend(changed);
+            reported_changed.extend(changed.into_iter().map(|message| (message, unclassed)));
+            unclassed
         } else {
-            reported_changed.extend(changed);
-        }
+            reported_changed.extend(changed.into_iter().map(|message| (message, false)));
+            false
+        };
         // `#427 server-thread-hues`: colour their threads before anything is published, so what
         // goes out already carries its colour and the hub's tail keeps it.
         colour_threads(hub, channel, &mut messages).await;
@@ -3986,18 +4594,25 @@ async fn poll_tick(
             if reply && hub.take_reread_held(channel, &message.id) {
                 continue;
             }
-            published_ids.insert(message.id.clone());
+            let id = message.id.clone();
             let outcome = if reply {
-                hub.publish_reply_read(channel, message, read_start.clone())
+                hub.publish_reply_read(channel, message, read_start.clone(), unclassed)
             } else {
-                hub.publish_read(channel, message, read_start.clone())
+                hub.publish_read(channel, message, read_start.clone(), unclassed)
             };
+            // A held create hasn't been published here, so a changed copy
+            // of it in this same tick still has something to say: it queues
+            // behind the create and the drain sends them in that order.
+            if outcome != Published::Held {
+                published_ids.insert(id);
+            }
             // `#452 slack-live-ingest`. A message the provider's event stream already pushed is
-            // not news a second time; a copy of it that says more went out as an update.
+            // not news a second time; a copy of it that says more went out as an update. A held
+            // message counts as neither, which is true at the moment the tick says so.
             match outcome {
                 Published::New => published += 1,
                 Published::Updated => updated += 1,
-                Published::Known | Published::History => {}
+                Published::Known | Published::History | Published::Held => {}
             }
         }
         // `at == before` means the page held nothing this cursor can move past — an empty answer,
@@ -4034,12 +4649,17 @@ async fn poll_tick(
     // messages (a full newest page, pre-seed thread replies) the hub's smaller window never
     // learned. Gating it on the hub's memory would drop exactly those updates, permanently:
     // the provider already stands past them.
-    for message in reported_changed {
+    for (message, unclassed) in reported_changed {
         if published_ids.contains(&message.id) {
             continue;
         }
-        hub.publish_update_read(channel, message, read_start.clone());
-        changed += 1;
+        // Counted only where it went out: a held update hasn't yet, and a
+        // transcript the funnel dropped was never a change a reader saw.
+        if hub.publish_update_read(channel, message, read_start.clone(), unclassed)
+            == Published::New
+        {
+            changed += 1;
+        }
     }
     if !apart && hub.is_watched(channel) {
         match chat
@@ -4068,15 +4688,20 @@ async fn poll_tick(
                 // `#3470`: a reaction refresh is a producer like any other,
                 // so a trace-classed system reply whose set moved keeps its
                 // update instead of vanishing at the funnel.
-                if let Some(state) = state {
-                    class_messages_for_hub(state, channel, &mut refreshed).await;
-                }
+                let unclassed = match state {
+                    Some(state) => class_messages_for_hub(state, channel, &mut refreshed).await,
+                    None => false,
+                };
                 for message in refreshed {
                     // Dated now, not at the tick's start: this copy was read after the
                     // whole walk, and an older stamp would lose the cache's dating race
                     // to a read that began while the tick ran and still holds the old set.
-                    hub.publish_update_read(channel, message, None);
-                    changed += 1;
+                    // `reactions_changed` has already updated the hub's memory above, so
+                    // nothing would re-diff a set the funnel dropped here.
+                    if hub.publish_update_read(channel, message, None, unclassed) == Published::New
+                    {
+                        changed += 1;
+                    }
                 }
             }
             Err(error) => {
@@ -4714,6 +5339,7 @@ async fn wait_for_hints(
 mod tests {
     use super::*;
     use crate::discord::fake::FakeDiscord;
+    use crate::ops::Writes;
     use std::sync::Arc;
 
     fn hub_for(_channel: &ChannelId) -> LiveHub {
@@ -5008,6 +5634,37 @@ mod tests {
         }
     }
 
+    /// `message` carrying Slack's trace metadata, as a definition answer
+    /// and a real trace entry both arrive.
+    fn trace_classed(mut message: Message) -> Message {
+        message.thread.as_mut().expect("a thread").class = Some(crate::transcripts::ThreadClass {
+            agent: "liaison".to_owned(),
+            team: None,
+            day: "2026-12-21".to_owned(),
+            source: crate::transcripts::ClassSource::Metadata,
+        });
+        message
+    }
+
+    /// `message` with this server's own system stamp on it, as a producer
+    /// that could class it hands it to the hub.
+    fn system_stamped(mut message: Message) -> Message {
+        message.thread.as_mut().expect("a thread").system =
+            Some(crate::system_threads::SystemThread {
+                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                source: crate::system_threads::SOURCE_TITLE.to_owned(),
+            });
+        message
+    }
+
+    fn tail_contents(hub: &LiveHub, channel: &ChannelId) -> Vec<String> {
+        hub.subscribe(channel, None)
+            .replay
+            .iter()
+            .map(|live| live.message.content.clone())
+            .collect()
+    }
+
     #[test]
     fn a_system_reply_does_reach_the_replay_tail() {
         // `#3453`, and the inverse of the transcript funnel test above. A
@@ -5045,6 +5702,568 @@ mod tests {
         );
     }
 
+    /// A weekly row only the store holds, with no root anywhere: an own
+    /// record whose root was edited away from its title.
+    async fn record_weekly(store: &crate::store::fake::FakeStore, channel: &ChannelId) {
+        use crate::store::StateStore as _;
+        store
+            .record_system_thread(
+                channel,
+                &crate::store::SystemThreadRecord {
+                    thread_id: "weekly".to_owned(),
+                    system: crate::system_threads::SystemThread {
+                        kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                        source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                    },
+                    week: Some("2026-12-21".to_owned()),
+                    root_message_id: Some(crate::model::MessageId("100".to_owned())),
+                },
+            )
+            .await
+            .expect("this server's own root");
+    }
+
+    #[tokio::test]
+    async fn a_held_answer_classes_from_a_system_row_only_the_store_holds() {
+        // `#3470`: the case a fallback view built during the outage would
+        // still lose, since nothing in the copy, the hub or the batch names
+        // this thread. The adapter is told its event was accepted rather
+        // than that it sent a duplicate, a retry while it waits queues
+        // beside it, and the drain sends the answer once, marked.
+        let (state, _fake, store) = crate::testing::state_with_store();
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        record_weekly(&store, &channel).await;
+        let mut answer = trace_classed(in_thread(
+            "102",
+            "agent",
+            "the definition answer",
+            "weekly",
+            false,
+        ));
+        store.fail_next("the store is gone");
+        let unclassed =
+            crate::ops::prepare_arrival(&state, crate::auth::Scope::Write, &channel, &mut answer)
+                .await;
+        assert!(unclassed, "the arrival hid the store's refusal");
+        for _ in 0..2 {
+            assert!(
+                state.live.publish_ingested_inner(
+                    "answer-1".to_owned(),
+                    LiveKind::Create,
+                    false,
+                    &channel,
+                    answer.clone(),
+                    unclassed,
+                ),
+                "a held event read as a duplicate, so no adapter would send it again"
+            );
+        }
+        assert!(
+            tail_contents(&state.live, &channel).is_empty(),
+            "an unclassed answer went out during the outage"
+        );
+
+        // Still away: the queue keeps what it took, at the front.
+        store.fail_next("still gone");
+        assert!(!crate::ops::drain_held_publishes(&state).await);
+        assert!(tail_contents(&state.live, &channel).is_empty());
+
+        assert!(crate::ops::drain_held_publishes(&state).await);
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(tail.len(), 1, "the retry didn't deduplicate at the drain");
+        assert_eq!(tail[0].message.content, "the definition answer");
+        let thread = tail[0].message.thread.as_ref().expect("a thread");
+        assert!(
+            thread.system.is_some() && thread.class.is_none(),
+            "the store's row didn't veto the trace class: {thread:?}"
+        );
+        let mut hidden = tail[0].clone();
+        let mut suppressed = SuppressedSystem::default();
+        assert_eq!(
+            stream_egress(
+                &state,
+                &channel,
+                &mut hidden,
+                false,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
+            Egress::Suppress,
+            "a hidden subscriber got the recovered answer"
+        );
+        let mut shown = tail[0].clone();
+        assert_eq!(
+            stream_egress(
+                &state,
+                &channel,
+                &mut shown,
+                true,
+                Writes::Store,
+                &mut SuppressedSystem::default()
+            )
+            .await,
+            Egress::Emit
+        );
+    }
+
+    #[tokio::test]
+    async fn a_real_transcript_is_held_during_an_outage_and_dropped_at_the_drain() {
+        // `#3470`: everything carrying a trace class waits, since nothing
+        // can tell a trace entry from a vetoed reply until the store
+        // answers. The drain is where it goes, exactly as the funnel would
+        // have dropped it with the store healthy.
+        let (state, _fake, store) = crate::testing::state_with_store();
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let mut entry = trace_classed(in_thread("102", "liaison", "thinking", "trace", false));
+        store.fail_next("the store is gone");
+        let unclassed =
+            crate::ops::prepare_arrival(&state, crate::auth::Scope::Write, &channel, &mut entry)
+                .await;
+        assert_eq!(
+            state
+                .live
+                .publish_reply_read(&channel, entry, None, unclassed),
+            Published::Held
+        );
+        assert!(crate::ops::drain_held_publishes(&state).await);
+        assert!(
+            tail_contents(&state.live, &channel).is_empty(),
+            "a transcript reached the tail by waiting out an outage"
+        );
+        // And the queue is really empty, rather than holding it for a
+        // second attempt that would drop it again.
+        assert!(crate::ops::drain_held_publishes(&state).await);
+        assert!(tail_contents(&state.live, &channel).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_arrives_while_a_create_is_held_isnt_undone_by_it() {
+        // `#3470`: deletes always go through, so everybody has already
+        // been told this message is gone by the time the store answers. An
+        // adapter's create is unchecked, which is why the guard has to sit
+        // in the funnel rather than in the checks a read or a push takes.
+        let (state, _fake, store) = crate::testing::state_with_store();
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        record_weekly(&store, &channel).await;
+        let answer = trace_classed(in_thread(
+            "102",
+            "agent",
+            "the definition answer",
+            "weekly",
+            false,
+        ));
+        assert!(state.live.publish_ingested_inner(
+            "answer-1".to_owned(),
+            LiveKind::Create,
+            false,
+            &channel,
+            answer.clone(),
+            true,
+        ));
+        let mut gone = answer;
+        gone.content = String::new();
+        assert!(state.live.publish_ingested(
+            "gone-1".to_owned(),
+            LiveKind::Delete,
+            false,
+            &channel,
+            gone,
+        ));
+        assert!(crate::ops::drain_held_publishes(&state).await);
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(
+            tail.iter().map(|live| live.kind).collect::<Vec<_>>(),
+            [LiveKind::Delete],
+            "the drain resurrected a message deleted while it waited"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forum_stamps_hub_copies_hide_the_thread_and_the_owner_still_brings_it_back() {
+        // `#3470`: no store and no cache, which is a queued cache offer
+        // taken to its limit. A forum root's text isn't its title, so the
+        // stamp the producer put on these copies is the only evidence
+        // there is, and egress used to stamp it straight back off. The
+        // owner's reply is what stops the fix being a simple one: nothing
+        // in that copy says the thread was ever infrastructure, so the
+        // root the hub supplies has to teach the view before surfacing.
+        let text = crate::testing::config_toml() + "\n[owner]\nuser_ids = [\"U0OWNER\"]\n";
+        let (mut state, _fake, _store) = crate::testing::state_with_store_from_toml(&text);
+        state.store = std::sync::Arc::new(crate::store::disabled::DisabledStore);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        state.live.publish(
+            &channel,
+            system_stamped(in_thread("100", "bot", "what does kvm mean", "forum", true)),
+        );
+        state.live.publish_reply(
+            &channel,
+            system_stamped(in_thread("102", "agent", "the answer", "forum", false)),
+        );
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(tail.len(), 2);
+
+        // A replay decides the tail whole, and a live frame decides itself.
+        let classification = replay_classification(&state, &channel, tail.iter(), Writes::Store)
+            .await
+            .expect("classes")
+            .expect("evidence");
+        for live in &tail {
+            let mut hidden = live.clone();
+            assert_eq!(
+                egress_classed(
+                    &classification,
+                    &channel,
+                    &mut hidden,
+                    false,
+                    &mut SuppressedSystem::default()
+                ),
+                Egress::Suppress,
+                "a replay leaked a forum thread the hub had stamped"
+            );
+            let mut shown = live.clone();
+            assert_eq!(
+                egress_classed(
+                    &classification,
+                    &channel,
+                    &mut shown,
+                    true,
+                    &mut SuppressedSystem::default()
+                ),
+                Egress::Emit
+            );
+            assert!(
+                shown
+                    .message
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| thread.system.is_some()),
+                "the shown copy lost its mark"
+            );
+        }
+        let mut suppressed = SuppressedSystem::default();
+        let mut answer = tail[1].clone();
+        assert_eq!(
+            stream_egress(
+                &state,
+                &channel,
+                &mut answer,
+                false,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
+            Egress::Suppress,
+            "a live frame leaked a forum thread the hub had stamped"
+        );
+
+        // The owner joins it. Surfacing runs after the stamps in the same
+        // view, so the stream ends with the reset that makes a page read
+        // the exchange whole, and the answer is ordinary from then on.
+        let owner_reply = in_thread("103", "U0OWNER", "thank you", "forum", false);
+        state.live.publish_reply(&channel, owner_reply.clone());
+        let mut reply = live_of(owner_reply);
+        assert_eq!(
+            stream_egress(
+                &state,
+                &channel,
+                &mut reply,
+                false,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
+            Egress::Reset,
+            "the owner's reply didn't surface a thread only a stamp named"
+        );
+        assert!(
+            reply
+                .message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_none()),
+            "a surfaced reply still carried a system mark"
+        );
+        let mut answer = tail[1].clone();
+        assert_eq!(
+            stream_egress(
+                &state,
+                &channel,
+                &mut answer,
+                false,
+                Writes::Store,
+                &mut SuppressedSystem::default()
+            )
+            .await,
+            Egress::Emit,
+            "the answer stayed hidden after the owner joined"
+        );
+    }
+
+    #[tokio::test]
+    async fn older_and_labels_consult_a_thread_only_the_hub_knows() {
+        // `#3470`: neither event carries a row of its own, and both used
+        // to decide from the store and the copy alone. A walk in a thread
+        // published a moment ago named that thread and its cursor to a
+        // hidden subscriber, while labels were saved only by the placement
+        // lookup finding no row — which a hub copy defeated.
+        let text = crate::testing::config_toml() + "\n[owner]\nuser_ids = [\"U0OWNER\"]\n";
+        let (state, _fake, _store) = crate::testing::state_with_store_from_toml(&text);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        state
+            .live
+            .publish(&channel, in_thread("100", "bot", &title, "weekly", true));
+        state.live.publish_reply(
+            &channel,
+            in_thread("102", "agent", "the definition answer", "weekly", false),
+        );
+        let older = crate::contract::LiveOlderEvent {
+            channel_id: channel.clone(),
+            view: crate::threads::TimelineView::Thread,
+            thread_id: Some("weekly".to_owned()),
+            before: "102".to_owned(),
+            ok: true,
+        };
+        let labels = crate::contract::LiveLabelsEvent {
+            channel_id: channel.clone(),
+            message_id: crate::model::MessageId("102".to_owned()),
+            labels: vec!["glossary".to_owned()],
+            plain_labels: Vec::new(),
+            manual_labels: Vec::new(),
+            derived: true,
+            revision: 1,
+        };
+        assert_eq!(
+            older_egress(&state, &older, false, Writes::Memory).await,
+            Egress::Suppress,
+            "an older walk leaked a hub-only weekly thread"
+        );
+        assert_eq!(
+            older_egress(&state, &older, true, Writes::Memory).await,
+            Egress::Emit
+        );
+        assert_eq!(
+            labels_egress(&state, &labels, false, Writes::Memory).await,
+            Egress::Suppress,
+            "labels leaked a hub-only weekly answer"
+        );
+        assert_eq!(
+            labels_egress(&state, &labels, true, Writes::Memory).await,
+            Egress::Emit
+        );
+
+        // An owner's reply only the hub holds counts in both, so neither
+        // goes on hiding an exchange the owner has joined.
+        state.live.publish_reply(
+            &channel,
+            in_thread("103", "U0OWNER", "thank you", "weekly", false),
+        );
+        // The test credential reads the same answer and leaves nothing
+        // behind, which is the one caller these events still refuse a
+        // note to.
+        assert_eq!(
+            older_egress(&state, &older, false, Writes::Nothing).await,
+            Egress::Emit,
+            "the test credential didn't get the answer an ordinary caller would"
+        );
+        assert!(
+            state.live.surfaced_in_process(&channel).is_empty(),
+            "the test credential noted a surfacing"
+        );
+        assert_eq!(
+            older_egress(&state, &older, false, Writes::Memory).await,
+            Egress::Emit,
+            "a hub-only owner reply didn't surface the walk"
+        );
+        assert_eq!(
+            state
+                .live
+                .surfaced_in_process(&channel)
+                .iter()
+                .map(|(thread, _)| thread.as_str())
+                .collect::<Vec<_>>(),
+            ["weekly"],
+            "an event that doesn't record left its surfacing unnoted"
+        );
+        assert_eq!(
+            labels_egress(&state, &labels, false, Writes::Memory).await,
+            Egress::Emit,
+            "a hub-only owner reply didn't surface the labels"
+        );
+    }
+
+    #[test]
+    fn an_outage_that_fills_the_held_queue_marks_the_channel_unreconciled() {
+        // `#3470`: a brief outage is what the queue covers. One long enough
+        // to fill it lets the oldest publish go, and the channel says so
+        // rather than reading short and whole at once.
+        let hub = LiveHub::new();
+        let channel = ChannelId("1111".to_owned());
+        for n in 0..=HELD_PUBLISH_MEMORY {
+            let id = (1_000 + n).to_string();
+            assert_eq!(
+                hub.publish_reply_read(
+                    &channel,
+                    trace_classed(in_thread(&id, "agent", "thinking", "trace", false)),
+                    None,
+                    true,
+                ),
+                Published::Held
+            );
+        }
+        assert_eq!(hub.take_held_publishes().len(), HELD_PUBLISH_MEMORY);
+        assert!(
+            hub.unreconciled(&channel).is_some(),
+            "the bound let a publish go without saying so"
+        );
+    }
+
+    /// A provider that reads replies apart, holding one seed and then one
+    /// page with its replies and the changes it reported.
+    struct ApartProvider {
+        seed: Vec<Message>,
+        page: crate::chat::LiveRead,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatClient for ApartProvider {
+        async fn identity(&self) -> Result<crate::chat::ChatIdentity, ChatError> {
+            Err(ChatError::Refused("stub".to_owned()))
+        }
+        async fn fetch_page(
+            &self,
+            _channel: &ChannelId,
+            _limit: u16,
+            _before: Option<&MessageId>,
+            _after: Option<&MessageId>,
+        ) -> Result<Vec<Message>, ChatError> {
+            Ok(Vec::new())
+        }
+        async fn fetch_recent(
+            &self,
+            _channel: &ChannelId,
+            _limit: u16,
+        ) -> Result<Vec<Message>, ChatError> {
+            Ok(self.seed.clone())
+        }
+        async fn post_message(
+            &self,
+            _channel: &ChannelId,
+            _content: &str,
+            _reply_to: Option<&MessageId>,
+        ) -> Result<Message, ChatError> {
+            Err(ChatError::Refused("stub".to_owned()))
+        }
+        fn polls_thread_replies(&self, _channel: &ChannelId) -> bool {
+            true
+        }
+        async fn fetch_live(
+            &self,
+            _channel: &ChannelId,
+            _limit: u16,
+            after: Option<&MessageId>,
+        ) -> Result<crate::chat::LiveRead, ChatError> {
+            Ok(match after {
+                None => crate::chat::LiveRead {
+                    messages: self.seed.clone(),
+                    ..crate::chat::LiveRead::default()
+                },
+                Some(_) => self.page.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_poller_holds_what_it_couldnt_class_and_the_drain_publishes_it() {
+        // `#3470`, through the real tick with the store refusing the
+        // batch's load. Slack's thread places and reaction sets have
+        // already moved inside `fetch_live` by then, so refusing to
+        // advance a cursor couldn't have brought either the answer or the
+        // changed copy back, and the changed copy has no cache offer of
+        // its own to be saved by. Safe traffic overtakes what waited,
+        // which the tail below says plainly.
+        let (state, _fake, store) = crate::testing::state_with_store();
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let here = |mut message: Message| {
+            message.channel_id = channel.clone();
+            message
+        };
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        let provider = ApartProvider {
+            seed: vec![here(crate::cache::fixtures::message(
+                "99",
+                "someone",
+                "already here",
+                1_000,
+            ))],
+            page: crate::chat::LiveRead {
+                messages: vec![
+                    here(in_thread("100", "bot", &title, "weekly", true)),
+                    here(crate::cache::fixtures::message(
+                        "101",
+                        "someone",
+                        "ordinary work",
+                        2_000,
+                    )),
+                ],
+                replies: vec![here(trace_classed(in_thread(
+                    "102",
+                    "agent",
+                    "the definition answer",
+                    "weekly",
+                    false,
+                )))],
+                replies_behind: false,
+                changed: vec![here(trace_classed(in_thread(
+                    "90",
+                    "agent",
+                    "an older answer, reacted to",
+                    "weekly",
+                    false,
+                )))],
+            },
+        };
+        let mut cursor = None;
+        poll_once_for_state(&state, &provider, &channel, 50, &mut cursor)
+            .await
+            .expect("the seed reads");
+        store.fail_next("the store is gone");
+        let tick = poll_once_for_state(&state, &provider, &channel, 50, &mut cursor)
+            .await
+            .expect("the walk reads");
+        assert_eq!(
+            (tick.published, tick.changed),
+            (2, 0),
+            "a held message counted as published or changed"
+        );
+        assert_eq!(cursor, Some(101), "the cursor didn't move past the page");
+        assert_eq!(
+            tail_contents(&state.live, &channel),
+            [title.clone(), "ordinary work".to_owned()],
+            "something unclassed went out during the outage"
+        );
+
+        assert!(crate::ops::drain_held_publishes(&state).await);
+        assert_eq!(
+            tail_contents(&state.live, &channel),
+            [
+                title,
+                "ordinary work".to_owned(),
+                "the definition answer".to_owned(),
+                "an older answer, reacted to".to_owned()
+            ],
+            "the drain didn't recover both the answer and the changed copy"
+        );
+        for live in state.live.subscribe(&channel, None).replay.iter().skip(2) {
+            let thread = live.message.thread.as_ref().expect("a thread");
+            assert!(
+                thread.system.is_some() && thread.class.is_none(),
+                "a recovered copy arrived unmarked: {thread:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn egress_hides_system_shows_it_marked_and_surfaces_the_owners_reply_inline() {
         use crate::store::StateStore as _;
@@ -5059,7 +6278,15 @@ mod tests {
         // follows is known by its thread alone.
         let mut root = live_of(in_thread("100", "bot", &title, "weekly", true));
         assert_eq!(
-            stream_egress(&state, &channel, &mut root, false, true, &mut suppressed).await,
+            stream_egress(
+                &state,
+                &channel,
+                &mut root,
+                false,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
             Egress::Suppress
         );
         assert!(
@@ -5073,11 +6300,27 @@ mod tests {
         let mut answer = live_of(in_thread("102", "agent", "Working…", "weekly", false));
         answer.message.noise = true;
         assert_eq!(
-            stream_egress(&state, &channel, &mut answer, false, true, &mut suppressed).await,
+            stream_egress(
+                &state,
+                &channel,
+                &mut answer,
+                false,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
             Egress::Suppress
         );
         assert_eq!(
-            stream_egress(&state, &channel, &mut answer, true, true, &mut suppressed).await,
+            stream_egress(
+                &state,
+                &channel,
+                &mut answer,
+                true,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
             Egress::Emit,
             "a subscriber who asked for system didn't get it"
         );
@@ -5095,7 +6338,15 @@ mod tests {
         let mut gone = live_of(in_thread("102", "agent", "", "weekly", false));
         gone.kind = LiveKind::Delete;
         assert_eq!(
-            stream_egress(&state, &channel, &mut gone, false, true, &mut suppressed).await,
+            stream_egress(
+                &state,
+                &channel,
+                &mut gone,
+                false,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
             Egress::Emit
         );
 
@@ -5106,13 +6357,29 @@ mod tests {
         let mut echo = live_of(in_thread("103", "U0OWNER", "typed here", "weekly", false));
         echo.self_posted = true;
         assert_eq!(
-            stream_egress(&state, &channel, &mut echo, false, true, &mut suppressed).await,
+            stream_egress(
+                &state,
+                &channel,
+                &mut echo,
+                false,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
             Egress::Suppress,
             "an echo of this server's own post read the owner into the bot account"
         );
         let mut joined = live_of(in_thread("104", "U0OWNER", "thanks", "weekly", false));
         assert_eq!(
-            stream_egress(&state, &channel, &mut joined, false, true, &mut suppressed).await,
+            stream_egress(
+                &state,
+                &channel,
+                &mut joined,
+                false,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
             Egress::Reset,
             "a connection that suppressed the root and the answer sent the owner's reply alone"
         );
@@ -5136,7 +6403,15 @@ mod tests {
         // answer as ordinary work with the flag off.
         let mut suppressed = SuppressedSystem::default();
         assert_eq!(
-            stream_egress(&state, &channel, &mut answer, false, true, &mut suppressed).await,
+            stream_egress(
+                &state,
+                &channel,
+                &mut answer,
+                false,
+                Writes::Store,
+                &mut suppressed
+            )
+            .await,
             Egress::Emit
         );
     }
@@ -5154,7 +6429,7 @@ mod tests {
                 &channel,
                 &mut ordinary,
                 false,
-                true,
+                Writes::Store,
                 &mut suppressed
             )
             .await,
@@ -5213,13 +6488,13 @@ mod tests {
         let ids = |event: &crate::contract::LiveThreadsEvent| -> Vec<String> {
             event.threads.iter().map(|t| t.id.clone()).collect()
         };
-        let hidden = threads_for_subscriber(&state, event.clone(), false, true)
+        let hidden = threads_for_subscriber(&state, event.clone(), false, Writes::Store)
             .await
             .expect("the store answers");
         assert_eq!(ids(&hidden), ["ordinary"]);
         assert_eq!(hidden.next_before.as_deref(), Some("cursor"));
         assert!(hidden.has_more);
-        let shown = threads_for_subscriber(&state, event, true, true)
+        let shown = threads_for_subscriber(&state, event, true, Writes::Store)
             .await
             .expect("the store answers");
         assert_eq!(

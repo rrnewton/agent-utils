@@ -192,35 +192,66 @@ pub fn definition_week_of_summary(summary: &crate::threads::ThreadSummary) -> Op
     definition_week_of_title(&summary.title)
 }
 
-/// The name a provider holds separately for a summary's thread, when the
-/// summary proves it's holding one (`#3470`).
+/// What one summary proves about the name a provider holds separately
+/// for its thread (`#3470`).
 ///
-/// What the message copy keeps on a thread record, and the only thing it may
-/// keep: a title the root can explain isn't a held name at all, it's this
-/// server's or a bridge's derivation from that root, and storing it would
-/// let a later read class a conversation from a title nobody held. So a
-/// rooted summary answers here only where [`root_explains_title`] says no,
-/// while a rootless summary's title stands on its own under the same
-/// obligation [`definition_week_of_summary`] states — whoever built it gave
-/// a held name or a neutral fallback, never a derivation from a root it
-/// withheld. The name comes back trimmed, and an empty one is no name.
+/// Three answers rather than an optional name, because the copy has to
+/// tell a summary that says nothing from one that proves there's nothing
+/// to say. Collapsing those two into a bare absence is what left a forum
+/// thread hidden for good once somebody renamed it to a title its root
+/// explains: without a store the decision is supposed to follow the
+/// copy's evidence, and the copy could never be told the weekly name had
+/// gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HeldNameObservation {
+    /// This summary doesn't answer the question, so whatever name the
+    /// copy already holds stands, and its freshness clock doesn't move.
+    Unknown,
+    /// The provider holds this name apart from the thread's root, trimmed.
+    Named(String),
+    /// No name stands apart from the root: the summary carries the root,
+    /// and the root explains its title whole. This is the observation
+    /// that clears a name an earlier read kept, which is why it has to be
+    /// a positive claim rather than the absence of one.
+    None,
+}
+
+/// What `summary` proves about its thread's held name, under
+/// [`HeldNameObservation`]'s three answers (`#3470`).
 ///
-/// Keeping it doesn't decide anything. The copy hands it back as a summary,
-/// root attached where it holds one whole, and [`definition_week_of_summary`]
-/// judges it again — which is what stops a name kept while the root was
-/// missing from classing the thread once the root turns up and explains it.
+/// The only thing the message copy may keep on a thread record, and now
+/// the only thing that may take a name off one. A title the root can
+/// explain isn't a held name at all, it's this server's or a bridge's
+/// derivation from that root, and storing it would let a later read class
+/// a conversation from a title nobody held; where the root stands beside
+/// the title, though, that same explanation proves the provider isn't
+/// holding a name apart from it either. So a rooted summary always
+/// answers, while a rootless one's title stands on its own under the same
+/// obligation [`definition_week_of_summary`] states — whoever built it
+/// gave a held name or a neutral fallback, never a derivation from a root
+/// it withheld. An empty title is the one shape that answers nothing,
+/// since a provider that gave no title at all hasn't said whether it's
+/// holding a name, and clearing on that would lose a name to a blank.
+///
+/// Keeping a name doesn't decide anything. The copy hands it back as a
+/// summary, root attached where it holds one whole, and
+/// [`definition_week_of_summary`] judges it again — which is what stops a
+/// name kept while the root was missing from classing the thread once the
+/// root turns up and explains it.
 #[must_use]
-pub(crate) fn held_name_of_summary(summary: &crate::threads::ThreadSummary) -> Option<String> {
+pub(crate) fn held_name_of_summary(summary: &crate::threads::ThreadSummary) -> HeldNameObservation {
     let title = summary.title.trim();
-    if title.is_empty()
-        || summary
-            .root
-            .as_ref()
-            .is_some_and(|root| root_explains_title(root, title))
-    {
-        return None;
+    if title.is_empty() {
+        return HeldNameObservation::Unknown;
     }
-    Some(title.to_owned())
+    if summary
+        .root
+        .as_ref()
+        .is_some_and(|root| root_explains_title(root, title))
+    {
+        return HeldNameObservation::None;
+    }
+    HeldNameObservation::Named(title.to_owned())
 }
 
 /// Whether `root` can explain `title` as a title derived from it.
@@ -497,15 +528,18 @@ mod tests {
             );
             assert_eq!(
                 held_name_of_summary(&held),
-                None,
-                "{content:?} left a derived title for the copy to keep"
+                HeldNameObservation::None,
+                "{content:?} left a derived title for the copy to keep, or didn't prove there's no name to clear to"
             );
         }
         // A line that's merely long, cut to a title's length by whoever
         // derived it, is explained the same way.
         let long = format!("> {fixed} and a great deal more besides, at some length here");
         let cut = crate::threads::title_from_line(line_without_markdown(&long));
-        assert_eq!(held_name_of_summary(&summary(cut, Some(root(&long)))), None);
+        assert_eq!(
+            held_name_of_summary(&summary(cut, Some(root(&long)))),
+            HeldNameObservation::None
+        );
 
         // What does class: a root standing alone before any thread record
         // exists, a name the provider holds apart from the first message,
@@ -533,27 +567,42 @@ mod tests {
         );
         // What the copy may keep: a name the root can't explain, and a
         // rootless name on its own. An ordinary forum name counts here,
-        // since keeping it decides nothing.
+        // since keeping it decides nothing. The two absences beside them
+        // aren't the same answer, and that's the half a rename depends on:
+        // a rooted summary whose root explains its title proves there's no
+        // name standing apart from that root, while a blank title hasn't
+        // answered at all and mustn't clear a name on its way through.
         assert_eq!(
             held_name_of_summary(&summary(
                 fixed.clone(),
                 Some(root("Definition requests for this week go here.")),
-            ))
-            .as_deref(),
-            Some(fixed.as_str())
+            )),
+            HeldNameObservation::Named(fixed.clone())
         );
         assert_eq!(
-            held_name_of_summary(&summary("  Weekly planning  ".to_owned(), None)).as_deref(),
-            Some("Weekly planning")
+            held_name_of_summary(&summary("  Weekly planning  ".to_owned(), None)),
+            HeldNameObservation::Named("Weekly planning".to_owned())
         );
-        assert_eq!(held_name_of_summary(&summary("   ".to_owned(), None)), None);
+        assert_eq!(
+            held_name_of_summary(&summary("   ".to_owned(), None)),
+            HeldNameObservation::Unknown,
+            "a blank title claimed to prove there was no held name"
+        );
+        assert_eq!(
+            held_name_of_summary(&summary(
+                "   ".to_owned(),
+                Some(root("Definition requests for this week go here.")),
+            )),
+            HeldNameObservation::Unknown,
+            "a blank title beside a root claimed to prove there was no held name"
+        );
         assert_eq!(
             held_name_of_summary(&summary(
                 "Definition requests for this week go here.".to_owned(),
                 Some(root("Definition requests for this week go here.")),
             )),
-            None,
-            "the root's own first line isn't a held name"
+            HeldNameObservation::None,
+            "the root's own first line isn't a held name, and it should clear one"
         );
         // The root answers before a held name that disagrees with it, and a
         // reply quoting the title exactly classes nothing at all.

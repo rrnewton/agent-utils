@@ -1973,6 +1973,7 @@ test("Post to main sends an in-thread reply to the main channel as a new thread,
   // `#1052 post-to-main`: promoting one point of a status thread into its own clean discussion.
   const page = newPage();
   page.threadingSupported = true;
+  page.upstreamReadMarkSupported = true;
   const data = threadData();
   page.threads = data.threads;
   await signIn(page);
@@ -1998,6 +1999,12 @@ test("Post to main sends an in-thread reply to the main channel as a new thread,
   assert.match(page.el("reply-destination").textContent, /main channel as a new thread/);
   assert.deepEqual(await send("a point promoted to its own discussion"),
     { text: "a point promoted to its own discussion", reply_to: "202", post_to_main: true });
+  // `#3470 vibe-talk-system-messages`: the post didn't join the thread, so nothing surfaces
+  // it, and the destination has forgotten it too. The provider mark still names the thread
+  // the answered message stands in, captured when the send was queued.
+  assert.deepStrictEqual(page.upstreamReadCalls,
+    [{ message_id: "202", thread_id: data.threads[0].id, after_reply: true }],
+    "a post-to-main reply marked the provider without the thread its target stands in");
 
   // The choice is made each time: the next reply opens unticked and goes to the thread.
   await replyButton(rowOf(page, "202")).click();
@@ -4674,6 +4681,7 @@ test("`#727 vt-selection-quick-reply`: Send posts the quoted reply in the messag
 test("`#1052 post-to-main`: the quick reply's tick posts its quoted reply to the main channel", async () => {
   const page = newPage();
   page.threadingSupported = true;
+  page.upstreamReadMarkSupported = true;
   const data = threadData();
   page.threads = data.threads;
   await signIn(page);
@@ -4694,6 +4702,11 @@ test("`#1052 post-to-main`: the quick reply's tick posts its quoted reply to the
   assert.equal(posted.post_to_main, true, JSON.stringify(posted));
   assert.equal("thread_id" in posted, false, JSON.stringify(posted));
   assert.match(posted.text, /^> thread answer\n\ntaking this point to main$/);
+  // `#3470 vibe-talk-system-messages`: as Reply does, the quoted reply's mark names the
+  // thread the quoted message stands in, though the post itself went to main.
+  assert.deepStrictEqual(page.upstreamReadCalls,
+    [{ message_id: "202", thread_id: data.threads[0].id, after_reply: true }],
+    "a quoted post-to-main reply marked the provider without its thread");
   // Reopened on the same words, the tick is off again and the send joins the thread.
   await page.selectText(wordsIn(rowWithId(page, "202")), null, "thread answer");
   await page.el("selection-chip").click();

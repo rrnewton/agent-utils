@@ -161,6 +161,8 @@ export interface QuickReplySend {
   readonly replyTo: string;
   readonly text: string;
   readonly marksRead: string | null;
+  /** The thread `marksRead` stands in, captured with it (`#3470 vibe-talk-system-messages`). */
+  readonly marksReadThread: string | null;
   readonly placement?: "unknown";
   /** Land top-level answering `replyTo` by edge only (`#1052 post-to-main`); absent is ordinary. */
   readonly postToMain?: boolean;
@@ -829,6 +831,13 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     const completion = deps.queueOutgoingMessage({
       channel: open.channel, threadId: toMain ? null : route.branch || route.into || route.thread, replyTo: String(open.message.id), text,
       marksRead: deps.replyMarksRead(open.message, text),
+      // `#3470 vibe-talk-system-messages`: where the quoted message stands, as Reply captures
+      // it. Post-to-main doesn't join that thread, so nothing surfaces it, and the destination
+      // above has already forgotten it. The message's own record comes first, since the route
+      // is read again here and the selection may have moved since the box opened; the bound
+      // route then names an answered root's thread in `into` and an unanswered one's in
+      // `branch`, summary-only roots included.
+      marksReadThread: open.message.thread?.id || route.thread || route.branch || route.into || null,
       ...(toMain ? { postToMain: true as const } : route.unknown ? { placement: "unknown" as const } : {}),
       ...(mentions.length > 0 ? { mentions } : {}),
     });

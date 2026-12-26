@@ -27,6 +27,11 @@
 //! may. Only this server's store record and a title this module derives
 //! itself class a thread as system, so a carried stamp is ignored here and
 //! cleared by the stamp functions, quite apart from the scrubbing at ingest.
+//! The one exception proves the rule: a copy the live hub holds can only
+//! carry a stamp this server put there, so the live decisions may teach
+//! that stamp back in memory
+//! ([`Classification::observe_hub_stamp`]), where an ordinary read never
+//! does and goes on following the copy's evidence instead.
 //!
 //! A thread can still earn both rows — a root edited between the two fixed
 //! titles, a trace-classed reply in the weekly thread — and the system row
@@ -693,6 +698,152 @@ impl Classification {
         Ok(())
     }
 
+    /// Teach this view the transcript classes whole rows in the copy carry,
+    /// as `(thread_id, class)` pairs, and record what's new when `record`
+    /// (`#3470`).
+    ///
+    /// Tuples rather than the cache's own type, so this module stays free of
+    /// cache types as the joins already keep it. Each class goes through the
+    /// same stickiness a class standing on a message does, which is what
+    /// makes the caller's order matter: a resolver teaches these after the
+    /// held names and the title candidates, so a system row is already
+    /// standing and the veto refuses the class instead of writing the
+    /// transcript row it exists to prevent. Surfacing runs after all of it,
+    /// so a thread that holds both classes still comes back ordinary once
+    /// the owner joins it, rather than staying hidden as a transcript.
+    ///
+    /// `record: false` leaves the decision in this view, as everywhere
+    /// else here. Layout depends on exactly that: it resolves the whole
+    /// view before it counts a single row and records no class, and
+    /// without a store it re-derives the same answer from the copy on
+    /// every read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::observe_thread_root`]: recording degrades to memory.
+    pub(crate) async fn observe_transcripts(
+        &mut self,
+        store: &dyn StateStore,
+        transcripts: &[(String, ThreadClass)],
+        record: bool,
+    ) -> Result<(), StoreError> {
+        for (thread_id, class) in transcripts {
+            self.apply_transcript(store, thread_id, class, record)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Teach this view the system stamp on a copy the live hub holds, in
+    /// memory alone (`#3470`).
+    ///
+    /// [`Self::observe_messages`] deliberately doesn't read
+    /// `thread.system`, and that stays right for a read. A hub copy is a
+    /// different thing, though, because only this server stamps system:
+    /// ingest scrubs a carried stamp, Discord's parser and Slack's builder
+    /// never set one, and the cache scrubs on the way in. So a stamped forum
+    /// root in the tail is this server's own decision, and egress throwing
+    /// it away was what leaked the thread whenever the copy's offer hadn't
+    /// landed yet, or there was no copy to land in.
+    ///
+    /// Callers are the live decisions and nothing else — stream egress, a
+    /// replay, the held-publish drain, and the older and labels events —
+    /// and they call it before surfacing runs, so an owner's reply still
+    /// brings the thread back. Keeping it out of the general resolvers is
+    /// what protects renames: layout and the timeline go on following the
+    /// copy's evidence, while a live connection may keep hiding a renamed
+    /// forum thread until its stamped copies fall out of the replay tail,
+    /// created memory and the held window. No week rides along, since a
+    /// stamp doesn't carry one, and nothing here records the row: a
+    /// surfacing that follows is a real decision and records as it would
+    /// anywhere, but the stamp alone writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::observe_thread_root`], though an in-memory row has no
+    /// recording to refuse.
+    pub(crate) async fn observe_hub_stamp(
+        &mut self,
+        store: &dyn StateStore,
+        message: &Message,
+    ) -> Result<(), StoreError> {
+        let Some(thread) = &message.thread else {
+            return Ok(());
+        };
+        let Some(system) = thread.system.clone() else {
+            return Ok(());
+        };
+        let root = if thread.is_root {
+            Some(message.id.clone())
+        } else {
+            thread.root_message_id.clone()
+        };
+        self.apply_system(
+            store,
+            SystemThreadRecord {
+                thread_id: thread.id.clone(),
+                system,
+                week: None,
+                root_message_id: root,
+            },
+            false,
+        )
+        .await
+    }
+
+    /// Teach this view a name a provider holds separately for `thread_id`,
+    /// with the root where the caller has it (`#3470`).
+    ///
+    /// The Discord Gateway is the caller: every thread sync carries the
+    /// whole channel object, name included, and throwing that name away
+    /// left a forum reply unknown until a summary read filled the copy. The
+    /// name goes through as a summary rather than through a parser of its
+    /// own, so `definition_week_of_summary` still decides it — the root
+    /// answers first where one stands beside the name, and a rootless name
+    /// stands on the obligation that function states, which a name Discord
+    /// itself holds satisfies.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::observe_thread_root`]: recording degrades to memory.
+    pub(crate) async fn observe_thread_name(
+        &mut self,
+        store: &dyn StateStore,
+        thread_id: &str,
+        name: &str,
+        root: Option<Message>,
+        record: bool,
+    ) -> Result<(), StoreError> {
+        let summary = ThreadSummary {
+            class: None,
+            system: None,
+            id: thread_id.to_owned(),
+            title: name.to_owned(),
+            reply_count: None,
+            reply_count_exact: false,
+            updated_at: root
+                .as_ref()
+                .map_or_else(String::new, |root| root.timestamp.clone()),
+            root,
+            display_name: None,
+            summary: None,
+            hue: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        };
+        self.observe_summary(store, &summary, record).await
+    }
+
     /// Teach this view what `messages` prove, and record what's new when
     /// `record`.
     ///
@@ -702,10 +853,12 @@ impl Classification {
     /// an entry read before its root still classes its thread. A carried
     /// system stamp counts for nothing.
     ///
-    /// `record: false` is the test credential, whose reads write nothing:
-    /// the decision still stands in memory, so its answer is the answer a
-    /// recorded read would have given. An unavailable store does the same,
-    /// and so does a recording a configured store refuses.
+    /// `record` says only whether the store may be written, and
+    /// `crate::ops::Writes` is where a caller tells a copy read apart from
+    /// the test credential. Either way the decision still stands in this
+    /// view, so the answer is the one a recorded read would have given. An
+    /// unavailable store does the same, and so does a recording a
+    /// configured store refuses.
     ///
     /// # Errors
     ///

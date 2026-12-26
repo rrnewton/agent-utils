@@ -27,8 +27,10 @@ export interface ReadCollapseDependencies<Pane, Mark> {
   markRowDone(ids: string[], row: HTMLElement): Promise<unknown>;
   /** Whether the Done of the messages `ids` is saved, waiting while it is on its way; false once it failed or was undone. */
   doneSaved(ids: string[]): Promise<boolean>;
-  /** Ask the server to move the chat service's read marker of `channel` through the message `id`. */
-  markReadInService(channel: string, id: string): Promise<Mark>;
+  /** The thread message `id` of `row` stands in, by the row's own messages, or null. */
+  threadOfRow(row: HTMLElement, id: string): string | null;
+  /** Ask the server to move the chat service's read marker of `channel` through the message `id`, which stands in `threadId`. */
+  markReadInService(channel: string, id: string, threadId: string | null): Promise<Mark>;
   /** What the status line says of the service's `mark` for a message that was Done already; `also` follows it. */
   doneReadWords(mark: Mark, also: string): string;
   /** What the status line says of the service's `mark` for a message Shift+E marked Done; `also` follows it. */
@@ -101,6 +103,12 @@ export interface ReadCollapse<Pane> {
 export function createReadCollapse<Pane, Mark>(deps: ReadCollapseDependencies<Pane, Mark>): ReadCollapse<Pane> {
   async function readAndCollapse(pane: Pane, row: HTMLElement, ids: string[]): Promise<void> {
     const channel = String(deps.channelId());
+    const id = ids[ids.length - 1] as string;
+    // Captured from the row itself, before the fold and before any await (`#3470
+    // vibe-talk-system-messages`). The Done's write can outlast the row, the column and
+    // the channel, and the working column's lists never reliably held a right-column
+    // row or its cards in the first place.
+    const threadId = deps.threadOfRow(row, id);
     const folded = deps.foldForRead(pane, row);
     const wasDone = ids.every((id) => deps.isDone(id));
     // Marked Done here and drawn so before this returns; only its write is still on its way.
@@ -119,7 +127,7 @@ export function createReadCollapse<Pane, Mark>(deps: ReadCollapseDependencies<Pa
     };
     if (marking) await marking.catch(unsaying);
     if (!(await deps.doneSaved(ids))) return unsay();
-    const mark = await deps.markReadInService(channel, ids[ids.length - 1] as string);
+    const mark = await deps.markReadInService(channel, id, threadId);
     if (channel !== String(deps.channelId()) || !deps.statusSays(said)) return;
     deps.setStatus(wasDone ? deps.doneReadWords(mark, also) : deps.serviceReadWords(mark, also));
   }

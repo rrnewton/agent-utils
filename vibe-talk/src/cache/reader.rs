@@ -12,7 +12,10 @@ use super::coverage::{Head, Interval, Source};
 use super::rows::{self, CachedMessage, ChanKey, Scope};
 use super::schema::{apply_per_open, sqlite_code};
 use super::shadow::{Query, View};
-use super::{search, Account, CacheError, Counts, ThreadFact, ThreadFactReply, ThreadRecord};
+use super::{
+    search, Account, CacheError, CarriedTranscript, Counts, ThreadFact, ThreadFactReply,
+    ThreadRecord,
+};
 use crate::classification::Excluded;
 use crate::model::{MessageId, UserId};
 
@@ -703,11 +706,32 @@ pub(crate) fn definition_title_candidates(
     connection: &Connection,
     chan: &ChanKey,
 ) -> rusqlite::Result<Vec<(CachedMessage, String)>> {
+    title_candidates(
+        connection,
+        chan,
+        crate::system_threads::DEFINITION_TITLE_SEARCH_PHRASE,
+    )
+}
+
+/// [`definition_title_candidates`]'s question, for whichever fixed title
+/// `phrase` chooses candidates for (`#3470`). The evidence asks it twice,
+/// because the classification already judges a root for both titles and
+/// only the weekly one ever reached it from the copy: a Discord or bridge
+/// trace root carries no metadata for anybody to form a class from, and a
+/// Slack row a newer classless copy overwrote has lost the class it had,
+/// since the writer replaces `extra.thread` whole where the offered copy
+/// has one. Neither is a new policy, and neither is visible to the carried
+/// classes beside them, which is why this is a second query rather than a
+/// wider index.
+fn title_candidates(
+    connection: &Connection,
+    chan: &ChanKey,
+    phrase: &str,
+) -> rusqlite::Result<Vec<(CachedMessage, String)>> {
     let Some(chan_id) = chan_id(connection, chan)? else {
         return Ok(Vec::new());
     };
-    let query =
-        search::fts_query(&[crate::system_threads::DEFINITION_TITLE_SEARCH_PHRASE.to_owned()]);
+    let query = search::fts_query(&[phrase.to_owned()]);
     let mut statement = connection.prepare(&format!(
         "SELECT {MESSAGE_COLUMNS}, m.home_scope, m.thread_id \
          FROM (SELECT rowid AS r FROM message_fts \
@@ -740,6 +764,7 @@ fn thread_record(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<ThreadR
         reply_count_exact: row.get(at + 3)?,
         last_activity_ms: row.get(at + 4)?,
         held_name: row.get(at + 5)?,
+        held_name_observed: false,
     })
 }
 
@@ -821,10 +846,17 @@ pub(crate) fn held_name_records(
     Ok(records
         .into_iter()
         .map(|record| {
+            // Cloned rather than taken, because two records can name one
+            // root and each of them needs it (`#3470` delta review).
+            // Removing it handed the second record a rootless summary, and
+            // a rootless summary's name stands on its own, so a long root
+            // the first record had correctly refused classed the second
+            // thread whole. Nothing a consistent provider writes looks like
+            // this, which is no reason to leave a plain bug standing.
             let root = record
                 .root_id
                 .as_ref()
-                .and_then(|id| roots.remove(id.as_str()));
+                .and_then(|id| roots.get(id.as_str()).cloned());
             (record, root)
         })
         .collect())
@@ -948,32 +980,163 @@ pub(crate) fn held_root_for_thread(
         .optional()
 }
 
+/// The transcript classes this channel's whole rows carry (`#3470`), each
+/// with the home scope key of a row that carried it: what a resolver
+/// classes a trace from before the copy counts anything, whether or not
+/// anybody has recorded that trace yet.
+///
+/// `message_by_transcript_class` answers this on its own, and the query
+/// repeats the index's partial predicate word for word because the
+/// planner scans the table without it. `DISTINCT` reads only the index
+/// cursor, where the equivalent `GROUP BY` goes back to the table for
+/// `extra` on every row, and that's the difference between a resolve
+/// paying for the classed entries and one paying for their text. The home
+/// and the root stay in the distinct set on purpose. A trace root in Main
+/// and its entries in the thread scope then arrive as two rows, which lets
+/// the blocked-scope filter drop the entries without losing the root
+/// nobody doubted, and a busy day's entries still collapse to the one row
+/// they all repeat.
+///
+/// A row whose class won't parse is skipped rather than failing the
+/// resolve, and a root standing in `extra` as something other than text
+/// simply goes missing beside a class that still stands. The writer only ever serialises its own typed record,
+/// so neither shape is one a provider can produce; taking a whole channel
+/// away over corruption in one row's evidence would be the worse answer,
+/// and the row itself still stands for whatever else can place it. A
+/// thread id has to be nonempty text for the same reason, since an empty
+/// one names no thread a classification could hold.
+fn carried_transcripts(
+    connection: &Connection,
+    chan: &ChanKey,
+) -> rusqlite::Result<Vec<(CarriedTranscript, String)>> {
+    let Some(chan_id) = chan_id(connection, chan)? else {
+        return Ok(Vec::new());
+    };
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT json_extract(extra, '$.thread.id'),
+                json_extract(extra, '$.thread.class'), home_scope, thread_id,
+                (CASE WHEN is_root = 1 THEN message_id
+                      ELSE json_extract(extra, '$.thread.root_message_id') END)
+         FROM message
+         WHERE chan = ?1 AND json_extract(extra, '$.thread.class') IS NOT NULL
+           AND content_partial = 0
+           AND typeof(json_extract(extra, '$.thread.id')) = 'text'
+           AND json_extract(extra, '$.thread.id') <> ''",
+    )?;
+    let rows = statement
+        .query_map(params![chan_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, rusqlite::types::Value>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, rusqlite::types::Value>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let text = |value: rusqlite::types::Value| match value {
+        rusqlite::types::Value::Text(text) if !text.is_empty() => Some(text),
+        _ => None,
+    };
+    let mut carried: Vec<(CarriedTranscript, String)> = rows
+        .into_iter()
+        .filter_map(|(thread_id, class, home_scope, column, root)| {
+            let class =
+                serde_json::from_str::<crate::transcripts::ThreadClass>(&text(class)?).ok()?;
+            // The column answers where there is one, and the thread the
+            // row names in its `extra` answers otherwise: an unanswered
+            // root has no column, and asking `home_key` for a thread home
+            // without either would name the empty thread.
+            let home = home_key(&home_scope, column.or_else(|| Some(thread_id.clone())));
+            Some((
+                CarriedTranscript {
+                    thread_id,
+                    class,
+                    root_id: text(root).map(MessageId),
+                },
+                home,
+            ))
+        })
+        .collect();
+    // One thread can carry two classes — a root edited between days, an
+    // entry whose metadata disagrees with its root's title — and the
+    // classification keeps the first it meets unless the owner overrode
+    // one. Sorting here is what makes that choice the same on every
+    // resolve, rather than whatever order the index happened to walk.
+    carried.sort_by(|(left, left_home), (right, right_home)| {
+        (
+            &left.thread_id,
+            left_home,
+            left.root_id.as_ref().map(MessageId::as_str),
+            &left.class.agent,
+            &left.class.day,
+            left.class.source.as_str(),
+            &left.class.team,
+        )
+            .cmp(&(
+                &right.thread_id,
+                right_home,
+                right.root_id.as_ref().map(MessageId::as_str),
+                &right.class.agent,
+                &right.class.day,
+                right.class.source.as_str(),
+                &right.class.team,
+            ))
+    });
+    Ok(carried)
+}
+
 /// Everything one channel's classification can learn from the copy, in ONE
-/// read transaction (`#3470`): the weekly-title candidates, the plausible
-/// held names with their whole roots, and the joins that place either half.
+/// read transaction (`#3470`): the title candidates for both fixed
+/// titles, the plausible held names with their whole roots, the transcript
+/// classes whole rows carry, and the joins that place any of them.
 ///
-/// One snapshot because three reads can answer from three moments, and a
-/// candidate root joined by a record read a moment later is a thread the
-/// answer beside it may not hold. `threads` are the threads the caller
+/// One snapshot because separate reads can answer from separate moments,
+/// and a candidate root joined by a record read a moment later is a thread
+/// the answer beside it may not hold. `threads` are the threads the caller
 /// already knows from the store, whose roots only a record names; the joins
-/// also cover every candidate root and every held name, since the caller
-/// can't know which candidates are threadless until it has observed them.
-/// They don't cover every record in the channel. A channel's thread table is
-/// every thread it ever held, and a resolve shouldn't carry thousands of
-/// joins for threads nothing here classes.
+/// also cover every candidate root, every held name and every carried
+/// class, since the caller can't know which candidates are threadless until
+/// it has observed them. They don't cover every record in the channel. A
+/// channel's thread table is every thread it ever held, and a resolve
+/// shouldn't carry thousands of joins for threads nothing here classes.
 ///
-/// Carried transcript classes aren't here. Nothing indexes them, so finding
-/// the replies that carry one means reading every row's `extra` on every
-/// resolve; a page or an around read that meets such a row still teaches it,
-/// and the counts beside it are that read's to re-run.
+/// The carried classes are what this snapshot used to leave out, on the
+/// reasoning that a page meeting such a row would teach it and re-run the
+/// counts beside it. Nothing re-ran them. A cached thread list spent its
+/// limit on a trace it then dropped, All hid every trace row while its
+/// notice counted the trace as the one long thread, and layout kept the
+/// root standing while the timeline hid it — permanently, where no store
+/// remembered a decision between reads. Schema 9 indexes the class, so
+/// the resolver knows it before the copy counts anything, and without a
+/// store each read re-derives it from the copy instead of leaning on a
+/// recording that never happened. That also states the limit honestly:
+/// this evidence follows the copy, so evicting the last whole classed row
+/// loses the class while the thread record stands and still counts, and
+/// only a recording read before the eviction makes the decision durable.
 pub(crate) fn classification_evidence(
     connection: &Connection,
     chan: &ChanKey,
     threads: &[String],
 ) -> rusqlite::Result<super::RawClassificationEvidence> {
     let snapshot = connection.unchecked_transaction()?;
-    let candidates = definition_title_candidates(&snapshot, chan)?;
+    // The weekly roots first, and a root both questions chose only once.
+    // Order is the veto here as much as it is inside one message: a caller
+    // observes these in the order they stand, so a system row has to land
+    // before a transcript title for a thread that somehow holds both roots
+    // can write the class the veto exists to prevent.
+    let mut candidates = definition_title_candidates(&snapshot, chan)?;
+    let mut seen: std::collections::HashSet<MessageId> = candidates
+        .iter()
+        .map(|(row, _)| row.message.id.clone())
+        .collect();
+    for candidate in title_candidates(&snapshot, chan, crate::transcripts::TITLE_SEARCH_PHRASE)? {
+        if seen.insert(candidate.0.message.id.clone()) {
+            candidates.push(candidate);
+        }
+    }
     let held_names = held_name_records(&snapshot, chan, None)?;
+    let transcripts = carried_transcripts(&snapshot, chan)?;
     let roots: Vec<MessageId> = candidates
         .iter()
         .map(|(row, _)| row.message.id.clone())
@@ -982,6 +1145,11 @@ pub(crate) fn classification_evidence(
                 .iter()
                 .filter_map(|(record, _)| record.root_id.clone()),
         )
+        .chain(
+            transcripts
+                .iter()
+                .filter_map(|(carried, _)| carried.root_id.clone()),
+        )
         .collect();
     let mut wanted: Vec<String> = threads.to_vec();
     wanted.extend(
@@ -989,13 +1157,31 @@ pub(crate) fn classification_evidence(
             .iter()
             .map(|(record, _)| record.thread_id.clone()),
     );
+    wanted.extend(
+        transcripts
+            .iter()
+            .map(|(carried, _)| carried.thread_id.clone()),
+    );
     wanted.sort();
     wanted.dedup();
-    let joins = thread_joins(&snapshot, chan, &wanted, &roots)?;
+    let mut joins = thread_joins(&snapshot, chan, &wanted, &roots)?;
+    // The pairs the classed rows name directly, beside the records'. An
+    // unanswered trace root has no record to join through, and a trace
+    // whose record a scope erase took hasn't either, so without these the
+    // class would stand with nothing answering for its root.
+    joins.extend(transcripts.iter().filter_map(|(carried, _)| {
+        carried
+            .root_id
+            .clone()
+            .map(|root| (carried.thread_id.clone(), root))
+    }));
+    joins.sort();
+    joins.dedup();
     snapshot.finish()?;
     Ok(super::RawClassificationEvidence {
         candidates,
         held_names,
+        transcripts,
         joins,
     })
 }
@@ -1310,6 +1496,7 @@ pub(crate) fn thread(
                     reply_count_exact: row.get(2)?,
                     last_activity_ms: row.get(3)?,
                     held_name: row.get(4)?,
+                    held_name_observed: false,
                 })
             },
         )
@@ -1516,6 +1703,7 @@ pub(crate) fn thread_list(
                             reply_count_exact: row.get(12)?,
                             last_activity_ms: row.get(13)?,
                             held_name: row.get(14)?,
+                            held_name_observed: false,
                         },
                         root,
                     ))
@@ -1732,6 +1920,7 @@ pub(crate) fn pinned_threads(
                     reply_count_exact: row.get(3)?,
                     last_activity_ms: row.get(4)?,
                     held_name: row.get(5)?,
+                    held_name_observed: false,
                 })
             })?;
             for row in rows {

@@ -1325,6 +1325,11 @@ async fn main() -> anyhow::Result<()> {
     // `#549 own-read-stored`. The owner's own messages the live hub publishes are first seen
     // there, and their read state is decided in the background.
     tokio::spawn(vibe_talk::own_read::run(state.clone()));
+    // `#3470`. A publish the funnel held because the state store couldn't
+    // answer goes back through it once the store answers again; the task
+    // sleeps on the queue's wake, so a server whose store never refuses
+    // never runs it.
+    tokio::spawn(vibe_talk::ops::run_held_publishes(state.clone()));
     // `#232 upstream-mark-read`. Only a provider that can clear its own unread state gets the
     // loop; it is off for every channel until the owner sets one in Settings.
     if state.chat.supports_upstream_clear() {

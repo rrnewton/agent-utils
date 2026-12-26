@@ -3166,8 +3166,11 @@ test("`#624 voice-page-modularity`: the reply session routes, words the destinat
   }
   element("reply-text").value = "promoted";
   await session.sendReply();
+  // `#3470 vibe-talk-system-messages`: the destination forgets the thread, and the mark
+  // doesn't. Post-to-main doesn't join t1, so nothing surfaces it, which is exactly the
+  // send whose provider mark needs the guard.
   assert.deepStrictEqual(queued, [{ channel: "C1", threadId: null, postToMain: true, replyTo: "m1",
-    text: "promoted", marksRead: null }], "the ticked send did not go top-level with its answer kept");
+    text: "promoted", marksRead: null, marksReadThread: "t1" }], "the ticked send did not go top-level with its answer kept");
 });
 
 test("`#624 voice-page-modularity`: a reply that did not go is reported in the column it was sent from, and the unseen one is let go when it goes", () => {
@@ -3640,7 +3643,7 @@ test("`#624 voice-page-modularity`: a sent reply marks what it answers Done on t
     heldUnansweredRoot: () => null,
     outboxValues: () => [],
     chatServiceOf: () => "chat",
-    api: async () => ({ outcome: "scope_unknown" }),
+    api: async (path, options) => { log.push(["api", path, options.body]); return { outcome: "scope_unknown" }; },
     readableFailure: () => "why",
     serviceReadWords: () => "words",
   });
@@ -3650,7 +3653,13 @@ test("`#624 voice-page-modularity`: a sent reply marks what it answers Done on t
   assert.equal(owner.serviceMarkNotAsked("thread_channel"),
     "this channel is one thread of a larger space there, and its read marker covers the whole space.");
   assert.equal(owner.serviceMarkNotAsked("marked"), null);
-  const mark = await owner.markReadInService("C1", "m1");
+  const mark = await owner.markReadInService("C1", "m1", "t1");
+  // `#3470 vibe-talk-system-messages`: the captured thread rides with the mark, and a
+  // message in no thread names none rather than a null the server would have to guess at.
+  await owner.markReadInService("C1", "m2", null);
+  assert.deepStrictEqual(log.slice(-2), [
+    ["api", "/api/v1/channels/C1/upstream-read", { message_id: "m1", thread_id: "t1", after_reply: true }],
+    ["api", "/api/v1/channels/C1/upstream-read", { message_id: "m2", after_reply: true }]]);
   assert.deepStrictEqual(mark, { service: "chat", asked: true, marked: false, already: false,
     why: "it cannot say whether its read marker covers more than this channel." },
   "the service was asked where it cannot say what its marker covers");

@@ -64,7 +64,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, PoisonError};
 
 use crate::chat::{ChatError, UpstreamReadScope};
-use crate::model::{ChannelId, ChannelInfo, MessageId};
+use crate::model::{ChannelId, ChannelInfo, Message, MessageId};
 use crate::read_reason::ReadReason;
 use crate::state::AppState;
 use crate::store::StoreError;
@@ -294,12 +294,27 @@ pub struct VoiceMark {
 /// the answer does not wait for it; its failure is logged. It is [`mark_upstream`], so a channel
 /// whose marker covers more than the channel, or whose provider cannot say, is not marked there:
 /// with "Ask me before the voice agent sends" off nobody is watching to object.
+///
+/// `first` is the first part as it landed, and the thread it joined guards both halves
+/// (`#3470 vibe-talk-system-messages`). The tool carries no thread, so this is the only word
+/// the post itself gives about where the answered message stands. A target nothing can place
+/// whose post didn't land in a thread — a reply by edge, mostly — stays unguarded, which is
+/// the same shape the channel cursor accepted for a caller that names no thread.
 pub async fn after_voice_send(
     state: &AppState,
     channel: &ChannelInfo,
     reply_to: &str,
+    first: &Message,
 ) -> VoiceMark {
     let message = MessageId(reply_to.to_owned());
+    // Only a thread this post joined. A first part that roots its thread
+    // started one, and its continuation thread says nothing about where
+    // the answered message stands.
+    let joined = first
+        .thread
+        .as_ref()
+        .filter(|thread| !thread.is_root)
+        .map(|thread| thread.id.clone());
     // `#3453`: the surfacing hook runs before this, so a weekly envelope is
     // ordinarily in an ordinary thread by now — but a legacy mark on it
     // would keep its old instant through this write, and an automatic mark
@@ -307,10 +322,12 @@ pub async fn after_voice_send(
     // first is what makes the Done stick. Where the surfacing failed, the
     // mark still lands and the timed read drops it, surfacing included.
     // Surfacing normally ran first, but a hook that couldn't class the
-    // thread leaves this writing Done for infrastructure, and the
-    // upstream move would stand where the local mark drops on read.
-    // A classification that can't load skips both halves.
-    if crate::ops::is_system_id(state, &channel.id, &message, None)
+    // thread noted nothing, which leaves this writing Done for
+    // infrastructure where the copy can't place the target either, and
+    // the upstream move would stand where the local mark drops on read.
+    // The joined thread is what lets the guard refuse that case. A
+    // classification that can't load skips both halves.
+    if crate::ops::is_system_id(state, &channel.id, &message, joined.as_deref())
         .await
         .is_none_or(|system| system)
     {
@@ -319,7 +336,8 @@ pub async fn after_voice_send(
             upstream: None,
         };
     }
-    if let Ok(classification) = crate::ops::resolved_classification(state, &channel.id, true).await
+    if let Ok(classification) =
+        crate::ops::resolved_classification(state, &channel.id, crate::ops::Writes::Store).await
     {
         if let Err(error) = crate::ops::renew_stale_ids(
             state,
@@ -357,7 +375,7 @@ pub async fn after_voice_send(
         let state = state.clone();
         let channel = channel.id.clone();
         tokio::spawn(async move {
-            let marked = mark_upstream(&state, &channel, &message, None).await;
+            let marked = mark_upstream(&state, &channel, &message, joined.as_deref()).await;
             if let Err(error) = &marked {
                 tracing::warn!(
                     channel = %channel,

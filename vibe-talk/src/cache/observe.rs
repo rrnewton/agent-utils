@@ -758,10 +758,19 @@ fn listing(
 }
 
 /// The thread records a page carries, and their roots as rows. A narrowed Slack channel has no
-/// threads of its own. A record keeps the name the provider holds separately for its thread where
-/// the root couldn't explain it as a derived title (`#3470`): this read is the only one that can
-/// know the difference, because it's the one holding the summary and its root together, and a
-/// derived title stored here would class a conversation on some later read that can't tell.
+/// threads of its own. A record carries what its summary proved about the name the provider
+/// holds separately for the thread (`#3470`): this read is the only one that can know, because
+/// it's the one holding the summary and its root together, and a derived title stored here would
+/// class a conversation on some later read that can't tell. Proving there's no such name counts
+/// as an answer rather than as silence, since a forum thread renamed to a title its root
+/// explains has to be able to take the weekly name off its record — without a store, where the
+/// decision is supposed to follow the copy's evidence, it otherwise stayed hidden for good and
+/// the list went on titling it with the name nobody holds any more.
+///
+/// A root this page holds only as a push snippet answers nothing, however the summary reads. A
+/// truncated text can't reliably explain a title, and it can't reliably fail to either, so
+/// letting it move the name's clock would let a partial copy clear a name a whole read kept, or
+/// keep a derivation the whole root would have explained.
 fn threads(shape: Shape, page: &TimelinePage, observed_ms: i64) -> Vec<Observation> {
     let summaries: Vec<_> = page.threads.iter().chain(page.thread.iter()).collect();
     let mut out = Vec::new();
@@ -771,13 +780,29 @@ fn threads(shape: Shape, page: &TimelinePage, observed_ms: i64) -> Vec<Observati
             .filter_map(|summary| {
                 let last_activity_ms = crate::clock::instant_ms(&summary.updated_at)
                     .or_else(|| summary.root.as_ref().and_then(created_ms))?;
+                let (held_name, held_name_observed) = if summary
+                    .root
+                    .as_ref()
+                    .is_some_and(|root| page.partial.contains(&root.id))
+                {
+                    (None, false)
+                } else {
+                    match crate::system_threads::held_name_of_summary(summary) {
+                        crate::system_threads::HeldNameObservation::Unknown => (None, false),
+                        crate::system_threads::HeldNameObservation::Named(name) => {
+                            (Some(name), true)
+                        }
+                        crate::system_threads::HeldNameObservation::None => (None, true),
+                    }
+                };
                 Some(ThreadRecord {
                     thread_id: summary.id.clone(),
                     root_id: summary.root.as_ref().map(|root| root.id.clone()),
                     reply_count: summary.reply_count,
                     reply_count_exact: summary.reply_count_exact,
                     last_activity_ms,
-                    held_name: crate::system_threads::held_name_of_summary(summary),
+                    held_name,
+                    held_name_observed,
                 })
             })
             .collect();
@@ -1225,7 +1250,13 @@ mod tests {
                 // the name stands on its own.
                 summary("rootless", &fixed, None),
                 summary("ordinary", "Weekly planning", None),
+                // The two summaries that answer nothing: a provider that
+                // gave no title, and a root this page holds only as a push
+                // snippet, which can't reliably explain a title.
+                summary("blank", "   ", Some(held("blank", "ask here"))),
+                summary("snippet", "ask here", Some(held("snippet", "ask here"))),
             ],
+            partial: vec![MessageId("snippet".to_owned())],
             ..TimelinePage::default()
         };
         let got = timeline(
@@ -1241,14 +1272,27 @@ mod tests {
         assert_eq!(
             threads
                 .iter()
-                .map(|t| (t.thread_id.as_str(), t.held_name.as_deref()))
+                .map(|t| {
+                    (
+                        t.thread_id.as_str(),
+                        t.held_name.as_deref(),
+                        t.held_name_observed,
+                    )
+                })
                 .collect::<Vec<_>>(),
             [
-                ("forum", Some(fixed.as_str())),
-                ("derived", None),
-                ("rootless", Some(fixed.as_str())),
-                ("ordinary", Some("Weekly planning")),
-            ]
+                ("forum", Some(fixed.as_str()), true),
+                // The derived title is an answer rather than silence: the
+                // root stands beside it and explains it, so this is the
+                // observation that takes a weekly name off a record when
+                // somebody renames the thread to its root's own text.
+                ("derived", None, true),
+                ("rootless", Some(fixed.as_str()), true),
+                ("ordinary", Some("Weekly planning"), true),
+                ("blank", None, false),
+                ("snippet", None, false),
+            ],
+            "a summary that proved nothing claimed to, or one that proved there's no name didn't"
         );
         assert_eq!(
             threads[2].root_id, None,

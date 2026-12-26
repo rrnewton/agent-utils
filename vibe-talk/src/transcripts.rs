@@ -72,6 +72,17 @@ pub struct ThreadClass {
 /// The `event_type` the bridge files trace metadata under (#832).
 pub const TRACE_EVENT_TYPE: &str = "agentctl_trace";
 
+/// What the message copy's trigram index is asked for when it chooses
+/// transcript-title candidates (`#3470`): the fixed middle of the title,
+/// and nothing more. The agent's name and the day stand on either side of
+/// it, so they're no part of a question that has to find every agent's
+/// trace, and the index holds folded drawn text rather than a root's raw
+/// content in any case. A candidate is only ever a candidate, exactly as
+/// a weekly-title candidate is: whoever observes one judges the root's
+/// whole text through [`class_of_title`], which is what stops a long root
+/// discussing main session traces from classing its own conversation.
+pub(crate) const TITLE_SEARCH_PHRASE: &str = "main session trace";
+
 /// The design cap on one trace metadata payload, in bytes (section 2.1):
 /// at most 8 reply references, whole payload under 2 KB, far inside the
 /// transport shim's 8 KB. A payload past this is not read as metadata.

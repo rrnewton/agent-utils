@@ -1215,6 +1215,7 @@ mod tests {
                         reply_count_exact: true,
                         last_activity_ms: T0 - 6_000,
                         held_name: None,
+                        held_name_observed: false,
                     })
                     .collect(),
                 observed_ms: T0,

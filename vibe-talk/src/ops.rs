@@ -464,12 +464,35 @@ pub(crate) fn prepared_body(
 ///
 /// The rendered body and its heading are cleared: only this server's renderer writes HTML a page
 /// inserts, and it does so on the way out to each page (`live::judge`).
+///
+/// Answers whether the store wouldn't answer the classification, which
+/// the caller hands to the hub publish beside the message (`#3470`). That
+/// bool is the whole of the recovery: the funnel holds a publish it would
+/// otherwise drop, and a caller that throws the answer away gets the old
+/// behaviour, where a definition answer vanished and an adapter was told
+/// it had sent a duplicate.
 pub(crate) async fn prepare_arrival(
     state: &AppState,
     scope: crate::auth::Scope,
     channel: &ChannelId,
     message: &mut Message,
-) {
+) -> bool {
+    prepare_arrival_with_thread_name(state, scope, channel, message, None).await
+}
+
+/// [`prepare_arrival`] where the provider also holds a name for the
+/// message's thread, as Discord's Gateway does for every thread it syncs
+/// (`#3470`). The name teaches the classification before surfacing runs,
+/// so a forum reply classes from the name Discord holds rather than
+/// staying unknown until a summary read fills the copy, and an owner's
+/// reply in that thread still surfaces it.
+pub(crate) async fn prepare_arrival_with_thread_name(
+    state: &AppState,
+    scope: crate::auth::Scope,
+    channel: &ChannelId,
+    message: &mut Message,
+    thread_name: Option<&str>,
+) -> bool {
     message.content_html = String::new();
     message.heading = None;
     // `#3453`: an adapter or a tail can't assert a system class. Scrubbing
@@ -492,26 +515,35 @@ pub(crate) async fn prepare_arrival(
     // check, since no stamp can rewrite its words; a later read restores the
     // thread, and that one message just doesn't arrive as an event.
     // A message this server posted itself surfaces nothing inbound — the
-    // post path knows who asked for it, and this echo doesn't. A store that
-    // can't answer doesn't lose the message: the hub and the cache still
-    // take it, and egress fails closed on its own.
-    match classification_for_message(
+    // post path knows who asked for it, and this echo doesn't. A store
+    // that can't answer doesn't lose the message, though not for the
+    // reason this comment used to give (`#3470`): the hub doesn't take a
+    // trace-classed reply at all, since the funnel drops it ahead of the
+    // cache and both tails, and egress never sees it to fail closed over.
+    // The caller carries the failure to the funnel instead, which holds
+    // exactly the publish it would have dropped.
+    let unclassed = match classification_for_message_inner(
         state,
         channel,
         message,
-        true,
+        Writes::Store,
         !state.live.is_self_posted(&message.id),
+        false,
+        thread_name,
     )
     .await
     {
-        Ok(classification) if classification.has_system_row_for(message) => {
-            classification.stamp_message(message);
+        Ok(classification) => {
+            if classification.has_system_row_for(message) {
+                classification.stamp_message(message);
+            }
+            false
         }
-        Ok(_) => {}
         Err(error) => {
-            tracing::warn!(%error, "a live arrival could not be classed; it is published unclassed");
+            tracing::warn!(%error, "a live arrival could not be classed; the funnel holds what it would drop");
+            true
         }
-    }
+    };
     // `#934 voice-page-reply-parent-arrow`. A reply this server posted, arriving as one.
     state.reply_pointers.fill(std::slice::from_mut(message));
     message.spoken_time = crate::clock::spoken(&message.timestamp, &state.config.timezone);
@@ -522,30 +554,97 @@ pub(crate) async fn prepare_arrival(
         jiff::Timestamp::now().as_millisecond(),
     );
     attach_message_hues(state, scope, channel, std::slice::from_mut(message)).await;
+    unclassed
+}
+
+/// What a classification may write down (`#3470`).
+///
+/// A bool said this badly, because `false` carried two different callers.
+/// A copy read such as layout, pins or labels doesn't write the store, and
+/// the test credential mustn't write anything at all, memory included.
+/// Treating both alike meant a surfacing only layout derived wasn't noted
+/// anywhere, so the thread hid whole again once the owner's reply left the
+/// copy. The distinction lives here rather than in
+/// [`crate::classification::Classification`], whose methods only ever ask
+/// whether the store may be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Writes {
+    /// A recording read or a producer: the store takes what the view
+    /// proves, and a surfacing is noted in this process beside it.
+    Store,
+    /// A surface that doesn't record, such as a copy read or naming. The
+    /// store isn't touched, but a surfacing is still noted in this
+    /// process, because the reply that proved it may not stand in the
+    /// copy on the next read. That note isn't just a delay, since
+    /// [`surface_held_owner_replies`] records an in-process surfacing when
+    /// a later caller may write the store.
+    Memory,
+    /// The test credential, whose reads write nothing at all. Its answer
+    /// still stands in the view it was given, so it reads what an ordinary
+    /// caller would without leaving anything behind.
+    Nothing,
+}
+
+impl Writes {
+    /// What `caller` may write on a surface that records what it proves.
+    pub(crate) fn for_caller(caller: crate::auth::Scope) -> Self {
+        if caller == crate::auth::Scope::TestRead {
+            Self::Nothing
+        } else {
+            Self::Store
+        }
+    }
+
+    /// What `caller` may write on a surface that doesn't record. A caller
+    /// the surface knows keeps the test credential's defence in the code
+    /// itself, rather than resting on which routes happen to admit it.
+    pub(crate) fn in_memory_for(caller: crate::auth::Scope) -> Self {
+        if caller == crate::auth::Scope::TestRead {
+            Self::Nothing
+        } else {
+            Self::Memory
+        }
+    }
+
+    /// Whether the store may be written, which is all the classification
+    /// itself asks.
+    pub(crate) fn store(self) -> bool {
+        self == Self::Store
+    }
+
+    /// Whether a surfacing may be noted in this process.
+    pub(crate) fn notes(self) -> bool {
+        self != Self::Nothing
+    }
 }
 
 /// One channel's classification, resolved whole (`#3470`): the store's rows,
-/// the copy's weekly-title candidates judged through the typed entry
-/// point, and surfacing re-derived from the held replies of every system
-/// thread that leaves standing.
+/// the copy's title candidates judged through the typed entry points, the
+/// transcript classes its whole rows carry, and surfacing re-derived from
+/// the held replies of every system thread that leaves standing.
 ///
 /// This is the one resolver every raw surface asks, including the ones
 /// holding no rows at all. Without it channel layout counted a title-only
 /// root the timeline hid, a Main page couldn't surface a thread whose
 /// owner reply it doesn't carry, and without a store neither ever
 /// happened, since nothing remembered a decision between reads. An
-/// unavailable store isn't an error here: the view starts empty, the
-/// candidates class what the copy proves, and an owner's held reply
-/// surfaces its thread for that read, every read. A configured store that
+/// unavailable store isn't an error here: the view starts empty, the copy
+/// classes what it proves, and an owner's held reply
+/// surfaces its thread, noted in this process unless the caller is the
+/// test credential. A configured store that
 /// can't answer still propagates, because failing open would show
 /// infrastructure as ordinary work exactly when something's wrong.
 ///
 /// The copy answers one snapshot (`#3470` cold review): whole title
 /// candidates from its trigram index, the provider-held names it now keeps
-/// beside their roots, and the thread records' joins. A forum name
-/// therefore reaches layout, pins, dismissal and egress without a store,
-/// and a threadless candidate root promotes straight into the thread a
-/// held reply put it in.
+/// beside their roots, the transcript classes its classed rows carry, and
+/// the joins its records and those rows name. A forum name therefore
+/// reaches layout, pins, dismissal and egress without a store, and a
+/// threadless candidate root promotes straight into the thread a held
+/// reply put it in. A trace reaches them the same way, which it didn't
+/// while nothing indexed its class: whichever surface the owner opened
+/// first decided what they saw, since the counts beside a read that met a
+/// trace row had already been made without it.
 ///
 /// # Errors
 ///
@@ -553,10 +652,10 @@ pub(crate) async fn prepare_arrival(
 pub(crate) async fn resolved_classification(
     state: &AppState,
     channel: &ChannelId,
-    record: bool,
+    writes: Writes,
 ) -> Result<crate::classification::Classification, OpError> {
-    let mut classification = classification_base(state, channel, record).await?;
-    surface_all_held(state, channel, &mut classification, record).await?;
+    let mut classification = classification_base(state, channel, writes).await?;
+    surface_all_held(state, channel, &mut classification, writes).await?;
     Ok(classification)
 }
 
@@ -565,7 +664,7 @@ pub(crate) async fn resolved_classification(
 async fn classification_base(
     state: &AppState,
     channel: &ChannelId,
-    record: bool,
+    writes: Writes,
 ) -> Result<crate::classification::Classification, OpError> {
     let mut classification =
         crate::classification::Classification::load(&*state.store, channel).await?;
@@ -580,10 +679,17 @@ async fn classification_base(
         .classification_evidence(channel, &known)
         .await;
     // Joins first, so a threadless candidate promotes as it's observed;
-    // summaries before candidates, as a page teaches; joins again at the
-    // end for a rootless summary whose root only the record names.
+    // summaries before candidates, as a page teaches; the carried
+    // transcript classes after both, and joins again at the end for a
+    // rootless summary whose root only the record names. That middle step
+    // is the load-bearing one. System evidence has to land first, because
+    // the classification refuses a transcript class for a thread holding a
+    // system row, surfaced included, and teaching the classes earlier would
+    // write the transcript row the veto exists to prevent. Surfacing runs
+    // after this whole base, so a thread that holds both classes still comes
+    // back ordinary once the owner joins it.
     classification
-        .observe_thread_roots(&*state.store, &evidence.joins, record)
+        .observe_thread_roots(&*state.store, &evidence.joins, writes.store())
         .await?;
     let summaries: Vec<crate::threads::ThreadSummary> = evidence
         .held_names
@@ -591,7 +697,7 @@ async fn classification_base(
         .map(|held| held.summary.clone())
         .collect();
     classification
-        .observe_summaries(&*state.store, &summaries, record)
+        .observe_summaries(&*state.store, &summaries, writes.store())
         .await?;
     let named: Vec<(String, MessageId)> = evidence
         .held_names
@@ -603,15 +709,23 @@ async fn classification_base(
         })
         .collect();
     classification
-        .observe_thread_roots(&*state.store, &named, record)
+        .observe_thread_roots(&*state.store, &named, writes.store())
         .await?;
     if !evidence.candidates.is_empty() {
         classification
-            .observe_messages(&*state.store, &evidence.candidates, record)
+            .observe_messages(&*state.store, &evidence.candidates, writes.store())
             .await?;
     }
+    let transcripts: Vec<(String, crate::transcripts::ThreadClass)> = evidence
+        .transcripts
+        .iter()
+        .map(|carried| (carried.thread_id.clone(), carried.class.clone()))
+        .collect();
     classification
-        .observe_thread_roots(&*state.store, &evidence.joins, record)
+        .observe_transcripts(&*state.store, &transcripts, writes.store())
+        .await?;
+    classification
+        .observe_thread_roots(&*state.store, &evidence.joins, writes.store())
         .await?;
     Ok(classification)
 }
@@ -623,10 +737,10 @@ async fn surface_all_held(
     state: &AppState,
     channel: &ChannelId,
     classification: &mut crate::classification::Classification,
-    record: bool,
+    writes: Writes,
 ) -> Result<(), OpError> {
     let threads: Vec<String> = classification.system_thread_ids().into_iter().collect();
-    surface_held_owner_replies(state, channel, classification, &threads, record).await?;
+    surface_held_owner_replies(state, channel, classification, &threads, writes).await?;
     Ok(())
 }
 
@@ -640,9 +754,11 @@ async fn surface_all_held(
 /// this server's copy doesn't hold at all still can't surface anything
 /// until some read reaches that stretch.
 ///
-/// `record: false` is the test credential, whose reads write nothing; the
-/// decision still stands in memory, which is why the classification travels
-/// back to the caller for its counts instead of being reloaded. A store error
+/// [`Writes::Nothing`] is the test credential, whose reads write nothing;
+/// the decision still stands in this view, which is why the classification
+/// travels back to the caller for its counts instead of being reloaded.
+/// [`Writes::Memory`] is a surface that doesn't record, such as naming,
+/// and it still notes a surfacing in this process. A store error
 /// propagates, because failing open would show infrastructure as ordinary
 /// unread work exactly when something's already wrong.
 ///
@@ -651,19 +767,67 @@ async fn surface_all_held(
 /// a later slice owns that gate, with a flag of its own or none at all; the raw
 /// timeline route reads through [`timeline_classed`], which resolves this
 /// same view before the copy counts anything and teaches it the page after.
-/// A behind read's live events are this function's caller, and they stamp
-/// with [`crate::classification::Classification::stamp_page_for_hub`],
+/// A behind read's live events ask [`classification_for_request_page`]
+/// instead, which knows whether the page is a thread detail, and they
+/// stamp with [`crate::classification::Classification::stamp_page_for_hub`],
 /// since adding a transcript class to a reply would change what the hub
 /// funnel drops.
 pub(crate) async fn classification_for_page(
     state: &AppState,
     channel: &ChannelId,
     page: &crate::threads::TimelinePage,
-    record: bool,
+    writes: Writes,
 ) -> Result<crate::classification::Classification, OpError> {
-    let mut classification = classification_base(state, channel, record).await?;
-    teach_page(state, channel, &mut classification, page, record).await?;
+    let mut classification = classification_base(state, channel, writes).await?;
+    teach_page(state, channel, &mut classification, page, writes).await?;
     Ok(classification)
+}
+
+/// [`classification_for_page`] for a page whose request is known
+/// (`#3470`), unstamped.
+///
+/// A thread detail needs the record's root id where bridge replies carry
+/// none, and it may reach neither the root nor the owner's reply, so it
+/// can't class as a channel page does. The timeline always dispatched on
+/// the request; the relist and the behind page didn't, which is how a
+/// trace-classed reply in a thread-detail page reached the funnel
+/// unstamped even with the store healthy. Unstamped because a hub page
+/// mustn't gain transcript classes, which is why these callers can't use
+/// [`classify_thread_page`] as it stands.
+///
+/// # Errors
+///
+/// As [`classification_for_page`].
+pub(crate) async fn classification_for_request_page(
+    state: &AppState,
+    channel: &ChannelId,
+    request: &crate::threads::TimelineRequest,
+    page: &crate::threads::TimelinePage,
+    writes: Writes,
+) -> Result<crate::classification::Classification, OpError> {
+    let mut classification = classification_base(state, channel, writes).await?;
+    teach_request_page(state, channel, &mut classification, request, page, writes).await?;
+    Ok(classification)
+}
+
+/// Teach a classification what `page` proves, as the view `request` asked
+/// for needs it taught: a thread detail from its held root as well, and
+/// every other page from the roots the hub alone holds beside its own
+/// rows.
+async fn teach_request_page(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    request: &crate::threads::TimelineRequest,
+    page: &crate::threads::TimelinePage,
+    writes: Writes,
+) -> Result<(), OpError> {
+    match (&request.thread_id, request.view) {
+        (Some(thread_id), crate::threads::TimelineView::Thread) => {
+            teach_thread_page(state, channel, classification, page, thread_id, writes).await
+        }
+        _ => teach_page(state, channel, classification, page, writes).await,
+    }
 }
 
 /// Teach a classification what `page` proves, then surface what the page
@@ -671,27 +835,58 @@ pub(crate) async fn classification_for_page(
 /// [`classification_for_page`], for a caller that resolved the view before
 /// it read (`#3470`). The held replies are asked again even where the
 /// resolved view already asked them, because the page may class a thread
-/// the copy's candidates couldn't — a provider summary's held name, say —
+/// the copy's evidence couldn't — a provider summary's held name the copy
+/// hasn't seen yet, say —
 /// and an owner's reply may have landed while the read ran.
 async fn teach_page(
     state: &AppState,
     channel: &ChannelId,
     classification: &mut crate::classification::Classification,
     page: &crate::threads::TimelinePage,
-    record: bool,
+    writes: Writes,
 ) -> Result<(), OpError> {
+    // The roots only the hub holds, before the page itself (`#3470`). A
+    // root published a moment ago may not have reached the copy, and a
+    // relist, a behind page or a Flat read whose reply names that root
+    // classed the reply as nothing and handed the funnel a trace class to
+    // drop. Hub only, deliberately: the copy's title candidates and held
+    // names in `classification_base` already cover a root the copy holds
+    // whole, and a page's replies name dozens of ordinary threads whose
+    // roots nobody should pay a cache query each for. Summary roots count
+    // as in hand, so a remembered root can't win over the copy this page
+    // read just now. The text is what's taught, never a hub stamp, which
+    // is what keeps an ordinary read following the copy's evidence when a
+    // forum thread is renamed.
+    let mut evidence = page.messages.clone();
+    evidence.extend(
+        page.threads
+            .iter()
+            .chain(page.thread.iter())
+            .chain(page.counted_threads.iter().flatten())
+            .filter_map(|summary| summary.root.clone()),
+    );
+    observe_held_roots(
+        state,
+        channel,
+        classification,
+        &evidence,
+        None,
+        writes,
+        true,
+    )
+    .await?;
     // What the provider counted from, before its own rows (`#3470` cold
     // review): a sole forum thread past the limit carries its held name
     // there, and a remembered Slack root shouldn't win over the copy the
     // page read just now.
     if let Some(counted) = &page.counted_threads {
         classification
-            .observe_summaries(&*state.store, counted, record)
+            .observe_summaries(&*state.store, counted, writes.store())
             .await?;
     }
-    observe_page_whole(state, classification, page, record).await?;
-    surface_owner_replies(state, channel, classification, &page.messages, record).await?;
-    surface_all_held(state, channel, classification, record).await?;
+    observe_page_whole(state, classification, page, writes).await?;
+    surface_owner_replies(state, channel, classification, &page.messages, writes).await?;
+    surface_all_held(state, channel, classification, writes).await?;
     Ok(())
 }
 
@@ -705,11 +900,11 @@ async fn observe_page_whole(
     state: &AppState,
     classification: &mut crate::classification::Classification,
     page: &crate::threads::TimelinePage,
-    record: bool,
+    writes: Writes,
 ) -> Result<(), OpError> {
     if page.partial.is_empty() {
         classification
-            .observe_page(&*state.store, page, record)
+            .observe_page(&*state.store, page, writes.store())
             .await?;
         return Ok(());
     }
@@ -718,21 +913,34 @@ async fn observe_page_whole(
         .messages
         .retain(|message| !page.partial.contains(&message.id));
     classification
-        .observe_page(&*state.store, &whole, record)
+        .observe_page(&*state.store, &whole, writes.store())
         .await?;
     Ok(())
 }
 
 /// [`classification_for_page`] for a bare list of messages: the same load, observation,
 /// surfacing and stamp, for the routes that serve no summaries.
+///
+/// Noise is marked again from the taught view, because `/messages` and
+/// `/page` are this function's only callers and both read a window whose
+/// noise was judged from the store before anyone classed it (`#3470`). A
+/// placeholder in a thread this very answer surfaced therefore went out
+/// without its flag, and only the second read got it right. The stamp
+/// comes first, since a stale system stamp on the copy would otherwise
+/// keep the noise judge from seeing an ordinary thread at all, while
+/// [`noise_for`]'s own system sets keep genuine infrastructure out of
+/// noise whatever the stamp says.
 pub(crate) async fn classify_messages(
     state: &AppState,
     channel: &ChannelId,
     messages: &mut [Message],
-    record: bool,
+    writes: Writes,
 ) -> Result<crate::classification::Classification, OpError> {
-    let classification = classification_for_messages(state, channel, messages, record).await?;
+    let classification = classification_for_messages(state, channel, messages, writes).await?;
     classification.stamp_messages(messages);
+    noise_for(state, channel, &classification)
+        .await
+        .mark(messages);
     Ok(classification)
 }
 
@@ -742,14 +950,28 @@ pub(crate) async fn classification_for_messages(
     state: &AppState,
     channel: &ChannelId,
     messages: &[Message],
-    record: bool,
+    writes: Writes,
 ) -> Result<crate::classification::Classification, OpError> {
-    let mut classification = classification_base(state, channel, record).await?;
+    let mut classification = classification_base(state, channel, writes).await?;
+    // The roots only the hub holds, as a page teaches them (`#3470`): a
+    // window or a page step whose reply names a root published a moment
+    // ago shouldn't serve that reply as ordinary, and asking the hub in
+    // one batch costs no cache read.
+    observe_held_roots(
+        state,
+        channel,
+        &mut classification,
+        messages,
+        None,
+        writes,
+        true,
+    )
+    .await?;
     classification
-        .observe_messages(&*state.store, messages, record)
+        .observe_messages(&*state.store, messages, writes.store())
         .await?;
-    surface_owner_replies(state, channel, &mut classification, messages, record).await?;
-    surface_all_held(state, channel, &mut classification, record).await?;
+    surface_owner_replies(state, channel, &mut classification, messages, writes).await?;
+    surface_all_held(state, channel, &mut classification, writes).await?;
     Ok(classification)
 }
 
@@ -763,10 +985,11 @@ pub(crate) async fn classification_for_messages(
 /// `extra` is a root the caller knows from somewhere else — a thread
 /// record's, where bridge replies may carry no root id of their own.
 ///
-/// This isn't what every read does, on purpose. A page's replies name
-/// dozens of ordinary threads, and looking each root up would cost a cache
-/// read per page for threads whose roots the page's own summaries already
-/// carry or nobody needs classed.
+/// The cache half isn't what every read does, on purpose. A page's replies
+/// name dozens of ordinary threads, and looking each root up would cost a
+/// cache read per page for threads whose roots the page's own summaries
+/// already carry or nobody needs classed; every read asks the hub, which
+/// answers the whole list under one lock.
 ///
 /// # Errors
 ///
@@ -776,11 +999,46 @@ pub(crate) async fn classify_messages_with_held_roots(
     channel: &ChannelId,
     messages: &mut [Message],
     extra: Option<(&str, &MessageId)>,
-    record: bool,
+    writes: Writes,
 ) -> Result<crate::classification::Classification, OpError> {
-    let mut classification = classification_base(state, channel, record).await?;
-    teach_messages_with_held_roots(state, channel, &mut classification, messages, extra, record)
+    let mut classification = classification_base(state, channel, writes).await?;
+    teach_messages_with_held_roots(state, channel, &mut classification, messages, extra, writes)
         .await?;
+    classification.stamp_messages(messages);
+    Ok(classification)
+}
+
+/// [`classify_messages_with_held_roots`] for copies the live hub itself
+/// holds (`#3470`): a replay tail, whose stamps this server put there.
+///
+/// The stamps teach the view in memory, after the text and before
+/// surfacing, so a forum thread whose cache offer is still queued doesn't
+/// leak to a hidden subscriber and an owner's reply in the same tail still
+/// brings the whole exchange back. An ordinary read asks the function
+/// above instead and goes on following the copy's evidence, which is what
+/// makes a rename work there.
+///
+/// # Errors
+///
+/// As [`classify_messages_with_held_roots`].
+pub(crate) async fn classify_hub_messages_with_held_roots(
+    state: &AppState,
+    channel: &ChannelId,
+    messages: &mut [Message],
+    writes: Writes,
+) -> Result<crate::classification::Classification, OpError> {
+    let mut classification = classification_base(state, channel, writes).await?;
+    let copies = messages.to_vec();
+    teach_messages_inner(
+        state,
+        channel,
+        &mut classification,
+        messages,
+        None,
+        writes,
+        Some(&copies),
+    )
+    .await?;
     classification.stamp_messages(messages);
     Ok(classification)
 }
@@ -794,15 +1052,73 @@ async fn teach_messages_with_held_roots(
     classification: &mut crate::classification::Classification,
     messages: &[Message],
     extra: Option<(&str, &MessageId)>,
-    record: bool,
+    writes: Writes,
 ) -> Result<(), OpError> {
-    observe_held_roots(state, channel, classification, messages, extra, record).await?;
+    teach_messages_inner(
+        state,
+        channel,
+        classification,
+        messages,
+        extra,
+        writes,
+        None,
+    )
+    .await
+}
+
+/// [`teach_messages_with_held_roots`] where `hub_copies` are copies the hub
+/// holds, whose text and stamps a live decision may trust (`#3470`).
+/// `None` is every ordinary read, and the distinction is load-bearing
+/// rather than a flag for convenience: only a hub copy can carry this
+/// server's own stamp, so only these copies may teach one.
+async fn teach_messages_inner(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    messages: &[Message],
+    extra: Option<(&str, &MessageId)>,
+    writes: Writes,
+    hub_copies: Option<&[Message]>,
+) -> Result<(), OpError> {
+    let roots = observe_held_roots(
+        state,
+        channel,
+        classification,
+        messages,
+        extra,
+        writes,
+        false,
+    )
+    .await?;
     classification
-        .observe_messages(&*state.store, messages, record)
+        .observe_messages(&*state.store, messages, writes.store())
         .await?;
-    surface_owner_replies(state, channel, classification, messages, record).await?;
+    if let Some(copies) = hub_copies {
+        // Text first and stamps after, then surfacing over all of it. A
+        // stamp taught before the text could be recorded by a later
+        // recording sighting in this same view, and one taught after
+        // surfacing would hide a thread the owner's own reply had just
+        // joined. The held roots ride along because a root the copy
+        // couldn't answer for came from the hub, where a root the copy
+        // held carries no stamp at all.
+        if !copies.is_empty() {
+            classification
+                .observe_messages(&*state.store, copies, writes.store())
+                .await?;
+        }
+        observe_hub_stamps(state, classification, &roots).await?;
+        observe_hub_stamps(state, classification, copies).await?;
+    }
+    surface_owner_replies(state, channel, classification, messages, writes).await?;
+    if let Some(copies) = hub_copies {
+        // An owner's reply only the hub holds counts too. Without it the
+        // drain would hide an exchange the owner had joined during the
+        // outage, on the strength of a stamp from before they replied.
+        surface_owner_replies(state, channel, classification, copies, writes).await?;
+    }
     let mut threads: Vec<String> = messages
         .iter()
+        .chain(hub_copies.into_iter().flatten())
         .filter_map(|message| message.thread.as_ref().map(|thread| thread.id.clone()))
         .collect();
     if let Some((thread, _)) = extra {
@@ -810,7 +1126,59 @@ async fn teach_messages_with_held_roots(
     }
     threads.sort();
     threads.dedup();
-    surface_held_owner_replies(state, channel, classification, &threads, record).await?;
+    surface_held_owner_replies(state, channel, classification, &threads, writes).await?;
+    Ok(())
+}
+
+/// Teach a classification the stamps on copies the hub holds, in memory
+/// (`#3470`). See
+/// [`crate::classification::Classification::observe_hub_stamp`] for which
+/// decisions may ask this and what a rename costs them.
+async fn observe_hub_stamps(
+    state: &AppState,
+    classification: &mut crate::classification::Classification,
+    copies: &[Message],
+) -> Result<(), OpError> {
+    for copy in copies {
+        classification
+            .observe_hub_stamp(&*state.store, copy)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Teach a classification what the hub holds of `thread`, stamps included,
+/// then let surfacing have its say (`#3470`).
+///
+/// What the older and labels events ask, since neither carries a row of
+/// its own to teach anything with. A walk in a thread only the hub knows
+/// used to name that thread and its cursor to a hidden subscriber, and a
+/// labels event resolved the channel whole without ever looking in the
+/// hub. The copies are the tail's, created memory's and the held
+/// window's, with the root a reply names beside them, so this costs no
+/// cache read beyond the held replies surfacing already asks for.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+pub(crate) async fn teach_hub_thread(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    thread: &str,
+    writes: Writes,
+) -> Result<(), OpError> {
+    let copies = state.live.known_thread(channel, thread);
+    if copies.is_empty() {
+        return Ok(());
+    }
+    classification
+        .observe_messages(&*state.store, &copies, writes.store())
+        .await?;
+    observe_hub_stamps(state, classification, &copies).await?;
+    surface_owner_replies(state, channel, classification, &copies, writes).await?;
+    surface_held_owner_replies(state, channel, classification, &[thread.to_owned()], writes)
+        .await?;
     Ok(())
 }
 
@@ -822,9 +1190,12 @@ async fn teach_messages_with_held_roots(
 /// nobody has recorded yet serves its traffic as ordinary, cursor and all.
 /// The thread record names the root where bridge replies don't. Held
 /// replies are then checked for the owner, since hiding the thread whole
-/// leaves no cursor to walk back to a reply outside the page; one downtime
-/// kept out of the copy entirely still can't surface it, which
-/// [`surface_held_owner_replies`] says plainly.
+/// leaves no cursor to walk back to a reply outside the page. What the hub
+/// holds of the thread teaches it too (`#3470`), since the request names
+/// one thread and asking costs no cache read: that's the root a bridge
+/// reply naming none needs, and an owner's reply downtime kept out of the
+/// copy. The text alone, never a hub stamp, because this is an ordinary
+/// read and a rename has to keep working through the copy's evidence.
 ///
 /// # Errors
 ///
@@ -834,10 +1205,10 @@ pub(crate) async fn classify_thread_page(
     channel: &ChannelId,
     page: &mut crate::threads::TimelinePage,
     thread_id: &str,
-    record: bool,
+    writes: Writes,
 ) -> Result<crate::classification::Classification, OpError> {
-    let mut classification = classification_base(state, channel, record).await?;
-    teach_thread_page(state, channel, &mut classification, page, thread_id, record).await?;
+    let mut classification = classification_base(state, channel, writes).await?;
+    teach_thread_page(state, channel, &mut classification, page, thread_id, writes).await?;
     classification.stamp_page(page);
     Ok(classification)
 }
@@ -850,7 +1221,7 @@ async fn teach_thread_page(
     classification: &mut crate::classification::Classification,
     page: &crate::threads::TimelinePage,
     thread_id: &str,
-    record: bool,
+    writes: Writes,
 ) -> Result<(), OpError> {
     let held_record = state.message_cache.thread_record(channel, thread_id).await;
     let extra = held_record
@@ -863,28 +1234,56 @@ async fn teach_thread_page(
         classification,
         &page.messages,
         extra,
-        record,
+        writes,
+        false,
     )
     .await?;
-    if let Some(counted) = &page.counted_threads {
+    // Apart from the page's own rows, whose fresh copies win over anything
+    // the hub remembers of the same message.
+    let in_hand: std::collections::HashSet<&str> = page
+        .messages
+        .iter()
+        .map(|message| message.id.as_str())
+        .chain(
+            page.threads
+                .iter()
+                .chain(page.thread.iter())
+                .chain(page.counted_threads.iter().flatten())
+                .filter_map(|summary| summary.root.as_ref().map(|root| root.id.as_str())),
+        )
+        .collect();
+    let hub_copies: Vec<Message> = state
+        .live
+        .known_thread(channel, thread_id)
+        .into_iter()
+        .filter(|copy| !in_hand.contains(copy.id.as_str()))
+        .collect();
+    if !hub_copies.is_empty() {
         classification
-            .observe_summaries(&*state.store, counted, record)
+            .observe_messages(&*state.store, &hub_copies, writes.store())
             .await?;
     }
-    observe_page_whole(state, classification, page, record).await?;
-    surface_owner_replies(state, channel, classification, &page.messages, record).await?;
+    if let Some(counted) = &page.counted_threads {
+        classification
+            .observe_summaries(&*state.store, counted, writes.store())
+            .await?;
+    }
+    observe_page_whole(state, classification, page, writes).await?;
+    surface_owner_replies(state, channel, classification, &page.messages, writes).await?;
+    surface_owner_replies(state, channel, classification, &hub_copies, writes).await?;
     surface_held_owner_replies(
         state,
         channel,
         classification,
         &[thread_id.to_owned()],
-        record,
+        writes,
     )
     .await?;
     Ok(())
 }
 
-/// Teach `classification` what the held roots of `messages` prove.
+/// Teach `classification` what the held roots of `messages` prove, and
+/// answer the roots it taught.
 ///
 /// One indexed lookup per distinct thread whose root isn't in hand and
 /// which has no system row yet, under the cache's serving gates: a push
@@ -894,14 +1293,22 @@ async fn teach_thread_page(
 /// reply's `root_message_id` is a provider's or a bridge's claim. Absence
 /// proves nothing — there's no coverage claim on a point lookup — so a
 /// root the copy doesn't hold leaves the thread as the store knows it.
+///
+/// `hub_only` skips the copy altogether (`#3470`), for a whole page: its
+/// replies name dozens of ordinary threads, the resolved base already
+/// covers a root the copy holds whole through its candidates and held
+/// names, and what a page was missing is exactly the root published a
+/// moment ago. The roots come back for a live caller, which may trust a
+/// stamp on one the hub supplied; a root the copy held carries none.
 async fn observe_held_roots(
     state: &AppState,
     channel: &ChannelId,
     classification: &mut crate::classification::Classification,
     messages: &[Message],
     extra: Option<(&str, &MessageId)>,
-    record: bool,
-) -> Result<(), OpError> {
+    writes: Writes,
+    hub_only: bool,
+) -> Result<Vec<Message>, OpError> {
     let in_hand: std::collections::HashSet<&str> =
         messages.iter().map(|message| message.id.as_str()).collect();
     let mut wanted: Vec<(String, MessageId)> = Vec::new();
@@ -934,23 +1341,30 @@ async fn observe_held_roots(
     }
     if wanted.is_empty() {
         classification
-            .observe_thread_roots(&*state.store, &joins, record)
+            .observe_thread_roots(&*state.store, &joins, writes.store())
             .await?;
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let ids: Vec<String> = wanted
-        .iter()
-        .map(|(_, root)| root.as_str().to_owned())
-        .collect();
-    let mut held = state.message_cache.held_messages(channel, None, &ids).await;
+    let mut held = if hub_only {
+        std::collections::HashMap::new()
+    } else {
+        let ids: Vec<String> = wanted
+            .iter()
+            .map(|(_, root)| root.as_str().to_owned())
+            .collect();
+        state.message_cache.held_messages(channel, None, &ids).await
+    };
     // A root published a moment ago may not have reached the copy yet, and
     // the hub still knows the copy it published (`#3470`, live egress).
-    for (_, root) in &wanted {
-        if !held.contains_key(root.as_str()) {
-            if let Some(message) = state.live.known_copy(channel, root) {
-                held.insert(root.as_str().to_owned(), message);
-            }
-        }
+    // Asked for in one batch, since a page may name dozens of them and one
+    // at a time cloned the held window on every miss.
+    let missing: Vec<MessageId> = wanted
+        .iter()
+        .map(|(_, root)| root.clone())
+        .filter(|root| !held.contains_key(root.as_str()))
+        .collect();
+    for (root, message) in state.live.known_copies(channel, &missing) {
+        held.insert(root.as_str().to_owned(), message);
     }
     let roots: Vec<Message> = wanted
         .iter()
@@ -980,15 +1394,15 @@ async fn observe_held_roots(
         })
     });
     classification
-        .observe_thread_roots(&*state.store, &joins, record)
+        .observe_thread_roots(&*state.store, &joins, writes.store())
         .await?;
     classification
-        .observe_messages(&*state.store, &roots, record)
+        .observe_messages(&*state.store, &roots, writes.store())
         .await?;
     classification
-        .observe_thread_roots(&*state.store, &joins, record)
+        .observe_thread_roots(&*state.store, &joins, writes.store())
         .await?;
-    Ok(())
+    Ok(roots)
 }
 
 /// Surface the system threads among `threads` whose held replies show the
@@ -1017,7 +1431,7 @@ pub(crate) async fn surface_held_owner_replies(
     channel: &ChannelId,
     classification: &mut crate::classification::Classification,
     threads: &[String],
-    record: bool,
+    writes: Writes,
 ) -> Result<Vec<String>, OpError> {
     // A landed page or voice post surfaced its thread in this process
     // (`#3470`), and no held reply can re-derive that, since the copy went
@@ -1028,8 +1442,10 @@ pub(crate) async fn surface_held_owner_replies(
         classification.surface_in_memory(&thread, at_ms);
         // A recording read makes it stick (`#3470` cold review): a joined
         // note for a thread only this read could class shouldn't stay a
-        // process fact where a store stands ready to hold it.
-        if was_system && record {
+        // process fact where a store stands ready to hold it. The same
+        // goes for a surfacing a copy read derived, which is why noting
+        // one in memory isn't merely putting the write off.
+        if was_system && writes.store() {
             classification
                 .surface_thread(&*state.store, &thread, true)
                 .await?;
@@ -1066,13 +1482,13 @@ pub(crate) async fn surface_held_owner_replies(
         });
         if joined
             && classification
-                .surface_thread(&*state.store, &fact.thread_id, record)
+                .surface_thread(&*state.store, &fact.thread_id, writes.store())
                 .await?
         {
             surfaced.push(fact.thread_id);
         }
     }
-    note_inbound_surfacing(state, channel, classification, &surfaced, record);
+    note_inbound_surfacing(state, channel, classification, &surfaced, writes);
     Ok(surfaced)
 }
 
@@ -1080,17 +1496,22 @@ pub(crate) async fn surface_held_owner_replies(
 /// a landed post already did. Without a store, a read-scope provider read
 /// could show the thread ordinary while layout and pins still hid it,
 /// since the owner's reply never reached the copy, and deleting that
-/// reply re-hid the thread. The test credential writes nothing, memory
-/// included, and a non-recording read doesn't need the note: a held reply
-/// re-derives on every surface.
-fn note_inbound_surfacing(
+/// reply re-hid the thread.
+///
+/// A surface that doesn't record notes one too, and that's the half this
+/// missed. Layout, pins, labels and naming all resolve without touching
+/// the store, on the reasoning that a held reply re-derives on every
+/// surface; it stops doing that the moment the reply leaves the copy, and
+/// a thread only layout had met then hid whole again. So the gate is the
+/// test credential alone, whose reads write nothing, memory included.
+pub(crate) fn note_inbound_surfacing(
     state: &AppState,
     channel: &ChannelId,
     classification: &crate::classification::Classification,
     surfaced: &[String],
-    record: bool,
+    writes: Writes,
 ) {
-    if !record {
+    if !writes.notes() {
         return;
     }
     for thread in surfaced {
@@ -1111,12 +1532,31 @@ fn note_inbound_surfacing(
 /// judge sees it. `surface: false` is a message this server posted: its
 /// author is the bot account, so no inbound test should read the owner into
 /// it even where that account isn't known as a self.
-pub(crate) async fn classification_for_message(
+///
+/// This is egress's half, where the frame and any root the hub supplied
+/// are copies the hub holds, so their stamps teach the view in memory
+/// before surfacing runs (`#3470`). A producer asks the inner function
+/// without that trust, deliberately: stamping each new reply from an old
+/// hub copy would keep refreshing the stamp, and a renamed forum thread
+/// would never come back on a live connection at all.
+pub(crate) async fn classification_for_hub_message(
     state: &AppState,
     channel: &ChannelId,
     message: &Message,
-    record: bool,
+    writes: Writes,
     surface: bool,
+) -> Result<crate::classification::Classification, OpError> {
+    classification_for_message_inner(state, channel, message, writes, surface, true, None).await
+}
+
+async fn classification_for_message_inner(
+    state: &AppState,
+    channel: &ChannelId,
+    message: &Message,
+    writes: Writes,
+    surface: bool,
+    trust_hub_stamps: bool,
+    thread_name: Option<&str>,
 ) -> Result<crate::classification::Classification, OpError> {
     let mut classification =
         crate::classification::Classification::load_for_message(&*state.store, channel, message)
@@ -1142,7 +1582,7 @@ pub(crate) async fn classification_for_message(
     if let Some(held) = &held_record {
         if let Some(root) = &held.root_id {
             classification
-                .observe_thread_root(&*state.store, &held.thread_id, root, record)
+                .observe_thread_root(&*state.store, &held.thread_id, root, writes.store())
                 .await?;
         }
         if let Some(named) = state
@@ -1151,7 +1591,7 @@ pub(crate) async fn classification_for_message(
             .await
         {
             classification
-                .observe_summaries(&*state.store, &[named.summary], record)
+                .observe_summaries(&*state.store, &[named.summary], writes.store())
                 .await?;
         }
     }
@@ -1172,10 +1612,33 @@ pub(crate) async fn classification_for_message(
                 .await
             {
                 classification
-                    .observe_thread_root(&*state.store, &thread.id, &root.id, record)
+                    .observe_thread_root(&*state.store, &thread.id, &root.id, writes.store())
                     .await?;
                 classification
-                    .observe_messages(&*state.store, &[root], record)
+                    .observe_messages(&*state.store, &[root], writes.store())
+                    .await?;
+            }
+        }
+    }
+    // The same rootless reply where the copy couldn't answer either
+    // (`#3470`): the thread is named, so what the hub holds of it costs no
+    // cache read, and this stays conditional so an ordinary frame never
+    // pays for a scan of the tail.
+    let mut hub_copies = Vec::new();
+    if let Some(thread) = &message.thread {
+        if !classification.has_system_row(&thread.id)
+            && thread.root_message_id.is_none()
+            && !thread.is_root
+        {
+            hub_copies = state
+                .live
+                .known_thread(channel, &thread.id)
+                .into_iter()
+                .filter(|copy| copy.id != message.id)
+                .collect();
+            if !hub_copies.is_empty() {
+                classification
+                    .observe_messages(&*state.store, &hub_copies, writes.store())
                     .await?;
             }
         }
@@ -1186,33 +1649,200 @@ pub(crate) async fn classification_for_message(
             .and_then(|held| held.root_id.as_ref())
             .map(|root| (thread.id.as_str(), root))
     });
-    observe_held_roots(
+    let roots = observe_held_roots(
         state,
         channel,
         &mut classification,
         std::slice::from_ref(message),
         extra,
-        record,
+        writes,
+        false,
     )
     .await?;
+    // The name the provider holds, beside the root where one is in hand
+    // (`#3470`): this message itself when it's the root, or the held root
+    // a reply named. The summary entry point lets that root answer first,
+    // so a name the root explains classes nothing here either.
+    if let (Some(name), Some(thread)) = (thread_name, &message.thread) {
+        let root = if thread.is_root {
+            Some(message.clone())
+        } else {
+            roots.first().cloned()
+        };
+        classification
+            .observe_thread_name(&*state.store, &thread.id, name, root, writes.store())
+            .await?;
+    }
     classification
-        .observe_messages(&*state.store, std::slice::from_ref(message), record)
+        .observe_messages(&*state.store, std::slice::from_ref(message), writes.store())
         .await?;
+    if trust_hub_stamps {
+        // After the text, before surfacing, as a replay tail teaches them:
+        // the frame's own stamp, and the root's where the hub supplied it.
+        // That second one is what an owner's unstamped reply in a forum
+        // thread needs, since nothing in its own copy says the thread was
+        // ever infrastructure.
+        observe_hub_stamps(state, &mut classification, &roots).await?;
+        observe_hub_stamps(state, &mut classification, &hub_copies).await?;
+        observe_hub_stamps(state, &mut classification, std::slice::from_ref(message)).await?;
+    }
+    surface_owner_replies(state, channel, &mut classification, &hub_copies, writes).await?;
     if surface {
         surface_owner_replies(
             state,
             channel,
             &mut classification,
             std::slice::from_ref(message),
-            record,
+            writes,
         )
         .await?;
     }
     // Held replies and this process's landed posts get their say either
     // way: `surface: false` only says this message isn't inbound evidence,
     // and the owner's own landed reply mustn't go out suppressed.
-    surface_all_held(state, channel, &mut classification, record).await?;
+    surface_all_held(state, channel, &mut classification, writes).await?;
     Ok(classification)
+}
+
+/// How long the held-publish drain waits before it asks a store that has
+/// just refused again (`#3470`). Short, because a brief outage is the
+/// case and the messages are already late; a store that's away for an
+/// hour costs one refused load per held channel at this cadence, which is
+/// less than the producers beside it are spending on the same store.
+const HELD_PUBLISH_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Publish, in the background, whatever the funnel held while the store
+/// couldn't answer (`#3470`). Spawned once at startup, beside
+/// `own_read::run`, whose queue this one is shaped after.
+///
+/// The sleep is here rather than in the restore, which is the one part of
+/// that pattern not worth copying: a drain pass that put its items back
+/// and woke itself would ask the store again at once, and then again, for
+/// as long as it stayed away.
+pub async fn run_held_publishes(state: AppState) {
+    loop {
+        state.live.held_publish_wake().notified().await;
+        while !drain_held_publishes(&state).await {
+            tokio::time::sleep(HELD_PUBLISH_RETRY).await;
+        }
+    }
+}
+
+/// One drain pass over everything the funnel has held, answering whether
+/// the queue is empty of what this pass took (`#3470`).
+///
+/// Each channel is classed whole, with the real resolved base rather than
+/// anything remembered from the outage, because that's the entire point:
+/// a trace reply whose system row only the store holds — an own record
+/// whose root was edited away from its title, with no root anywhere —
+/// classes from that row now, where a fallback view built during the
+/// outage would have dropped it and looked right doing it. The hub's
+/// copies of the batch's threads teach it too, stamps included, so a held
+/// forum reply with no cache behind it still classes, and an owner's reply
+/// that arrived during the outage surfaces the exchange instead of the
+/// drain hiding it.
+///
+/// What goes back through the funnel is the publish as its producer
+/// offered it. A legitimate transcript drops there, a definition answer
+/// goes out under its original `ReadStart`, a correction overtaken
+/// meanwhile publishes nothing, and a message deleted while it waited
+/// doesn't come back. Safe traffic will have overtaken what waited, so an
+/// answer can reach a page after ordinary messages that followed it;
+/// that's worth saying plainly rather than building ordering machinery
+/// for an outage path, and nothing leaks meanwhile, since egress ends a
+/// stream with a reset when it can't class a frame.
+///
+/// A channel the store still won't answer for goes back to the front of
+/// the queue, ahead of anything that arrived while this pass ran.
+pub(crate) async fn drain_held_publishes(state: &AppState) -> bool {
+    let waiting = state.live.take_held_publishes();
+    if waiting.is_empty() {
+        return true;
+    }
+    let mut by_channel: std::collections::BTreeMap<ChannelId, Vec<crate::live::HeldPublish>> =
+        std::collections::BTreeMap::new();
+    for held in waiting {
+        by_channel
+            .entry(held.channel.clone())
+            .or_default()
+            .push(held);
+    }
+    let mut drained = true;
+    for (channel, mut items) in by_channel {
+        // Deleted while they waited, these teach the view nothing, as a
+        // replay's deletes teach it nothing. They still go back through
+        // the funnel below, which is what refuses them under its lock.
+        let deleted = state.live.deleted_among(
+            &channel,
+            &items
+                .iter()
+                .map(|held| held.live.message.id.clone())
+                .collect::<Vec<_>>(),
+        );
+        let messages: Vec<Message> = items
+            .iter()
+            .map(|held| held.live.message.clone())
+            .filter(|message| !deleted.contains(&message.id))
+            .collect();
+        let classed = async {
+            let mut classification = classification_base(state, &channel, Writes::Store).await?;
+            // What the hub holds of these threads, apart from the held
+            // copies themselves: an older copy of a held update shouldn't
+            // teach the view text the update has already replaced.
+            let held_ids: std::collections::HashSet<&str> =
+                messages.iter().map(|message| message.id.as_str()).collect();
+            let mut threads: Vec<String> = messages
+                .iter()
+                .filter_map(|message| message.thread.as_ref().map(|thread| thread.id.clone()))
+                .collect();
+            threads.sort();
+            threads.dedup();
+            let copies: Vec<Message> = threads
+                .iter()
+                .flat_map(|thread| state.live.known_thread(&channel, thread))
+                .filter(|copy| !held_ids.contains(copy.id.as_str()))
+                .collect();
+            teach_messages_inner(
+                state,
+                &channel,
+                &mut classification,
+                &messages,
+                None,
+                Writes::Store,
+                Some(&copies),
+            )
+            .await?;
+            Ok::<_, OpError>(classification)
+        }
+        .await;
+        match classed {
+            Ok(classification) => {
+                let count = items.len();
+                for held in &mut items {
+                    classification.stamp_message_for_hub(&mut held.live.message);
+                }
+                for held in items {
+                    state.live.publish_held(held);
+                }
+                tracing::info!(
+                    %channel,
+                    held = count,
+                    "the state store answered again; the publishes held for it went back through the funnel"
+                );
+            }
+            Err(error) => {
+                drained = false;
+                tracing::warn!(
+                    %error,
+                    %channel,
+                    held = items.len(),
+                    "held publishes could not be classed yet; they stay held"
+                );
+                state.live.restore_held_publishes(items);
+            }
+        }
+    }
+    drained
 }
 
 /// `ids` with the system ones left out, by the store's root ids and the
@@ -1293,7 +1923,9 @@ pub(crate) async fn is_system_id(
     id: &MessageId,
     thread_id: Option<&str>,
 ) -> Option<bool> {
-    let classification = resolved_classification(state, channel, true).await.ok()?;
+    let classification = resolved_classification(state, channel, Writes::Store)
+        .await
+        .ok()?;
     Some(
         thread_id.is_some_and(|thread| classification.is_system(thread))
             || classification.is_system_row(thread_id, id.as_str())
@@ -1454,7 +2086,7 @@ async fn surface_owner_replies(
     channel: &ChannelId,
     classification: &mut crate::classification::Classification,
     messages: &[Message],
-    record: bool,
+    writes: Writes,
 ) -> Result<(), OpError> {
     if !classification.has_system() {
         return Ok(());
@@ -1477,9 +2109,9 @@ async fn surface_owner_replies(
         .cloned()
         .collect();
     let surfaced = classification
-        .surface_owner_replies(&*state.store, &inbound, &choice, &accounts, record)
+        .surface_owner_replies(&*state.store, &inbound, &choice, &accounts, writes.store())
         .await?;
-    note_inbound_surfacing(state, channel, classification, &surfaced, record);
+    note_inbound_surfacing(state, channel, classification, &surfaced, writes);
     Ok(())
 }
 
@@ -1646,16 +2278,67 @@ async fn publish_serve_corrections(state: &AppState, channel: &ChannelId, served
     })
     .await
     .unwrap_or_default();
+    // Nothing was corrected, so nothing here needs a classification at
+    // all (`#3470`). Resolving the channel whole on every served page's
+    // refresh was the cost the review named, and most refreshes correct
+    // nothing.
+    if checked.is_empty() {
+        return;
+    }
     // Class before the funnel (`#3470` cold review): the copy scrubbed
     // these stamps on the way in, and a trace-classed reply in the weekly
-    // thread vanished as a correction. A store that can't answer doesn't
-    // stop corrections; egress fails closed on its own.
-    let classification = resolved_classification(state, channel, true).await.ok();
+    // thread vanished as a correction. The update copies teach the view
+    // themselves now, held roots and all, since a resolved view alone
+    // never asked the hub for a root only it holds and the correction met
+    // the funnel bare even with the store healthy. Deletes stay out of the
+    // evidence, as a replay keeps them out: a deleted owner's reply
+    // shouldn't surface its thread on its way off the page. A store that
+    // can't answer doesn't stop corrections either, though egress was
+    // never what saved them — the funnel holds what it would drop, and the
+    // deletes beside it go out as they always may.
+    let updates: Vec<Message> = checked
+        .iter()
+        .filter(|(kind, _, _)| *kind != crate::live::LiveKind::Delete)
+        .map(|(_, message, _)| message.clone())
+        .collect();
+    let mut unclassed = false;
+    let classification = if updates.is_empty() {
+        None
+    } else {
+        let classed = async {
+            let mut classification = classification_base(state, channel, Writes::Store).await?;
+            teach_messages_with_held_roots(
+                state,
+                channel,
+                &mut classification,
+                &updates,
+                None,
+                Writes::Store,
+            )
+            .await?;
+            Ok::<_, OpError>(classification)
+        }
+        .await;
+        match classed {
+            Ok(classification) => Some(classification),
+            Err(error) => {
+                unclassed = true;
+                tracing::warn!(
+                    %error,
+                    %channel,
+                    "serve corrections could not be classed; the funnel holds what it would drop"
+                );
+                None
+            }
+        }
+    };
     for (kind, mut message, was) in checked {
         if let Some(classification) = &classification {
             classification.stamp_message_for_hub(&mut message);
         }
-        state.live.publish_correction(channel, kind, message, &was);
+        state
+            .live
+            .publish_correction_inner(channel, kind, message, &was, unclassed);
     }
 }
 
@@ -2667,26 +3350,21 @@ pub(crate) async fn timeline_classed(
     OpError,
 > {
     let checked = check_timeline(state, channel_id, request).await?;
-    let record = caller != crate::auth::Scope::TestRead;
-    let mut classification = resolved_classification(state, &checked.channel.id, record).await?;
+    let writes = Writes::for_caller(caller);
+    let mut classification = resolved_classification(state, &checked.channel.id, writes).await?;
     let excluded = classification.excluded(show_system);
     let (channel, mut page) = timeline_counted(state, caller, request, checked, &excluded).await?;
     // A thread detail may reach neither its root nor the owner's reply,
     // so it classes from the copy's held rows beside the page.
-    match (&request.thread_id, request.view) {
-        (Some(thread_id), crate::threads::TimelineView::Thread) => {
-            teach_thread_page(
-                state,
-                &channel.id,
-                &mut classification,
-                &page,
-                thread_id,
-                record,
-            )
-            .await?;
-        }
-        _ => teach_page(state, &channel.id, &mut classification, &page, record).await?,
-    }
+    teach_request_page(
+        state,
+        &channel.id,
+        &mut classification,
+        request,
+        &page,
+        writes,
+    )
+    .await?;
     recount_page(
         state,
         &channel.id,
@@ -3339,8 +4017,8 @@ pub async fn timeline_around(
     OpError,
 > {
     let channel = allowed(state, channel_id).await?;
-    let record = caller != crate::auth::Scope::TestRead;
-    let mut classification = resolved_classification(state, &channel.id, record).await?;
+    let writes = Writes::for_caller(caller);
+    let mut classification = resolved_classification(state, &channel.id, writes).await?;
     let counted = classification.excluded(show_system);
     let mut held = state
         .message_cache
@@ -3365,7 +4043,7 @@ pub async fn timeline_around(
         &mut classification,
         &whole,
         None,
-        record,
+        writes,
     )
     .await?;
     // Noise after teaching, from the view in hand, and the count again
@@ -3398,8 +4076,14 @@ pub async fn timeline_around(
     {
         // In full, not `held: false` beside neighbours: a page that doesn't hold
         // its target carries no messages, and it shouldn't confirm the hidden
-        // thread exists either.
+        // thread exists either. `has_threads` is the one thing that isn't
+        // about the target, so it stays. The recount just above made it from
+        // the ordinary threads this view may see, and throwing it away
+        // answered `false` beside a channel summary counting one of them,
+        // while keeping it confirms nothing about the thread being hidden.
+        let has_threads = held.has_threads;
         held = crate::cache::sink::HeldAround::unheld();
+        held.has_threads = has_threads;
     } else {
         held.messages
             .retain(|message| !excluded.excludes_message(message));
@@ -4894,11 +5578,24 @@ async fn publish_behind_page(
     // recorded; a reply published ahead of its weekly root would otherwise
     // reach egress with nothing in the store naming its thread.
     //
-    // A store that can't answer leaves the page without facts and without
-    // a threads broadcast, rather than counting infrastructure as unread
-    // or listing it unmarked. Its messages still go to the hub, where the
-    // cache wants them and egress fails closed on its own.
-    let classed = match classification_for_page(state, channel, &stamped, true).await {
+    // The request decides how the page classes (`#3470`), as the timeline
+    // always had it: a thread detail from its held root, where bridge
+    // replies may name none, and a channel page from the roots only the
+    // hub holds. A store that can't answer leaves the page without facts
+    // and without a threads broadcast, rather than counting infrastructure
+    // as unread or listing it unmarked. Its messages still go to the hub,
+    // where the funnel now holds the trace-classed ones it would have
+    // dropped; the list itself waits for a later read, since a broadcast
+    // nobody could class isn't something a queue can make safe.
+    let classed = match classification_for_request_page(
+        state,
+        channel,
+        request,
+        &stamped,
+        Writes::Store,
+    )
+    .await
+    {
         Ok(classification) => {
             classification.stamp_page_for_hub(&mut stamped);
             attach_thread_facts(state, channel, &mut stamped, &classification, false).await;
@@ -4917,7 +5614,9 @@ async fn publish_behind_page(
         for summary in &page.threads {
             if let Some(root) = &summary.root {
                 if !served.iter().any(|was| was.id == root.id) {
-                    state.live.publish_read(channel, root.clone(), read.clone());
+                    state
+                        .live
+                        .publish_read(channel, root.clone(), read.clone(), !classed);
                 }
             }
         }
@@ -4934,12 +5633,12 @@ async fn publish_behind_page(
             Some(thread) if !thread.is_root => {
                 state
                     .live
-                    .publish_reply_read(channel, message.clone(), read.clone());
+                    .publish_reply_read(channel, message.clone(), read.clone(), !classed);
             }
             _ => {
                 state
                     .live
-                    .publish_read(channel, message.clone(), read.clone());
+                    .publish_read(channel, message.clone(), read.clone(), !classed);
             }
         }
     }
@@ -8448,7 +9147,7 @@ pub async fn commit_proposal(
             // `#300 reply-marks-read`. Posted whole, so what it answers is read, as the Reply
             // button's send marks it. Not on a partial post or a failure, below.
             if let Some(target) = binding.reply_to.as_deref() {
-                crate::reply_read::after_voice_send(state, &channel, target).await;
+                crate::reply_read::after_voice_send(state, &channel, target, &posted).await;
             }
             Ok(Committed {
                 serial: proposal.serial,
@@ -9458,7 +10157,7 @@ pub async fn post_outcome(
     loop {
         let waiting = match state.post_keys.lookup(&fingerprint) {
             crate::post_keys::Lookup::Known(outcome) => {
-                return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))))
+                return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))));
             }
             crate::post_keys::Lookup::Unknown { never_received } => {
                 if tokio::time::Instant::now() >= deadline {
@@ -9476,7 +10175,7 @@ pub async fn post_outcome(
         };
         match tokio::time::timeout_at(deadline, waiting.settled()).await {
             Ok(Some(outcome)) => {
-                return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))))
+                return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))));
             }
             // Forgotten as it settled: it posted nothing anyone can confirm.
             // Look again: a failure record may name it, or a successor claim
@@ -9487,10 +10186,10 @@ pub async fn post_outcome(
                 let (posted, parts) = match state.post_keys.lookup(&fingerprint) {
                     crate::post_keys::Lookup::InFlight(waiting) => waiting.progress(),
                     crate::post_keys::Lookup::Known(outcome) => {
-                        return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))))
+                        return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))));
                     }
                     crate::post_keys::Lookup::Unknown { never_received } => {
-                        return Ok(unknown(never_received))
+                        return Ok(unknown(never_received));
                     }
                 };
                 return Ok(PostOutcome::Posting { posted, parts });
@@ -9690,7 +10389,7 @@ async fn surface_joined_thread(
     }
     // Resolved whole (`#3470`), so a title-only thread and a store-less
     // server both have a thread here to surface.
-    let mut classification = match resolved_classification(state, channel, true).await {
+    let mut classification = match resolved_classification(state, channel, Writes::Store).await {
         Ok(classification) => classification,
         Err(error) => {
             tracing::warn!(%error, "a landed post could not be classed; its thread was not surfaced");
@@ -10357,7 +11056,7 @@ pub async fn mark_read(
     // An id that can't be ordered keeps the store's own refusal, whatever
     // thread it might stand in.
     if upto.numeric().is_some() {
-        let classification = resolved_classification(state, &channel.id, true).await?;
+        let classification = resolved_classification(state, &channel.id, Writes::Store).await?;
         // The thread the route already receives decides first (`#3470`
         // cold review). A cursor has no second chance -- `mark_read_at`
         // is monotonic and nothing re-checks `last_read` on the way out,
@@ -10483,13 +11182,9 @@ pub async fn dismissed_within(
     let classification = match classification {
         Some(classification) => classification,
         None => {
-            owned = classification_for_messages(
-                state,
-                channel,
-                messages,
-                caller != crate::auth::Scope::TestRead,
-            )
-            .await?;
+            owned =
+                classification_for_messages(state, channel, messages, Writes::for_caller(caller))
+                    .await?;
             &owned
         }
     };
@@ -10596,8 +11291,9 @@ fn dismissed_among(dismissed: Vec<MessageId>, messages: &[Message]) -> Vec<Messa
 /// stretch is looked up by id — the record names it even where bridge replies don't — so a long
 /// title-only thread hides here too, while a root in a blocked scope or one the copy doesn't
 /// hold leaves the thread as the store knows it. Held replies are checked for the owner as
-/// well, in memory: nothing here records what it derived, so a stale root costs one layout
-/// answer rather than a sticky row.
+/// well. Nothing here records a class, so a stale root costs one layout answer rather than a
+/// sticky row, but a surfacing is noted in this process (`#3470`): the reply that proved it
+/// may not stand in the copy on the next read.
 ///
 /// # Errors
 ///
@@ -10620,15 +11316,16 @@ pub async fn thread_layout(
     };
     // The rows are observed before the store's answer is acted on, so a reply
     // of the owner's standing in them surfaces the thread here as it does on
-    // the thread read beside this one. Nothing is recorded: a layout read of
-    // the copy writes nothing.
+    // the thread read beside this one. The store isn't written, and the
+    // surfacing is noted in memory, as [`Writes::Memory`] says.
     let mut messages: Vec<Message> = rows.iter().map(|row| row.message.clone()).collect();
     let extra = record
         .as_ref()
         .and_then(|record| record.root_id.as_ref())
         .map(|root| (thread_id, root));
     let classification =
-        classify_messages_with_held_roots(state, &channel.id, &mut messages, extra, false).await?;
+        classify_messages_with_held_roots(state, &channel.id, &mut messages, extra, Writes::Memory)
+            .await?;
     if classification
         .excluded(show_system)
         .contains_thread(thread_id)
@@ -10647,16 +11344,19 @@ pub async fn thread_layout(
 /// One channel view's layout chunk from this server's own copy (`#2426` R5a,
 /// [`crate::channel_layout`]): up to `limit` messages of `view` older than `before` (the newest
 /// when `None`), newest first, each with its size and flags, and the view's counts. Nothing here
-/// reads the chat service, inline or behind, and nothing is written: the Done marks are read as
-/// the store holds them (a timeline read's own-read settling is the timeline's), and the noise
-/// rules decide as every read does. Transcripts are left out of rows and counts, and system
+/// reads the chat service, inline or behind, and the store isn't written: the Done marks are read
+/// as the store holds them (a timeline read's own-read settling is the timeline's), and the noise
+/// rules decide as every read does. A surfacing this read derives is noted in this process,
+/// though, so a deleted owner reply can't re-hide the thread (`#3470`). Transcripts are left out of rows and counts, and system
 /// threads with their roots are too unless `show_system` (`#1608`, `#3453`). A copy that may not
 /// answer for the view answers no entries and a null total.
 ///
 /// The classification is the resolved one (`#3470`): the store's rows,
-/// the copy's indexed title candidates, and surfacing re-derived from held
-/// replies, in memory alone. That's what makes layout and the timeline
-/// agree about a title nobody has recorded, and about a store-less server.
+/// the copy's indexed title candidates and carried transcript classes,
+/// and surfacing re-derived from held replies, without writing the store. That's
+/// what makes layout and the timeline agree about a title or a trace
+/// nobody has recorded, and about a store-less server, where this read
+/// holds no rows for a page to teach it anything with.
 ///
 /// # Errors
 ///
@@ -10673,7 +11373,7 @@ pub async fn channel_layout(
 ) -> Result<crate::contract::ChannelLayoutResponse, OpError> {
     let channel = allowed(state, channel_id).await?;
     let limit = limit.clamp(1, crate::channel_layout::MAX_LIMIT);
-    let classification = resolved_classification(state, &channel.id, false).await?;
+    let classification = resolved_classification(state, &channel.id, Writes::Memory).await?;
     let excluded = classification.excluded(show_system);
     let read = match state
         .message_cache
@@ -11539,8 +12239,9 @@ async fn catchup_walk_scope(
 
 // --- the recap: a window labelled with what the owner has read --------------------------------
 //
-// `#717 vt-unread-recap`. Read scope, and writes nothing: `own_read::settle` only answers *as
-// if* for a read-scope caller. Done is per message, never per thread — a root and each reply
+// `#717 vt-unread-recap`. Read scope, and it writes no mark: `own_read::settle` only answers *as
+// if* for a read-scope caller, although a surfacing it derives is noted in this process (`#3470`).
+// Done is per message, never per thread — a root and each reply
 // carry independent marks under the parent channel's id, which is exactly the dismissal set
 // read here.
 
@@ -12741,7 +13442,7 @@ pub async fn dismiss(
     if wanted.len() > MAX_DISMISS_BATCH {
         return Err(OpError::InvalidRange);
     }
-    let classification = resolved_classification(state, &channel.id, true).await?;
+    let classification = resolved_classification(state, &channel.id, Writes::Store).await?;
     let kept = without_system_ids(state, &channel.id, &classification, wanted.to_vec()).await;
     renew_stale_ids(state, &channel.id, &classification, &kept).await?;
     state.store.dismiss(&channel.id, &kept).await?;
@@ -12796,7 +13497,7 @@ pub async fn declare_bankruptcy(
     through: &MessageId,
     limit: Option<u16>,
 ) -> Result<InboxChange, OpError> {
-    let window = messages_for(
+    let mut window = messages_for(
         state,
         caller,
         channel_id,
@@ -12814,17 +13515,31 @@ pub async fn declare_bankruptcy(
     // standing in the window surfaces its thread before anything clears.
     // Held roots too (`#3470` cold review): a small limit can leave the
     // root above the window while its replies stand inside it.
-    let record = caller != crate::auth::Scope::TestRead;
-    let mut classification = classification_base(state, &window.channel.id, record).await?;
+    let writes = Writes::for_caller(caller);
+    let mut classification = classification_base(state, &window.channel.id, writes).await?;
     teach_messages_with_held_roots(
         state,
         &window.channel.id,
         &mut classification,
         &window.messages,
         None,
-        record,
+        writes,
     )
     .await?;
+    // Noise again, from the view the window just taught (`#3470` delta
+    // review). The window arrived with noise judged from the store alone,
+    // before anyone classed it, so a placeholder in a thread this window
+    // itself surfaced carried no flag and the clearing below trusted it.
+    // Writing that dismissal is exactly what the noise module exists to
+    // prevent, since an agent that edits the placeholder into the real
+    // answer would find the answer already dealt with. The stamp comes
+    // first, for [`classify_messages`]' reason: a stale system stamp
+    // would keep the judge from seeing an ordinary thread, while the
+    // filter's own system sets keep infrastructure out of noise.
+    classification.stamp_messages(&mut window.messages);
+    noise_for(state, &window.channel.id, &classification)
+        .await
+        .mark(&mut window.messages);
     // `#549 own-read-stored`: the owner's own messages this read is the first to meet start read,
     // and are already dealt with; any other of his is cleared like anyone's.
     let own = crate::own_read::settle(
@@ -12927,7 +13642,7 @@ pub async fn apply_own_read(state: &AppState) -> Result<Vec<InboxChange>, OpErro
         // `#3453`: a system message never enters `own_not_done` now that
         // `decide` skips it, and this covers the ones decided before their
         // thread was classed.
-        let classification = resolved_classification(state, &channel, true).await?;
+        let classification = resolved_classification(state, &channel, Writes::Store).await?;
         let messages = without_system_ids(state, &channel, &classification, messages).await;
         renew_stale_ids(state, &channel, &classification, &messages).await?;
         let marked = state.store.dismiss_own(&channel, &messages).await?;
@@ -12990,7 +13705,7 @@ pub async fn exempt_from_noise(
     // No exemption for infrastructure (`#3470` cold review): it would keep
     // a placeholder unread after the thread surfaces, when nobody chose
     // that about an ordinary thread.
-    let classification = resolved_classification(state, &channel.id, true).await?;
+    let classification = resolved_classification(state, &channel.id, Writes::Store).await?;
     let kept = without_system_ids(state, &channel.id, &classification, wanted.to_vec()).await;
     state.store.exempt_from_noise(&channel.id, &kept).await?;
     Ok(InboxChange {
@@ -13031,7 +13746,7 @@ pub async fn pins(
 ) -> Result<(ChannelInfo, crate::store::Pins), OpError> {
     let channel = allowed(state, channel_id).await?;
     let mut pins = state.store.pins(&channel.id).await?;
-    let classification = resolved_classification(state, &channel.id, false).await?;
+    let classification = resolved_classification(state, &channel.id, Writes::Memory).await?;
     let unplaced: Vec<MessageId> = pins
         .pins
         .iter()
@@ -13178,7 +13893,7 @@ pub async fn pin(
     // that landed into a 500. The answer carries the same serve-time stamp
     // the list does, or the page would fold an unmarked system pin in until
     // its next reload.
-    let classification = resolved_classification(state, &channel.id, false).await?;
+    let classification = resolved_classification(state, &channel.id, Writes::Memory).await?;
     let mut change = state.store.pin(&channel.id, snapshot).await?;
     if let Some(pin) = &mut change.pin {
         pin.system = pin_system_stamp(&classification, &channel.id, &pin.snapshot);
@@ -13243,9 +13958,11 @@ pub fn labels_revision(state: &AppState) -> Option<i64> {
 
 /// Every message of one channel with a menu label, as served now (`#2279`). Read scope at the
 /// route. Complete for the channel; each entry derived from this server's copy of the text when
-/// it holds one. A message in a thread this view leaves out leaves with it (`#3470`), looked up
-/// by id in the resolved classification before any text is derived, and the revision doesn't
-/// move: filtering a view isn't a change to the labels.
+/// it holds one. A message in hidden system traffic leaves with it (`#3470`), looked up by id in
+/// the resolved classification before any text is derived, while a transcript's label stands:
+/// a label is a choice the owner made about one message rather than a view of the channel, and
+/// these routes carry no flag that could ask for a transcript back ([`excluded_system`]). The
+/// revision doesn't move either way, since filtering a view isn't a change to the labels.
 ///
 /// # Errors
 ///
@@ -13263,7 +13980,7 @@ pub async fn channel_message_labels(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (index.channel(channel.id.as_str()), index.revision())
     };
-    let classification = resolved_classification(state, &channel.id, false).await?;
+    let classification = resolved_classification(state, &channel.id, Writes::Memory).await?;
     let excluded = excluded_system(&classification, show_system);
     let mut ids: Vec<MessageId> = held.keys().map(|id| MessageId(id.clone())).collect();
     if !excluded.is_empty() {
@@ -13495,7 +14212,7 @@ pub async fn pinned_threads(
         .iter()
         .map(|record| (record.thread_id.clone(), record.pinned, record.updated_ms))
         .collect();
-    let classification = resolved_classification(state, &channel.id, false).await?;
+    let classification = resolved_classification(state, &channel.id, Writes::Memory).await?;
     let excluded = classification.excluded(show_system);
     let from_copy = state
         .message_cache
@@ -14994,7 +15711,7 @@ pub async fn summarize_message_scoped(
         state,
         &window.channel.id,
         &window.messages,
-        caller != crate::auth::Scope::TestRead,
+        Writes::for_caller(caller),
     )
     .await?;
     let start = position.saturating_sub(state.config.summaries.context_messages);
@@ -15845,6 +16562,163 @@ mod tests {
             });
         prepare_arrival(&state, Scope::Read, &channel, &mut arrived).await;
         assert_eq!(arrived.thread.expect("thread").system, None);
+    }
+
+    /// One message of the weekly thread, whose root is `100`.
+    fn weekly(id: &str, content: &str, is_root: bool) -> Message {
+        let mut message = crate::cache::fixtures::message(id, "agent", content, 1_790_812_800_000);
+        message.channel_id = crate::model::ChannelId(WRITE_CHANNEL.to_owned());
+        message.thread = Some(crate::threads::MessageThread {
+            class: None,
+            system: None,
+            hue: None,
+            display_name: None,
+            summary: None,
+            id: "weekly".to_owned(),
+            root_message_id: Some(crate::model::MessageId("100".to_owned())),
+            is_root,
+            broadcast: false,
+            reply_count: Some(2),
+            reply_count_exact: true,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        });
+        message
+    }
+
+    fn trace_classed(mut message: Message) -> Message {
+        message.thread.as_mut().expect("a thread").class = Some(crate::transcripts::ThreadClass {
+            agent: "liaison".to_owned(),
+            team: None,
+            day: "2026-12-21".to_owned(),
+            source: crate::transcripts::ClassSource::Metadata,
+        });
+        message
+    }
+
+    #[tokio::test]
+    async fn a_behind_page_classes_a_trace_reply_from_a_root_only_the_hub_holds() {
+        // `#3470`: the root was published a moment ago and its cache offer
+        // is still queued, so the copy and the store know nothing. The
+        // behind page never asked the hub, and the funnel dropped the
+        // answer with everything healthy. Both shapes matter here, since a
+        // thread detail may carry a bridge reply naming no root at all.
+        let (state, _fake, _store) = testing::state_with_store();
+        let channel = crate::model::ChannelId(WRITE_CHANNEL.to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        state.live.publish(&channel, weekly("100", &title, true));
+
+        let page = crate::threads::TimelinePage {
+            messages: vec![trace_classed(weekly("102", "the definition answer", false))],
+            ..crate::threads::TimelinePage::default()
+        };
+        publish_behind_page(
+            &state,
+            &channel,
+            &crate::threads::TimelineRequest {
+                view: crate::threads::TimelineView::Flat,
+                ..crate::threads::TimelineRequest::default()
+            },
+            &page,
+            &[],
+            1_000,
+            None,
+        )
+        .await;
+
+        // A thread detail whose reply names no root, in a second channel
+        // state of its own so the first answer's recording can't help it.
+        let (detail_state, _fake, _store) = testing::state_with_store();
+        detail_state
+            .live
+            .publish(&channel, weekly("100", &title, true));
+        let mut rootless = trace_classed(weekly("103", "a bridge answer", false));
+        rootless.thread.as_mut().expect("a thread").root_message_id = None;
+        let page = crate::threads::TimelinePage {
+            messages: vec![rootless],
+            ..crate::threads::TimelinePage::default()
+        };
+        publish_behind_page(
+            &detail_state,
+            &channel,
+            &crate::threads::TimelineRequest {
+                view: crate::threads::TimelineView::Thread,
+                thread_id: Some("weekly".to_owned()),
+                ..crate::threads::TimelineRequest::default()
+            },
+            &page,
+            &[],
+            1_000,
+            None,
+        )
+        .await;
+
+        for (state, want) in [
+            (&state, "the definition answer"),
+            (&detail_state, "a bridge answer"),
+        ] {
+            let tail = state.live.subscribe(&channel, None).replay;
+            let answer = tail
+                .iter()
+                .find(|live| live.message.content == want)
+                .unwrap_or_else(|| panic!("{want} never reached the tail: {tail:?}"));
+            let thread = answer.message.thread.as_ref().expect("a thread");
+            assert!(
+                thread.system.is_some() && thread.class.is_none(),
+                "the hub's root didn't class {want}: {thread:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_serve_correction_classes_from_a_root_only_the_hub_holds() {
+        // `#3470`: corrections resolved the channel whole and never looked
+        // at their own copies, so a root published a moment ago couldn't
+        // class an edited answer and the funnel dropped the correction.
+        // The root reaches the hub before the cache opens here, which is a
+        // queued cache offer taken to its limit; the cache holds the edited
+        // answer alone, with its stamp scrubbed on the way in.
+        let dir = testing::TempDir::new("corrections-hub-root");
+        let (state, _fake, _store) = testing::state_with_store();
+        let channel = crate::model::ChannelId(WRITE_CHANNEL.to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        state.live.publish(&channel, weekly("100", &title, true));
+        let state = testing::with_message_cache(
+            state,
+            dir.path(),
+            testing::ManualClock::at(1_790_900_000_000),
+        )
+        .await;
+        let mut edited = trace_classed(weekly("102", "the answer, edited", false));
+        edited.thread.as_mut().expect("a thread").system =
+            Some(crate::system_threads::SystemThread {
+                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                source: crate::system_threads::SOURCE_TITLE.to_owned(),
+            });
+        state.live.publish_reply(&channel, edited);
+
+        publish_serve_corrections(&state, &channel, vec![weekly("102", "the answer", false)]).await;
+        let tail = state.live.subscribe(&channel, None).replay;
+        let correction = tail
+            .iter()
+            .find(|live| live.kind == crate::live::LiveKind::Update)
+            .unwrap_or_else(|| panic!("no correction reached the tail: {tail:?}"));
+        assert_eq!(correction.message.content, "the answer, edited");
+        let thread = correction.message.thread.as_ref().expect("a thread");
+        assert!(
+            thread.system.is_some() && thread.class.is_none(),
+            "the hub's root didn't class the correction: {thread:?}"
+        );
     }
 
     #[tokio::test]

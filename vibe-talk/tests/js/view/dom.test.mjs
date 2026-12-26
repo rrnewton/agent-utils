@@ -2784,7 +2784,7 @@ test("`#624 voice-page-modularity`, `#892 voice-page-optimistic-done`: Shift+E f
   const log = [];
   const pane = { name: "channel" };
   const row = { id: "row" };
-  const state = { act: { pane, row, took: false }, ids: ["3", "4"], channel: "c1", done: new Set(), saved: true, folded: true, moveTo: null, fail: null, line: { text: "", up: false }, sayOver: null };
+  const state = { act: { pane, row, took: false }, ids: ["3", "4"], channel: "c1", thread: "t1", doneMoves: false, done: new Set(), saved: true, folded: true, moveTo: null, fail: null, line: { text: "", up: false }, sayOver: null };
   const quiet = [];
   const shiftE = createReadCollapse({
     rowForAct: (target) => { log.push(`row for ${target.id}`); return state.act; },
@@ -2795,13 +2795,19 @@ test("`#624 voice-page-modularity`, `#892 voice-page-optimistic-done`: Shift+E f
     },
     runQuietly: (act) => { quiet.push(act().catch((error) => log.push(`error ${error.message}`))); },
     channelId: () => { log.push("channel?"); return state.channel; },
+    threadOfRow: (of, id) => { log.push(`thread ${of.id} ${id}`); return state.thread; },
     foldForRead: (on, folding) => { log.push(`fold ${on.name} ${folding.id}`); return state.folded; },
     isDone: (id) => state.done.has(id),
     // Marked here at once, as the page's does; only the write is awaited.
-    markRowDone: (ids, of) => { log.push(`done ${ids.join(",")} ${of.id}`); return state.fail ? Promise.reject(new Error(state.fail)) : Promise.resolve(); },
+    markRowDone: (ids, of) => {
+      log.push(`done ${ids.join(",")} ${of.id}`);
+      // The reader moves on while the Done is on its way, row and all.
+      if (state.doneMoves) { state.channel = "c2"; state.thread = "t2"; }
+      return state.fail ? Promise.reject(new Error(state.fail)) : Promise.resolve();
+    },
     doneSaved: async (ids) => { log.push(`saved? ${ids.join(",")}`); return state.saved; },
-    markReadInService: async (channel, id) => {
-      log.push(`service ${channel} ${id}`);
+    markReadInService: async (channel, id, threadId) => {
+      log.push(`service ${channel} ${id} ${threadId}`);
       if (state.moveTo) state.channel = state.moveTo;
       if (state.sayOver) state.line = { text: state.sayOver, up: true };
       return { id };
@@ -2815,27 +2821,36 @@ test("`#624 voice-page-modularity`, `#892 voice-page-optimistic-done`: Shift+E f
   });
   const press = async () => { log.length = 0; quiet.length = 0; const took = shiftE.readCollapseFromKeyboard({ id: "t" }); await Promise.all(quiet); return [took, ...log]; };
   // Said at once, before anything is awaited: `press` would show "say" after "saved?" otherwise.
-  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "fold channel row", "done 3,4 row", "say marked here, and collapsed",
-    "saved? 3,4", "service c1 4", "channel?", "say marked read 4, and collapsed"]);
+  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "thread row 4", "fold channel row", "done 3,4 row", "say marked here, and collapsed",
+    "saved? 3,4", "service c1 4 t1", "channel?", "say marked read 4, and collapsed"]);
   state.done = new Set(["3", "4"]);
   state.folded = false;
-  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "fold channel row", "say already here", "saved? 3,4", "service c1 4", "channel?", "say already Done, read 4"],
+  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "thread row 4", "fold channel row", "say already here", "saved? 3,4", "service c1 4 t1", "channel?", "say already Done, read 4"],
     "a message Done already was marked again, or its service half was not asked");
   state.done = new Set(["3"]);
   state.saved = false;
-  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "fold channel row", "done 3,4 row", "say marked here", "saved? 3,4", "unsay"],
+  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "thread row 4", "fold channel row", "done 3,4 row", "say marked here", "saved? 3,4", "unsay"],
     "the service was asked for a Done not saved, or the read said at once stayed said");
   state.saved = true;
   state.fail = "refused";
-  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "fold channel row", "done 3,4 row", "say marked here", "unsay", "error refused"],
+  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "thread row 4", "fold channel row", "done 3,4 row", "say marked here", "unsay", "error refused"],
     "a Done that failed asked the service, was not said, or left the read said");
   state.fail = null;
+  // `#3470 vibe-talk-system-messages`: the Done moves the reader to another channel, whose
+  // row would name another thread. The mark still carries the channel and thread captured
+  // when the key was pressed, and the status line says nothing over the new channel.
+  state.doneMoves = true;
+  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "thread row 4", "fold channel row", "done 3,4 row", "say marked here", "saved? 3,4", "service c1 4 t1", "channel?"],
+    "a Done that moved the reader took the captured thread with it");
+  state.doneMoves = false;
+  state.channel = "c1";
+  state.thread = "t1";
   state.moveTo = "c2";
-  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "fold channel row", "done 3,4 row", "say marked here", "saved? 3,4", "service c1 4", "channel?"], "the status line spoke over another channel");
+  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "thread row 4", "fold channel row", "done 3,4 row", "say marked here", "saved? 3,4", "service c1 4 t1", "channel?"], "the status line spoke over another channel");
   state.moveTo = null;
   state.channel = "c1";
   state.sayOver = "something else";
-  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "fold channel row", "done 3,4 row", "say marked here", "saved? 3,4", "service c1 4", "channel?"],
+  assert.deepStrictEqual(await press(), [true, "row for t", "channel?", "thread row 4", "fold channel row", "done 3,4 row", "say marked here", "saved? 3,4", "service c1 4 t1", "channel?"],
     "the service's answer was said over what was said since");
   state.sayOver = null;
   state.ids = [];
@@ -2849,7 +2864,7 @@ test("`#624 voice-page-modularity`, `#892 voice-page-optimistic-done`: Shift+E f
   log.length = 0;
   state.ids = ["9"];
   await shiftE.readAndCollapse(pane, row, ["9"]);
-  assert.deepStrictEqual(log, ["channel?", "fold channel row", "done 9 row", "say marked here", "saved? 9", "service c1 9", "channel?", "say marked read 9"]);
+  assert.deepStrictEqual(log, ["channel?", "thread row 9", "fold channel row", "done 9 row", "say marked here", "saved? 9", "service c1 9 t1", "channel?", "say marked read 9"]);
 });
 
 test("`#624 voice-page-modularity`: the keys' and the selection's listeners mount in the page's order, the switch restored before the keys are said, and unmount every one", () => {

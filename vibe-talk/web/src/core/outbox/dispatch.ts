@@ -32,6 +32,8 @@ export interface OutgoingRequest {
   replyTo?: string | null;
   text: string;
   marksRead?: string | null;
+  /** The thread `marksRead` stands in, captured with it (`#3470 vibe-talk-system-messages`); never the destination, which post-to-main nulls. */
+  marksReadThread?: string | null;
   placement?: "unknown";
   /** Land top-level answering `replyTo` by edge only (`#1052 post-to-main`). */
   postToMain?: boolean;
@@ -56,6 +58,8 @@ export interface DispatchEntry {
   placement?: "unknown" | null;
   replyTo?: string | null;
   marksRead?: string | null;
+  /** The thread `marksRead` stands in, as the request captured it or placement found it (`#3470`). */
+  marksReadThread?: string | null;
   originView: string;
   text: string;
   /** What is still to go, with picked mentions already made real (`#2859`); `text` keeps the words as written. */
@@ -598,6 +602,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       }
       if (job.stopped) return;
       entry.threadId = thread;
+      // `#3470 vibe-talk-system-messages`: placement's answer is the target's own thread
+      // where it stands in one, which is the first moment anything could name it. A root
+      // answers null, and the server's store row covers a root by its own id.
+      if (thread && !entry.marksReadThread) entry.marksReadThread = thread;
       entry.placement = null;
     } finally {
       if (entry.state === "sending" && !job.stopped) entry.phase = "queued";

@@ -296,8 +296,10 @@ ALTER TABLE account ADD COLUMN credential_fingerprint TEXT;
 ///   (`crate::system_threads::held_name_of_summary`). The copy didn't keep
 ///   it before, so without a store a forum weekly thread classed only on the
 ///   provider read that carried its summary, and layout never caught up.
-///   `NULL` where no provider read gave one, which is every Slack thread and
-///   every record a reply derived.
+///   `NULL` where no provider read gave one at this step, which is every
+///   Slack thread and every record a reply derived; schema 9's clock is
+///   what later tells a name a rename cleared from one nobody ever asked
+///   about.
 /// - `thread_by_root`: the thread record naming a root, so a row with a NULL
 ///   `thread_id` contributes the thread its record names without a scan of
 ///   the channel's records for every such row.
@@ -316,6 +318,66 @@ CREATE INDEX message_by_extra_thread
     ON message (chan, json_extract(extra, '$.thread.id')) WHERE thread_id IS NULL;
 ";
 
+/// Cache schema 9: the transcript classes the copy's rows carry, and a
+/// freshness clock of the held name's own (`#3470
+/// vibe-talk-system-messages`).
+///
+/// - `message_by_transcript_class`: a partial expression index over the
+///   whole rows whose `extra` carries a transcript class, keyed by the
+///   channel and the thread that row names there, and carrying the class,
+///   the row's home, its thread column and the root it names. The class
+///   has ridden in `extra.thread.class` since Slack first formed one from
+///   trace metadata, but nothing indexed it, so the resolver couldn't ask
+///   for it without reading every row's `extra` on every resolve. A trace
+///   nobody had recorded yet therefore classed only on a read that met
+///   one of its rows, after that read's counts, its thread list's limit
+///   and All's notice had already been made without it — and without a
+///   store it never healed, because layout holds no rows to be taught by
+///   and nothing remembered a decision between reads. The thread id comes
+///   from `extra` rather than the column, since an unanswered trace root
+///   hasn't got a column, and the root stands in the index because that
+///   root has no thread record to join through either. Ordinary rows
+///   aren't in it at all, and a push snippet isn't either: a text no read
+///   has proven whole shouldn't class its thread anywhere else in this
+///   design, and it shouldn't here.
+/// - `thread.held_name_ms`: local time the read that last answered the
+///   held-name question began, or `NULL` where no read has answered it.
+///   Names couldn't share `verified_ms` with the reply count. That clock
+///   moves whenever a count arrives, so a root row advances it without
+///   saying anything about the name, and a name-bearing summary counting
+///   nothing doesn't move it at all — either way a page observed earlier
+///   but landing later could put a weekly name straight back onto a
+///   thread somebody had renamed. The step backfills it from
+///   `verified_ms` where a name stands, so a page that began before this
+///   deploy can't clear one on its first landing; a record with no name
+///   starts with no clock, because nothing here knows whether a read
+///   proved that or never asked.
+///
+/// Its compat is 3, and the index is the better half of that story: code of
+/// schema 8 ignores the column and leaves the clock standing, while SQLite
+/// maintains the index for whatever writes the file, so a trace written
+/// during a downgrade is still there to be found. A writer-maintained
+/// transcript table would have missed exactly those rows, and it would
+/// have needed a record for an unanswered root that doesn't have one. The
+/// cost is the other side of the same choice. Classed rows pay to maintain
+/// the index, a resolve visits each classed index entry rather than each
+/// classed thread, and the predicate evaluates `json_extract` on every row
+/// instead of only the NULL-column ones schema 8 asked about, so a
+/// malformed `extra` now fails this step into a rebuild. The writer only
+/// ever serialises its own `Extra`, which makes that corruption rather
+/// than a provider shape, and rebuilding a cache is already the answer to
+/// corruption.
+const V9: &str = "
+ALTER TABLE thread ADD COLUMN held_name_ms INTEGER;
+UPDATE thread SET held_name_ms = verified_ms WHERE held_name IS NOT NULL;
+CREATE INDEX message_by_transcript_class
+    ON message (chan, json_extract(extra, '$.thread.id'),
+                json_extract(extra, '$.thread.class'), home_scope, thread_id,
+                (CASE WHEN is_root = 1 THEN message_id
+                      ELSE json_extract(extra, '$.thread.root_message_id') END))
+    WHERE json_extract(extra, '$.thread.class') IS NOT NULL AND content_partial = 0;
+";
+
 /// Every step this code knows, in order. Step `n` (from 1) brings a file to `user_version = n`.
 pub const STEPS: &[Step] = &[
     Step { sql: V1, compat: 1 },
@@ -326,6 +388,7 @@ pub const STEPS: &[Step] = &[
     Step { sql: V6, compat: 3 },
     Step { sql: V7, compat: 3 },
     Step { sql: V8, compat: 3 },
+    Step { sql: V9, compat: 3 },
 ];
 
 /// Why a file cannot be used.
@@ -908,5 +971,165 @@ mod tests {
             )
             .expect("the deployed thread write");
         assert_eq!(name(&connection).as_deref(), Some("Weekly planning"));
+    }
+    #[test]
+    fn v9_indexes_carried_classes_and_a_downgrade_leaves_both_halves_standing() {
+        // `#3470`: an additive column and a partial expression index, so
+        // code of schema 8 still uses the file. The index is the half worth
+        // proving rather than assuming, because SQLite maintaining it for
+        // whatever writes the file is the whole reason this isn't a
+        // writer-maintained transcript table: a trace written during a
+        // downgrade has to still be there when the newer code comes back.
+        assert_eq!(STEPS[8].compat, 3);
+        let connection = Connection::open_in_memory().expect("memory");
+        for step in &STEPS[..8] {
+            connection.execute_batch(step.sql).expect("schema 8");
+        }
+        connection
+            .execute(
+                "INSERT INTO channel (provider_key, channel_id) VALUES ('slack', 'C1')",
+                [],
+            )
+            .expect("channel");
+        let chan: i64 = connection
+            .query_row("SELECT chan FROM channel", [], |row| row.get(0))
+            .expect("chan");
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO thread (chan, thread_id, root_id, reply_count, reply_count_exact,
+                                     last_activity_ms, verified_ms, held_name)
+                 VALUES ({chan}, 'forum', 'forum-root', 2, 0, 1000, 2000, 'Weekly planning'),
+                        ({chan}, 'ordinary', 'ordinary-root', 1, 0, 1000, 3000, NULL);"
+            ))
+            .expect("records from before the step");
+        let row = |connection: &Connection, id: &str, partial: i64, extra: &str| {
+            connection
+                .execute(
+                    "INSERT INTO message (chan, message_id, created_ms, observed_ms, home_scope,
+                                          thread_id, is_root, author_id, author, author_is_bot,
+                                          content, content_hash, content_partial, search_text, extra)
+                     VALUES (?1, ?2, 1000, 1000, 'main', NULL, 1, 'U1', 'ada', 0,
+                             'a renamed day', 'hash', ?3, 'ada a renamed day', ?4)",
+                    rusqlite::params![chan, id, partial, extra],
+                )
+                .expect("a row");
+        };
+        let extra = |thread: &str| {
+            format!(
+                "{{\"thread\":{{\"id\":\"{thread}\",\"class\":{{\"agent\":\"liaison\",\
+                 \"day\":\"2026-12-25\",\"source\":\"metadata\"}}}}}}"
+            )
+        };
+        row(&connection, "trace-root", 0, &extra("trace"));
+        row(&connection, "snippet-root", 1, &extra("snippet"));
+        row(&connection, "ordinary-root", 0, "{}");
+
+        connection.execute_batch(V9).expect("schema 9");
+        connection
+            .execute_batch(
+                "INSERT INTO meta (key, value) VALUES ('schema_compat', '3')
+                   ON CONFLICT (key) DO UPDATE SET value = excluded.value;
+                 PRAGMA user_version = 9;",
+            )
+            .expect("the stamps the step's transaction writes");
+        // The backfill: a name that stands takes the count's clock, so a
+        // page that began before this deploy can't clear one on its first
+        // landing, while a record with no name starts with no clock at all.
+        let clocks: Vec<(String, Option<i64>)> = connection
+            .prepare("SELECT thread_id, held_name_ms FROM thread ORDER BY thread_id")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("clocks");
+        assert_eq!(
+            clocks,
+            [
+                ("forum".to_owned(), Some(2000)),
+                ("ordinary".to_owned(), None)
+            ]
+        );
+        // The evidence query as the reader writes it, partial predicate and
+        // all: without that predicate the planner scans the table, which is
+        // the cost this step exists to avoid.
+        let plan: Vec<String> = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT DISTINCT json_extract(extra, '$.thread.id'),
+                        json_extract(extra, '$.thread.class'), home_scope, thread_id,
+                        (CASE WHEN is_root = 1 THEN message_id
+                              ELSE json_extract(extra, '$.thread.root_message_id') END)
+                 FROM message
+                 WHERE chan = ?1 AND json_extract(extra, '$.thread.class') IS NOT NULL
+                   AND content_partial = 0
+                   AND typeof(json_extract(extra, '$.thread.id')) = 'text'
+                   AND json_extract(extra, '$.thread.id') <> ''",
+            )
+            .expect("prepare")
+            .query_map([chan], |row| row.get::<_, String>(3))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("plan");
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("message_by_transcript_class")),
+            "the evidence read doesn't use the index: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.starts_with("SCAN message")),
+            "the evidence read scans the channel: {plan:?}"
+        );
+        let key = super::super::ChanKey::new("slack", "C1");
+        let carried = |connection: &Connection| {
+            super::super::reader::classification_evidence(connection, &key, &[])
+                .expect("evidence")
+                .transcripts
+                .into_iter()
+                .map(|(carried, _)| carried.thread_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            carried(&connection),
+            ["trace"],
+            "a snippet taught, or the trace in the file before the step stayed invisible"
+        );
+
+        // Code knowing eight steps opens this file, and its thread write —
+        // eight named columns, `chan` included, coalescing the name as
+        // schema 8 did — leaves the clock it doesn't know about standing.
+        migrate(&connection, &STEPS[..8]).expect("a schema 9 file under schema 8 code");
+        connection
+            .execute(
+                "INSERT INTO thread (chan, thread_id, root_id, reply_count, reply_count_exact,
+                                     last_activity_ms, verified_ms, held_name)
+                 VALUES (?1, 'forum', 'forum-root', 3, 0, 3000, 4000, 'Weekly planning')
+                 ON CONFLICT (chan, thread_id) DO UPDATE SET
+                    root_id = COALESCE(excluded.root_id, thread.root_id),
+                    held_name = COALESCE(excluded.held_name, thread.held_name),
+                    reply_count = excluded.reply_count,
+                    reply_count_exact = excluded.reply_count_exact,
+                    last_activity_ms = MAX(thread.last_activity_ms, excluded.last_activity_ms),
+                    verified_ms = MAX(thread.verified_ms, excluded.verified_ms)",
+                [chan],
+            )
+            .expect("the schema 8 thread write");
+        let (name, clock): (Option<String>, Option<i64>) = connection
+            .query_row(
+                "SELECT held_name, held_name_ms FROM thread WHERE thread_id = 'forum'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the record");
+        assert_eq!(name.as_deref(), Some("Weekly planning"));
+        assert_eq!(clock, Some(2000), "a downgrade erased the name's clock");
+
+        // A trace that same older code writes, knowing nothing of the
+        // index. SQLite maintained it, so the evidence finds the trace
+        // without any backfill on the way back.
+        row(&connection, "later-root", 0, &extra("later"));
+        assert_eq!(
+            carried(&connection),
+            ["later", "trace"],
+            "a trace written during a downgrade wasn't indexed"
+        );
     }
 }

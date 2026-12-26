@@ -83,7 +83,8 @@ export interface KeyboardSideColumn extends KeyboardColumn {
 
 /** A message a row stands for, as the keyboard composition reads it. */
 export interface KeyboardMessage {
-  readonly thread?: { readonly is_root?: unknown } | null;
+  readonly id?: unknown;
+  readonly thread?: { readonly id?: unknown; readonly is_root?: unknown } | null;
 }
 
 /** A fold entry, as `isFolded`/`setFolded` read it. */
@@ -172,7 +173,7 @@ export interface KeyboardCompositionDependencies<
   selectedChannelId(): string;
   markRowDone(ids: string[], row: HTMLElement): Promise<unknown>;
   doneSaved(ids: string[]): Promise<boolean>;
-  markReadInService(channel: string, id: string): Promise<ReadMark>;
+  markReadInService(channel: string, id: string, threadId: string | null): Promise<ReadMark>;
   doneReadWords(mark: ReadMark, also: string): string;
   serviceReadWords(mark: ReadMark, also: string): string;
   localReadWords(wasDone: boolean, also: string): string;
@@ -627,7 +628,11 @@ export function createKeyboardComposition<
     isDone: (id) => deps.isDone(id),
     markRowDone: (ids, row) => deps.markRowDone(ids, row),
     doneSaved: (ids) => deps.doneSaved(ids),
-    markReadInService: (channel, id) => deps.markReadInService(channel, id),
+    threadOfRow: (row, id) => {
+      const thread = deps.rowMessages(row).find((message) => String(message.id) === id)?.thread;
+      return thread && typeof thread.id === "string" ? thread.id : null;
+    },
+    markReadInService: (channel, id, threadId) => deps.markReadInService(channel, id, threadId),
     doneReadWords: (mark, also) => deps.doneReadWords(mark, also),
     serviceReadWords: (mark, also) => deps.serviceReadWords(mark, also),
     localReadWords: (wasDone, also) => deps.localReadWords(wasDone, also),

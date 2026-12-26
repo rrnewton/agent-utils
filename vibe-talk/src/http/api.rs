@@ -818,26 +818,39 @@ pub async fn ingest_event(
     // one seeding offer must still be able to win for. A delete's tombstone has no thread and
     // colours nothing. All of it is `ops::prepare_arrival`, which a provider's pushed stream
     // record goes through too (`#452 slack-live-ingest`).
-    if kind == crate::live::LiveKind::Delete {
+    // What classing answered rides with the event to the funnel
+    // (`#3470`), which holds a publish it would otherwise drop while the
+    // store is away. This route is the case that matters most, since it
+    // refuses a channel this server polls: nothing here will read the
+    // message again, and an adapter told its definition answer was a
+    // duplicate wouldn't send it again either. A delete classes nothing
+    // and always goes through, so it carries no failure.
+    let unclassed = if kind == crate::live::LiveKind::Delete {
         message.content_html = String::new();
         message.heading = None;
         message.spoken_time = String::new();
         message.spoken_content = String::new();
+        false
     } else {
         let scope = if historical {
             crate::auth::Scope::Read
         } else {
             crate::auth::Scope::Write
         };
-        ops::prepare_arrival(&state, scope, &channel_id, &mut message).await;
-    }
+        ops::prepare_arrival(&state, scope, &channel_id, &mut message).await
+    };
     // `#191 read-aloud-first-lag`: a recently fetched copy no longer says what the message says.
     if kind != crate::live::LiveKind::Create {
         state.read_ahead.forget(&channel_id, &message.id);
     }
-    let accepted = state
-        .live
-        .publish_ingested(event_id, kind, historical, &channel_id, message);
+    let accepted = state.live.publish_ingested_inner(
+        event_id,
+        kind,
+        historical,
+        &channel_id,
+        message,
+        unclassed,
+    );
     let status = if accepted {
         StatusCode::ACCEPTED
     } else {
@@ -2881,7 +2894,7 @@ pub async fn messages(
         &state,
         &window.channel.id,
         &mut window.messages,
-        caller != Scope::TestRead,
+        ops::Writes::for_caller(caller),
     )
     .await?;
     let excluded = classification.excluded(system_wanted(query.include_system));
@@ -3019,7 +3032,7 @@ pub async fn page(
         &state,
         &step.channel.id,
         &mut step.messages,
-        caller != Scope::TestRead,
+        ops::Writes::for_caller(caller),
     )
     .await?;
     let excluded = classification.excluded(system_wanted(query.include_system));
@@ -3287,10 +3300,17 @@ pub async fn search_all(
 /// re-read the same stretch or hand back no cursor at all when a whole page
 /// was hidden. The cost is short pages, a `has_more` that can be true when
 /// only infrastructure lies beyond, and a hidden id sealed inside an opaque
-/// cursor. The counts aren't this function's to fix afterwards either: the
-/// copy made them for this view before it handed the rows back (`#3470`),
-/// while a page the provider answered still carries the provider's own
-/// `has_threads` and notice.
+/// cursor. The counts aren't this function's to fix afterwards either,
+/// because they've already been made for this view (`#3470`):
+/// [`ops::timeline_classed`] recounts `has_threads` and a counted
+/// shortfall notice from the taught classification before this route sees
+/// the page, around recounts its own count, and pinned threads exclude
+/// before they page. What a recount can't reach is worth naming rather
+/// than leaving the counts looking whole. A bridge carries no counted
+/// evidence, so its notice isn't rebuilt and an All page can still count
+/// hidden replies in its sentence, while a native forward delta with no
+/// standing inventory snapshot loses the cursor's bool once anything is
+/// excluded and answers from the page and the copy alone.
 fn exclude_classed(
     page: &mut crate::threads::TimelinePage,
     view: crate::threads::TimelineView,
@@ -3492,7 +3512,7 @@ const TRANSCRIPT_WINDOW: u16 = 50;
 /// transcript and its home is the channel it stands in.
 pub async fn transcripts(
     State(state): State<AppState>,
-    ReadScope(_caller): ReadScope,
+    ReadScope(caller): ReadScope,
     Query(query): Query<TranscriptsQuery>,
 ) -> Result<Json<crate::contract::TranscriptsResponse>, ApiError> {
     let _ = query.limit;
@@ -3519,7 +3539,12 @@ pub async fn transcripts(
             // review): a title-only system thread with a transcript row
             // listed here and then refused on open, which is exactly the
             // case the doc comment claims can't happen.
-            let classification = ops::resolved_classification(&state, &row.channel, false).await?;
+            let classification = ops::resolved_classification(
+                &state,
+                &row.channel,
+                ops::Writes::in_memory_for(caller),
+            )
+            .await?;
             for thread in classification
                 .system_thread_ids()
                 .into_iter()
@@ -3600,7 +3625,7 @@ pub async fn transcript_thread(
         &channel.id,
         &mut page,
         &thread_id,
-        caller != Scope::TestRead,
+        ops::Writes::for_caller(caller),
     )
     .await?;
     // The resolved view decides, not the stored transcript row (`#3453`):
@@ -3836,13 +3861,14 @@ pub async fn timeline(
     // scope, because a read token never spends the model or fills the cache.
     state
         .thread_names
-        .annotate(
+        .annotate_for(
             &crate::summarize::threads::ThreadDeps::from_state(&state),
             &channel.id,
             &request,
             &mut page,
             caller >= crate::auth::Scope::Write,
             Some(&classification),
+            ops::Writes::in_memory_for(caller),
         )
         .await;
     // `#222 unread-replies`. Main's newest page and its deltas also say which replies in its threads
@@ -3966,7 +3992,7 @@ pub async fn recap(
         _ => {
             return Err(ApiError::bad_request(
                 "give since_ms (until_ms optional), or hours alone",
-            ))
+            ));
         }
     };
     let response = ops::recap(&state, caller, &channel_id, since_ms, until_ms).await?;
@@ -4163,7 +4189,11 @@ pub async fn glossary_candidate_term(
             serde_json::json!({"term": local, "why": "no model; edit the candidate"}),
         ));
     };
-    let prompt = format!("The user dragged a rough selection around a term they don\'t understand in this text. The selection may include neighbouring words, articles, punctuation, or partial words from clumsy fingers; the unknown jargon term is near its centre. Expand a partial term to whole words using the context, drop neighbouring words. What term is the user asking about? State the term alone without any extra participles or context/sentence around it.\nSelection: {}\nContext: {}", request.selected.chars().take(500).collect::<String>(), context.chars().take(1000).collect::<String>());
+    let prompt = format!(
+        "The user dragged a rough selection around a term they don\'t understand in this text. The selection may include neighbouring words, articles, punctuation, or partial words from clumsy fingers; the unknown jargon term is near its centre. Expand a partial term to whole words using the context, drop neighbouring words. What term is the user asking about? State the term alone without any extra participles or context/sentence around it.\nSelection: {}\nContext: {}",
+        request.selected.chars().take(500).collect::<String>(),
+        context.chars().take(1000).collect::<String>()
+    );
     let raw = summarizer
         .complete_prompt("", &prompt)
         .await
@@ -6081,7 +6111,7 @@ pub async fn message_by_id(
         &channel.id,
         std::slice::from_mut(&mut message),
         None,
-        caller != Scope::TestRead,
+        ops::Writes::for_caller(caller),
     )
     .await?;
     // `#427 server-thread-hues`: the message carries its thread's colour.
@@ -8176,7 +8206,10 @@ pub struct MarkReadResponse {
 pub struct UpstreamReadRequest {
     /// The message to move it through.
     pub message_id: String,
-    /// Selected thread, when the message came from a thread timeline: checked to hold it.
+    /// The thread the message stands in, when the caller knows it. The owner's explicit mark
+    /// checks that the thread holds the message; an automatic one (`after_reply`) takes it as a
+    /// guard alone, so a message in this server's own system thread isn't marked past where the
+    /// copy can't place it yet (`#3470`).
     pub thread_id: Option<String>,
     /// The page asks because a reply it sent answered this message (`#300 reply-marks-read`), or
     /// because the owner pressed Shift+E on it to read and collapse it (`#295
@@ -8200,7 +8233,8 @@ pub struct UpstreamReadResponse {
     /// when this server had marked that message, or a later one, already and asked nothing; or
     /// `thread_channel` and `scope_unknown` when the provider's cursor covers more than this
     /// channel, or its provider cannot say whether it does, and nothing was asked (`#300
-    /// reply-marks-read`).
+    /// reply-marks-read`); or `system_thread`, asking nothing, when the message stands in this
+    /// server's own system thread (`#3470`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<crate::reply_read::UpstreamMark>,
 }
@@ -8220,16 +8254,23 @@ pub async fn mark_read_upstream(
 ) -> Result<Response, ApiError> {
     let channel = state.channel(&channel_id).ok_or(OpError::UnknownChannel)?;
     let through = MessageId(request.message_id);
-    if let Some(thread_id) = request.thread_id.as_deref() {
-        ops::message_by_id_scoped(
-            &state,
-            Scope::Write,
-            &channel_id,
-            through.as_str(),
-            None,
-            Some(thread_id),
-        )
-        .await?;
+    // The owner's explicit mark keeps its membership check. An automatic
+    // mark takes the thread as a guard alone, as the channel cursor does:
+    // proving membership costs a provider read this path deliberately
+    // avoids, and a thread it can't prove is exactly the cold copy the
+    // guard exists for (`#3470` delta review).
+    if !request.after_reply {
+        if let Some(thread_id) = request.thread_id.as_deref() {
+            ops::message_by_id_scoped(
+                &state,
+                Scope::Write,
+                &channel_id,
+                through.as_str(),
+                None,
+                Some(thread_id),
+            )
+            .await?;
+        }
     }
     let outcome = if request.after_reply {
         // Refused exactly as the provider refuses the owner's own mark, so the route has one answer
@@ -9044,7 +9085,7 @@ pub async fn pinned_threads(
                 None => {
                     return Err(ApiError::bad_request(
                         "before must be a continuation returned by this route",
-                    ))
+                    ));
                 }
             }
         }
@@ -9078,13 +9119,14 @@ pub async fn pinned_threads(
     };
     state
         .thread_names
-        .annotate(
+        .annotate_for(
             &crate::summarize::threads::ThreadDeps::from_state(&state),
             &channel.id,
             &request,
             page,
             caller >= crate::auth::Scope::Write,
             Some(&answered.classification),
+            ops::Writes::in_memory_for(caller),
         )
         .await;
     let thread_facts = ops::attach_thread_facts(
@@ -10202,7 +10244,7 @@ pub async fn play_speech(
                 code: "speech_no_audio",
                 detail: "the speech provider completed without returning audio".to_owned(),
             }
-            .into())
+            .into());
         }
     };
     let request_to_first_audio = requested.elapsed();
@@ -11228,7 +11270,9 @@ async fn add_channel_once(
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "channel_registration_unsupported",
-                format!("{service} requires a channel id through this chat adapter; channel links and provider references are not supported"),
+                format!(
+                    "{service} requires a channel id through this chat adapter; channel links and provider references are not supported"
+                ),
             ));
         }
         None

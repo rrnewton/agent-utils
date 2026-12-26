@@ -1982,7 +1982,7 @@ test("`#306 done-stale-across-views`: a Reply sent from the right column on a me
     const dismissed = page.requests.map((one, at) => (one.endsWith("/dismiss") ? at : -1)).filter((at) => at >= 0);
     const marked = page.requests.findIndex((one) => one.endsWith("/upstream-read"));
     assert.ok(dismissed.length === 2 && marked > dismissed[1], `the chat service was asked before the reply's Done was written, ${how.says}`);
-    assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "201", after_reply: true }]);
+    assert.deepStrictEqual(page.upstreamReadCalls, [{ message_id: "201", thread_id: "spaces/A/threads/one & two", after_reply: true }]);
     assert.deepStrictEqual(asked, ["201"]);
     assert.match(page.el("status").textContent, /^Marked read here and in Discord\./);
     assert.equal(sideDoneDrawn(page, "201"), "true", `the reply's Done does not show on the right, ${how.says}`);

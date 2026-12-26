@@ -18,7 +18,7 @@ use tower::ServiceExt as _;
 use vibe_talk::chat::{ChatError, UpstreamReadScope};
 use vibe_talk::discord::fake::FakeDiscord;
 use vibe_talk::http::router;
-use vibe_talk::model::ChannelId;
+use vibe_talk::model::{ChannelId, MessageId};
 use vibe_talk::store::fake::FakeStore;
 use vibe_talk::store::StateStore as _;
 use vibe_talk::testing::{READ_CHANNEL, WRITE_CHANNEL, WRITE_TOKEN};
@@ -27,6 +27,8 @@ struct Harness {
     router: axum::Router,
     discord: Arc<FakeDiscord>,
     store: Arc<FakeStore>,
+    /// The server itself, for a test that seeds what only its store or hub knows.
+    state: vibe_talk::state::AppState,
 }
 
 /// A server whose provider lets it move the read marker, with `count` messages in the writable
@@ -44,9 +46,10 @@ fn harness(count: usize) -> (Harness, Vec<String>) {
         .collect();
     (
         Harness {
-            router: router(state),
+            router: router(state.clone()),
             discord,
             store,
+            state,
         },
         ids,
     )
@@ -345,9 +348,10 @@ async fn a_reply_mark_where_the_provider_cannot_mark_is_refused_and_asks_nothing
     let (state, discord, _store) = vibe_talk::testing::state_with_store();
     let id = discord.seed(&ChannelId(WRITE_CHANNEL.to_owned()), "codex-eng", "hello");
     let harness = Harness {
-        router: router(state),
+        router: router(state.clone()),
         discord,
         store: Arc::new(FakeStore::new()),
+        state,
     };
     let (status, body) = reply_mark(&harness, &id.0).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -438,6 +442,7 @@ async fn the_read_that_tells_a_markers_scope_is_counted_as_the_reply_marks() {
         router: router(state.clone()),
         discord,
         store,
+        state: state.clone(),
     };
     let (_, body) = reply_mark(&harness, &id.0).await;
     assert_eq!(body["outcome"], "marked", "{body}");
@@ -698,9 +703,10 @@ async fn a_voice_reply_where_the_provider_cannot_mark_is_still_done() {
     let (state, discord, store) = vibe_talk::testing::state_with_store();
     let id = discord.seed(&ChannelId(WRITE_CHANNEL.to_owned()), "codex-eng", "hello");
     let harness = Harness {
-        router: router(state),
+        router: router(state.clone()),
         discord,
         store,
+        state,
     };
     ask_before_send(&harness, false).await;
     let said = post_reply(
@@ -755,4 +761,252 @@ async fn a_voice_reply_in_a_channel_narrowed_to_one_thread_is_done_and_asks_the_
     .await;
     assert!(said.starts_with("SENT."), "{said}");
     assert_eq!(asked_at_least(&harness, 1).await, vec![here(&ids[1])]);
+}
+
+// --- this server's own system thread, where the copy can't place the reply ------------------
+
+/// A weekly glossary thread the store knows is a system thread: its root and its answer,
+/// seeded at the provider and recorded, and nothing else. This state has no message cache
+/// at all and nothing has published either message to the hub, so the answer is genuinely
+/// unplaced — stronger than a writer that's merely behind, and the cold-copy shape the
+/// `#3470 vibe-talk-system-messages` delta review found moving the provider's cursor.
+async fn weekly(harness: &Harness) -> (MessageId, MessageId) {
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let root = harness.discord.seed_thread_at(
+        &channel,
+        "bot-bot",
+        &vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
+        "weekly",
+        true,
+        None,
+        None,
+    );
+    let answer = harness.discord.seed_thread_at(
+        &channel,
+        "bot-bot",
+        "the answer",
+        "weekly",
+        false,
+        Some(&root),
+        None,
+    );
+    harness
+        .state
+        .store
+        .record_system_thread(
+            &channel,
+            &vibe_talk::store::SystemThreadRecord {
+                thread_id: "weekly".to_owned(),
+                system: vibe_talk::system_threads::SystemThread {
+                    kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                    source: vibe_talk::system_threads::SOURCE_TITLE.to_owned(),
+                },
+                week: Some("2026-12-21".to_owned()),
+                root_message_id: Some(root.clone()),
+            },
+        )
+        .await
+        .expect("the store records the weekly thread");
+    (root, answer)
+}
+
+/// One upstream-read request, in whatever shape the caller sends it.
+async fn upstream_read(harness: &Harness, body: Value) -> (StatusCode, Value) {
+    send(
+        harness,
+        "POST",
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/upstream-read"),
+        Some(body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_pages_automatic_mark_names_the_thread_and_a_cold_copy_cant_move_the_cursor_past_it() {
+    let (harness, _ids) = harness(0);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let (root, answer) = weekly(&harness).await;
+    let ordinary = harness
+        .discord
+        .seed(&channel, "ada", "ordinary unread after it");
+    let later = harness.discord.seed_thread_at(
+        &channel,
+        "bot-bot",
+        "a second answer",
+        "weekly",
+        false,
+        Some(&root),
+        None,
+    );
+
+    // The request in the exact shape the page sends it (`markReadInService`), against a
+    // reply nothing here can place. The fake refuses a thread message lookup outright, so
+    // a 200 also proves the guard cost no provider read.
+    let (status, body) = upstream_read(
+        &harness,
+        json!({ "message_id": answer.0, "thread_id": "weekly", "after_reply": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "system_thread", "{body}");
+    assert!(
+        body["upstream_read_notice"]
+            .as_str()
+            .is_some_and(|notice| notice.contains("was not asked")),
+        "the answer says the cursor was moved: {body}"
+    );
+    assert_eq!(
+        asked(&harness),
+        Vec::<String>::new(),
+        "an unplaced system reply moved the provider's cursor past ordinary unread"
+    );
+
+    // A caller lying to itself, both ways. An ordinary message naming the weekly thread
+    // is refused too, which is the fail-closed trade the channel cursor already made.
+    let (status, body) = upstream_read(
+        &harness,
+        json!({ "message_id": ordinary.0, "thread_id": "weekly", "after_reply": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "system_thread", "{body}");
+    assert!(asked(&harness).is_empty());
+
+    // THE CONTROL: the same ordinary message, named honestly past the exchange, still
+    // marks. A guard that refused everything would pass every check above.
+    let (status, body) = upstream_read(
+        &harness,
+        json!({ "message_id": ordinary.0, "after_reply": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "marked", "{body}");
+    assert_eq!(asked(&harness), vec![here(&ordinary.0)]);
+
+    // The other lie: a reply the hub can place, naming an ordinary thread. Placement
+    // knows better than the caller, so the wrong thread can't talk the guard out of it.
+    harness.state.live.publish_reply(
+        &channel,
+        harness.discord.message(&later).expect("the seeded answer"),
+    );
+    let (status, body) = upstream_read(
+        &harness,
+        json!({ "message_id": later.0, "thread_id": "elsewhere", "after_reply": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "system_thread", "{body}");
+    assert_eq!(asked(&harness), vec![here(&ordinary.0)]);
+
+    // The owner's explicit mark keeps what the automatic one gave up. The same body
+    // without `after_reply` still has its membership checked, and the fake's refusal of
+    // that lookup is the answer; without a thread it marks the system answer all the
+    // same, because Mark read in is the owner's word and isn't guarded.
+    let (status, body) = upstream_read(
+        &harness,
+        json!({ "message_id": answer.0, "thread_id": "weekly" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("thread message lookup")),
+        "the explicit mark didn't check membership: {body}"
+    );
+    assert_eq!(asked(&harness), vec![here(&ordinary.0)]);
+    let (status, body) = upstream_read(&harness, json!({ "message_id": answer.0 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("outcome").is_none(), "{body}");
+    assert_eq!(asked(&harness), vec![here(&ordinary.0), here(&answer.0)]);
+}
+
+#[tokio::test]
+async fn a_voice_post_that_joined_a_system_thread_marks_neither_half_for_an_unplaced_target() {
+    // Direct, because FakeDiscord posts voice replies top-level: the real router can't
+    // produce a first part that joined a thread, which is the whole case. Surfacing
+    // ordinarily ran first and made the thread ordinary, but a hook that couldn't class
+    // it noted nothing, and then the joined thread is all the guard has.
+    let (harness, _ids) = harness(0);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let (root, answer) = weekly(&harness).await;
+    let first = harness.discord.seed_thread_at(
+        &channel,
+        "bot-bot",
+        "thanks, that clears it up",
+        "weekly",
+        false,
+        Some(&root),
+        None,
+    );
+    let info = harness.state.channel(WRITE_CHANNEL).expect("the channel");
+    let mark = vibe_talk::reply_read::after_voice_send(
+        &harness.state,
+        &info,
+        &answer.0,
+        &harness.discord.message(&first).expect("the landed part"),
+    )
+    .await;
+    assert!(!mark.done, "a voice reply wrote Done for infrastructure");
+    assert!(mark.upstream.is_none(), "the provider's half was spawned");
+    assert_eq!(done_here(&harness).await, Vec::<String>::new());
+    assert!(
+        asked(&harness).is_empty(),
+        "a voice reply moved the provider's cursor past ordinary unread"
+    );
+
+    // THE CONTROLS. An ordinary first part in an ordinary thread marks both halves, so
+    // the guard isn't simply refusing every voice reply that landed in a thread.
+    let ordinary = harness.discord.seed(&channel, "ada", "ordinary unread");
+    let elsewhere = harness.discord.seed_thread_at(
+        &channel,
+        "bot-bot",
+        "on it",
+        "elsewhere",
+        false,
+        None,
+        None,
+    );
+    let mark = vibe_talk::reply_read::after_voice_send(
+        &harness.state,
+        &info,
+        &ordinary.0,
+        &harness
+            .discord
+            .message(&elsewhere)
+            .expect("the landed part"),
+    )
+    .await;
+    assert!(mark.done, "an ordinary voice reply wasn't marked Done");
+    let upstream = mark
+        .upstream
+        .expect("the provider's half")
+        .await
+        .expect("it ran")
+        .expect("it marked");
+    assert_eq!(upstream, vibe_talk::reply_read::UpstreamMark::Marked);
+    assert_eq!(asked(&harness), vec![here(&ordinary.0)]);
+
+    // And a first part that roots its thread says nothing about the target: a long
+    // top-level post's continuation thread is one this post started, so even a thread
+    // the store knows is a system thread doesn't guard an ordinary target through it.
+    let another = harness
+        .discord
+        .seed(&channel, "ada", "more ordinary unread");
+    let mark = vibe_talk::reply_read::after_voice_send(
+        &harness.state,
+        &info,
+        &another.0,
+        &harness.discord.message(&root).expect("the root"),
+    )
+    .await;
+    assert!(mark.done, "a rooting first part guarded an ordinary target");
+    let upstream = mark
+        .upstream
+        .expect("the provider's half")
+        .await
+        .expect("it ran")
+        .expect("it marked");
+    assert_eq!(upstream, vibe_talk::reply_read::UpstreamMark::Marked);
+    assert_eq!(asked(&harness), vec![here(&ordinary.0), here(&another.0)]);
 }

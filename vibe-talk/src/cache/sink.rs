@@ -1428,13 +1428,20 @@ pub struct HeldNameSummary {
 /// one snapshot ([`Sink::classification_evidence`], `#3470`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClassificationEvidence {
-    /// Whole roots whose text might be the fixed weekly title. Replies
-    /// never stand here, since a reply can't class anything by its text.
+    /// Whole roots whose text might be the fixed weekly title, and then
+    /// the whole roots whose text might be a transcript's. Replies never
+    /// stand here, since a reply can't class anything by its text.
     pub candidates: Vec<Message>,
     /// The plausible held names, each judged again by whoever observes them.
     pub held_names: Vec<HeldNameSummary>,
-    /// The `(thread_id, root_id)` joins the thread records name for the
-    /// candidates, the held names, and the threads the caller already knew.
+    /// The transcript classes whole rows carry, collapsed over the
+    /// entries that repeat one. Teach them after the held names and the
+    /// candidates, so a system row is standing before a class for the same
+    /// thread arrives and the veto can refuse it.
+    pub transcripts: Vec<super::CarriedTranscript>,
+    /// The `(thread_id, root_id)` joins the thread records and the classed
+    /// rows name for the candidates, the held names, the carried classes,
+    /// and the threads the caller already knew.
     /// Teach them before the messages, so a threadless candidate root
     /// promotes straight into its thread.
     pub joins: Vec<(String, MessageId)>,
@@ -4121,14 +4128,19 @@ impl Sink {
 
     /// Everything `channel`'s classification can learn from the copy, in one
     /// snapshot (`#3470`): the title candidates, the plausible held names,
-    /// and the joins for either half plus the `threads` the caller already
-    /// knew from the store. Empty where the copy may not answer, which
-    /// leaves the classifier with the store and the rows in hand.
+    /// the transcript classes whole rows carry, and the joins for any of
+    /// them plus the `threads` the caller already knew from the store.
+    /// Empty where the copy may not answer, which leaves the classifier
+    /// with the store and the rows in hand.
     ///
     /// This is what a resolver should ask for rather than the candidates
     /// alone. Candidates can't see a forum name, because a forum root's text
     /// isn't the title, and they can't place a threadless root whose reply
     /// the copy holds, because only the thread record names both halves.
+    /// They can't see a trace either where its root's text isn't the fixed
+    /// title any more, which left a trace in the copy before the deploy —
+    /// or beside a fresh store, or with no store at all — classing only on
+    /// a read that happened to meet one of its rows.
     pub async fn classification_evidence(
         &self,
         channel: &ChannelId,
@@ -4144,6 +4156,7 @@ impl Sink {
                     .into_iter()
                     .filter_map(|(record, root)| held_name_summary(record, root))
                     .collect(),
+                transcripts: raw.transcripts,
                 joins: raw.joins,
             })
         })
@@ -5784,6 +5797,7 @@ mod tests {
             reply_count_exact: exact,
             last_activity_ms: 0,
             held_name: None,
+            held_name_observed: false,
         };
         // Nothing held of the thread: the root alone has nothing older above it.
         assert!(root_over_no_gap(0, 50, false, &record(Some(40), true)));
@@ -5863,6 +5877,7 @@ mod tests {
             reply_count_exact: true,
             last_activity_ms: activity,
             held_name: None,
+            held_name_observed: false,
         };
         let mut records: Vec<ThreadRecord> = shapes
             .iter()
@@ -5996,6 +6011,7 @@ mod tests {
             reply_count_exact: true,
             last_activity_ms: activity,
             held_name: None,
+            held_name_observed: false,
         };
         let ask = Ask::Timeline {
             view: TimelineView::Threads,

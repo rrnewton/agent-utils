@@ -358,14 +358,14 @@ pub fn parse_thread_answer(
         [] => {
             return Err(SummaryError::Shape(
                 "the model named the thread with no text at all".to_owned(),
-            ))
+            ));
         }
         [only] => match only.split_once(':') {
             Some((slug, sentence)) => (slug.trim().to_owned(), sentence.trim().to_owned()),
             None => {
                 return Err(SummaryError::Shape(
                     "the model gave the thread a name or a sentence, not both".to_owned(),
-                ))
+                ));
             }
         },
         [first, rest @ ..] => (first.clone(), rest.join(" ")),
@@ -915,10 +915,12 @@ fn unnamed(classification: &Classification, thread_id: &str) -> bool {
 /// queue entry away, for good. The held replies and this process's landed
 /// posts are what re-derive it, and they live behind the server state.
 ///
-/// Nothing is recorded. Naming is a reader here, and the decision stands in
-/// memory for this sweep or this turn; the next read that may write records
-/// what it proves, and a store-less server simply derives it again, as
-/// every other surface does.
+/// The store isn't recorded to. Naming is a reader here, and the next read
+/// that may write records what it proves, while a store-less server simply
+/// derives the class again, as every other surface does. A surfacing is
+/// the exception (`#3470`): it's noted in this process unless `writes`
+/// names the test credential, because the reply that proved it may not
+/// stand in the copy on the next read.
 ///
 /// Deps with no server behind them ([`ThreadDeps::state`]) get the store
 /// and the page alone, since there's no copy, no hub and no owner test to
@@ -929,6 +931,7 @@ async fn classification_for_naming(
     channel: &ChannelId,
     page: &mut TimelinePage,
     thread: Option<&str>,
+    writes: crate::ops::Writes,
 ) -> Result<Classification, String> {
     if let Some(state) = server_state(deps) {
         // One thread's turn gets the thread view's resolver, which also
@@ -936,9 +939,9 @@ async fn classification_for_naming(
         // gets the page's.
         let classed = match thread {
             Some(thread) => {
-                crate::ops::classify_thread_page(&state, channel, page, thread, false).await
+                crate::ops::classify_thread_page(&state, channel, page, thread, writes).await
             }
-            None => crate::ops::classification_for_page(&state, channel, page, false).await,
+            None => crate::ops::classification_for_page(&state, channel, page, writes).await,
         };
         return classed.map_err(|error| error.to_string());
     }
@@ -946,7 +949,7 @@ async fn classification_for_naming(
         .await
         .map_err(|error| error.to_string())?;
     classification
-        .observe_page(&*deps.store, page, false)
+        .observe_page(&*deps.store, page, writes.store())
         .await
         .map_err(|error| error.to_string())?;
     Ok(classification)
@@ -1255,9 +1258,15 @@ impl ThreadNames {
     /// so naming can't disagree with the rows about a surfacing only memory
     /// holds. The sweep has none — it annotates a raw provider page no route
     /// ever touched — so it resolves the same view itself, surfacing
-    /// included, without recording anything ([`classification_for_naming`]).
+    /// included, without recording a class ([`classification_for_naming`]).
     /// A store that can't answer names nothing, rather than naming
     /// infrastructure.
+    ///
+    /// This entry point is the server's own work and its tests, so a
+    /// surfacing it derives is noted in memory. A route asks
+    /// `annotate_for` instead, since `may_write` can't tell a read token
+    /// from the test credential and the timeline is the one route that
+    /// credential may use.
     pub async fn annotate(
         self: &Arc<Self>,
         deps: &ThreadDeps,
@@ -1267,9 +1276,40 @@ impl ThreadNames {
         may_write: bool,
         classed: Option<&Classification>,
     ) {
+        self.annotate_for(
+            deps,
+            channel,
+            request,
+            page,
+            may_write,
+            classed,
+            crate::ops::Writes::Memory,
+        )
+        .await;
+    }
+
+    /// [`Self::annotate`] where `writes` says what the classification may
+    /// leave behind (`#3470`).
+    ///
+    /// The renamed-threads delta below is why a route can't simply take
+    /// the memory answer. That door classes summaries the request's view
+    /// never saw and then asks the held replies about them, so a Threads
+    /// delta read with the test credential could derive a surfacing of
+    /// its own, on the only route that credential is admitted to.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn annotate_for(
+        self: &Arc<Self>,
+        deps: &ThreadDeps,
+        channel: &ChannelId,
+        request: &TimelineRequest,
+        page: &mut TimelinePage,
+        may_write: bool,
+        classed: Option<&Classification>,
+        writes: crate::ops::Writes,
+    ) {
         let mut classification = match classed {
             Some(classification) => classification.clone(),
-            None => match classification_for_naming(deps, channel, page, None).await {
+            None => match classification_for_naming(deps, channel, page, None, writes).await {
                 Ok(classification) => classification,
                 Err(error) => {
                     tracing::warn!(%error, "a page could not be classed; nothing on it was named");
@@ -1371,7 +1411,7 @@ impl ThreadNames {
             // otherwise leave the delta on the strength of its title alone.
             let classed = async {
                 classification
-                    .observe_summaries(&*deps.store, &renamed, false)
+                    .observe_summaries(&*deps.store, &renamed, writes.store())
                     .await
                     .map_err(|error| error.to_string())?;
                 if let Some(state) = server_state(deps) {
@@ -1382,7 +1422,7 @@ impl ThreadNames {
                         channel,
                         &mut classification,
                         &threads,
-                        false,
+                        writes,
                     )
                     .await
                     .map_err(|error| error.to_string())?;
@@ -2027,7 +2067,7 @@ impl ThreadNames {
                 return Err(TurnFailure::Provider(format!(
                     "the thread read took longer than {} seconds",
                     NAMING_READ_TIMEOUT.as_secs()
-                )))
+                )));
             }
         };
         // Taken off the list while the read was out: the model is not asked about it.
@@ -2107,14 +2147,19 @@ impl ThreadNames {
             messages: messages.clone(),
             ..TimelinePage::default()
         };
-        let classification =
-            classification_for_naming(deps, channel, &mut read_page, Some(&snapshot.id))
-                .await
-                .map_err(|error| {
-                    TurnFailure::Other(SummaryError::Transport(format!(
-                        "the thread could not be classed, so nothing was named: {error}"
-                    )))
-                })?;
+        let classification = classification_for_naming(
+            deps,
+            channel,
+            &mut read_page,
+            Some(&snapshot.id),
+            crate::ops::Writes::Memory,
+        )
+        .await
+        .map_err(|error| {
+            TurnFailure::Other(SummaryError::Transport(format!(
+                "the thread could not be classed, so nothing was named: {error}"
+            )))
+        })?;
         if unnamed(&classification, &snapshot.id) {
             tracing::info!(
                 "a thread classed since it was queued was not named; no model call was spent"
@@ -3356,9 +3401,37 @@ mod tests {
         );
         let names = Arc::new(ThreadNames::with_interval(Duration::ZERO));
         let deps = ThreadDeps::from_state(&state);
+        // The test credential first: a timeline read with it reaches
+        // naming, and `may_write` alone couldn't tell it from a read token.
+        let mut tested = page.clone();
+        names
+            .annotate_for(
+                &deps,
+                &channel,
+                &request,
+                &mut tested,
+                false,
+                None,
+                crate::ops::Writes::Nothing,
+            )
+            .await;
+        assert!(
+            state.live.surfaced_in_process(&channel).is_empty(),
+            "naming noted a surfacing for the test credential"
+        );
         names
             .annotate(&deps, &channel, &request, &mut page, true, None)
             .await;
+        assert_eq!(
+            state
+                .live
+                .surfaced_in_process(&channel)
+                .iter()
+                .map(|(thread, _)| thread.as_str())
+                .collect::<Vec<_>>(),
+            ["weekly-joined"],
+            "naming derived the surfacing and noted it nowhere"
+        );
         assert!(
             named_eventually(&names, &channel, "weekly-joined").await,
             "a weekly thread the owner joined never got a name without a store"

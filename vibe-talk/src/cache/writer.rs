@@ -280,6 +280,8 @@ struct Hot<'c> {
     tomb_delete: Statement<'c>,
     claim_select: Statement<'c>,
     thread_upsert: Statement<'c>,
+    thread_name_update: Statement<'c>,
+    thread_exists: Statement<'c>,
     fts_flush: Statement<'c>,
     fts_config: Statement<'c>,
 }
@@ -348,19 +350,21 @@ impl<'c> Hot<'c> {
                  WHERE chan = ?1 AND scope_key = ?2 AND t0_ms <= ?3
                  ORDER BY t0_ms DESC LIMIT 1",
             )?,
-            // A record derived from a reply carries no count and no held name, and changes the
-            // stored one only when it moves the activity forward or names the root: re-listing a
-            // thread's replies writes nothing. The name coalesces (`#3470`), so such a record
-            // never erases the forum name a provider read kept, while a later summary naming the
-            // thread differently — or naming it at all, where the count and activity haven't
-            // moved — still writes.
+            // A record derived from a reply carries no count and answers nothing about the held
+            // name, and it changes the stored record only when it moves the activity forward or
+            // names the root: re-listing a thread's replies writes nothing. The name itself
+            // isn't in the update at all any more (`#3470`). Coalescing it here is what made a
+            // held name impossible to clear, since an absence was the only thing a summary whose
+            // root explained its title could say, and the `WHERE` beside it let any different
+            // name write whatever `verified_ms` said. A new record still starts with the name
+            // its observation carried, and `thread_name_update` below owns every change after
+            // that, under the name's own clock.
             thread_upsert: conn.prepare(
                 "INSERT INTO thread (chan, thread_id, root_id, reply_count, reply_count_exact,
                         last_activity_ms, verified_ms, held_name)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (chan, thread_id) DO UPDATE SET
                     root_id = COALESCE(excluded.root_id, thread.root_id),
-                    held_name = COALESCE(excluded.held_name, thread.held_name),
                     reply_count = CASE
                         WHEN excluded.reply_count IS NOT NULL
                          AND excluded.verified_ms >= thread.verified_ms
@@ -375,14 +379,30 @@ impl<'c> Hot<'c> {
                         THEN MAX(thread.verified_ms, excluded.verified_ms)
                         ELSE thread.verified_ms END
                  WHERE (excluded.root_id IS NOT NULL AND thread.root_id IS NOT excluded.root_id)
-                    OR (excluded.held_name IS NOT NULL
-                        AND thread.held_name IS NOT excluded.held_name)
                     OR excluded.last_activity_ms > thread.last_activity_ms
                     OR (excluded.reply_count IS NOT NULL
                         AND (excluded.verified_ms > thread.verified_ms
                              OR (excluded.verified_ms = thread.verified_ms
                                  AND (thread.reply_count IS NOT excluded.reply_count
                                       OR thread.reply_count_exact <> excluded.reply_count_exact))))",
+            )?,
+            // What a summary proved about a thread's held name, applied on its own and under a
+            // clock of the name's own (`#3470`, schema 9). The count's guard couldn't do this
+            // work. `verified_ms` moves whenever a count arrives, so a root row advances it
+            // without saying anything about the name, and a name-bearing summary counting
+            // nothing doesn't move it at all; a page observed in between could still land
+            // afterwards and put a weekly name back onto a thread somebody had renamed. The
+            // update writes the clock even where the name hasn't changed, because skipping a
+            // same-name write would leave the clock behind for exactly that intermediate page
+            // to win with. `<=` matches the count's tie rule, so the later call at one instant
+            // is the one that stands, and a `NULL` clock takes the first answer there is.
+            thread_name_update: conn.prepare(
+                "UPDATE thread SET held_name = ?3, held_name_ms = ?4
+                 WHERE chan = ?1 AND thread_id = ?2
+                   AND (held_name_ms IS NULL OR held_name_ms <= ?4)",
+            )?,
+            thread_exists: conn.prepare(
+                "SELECT 1 FROM thread WHERE chan = ?1 AND thread_id = ?2",
             )?,
             fts_flush: conn.prepare("INSERT INTO message_fts (message_fts) VALUES ('flush')")?,
             fts_config: conn
@@ -1598,14 +1618,13 @@ impl Writer<'_> {
                 threads,
                 observed_ms,
             } => {
-                // A record counted at no replies isn't a thread yet, unless
-                // the provider holds a name for it (`#3470`): a Discord forum
-                // thread exists before anybody answers it, and dropping the
-                // record would drop the only evidence of what it is.
-                for thread in threads
-                    .iter()
-                    .filter(|t| t.reply_count != Some(0) || t.held_name.is_some())
-                {
+                // Every record reaches the writer now, and `upsert_thread`
+                // decides what each one may do (`#3470`). Filtering the
+                // unanswered nameless ones out here also filtered out the
+                // observation that clears a name, since a forum thread
+                // nobody has answered, renamed to its root's own text, is
+                // exactly that shape.
+                for thread in threads {
                     self.upsert_thread(chan_id, thread, *observed_ms)?;
                 }
                 Ok(())
@@ -2473,6 +2492,7 @@ impl Writer<'_> {
                     reply_count_exact: thread.reply_count_exact,
                     last_activity_ms: created,
                     held_name: None,
+                    held_name_observed: false,
                 }
             }
             (Some(thread), _) => ThreadRecord {
@@ -2482,6 +2502,7 @@ impl Writer<'_> {
                 reply_count_exact: false,
                 last_activity_ms: created,
                 held_name: None,
+                held_name_observed: false,
             },
             (None, Scope::Thread(thread_id)) => ThreadRecord {
                 thread_id: thread_id.clone(),
@@ -2490,30 +2511,68 @@ impl Writer<'_> {
                 reply_count_exact: false,
                 last_activity_ms: created,
                 held_name: None,
+                held_name_observed: false,
             },
             (None, _) => return Ok(()),
         };
         self.upsert_thread(chan_id, &record, observed_ms)
     }
 
+    /// One thread record, and then what its observation proved about the
+    /// held name, where it proved anything (`#3470`).
+    ///
+    /// A record counted at no replies and carrying no name isn't a thread
+    /// yet, so it doesn't create one: a nameless zero-reply record would
+    /// inflate `thread_totals` for a channel of ordinary top-level
+    /// messages, and a clearing observation has nothing to clear where no
+    /// record stands. Where a record does stand, that same summary still
+    /// updates it as any other would, because it's often the read that
+    /// first names the root of a thread an earlier rootless summary kept a
+    /// weekly name for. An unanswered thread with a name keeps its record
+    /// either way, since a Discord forum thread exists before anybody
+    /// answers it and the name is the only evidence of what it is.
+    ///
+    /// The name goes in afterwards and apart, for the reasons
+    /// `thread_name_update` states. Only an observation that answered the
+    /// question runs it, which is what keeps every other writer honest
+    /// without any of them having to know about names: a reply-derived
+    /// record, a root row and a bare thread record all arrive unobserved,
+    /// the reply count raised on a root touches only the count, and a scope
+    /// erase deletes the record outright.
     fn upsert_thread(
         &mut self,
         chan_id: i64,
         record: &ThreadRecord,
         observed_ms: i64,
     ) -> rusqlite::Result<()> {
-        self.hot.thread_upsert.execute(params![
-            chan_id,
-            record.thread_id,
-            record.root_id.as_ref().map(|r| r.0.clone()),
-            record
-                .reply_count
-                .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
-            record.reply_count_exact,
-            record.last_activity_ms,
-            observed_ms,
-            record.held_name,
-        ])?;
+        let unanswered_nameless = record.reply_count == Some(0) && record.held_name.is_none();
+        let standing = !unanswered_nameless
+            || self
+                .hot
+                .thread_exists
+                .exists(params![chan_id, record.thread_id])?;
+        if standing {
+            self.hot.thread_upsert.execute(params![
+                chan_id,
+                record.thread_id,
+                record.root_id.as_ref().map(|r| r.0.clone()),
+                record
+                    .reply_count
+                    .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+                record.reply_count_exact,
+                record.last_activity_ms,
+                observed_ms,
+                record.held_name,
+            ])?;
+        }
+        if record.held_name_observed {
+            self.hot.thread_name_update.execute(params![
+                chan_id,
+                record.thread_id,
+                record.held_name,
+                observed_ms,
+            ])?;
+        }
         Ok(())
     }
 

@@ -326,7 +326,7 @@ pub async fn voice_post(
                 give_back(&license);
             }
             match result {
-                Ok((channel, _first, parts)) => {
+                Ok((channel, first, parts)) => {
                     crate::access::post_gate(
                         "sent_direct",
                         Some(serial),
@@ -338,7 +338,7 @@ pub async fn voice_post(
                     // `#300 reply-marks-read`. Sent, so what it answers is read, as the Reply
                     // button's send marks it. Not on a partial post or a failure, below.
                     if let Some(target) = reply_to {
-                        crate::reply_read::after_voice_send(state, &channel, target).await;
+                        crate::reply_read::after_voice_send(state, &channel, target, &first).await;
                     }
                     Ok(VoicePost::Sent {
                         channel,

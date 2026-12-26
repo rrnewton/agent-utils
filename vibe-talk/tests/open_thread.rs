@@ -880,3 +880,92 @@ async fn a_forum_name_in_the_copy_hides_shows_and_surfaces_without_a_store() {
         "the dismissal didn't class the thread it refused"
     );
 }
+
+#[tokio::test]
+async fn a_forum_thread_renamed_to_its_own_root_reads_ordinary_without_a_store() {
+    // `#3470` delta review, on the wire. The copy kept the forum name and
+    // nothing could take it off again, because a summary whose root
+    // explains its title could only say nothing. Without a store the
+    // decision is supposed to follow the copy's evidence, so a thread
+    // somebody renamed stayed hidden for good and the list went on titling
+    // it with the name nobody holds any more. The cache tests drive the
+    // freshness clock, since only they can land an older page later; this
+    // one proves a rename reaches the copy through a real thread list and
+    // that every surface follows it.
+    let forum = cached_forum("forum-name-renamed", false).await;
+    let state = &forum.state;
+    let weekly = &forum.weekly;
+    let timeline = |query: String| format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?{query}");
+    let layout = |query: &str| format!("/api/v1/channels/{WRITE_CHANNEL}/layout{query}");
+
+    let hidden = get(state, &layout("?view=main")).await;
+    assert_eq!(
+        channel_layout_ids(&hidden),
+        std::slice::from_ref(&forum.ordinary_root.0),
+        "the fixture's weekly thread wasn't hidden to begin with: {hidden}"
+    );
+
+    // Renamed to the root's own words, and read back through the same
+    // internal fills that brought the name in. Nothing else changes: the
+    // exchange is the one that was always there.
+    forum.fake.rename_thread(weekly, "what does a widget mean?");
+    forum.fill().await;
+
+    for _ in 0..2 {
+        let layout = get(state, &layout("?view=main")).await;
+        assert_eq!(
+            channel_layout_ids(&layout),
+            [forum.root.0.clone(), forum.ordinary_root.0.clone()],
+            "layout kept hiding a renamed thread: {layout}"
+        );
+        assert_eq!(layout["total"], 2, "{layout}");
+        let system_bit = u64::from(vibe_talk::channel_layout::FLAG_SYSTEM);
+        assert!(
+            layout["entries"]["flags"]
+                .as_array()
+                .expect("flags")
+                .iter()
+                .all(|word| word.as_u64().expect("a word") & system_bit == 0),
+            "a renamed thread still priced as infrastructure: {layout}"
+        );
+        let main = get(state, &timeline("view=main&limit=50".to_owned())).await;
+        assert_eq!(
+            message_texts(&main),
+            ["an earlier thread", "what does a widget mean?"],
+            "{main}"
+        );
+        assert_eq!(main["channel_summary"]["thread_count"], 2, "{main}");
+        assert!(
+            main["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .all(|message| message["thread"].get("system").is_none()),
+            "{main}"
+        );
+        let threads = get(state, &timeline("view=threads&limit=50".to_owned())).await;
+        let card = threads["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .find(|thread| thread["id"] == weekly.as_str())
+            .unwrap_or_else(|| panic!("the renamed thread didn't list: {threads}"));
+        assert_eq!(
+            card["title"], "what does a widget mean?",
+            "the list titled it with the stale weekly name: {card}"
+        );
+        assert!(card.get("system").is_none(), "{card}");
+        let detail = get(
+            state,
+            &timeline(format!("view=thread&thread_id={weekly}&limit=50")),
+        )
+        .await;
+        assert!(
+            message_texts(&detail)
+                .iter()
+                .any(|text| text.contains("Definition answer")),
+            "the exchange didn't come back with the thread: {detail}"
+        );
+        assert!(detail["notice"].is_null(), "{detail}");
+    }
+}

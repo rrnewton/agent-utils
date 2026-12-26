@@ -343,6 +343,98 @@ async fn accepted_events_are_typed_stamped_and_duplicate_retries_are_no_ops() {
 }
 
 #[tokio::test]
+async fn a_store_outage_holds_a_pushed_answer_instead_of_calling_it_a_duplicate() {
+    // `#3470`, through the route itself rather than the funnel beneath it.
+    // This handler used to discard what classing answered, so the held
+    // queue never saw the one producer that needs it most: the route
+    // refuses a channel this server polls, which means nothing here will
+    // read the message again, and an adapter told its answer was a
+    // duplicate won't send it again either. The weekly row stands in the
+    // store alone, with no root in the copy or the hub, since that's the
+    // case a fallback view built during the outage would still lose.
+    use vibe_talk::store::StateStore as _;
+    let text = format!(
+        "{}\n[ingest]\ntoken = \"{INGEST_TOKEN}\"\n",
+        vibe_talk::testing::config_toml()
+    );
+    let (state, _chat, store) = vibe_talk::testing::state_with_store_from_toml(&text);
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    store
+        .record_system_thread(
+            &channel,
+            &vibe_talk::store::SystemThreadRecord {
+                thread_id: "weekly".to_owned(),
+                system: vibe_talk::system_threads::SystemThread {
+                    kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                    source: vibe_talk::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                },
+                week: Some("2026-12-21".to_owned()),
+                root_message_id: Some(vibe_talk::model::MessageId("100".to_owned())),
+            },
+        )
+        .await
+        .expect("this server's own root");
+    // The production drain, running beside the router as it does at
+    // startup, so the answer arrives by the path a deployment uses.
+    let drain = tokio::spawn(vibe_talk::ops::run_held_publishes(state.clone()));
+    let mut subscription = state.live.subscribe(&channel, None);
+    let app = router(state);
+
+    let mut event = create("answer-1", "102", false);
+    event["message"]["content"] = json!("the definition answer");
+    event["message"]["thread"] = json!({
+        "id": "weekly",
+        "root_message_id": "100",
+        "is_root": false,
+        "reply_count": 2,
+        "reply_count_exact": true,
+        "class": {"agent": "liaison", "day": "2026-12-21", "source": "metadata"},
+    });
+    // One refused operation, and classing is the first store read the
+    // handler makes, so the outage lands exactly where it's aimed.
+    store.fail_next("the store is gone");
+    let (status, payload) = post(&app, Some(INGEST_TOKEN), event).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{payload}");
+    assert_eq!(
+        payload,
+        json!({"accepted": true, "duplicate": false}),
+        "a held event read as a duplicate, so no adapter would send it again"
+    );
+
+    let answer = tokio::time::timeout(Duration::from_secs(10), subscription.receiver.recv())
+        .await
+        .expect("the drain published the held answer")
+        .expect("the hub stayed open");
+    assert_eq!(answer.event_id, "push:answer-1");
+    assert_eq!(answer.message.content, "the definition answer");
+    let thread = answer.message.thread.as_ref().expect("a thread");
+    assert!(
+        thread.system.is_some() && thread.class.is_none(),
+        "the store's row didn't veto the trace class: {thread:?}"
+    );
+
+    // A delete classes nothing, so an outage doesn't hold it either.
+    store.fail_next("the store is gone again");
+    let delete = json!({
+        "event_id": "answer-gone",
+        "historical": false,
+        "kind": "delete",
+        "channel_id": READ_CHANNEL,
+        "message_id": "102",
+    });
+    assert_eq!(
+        post(&app, Some(INGEST_TOKEN), delete).await,
+        (
+            StatusCode::ACCEPTED,
+            json!({"accepted": true, "duplicate": false})
+        )
+    );
+    let deleted = subscription.receiver.try_recv().expect("delete broadcast");
+    assert_eq!(deleted.kind, LiveKind::Delete);
+    drain.abort();
+}
+
+#[tokio::test]
 async fn a_pushed_message_arrives_carrying_the_body_a_voice_should_say() {
     // The live path is the one `read new` relays from, and the browser builds that turn out of
     // what arrives here. So this is where the preparation has to already have happened: there is
@@ -968,11 +1060,12 @@ async fn a_pushed_weekly_root_is_recorded_and_a_pushed_owner_reply_surfaces_it()
         stamps[0].kind, "glossary_definitions",
         "the stamp is this server's, never the adapter's claim"
     );
-    assert!(held.iter().all(|live| live
-        .message
-        .thread
-        .as_ref()
-        .is_none_or(|thread| thread.class.is_none())));
+    assert!(held.iter().all(|live| {
+        live.message
+            .thread
+            .as_ref()
+            .is_none_or(|thread| thread.class.is_none())
+    }));
 
     let mut reply = create("e-reply", "11", false);
     reply["message"]["content"] = json!("thanks");

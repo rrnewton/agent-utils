@@ -67,6 +67,11 @@ struct Resume {
 struct ThreadRoute {
     guild: String,
     parent: String,
+    /// The name Discord holds for the thread, where the sync carried one
+    /// (`#3470`). A forum thread's root usually isn't its title, so this
+    /// is the only evidence a Gateway reply can class from until a summary
+    /// read fills the copy.
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -362,6 +367,11 @@ fn track_thread(session: &mut Session, guild: &str, thread: &Value) {
             ThreadRoute {
                 guild: guild.to_owned(),
                 parent: parent.to_owned(),
+                // Every caller hands over the whole channel object —
+                // `GUILD_CREATE`, `THREAD_LIST_SYNC`, `THREAD_CREATE` and
+                // `THREAD_UPDATE` alike — so the name stays current through
+                // a rename rather than standing from the first sync.
+                name: thread["name"].as_str().map(str::to_owned),
             },
         );
     }
@@ -406,9 +416,11 @@ async fn publish_message(
             }
         };
         let mut reply = false;
+        let mut thread_name = None;
         if parent == Some(channel) {
             reply = message.id.as_str() != physical;
             message.thread = Some(native_membership(physical, !reply, None));
+            thread_name = thread.and_then(|route| route.name.as_deref());
         } else if thread.is_some() {
             // A thread can also be configured as a standalone channel.
             message.thread = None;
@@ -422,13 +434,31 @@ async fn publish_message(
         // root of a native thread arrives ahead of its replies here, so
         // recording it in this call is what lets a reply the REST poller
         // or a later dispatch brings join its thread, and an owner's reply
-        // surfaces that thread at publish time. Awaited in the dispatch
-        // loop rather than spawned, because a root and the reply behind it
-        // mustn't reach the hub in the other order.
-        crate::ops::prepare_arrival(state, crate::auth::Scope::Write, &info.id, &mut message).await;
-        state
-            .live
-            .publish_gateway_create(&info.id, message, reply, crate::store::now_ms());
+        // surfaces that thread at publish time. The name Discord holds
+        // rides along where this is the parent channel's copy, since a
+        // forum root's own text usually isn't its title and nothing else
+        // here can say what the thread is called; a thread configured as
+        // its own channel keeps no thread identity at all, as every other
+        // surface has it. Awaited in the dispatch loop rather than spawned,
+        // because a root and the reply behind it mustn't reach the hub in
+        // the other order, and a store that won't answer hands the funnel a
+        // publish to hold rather than costing this loop a retry it can't
+        // make, since the sequence advances either way.
+        let unclassed = crate::ops::prepare_arrival_with_thread_name(
+            state,
+            crate::auth::Scope::Write,
+            &info.id,
+            &mut message,
+            thread_name,
+        )
+        .await;
+        state.live.publish_gateway_create(
+            &info.id,
+            message,
+            reply,
+            crate::store::now_ms(),
+            unclassed,
+        );
     }
 }
 
@@ -715,6 +745,62 @@ mod tests {
                 .as_ref()
                 .is_some_and(|thread| thread.system.is_some())),
             "a Gateway create reached the hub unclassed: {tail:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forum_thread_classes_from_the_name_discord_syncs() {
+        // `#3470`: a forum root's own text is the question, not the title,
+        // so nothing in either copy classes this thread. Every sync
+        // carries the whole channel object, though, and the route used to
+        // keep the parent and throw the name away, leaving the reply
+        // unknown until a summary read filled the copy.
+        let (state, _fake) = testing::state();
+        let channel = ChannelId(READ_CHANNEL.to_owned());
+        let snowflake = (u64::try_from(crate::store::now_ms()).unwrap() - 1_420_070_400_000) << 22;
+        let root = MessageId(snowflake.to_string());
+        let answer = MessageId((snowflake + 1).to_string());
+        let mut session = Session::default();
+        let create = |id: &MessageId, content: &str| {
+            json!({
+                "id": id.as_str(), "channel_id": root.as_str(), "guild_id": GUILD, "type": 0,
+                "author": {"id": "111111111111111115", "username": "jules"},
+                "timestamp": jiff::Timestamp::now().to_string(), "content": content
+            })
+        };
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        dispatch(
+            &mut session,
+            &state,
+            PROVIDER,
+            true,
+            None,
+            "THREAD_CREATE",
+            &json!({"id": root.as_str(), "parent_id": READ_CHANNEL, "guild_id": GUILD, "name": title}),
+        )
+        .await;
+        for (id, content) in [(&root, "what does kvm mean"), (&answer, "the answer")] {
+            dispatch(
+                &mut session,
+                &state,
+                PROVIDER,
+                true,
+                None,
+                "MESSAGE_CREATE",
+                &create(id, content),
+            )
+            .await;
+        }
+
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(tail.len(), 2, "{tail:?}");
+        assert!(
+            tail.iter().all(|live| live
+                .message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_some())),
+            "a forum thread stayed unknown to the Gateway: {tail:?}"
         );
     }
 }

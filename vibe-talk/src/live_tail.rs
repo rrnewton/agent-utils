@@ -101,8 +101,14 @@ async fn add_reaction(
     // before the funnel like the bridge's own posts are. Without it a
     // trace-classed reply in the weekly thread loses exactly the reaction
     // update a bridge record exists to deliver.
-    crate::ops::prepare_arrival(state, crate::auth::Scope::Write, channel, &mut message).await;
-    state.live.publish_update(channel, message);
+    let unclassed =
+        crate::ops::prepare_arrival(state, crate::auth::Scope::Write, channel, &mut message).await;
+    // Held or out, the server has the update (`#3470`), and this record
+    // doesn't wake the poller: answering `None` for one the funnel kept
+    // would spend a read to learn a set the drain is about to publish.
+    state
+        .live
+        .publish_update_read(channel, message, None, unclassed);
     Some(true)
 }
 
@@ -369,18 +375,25 @@ pub async fn ingest(
                 let Some(mut message) = pushed? else {
                     continue;
                 };
-                crate::ops::prepare_arrival(
+                let unclassed = crate::ops::prepare_arrival(
                     state,
                     crate::auth::Scope::Write,
                     &channel.id,
                     &mut message,
                 )
                 .await;
-                let published = state
-                    .live
-                    .publish_pushed(&channel.id, message, reply, now_ms);
+                let published =
+                    state
+                        .live
+                        .publish_pushed_inner(&channel.id, message, reply, now_ms, unclassed);
+                // A held record counts as published (`#3470`), because the
+                // server has taken responsibility for it and the supervisor
+                // may move its saved cursor past it. It used to read as
+                // known, which moved that same cursor past a record nobody
+                // had kept anywhere.
                 outcome = match (outcome, published) {
-                    (TailOutcome::Published, _) | (_, Published::New | Published::Updated) => {
+                    (TailOutcome::Published, _)
+                    | (_, Published::New | Published::Updated | Published::Held) => {
                         TailOutcome::Published
                     }
                     (TailOutcome::Known, _) | (_, Published::Known) => TailOutcome::Known,
