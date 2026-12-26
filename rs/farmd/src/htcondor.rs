@@ -4731,6 +4731,7 @@ impl Scheduler for HtCondorScheduler {
                 job_id,
                 parents,
                 input_refs: node.input_refs.clone(),
+                artifact_inputs: node.artifact_inputs.clone(),
             });
         }
 
@@ -6727,6 +6728,8 @@ mod tests {
                     node: "prod_a".into(),
                     after: vec![],
                     input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
                     retries: 0,
                     spec: mk_spec("dag-e2e-1-a", &["out/a.bin"]),
                 },
@@ -6734,6 +6737,8 @@ mod tests {
                     node: "prod_b".into(),
                     after: vec![],
                     input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
                     retries: 0,
                     spec: mk_spec("dag-e2e-1-b", &["out/b.bin"]),
                 },
@@ -6744,6 +6749,8 @@ mod tests {
                         from_node: "prod_a".into(),
                         output: "out/a.bin".into(),
                     }],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
                     retries: 1,
                     spec: mk_spec("dag-e2e-1-train", &["out/model.bin"]),
                 },
@@ -6751,6 +6758,8 @@ mod tests {
                     node: "eval".into(),
                     after: vec!["train".into()],
                     input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
                     retries: 0,
                     spec: mk_spec("dag-e2e-1-eval", &[]),
                 },
