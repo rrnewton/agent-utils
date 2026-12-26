@@ -506,14 +506,18 @@ fn job_priority(state: &Path, job: &Job) -> Result<i32, String> {
     }
 }
 
-/// Compute effective CAS transfer weight for a calling worker claiming `j`.
-/// Non-DAG jobs (no `resolved_artifact_inputs`) return `0`.
-fn claim_locality_weight(j: &Job, worker_id: &str, worker_zone: Option<&str>) -> u64 {
+/// Compute effective CAS + OCI image-cache locality weight for a calling worker
+/// claiming `j`. Purely a soft ranking tie-breaker (lower is better): warm local
+/// CAS artifacts and locally cached `oci_image` digests score `0`, while cold
+/// images incur [`OCI_COLD_IMAGE_WEIGHT`] without ever blocking cold workers.
+fn claim_locality_weight(
+    j: &Job,
+    worker_id: &str,
+    worker_zone: Option<&str>,
+    cached_oci_digests: &[String],
+) -> u64 {
     use crate::cas_resolver::{estimate_transfer_weight, ResolutionTier};
-    if j.resolved_artifact_inputs.is_empty() {
-        return 0;
-    }
-    j.resolved_artifact_inputs.iter().fold(0u64, |acc, art| {
+    let cas_weight = j.resolved_artifact_inputs.iter().fold(0u64, |acc, art| {
         let tier = if art.peer_worker_id.as_deref() == Some(worker_id) {
             ResolutionTier::LocalCas
         } else if worker_zone.is_some() && worker_zone == art.peer_net_zone.as_deref() {
@@ -522,7 +526,13 @@ fn claim_locality_weight(j: &Job, worker_id: &str, worker_zone: Option<&str>) ->
             ResolutionTier::PresignedRemote
         };
         acc.saturating_add(estimate_transfer_weight(art.bytes.unwrap_or(1), tier))
-    })
+    });
+    let oci_weight = match j.spec.oci_image.as_deref().and_then(oci_image_digest) {
+        Some(digest) if cached_oci_digests.iter().any(|d| d == digest) => 0,
+        Some(_) => OCI_COLD_IMAGE_WEIGHT,
+        None => 0,
+    };
+    cas_weight.saturating_add(oci_weight)
 }
 
 /// Attach ephemeral Tier 1 same-zone peer CAS URLs and single-digest RFC 2104
@@ -3020,7 +3030,12 @@ fn handle(
                         !protected(cfg, j, now),
                         j.spec.background(),
                         priority,
-                        claim_locality_weight(j, &who.id, ad.net_zone.as_deref()),
+                        claim_locality_weight(
+                            j,
+                            &who.id,
+                            ad.net_zone.as_deref(),
+                            &ad.cached_oci_digests,
+                        ),
                         if protected(cfg, j, now) {
                             j.submitted_ms as i128
                         } else {
@@ -6068,6 +6083,142 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c_us_child["job"]["id"], a_child_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_prefers_warm_oci_image_cache_and_still_serves_cold_workers() {
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-oci-cache-locality-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dirs(&dir).unwrap();
+        let server_key = identity(&dir).unwrap();
+        let sub_tok = mint(&dir, "alice", "submitter").unwrap();
+        let warm_tok = mint(&dir, "worker-warm", "worker").unwrap();
+        let cold_tok = mint(&dir, "worker-cold", "worker").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let cfg = ServerConfig::new(dir.clone());
+        let addr_bg = addr.clone();
+        std::thread::spawn(move || {
+            let _ = serve(cfg, &addr_bg);
+        });
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(&addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let digest_cold = "a".repeat(64);
+        let digest_warm = "b".repeat(64);
+        let img_cold = format!("ghcr.io/deepscryai/ci-toolchain@sha256:{digest_cold}");
+        let img_warm = format!("ghcr.io/deepscryai/minimal-runtime@sha256:{digest_warm}");
+
+        // Open-universe prefix trust: no closed allowed_digests needed!
+        let mk_oci_ad = |cached: Vec<String>| {
+            json!({
+                "labels": ["podman-oci"],
+                "profiles": [],
+                "allowed_submitters": [],
+                "slots": 1,
+                "cpus": 4,
+                "memory_bytes": 4u64 << 30,
+                "disk_bytes": 20u64 << 30,
+                "free_cpus": 4,
+                "free_memory_bytes": 4u64 << 30,
+                "free_disk_bytes": 20u64 << 30,
+                "running": 0,
+                "vetoed": false,
+                "can_claim": true,
+                "oci_runner": {
+                    "runtime": "podman-oci",
+                    "classes": ["ci", "backfill"],
+                    "networks": ["none"],
+                    "allowed_image_prefixes": ["ghcr.io/deepscryai/"]
+                },
+                "cached_oci_digests": cached
+            })
+        };
+
+        // Register warm worker (has digest_warm cached) and cold worker (empty cache).
+        let _ = request(
+            &addr,
+            &server_key,
+            Some(&warm_tok),
+            "claim",
+            json!({"ad": mk_oci_ad(vec![digest_warm.clone()])}),
+            &[],
+        )
+        .unwrap();
+        let _ = request(
+            &addr,
+            &server_key,
+            Some(&cold_tok),
+            "claim",
+            json!({"ad": mk_oci_ad(vec![])}),
+            &[],
+        )
+        .unwrap();
+
+        // Submit job_cold FIRST (older sequence), then job_warm SECOND!
+        let submit_oci = |key: &str, img: &str| {
+            let (resp, _) = request(
+                &addr,
+                &server_key,
+                Some(&sub_tok),
+                "submit",
+                json!({
+                    "idempotency_key": key,
+                    "label": key,
+                    "class": "ci",
+                    "profile": "podman-oci",
+                    "oci_image": img,
+                    "input": {"kind": "none"},
+                    "resources": {"cpus": 1, "memory_bytes": 256u64 << 20, "disk_bytes": 0, "exclusive": false},
+                    "requirements": [],
+                    "timeout_secs": 300,
+                    "max_attempts": 1,
+                    "outputs": [],
+                    "network": "none"
+                }),
+                &[],
+            )
+            .unwrap();
+            resp["job"]["id"].as_str().unwrap().to_string()
+        };
+        let job_cold_id = submit_oci("oci-cold-first", &img_cold);
+        let job_warm_id = submit_oci("oci-warm-second", &img_warm);
+
+        // Warm worker claims job_warm FIRST despite job_cold having an earlier sequence!
+        let (c_warm, _) = request(
+            &addr,
+            &server_key,
+            Some(&warm_tok),
+            "claim",
+            json!({"ad": mk_oci_ad(vec![digest_warm.clone()])}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c_warm["job"]["id"], job_warm_id);
+
+        // Cold worker still cleanly claims job_cold (soft locality never blocks cold workers!).
+        let (c_cold, _) = request(
+            &addr,
+            &server_key,
+            Some(&cold_tok),
+            "claim",
+            json!({"ad": mk_oci_ad(vec![])}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c_cold["job"]["id"], job_cold_id);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

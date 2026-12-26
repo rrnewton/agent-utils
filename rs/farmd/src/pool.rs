@@ -3981,7 +3981,7 @@ mod tests {
             "CCB_ADDRESS = [2001:db8::2]:19618",
             "PRIVATE_NETWORK_NAME = ep1-private",
             "STARTD_CRON_AUTOPUBLISH = If_Changed",
-            "STARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
+            "STARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
             "WANT_VACATE = True",
             "NumDynamicSlots < FarmSlots",
             ">= -30",

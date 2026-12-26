@@ -530,6 +530,20 @@ pub struct SubmitBody {
     pub oci_image: Option<String>,
 }
 
+/// Extract the 64-lowercase-hex SHA-256 digest from a strictly digest-pinned
+/// OCI image reference (`name@sha256:<64hex>`).
+pub fn oci_image_digest(image: &str) -> Option<&str> {
+    if !shared::digest_pinned_image(image) {
+        return None;
+    }
+    image.split_once("@sha256:").map(|(_, hex)| hex)
+}
+
+/// Soft locality penalty (in equivalent transfer-weight units) when a candidate
+/// worker does not already hold a job's digest-pinned `oci_image` in its local
+/// Podman image store. Never blocks cold workers from matching or claiming.
+pub const OCI_COLD_IMAGE_WEIGHT: u64 = 512 << 20;
+
 /// Check whether a job spec requests GPU/CUDA execution (used by Unix server & worker).
 #[cfg(not(windows))]
 pub(crate) fn is_gpu_spec(profile_name: &str, requirements: &[String]) -> bool {
@@ -1459,9 +1473,16 @@ pub struct Advertisement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuda_probe_status: Option<String>,
     /// Single generic signed-OCI runner capability (`podman-oci`), absent on
-    /// legacy profile-only workers.
+    /// legacy profile-only workers. Production configs gate trust on
+    /// `allowed_image_prefixes` (open-universe BYO digest) rather than closing
+    /// `allowed_digests`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oci_runner: Option<OciRunnerAd>,
+    /// Locally warm OCI image SHA-256 digests (`64` lowercase hex each, sorted,
+    /// capped at 256) queried from the worker's Podman store for soft cache-hit
+    /// locality ranking. Omitted when empty for wire backward compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_oci_digests: Vec<String>,
 }
 
 impl Advertisement {
@@ -2082,6 +2103,9 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
             !oci.valid()
                 || (oci.limits == shared::LIMITS_WALL_TIMEOUT_ONLY && ad.slots != 1)
         })
+        || ad.cached_oci_digests.len() > 256
+        || ad.cached_oci_digests.iter().any(|d| !sha256_id(d))
+        || !unique(&ad.cached_oci_digests)
         || ad.free_cpus > ad.cpus
         || ad.free_memory_bytes > ad.memory_bytes
         || ad.free_disk_bytes > ad.disk_bytes
