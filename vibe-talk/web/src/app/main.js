@@ -7184,18 +7184,17 @@ const serverSearchCopy = createServerSearchCopy({
   query: () => searchField.query(),
   // `#2251`: the ask's floor — a thread view asks from the newest (`serverAskBelowMs`).
   oldestLoadedMs: () => serverAskBelowMs(),
-  // `#3471`: a channel search names its channel's service; the all-channels path has no
-  // channel in it, so it names vibe-talk, as `actorFor` answers.
-  fetchAnswer: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("SearchResponse", path, { signal }), null, null, null, actorFor(path)),
+  // `#3471`: search and history are this server's own copy and cache state, even
+  // under a channel's path, so their timeouts name vibe-talk. Only a channel read
+  // that really asks the service passes an actor.
+  fetchAnswer: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("SearchResponse", path, { signal })),
   renderServerSearch: () => renderServerSearch(),
   guardQuietly,
   cacheOpen: () => serverCacheBox.open(),
   tokenScope: () => serverFacts.tokenScope(),
   prioritize: (channel) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("ChannelHistoryState",
-    `/api/v1/channels/${encodeURIComponent(channel)}/history/prioritize`, { method: "POST", signal }), null, null, null,
-    actorFor(`/api/v1/channels/${encodeURIComponent(channel)}/history`)),
-  fetchHistoryState: (channel) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("ChannelHistoryState", `/api/v1/channels/${encodeURIComponent(channel)}/history`, { signal }), null, null, null,
-    actorFor(`/api/v1/channels/${encodeURIComponent(channel)}/history`)),
+    `/api/v1/channels/${encodeURIComponent(channel)}/history/prioritize`, { method: "POST", signal })),
+  fetchHistoryState: (channel) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("ChannelHistoryState", `/api/v1/channels/${encodeURIComponent(channel)}/history`, { signal })),
   scheduleServerSearch: () => scheduleServerSearch(),
   cardsOnScreen: () => cardsOnScreen(),
   inColumn,

@@ -1224,7 +1224,7 @@ impl HttpDiscordClient {
     /// does a post carry Discord's `nonce` and `enforce_nonce`, fields a bridge's contract does not
     /// name. `#465 replication-c6-op-key-marker`.
     pub(super) fn is_discord_itself(&self) -> bool {
-        self.api_base.trim_end_matches('/') == crate::config::DEFAULT_DISCORD_API_BASE
+        crate::config::is_official_discord_api_base(&self.api_base)
     }
 
     /// Build a client from the Discord section of the configuration.
@@ -2159,6 +2159,26 @@ mod tests {
         use crate::chat::{OpKeyCarrier, OpKeyDedupe};
         let discord = HttpDiscordClient::new(&client_config(BASE, false)).expect("client");
         assert!(discord.is_discord_itself());
+        // `#3471`: every official host and version is Discord itself, whatever the
+        // operator named the provider; a bridge is not, even named Discord.
+        for base in [
+            "https://discord.com/api/v9",
+            "https://discordapp.com/api/v10/",
+        ] {
+            let mut config = client_config(base, false);
+            config.provider_name = "Discord (work)".to_owned();
+            assert!(
+                HttpDiscordClient::new(&config)
+                    .expect("client")
+                    .is_discord_itself(),
+                "{base}"
+            );
+        }
+        let mut config = client_config("https://bridge.example/v1", false);
+        config.provider_name = "Discord".to_owned();
+        assert!(!HttpDiscordClient::new(&config)
+            .expect("client")
+            .is_discord_itself());
         assert_eq!(
             discord.op_key_carrier(&channel()),
             OpKeyCarrier {

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.26.4 — 2026-12-25
+
+Channel search and history keep vibe-talk's name on a timeout, because both answer from this server's own copy and cache state even though their paths carry a channel. Every official Discord host and API version also counts as Discord itself now, so an operator on discordapp.com or api/v9 still gets Discord's setup advice and its nonce. The provider-name guard counts its caller inventory exactly and reads joined chains, the build files and lowercase sentences. (#3471 provider-name-from-backend)
+
 ## 0.26.3 — 2026-12-25
 
 A timeout now names vibe-talk unless the request really was one channel's read. Every timed request used to borrow the selected channel's service when the timer fired, so a slow client-config, an all-channels search or a Discuss record blamed a chat service nobody had asked — and switching channel mid-read renamed the read you'd left. Channel reads capture their channel's service from their own path as they go out, and the rest stay honest. Discord's setup steps in the probe and diagnostics also follow the backend's kind rather than its display name now, so "Discord (work)" still gets them and a bridge named Discord doesn't, each token row judges its own identity, and the guard reads whole files past their test modules, the styles and scripts, and an exact inventory of deployment-name callers. (#3471 provider-name-from-backend)

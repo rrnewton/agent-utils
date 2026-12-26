@@ -70,7 +70,7 @@ const RULES: &[Rule] = &[
     rule(
         "Slack",
         "src/slack/",
-        "Slack",
+        "",
         "the Slack backend naming its own API",
     ),
     // The Discord protocol, one official surface at a time: a bridge runs this
@@ -149,6 +149,24 @@ const RULES: &[Rule] = &[
         "Discord snowflake",
         "an example of an account id as its provider writes it",
     ),
+    rule(
+        "Discord",
+        "src/config.rs",
+        "choose discord or slack",
+        "the configuration kinds an operator may write",
+    ),
+    rule(
+        "Slack",
+        "src/config.rs",
+        "choose discord or slack",
+        "the configuration kinds an operator may write",
+    ),
+    rule(
+        "Discord",
+        "src/config.rs",
+        "is also set as discord",
+        "a configuration section's own name",
+    ),
     // The startup probe's Discord advice, reached only when the channel's backend
     // talks to Discord's own API; every other service gets the generic advice.
     rule(
@@ -156,6 +174,12 @@ const RULES: &[Rule] = &[
         "src/probe.rs",
         "MESSAGE CONTENT INTENT",
         "Discord's intent toggle",
+    ),
+    rule(
+        "Discord",
+        "src/probe.rs",
+        "Without it Discord returns",
+        "Discord's intent toggle, continued",
     ),
     rule(
         "Discord",
@@ -273,7 +297,7 @@ const RULES: &[Rule] = &[
     rule(
         "Slack",
         "scripts/local_clone.py",
-        "Slack's `auth.test`",
+        "Slack's `auth",
         "a Slack call the cache doesn't serve",
     ),
     rule(
@@ -365,6 +389,33 @@ fn names_in(text: &str) -> Vec<&'static str> {
             }
         }
     }
+    // A lowercase sentence names the service too ("slack is slow"); a bare kind
+    // ("slack", "view=discord") doesn't, because it carries no sentence around it.
+    for (canonical, lower) in [("Slack", "slack"), ("Discord", "discord")] {
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(lower) {
+            let before = rest[..at].chars().next_back();
+            let after = rest[at + lower.len()..].chars().next();
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            if !before.is_some_and(word)
+                && !after.is_some_and(word)
+                && !matches!(
+                    before,
+                    Some('=' | '.' | '/' | '-' | ':' | '[' | '\'' | '"' | '#')
+                )
+                && !matches!(after, Some('=' | '.' | '/' | '-' | ':' | ']' | '\'' | '"'))
+                && text.contains(' ')
+            {
+                found.push(canonical);
+                break;
+            }
+            rest = &rest[at + lower.len()..];
+        }
+    }
+    if text.contains("google chat ") || text.contains(" google chat") {
+        found.push("Google Chat");
+    }
+    found.sort_unstable();
     found.dedup();
     if text.contains("Google Chat") || text.contains("GOOGLE CHAT") {
         found.push("Google Chat");
@@ -588,6 +639,13 @@ fn scanned_text(text: &str, rust: bool) -> (Vec<(usize, String)>, String) {
                     | "typeof"
                     | "in"
                     | "of"
+                    | "else"
+                    | "throw"
+                    | "yield"
+                    | "do"
+                    | "default"
+                    | "~"
+                    | "^"
             );
             if expression || matches!(previous.as_str(), ")" | "}") {
                 let mut j = i + 1;
@@ -610,7 +668,11 @@ fn scanned_text(text: &str, rust: bool) -> (Vec<(usize, String)>, String) {
                 // statement or string in it is read as a pattern anyway, since
                 // treating `a / b / c` as one loses no literal.
                 let body: String = chars[i + 1..j.min(chars.len())].iter().collect();
-                if closed && (expression || !body.contains([';', '"', '\'', '`'])) {
+                if closed
+                    && (expression
+                        || !body.contains([';', '"', '\'', '`'])
+                        || chars.get(j + 1) == Some(&'.'))
+                {
                     out.push((line_of(i), chars[i + 1..j].iter().collect()));
                     blank(&mut masked, i, j + 1);
                     i = j + 1;
@@ -631,7 +693,19 @@ fn scanned_text(text: &str, rust: bool) -> (Vec<(usize, String)>, String) {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            previous = if matches!(word.as_str(), "return" | "case" | "typeof" | "in" | "of") {
+            previous = if matches!(
+                word.as_str(),
+                "return"
+                    | "case"
+                    | "typeof"
+                    | "in"
+                    | "of"
+                    | "else"
+                    | "throw"
+                    | "yield"
+                    | "do"
+                    | "default"
+            ) {
                 word
             } else {
                 "x".to_owned()
@@ -672,8 +746,10 @@ fn production(text: &str) -> String {
         let mut end = None;
         while j < masked.len() {
             match masked[j] {
-                '(' | '[' | '<' if depth == 0 => parens += 1,
-                ')' | ']' | '>' if depth == 0 => parens = parens.saturating_sub(1),
+                // Angles aren't delimiters here: `1 << 4;` must end at its semicolon,
+                // and a generic field ending early only scans a little more test code.
+                '(' | '[' if depth == 0 => parens += 1,
+                ')' | ']' if depth == 0 => parens = parens.saturating_sub(1),
                 '{' => depth += 1,
                 '}' => {
                     depth = depth.saturating_sub(1);
@@ -729,146 +805,123 @@ fn files_under(root: &Path, dir: &str, extensions: &[&str]) -> Vec<PathBuf> {
 /// them: `service: "discord"`, `?? "discord"`, `unwrap_or_else(|| "discord"…)`.
 /// Configuration kinds and the `"discord"` view don't take these shapes.
 fn service_defaults(text: &str) -> Vec<(usize, String)> {
-    let mut found = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    for (n, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") || trimmed.starts_with('*') {
-            continue;
-        }
-        let line = &if trimmed.ends_with([':', '=', '?']) {
-            format!("{line} {}", lines.get(n + 1).unwrap_or(&""))
-        } else {
-            line.to_string()
-        };
-        // Spacing isn't the shape: `service:"discord"`, a line break after the
-        // colon and `??'slack'` are the same default.
-        let squashed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        for quoted in [
-            "\"discord\"",
-            "\"slack\"",
-            "'discord'",
-            "'slack'",
-            "`discord`",
-            "`slack`",
-        ] {
-            let Some(at) = squashed.find(quoted) else {
-                continue;
-            };
-            let before = &squashed[..at];
-            if before.ends_with("service:")
-                || before.ends_with("provider:")
-                || before.ends_with("service=")
-                || before.ends_with("provider=")
-                || before.ends_with("??")
-                || before
-                    .rsplit("unwrap_or")
-                    .next()
-                    .is_some_and(|tail| before.contains("unwrap_or") && !tail.contains('{'))
-            {
-                found.push((n + 1, trimmed.to_owned()));
-            }
+    // One squashed stream, comments out, so a line break, a blank line or a
+    // comment between the colon and the kind can't hide the shape, and every
+    // occurrence counts rather than the first on a line.
+    let mut squashed = String::new();
+    let mut lines = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split("//").next().unwrap_or_default();
+        for c in line.chars().filter(|c| !c.is_whitespace()) {
+            squashed.push(if c.is_ascii() { c } else { 'x' });
+            lines.push(n + 1);
         }
     }
+    let mut found = Vec::new();
+    for quoted in [
+        "\"discord\"",
+        "\"slack\"",
+        "'discord'",
+        "'slack'",
+        "`discord`",
+        "`slack`",
+    ] {
+        let mut rest = squashed.as_str();
+        let mut offset = 0;
+        while let Some(at) = rest.find(quoted) {
+            let before = &squashed[..offset + at];
+            let tail = |marker: &str| before.rsplit(marker).next().unwrap_or_default();
+            if ["service:", "provider:", "service=", "provider=", "??", "||"]
+                .iter()
+                .any(|marker| {
+                    before.ends_with(marker)
+                        || before.ends_with(&format!("{marker}Some("))
+                        || before.ends_with(&format!("{marker}Some(\""))
+                })
+                || before.ends_with("service:&str=")
+                || before.ends_with("provider:&str=")
+                || (before.contains("unwrap_or") && !tail("unwrap_or").contains(['{', ';']))
+                || (before.contains("service:Some(") && !tail("service:").contains(';'))
+                || (before.contains("provider:Some(") && !tail("provider:").contains(';'))
+            {
+                found.push((
+                    lines[offset + at],
+                    squashed[offset + at..(offset + at + quoted.len()).min(squashed.len())]
+                        .to_owned(),
+                ));
+            }
+            offset += at + quoted.len();
+            rest = &squashed[offset..];
+        }
+    }
+    found.sort();
     found
 }
-
 /// The one lowercase default that stays: the short-ref numbers are the Slack
 /// bridge's own, as the renderer marks them, so a ref resolved by number really is
 /// a Slack ref. Thread slugs, which this server names on every service, carry
 /// their channel's provider instead.
-const SERVICE_DEFAULT_ALLOWLIST: &[(&str, &str)] = &[("src/ops.rs", "service: \"slack\"")];
+const SERVICE_DEFAULT_ALLOWLIST: &[(&str, &str)] = &[("src/ops.rs", "\"slack\"")];
 
-/// Every caller that takes the deployment-wide name — the router's list of
-/// services, or the page's copy of it — as path and trimmed line.
+/// Every caller that takes the deployment-wide name, counted exactly by path
+/// and marker.
 ///
-/// `#3471`, the cold review's runtime finding: a literal scan can't see
-/// `state.chat.provider_name()` standing where one channel belongs, and that's
-/// the shape every server surface in this fix had. The inventory is exact, so a
-/// new caller fails here until someone says why the deployment is what it
-/// describes, and a caller that goes away fails until its line does.
-/// Per-entry calls (`entry.client.provider_name()`) and per-channel ones
-/// (`provider_name_for`) aren't in it, because those are the fix.
-const DEPLOYMENT_NAME_CALLERS: &[(&str, &str, &str)] = &[
-    (
-        "src/http/api.rs",
-        "chat_provider_name: state.chat.provider_name().to_owned(),",
-        "client-config describes the deployment",
-    ),
-    (
-        "src/http/api.rs",
-        "state.chat.provider_name(),",
-        "the voice profile's deployment, channels described per service",
-    ),
-    (
-        "src/http/api.rs",
-        "format!(\"{} cannot list channels\", state.chat.provider_name()),",
-        "the unscoped directory refusal, single service only",
-    ),
-    (
-        "src/http/api.rs",
-        "state.chat.provider_name().to_owned(),",
-        "an addition's service, single service only",
-    ),
-    (
-        "src/http/api.rs",
-        "state.chat.provider_name()",
-        "\"this server reads …\", a list on purpose",
-    ),
-    (
-        "src/main.rs",
-        "provider = chat.provider_name(),",
-        "the startup log's deployment",
-    ),
-    (
-        "web/src/view/shell/channeldirectory.ts",
-        "return deps.directory().providerName() || \"the chat service\";",
-        "chatServiceName, generic with several services",
-    ),
-    (
-        "web/src/view/shell/navigation.ts",
-        "const name = described ? described : deps.providerName();",
-        "a link's fallback, wired to chatServiceName",
-    ),
-    (
-        "web/src/view/settings/clientconfig.ts",
-        "const service = many ? \"\" : `${(config.chat_provider_name || \"Chat\").replace(/^./, (c) => c.toUpperCase())} `;",
-        "the push banner, unnamed with several services",
-    ),
-    (
-        "web/src/view/settings/clientconfig.ts",
-        "typeof config.chat_provider_name === \"string\" ? config.chat_provider_name.trim() : \"\");",
-        "learning the deployment name itself",
-    ),
-    (
-        "web/src/view/settings/clientconfig.ts",
-        "deps.el(id).textContent = deps.channelDirectory.providerName() || \"Chat\";",
-        "Settings and help headings for the deployment",
-    ),
+/// `#3471`: a literal scan can't see the router's list standing where one
+/// channel belongs, and that's the shape every server surface in this fix had.
+/// Callers are read from one squashed stream, so a chain split across lines
+/// counts, and the markers cover the router's other names — `router.`,
+/// `self.display_name`, a destructured or optional `chat_provider_name`, a bare
+/// `providerName()`. Counts are compared as a multiset: a duplicate identical
+/// caller fails, and so does one going away. Per-entry and per-channel calls
+/// aren't markers, because those are the fix.
+const DEPLOYMENT_NAME_CALLERS: &[(&str, &str, usize, &str)] = &[
+    ("src/http/api.rs", "chat.provider_name()", 5, "client-config, voice profile, single-service directory and addition, and the list on purpose"),
+    ("src/http/api.rs", "chat_provider_name", 1, "client-config's field"),
+    ("src/main.rs", "chat.provider_name()", 1, "the startup log's deployment"),
+    ("src/providers.rs", "self.display_name", 2, "the router's own name and its no-provider refusal, which is about all of them"),
+    ("src/contract.rs", "chat_provider_name", 1, "the wire field"),
+    ("src/voice_agent.rs", "chat_provider_name", 4, "the voice profile's deployment"),
+    ("web/src/view/shell/channeldirectory.ts", "providerName()", 2, "the declaration and chatServiceName, generic with several"),
+    ("web/src/view/shell/navigation.ts", "providerName()", 2, "the declaration and a link's fallback, wired to chatServiceName"),
+    ("web/src/view/settings/clientconfig.ts", "providerName()", 2, "the declaration and the deployment headings"),
+    ("web/src/view/settings/clientconfig.ts", "chat_provider_name", 4, "the type, the push banner unnamed with several, and learning the name"),
+    ("web/src/core/channels/directory.ts", "providerName()", 1, "the declaration"),
+    ("web/src/core/speech/format.ts", "providerName()", 1, "a speech provider, not a chat service"),
 ];
 
-/// Lines taking the deployment-wide name. Comments don't count; a call inside
-/// a template substitution does, so this reads the text as written. The markers
-/// are the router and the page's
-/// copies of it; `chatServiceName()` is the sanctioned singular fallback and
-/// isn't one.
-fn deployment_callers(original: &str) -> Vec<(usize, String)> {
-    original
+/// Deployment-name markers in one squashed stream, comments out, so line breaks
+/// inside a chain don't matter and template substitutions still count.
+fn deployment_callers(original: &str) -> Vec<&'static str> {
+    let squashed: String = original
         .lines()
-        .enumerate()
-        .filter(|(_, line)| {
+        .map(|line| {
             let trimmed = line.trim();
-            !trimmed.starts_with("//")
-                && !trimmed.starts_with('*')
-                && (line.contains(".chat.provider_name()")
-                    || line.contains("= chat.provider_name()")
-                    || line.contains(".providerName()")
-                    || (line.contains("config.chat_provider_name") && !line.contains("?:")))
+            if trimmed.starts_with("//") || trimmed.starts_with('*') {
+                ""
+            } else {
+                line
+            }
         })
-        .map(|(n, line)| (n + 1, line.trim().to_owned()))
-        .collect()
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let mut found = Vec::new();
+    for marker in [
+        "chat.provider_name()",
+        "router.provider_name()",
+        "providers.provider_name()",
+        "self.display_name",
+        "providerName()",
+        "chat_provider_name",
+    ] {
+        found.extend(std::iter::repeat_n(
+            marker,
+            squashed.matches(marker).count(),
+        ));
+    }
+    found
 }
-
 /// Everything one tree says wrong, with the rule counts and the file count. A
 /// planted tree runs through this too, so the regression test exercises the
 /// walker rather than the pieces under it.
@@ -883,13 +936,20 @@ fn scan(root: &Path) -> (Vec<String>, Vec<usize>, usize) {
                  literal: &str,
                  problems: &mut Vec<String>,
                  used: &mut Vec<usize>| {
-        for name in names_in(literal) {
-            match covering(path, name, literal) {
-                Some(rule) => used[rule] += 1,
-                None => problems.push(format!(
-                    "{path}:{line} names {name} on its own authority: {:?}",
-                    literal.chars().take(160).collect::<String>()
-                )),
+        // Sentence by sentence: an allowlisted needle in one sentence can't
+        // cover the same name claimed in the next.
+        for literal in literal
+            .split(['.', '!', '?'])
+            .filter(|s| !s.trim().is_empty())
+        {
+            for name in names_in(literal) {
+                match covering(path, name, literal.trim()) {
+                    Some(rule) => used[rule] += 1,
+                    None => problems.push(format!(
+                        "{path}:{line} names {name} on its own authority: {:?}",
+                        literal.chars().take(160).collect::<String>()
+                    )),
+                }
             }
         }
     };
@@ -904,18 +964,29 @@ fn scan(root: &Path) -> (Vec<String>, Vec<usize>, usize) {
                 .expect("under the crate")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if path.contains("validators") || path.ends_with("_tests.rs") {
+            if path.contains("validators")
+                || path.ends_with("_tests.rs")
+                || path == "src/testing.rs"
+            {
                 continue;
             }
             let text = std::fs::read_to_string(&file).expect("source");
-            let text = if rust { production(&text) } else { text };
+            let text = if rust {
+                production(&text)
+            } else if path.ends_with(".css") {
+                // CSS has no line comments, so an unquoted url(http://…) must not
+                // blank the rest of its line.
+                text.replace("://", ":XX")
+            } else {
+                text
+            };
             scanned += 1;
             let (found, _masked) = scanned_text(&text, rust);
             for (line, literal) in found {
                 check(&path, line, &literal, &mut problems, &mut used);
             }
-            for (_, caller) in deployment_callers(&text) {
-                callers.push((path.clone(), caller));
+            for caller in deployment_callers(&text) {
+                callers.push((path.clone(), caller.to_owned()));
             }
             for (line, default) in service_defaults(&text) {
                 let allowed = SERVICE_DEFAULT_ALLOWLIST
@@ -951,6 +1022,34 @@ fn scan(root: &Path) -> (Vec<String>, Vec<usize>, usize) {
         }
         line += chunk.matches('\n').count();
     }
+    // The Rust build files, whose refusals an operator reads, and the contract
+    // generator beside the contract it writes. The generated validators stay
+    // out: they restate contract.rs, which is scanned.
+    for (path, rust) in [
+        ("build.rs", true),
+        ("build_page.rs", true),
+        ("web/contract.js", false),
+        ("contract/generate.mjs", false),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(root.join(path)) {
+            scanned += 1;
+            let text = if rust {
+                production(&text)
+            } else if path.ends_with(".css") {
+                // CSS has no line comments, so an unquoted url(http://…) must not
+                // blank the rest of its line.
+                text.replace("://", ":XX")
+            } else {
+                text
+            };
+            for (line, literal) in literals(&text, rust) {
+                check(path, line, &literal, &mut problems, &mut used);
+            }
+            for (line, default) in service_defaults(&text) {
+                problems.push(format!("{path}:{line} defaults a service: {default}"));
+            }
+        }
+    }
     // The page build and the operator scripts. `screenshots.py` is a fixture
     // harness, allowed to name the services its fakes serve, as a test is.
     for file in files_under(root, "web", &["mjs", "css"])
@@ -974,6 +1073,12 @@ fn scan(root: &Path) -> (Vec<String>, Vec<usize>, usize) {
                 check(&path, line, &literal, &mut problems, &mut used);
             }
         } else {
+            for (line, default) in service_defaults(&text) {
+                // A clone's own generated configuration names its provider on purpose.
+                if path != "scripts/local_clone.py" {
+                    problems.push(format!("{path}:{line} defaults a service: {default}"));
+                }
+            }
             for (n, line) in text.lines().enumerate() {
                 let line = line.trim();
                 if !line.starts_with('#') {
@@ -1013,24 +1118,37 @@ fn scan(root: &Path) -> (Vec<String>, Vec<usize>, usize) {
             "{defaults_allowed} service defaults took the one allowlisted shape; the short-ref numbers are the only ones that may"
         ));
     }
-    for (path, caller) in &callers {
-        if !DEPLOYMENT_NAME_CALLERS
-            .iter()
-            .any(|(where_, line, _)| path == where_ && caller == line)
-        {
-            problems.push(format!(
-                "{path} takes the deployment-wide name somewhere new: {caller} — ask the channel's backend instead, or inventory it with its reason"
-            ));
+    {
+        let mut counted: Vec<((String, String), usize)> = Vec::new();
+        for caller in &callers {
+            match counted.iter_mut().find(|(key, _)| key == caller) {
+                Some((_, n)) => *n += 1,
+                None => counted.push((caller.clone(), 1)),
+            }
         }
-    }
-    for (where_, line, why) in DEPLOYMENT_NAME_CALLERS {
-        if !callers
-            .iter()
-            .any(|(path, caller)| path == where_ && caller == line)
-        {
-            problems.push(format!(
-                "the inventoried caller at {where_} ({why}) is gone: {line} — take it out"
-            ));
+        for ((path, marker), n) in &counted {
+            match DEPLOYMENT_NAME_CALLERS
+                .iter()
+                .find(|(where_, m, _, _)| path == where_ && marker == m)
+            {
+                Some((_, _, wanted, why)) if wanted != n => problems.push(format!(
+                    "{path} takes {marker} {n} times, not {wanted} ({why}); inventory the change with its reason"
+                )),
+                Some(_) => {}
+                None => problems.push(format!(
+                    "{path} takes the deployment-wide name somewhere new: {marker} x{n} — ask the channel's backend instead, or inventory it with its reason"
+                )),
+            }
+        }
+        for (where_, marker, _, why) in DEPLOYMENT_NAME_CALLERS {
+            if !counted
+                .iter()
+                .any(|((path, m), _)| path == where_ && m == marker)
+            {
+                problems.push(format!(
+                    "the inventoried caller at {where_} ({why}) is gone: {marker} — take it out"
+                ));
+            }
         }
     }
     (problems, used, scanned)
@@ -1097,20 +1215,20 @@ fn the_guard_catches_a_planted_name_and_leaves_comments_alone() {
     );
     assert_eq!(names_in("slacklike and Discordia"), Vec::<&str>::new());
     assert_eq!(names_in("SLACK refused"), ["Slack"]);
-    assert_eq!(names_in(r"\u0053lack and \x44iscord"), ["Slack", "Discord"]);
+    assert_eq!(names_in(r"\u0053lack and \x44iscord"), ["Discord", "Slack"]);
     // A nested template, and a regex after a closing paren.
-    let page = "const a = `x ${y ? `Slack` : \"\"} z`; if (ok) /Discord/.test(s);";
+    let page = "const a = `x ${y ? `Slack` : \"\"} z`; if (ok) /Discord; \"x\"/.test(s); else /Google Chat/.test(s);";
     assert_eq!(
         literals(page, false)
             .iter()
             .flat_map(|(_, l)| names_in(l))
             .collect::<Vec<_>>(),
-        ["Slack", "Discord"]
+        ["Slack", "Discord", "Google Chat"]
     );
     assert_eq!(
-        service_defaults("service:\"discord\",\nconst s = x??'slack';\nservice:\n\"discord\"\n// service: \"slack\"")
+        service_defaults("service:\"discord\" provider: Some(\"slack\") let service: &str = \"discord\"; x || \"slack\" p.unwrap_or(\n\"discord\") service:\n\n// note\n\"slack\" \"discord\" service: \"discord\"")
             .len(),
-        3
+        8
     );
     // Production after a test module stays, braces in strings and all.
     let kept = production(
@@ -1129,9 +1247,24 @@ fn the_guard_catches_a_planted_name_and_leaves_comments_alone() {
     }
     std::fs::write(
         root.join("src/http.rs"),
-        "#[cfg(test)]\nmod tests { fn t() { \"Slack\"; } }\npub fn b(state: &S) { let _ = \"Discord is slow\"; let _ = state.chat.provider_name(); }\n",
+        "#[cfg(test)]\nconst N: usize = 1 << 4;\n#[cfg(test)]\nmod tests { fn t() { \"Slack\"; } }\npub fn b(state: &S) { let _ = \"Discord is slow\"; let _ = state\n.chat\n.provider_name(); let _ = state.chat.provider_name(); let p: Option<&str> = None; let _ = p.unwrap_or(\n\"discord\"); let provider = Some(\"slack\"); }\n",
     )
     .expect("planted rust");
+    std::fs::write(
+        root.join("build.rs"),
+        "fn main() { panic!(\"Slack build refused\"); }",
+    )
+    .expect("planted build");
+    std::fs::write(
+        root.join("web/src/x.ts"),
+        "else /discord is slow/.test(s); const a = \"slack is slow to confirm\"; const { chat_provider_name } = config; const b = providerName();",
+    )
+    .expect("planted page");
+    std::fs::write(
+        root.join("scripts/x.py"),
+        "print(\"Discord is slow\")\nservice = \"discord\"\n",
+    )
+    .expect("planted script");
     std::fs::write(
         root.join("web/styles/x.css"),
         ".a::after { content: \"Slack\"; }",
@@ -1139,17 +1272,23 @@ fn the_guard_catches_a_planted_name_and_leaves_comments_alone() {
     .expect("planted css");
     std::fs::write(
         root.join("web/voice.html"),
-        "<p>In a Slack channel the bot reads it. Discord\nis slow to confirm here.</p>",
+        "<p>In a Slack channel the bot reads it. Slack\nis slow to confirm here.</p>",
     )
     .expect("planted html");
     let (problems, _, _) = scan(&root);
     let _ = std::fs::remove_dir_all(&root);
     let joined = problems.join("\n");
     for wanted in [
-        "src/http.rs:3 names Discord",
-        "takes the deployment-wide name somewhere new",
+        "src/http.rs:5 names Discord",
+        "chat.provider_name() x2",
+        "defaults a service",
+        "build.rs",
+        "web/src/x.ts",
+        "chat_provider_name x1",
+        "providerName() x1",
+        "scripts/x.py",
         "web/styles/x.css",
-        "web/voice.html:1 names Discord",
+        "web/voice.html:1 names Slack",
     ] {
         assert!(joined.contains(wanted), "{wanted} not in:\n{joined}");
     }
