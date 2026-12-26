@@ -3401,9 +3401,12 @@ pub(crate) async fn timeline_classed(
 /// the provider said it counted, what the page itself shows, and what the
 /// copy holds for this view; a thread detail needs that last term, since
 /// it knows only its own thread. Threads past a merged list's cursor stay
-/// counted where nobody named them, because `has_more` there really does
-/// say more threads exist. Nothing here touches cursors, `has_more`, or a
-/// notice that isn't a counted shortfall.
+/// counted where nobody named them, because a cursor there really does
+/// name threads past it. `has_more` alone doesn't: a miss has more
+/// because nothing proves it empty, and a hidden-only forum's miss said
+/// the channel had threads while its own summary counted none. Nothing
+/// here touches cursors, `has_more`, or a notice that isn't a counted
+/// shortfall.
 async fn recount_page(
     state: &AppState,
     channel: &ChannelId,
@@ -3473,9 +3476,15 @@ async fn recount_page(
         .thread_totals(channel, excluded)
         .await
         .is_some_and(|(total, _)| total > 0);
+    // A cursor beside the claim, never the claim alone. Only a merged
+    // list needs this term — a stale list with more below it already
+    // shows visible threads, since its limit applies after the excluded
+    // set, and a provider page carries counted threads — and a cursor is
+    // exactly what a merged list has.
     let past_cursor = page.counted_threads.is_none()
         && view == crate::threads::TimelineView::Threads
-        && page.has_more;
+        && page.has_more
+        && page.next_before.is_some();
     page.has_threads = page_says || copy_says || past_cursor;
 }
 
@@ -5059,8 +5068,17 @@ async fn held_for(
     held.notice = upstream.notice;
     // The upstream list is authoritative for what it listed: a shortfall the copy alone had
     // is complete up to when that read began, and still said for anything newer it cannot
-    // list (`#2845 discord-all-cache-answer`).
+    // list (`#2845 discord-all-cache-answer`). A copy that could list nothing brought the
+    // miss's sentence with it, and those words describe an empty answer that isn't empty
+    // any more, so the merged list says what its answered twin says instead. The field
+    // stays either way, because a record the copy learned after that upstream read really
+    // may not be in the list and nothing here compares the two sets; the miss counted no
+    // unlisted subset to name, so the sentence carries no count.
     if let Some(incomplete) = &mut held.incomplete {
+        if copy_empty {
+            incomplete.why =
+                "This server's copy may be missing threads it cannot list yet.".to_owned();
+        }
         incomplete.as_of_ms = Some(upstream.began_ms);
     }
     Some(held)

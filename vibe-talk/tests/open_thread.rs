@@ -970,6 +970,37 @@ async fn a_forum_thread_renamed_to_its_own_root_reads_ordinary_without_a_store()
     }
 }
 
+fn thread_titles(body: &Value) -> Vec<String> {
+    let mut titles: Vec<String> = body["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .map(|thread| thread["title"].as_str().expect("a title").to_owned())
+        .collect();
+    titles.sort();
+    titles
+}
+
+/// Let every read behind an answer finish, then age the page it landed
+/// away, so the next read has to stand on the copy and the remembered
+/// upstream list alone.
+async fn settle_behind_reads(state: &AppState) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while state.message_cache.any_refresh_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    if let Some(cache) = state.message_cache.cache().filter(|cache| cache.is_open()) {
+        assert!(
+            cache.quiesce_blocking(Duration::from_secs(20)),
+            "the writer caught up"
+        );
+    }
+    state.landed.age(Duration::from_secs(3600));
+}
+
 #[tokio::test]
 async fn a_forum_of_unanswered_threads_lists_them_on_every_read_and_says_why_when_it_cant() {
     // `#3470`, the shape the browser walk met. The copy's own list carries
@@ -1023,45 +1054,33 @@ async fn a_forum_of_unanswered_threads_lists_them_on_every_read_and_says_why_whe
     )
     .await
     .expect("the internal list answered");
-    if let Some(cache) = state.message_cache.cache().filter(|cache| cache.is_open()) {
-        assert!(
-            cache.quiesce_blocking(Duration::from_secs(20)),
-            "the writer caught up"
-        );
-    }
+    settle_behind_reads(&state).await;
 
-    let titles = |body: &Value| {
-        let mut titles: Vec<String> = body["threads"]
-            .as_array()
-            .expect("threads")
-            .iter()
-            .map(|thread| thread["title"].as_str().expect("a title").to_owned())
-            .collect();
-        titles.sort();
-        titles
-    };
     let want = [
         "A new topic from the composer".to_owned(),
         "Earlier thread root about caching.".to_owned(),
         "Second thread root about deploys.".to_owned(),
     ];
-    // Past the one landed answer a behind read keeps: the reads after it
-    // are the ones that used to come back empty.
+    // The landed answer is aged away between reads, so every read here
+    // stands on the merge alone — the reads that used to come back empty.
+    // A list that shows the threads doesn't keep the miss's sentence
+    // about an empty answer, either: it says what a copy that could list
+    // something of its own says, since a record learned after that
+    // upstream read really may not be in it. The restart below is the
+    // answer that keeps the miss's words.
     for read in 0..4 {
         let body = get(
             &state,
             &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
         )
         .await;
-        assert_eq!(titles(&body), want, "read {read}: {body}");
+        assert_eq!(thread_titles(&body), want, "read {read}: {body}");
+        assert_eq!(
+            body["refresh_failed"], "This server's copy may be missing threads it cannot list yet.",
+            "read {read} stated a shortfall it hadn't got: {body}"
+        );
+        settle_behind_reads(&state).await;
     }
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while state.message_cache.any_refresh_running() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the behind reads finished");
     drop(state);
 
     // A restart on the same copy, with no upstream list in memory. The
@@ -1077,7 +1096,7 @@ async fn a_forum_of_unanswered_threads_lists_them_on_every_read_and_says_why_whe
         &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
     )
     .await;
-    assert_eq!(titles(&body), Vec::<String>::new(), "{body}");
+    assert_eq!(thread_titles(&body), Vec::<String>::new(), "{body}");
     assert_eq!(body["has_threads"], true, "{body}");
     assert_eq!(
         body["refresh_failed"], "Some threads here are not shown yet.",
@@ -1091,7 +1110,7 @@ async fn a_forum_of_unanswered_threads_lists_them_on_every_read_and_says_why_whe
                 &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
             )
             .await;
-            if titles(&body) == want {
+            if thread_titles(&body) == want {
                 return body;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1099,13 +1118,101 @@ async fn a_forum_of_unanswered_threads_lists_them_on_every_read_and_says_why_whe
     })
     .await
     .expect("the behind read landed the list");
-    assert_eq!(titles(&landed), want);
+    assert_eq!(thread_titles(&landed), want);
     for read in 0..3 {
         let body = get(
             &state,
             &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
         )
         .await;
-        assert_eq!(titles(&body), want, "read {read} after the restart: {body}");
+        assert_eq!(
+            thread_titles(&body),
+            want,
+            "read {read} after the restart: {body}"
+        );
     }
+}
+
+#[tokio::test]
+async fn a_hidden_only_forum_keeps_its_miss_without_saying_it_has_threads() {
+    // `#3470`, the other half of the forum above. The merge rightly
+    // refuses an upstream list carrying nothing this view may see, so a
+    // channel whose only thread is hidden keeps its miss — and the
+    // recount then undid that, because threads past a cursor were
+    // inferred from `has_more` alone. A miss has more because nothing
+    // proves it empty, not because a cursor names threads past it, so
+    // every hidden read answered no titles beside `has_threads=true`
+    // while its own channel summary counted none.
+    let (state, fake, _counting) = counted();
+    let dir = TempDir::new("forum-hidden-only-list");
+    let clock = ManualClock::at(1_787_054_400_000 + 3_600_000);
+    let state = testing::with_message_cache(state, dir.path(), clock).await;
+    // A thread container and nothing else: the seed that makes the
+    // channel one is deleted before any read, so the weekly thread is
+    // the only work in it.
+    let (status, seeded) = post(
+        &state,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/fake-seed"),
+        json!({"author": "someone", "text": "container only, deleted before any read.",
+               "thread_container": true, "thread_id": "8999", "thread_root": true,
+               "reply_count": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{seeded}");
+    fake.delete(&MessageId(
+        seeded["id"].as_str().expect("the seed").to_owned(),
+    ));
+    let weekly = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    fake.open_thread(&channel(), &weekly, "what does gate mean?", None)
+        .await
+        .expect("the forum opens it");
+    vibe_talk::ops::timeline(
+        &state,
+        vibe_talk::auth::Scope::Write,
+        WRITE_CHANNEL,
+        &vibe_talk::threads::TimelineRequest {
+            view: TimelineView::Threads,
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the internal list answered");
+    settle_behind_reads(&state).await;
+
+    for read in 0..3 {
+        let body = get(
+            &state,
+            &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
+        )
+        .await;
+        assert_eq!(
+            thread_titles(&body),
+            Vec::<String>::new(),
+            "read {read}: {body}"
+        );
+        assert_eq!(
+            body["has_threads"], false,
+            "read {read} said a hidden-only forum has threads: {body}"
+        );
+        assert_eq!(body["channel_summary"]["thread_count"], 0, "{body}");
+        settle_behind_reads(&state).await;
+    }
+    // The thread is there to be shown, so the empty reads above hid it
+    // rather than never holding it.
+    let shown = get(
+        &state,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads&include_system=true"),
+    )
+    .await;
+    assert_eq!(thread_titles(&shown), [weekly], "{shown}");
+    assert_eq!(shown["has_threads"], true, "{shown}");
+    settle_behind_reads(&state).await;
+    let body = get(
+        &state,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
+    )
+    .await;
+    assert_eq!(thread_titles(&body), Vec::<String>::new(), "{body}");
+    assert_eq!(body["has_threads"], false, "{body}");
 }
