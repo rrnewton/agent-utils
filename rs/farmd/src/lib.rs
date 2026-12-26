@@ -995,6 +995,20 @@ pub struct ResolvedArtifactInput {
     /// Network locality zone advertised by the producer worker (e.g. `eu-hel1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_net_zone: Option<String>,
+    /// Ephemeral Tier 1 same-zone peer CAS HTTP base URL attached at claim time
+    /// ONLY when `claimer_zone == peer_net_zone` (never persisted on disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_url: Option<String>,
+    /// Ephemeral single-digest RFC 2104 HMAC-SHA256 bearer token minted at claim
+    /// time ONLY for same-zone consumers (never persisted on disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_token: Option<String>,
+    /// Unix expiry timestamp (seconds) for [`Self::peer_token`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_token_expires_unix_secs: Option<u64>,
+    /// Optional Tier 2 presigned HTTPS/R2 fallback GET URL for cross-zone fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presigned_url: Option<String>,
 }
 
 /// The durable job record (`farmd/job/v1`), one file per job.
@@ -1338,6 +1352,10 @@ pub struct Advertisement {
     /// legacy workers so wire serialization stays backward-compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_zone: Option<String>,
+    /// Optional Tier 1 same-zone peer CAS HTTP base URL (e.g. `http://10.0.0.5:18998`)
+    /// advertised when this worker runs an active `PeerCasServer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_peer_url: Option<String>,
 }
 
 impl Advertisement {
@@ -1791,6 +1809,13 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
                 || a.mount_as.len() > 256
                 || a.peer_worker_id.as_deref().is_some_and(|w| !safe_id(w))
                 || a.peer_net_zone.as_deref().is_some_and(|z| !safe_id(z))
+                || a.peer_url
+                    .as_deref()
+                    .is_some_and(|u| crate::cas_resolver::validate_peer_base_url(u).is_err())
+                || a.peer_token.as_deref().is_some_and(|t| !bounded(t, 256))
+                || a.presigned_url
+                    .as_deref()
+                    .is_some_and(|u| crate::cas_resolver::validate_presigned_url(u).is_err())
         })
     {
         return Err(bad(&format!("job {:?} schema/id/state/fields", j.id)));
@@ -1925,6 +1950,10 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
             .as_deref()
             .is_some_and(|t| !DATA_TIERS.contains(&t))
         || ad.net_zone.as_deref().is_some_and(|z| !safe_id(z))
+        || ad
+            .cas_peer_url
+            .as_deref()
+            .is_some_and(|u| crate::cas_resolver::validate_peer_base_url(u).is_err())
         || ad.free_cpus > ad.cpus
         || ad.free_memory_bytes > ad.memory_bytes
         || ad.free_disk_bytes > ad.disk_bytes

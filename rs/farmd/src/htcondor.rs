@@ -1763,6 +1763,7 @@ impl HtCondorScheduler {
                     budget_reason,
                     mode_offer: None,
                     net_zone: None,
+                    cas_peer_url: None,
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.

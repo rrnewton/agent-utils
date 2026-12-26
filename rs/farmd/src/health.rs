@@ -1204,6 +1204,7 @@ mod tests {
                 mode_offer: None,
                 gpu_tflops: None,
                 net_zone: None,
+                cas_peer_url: None,
             },
         }
     }

@@ -201,6 +201,33 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Derive the domain-separated Tier 1 peer CAS HMAC secret from a worker's
+/// stored token SHA-256 hash (`TokenRecord.sha256` on the server, or
+/// `sha256_hex(token.as_bytes())` on the worker).
+pub fn derive_peer_hmac_secret(token_sha256: &str) -> Vec<u8> {
+    let msg = format!("farmd/cas-peer-hmac/v1:{token_sha256}");
+    sha256_hex_bytes(msg.as_bytes()).into_bytes()
+}
+
+/// Validate a Tier 1 same-zone peer CAS HTTP base URL (`http://host:port` or `https://host:port`).
+pub fn validate_peer_base_url(url: &str) -> Result<(), String> {
+    if url.is_empty()
+        || url.len() > 256
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || url.contains('?')
+        || url.contains('#')
+    {
+        return Err(format!("bad-peer-url: invalid peer CAS base URL {url:?}"));
+    }
+    let parsed = parse_simple_url(url)?;
+    if parsed.path_and_query != "/" {
+        return Err(format!(
+            "bad-peer-url: peer CAS base URL must not carry a path: {url:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Mint a single-digest, time-bounded HMAC-SHA256 bearer token for Tier 1 peer fetch.
 ///
 /// The token binds strictly to `blobs/sha256/<ab>/<64hex>` and `expires_unix_secs`,
@@ -914,6 +941,7 @@ pub fn stage_node_artifacts(
 pub struct PeerCasServer {
     addr: String,
     stop: Arc<AtomicBool>,
+    hits: Arc<AtomicU64>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -934,6 +962,8 @@ impl PeerCasServer {
             .map_err(|e| format!("set_nonblocking: {e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_bg = hits.clone();
 
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
@@ -942,7 +972,7 @@ impl PeerCasServer {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                        handle_peer_connection(&mut stream, &store, &hmac_secret);
+                        handle_peer_connection(&mut stream, &store, &hmac_secret, &hits_bg);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -955,6 +985,7 @@ impl PeerCasServer {
         Ok(Self {
             addr: format!("http://{local_addr}"),
             stop,
+            hits,
             handle: Some(handle),
         })
     }
@@ -962,6 +993,11 @@ impl PeerCasServer {
     /// Return the base URL of this bound peer server (e.g. `http://127.0.0.1:41234`).
     pub fn base_url(&self) -> &str {
         &self.addr
+    }
+
+    /// Return the total number of authenticated `200 OK` CAS blobs served by this peer.
+    pub fn served_hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
     }
 }
 
@@ -984,7 +1020,12 @@ fn write_http_response(stream: &mut TcpStream, status: &str, body: &[u8]) {
     let _ = stream.flush();
 }
 
-fn handle_peer_connection(stream: &mut TcpStream, store: &LocalCasStore, hmac_secret: &[u8]) {
+fn handle_peer_connection(
+    stream: &mut TcpStream,
+    store: &LocalCasStore,
+    hmac_secret: &[u8],
+    hits: &AtomicU64,
+) {
     let mut buf = [0u8; 4096];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
@@ -1046,7 +1087,10 @@ fn handle_peer_connection(stream: &mut TcpStream, store: &LocalCasStore, hmac_se
 
     match store.get_verified(sha256) {
         Ok(Some((blob_path, _))) => match fs::read(&blob_path) {
-            Ok(bytes) => write_http_response(stream, "200 OK", &bytes),
+            Ok(bytes) => {
+                hits.fetch_add(1, Ordering::Relaxed);
+                write_http_response(stream, "200 OK", &bytes);
+            }
             Err(_) => write_http_response(stream, "500 Internal Server Error", b"read-failed"),
         },
         Ok(None) => write_http_response(stream, "404 Not Found", b"blob-not-found"),

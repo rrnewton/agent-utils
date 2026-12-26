@@ -167,6 +167,11 @@ pub struct WorkerConfig {
     /// to expose this worker's local CAS over HMAC-authenticated Tier 1 peer HTTP.
     #[serde(default)]
     pub cas_peer_bind: Option<String>,
+    /// Optional routable base URL (e.g. `http://10.0.0.5:18998`) advertised to
+    /// same-zone peers when `cas_peer_bind` is set; defaults to the bound
+    /// socket's `http://<local_addr>` when omitted.
+    #[serde(default)]
+    pub cas_peer_url: Option<String>,
 }
 
 fn auto_update_default() -> bool {

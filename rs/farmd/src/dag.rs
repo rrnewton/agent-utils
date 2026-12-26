@@ -84,6 +84,9 @@ pub struct ArtifactInput {
     /// Whether this artifact must be present before the consumer starts.
     #[serde(default = "default_required_true")]
     pub required: bool,
+    /// Optional Tier 2 presigned HTTPS/R2 GET fallback URL (for cross-zone consumers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presigned_url: Option<String>,
 }
 
 /// Verified content-addressed artifact handle with zero-leak CAS blob key.
@@ -361,6 +364,9 @@ pub fn validate_graph(manifest: &GraphManifest) -> Result<Vec<String>, String> {
             }
             if let Some(sha) = &art.sha256 {
                 opaque_blob_key(sha)?;
+            }
+            if let Some(url) = &art.presigned_url {
+                crate::cas_resolver::validate_presigned_url(url)?;
             }
             match (&art.from_node, &art.output) {
                 (Some(from_node), Some(output)) => {
@@ -904,6 +910,7 @@ mod tests {
                         sha256: None,
                         mount_as: "/inputs/nextest.tar.zst".into(),
                         required: true,
+                        presigned_url: None,
                     }],
                     retries: 0,
                     spec: sample_spec("ci-split-01-n1", &["shard_result.json"]),
@@ -920,6 +927,7 @@ mod tests {
                             sha256: None,
                             mount_as: "/inputs/bins-web.tar.zst".into(),
                             required: true,
+                            presigned_url: None,
                         },
                         ArtifactInput {
                             from_node: None,
@@ -927,6 +935,7 @@ mod tests {
                             sha256: Some(pinned_sha.clone()),
                             mount_as: "/inputs/weights.safetensors".into(),
                             required: true,
+                            presigned_url: None,
                         },
                     ],
                     retries: 0,
@@ -981,6 +990,7 @@ mod tests {
             sha256: None,
             mount_as: "/inputs/a".into(),
             required: true,
+            presigned_url: None,
         });
         assert!(validate_graph(&bad_out)
             .unwrap_err()
@@ -994,6 +1004,7 @@ mod tests {
             sha256: Some("ABCDEF".into()),
             mount_as: "/inputs/blob".into(),
             required: true,
+            presigned_url: None,
         });
         assert!(validate_graph(&bad_sha)
             .unwrap_err()
@@ -1007,6 +1018,7 @@ mod tests {
             sha256: None,
             mount_as: "/inputs/../etc/passwd".into(),
             required: true,
+            presigned_url: None,
         });
         assert!(validate_graph(&bad_mount)
             .unwrap_err()
@@ -1020,6 +1032,7 @@ mod tests {
             sha256: None,
             mount_as: "/inputs/same".into(),
             required: true,
+            presigned_url: None,
         };
         dup_mount.nodes[0].artifact_inputs.push(edge.clone());
         dup_mount.nodes[0].artifact_inputs.push(edge);
@@ -1048,6 +1061,7 @@ mod tests {
             sha256: None,
             mount_as: "/inputs/eval.json".into(),
             required: true,
+            presigned_url: None,
         });
         assert!(validate_graph(&cyc)
             .unwrap_err()
