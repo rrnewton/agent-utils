@@ -27,7 +27,25 @@
 //! (`noise`, decided at read time as every read decides it, `crate::noise`), a blank body by the
 //! page's own rule (`blank`, the rule read from the page's source) and a reaction (`reacted`).
 //! `partial` says only a pushed snippet is held, so the length is a lower bound. The bits above
-//! the last are reserved and always zero (the contract caps the word at 511).
+//! the last are reserved and always zero (the contract caps the word at 1023).
+//!
+//! Bit 9, `system`, is reserved before anything sets it (`#3453
+//! vibe-talk-system-messages`). Layout will mark system rows rather than
+//! leaving the page to guess: server-side filtering covers the hidden
+//! state, but a shown placeholder still needs the third read state, since
+//! a row that's neither done nor noise otherwise reads as unread to gap
+//! pricing, unread navigation and fold-read alike. Reserving it in the
+//! contract slice is what makes that safe to set later — the generated
+//! validators refuse a word above the cap, so a bit added in `#3470` would
+//! make every page loaded before that build refuse the whole layout
+//! answer, while a bit reserved now only refuses tabs older than this
+//! contract. `#3470` sets it on the system rows a read with
+//! `include_system=true` carries, and such a row carries neither `done`
+//! nor `noise`, because system traffic has no read state and the noise
+//! rules return no kind for it. The thread layout's flags are an object
+//! rather than a capped word, and unknown properties are permitted, so it
+//! needs no reservation; its replies all belong to the thread the request
+//! named, and that thread's stamp comes with the thread read itself.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -63,8 +81,13 @@ pub const FLAG_NOISE: u16 = 1 << 6;
 pub const FLAG_BLANK: u16 = 1 << 7;
 /// Somebody reacted to it (a reaction with a count above zero).
 pub const FLAG_REACTED: u16 = 1 << 8;
-/// Every bit in use; the rest are reserved and zero. The contract's `maximum` for a flag word.
-pub const FLAGS_IN_USE: u16 = (1 << 9) - 1;
+/// The message stands in one of this server's own infrastructure threads
+/// (`#3453`). Reserved by the contract slice and set by nobody yet; see the
+/// module doc for why the reservation couldn't wait, and for the `done`
+/// and `noise` bits a system row never carries beside it.
+pub const FLAG_SYSTEM: u16 = 1 << 9;
+/// Every bit in use or reserved by name; the rest are zero. The contract's `maximum` for a flag word.
+pub const FLAGS_IN_USE: u16 = (1 << 10) - 1;
 
 /// The page's source that says what a blank body is (`BLANK_TEXT`), read at build time so this
 /// server's `blank` bit follows the page's rule rather than a copy of it.
@@ -414,7 +437,15 @@ mod tests {
             0
         );
         assert_eq!(word(&row("1", "plain")), 0);
-        const { assert!(FLAGS_IN_USE == 511 && FLAG_REACTED << 1 == FLAGS_IN_USE + 1) };
+        // `#3453`: bit 9 is reserved for system rows and nothing sets it
+        // yet, whatever else a row is. The cap moved with the reservation,
+        // so a page from this build accepts the bit when `#3470` sets it.
+        assert_eq!(word(&row("9", &long)) & FLAG_SYSTEM, 0);
+        const {
+            assert!(
+                FLAG_SYSTEM == 512 && FLAGS_IN_USE == 1023 && FLAG_SYSTEM << 1 == FLAGS_IN_USE + 1
+            )
+        };
     }
 
     #[test]

@@ -1538,13 +1538,16 @@ pub struct SystemThreadRecord {
     pub thread_id: String,
     /// The class decided for it.
     pub system: crate::system_threads::SystemThread,
-    /// The week the thread belongs to, for a kind that has one. `None` is a
-    /// caller that doesn't know it yet, or a kind with no week at all, and a
-    /// later sighting may backfill it.
+    /// The week the thread belongs to, for a kind that has one: exactly
+    /// `YYYY-MM-DD` and a date that exists. `None` is a caller that doesn't
+    /// know it yet, or a kind with no week at all, and a later sighting at
+    /// least as strong may backfill it.
     pub week: Option<String>,
     /// The root message, when the caller has seen it. A title decided from a
     /// rootless summary has none, which is why this backfills too: without a
-    /// root id, an unanswered root can't be kept out of layout.
+    /// root id, an unanswered root can't be kept out of layout. A validated
+    /// caller brings the root it can see, though, since no weaker sighting
+    /// may fill its row in afterwards.
     pub root_message_id: Option<MessageId>,
 }
 
@@ -1561,9 +1564,12 @@ pub struct SystemThreadRow {
     pub week: Option<String>,
     /// See [`SystemThreadRecord::root_message_id`].
     pub root_message_id: Option<MessageId>,
-    /// When this server first decided it, Unix milliseconds. A later
-    /// sighting never moves it, because the earliest own root is what
-    /// answers for a week that somehow holds two.
+    /// When this server first sighted it, Unix milliseconds, whatever
+    /// signal that sighting carried. A later sighting never moves it, so a
+    /// week that somehow holds two own roots is answered by the thread this
+    /// server demonstrably knew about first — a thread title-sighted early
+    /// and own-upgraded late beats one own-recorded in between, and a
+    /// same-millisecond tie falls to thread id.
     pub decided_ms: i64,
     /// When the owner joined the thread and it became ordinary, if they
     /// have. Terminal: no recording clears it, so a title re-read can't
@@ -1573,32 +1579,90 @@ pub struct SystemThreadRow {
 
 /// Fold one sighting into a system thread that already stands.
 ///
-/// Only an own record upgrades the class, and only over something that isn't
-/// one already, so a title read back later can't downgrade this server's own
-/// thread into a guess. Missing facts backfill in every case, since the
-/// first sighting is often the one that knew least, and neither time is
-/// touched.
+/// The sources rank as `#3453` ranks them
+/// ([`crate::system_threads::source_rank`]): an own record first, then a
+/// validated envelope, then the title and anything this build doesn't
+/// know. A stronger sighting upgrades the class whole, kind included, so
+/// an envelope re-kinds a title row as surely as an own record re-kinds an
+/// envelope's, while a title read back later can't downgrade either into a
+/// guess. Neither time is touched.
 ///
-/// An own record also corrects a standing week or root id when it brings
-/// one, even over an own row. A reply can backfill a wrong root before this
-/// server records the real one — or after an own record that knew no root —
-/// and keeping the wrong id would go on hiding an arbitrary message in
-/// layout and refusing its dismissal. A fact the record doesn't bring
-/// preserves what's standing, and the kind isn't corrected own-over-own,
-/// since nothing here re-decides what sort of infrastructure a thread is.
-/// SQLite spells the same merge in its conflict clause; the shared lattice
-/// check is what catches the two drifting apart.
+/// Facts follow the same rank. A validated sighting — an envelope or an
+/// own record — corrects a standing week or root id when it brings one,
+/// over an equal row included, because a reply can backfill a wrong root
+/// before this server learns the real one and keeping the wrong id would
+/// go on hiding an arbitrary message in layout and refusing its dismissal.
+/// An envelope is sender-checked evidence of the real thread, so it carries
+/// that correcting power over a title rather than arriving as a backfill
+/// and nothing more. The weakest rank only backfills what's missing, and
+/// a sighting weaker than the row touches nothing at all: a bare envelope
+/// doesn't take its week and root from a title anybody could have posted.
+/// A fact the record doesn't bring preserves what's standing, and the kind
+/// changes only on a strict upgrade, since nothing here re-decides what
+/// sort of infrastructure a thread is at equal strength. SQLite spells the
+/// same merge in its conflict clause; the shared lattice check is what
+/// catches the two drifting apart.
 pub(crate) fn merge_system_thread(row: &mut SystemThreadRow, record: &SystemThreadRecord) {
-    let own = record.system.source == crate::system_threads::SOURCE_OWN_RECORD;
-    if own && row.system.source != crate::system_threads::SOURCE_OWN_RECORD {
+    let incoming = crate::system_threads::source_rank(&record.system.source);
+    let standing = crate::system_threads::source_rank(&row.system.source);
+    if incoming < standing {
+        return;
+    }
+    if incoming > standing {
         row.system = record.system.clone();
     }
-    if row.week.is_none() || (own && record.week.is_some()) {
+    // Validated signals correct the facts they bring; the weakest rank only
+    // fills a gap, since one title sighting has nothing over another.
+    let corrects = incoming > 1;
+    if row.week.is_none() || (corrects && record.week.is_some()) {
         row.week.clone_from(&record.week);
     }
-    if row.root_message_id.is_none() || (own && record.root_message_id.is_some()) {
+    if row.root_message_id.is_none() || (corrects && record.root_message_id.is_some()) {
         row.root_message_id.clone_from(&record.root_message_id);
     }
+}
+
+/// Refuse a system record whose facts couldn't be true.
+///
+/// Callers are internal and the title parser can't produce these, so this
+/// is cheap insurance rather than a boundary: an empty week or root string
+/// would otherwise occupy its field, and no later sighting at equal
+/// strength could backfill over it. A malformed week refuses for the same
+/// reason a malformed title classes nothing — it names no week, and
+/// `definition_thread` shouldn't answer for one.
+///
+/// # Errors
+///
+/// [`StoreError::BadId`] naming the field that couldn't stand.
+pub(crate) fn validate_system_thread(record: &SystemThreadRecord) -> Result<(), StoreError> {
+    for (field, value) in [
+        ("thread id", record.thread_id.as_str()),
+        ("kind", record.system.kind.as_str()),
+        ("source", record.system.source.as_str()),
+    ] {
+        if value.is_empty() {
+            return Err(StoreError::BadId(format!(
+                "a system thread's {field} can't be empty"
+            )));
+        }
+    }
+    if let Some(week) = &record.week {
+        if !crate::system_threads::is_calendar_date(week) {
+            return Err(StoreError::BadId(format!(
+                "a system thread's week is a calendar date, not {week:?}"
+            )));
+        }
+    }
+    if record
+        .root_message_id
+        .as_ref()
+        .is_some_and(|root| root.as_str().is_empty())
+    {
+        return Err(StoreError::BadId(
+            "a system thread's root message id can't be empty".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// What one thread pin or unpin did.
@@ -3000,13 +3064,15 @@ pub trait StateStore: Send + Sync {
     /// vibe-talk-system-messages`).
     ///
     /// Idempotent, which is what lets every read that meets a fixed title
-    /// say so without first asking. An own record upgrades a title row and
-    /// corrects a standing week or root id it brings with it, a missing
-    /// fact backfills, and neither `decided_ms` nor
-    /// `surfaced_ms` ever moves — so recording a thread the owner has
-    /// already joined answers the surfaced row rather than hiding it again.
-    /// There's no uniqueness by week: a restore that leaves two own roots
-    /// for one week mustn't turn the second request into an error.
+    /// say so without first asking. The sources rank as `#3453` ranks them
+    /// — an own record over a validated envelope over the title — and the
+    /// rank decides the class and the facts alike ([`merge_system_thread`]),
+    /// while neither `decided_ms` nor `surfaced_ms` ever moves. Recording a
+    /// thread the owner has already joined therefore answers the surfaced
+    /// row rather than hiding it again. A record whose facts couldn't be
+    /// true refuses ([`validate_system_thread`]). There's no uniqueness by
+    /// week: a restore that leaves two own roots for one week mustn't turn
+    /// the second request into an error.
     async fn record_system_thread(
         &self,
         channel: &ChannelId,
@@ -3030,10 +3096,24 @@ pub trait StateStore: Send + Sync {
     /// This server's own definition thread for one week, when it has one.
     ///
     /// Own records only. That's the boundary that keeps a title somebody
-    /// else posted from being adopted as this server's thread, and it's why
-    /// the title signal needs no sender check. Surfaced rows count, since
-    /// the request loop still needs the week's thread after the owner joins
-    /// it, and the earliest of several wins.
+    /// else posted from being adopted as this server's thread, and adoption
+    /// is the only thing it protects. The title signal has no sender check,
+    /// so any channel member who posts the exact 50-character root buys a
+    /// thread that the later slices will exclude from unread, to-do,
+    /// Discuss, Daily, search and the agent tools, with only a coverage
+    /// count and the show toggle to notice it by. That's an accepted
+    /// residual rather than a safety property: posting the title whole
+    /// takes purpose, the envelope beside it is sender-checked, the owner's
+    /// own reply surfaces the thread for good, and `#3453` qualifies the
+    /// envelope by sender while leaving the title unqualified. A transcript
+    /// isn't the precedent it looks like, since one is routed to a view of
+    /// its own instead of being removed from counts.
+    ///
+    /// Surfaced rows count here, since the request loop still needs the
+    /// week's thread after the owner joins it. Several own roots are
+    /// answered by first sighting and then thread id
+    /// ([`SystemThreadRow::decided_ms`]), not by whichever own record
+    /// arrived first.
     async fn definition_thread(
         &self,
         channel: &ChannelId,
@@ -4262,15 +4342,16 @@ pub(crate) mod lattice_checks {
     }
 
     /// One system thread's whole life (`#3453`): a title decided from
-    /// almost nothing, facts backfilling as reads learn them, this server's
-    /// own record upgrading it, a spoofed title never answering for a week,
-    /// two own roots answering the earliest, surfacing for good, and the
+    /// almost nothing, facts backfilling as reads learn them, a validated
+    /// envelope and this server's own record upgrading it in rank order, a
+    /// spoofed title never answering for a week, two own roots answered by
+    /// first sighting, surfacing for good, and the
     /// purge. Run against both backends because SQLite spells the merge in
     /// SQL and the fake spells it in Rust, and this is what catches the two
     /// drifting apart.
     pub(crate) async fn system_threads_stick_and_surface_for_good(store: &dyn StateStore) {
         use crate::system_threads::{
-            SystemThread, GLOSSARY_DEFINITIONS, SOURCE_OWN_RECORD, SOURCE_TITLE,
+            SystemThread, GLOSSARY_DEFINITIONS, SOURCE_ENVELOPE, SOURCE_OWN_RECORD, SOURCE_TITLE,
         };
 
         let channel = ChannelId("chan".to_owned());
@@ -4299,6 +4380,9 @@ pub(crate) mod lattice_checks {
                 root,
             )
         };
+        let envelope = |thread_id, week, root| {
+            sighting(thread_id, GLOSSARY_DEFINITIONS, SOURCE_ENVELOPE, week, root)
+        };
 
         // A rootless summary's title is the weakest sighting there is.
         let first = store
@@ -4315,7 +4399,7 @@ pub(crate) mod lattice_checks {
         // A reply backfills a root id that isn't the real one, and the next
         // title sighting backfills a week that's wrong beside it. Neither
         // moves the decision, and a later sighting's claim doesn't replace
-        // either: a sighting isn't the record that gets to correct anything.
+        // either: a title isn't a signal that gets to correct anything.
         let rooted = store
             .record_system_thread(&channel, &title("m-week", None, Some("root-wrong")))
             .await
@@ -4400,9 +4484,9 @@ pub(crate) mod lattice_checks {
             .await
             .expect("an own record re-kinds");
         assert_eq!(rekindled.system.kind, GLOSSARY_DEFINITIONS);
-        // An own record corrects an own row too, since a wrong root can
-        // backfill after an own record that knew none. The kind isn't
-        // re-decided own-over-own.
+        // An own record corrects an own row too, since the poster can
+        // learn the real root after recording a thread that knew none. The
+        // kind isn't re-decided own-over-own.
         let corrected = store
             .record_system_thread(
                 &channel,
@@ -4440,9 +4524,168 @@ pub(crate) mod lattice_checks {
             store.system_thread(&channel, "future").await.expect("read"),
             Some(future)
         );
+        // An unknown source ranks with the title, so a title can fill its
+        // gap without downgrading a class this build doesn't understand.
+        let filled = store
+            .record_system_thread(&channel, &title("future", Some("2027-01-18"), None))
+            .await
+            .expect("a title beside a future source");
+        assert_eq!(filled.system.source, "scheduled_job");
+        assert_eq!(filled.system.kind, "cache_maintenance");
+        assert_eq!(filled.week.as_deref(), Some("2027-01-18"));
 
-        // A title somebody else posted hides by default, and that's all it
-        // does: the week's thread is an own record or it's nothing.
+        // The envelope's rank, settled before anything constructs one. A
+        // validated envelope is sender-checked evidence of the real
+        // thread, so it upgrades a title row whole — kind included — and
+        // corrects a week and root a reply got wrong, rather than arriving
+        // as a backfill and nothing more.
+        store
+            .record_system_thread(
+                &channel,
+                &sighting(
+                    "envelope-week",
+                    "old_kind",
+                    SOURCE_TITLE,
+                    Some("2026-12-14"),
+                    Some("root-wrong"),
+                ),
+            )
+            .await
+            .expect("a wrong title");
+        let enveloped = store
+            .record_system_thread(
+                &channel,
+                &envelope("envelope-week", Some("2027-02-01"), Some("root-real")),
+            )
+            .await
+            .expect("an envelope over a wrong title");
+        assert_eq!(enveloped.system.source, SOURCE_ENVELOPE);
+        assert_eq!(
+            enveloped.system.kind, GLOSSARY_DEFINITIONS,
+            "an envelope couldn't re-kind a title row"
+        );
+        assert_eq!(enveloped.week.as_deref(), Some("2027-02-01"));
+        assert_eq!(
+            enveloped.root_message_id.as_ref().map(MessageId::as_str),
+            Some("root-real"),
+            "an envelope couldn't correct a root a reply got wrong"
+        );
+        // Ranking above the title isn't adoption, though.
+        assert_eq!(
+            store
+                .definition_thread(&channel, "2027-02-01")
+                .await
+                .expect("ask for the envelope's week"),
+            None,
+            "an envelope answered for a week only an own record can answer for"
+        );
+        // And the own record still outranks it, after which an envelope
+        // read back later touches nothing.
+        let owned = store
+            .record_system_thread(
+                &channel,
+                &own("envelope-week", Some("2027-02-01"), Some("root-own")),
+            )
+            .await
+            .expect("an own record over an envelope");
+        assert_eq!(owned.system.source, SOURCE_OWN_RECORD);
+        assert_eq!(
+            owned.root_message_id.as_ref().map(MessageId::as_str),
+            Some("root-own")
+        );
+        let stale = store
+            .record_system_thread(
+                &channel,
+                &envelope("envelope-week", Some("2026-12-14"), Some("root-wrong")),
+            )
+            .await
+            .expect("an envelope read back later");
+        assert_eq!(stale, owned, "an envelope moved an own row");
+
+        // A bare validated row doesn't take its facts from a title anybody
+        // could have posted. The gap stays a gap until a signal at least as
+        // strong fills it, which is why a validated caller brings the root
+        // it can see.
+        let bare_envelope = store
+            .record_system_thread(&channel, &envelope("envelope-bare", None, None))
+            .await
+            .expect("a bare envelope");
+        let spoofed = store
+            .record_system_thread(
+                &channel,
+                &title("envelope-bare", Some("2026-01-01"), Some("root-spoof")),
+            )
+            .await
+            .expect("a title over a bare envelope");
+        assert_eq!(
+            spoofed, bare_envelope,
+            "a title backfilled its week and root into an envelope's row"
+        );
+        // An equal validated sighting fills and corrects, and the kind
+        // isn't re-decided envelope-over-envelope.
+        let completed = store
+            .record_system_thread(
+                &channel,
+                &sighting(
+                    "envelope-bare",
+                    "another_kind",
+                    SOURCE_ENVELOPE,
+                    Some("2027-02-08"),
+                    Some("root-env"),
+                ),
+            )
+            .await
+            .expect("an envelope over an envelope");
+        assert_eq!(completed.system.kind, GLOSSARY_DEFINITIONS);
+        assert_eq!(completed.week.as_deref(), Some("2027-02-08"));
+        assert_eq!(
+            completed.root_message_id.as_ref().map(MessageId::as_str),
+            Some("root-env")
+        );
+        let bare_own = store
+            .record_system_thread(&channel, &own("own-bare", None, None))
+            .await
+            .expect("a bare own record");
+        assert_eq!(
+            store
+                .record_system_thread(
+                    &channel,
+                    &title("own-bare", Some("2026-01-01"), Some("root-spoof")),
+                )
+                .await
+                .expect("a title over a bare own record"),
+            bare_own,
+            "a title backfilled into this server's own row"
+        );
+
+        // Facts that couldn't be true refuse, rather than occupying a
+        // field no equal sighting could backfill over.
+        for refused in [
+            title("", None, None),
+            sighting("bad", "", SOURCE_TITLE, None, None),
+            sighting("bad", GLOSSARY_DEFINITIONS, "", None, None),
+            title("bad", Some(""), None),
+            title("bad", Some("not-a-date"), None),
+            title("bad", Some("2026-02-31"), None),
+            title("bad", None, Some("")),
+        ] {
+            assert!(
+                matches!(
+                    store.record_system_thread(&channel, &refused).await,
+                    Err(super::StoreError::BadId(_))
+                ),
+                "{refused:?} stood"
+            );
+        }
+        assert_eq!(
+            store.system_thread(&channel, "bad").await.expect("read"),
+            None
+        );
+
+        // A title somebody else posted hides by default once the later
+        // slices land, counts and all — the residual
+        // `definition_thread`'s doc owns. Adoption is what it can't buy:
+        // the week's thread is an own record or it's nothing.
         store
             .record_system_thread(
                 &channel,
@@ -4460,8 +4703,8 @@ pub(crate) mod lattice_checks {
         );
 
         // Two own roots for one week, as a restore can leave behind. The
-        // second sorts first by id, so only the decision's instant can be
-        // what's answering.
+        // second sorts first by id, so only first sighting can be what's
+        // answering.
         clock_past(first.decided_ms).await;
         store
             .record_system_thread(
@@ -4475,7 +4718,43 @@ pub(crate) mod lattice_checks {
             .await
             .expect("ask")
             .expect("the week's thread");
-        assert_eq!(weeks.thread_id, "m-week", "the earliest own root wins");
+        assert_eq!(weeks.thread_id, "m-week", "first sighting answers");
+        // First sighting means the title's instant, not the own record's: a
+        // thread sighted early and own-upgraded late beats one own-recorded
+        // in between, because it demonstrably existed first. Its id sorts
+        // last, so the thread-id tiebreak can't be what's answering either.
+        let sighted = store
+            .record_system_thread(
+                &channel,
+                &title("z-late-own", Some("2027-03-01"), Some("root-z")),
+            )
+            .await
+            .expect("a title sighted early");
+        clock_past(sighted.decided_ms).await;
+        store
+            .record_system_thread(
+                &channel,
+                &own("a-middle-own", Some("2027-03-01"), Some("root-a")),
+            )
+            .await
+            .expect("an own record in between");
+        store
+            .record_system_thread(
+                &channel,
+                &own("z-late-own", Some("2027-03-01"), Some("root-z")),
+            )
+            .await
+            .expect("the late own upgrade");
+        assert_eq!(
+            store
+                .definition_thread(&channel, "2027-03-01")
+                .await
+                .expect("ask")
+                .expect("the week's thread")
+                .thread_id,
+            "z-late-own",
+            "the own record's instant answered instead of the first sighting's"
+        );
 
         // Channels don't share rows, thread ids notwithstanding.
         store
@@ -4495,7 +4774,18 @@ pub(crate) mod lattice_checks {
                 .iter()
                 .map(|row| row.thread_id.as_str())
                 .collect::<Vec<_>>(),
-            ["a-second-own", "future", "kind-upgrade", "m-week", "spoof"],
+            [
+                "a-middle-own",
+                "a-second-own",
+                "envelope-bare",
+                "envelope-week",
+                "future",
+                "kind-upgrade",
+                "m-week",
+                "own-bare",
+                "spoof",
+                "z-late-own",
+            ],
             "one channel's rows, by thread id"
         );
 
@@ -4536,6 +4826,7 @@ pub(crate) mod lattice_checks {
         assert_eq!(weeks.surfaced_ms, Some(at));
         for sighted in [
             title("m-week", Some("2026-12-21"), Some("root-1")),
+            envelope("m-week", Some("2026-12-21"), Some("root-1")),
             own("m-week", Some("2026-12-21"), Some("root-1")),
         ] {
             let standing = store

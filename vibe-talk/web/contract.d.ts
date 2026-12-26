@@ -688,8 +688,12 @@ declare namespace VibeTalk {
      * threshold), 1 attachments (a file line), 2 root (heads a thread with replies), 3 done
      * (archived by the reader), 4 partial (only a pushed snippet is held: the length is a lower
      * bound), 5 bot, 6 noise (this server's noise rules, as every read decides it), 7 blank (the
-     * text is blank by the page's own rule), 8 reacted (a reaction with a count above zero).
-     * Bits 9 to 15 are reserved and always 0, so no word exceeds 511.
+     * text is blank by the page's own rule), 8 reacted (a reaction with a count above zero), 9
+     * system (the message stands in one of this server's own infrastructure threads, `#3453`).
+     * Bit 9 is reserved here and set by nobody in this build, because a bit added later would
+     * make an older page refuse the whole layout answer; when it is set, the row carries neither
+     * done nor noise, since system traffic has no read state. Bits 10 to 15 are reserved and
+     * always 0, so no word exceeds 1023.
      */
     flags: number[];
     /**
@@ -1102,10 +1106,14 @@ declare namespace VibeTalk {
      * reads as "there's no infrastructure" rather than as a version gap.
      * Server-wide rather than per provider, because understanding the flag
      * is this server's property. This build only defines the fields and
-     * the store behind them, so it leaves the capability false; the slice
-     * that wires the routes turns it on, true whether or not a store is
-     * configured, since the routes will honour it either way. Absent means
-     * false.
+     * the store behind them, so it leaves the capability false. `#3468`
+     * turns it on, and no earlier slice may: the routes arrive in three
+     * slices, and a server claiming it understands system messages while
+     * search still returns them unasked is worse than either state alone.
+     * It's true then whether or not a store is configured, since the
+     * title-only classifier honours the flag either way. The flag itself
+     * is `include_system` on every surface, spelled per surface in
+     * [`crate::system_threads`]. Absent means false.
      */
     system_messages_supported?: boolean;
     /**
@@ -1742,6 +1750,12 @@ declare namespace VibeTalk {
    * not a delta: a page sets the message's three label fields to these, ignoring an event whose
    * `revision` is older than one it already applied. A page that missed the event learns the same
    * labels from its next read of the message, since every read merges them at serve time.
+   *
+   * The event carries a message id and no system class, and that's deliberate (`#3453`): a stamp
+   * here would be a second place the classification could disagree with itself, for an event
+   * about labels. `#3470`'s live egress filter looks the id up in the channel's resolved
+   * classification itself, and a subscription that didn't ask for system traffic simply never
+   * receives the event.
    */
   interface LiveLabelsEvent {
     /**

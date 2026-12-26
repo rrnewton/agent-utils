@@ -25118,7 +25118,7 @@ return errors === 0;
 }
 validate203.evaluated = {"props":{"newest_id":true,"observed_ms":true},"dynamicProps":false,"dynamicItems":false};
 
-const schema224 = {"properties":{"author":{"items":{"format":"uint32","minimum":0,"type":"integer"},"type":"array"},"created_ms":{"items":{"format":"int64","type":"integer"},"type":"array"},"flags":{"items":{"format":"uint16","maximum":511,"minimum":0,"type":"integer"},"type":"array"},"ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"length_utf16":{"items":{"format":"uint64","minimum":0,"type":"integer"},"type":"array"},"lines":{"items":{"format":"uint64","minimum":0,"type":"integer"},"type":"array"}},"required":["ids","created_ms","length_utf16","lines","author","flags"],"type":"object"};
+const schema224 = {"properties":{"author":{"items":{"format":"uint32","minimum":0,"type":"integer"},"type":"array"},"created_ms":{"items":{"format":"int64","type":"integer"},"type":"array"},"flags":{"items":{"format":"uint16","maximum":1023,"minimum":0,"type":"integer"},"type":"array"},"ids":{"items":{"$ref":"#/$defs/MessageId"},"type":"array"},"length_utf16":{"items":{"format":"uint64","minimum":0,"type":"integer"},"type":"array"},"lines":{"items":{"format":"uint64","minimum":0,"type":"integer"},"type":"array"}},"required":["ids","created_ms","length_utf16","lines","author","flags"],"type":"object"};
 
 function validate205(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -25224,8 +25224,8 @@ return false;
 }
 if(errors === _errs11){
 if((typeof data5 == "number") && (isFinite(data5))){
-if(data5 > 511 || isNaN(data5)){
-validate205.errors = [{instancePath:instancePath+"/flags/" + i2,schemaPath:"#/properties/flags/items/maximum",keyword:"maximum",params:{comparison: "<=", limit: 511},message:"must be <= 511"}];
+if(data5 > 1023 || isNaN(data5)){
+validate205.errors = [{instancePath:instancePath+"/flags/" + i2,schemaPath:"#/properties/flags/items/maximum",keyword:"maximum",params:{comparison: "<=", limit: 1023},message:"must be <= 1023"}];
 return false;
 }
 else {

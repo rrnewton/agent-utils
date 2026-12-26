@@ -1598,6 +1598,7 @@ impl StateStore for FakeStore {
         channel: &ChannelId,
         record: &super::SystemThreadRecord,
     ) -> Result<super::SystemThreadRow, StoreError> {
+        super::validate_system_thread(record)?;
         let mut state = self.lock();
         armed(&mut state)?;
         let key = (channel.as_str().to_owned(), record.thread_id.clone());
@@ -1608,8 +1609,8 @@ impl StateStore for FakeStore {
                 system: record.system.clone(),
                 week: record.week.clone(),
                 root_message_id: record.root_message_id.clone(),
-                // Real time, unlike the transcript fake's zero: the
-                // earliest own root wins a week, and a fake answering zero
+                // Real time, unlike the transcript fake's zero: first
+                // sighting answers for a week, and a fake answering zero
                 // for everything couldn't test that.
                 decided_ms: now_ms(),
                 surfaced_ms: None,

@@ -79,6 +79,13 @@ pub const SYNCED_KEYS: &[&str] = &[
     "vibe-talk.voice.read-mode",
     "vibe-talk.voice.mark-own-read",
     "vibe-talk.voice.hide-empty",
+    // Show system messages (`#3453 vibe-talk-system-messages`): whether the
+    // server's own infrastructure threads stand where they are instead of
+    // hiding. Off unless it says "1". The key exists before anything reads
+    // it — the contract slice reserves it so the page slice (`#3469`) needs
+    // no server edit, and this server never reads it back: the page
+    // translates the toggle into `include_system=true` on its reads.
+    "vibe-talk.voice.show-system-messages",
     "vibe-talk.voice.combine",
     "vibe-talk.voice.rich-headers",
     "vibe-talk.voice.in-app-links",
@@ -322,6 +329,18 @@ mod tests {
         assert!(validate(&[(
             "vibe-talk.voice.doc-states".into(),
             Some(r#"{"github:o/r@main:a.md":{"s":1,"h":1}}"#.into()),
+        )])
+        .is_ok());
+    }
+
+    #[test]
+    fn the_system_messages_toggle_is_a_synced_key_before_anything_reads_it() {
+        // `#3453`: the key rides the contract slice so `#3469`'s page toggle
+        // needs no server edit. Nothing reads it yet, on either side.
+        assert!(SYNCED_KEYS.contains(&"vibe-talk.voice.show-system-messages"));
+        assert!(validate(&[(
+            "vibe-talk.voice.show-system-messages".into(),
+            Some("1".into()),
         )])
         .is_ok());
     }

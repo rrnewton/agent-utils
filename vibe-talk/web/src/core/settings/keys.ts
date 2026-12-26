@@ -16,6 +16,10 @@ export const SYNCED_SETTING_KEYS: readonly string[] = [
   "vibe-talk.voice.read-mode",
   "vibe-talk.voice.mark-own-read",
   "vibe-talk.voice.hide-empty",
+  // `#3453 vibe-talk-system-messages`. Show system messages, in Messages: off unless the kept
+  // value is 1. Reserved by the contract slice while nothing reads it, so `#3469`'s toggle needs no
+  // server edit; the page will translate it into `include_system=true` rather than sending it.
+  "vibe-talk.voice.show-system-messages",
   "vibe-talk.voice.combine",
   "vibe-talk.voice.rich-headers",
   // `#543 in-app-message-links`. Whether a link to a message opens it here.

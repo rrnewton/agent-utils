@@ -108,11 +108,13 @@ for (const [label, contract] of [["web/contract.js", loadContract()], ["web/src/
 
   test(`${label}: a channel layout's flag word is 16 bits with the reserved bits zero`, () => {
     // `#2426` R5a: bits 0-8 are in use (long, attachments, root, done, partial, bot, noise, blank,
-    // reacted); 9-15 are reserved and always 0, so no word exceeds 511.
+    // reacted). Bit 9 is a system row (`#3453`), reserved in the contract slice before anything
+    // sets it, so this page accepts it when a later server starts; 10-15 stay reserved and
+    // always 0, so no word exceeds 1023.
     const layout = clone(SAMPLES.ChannelLayoutResponse[0]);
     const withFlags = (flags) => ({ ...layout, entries: { ...layout.entries, flags } });
-    assert.equal(contract.is("ChannelLayoutResponse", withFlags([0, 511, 256])), true);
-    for (const flags of [[512], [0, 1 << 15], [-1], [1.5], ["1"]]) {
+    assert.equal(contract.is("ChannelLayoutResponse", withFlags([0, 511, 256, 512, 1023])), true);
+    for (const flags of [[1024], [0, 1 << 15], [-1], [1.5], ["1"]]) {
       assert.equal(contract.is("ChannelLayoutResponse", withFlags(flags)), false,
         `a flag word ${JSON.stringify(flags)} was accepted`);
     }

@@ -3754,38 +3754,44 @@ impl StateStore for SqliteStore {
         channel: &ChannelId,
         record: &super::SystemThreadRecord,
     ) -> Result<super::SystemThreadRow, StoreError> {
+        super::validate_system_thread(record)?;
         let channel = channel.clone();
         let record = record.clone();
         self.with_connection(move |connection| {
-            // The merge [`super::merge_system_thread`] spells for the fake:
-            // an own record upgrades anything that isn't one and corrects a
-            // standing fact it brings, missing facts backfill, and omitting
-            // both time columns from the update is
-            // what makes surfacing terminal. Only an own record upgrades, so
-            // an envelope, whenever it's constructed, inserts and backfills
-            // without replacing a title.
+            // The merge [`super::merge_system_thread`] spells for the fake,
+            // by source rank: ?8 is the incoming rank, and the standing one
+            // is read from the row's own source against the bound spellings,
+            // so no source name is hardcoded here to drift from its
+            // constant. A stronger sighting upgrades the class, a validated
+            // one corrects the facts it brings, the weakest rank only fills
+            // a gap, and a weaker sighting than the row leaves every column
+            // as it stands. Omitting both time columns from the update is
+            // what makes surfacing terminal.
+            const STANDING: &str =
+                "(CASE system_thread.source WHEN ?9 THEN 3 WHEN ?10 THEN 2 ELSE 1 END)";
             connection
                 .execute(
-                    "INSERT INTO system_thread \
-                     (channel_id, thread_id, kind, source, week, root_message_id, \
-                      decided_ms, surfaced_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL) \
-                     ON CONFLICT(channel_id, thread_id) DO UPDATE SET \
-                       kind = CASE WHEN excluded.source = 'own_record' \
-                                     AND system_thread.source <> 'own_record' \
-                                   THEN excluded.kind ELSE system_thread.kind END, \
-                       source = CASE WHEN excluded.source = 'own_record' \
-                                       AND system_thread.source <> 'own_record' \
-                                     THEN excluded.source ELSE system_thread.source END, \
-                       week = CASE WHEN excluded.source = 'own_record' \
-                                     AND excluded.week IS NOT NULL \
-                                   THEN excluded.week \
-                                   ELSE COALESCE(system_thread.week, excluded.week) END, \
-                       root_message_id = CASE WHEN excluded.source = 'own_record' \
-                                                  AND excluded.root_message_id IS NOT NULL \
-                                              THEN excluded.root_message_id \
-                                              ELSE COALESCE(system_thread.root_message_id, \
-                                                            excluded.root_message_id) END",
+                    &format!(
+                        "INSERT INTO system_thread \
+                         (channel_id, thread_id, kind, source, week, root_message_id, \
+                          decided_ms, surfaced_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL) \
+                         ON CONFLICT(channel_id, thread_id) DO UPDATE SET \
+                           kind = CASE WHEN ?8 > {STANDING} \
+                                       THEN excluded.kind ELSE system_thread.kind END, \
+                           source = CASE WHEN ?8 > {STANDING} \
+                                         THEN excluded.source ELSE system_thread.source END, \
+                           week = CASE WHEN ?8 < {STANDING} THEN system_thread.week \
+                                       WHEN ?8 > 1 AND excluded.week IS NOT NULL \
+                                       THEN excluded.week \
+                                       ELSE COALESCE(system_thread.week, excluded.week) END, \
+                           root_message_id = CASE \
+                               WHEN ?8 < {STANDING} THEN system_thread.root_message_id \
+                               WHEN ?8 > 1 AND excluded.root_message_id IS NOT NULL \
+                               THEN excluded.root_message_id \
+                               ELSE COALESCE(system_thread.root_message_id, \
+                                             excluded.root_message_id) END"
+                    ),
                     rusqlite::params![
                         channel.as_str(),
                         record.thread_id.as_str(),
@@ -3793,7 +3799,10 @@ impl StateStore for SqliteStore {
                         record.system.source.as_str(),
                         record.week.as_deref(),
                         record.root_message_id.as_ref().map(MessageId::as_str),
-                        now_ms()
+                        now_ms(),
+                        i64::from(crate::system_threads::source_rank(&record.system.source)),
+                        crate::system_threads::SOURCE_OWN_RECORD,
+                        crate::system_threads::SOURCE_ENVELOPE
                     ],
                 )
                 .map_err(backend)?;

@@ -989,10 +989,10 @@
           "type": "array"
         },
         "flags": {
-          "description": "What each message is, one 16-bit word of flags. Bit 0 long (past the page's fold\nthreshold), 1 attachments (a file line), 2 root (heads a thread with replies), 3 done\n(archived by the reader), 4 partial (only a pushed snippet is held: the length is a lower\nbound), 5 bot, 6 noise (this server's noise rules, as every read decides it), 7 blank (the\ntext is blank by the page's own rule), 8 reacted (a reaction with a count above zero).\nBits 9 to 15 are reserved and always 0, so no word exceeds 511.",
+          "description": "What each message is, one 16-bit word of flags. Bit 0 long (past the page's fold\nthreshold), 1 attachments (a file line), 2 root (heads a thread with replies), 3 done\n(archived by the reader), 4 partial (only a pushed snippet is held: the length is a lower\nbound), 5 bot, 6 noise (this server's noise rules, as every read decides it), 7 blank (the\ntext is blank by the page's own rule), 8 reacted (a reaction with a count above zero), 9\nsystem (the message stands in one of this server's own infrastructure threads, `#3453`).\nBit 9 is reserved here and set by nobody in this build, because a bit added later would\nmake an older page refuse the whole layout answer; when it is set, the row carries neither\ndone nor noise, since system traffic has no read state. Bits 10 to 15 are reserved and\nalways 0, so no word exceeds 1023.",
           "items": {
             "format": "uint16",
-            "maximum": 511,
+            "maximum": 1023,
             "minimum": 0,
             "type": "integer"
           },
@@ -1401,7 +1401,7 @@
           ]
         },
         "system_messages_supported": {
-          "description": "Whether this server understands system messages: the classification it\nstamps, and the flag that asks for them. `#3453\nvibe-talk-system-messages`.\n\nWithout it a newer page against an older server would send a flag the\nserver ignores, and the toggle would silently do nothing — which\nreads as \"there's no infrastructure\" rather than as a version gap.\nServer-wide rather than per provider, because understanding the flag\nis this server's property. This build only defines the fields and\nthe store behind them, so it leaves the capability false; the slice\nthat wires the routes turns it on, true whether or not a store is\nconfigured, since the routes will honour it either way. Absent means\nfalse.",
+          "description": "Whether this server understands system messages: the classification it\nstamps, and the flag that asks for them. `#3453\nvibe-talk-system-messages`.\n\nWithout it a newer page against an older server would send a flag the\nserver ignores, and the toggle would silently do nothing — which\nreads as \"there's no infrastructure\" rather than as a version gap.\nServer-wide rather than per provider, because understanding the flag\nis this server's property. This build only defines the fields and\nthe store behind them, so it leaves the capability false. `#3468`\nturns it on, and no earlier slice may: the routes arrive in three\nslices, and a server claiming it understands system messages while\nsearch still returns them unasked is worse than either state alone.\nIt's true then whether or not a store is configured, since the\ntitle-only classifier honours the flag either way. The flag itself\nis `include_system` on every surface, spelled per surface in\n[`crate::system_threads`]. Absent means false.",
           "type": "boolean"
         },
         "test_read_only": {
@@ -2291,7 +2291,7 @@
       "type": "object"
     },
     "LiveLabelsEvent": {
-      "description": "One message's labels changed from a message menu (`#2279 vibe-talk-post-facto-labels`), on\nthis or another device. Carried on the live streams as SSE event `labels`, with no `id` (as a\nsettings or older event has none), so it never moves a resume cursor. The state is whole,\nnot a delta: a page sets the message's three label fields to these, ignoring an event whose\n`revision` is older than one it already applied. A page that missed the event learns the same\nlabels from its next read of the message, since every read merges them at serve time.",
+      "description": "One message's labels changed from a message menu (`#2279 vibe-talk-post-facto-labels`), on\nthis or another device. Carried on the live streams as SSE event `labels`, with no `id` (as a\nsettings or older event has none), so it never moves a resume cursor. The state is whole,\nnot a delta: a page sets the message's three label fields to these, ignoring an event whose\n`revision` is older than one it already applied. A page that missed the event learns the same\nlabels from its next read of the message, since every read merges them at serve time.\n\nThe event carries a message id and no system class, and that's deliberate (`#3453`): a stamp\nhere would be a second place the classification could disagree with itself, for an event\nabout labels. `#3470`'s live egress filter looks the id up in the channel's resolved\nclassification itself, and a subscription that didn't ask for system traffic simply never\nreceives the event.",
       "properties": {
         "channel_id": {
           "$ref": "#/$defs/ChannelId",

@@ -1240,7 +1240,9 @@ fn samples() -> Value {
                     length_utf16: vec![12, 640, 0],
                     lines: vec![1, 9, 1],
                     author: vec![0, 1, 0],
-                    flags: vec![0, 0b0_0000_0011, 0b1_1000_0000],
+                    // Bit 9 is a shown system row (`#3453`, reserved before
+                    // anything sets it), so the sample carries one.
+                    flags: vec![0, 0b0_0000_0011, 0b11_1000_0000],
                 },
             }),
             to(&vibe_talk::contract::ChannelLayoutResponse {

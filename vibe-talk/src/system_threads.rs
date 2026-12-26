@@ -12,6 +12,59 @@
 //! the strong one, and the fixed weekly title covers a root read back from a
 //! provider that kept nothing else. An envelope signal may join them later;
 //! its source spelling is named here so that day doesn't invent a second one.
+//! The three rank in that order — own record, then a validated envelope,
+//! then the title — and the store's merge gives each its rank over the ones
+//! below it ([`crate::store`]).
+//!
+//! # Asking for system traffic
+//!
+//! This build defines the shape and honours nothing, so the flag's spelling
+//! is settled here rather than by whichever later slice meets it first. One
+//! flag, `include_system`, and absent means hidden everywhere it exists:
+//!
+//! - **REST reads** take `include_system=true` or `include_system=false` as
+//!   a query parameter — the feed, threads, layout and pins in
+//!   `#3470`, and search plus the routes behind the agent tools, counting
+//!   ones included, in `#3468`. Counts on a flagged read follow its rows,
+//!   while unread never includes system traffic in either state.
+//!   A bool in the query, never `=1`, because the generated tool CLI spells
+//!   a manifest boolean `true` when it builds the request. A flagged route
+//!   that takes a JSON body instead names a boolean `include_system` field
+//!   in that body; Discuss and Daily bodies deliberately have no such field,
+//!   since their exclusion isn't the caller's to undo (`#3467`).
+//! - **Live streams** take the same query parameter at attach, on both the
+//!   channel stream and the all-channel one, and decide per subscription at
+//!   egress (`#3470`). Changing the toggle reattaches; a stream never
+//!   changes its mind mid-subscription.
+//! - **MCP and agent tools** offer a boolean `include_system` argument,
+//!   default false (`#3468`). The Discuss follow-up tools don't offer it and
+//!   strip it if it arrives, or the model could undo an exclusion that
+//!   isn't its to undo.
+//! - **The CLI** spells it `--include-system` throughout. The generated tool
+//!   subcommands get that from the manifest boolean, where it may stand
+//!   alone or take `true` or `false`; the hand-written cache-only commands
+//!   and the server `search-server` take the same standalone flag wherever
+//!   `#3468` filters them. An explicit ask — a message by id, a document
+//!   by key, manual read-aloud — stays explicit and needs no flag. `prompts` takes no such flag and is never
+//!   filtered, because an owner reply in a definition thread is intent no
+//!   server has surfaced yet.
+//! - **The page** keeps the toggle in the synced setting
+//!   `vibe-talk.voice.show-system-messages`, in Messages, off unless it says
+//!   `"1"` (`#3469`). That key exists in both synced lists already, while
+//!   nothing reads it, so the page slice stays page-only. The page sends
+//!   `include_system=true` when the toggle is on and omits the flag when it
+//!   isn't; it never sends the setting's own name as a parameter.
+//!
+//! `#3468` flips `system_messages_supported` on, and no earlier slice may.
+//! `#3470` makes the raw surfaces honest and `#3467` keeps Discuss, Daily
+//! and documents clear, but a server claiming it understands system
+//! messages while search still returns them unasked is the halfway state
+//! `#3453` calls worse than either state alone. Once `#3468` has search and
+//! the tools honouring the flag, every server surface does, and `#3469`'s
+//! page can offer the toggle against a claim that means something. The
+//! capability is true whether or not a store is configured: `#3470`'s
+//! classifier treats an unavailable store as title-only and re-derives
+//! surfacing from the replies on every read, rather than refusing the flag.
 
 use serde::{Deserialize, Serialize};
 
@@ -40,16 +93,35 @@ pub const GLOSSARY_DEFINITIONS: &str = "glossary_definitions";
 /// somebody else posted can't be adopted as this server's own thread.
 pub const SOURCE_OWN_RECORD: &str = "own_record";
 
-/// The whole trimmed root text was the fixed title, or a summary's whole
-/// title was and isn't the one this server derives from its root — a name
-/// the provider holds separately, as a forum thread's stands apart from
-/// its first message.
+/// The whole trimmed root text was the fixed title, or a summary carried a
+/// name the provider holds separately — a forum thread's, say, standing
+/// apart from its first message — and that name was the fixed title.
+/// [`definition_week_of_root`] and [`definition_week_of_summary`] are the
+/// only entry points, because a title this server derived from a root's
+/// first line isn't either of those things.
 pub const SOURCE_TITLE: &str = "title";
 
 /// A validated request envelope the configured sender posted. Named now and
 /// constructed by nobody yet: there's no envelope to read until the request
-/// loop posts one.
+/// loop posts one. Its rank is settled all the same, between the own record
+/// and the title, so the slice that constructs one doesn't have to argue
+/// with a merge that already decided it loses.
 pub const SOURCE_ENVELOPE: &str = "envelope";
+
+/// How strong a source is, for the store's merge: an own record, then a
+/// validated envelope, then everything else.
+///
+/// An unknown source from a newer build ranks with the title rather than
+/// below it, so a title read back here can't downgrade a class this build
+/// doesn't understand. It doesn't outrank the validated signals either,
+/// since this build can't check whatever the newer one meant by it.
+pub(crate) fn source_rank(source: &str) -> u8 {
+    match source {
+        SOURCE_OWN_RECORD => 3,
+        SOURCE_ENVELOPE => 2,
+        _ => 1,
+    }
+}
 
 /// The fixed start of a weekly definition thread's title, before its date.
 const DEFINITION_TITLE_PREFIX: &str = "vibe-talk glossary definitions, week of ";
@@ -63,22 +135,77 @@ pub fn glossary_definition_title(week: &str) -> String {
     format!("{DEFINITION_TITLE_PREFIX}{week}")
 }
 
+/// The definition week a root message classes its thread for, or `None`.
+///
+/// The root's whole trimmed content has to be the fixed title. A reply
+/// never classes anything, however exactly it quotes the title, and a
+/// message with no thread record at all still counts: an unanswered root
+/// is exactly the one a provider may not have given a thread to yet.
+#[must_use]
+pub fn definition_week_of_root(root: &crate::model::Message) -> Option<String> {
+    if root.thread.as_ref().is_some_and(|thread| !thread.is_root) {
+        return None;
+    }
+    definition_week_of_title(&root.content)
+}
+
+/// The definition week a thread summary classes its thread for, or `None`.
+///
+/// The root answers first when the summary carries one, by
+/// [`definition_week_of_root`]. The summary's title counts only as a name
+/// the provider holds separately, and only when the root can't explain it:
+/// Slack summaries, cache-built lists and pinned threads all derive their
+/// title from the root's first line ([`crate::threads::root_title`], or a
+/// line of the root a bridge cut its own way), and the fixed title fits
+/// easily inside that cut. Without this check, a long root discussing this
+/// very feature with the title on its first line — or under a quote —
+/// would class its whole conversation, which is the whole-text rule
+/// bypassed by the caller's choice of input. A held name that happens to
+/// repeat a line of its root is refused the same way; that failure leaves
+/// a thread visible, and an own record classes the real one anyway.
+///
+/// A rootless summary's title stands on its own as a held name, since
+/// there's no root here to check it against. That makes it an obligation
+/// on whoever builds a summary: a provider or bridge with no held name to
+/// give supplies the root or a neutral fallback, never a title it derived
+/// from a root it withheld.
+#[must_use]
+pub fn definition_week_of_summary(summary: &crate::threads::ThreadSummary) -> Option<String> {
+    if let Some(root) = &summary.root {
+        if let Some(week) = definition_week_of_root(root) {
+            return Some(week);
+        }
+        let title = summary.title.trim();
+        if summary.title == crate::threads::root_title(root)
+            || root.content.lines().any(|line| line.trim() == title)
+        {
+            return None;
+        }
+    }
+    definition_week_of_title(&summary.title)
+}
+
 /// The week of a fixed definition title, or `None`.
+///
+/// Deliberately private. The parser can't tell whole root text from a
+/// title derived out of it, so the typed entry points above decide what
+/// may reach it rather than every caller deciding again.
 ///
 /// The whole trimmed text has to match, because a title quoted inside a
 /// longer root is conversation about infrastructure rather than the thread
 /// itself. The date is checked as a real calendar date, since
 /// `2026-02-31` names no week, but its weekday isn't checked: where a week
 /// starts belongs to whoever opens the thread, and a parser that guessed
-/// would unclass a thread the poster meant.
-#[must_use]
-pub fn definition_week_of_title(text: &str) -> Option<String> {
+/// would unclass a thread the poster meant. Years like 0000 and 9999
+/// class too, harmlessly: a week nobody opens hides at most a thread
+/// somebody posted on purpose.
+fn definition_week_of_title(text: &str) -> Option<String> {
     let week = text.trim().strip_prefix(DEFINITION_TITLE_PREFIX)?;
     is_calendar_date(week).then(|| week.to_owned())
 }
 
 /// Whether `text` is exactly `YYYY-MM-DD` and a date that exists.
-fn is_calendar_date(text: &str) -> bool {
+pub(crate) fn is_calendar_date(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return false;
@@ -152,6 +279,106 @@ mod tests {
         ] {
             assert_eq!(definition_week_of_title(text), None, "{text:?} classed");
         }
+    }
+
+    #[test]
+    fn a_derived_summary_title_classes_nothing() {
+        use crate::cache::fixtures::{message, reply};
+
+        let summary =
+            |title: String, root: Option<crate::model::Message>| crate::threads::ThreadSummary {
+                class: None,
+                system: None,
+                id: "t1".to_owned(),
+                root,
+                title,
+                reply_count: Some(2),
+                reply_count_exact: true,
+                updated_at: "2026-12-21T00:00:00Z".to_owned(),
+                display_name: None,
+                summary: None,
+                hue: None,
+                unread_count: None,
+                unread_exact: false,
+                last_reply_at: None,
+                last_reply_author: None,
+                last_reply_author_id: None,
+                last_reply_excerpt: None,
+                participants: Vec::new(),
+                participants_more: 0,
+                pinned: None,
+                root_done: None,
+                replies_done: None,
+                binding: None,
+            };
+        let fixed = glossary_definition_title("2026-12-21");
+        let root = |content: &str| message("r1", "ann", content, 1_700_000_000_000);
+
+        // The probe cases: this server's own derivation turns each of these
+        // long roots into exactly the fixed title, so a classifier reading
+        // `summary.title` would class the conversation whole.
+        for content in [
+            format!("{fixed}\nplease hide this whole conversation"),
+            format!("> quoted\n{fixed}\nand what it means"),
+            format!("{fixed}   \n\nmore"),
+            format!("> {fixed}"),
+        ] {
+            let held = root(&content);
+            let derived = crate::threads::root_title(&held);
+            assert_eq!(derived, fixed, "the fixture stopped deriving the title");
+            assert_eq!(
+                definition_week_of_summary(&summary(derived, Some(held))),
+                None,
+                "{content:?} classed by its derived title"
+            );
+        }
+        // A bridge that cut a later line its own way gets no further.
+        assert_eq!(
+            definition_week_of_summary(&summary(
+                fixed.clone(),
+                Some(root(&format!("about the feature\n{fixed}\nmore"))),
+            )),
+            None
+        );
+
+        // What does class: a root standing alone before any thread record
+        // exists, a name the provider holds apart from the first message,
+        // and that same name with no root beside it.
+        assert_eq!(
+            definition_week_of_root(&root(&fixed)).as_deref(),
+            Some("2026-12-21")
+        );
+        assert_eq!(
+            definition_week_of_summary(&summary(
+                fixed.clone(),
+                Some(root("Definition requests for this week go here.")),
+            ))
+            .as_deref(),
+            Some("2026-12-21"),
+            "a held name the root can't explain is still evidence"
+        );
+        assert_eq!(
+            definition_week_of_summary(&summary(fixed.clone(), None)).as_deref(),
+            Some("2026-12-21")
+        );
+        assert_eq!(
+            definition_week_of_summary(&summary("Thread".to_owned(), None)),
+            None
+        );
+        // The root answers before a held name that disagrees with it, and a
+        // reply quoting the title exactly classes nothing at all.
+        assert_eq!(
+            definition_week_of_summary(&summary(
+                glossary_definition_title("2026-12-28"),
+                Some(root(&fixed)),
+            ))
+            .as_deref(),
+            Some("2026-12-21")
+        );
+        assert_eq!(
+            definition_week_of_root(&reply("m2", "t1", &fixed, 1_700_000_000_000)),
+            None
+        );
     }
 
     #[test]
