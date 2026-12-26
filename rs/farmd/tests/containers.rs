@@ -1017,11 +1017,11 @@ fn image_absent_toggle(log: &Path) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn ungoverned_container_pause_refusal_releases_the_only_slot() {
+fn ungoverned_container_with_presence_runs_and_releases_the_only_slot() {
     if std::env::consts::ARCH != "x86_64" {
         return; // The fake image is amd64.
     }
-    let mut farm = Farm::new("pause-custody-refusal");
+    let mut farm = Farm::new("pause-custody-container");
     let image = format!("localhost/x@sha256:{}", "a".repeat(64));
     let (bin, log) = fake_docker(&farm.dir, "docker", true, &image);
     let profiles = json!({
@@ -1030,32 +1030,29 @@ fn ungoverned_container_pause_refusal_releases_the_only_slot() {
     let config = farm.config(profiles);
     let mut worker: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
     worker["slots"] = json!(1);
-    // A configured presence source requires owned cgroup custody.
+    // An ungoverned rootless container worker with presence_files enforces owner
+    // pause via container stop/requeue instead of refusing before spawn.
     worker["presence_files"] = json!([farm.dir.join("presence.json")]);
     std::fs::write(&config, worker.to_string()).unwrap();
     farm.workers.push(farm.spawn_worker(&config, None));
-    let refused = |id: &str| {
-        wait_until("container refused before spawn", || {
+    let succeeded = |id: &str| {
+        wait_until("container succeeded and released slot", || {
             let status = farm.call("status", json!({"job_id":id}));
-            status["job"]["attempts"]
-                .as_array()?
-                .iter()
-                .any(|attempt| {
-                    attempt["outcome"] == "refused"
-                        && attempt["reason"] == "owner pause requires a delegated attempt cgroup"
-                })
-                .then_some(())
+            (status["job"]["state"] == "succeeded").then_some(())
         });
     };
     let first = farm.submit("first", "boxed", 60);
-    refused(&first);
-    farm.call("cancel", json!({"job_id":first}));
+    succeeded(&first);
     let second = farm.submit("second", "boxed", 60);
-    refused(&second);
-    assert!(!calls(&log)
-        .iter()
-        .any(|argv| argv.first().is_some_and(|arg| arg == "run")
-            && argv.get(1).is_none_or(|arg| arg != "--help")));
+    succeeded(&second);
+    assert!(
+        calls(&log)
+            .iter()
+            .filter(|argv| argv.first().is_some_and(|arg| arg == "run")
+                && argv.get(1).is_none_or(|arg| arg != "--help"))
+            .count()
+            >= 2
+    );
 }
 
 #[test]
