@@ -1907,14 +1907,27 @@ pub(crate) async fn noise_for(
     channel: &ChannelId,
     classification: &crate::classification::Classification,
 ) -> crate::noise::NoiseFilter {
+    noise_with(
+        crate::noise::filter_for(state, channel).await,
+        classification,
+    )
+}
+
+/// [`noise_for`]'s overlay over a base filter the caller already holds.
+/// The catchup walk asks this after every page it teaches, and re-reading
+/// the rules, exemptions and identity choice per page would make an
+/// incremental walk dearer than the pages themselves; one base also keeps
+/// the walk's judgment and the final marking under the same rules.
+fn noise_with(
+    base: crate::noise::NoiseFilter,
+    classification: &crate::classification::Classification,
+) -> crate::noise::NoiseFilter {
     let classed: std::collections::HashSet<String> = classification
         .system_thread_ids()
         .into_iter()
         .chain(classification.surfaced_thread_ids())
         .collect();
-    crate::noise::filter_for(state, channel)
-        .await
-        .with_transcripts(classification.transcript_thread_ids())
+    base.with_transcripts(classification.transcript_thread_ids())
         .with_system(
             classification.system_thread_ids(),
             classification.system_root_message_ids(),
@@ -11886,8 +11899,19 @@ pub enum CatchupTruncationReason {
     /// The cache walk couldn't prove what stands below what it held — no
     /// creation time on the oldest row, or no provable answer from the file.
     /// Holding nothing at all isn't this, and neither is a walk that reached
-    /// its target or its page bound.
+    /// its target or a bound of its own.
     CacheWalkUnproven,
+    /// A real bound stopped the cache walk (`#3467` cold review):
+    /// [`MAX_RECAP_MESSAGES`] raw rows or [`MAX_RECAP_PAGES`] steps back,
+    /// with more standing below. The channel walk earns this only where
+    /// the bound arrived before the clean window reached its target —
+    /// a window that filled wasn't cut by whatever the walk didn't read —
+    /// while a thread Flat opened whole earns it whenever the bound is
+    /// what ended it, since replies below it may belong in the window
+    /// however full Main made it look. Before this reason existed, both
+    /// shapes answered `truncated: false` over a window nobody had
+    /// finished reading.
+    CacheWalkBound,
     /// A thread fill was asked for and the window still doesn't reach the
     /// thread's start: a `Step` answering what is held while one page goes
     /// behind it, an empty copy that proves nothing, or an `All` walk whose
@@ -12058,7 +12082,15 @@ pub enum CatchupFill {
 /// the placeholder drop, before the message cap, is the whole of it, so
 /// the summary, its citations, the answer packet, the warm-up and the
 /// metric's denominators all read a window that's already clean rather
-/// than each remembering a filter. The classification is the resolved
+/// than each remembering a filter. The gate stands before the walk's cap
+/// as well as the final one (`#3467` cold review): the walk cleans each
+/// page it reads — placeholders and system traffic alike, and for Flat
+/// the threads that page rooted — and keeps stepping back until the
+/// clean window reaches its target, the copy runs out, or a real bound
+/// stops it with [`CatchupTruncationReason::CacheWalkBound`] saying so.
+/// A read whose first page already fills the window still reads one
+/// page, because the walk only ever pays for the pages the clean count
+/// left it short. The classification is the resolved
 /// one the raw surfaces ask, taught what this walk holds — a thread
 /// detail from its held root, the hub's copies and any fill page's
 /// summaries, a channel window from the roots the hub alone holds — with
@@ -12111,41 +12143,154 @@ pub async fn catchup_fetch(
     // cache, a verified route) decide what stands. Flat is composed as the cache holds it: Main's walk, plus the
     // held replies of every thread rooted in it (the cache has no Flat scope of its own
     // on most shapes).
-    let (mut held, walk_unproven) = if whole_thread {
-        catchup_walk_scope(state, &channel.id, TimelineView::Thread, thread_id, target).await
-    } else if view == TimelineView::Main {
-        catchup_walk_scope(state, &channel.id, TimelineView::Main, None, target).await
-    } else {
-        let (mut held, mut walk_unproven) =
-            catchup_walk_scope(state, &channel.id, TimelineView::Main, None, target).await;
-        let roots: Vec<String> = held
-            .iter()
-            .filter_map(|message| message.thread.as_ref())
-            .filter(|thread| thread.is_root)
-            .map(|thread| thread.id.clone())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        for root in roots {
-            let (replies, cut) = catchup_walk_scope(
-                state,
-                &channel.id,
-                TimelineView::Thread,
-                Some(&root),
-                MAX_RECAP_MESSAGES,
-            )
-            .await;
-            walk_unproven |= cut;
-            held.extend(replies);
-        }
-        (held, walk_unproven)
-    };
+    //
+    // The walk decides whether to step back from the clean window, not
+    // the raw rows (`#3467` cold review). It used to take the newest
+    // `MAX_PAGE` rows and stop wherever those rows filled the target, so
+    // infrastructure and placeholders in that first page had already
+    // spent part of the window before classification ran: a limit of 99
+    // could answer the same 98 messages as a limit of 98, and the period
+    // form dropped ordinary messages the copy held while still saying it
+    // wasn't truncated. Now each page is taught to the one classification
+    // before the walk asks how much stands — for Flat, the threads that
+    // page rooted ride in the same batch, so a root a weekly thread
+    // crowded out of the first page brings its replies, however new they
+    // are, once a step back reaches it. The walk keeps going until the
+    // clean count reaches `target`, the copy is exhausted or stops
+    // proving itself, or a bound ends it. Reading the full 2,000 rows
+    // under every small read would also be correct, but a window its
+    // first page already fills shouldn't pay for twenty pages and every
+    // thread rooted in them.
+    //
+    // The classification is one resolved view for the whole walk, taught
+    // a page at a time. Its base is the store plus the copy's snapshot —
+    // title candidates, forum names, carried classes and joins — and the
+    // teaching is the raw surfaces' own: a thread detail may reach
+    // neither its root nor the owner's reply, so its held root, thread
+    // record and the hub's copies count, while a channel window asks the
+    // hub for the roots only it holds. Surfacing runs with every batch,
+    // so a thread the owner joined below this window still stands
+    // ordinary. The clean count is taken over everything held so far
+    // each time, rather than added up per page, because a later page can
+    // class or surface a thread an earlier one already counted.
+    let writes = Writes::for_caller(caller);
+    let mut classification = classification_base(state, &channel.id, writes).await?;
+    let noise_base = crate::noise::filter_for(state, &channel.id).await;
+    let flat = !whole_thread && view != TimelineView::Main;
+    let mut scope = CatchupWalk::start(
+        state,
+        &channel.id,
+        if whole_thread {
+            TimelineView::Thread
+        } else {
+            TimelineView::Main
+        },
+        thread_id,
+    )
+    .await;
+    let mut held: Vec<Message> = Vec::new();
+    let mut opened: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut truncation = CatchupTruncation::default();
-    if walk_unproven {
-        truncation.add(CatchupTruncationReason::CacheWalkUnproven);
+    // The scope's own unproven end, kept apart from the reasons a Flat
+    // thread brought: a thread fill answers to the thread it was asked
+    // for, and nothing else starts one.
+    let mut scope_unproven = false;
+    let mut batch = scope.held().to_vec();
+    loop {
+        let mut fresh = batch;
+        if flat {
+            let roots: Vec<String> = fresh
+                .iter()
+                .filter_map(|message| message.thread.as_ref())
+                .filter(|thread| thread.is_root && opened.insert(thread.id.clone()))
+                .map(|thread| thread.id.clone())
+                .collect();
+            for root in roots {
+                let (replies, end) =
+                    catchup_walk_whole(state, &channel.id, TimelineView::Thread, Some(&root)).await;
+                // Flat asks for this thread whole, so however it ended
+                // short of its start belongs in the answer: replies
+                // below a bound or an unproven step may be newer than
+                // work Main already put in the window.
+                record_walk_end(&mut truncation, end);
+                fresh.extend(replies);
+            }
+        }
+        held.extend(fresh.iter().cloned());
+        held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
+        held.dedup_by(|next, kept| next.id == kept.id);
+        // Teaching a batch alone would let a remembered hub copy win
+        // over a copy an earlier page read just now, which is the
+        // in-hand rule the raw surfaces keep. A thread detail consults
+        // the hub for the whole thread, so it is taught everything held
+        // so far; a channel page only asks the hub for roots its replies
+        // name, so the roots earlier pages already brought ride beside
+        // this batch and nothing else has to.
+        let evidence = if whole_thread {
+            held.clone()
+        } else {
+            let in_hand: std::collections::HashSet<&str> =
+                fresh.iter().map(|message| message.id.as_str()).collect();
+            let roots: std::collections::HashSet<String> = fresh
+                .iter()
+                .filter_map(|message| {
+                    message
+                        .thread
+                        .as_ref()
+                        .and_then(|thread| thread.root_message_id.as_ref())
+                })
+                .filter(|root| !in_hand.contains(root.as_str()))
+                .map(|root| root.as_str().to_owned())
+                .collect();
+            let mut evidence = fresh;
+            evidence.extend(
+                held.iter()
+                    .filter(|message| roots.contains(message.id.as_str()))
+                    .cloned(),
+            );
+            evidence
+        };
+        teach_catchup_page(
+            state,
+            &channel.id,
+            &mut classification,
+            thread_id,
+            &crate::threads::TimelinePage {
+                messages: evidence,
+                ..crate::threads::TimelinePage::default()
+            },
+            writes,
+        )
+        .await?;
+        if clean_catchup_count(&held, &classification, &noise_base) >= target {
+            break;
+        }
+        if let Some(end) = scope.end() {
+            scope_unproven = end == CatchupWalkEnd::Unproven;
+            record_walk_end(&mut truncation, end);
+            break;
+        }
+        if scope.bound_reached() {
+            // The bound, not the target, is what stopped this walk, and
+            // the period rule below can't say so: it only fires where
+            // the cleaned fetch filled its limit.
+            truncation.add(CatchupTruncationReason::CacheWalkBound);
+            break;
+        }
+        batch = scope.step(state, &channel.id).await;
+        if batch.is_empty() {
+            if let Some(end) = scope.end() {
+                scope_unproven = end == CatchupWalkEnd::Unproven;
+                record_walk_end(&mut truncation, end);
+            }
+            break;
+        }
     }
     // `#1761`: a whole-thread read whose held walk stopped short of the start
-    // (or holds nothing) fetches its missing older pages. `#3202`: a `Step`
+    // (or holds nothing) fetches its missing older pages. Only an unproven
+    // walk or an empty copy starts one: a bound is the walk's own limit
+    // on local work, and a fill that walked the provider past it would
+    // make the bound a suggestion. `#3202`: a `Step`
     // fetches none of them here — one page goes behind the held answer
     // ([`spawn_discuss_preview_page`]) — where explicit `All` walks the
     // ordinary timeline read in band to the start.
@@ -12157,10 +12302,7 @@ pub async fn catchup_fetch(
     // how a cold-cache forum thread could fill whole and still read as
     // conversation, since its root's own text isn't the title.
     let mut fill_pages: Vec<crate::threads::TimelinePage> = Vec::new();
-    if whole_thread
-        && request.fill == CatchupFill::Step
-        && (truncation.is_truncated() || held.is_empty())
-    {
+    if whole_thread && request.fill == CatchupFill::Step && (scope_unproven || held.is_empty()) {
         // An empty copy proves nothing about the thread, so its window is
         // cut short of what was asked for however the step ends.
         truncation.add(CatchupTruncationReason::ThreadFillIncomplete);
@@ -12173,7 +12315,7 @@ pub async fn catchup_fetch(
         }
     } else if whole_thread
         && request.fill == CatchupFill::All
-        && (truncation.is_truncated() || held.is_empty())
+        && (scope_unproven || held.is_empty())
     {
         let mut steps = MAX_RECAP_PAGES;
         while steps > 0 {
@@ -12232,58 +12374,47 @@ pub async fn catchup_fetch(
     // window oldest-first however the walk was paged, as in `recap`.
     held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     held.dedup_by(|next, kept| next.id == kept.id);
-    // `#3467`: one resolved classification for the whole walk, taught
-    // everything the walk and any fill actually hold. The base is the
-    // store plus the copy's snapshot — title candidates, forum names,
-    // carried classes and joins — and the teaching is the raw surfaces'
-    // own: a thread detail may reach neither its root nor the owner's
-    // reply, so its held root, thread record and the hub's copies count,
-    // while a channel window asks the hub for the roots only it holds.
-    // Fill summaries ride in the evidence page beside the messages,
-    // counted threads and partial ids included, because a cold cache's
-    // forum name stands nowhere else. Surfacing runs over all of it, so
-    // a thread the owner joined below this window still stands ordinary.
-    let writes = Writes::for_caller(caller);
-    let mut classification = classification_base(state, &channel.id, writes).await?;
-    let evidence = crate::threads::TimelinePage {
-        messages: held.clone(),
-        threads: fill_pages
-            .iter()
-            .flat_map(|page| page.threads.iter().chain(page.thread.iter()))
-            .cloned()
-            .collect(),
-        counted_threads: fill_pages
-            .iter()
-            .any(|page| page.counted_threads.is_some())
-            .then(|| {
-                fill_pages
-                    .iter()
-                    .flat_map(|page| page.counted_threads.iter().flatten())
-                    .cloned()
-                    .collect()
-            }),
-        partial: fill_pages
-            .iter()
-            .flat_map(|page| page.partial.iter())
-            .cloned()
-            .collect(),
-        ..crate::threads::TimelinePage::default()
-    };
-    match thread_id {
-        Some(thread_id) => {
-            teach_thread_page(
-                state,
-                &channel.id,
-                &mut classification,
-                &evidence,
-                thread_id,
-                writes,
-            )
-            .await?;
-        }
-        None => {
-            teach_page(state, &channel.id, &mut classification, &evidence, writes).await?;
-        }
+    // A fill page can prove what no cache page could (`#3467`), so the
+    // whole held window is taught again with its summaries beside the
+    // messages, counted threads and partial ids included: a cold
+    // cache's forum name stands nowhere else, and the hub copies a
+    // thread detail consults have to be judged against everything in
+    // hand rather than the fill alone. Where nothing filled, the batches
+    // above already taught the classification everything the walk holds.
+    if !fill_pages.is_empty() {
+        let evidence = crate::threads::TimelinePage {
+            messages: held.clone(),
+            threads: fill_pages
+                .iter()
+                .flat_map(|page| page.threads.iter().chain(page.thread.iter()))
+                .cloned()
+                .collect(),
+            counted_threads: fill_pages
+                .iter()
+                .any(|page| page.counted_threads.is_some())
+                .then(|| {
+                    fill_pages
+                        .iter()
+                        .flat_map(|page| page.counted_threads.iter().flatten())
+                        .cloned()
+                        .collect()
+                }),
+            partial: fill_pages
+                .iter()
+                .flat_map(|page| page.partial.iter())
+                .cloned()
+                .collect(),
+            ..crate::threads::TimelinePage::default()
+        };
+        teach_catchup_page(
+            state,
+            &channel.id,
+            &mut classification,
+            thread_id,
+            &evidence,
+            writes,
+        )
+        .await?;
     }
     // Held messages arrive unstamped and unmarked, as the cache holds them: stamp and mark
     // them as every served answer's are, before anything downstream prints their fields.
@@ -12292,9 +12423,7 @@ pub async fn catchup_fetch(
     // "Working…" inside infrastructure takes no noise kind at all.
     stamp(state, &mut held);
     classification.stamp_messages(&mut held);
-    noise_for(state, &channel.id, &classification)
-        .await
-        .mark(&mut held);
+    noise_with(noise_base, &classification).mark(&mut held);
     let noise_ms: Vec<i64> = held
         .iter()
         .filter(|m| m.placeholder())
@@ -12446,81 +12575,261 @@ async fn period_coverage(
     .unwrap_or_default()
 }
 
-/// One scope's held window for [`catchup_fetch`]: the cache's newest held page of the
-/// scope, then steps back from the file to `target` messages (or the recap bound).
-/// Cache reads only — when the file can't prove what stands below, the walk stops
-/// and says so; when it holds nothing of the scope, the window is empty.
-async fn catchup_walk_scope(
-    state: &AppState,
-    channel_id: &crate::model::ChannelId,
-    view: crate::threads::TimelineView,
-    thread_id: Option<&str>,
-    target: usize,
-) -> (Vec<Message>, bool) {
-    let ask = Ask::Timeline {
-        view,
-        thread: thread_id.map(str::to_owned),
-        limit: usize::from(MAX_PAGE),
-    };
-    // Catchup's walk, raw: an empty set keeps its rows, its proof and
-    // its truncation exactly as they were, because the system gate
-    // stands in `catchup_fetch` where coverage can count what it drops
-    // (`#3467`), and extraction reads a recorded thread through here.
-    let Some(stale) = state
-        .message_cache
-        .stale_timeline(channel_id, &ask, &Excluded::default())
-        .await
-    else {
-        return (Vec::new(), false);
-    };
-    // A first page the file proves reaches the scope's start is the whole scope:
-    // no step back is owed, and none being provable below it cuts nothing.
-    if stale.reaches_start {
-        return (stale.messages, false);
-    }
-    let mut held = stale.messages;
-    let mut truncated = false;
-    for _ in 0..MAX_RECAP_PAGES {
-        if held.len() >= target || held.len() >= MAX_RECAP_MESSAGES {
-            break;
+/// How one cache scope's walk ended. The stepper itself only ever ends
+/// a walk the copy finished or stopped proving; a bound is the caller's
+/// to name, since only it knows whether the clean window had already
+/// filled when the bound arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatchupWalkEnd {
+    /// Nothing stands below: the scope's start, a step with no more
+    /// behind it, or a scope the copy doesn't hold at all.
+    Exhausted,
+    /// The file couldn't prove what stands below.
+    Unproven,
+    /// [`MAX_RECAP_MESSAGES`] raw rows or [`MAX_RECAP_PAGES`] steps,
+    /// with more standing below.
+    Bound,
+}
+
+/// Put `end` in `truncation`, where it cut anything.
+fn record_walk_end(truncation: &mut CatchupTruncation, end: CatchupWalkEnd) {
+    match end {
+        CatchupWalkEnd::Exhausted => {}
+        CatchupWalkEnd::Unproven => {
+            truncation.add(CatchupTruncationReason::CacheWalkUnproven);
         }
-        let Some(oldest) = held
+        CatchupWalkEnd::Bound => truncation.add(CatchupTruncationReason::CacheWalkBound),
+    }
+}
+
+/// One scope's cache walk, a page at a time (`#3467` cold review): the
+/// newest held page, then steps back from the file for as long as the
+/// caller keeps asking. Cache reads only, and raw throughout — an empty
+/// exclusion set keeps the rows, their proof and their cursors exactly
+/// as the copy holds them, because the system gate stands in
+/// [`catchup_fetch`] where coverage can count what it drops, and
+/// extraction reads a recorded thread through here.
+///
+/// The caller owns the decision to continue. [`catchup_fetch`] cleans
+/// each page before it asks for another, which is the whole reason the
+/// walk is a stepper rather than a count of raw rows.
+struct CatchupWalk {
+    ask: Ask,
+    held: Vec<Message>,
+    steps: usize,
+    end: Option<CatchupWalkEnd>,
+}
+
+impl CatchupWalk {
+    /// The walk at the scope's newest held page.
+    async fn start(
+        state: &AppState,
+        channel_id: &ChannelId,
+        view: crate::threads::TimelineView,
+        thread_id: Option<&str>,
+    ) -> Self {
+        let ask = Ask::Timeline {
+            view,
+            thread: thread_id.map(str::to_owned),
+            limit: usize::from(MAX_PAGE),
+        };
+        let Some(stale) = state
+            .message_cache
+            .stale_timeline(channel_id, &ask, &Excluded::default())
+            .await
+        else {
+            return Self {
+                ask,
+                held: Vec::new(),
+                steps: 0,
+                end: Some(CatchupWalkEnd::Exhausted),
+            };
+        };
+        // A first page the file proves reaches the scope's start is the
+        // whole scope: no step back is owed, and none being provable
+        // below it cuts nothing. An empty scope is finished the same way.
+        let end =
+            (stale.reaches_start || stale.messages.is_empty()).then_some(CatchupWalkEnd::Exhausted);
+        Self {
+            ask,
+            held: stale.messages,
+            steps: 0,
+            end,
+        }
+    }
+
+    /// Everything the walk holds so far, oldest first once it has stepped.
+    fn held(&self) -> &[Message] {
+        &self.held
+    }
+
+    /// How the copy ended the walk, where it has.
+    fn end(&self) -> Option<CatchupWalkEnd> {
+        self.end
+    }
+
+    /// Whether a real bound stands in front of another step:
+    /// [`MAX_RECAP_MESSAGES`] raw rows of this scope, or
+    /// [`MAX_RECAP_PAGES`] steps back. Both are judged before a step, as
+    /// the old loop judged them, so a walk may overshoot the row bound
+    /// by the page that crossed it.
+    fn bound_reached(&self) -> bool {
+        self.held.len() >= MAX_RECAP_MESSAGES || self.steps >= MAX_RECAP_PAGES
+    }
+
+    /// One step back from the oldest row held, answering the rows it
+    /// brought. An empty answer always comes with an end: the copy ran
+    /// out, or it couldn't prove what stands below.
+    async fn step(&mut self, state: &AppState, channel_id: &ChannelId) -> Vec<Message> {
+        self.steps += 1;
+        let Some(oldest) = self
+            .held
             .iter()
             .min_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()))
         else {
-            break;
+            self.end = Some(CatchupWalkEnd::Exhausted);
+            return Vec::new();
         };
         let Some(at_ms) = oldest.created_ms() else {
-            truncated = true;
-            break;
+            self.end = Some(CatchupWalkEnd::Unproven);
+            return Vec::new();
         };
-        let (at_ms, oldest_id) = (at_ms, oldest.id.clone());
+        let oldest_id = oldest.id.clone();
         let Some(below) = state
             .message_cache
             .held_below(
                 channel_id,
-                &ask,
+                &self.ask,
                 (at_ms, oldest_id.as_str()),
                 MAX_RECAP_MESSAGES,
                 &Excluded::default(),
             )
             .await
         else {
-            truncated = true;
-            break;
+            self.end = Some(CatchupWalkEnd::Unproven);
+            return Vec::new();
         };
         if below.messages.is_empty() {
-            break;
+            // An empty step with more behind it held only rows nobody
+            // proved whole, so it proves nothing about what stands below.
+            self.end = Some(if below.has_more {
+                CatchupWalkEnd::Unproven
+            } else {
+                CatchupWalkEnd::Exhausted
+            });
+            return Vec::new();
         }
         let has_more = below.has_more;
-        held.extend(below.messages);
-        held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
-        held.dedup_by(|next, kept| next.id == kept.id);
+        let fresh = below.messages;
+        self.held.extend(fresh.iter().cloned());
+        self.held
+            .sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
+        self.held.dedup_by(|next, kept| next.id == kept.id);
         if !has_more {
-            break;
+            self.end = Some(CatchupWalkEnd::Exhausted);
         }
+        fresh
     }
-    (held, truncated)
+}
+
+/// One scope walked whole, for a thread Flat rooted: every step the copy
+/// will prove, until its start, an unproven step or a bound. A caller
+/// asking for a thread whole has no target the bound could have arrived
+/// after, so a bound here always cut something.
+async fn catchup_walk_whole(
+    state: &AppState,
+    channel_id: &ChannelId,
+    view: crate::threads::TimelineView,
+    thread_id: Option<&str>,
+) -> (Vec<Message>, CatchupWalkEnd) {
+    let mut walk = CatchupWalk::start(state, channel_id, view, thread_id).await;
+    while walk.end().is_none() && !walk.bound_reached() {
+        walk.step(state, channel_id).await;
+    }
+    let end = walk.end().unwrap_or(CatchupWalkEnd::Bound);
+    (walk.held, end)
+}
+
+/// One scope's held window to `target` raw rows, for the callers that
+/// read a thread unfiltered: extraction's recorded thread, and the
+/// preview page's own check that a fill landed. Cache reads only — when
+/// the file can't prove what stands below, the walk stops and says so;
+/// when it holds nothing of the scope, the window is empty. A bound
+/// isn't an unproven walk here, as it never was for these callers.
+async fn catchup_walk_scope(
+    state: &AppState,
+    channel_id: &ChannelId,
+    view: crate::threads::TimelineView,
+    thread_id: Option<&str>,
+    target: usize,
+) -> (Vec<Message>, bool) {
+    let mut walk = CatchupWalk::start(state, channel_id, view, thread_id).await;
+    while walk.end().is_none() && walk.held.len() < target && !walk.bound_reached() {
+        walk.step(state, channel_id).await;
+    }
+    let unproven = walk.end() == Some(CatchupWalkEnd::Unproven);
+    (walk.held, unproven)
+}
+
+/// Teach `classification` one catchup batch or fill, through the raw
+/// surfaces' own teaching for the scope in hand.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+async fn teach_catchup_page(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    thread_id: Option<&str>,
+    page: &crate::threads::TimelinePage,
+    writes: Writes,
+) -> Result<(), OpError> {
+    match thread_id {
+        Some(thread_id) => {
+            teach_thread_page(state, channel, classification, page, thread_id, writes).await
+        }
+        None => teach_page(state, channel, classification, page, writes).await,
+    }
+}
+
+/// How many of `held` would stand in the window under `classification`:
+/// neither unsurfaced system traffic nor a placeholder the owner's
+/// rules caught. Bridge warnings stand, as they do in the window itself.
+///
+/// Nothing is stamped to ask. Stamping a system message clears the
+/// reading facts on its thread, and a later page — an owner's reply in
+/// a fill, say — can surface that thread, at which point the cleared
+/// facts would be gone for good. The noise filter takes the
+/// classification's answers as parts instead, which is the same judgment
+/// the final stamp-and-mark makes: the stamp would put exactly this
+/// system answer and this transcript class on the copy, and the filter's
+/// own sets cover the rest.
+fn clean_catchup_count(
+    held: &[Message],
+    classification: &crate::classification::Classification,
+    noise_base: &crate::noise::NoiseFilter,
+) -> usize {
+    let noise = noise_with(noise_base.clone(), classification);
+    held.iter()
+        .filter(|message| {
+            let system = classification.is_system_message(message);
+            !system
+                && noise.kind_parts(&crate::noise::Parts {
+                    id: &message.id,
+                    author_id: &message.author_id,
+                    author_is_bot: message.author_is_bot,
+                    thread_id: message.thread.as_ref().map(|thread| thread.id.as_str()),
+                    transcript: message
+                        .thread
+                        .as_ref()
+                        .is_some_and(|thread| classification.is_transcript(&thread.id)),
+                    system,
+                    partial: false,
+                    content: &message.content,
+                }) != Some(crate::noise::NoiseKind::Placeholder)
+        })
+        .count()
 }
 
 /// The cache-resolved messages behind citations outside a catchup window,
@@ -14969,7 +15278,7 @@ pub async fn resolve_short_ref(
 /// tally rather than counting infrastructure exactly when something's
 /// wrong; a channel whose copy can't be scanned still just contributes
 /// nothing, as it always has.
-pub async fn labels(state: &AppState) -> Result<Labels, OpError> {
+pub async fn labels(state: &AppState, caller: crate::auth::Scope) -> Result<Labels, OpError> {
     let groups = state.store.label_groups().await?;
     let index = crate::labels::GroupIndex::new(
         groups
@@ -14985,12 +15294,14 @@ pub async fn labels(state: &AppState) -> Result<Labels, OpError> {
         .collect();
     let channels = channels(state).await;
     // One resolved classification per channel, before any scan spends
-    // its budget. Memory, as the other copy reads write: a tally
-    // records nothing, though a surfacing it derives is still noted in
-    // this process.
+    // its budget. In memory for this caller, as `document_view` writes:
+    // a tally records nothing, though a surfacing it derives is still
+    // noted in this process — unless the caller is the test credential,
+    // whose reads leave nothing behind at all (`#3467` cold review).
     let mut excluded_by_channel = Vec::with_capacity(channels.len());
     for channel in &channels {
-        let classification = resolved_classification(state, &channel.id, Writes::Memory).await?;
+        let classification =
+            resolved_classification(state, &channel.id, Writes::in_memory_for(caller)).await?;
         excluded_by_channel.push(excluded_system(&classification, false));
     }
     let sink = Arc::clone(&state.message_cache);
@@ -15057,20 +15368,78 @@ pub async fn labels(state: &AppState) -> Result<Labels, OpError> {
     })
 }
 
-/// The document fold as a reader may see it (`#3467`): entries with their
-/// system mentions left out, and the keys classification can move.
+/// The document fold as a reader may see it (`#3467`): one snapshot's
+/// entries with their system mentions left out, and the cursor that
+/// snapshot describes.
 pub(crate) struct DocumentView {
     /// Entries that stand, in the fold's order by their last surviving
     /// mention, newest last. A document nothing mentions stands as it
     /// did; one only infrastructure linked doesn't.
     pub entries: Vec<crate::documents::Entry>,
-    /// Keys holding a mention in a thread with a system row, on either
-    /// side of surfacing. A revision sync reconciles these every time:
-    /// classification moves without the fold changing — a title arrives,
-    /// the owner joins the thread — so a cursor that trusted only fold
-    /// revisions would keep a hidden document forever or never bring a
-    /// surfaced one back.
-    pub classed: std::collections::HashSet<String>,
+    /// The fold revision the snapshot was captured at, taken under the
+    /// same lock as its entries. A sync describes this revision and no
+    /// later one, however long classifying it took.
+    pub revision: u64,
+    /// What classification did to this snapshot, as a digest a sync
+    /// cursor can carry beside the revision (see
+    /// [`document_classification_digest`]).
+    pub classification_digest: String,
+    /// Keys the view dropped: documents only infrastructure linked.
+    pub hidden: Vec<String>,
+}
+
+/// What classification did to each classed entry, by key: whether it
+/// still stands, and the `(channel, message)` mentions the view stripped.
+type DocumentClassification = std::collections::BTreeMap<String, (bool, Vec<(String, String)>)>;
+
+/// A digest of what classification did to one document snapshot
+/// (`#3467` cold review): for every entry holding a mention in a thread
+/// with a system row, on either side of surfacing, its key, whether it
+/// still stands, and the mentions the view stripped.
+///
+/// A fold revision alone can't carry this. Reconciling only the keys
+/// classed now handles a title arriving and the owner joining, but a
+/// thread renamed away from the weekly title leaves the classed set
+/// altogether, so its document came back in the list while a sync from
+/// the hidden revision never mentioned it. The digest moves in that
+/// case and in every other one where the filter's outcome did: a title
+/// arrives, the owner joins and the stripped mentions empty, a shared
+/// document loses its last ordinary mention and stops standing even
+/// though the stripped set didn't change. Ordinary fold work leaves it
+/// where it was, because no unclassed entry is in it and a classed
+/// entry's ordinary mentions aren't either — a new ordinary document,
+/// or another ordinary mention of a shared one, still syncs as one
+/// changed key rather than a whole resync.
+///
+/// Entries are digested in key order with every field length-prefixed,
+/// so no two different outcomes can spell the same input by moving a
+/// boundary.
+fn document_classification_digest(classed: &DocumentClassification) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(b"vibe-talk document classification v1\n");
+    let field = |context: &mut ring::digest::Context, bytes: &[u8]| {
+        context.update(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+        context.update(bytes);
+    };
+    for (key, (visible, stripped)) in classed {
+        field(&mut context, key.as_bytes());
+        context.update(&[u8::from(*visible)]);
+        context.update(
+            &u64::try_from(stripped.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        for (channel, message) in stripped {
+            field(&mut context, channel.as_bytes());
+            field(&mut context, message.as_bytes());
+        }
+    }
+    context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The document fold without system mentions (`#3467`), for the list, the
@@ -15100,6 +15469,10 @@ pub(crate) struct DocumentView {
 /// records a row — a document list is a copy read — and a store that
 /// can't answer refuses the view rather than listing infrastructure.
 ///
+/// The fold is captured as one snapshot before any of those awaited
+/// reads, so the revision and change log the view carries describe the
+/// entries it classified rather than whatever folded in meanwhile.
+///
 /// # Errors
 ///
 /// The store's own error, when a configured store can't answer.
@@ -15107,7 +15480,21 @@ pub(crate) async fn document_view(
     state: &AppState,
     caller: crate::auth::Scope,
 ) -> Result<DocumentView, OpError> {
-    let entries = state.documents.index.list();
+    Ok(document_view_since(state, caller, None).await?.0)
+}
+
+/// [`document_view`] with what its snapshot says changed since a
+/// revision, where a sync asked. The changes come from the snapshot
+/// itself, before classification starts.
+async fn document_view_since(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    since: Option<u64>,
+) -> Result<(DocumentView, Option<crate::documents::SnapshotChanges>), OpError> {
+    let snapshot = state.documents.index.snapshot();
+    let changes = since.map(|since| snapshot.changes_since(since));
+    let revision = snapshot.revision;
+    let entries = snapshot.entries;
     let mut by_channel: std::collections::BTreeMap<String, Vec<MessageId>> =
         std::collections::BTreeMap::new();
     for entry in &entries {
@@ -15128,10 +15515,17 @@ pub(crate) async fn document_view(
         let placed = placed_threads(state, &channel_id, &ids).await;
         views.insert(channel, (classification, placed));
     }
-    let mut classed = std::collections::HashSet::new();
+    // What classification did, per classed entry. This is the digest's
+    // whole input, so a surfaced thread's entry stands here with nothing
+    // stripped: leaving it out would make the owner joining read exactly
+    // like the thread never having been classed.
+    let mut classed = DocumentClassification::new();
+    let mut hidden = Vec::new();
     let mut visible = Vec::with_capacity(entries.len());
     for mut entry in entries {
         let mentioned = !entry.mentions.is_empty();
+        let mut is_classed = false;
+        let mut stripped = Vec::new();
         entry.mentions.retain(|mention| {
             let Some((classification, placed)) = views.get(&mention.channel_id) else {
                 return true;
@@ -15149,13 +15543,24 @@ pub(crate) async fn document_view(
                 classification.is_system_row(*thread, &mention.message_id)
                     || classification.is_surfaced_row(*thread, &mention.message_id)
             }) {
-                classed.insert(entry.key.clone());
+                is_classed = true;
             }
-            !threads
+            let system = threads
                 .iter()
-                .any(|thread| classification.is_system_row(*thread, &mention.message_id))
+                .any(|thread| classification.is_system_row(*thread, &mention.message_id));
+            if system {
+                stripped.push((mention.channel_id.clone(), mention.message_id.clone()));
+            }
+            !system
         });
-        if mentioned && entry.mentions.is_empty() {
+        let stands = !mentioned || !entry.mentions.is_empty();
+        if is_classed {
+            stripped.sort();
+            stripped.dedup();
+            classed.insert(entry.key.clone(), (stands, stripped));
+        }
+        if !stands {
+            hidden.push(entry.key.clone());
             continue;
         }
         // The label is the first surviving mention's: a label only an
@@ -15174,9 +15579,101 @@ pub(crate) async fn document_view(
             .cmp(&b.last_mentioned_ms().unwrap_or(i64::MIN))
             .then_with(|| a.key.cmp(&b.key))
     });
-    Ok(DocumentView {
-        entries: visible,
-        classed,
+    Ok((
+        DocumentView {
+            entries: visible,
+            revision,
+            classification_digest: document_classification_digest(&classed),
+            hidden,
+        },
+        changes,
+    ))
+}
+
+/// One document sync, describing the snapshot it captured.
+pub(crate) struct DocumentSync {
+    /// The snapshot's fold revision, for the client's next cursor.
+    pub revision: u64,
+    /// The snapshot's classification digest, beside the revision.
+    pub classification_digest: String,
+    /// Entries to put in the local copy, in the view's order.
+    pub changed: Vec<crate::documents::Entry>,
+    /// Keys to take out of it.
+    pub deleted: Vec<String>,
+    /// Whether the change log no longer reaches the client's revision.
+    pub truncated: bool,
+    /// Documents a reader may see in this snapshot.
+    pub total: usize,
+}
+
+/// Sync a local document copy from `since` and the classification digest
+/// it was captured under (`#3467` cold review).
+///
+/// A matching digest means the filter did the same thing to every entry
+/// it touched at both ends, which is what makes the fold's own change
+/// log enough: a key the log doesn't name has the same entry and the
+/// same stripped mentions it had, so only the log's keys move. Anything
+/// else — a digest that doesn't match, or a client carrying none, as
+/// every cursor from before this field does — resyncs whole, because
+/// the server can't know which of yesterday's classed keys the client
+/// is missing or keeping. The whole answer is self-contained rather
+/// than a request to list again: every visible entry rides as a change,
+/// and the deletions are the keys this snapshot hides beside the ones
+/// the log says left the fold, which between them cover everything a
+/// copy at `since` could still be holding. A log that no longer reaches
+/// `since` says `truncated` as it always did.
+///
+/// Fetched state rides in the rows the route builds after this returns,
+/// and a fetch that lands in that gap can show in a row under a revision
+/// from before it. That direction is safe: the touch bumps the fold, so
+/// the next sync sends the key again rather than the cursor passing it.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+pub(crate) async fn document_sync(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    since: u64,
+    digest: Option<&str>,
+) -> Result<DocumentSync, OpError> {
+    let (view, changes) = document_view_since(state, caller, Some(since)).await?;
+    let changes = changes.expect("a sync asked its snapshot what changed");
+    let total = view.entries.len();
+    let (changed, mut deleted) = if digest == Some(view.classification_digest.as_str()) {
+        let changed_keys: std::collections::HashSet<&str> =
+            changes.changed_keys.iter().map(String::as_str).collect();
+        // A changed key the view hides is a deletion whatever the log
+        // said. The digest should already have moved for it, since it
+        // stopped standing, and naming it here keeps a local copy from
+        // depending on that argument.
+        let mut deleted = changes.deleted;
+        deleted.extend(
+            view.hidden
+                .iter()
+                .filter(|key| changed_keys.contains(key.as_str()))
+                .cloned(),
+        );
+        let changed = view
+            .entries
+            .into_iter()
+            .filter(|entry| changed_keys.contains(entry.key.as_str()))
+            .collect();
+        (changed, deleted)
+    } else {
+        let mut deleted = changes.deleted;
+        deleted.extend(view.hidden);
+        (view.entries, deleted)
+    };
+    deleted.sort();
+    deleted.dedup();
+    Ok(DocumentSync {
+        revision: view.revision,
+        classification_digest: view.classification_digest,
+        changed,
+        deleted,
+        truncated: changes.truncated,
+        total,
     })
 }
 

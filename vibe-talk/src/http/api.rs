@@ -9272,15 +9272,12 @@ pub const LABELS_NOTICE: &str = "Labels are vibe-talk's own, derived from messag
                                  Counts cover the loaded history only.";
 
 /// `GET /api/v1/labels` — every label in the loaded history, counted, with the groups.
-pub async fn labels(
-    State(state): State<AppState>,
-    _scope: ReadScope,
-) -> Result<Response, ApiError> {
+pub async fn labels(State(state): State<AppState>, scope: ReadScope) -> Result<Response, ApiError> {
     let ops::Labels {
         labels,
         plain,
         groups,
-    } = ops::labels(&state).await?;
+    } = ops::labels(&state, scope.0).await?;
     Ok(no_store(Json(crate::contract::LabelsResponse {
         labels,
         plain,
@@ -11853,8 +11850,14 @@ pub struct DocumentsQuery {
     pub before_ms: Option<i64>,
     /// Only documents mentioned in this channel.
     pub channel: Option<String>,
-    /// Sync cursor: return only what changed since this fold revision.
+    /// Sync cursor: return what changed since this fold revision.
     pub since_revision: Option<u64>,
+    /// The other half of that cursor (`#3467` cold review): the
+    /// `classification_digest` the answer at `since_revision` carried.
+    /// A digest that doesn't match this snapshot's — or none at all —
+    /// resyncs whole, because classification moves without the fold
+    /// moving and a revision can't say which keys it moved.
+    pub classification_digest: Option<String>,
 }
 
 /// `GET /api/v1/documents` — the fold, in mention order (newest last).
@@ -11867,50 +11870,36 @@ pub struct DocumentsQuery {
 /// System mentions never list (`#3467`), and no flag asks for them: a
 /// document only a definition answer linked isn't reading the owner
 /// did, while one ordinary conversation linked stands with the
-/// infrastructure stripped. A sync reconciles every classed key beside
-/// the fold's changes, because classification moves — a title arrives,
-/// the owner joins the thread — without the fold's revision moving.
+/// infrastructure stripped. Both answers describe one snapshot of the
+/// fold, captured before classification's awaited reads, and carry its
+/// `classification_digest` beside the revision. A sync whose digest
+/// matches sends the fold's own changes; one whose digest doesn't —
+/// a title arrived, the owner joined, a thread was renamed away, or the
+/// cursor predates the field — resyncs whole, since sending only today's
+/// classed keys would always miss yesterday's.
 pub async fn list_documents(
     State(state): State<AppState>,
     scope: ReadScope,
     Query(query): Query<DocumentsQuery>,
 ) -> Result<Response, ApiError> {
-    let revision = state.documents.index.revision();
-    let view = ops::document_view(&state, scope.0).await?;
     let body = if let Some(since) = query.since_revision {
-        let (changed, mut deleted, truncated, current) = state.documents.index.changes_since(since);
-        let changed_keys: std::collections::HashSet<&str> =
-            changed.iter().map(|entry| entry.key.as_str()).collect();
-        let visible: std::collections::HashSet<&str> = view
-            .entries
-            .iter()
-            .map(|entry| entry.key.as_str())
-            .collect();
-        // Classed keys the view dropped are deletions whatever the fold
-        // said, and classed keys it kept ride along as changes, so a
-        // surfaced thread's document comes back and a stripped row
-        // doesn't keep its old mentions locally.
-        for key in &view.classed {
-            if !visible.contains(key.as_str()) && !deleted.contains(key) {
-                deleted.push(key.clone());
-            }
-        }
-        deleted.sort();
-        let changed: Vec<_> = view
-            .entries
-            .iter()
-            .filter(|entry| {
-                changed_keys.contains(entry.key.as_str()) || view.classed.contains(&entry.key)
-            })
-            .collect();
+        let sync = ops::document_sync(
+            &state,
+            scope.0,
+            since,
+            query.classification_digest.as_deref(),
+        )
+        .await?;
         serde_json::json!({
-            "revision": current,
-            "changed": changed.iter().map(|e| document_row(&state, e)).collect::<Vec<_>>(),
-            "deleted": deleted,
-            "truncated": truncated,
-            "total": view.entries.len(),
+            "revision": sync.revision,
+            "classification_digest": sync.classification_digest,
+            "changed": sync.changed.iter().map(|e| document_row(&state, e)).collect::<Vec<_>>(),
+            "deleted": sync.deleted,
+            "truncated": sync.truncated,
+            "total": sync.total,
         })
     } else {
+        let view = ops::document_view(&state, scope.0).await?;
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
         let channel = query.channel.as_deref();
         // When this scope last linked an entry (`#3417`): the channel's own
@@ -11946,7 +11935,8 @@ pub async fn list_documents(
         serde_json::json!({
             "documents": documents,
             "total": total,
-            "revision": revision,
+            "revision": view.revision,
+            "classification_digest": view.classification_digest,
         })
     };
     Ok(Json(body).into_response())

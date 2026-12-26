@@ -638,6 +638,102 @@ pub struct IndexHold<'a> {
     _fold: std::sync::RwLockReadGuard<'a, Fold>,
 }
 
+/// The fold at one instant (`#3467` cold review): its entries, the
+/// revision they stand at, and the change log that revision closes,
+/// all taken under one read lock.
+///
+/// A sync has to describe the snapshot it captured and no later one.
+/// Classification takes several awaited store and cache reads, and
+/// asking the fold what changed only after those reads let a document
+/// folded in during them land in the changed keys and the returned
+/// revision without standing in the view — the client moved its cursor
+/// past a document it had never been sent. An edit in the same window
+/// went out as the stale entry under the new revision. Capturing the
+/// three together closes both: a later fold change belongs to a later
+/// revision, and the next sync carries it.
+pub struct Snapshot {
+    /// Every document, in mention order, as [`Index::list`] gives them.
+    pub entries: Vec<Entry>,
+    /// The fold revision `entries` stand at.
+    pub revision: u64,
+    changes: VecDeque<Change>,
+}
+
+/// What one [`Snapshot`] says changed since a revision.
+pub struct SnapshotChanges {
+    /// Keys whose entries changed and still stand in the snapshot, in
+    /// the order the log first named them.
+    pub changed_keys: Vec<String>,
+    /// Keys that left the fold.
+    pub deleted: Vec<String>,
+    /// Whether the change log no longer reaches back that far, so the
+    /// caller must resync whole.
+    pub truncated: bool,
+}
+
+impl Snapshot {
+    /// What changed since `revision`, judged against this snapshot
+    /// alone however far the live fold has moved since.
+    #[must_use]
+    pub fn changes_since(&self, revision: u64) -> SnapshotChanges {
+        let present: std::collections::HashSet<&str> = self
+            .entries
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect();
+        fold_changes(&self.changes, self.revision, revision, |key| {
+            present.contains(key)
+        })
+    }
+}
+
+/// The change log's answer for `revision`, shared by the live fold and
+/// a snapshot of it so the two can't describe the same revision
+/// differently.
+fn fold_changes(
+    changes: &VecDeque<Change>,
+    current: u64,
+    revision: u64,
+    present: impl Fn(&str) -> bool,
+) -> SnapshotChanges {
+    // A caller ahead of this fold (a restart lost it) must resync whole.
+    let truncated =
+        revision > current || changes.front().is_some_and(|c| c.revision > revision + 1);
+    let mut latest: HashMap<String, bool> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for change in changes.iter().filter(|c| c.revision > revision) {
+        if !latest.contains_key(&change.key) {
+            order.push(change.key.clone());
+        }
+        latest.insert(change.key.clone(), change.deleted);
+    }
+    let mut changed_keys = Vec::new();
+    let mut deleted = Vec::new();
+    for key in order {
+        if latest[&key] {
+            deleted.push(key);
+        } else if present(&key) {
+            changed_keys.push(key);
+        }
+    }
+    SnapshotChanges {
+        changed_keys,
+        deleted,
+        truncated,
+    }
+}
+
+/// Entries in mention order: by last mention, oldest first, so the
+/// newest mention is at the bottom of the list, as in a message feed.
+fn mention_order(entries: &mut [Entry]) {
+    entries.sort_by(|a, b| {
+        a.last_mentioned_ms()
+            .unwrap_or(i64::MIN)
+            .cmp(&b.last_mentioned_ms().unwrap_or(i64::MIN))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+}
+
 /// The incremental document index. Share it; every method takes a short lock.
 pub struct Index {
     paste_prefixes: Vec<String>,
@@ -718,35 +814,36 @@ impl Index {
         self.fold.read().unwrap_or_else(|p| p.into_inner()).revision
     }
 
+    /// The fold at one instant: entries, revision and change log under
+    /// one read lock (see [`Snapshot`]). A reader that classifies what
+    /// it captured across awaited reads asks for this, so its answer
+    /// can't describe a fold that moved while it was deciding.
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        let fold = self.fold.read().unwrap_or_else(|p| p.into_inner());
+        let mut entries: Vec<Entry> = fold.docs.values().cloned().collect();
+        mention_order(&mut entries);
+        Snapshot {
+            entries,
+            revision: fold.revision,
+            changes: fold.changes.clone(),
+        }
+    }
+
     /// What changed since `revision`: changed entries, deleted keys, whether
     /// the change log no longer reaches back that far, and the current revision.
     #[must_use]
     pub fn changes_since(&self, revision: u64) -> (Vec<Entry>, Vec<String>, bool, u64) {
         let fold = self.fold.read().unwrap_or_else(|p| p.into_inner());
-        // A caller ahead of this fold (a restart lost it) must resync whole.
-        let truncated = revision > fold.revision
-            || fold
-                .changes
-                .front()
-                .is_some_and(|c| c.revision > revision + 1);
-        let mut latest: HashMap<String, bool> = HashMap::new();
-        let mut order: Vec<String> = Vec::new();
-        for change in fold.changes.iter().filter(|c| c.revision > revision) {
-            if !latest.contains_key(&change.key) {
-                order.push(change.key.clone());
-            }
-            latest.insert(change.key.clone(), change.deleted);
-        }
-        let mut changed = Vec::new();
-        let mut deleted = Vec::new();
-        for key in order {
-            if latest[&key] {
-                deleted.push(key);
-            } else if let Some(entry) = fold.docs.get(&key) {
-                changed.push(entry.clone());
-            }
-        }
-        (changed, deleted, truncated, fold.revision)
+        let changes = fold_changes(&fold.changes, fold.revision, revision, |key| {
+            fold.docs.contains_key(key)
+        });
+        let changed = changes
+            .changed_keys
+            .iter()
+            .filter_map(|key| fold.docs.get(key).cloned())
+            .collect();
+        (changed, changes.deleted, changes.truncated, fold.revision)
     }
 
     fn bump(fold: &mut Fold, affected: &[String]) {
@@ -910,12 +1007,7 @@ impl Index {
     pub fn list(&self) -> Vec<Entry> {
         let fold = self.fold.read().unwrap_or_else(|p| p.into_inner());
         let mut entries: Vec<Entry> = fold.docs.values().cloned().collect();
-        entries.sort_by(|a, b| {
-            a.last_mentioned_ms()
-                .unwrap_or(i64::MIN)
-                .cmp(&b.last_mentioned_ms().unwrap_or(i64::MIN))
-                .then_with(|| a.key.cmp(&b.key))
-        });
+        mention_order(&mut entries);
         entries
     }
 
@@ -4200,6 +4292,64 @@ mod tests {
         let (_, _, truncated, _) = reloaded.changes_since(999);
         assert!(truncated);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_snapshot_describes_the_fold_it_captured_and_no_later_one() {
+        // `#3467` cold review. Classification across awaited reads is
+        // where the live fold moves, so the changes a sync sends have to
+        // come from the capture: a document folded in afterwards must
+        // not stand in the changed keys or the revision, and an edit
+        // afterwards must not send the stale entry as current.
+        let index = Index::new(prefixes());
+        index.apply_message(
+            "c",
+            "m1",
+            Some(1),
+            "a",
+            None,
+            "https://github.com/o/r/blob/main/a.md",
+        );
+        let snapshot = index.snapshot();
+        let revision = snapshot.revision;
+        index.apply_message(
+            "c",
+            "m2",
+            Some(2),
+            "a",
+            None,
+            "https://github.com/o/r/blob/main/b.md",
+        );
+        // The same message, edited to name a third document instead.
+        index.apply_message(
+            "c",
+            "m1",
+            Some(1),
+            "a",
+            None,
+            "https://github.com/o/r/blob/main/c.md",
+        );
+        assert!(index.revision() > revision, "the live fold didn't move");
+
+        assert_eq!(snapshot.revision, revision);
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].key, "github:o/r@main:a.md");
+        let changes = snapshot.changes_since(0);
+        assert_eq!(changes.changed_keys, ["github:o/r@main:a.md"]);
+        assert!(changes.deleted.is_empty() && !changes.truncated);
+        let changes = snapshot.changes_since(revision);
+        assert!(
+            changes.changed_keys.is_empty() && changes.deleted.is_empty(),
+            "the snapshot claimed work folded in after it"
+        );
+        // And the later work isn't lost: the live fold carries it at the
+        // revision the next sync starts from.
+        let (changed, deleted, _, current) = index.changes_since(revision);
+        let mut keys: Vec<&str> = changed.iter().map(|entry| entry.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["github:o/r@main:b.md", "github:o/r@main:c.md"]);
+        assert_eq!(deleted, ["github:o/r@main:a.md"]);
+        assert_eq!(current, index.revision());
     }
 
     fn persisted_fetched(key: &str, content: &str, version: &str) -> Fetched {

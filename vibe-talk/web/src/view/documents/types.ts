@@ -61,4 +61,6 @@ export interface DocumentsListAnswer {
   documents: DocumentRow[];
   total: number;
   revision: number;
+  /** The other half of a sync cursor: what classification did to this snapshot. */
+  classification_digest: string;
 }
