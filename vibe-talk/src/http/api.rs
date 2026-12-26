@@ -2852,8 +2852,9 @@ pub struct LimitQuery {
 
 /// Query parameters for the messages read. Its own struct rather than
 /// [`LimitQuery`] (`#3453`), which message-by-id, the digest and message
-/// summaries share: a flag there would silently accept `include_system` on three
-/// routes that mustn't honour it.
+/// summaries share, so no route that mustn't honour the flag has a field to
+/// read it from. Unknown query parameters still pass everywhere, as they
+/// always have here; the split doesn't change that.
 #[derive(Debug, Default, Deserialize)]
 pub struct MessagesQuery {
     /// How many recent messages to consider.
@@ -3463,9 +3464,9 @@ pub struct TranscriptsQuery {
 }
 
 /// Query parameters for one transcripts day, its own struct rather than the
-/// index's (`#3453`, as [`MessagesQuery`] has it): a shared flag would
-/// silently accept `include_system` on an index that has no shown state to honour,
-/// since a system row vetoes the transcript class there.
+/// index's (`#3453`, as [`MessagesQuery`] has it), so the index, which has
+/// no shown state to honour since a system row vetoes the transcript class
+/// there, has no field to read the flag from.
 #[derive(Debug, Default, Deserialize)]
 pub struct TranscriptDayQuery {
     /// Maximum entries requested.
@@ -3500,7 +3501,11 @@ pub async fn transcripts(
         .into_iter()
         .map(|channel| (channel.id.as_str().to_owned(), channel))
         .collect();
-    let rows = state.store.transcript_threads().await.unwrap_or_default();
+    let rows = match state.store.transcript_threads().await {
+        Ok(rows) => rows,
+        Err(crate::store::StoreError::Unavailable(_)) => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
     // There's no all-channels system query, so the channels the rows name
     // are asked one at a time. Deriving them from the rows keeps a disabled
     // store answering an empty index, while a backend failure after the
@@ -3510,8 +3515,17 @@ pub async fn transcripts(
     let mut asked: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in &rows {
         if by_id.contains_key(row.channel.as_str()) && asked.insert(row.channel.0.clone()) {
-            for system in state.store.system_threads(&row.channel).await? {
-                classed_system.insert((row.channel.0.clone(), system.thread_id));
+            // The resolved view, not store rows alone (`#3470` cold
+            // review): a title-only system thread with a transcript row
+            // listed here and then refused on open, which is exactly the
+            // case the doc comment claims can't happen.
+            let classification = ops::resolved_classification(&state, &row.channel, false).await?;
+            for thread in classification
+                .system_thread_ids()
+                .into_iter()
+                .chain(classification.surfaced_thread_ids())
+            {
+                classed_system.insert((row.channel.0.clone(), thread));
             }
         }
     }
@@ -8195,7 +8209,7 @@ pub struct UpstreamReadResponse {
 pub const UPSTREAM_READ_NOTICE: &str = "The source chat provider's read cursor was moved through this message. Read cursors only move forward; thread-level behavior is defined by the provider.";
 
 /// What a reply's mark that was not asked of the provider means. `#300 reply-marks-read`.
-pub const UPSTREAM_READ_NOT_ASKED_NOTICE: &str = "The source chat provider was not asked to move its read cursor: here it covers more than this channel, or the provider cannot say whether it does, and a mark that follows a reply never clears messages vibe-talk never received.";
+pub const UPSTREAM_READ_NOT_ASKED_NOTICE: &str = "The source chat provider was not asked to move its read cursor: here it covers more than this channel, the provider cannot say whether it does, or the message stands in vibe-talk's own system thread, and a mark that follows a reply never clears messages vibe-talk never received.";
 
 /// `POST /api/v1/channels/{channel_id}/upstream-read`
 pub async fn mark_read_upstream(
@@ -8220,7 +8234,13 @@ pub async fn mark_read_upstream(
     let outcome = if request.after_reply {
         // Refused exactly as the provider refuses the owner's own mark, so the route has one answer
         // for a provider that cannot move its marker, whoever asks.
-        let marked = crate::reply_read::mark_upstream(&state, &channel.id, &through).await?;
+        let marked = crate::reply_read::mark_upstream(
+            &state,
+            &channel.id,
+            &through,
+            request.thread_id.as_deref(),
+        )
+        .await?;
         if marked == crate::reply_read::UpstreamMark::Unsupported {
             return Err(OpError::Chat(crate::chat::ChatError::Refused(
                 "the configured chat provider does not support upstream read marks".to_owned(),
@@ -8243,7 +8263,8 @@ pub async fn mark_read_upstream(
     let upstream_read_notice = match &outcome {
         Some(
             crate::reply_read::UpstreamMark::ThreadChannel
-            | crate::reply_read::UpstreamMark::ScopeUnknown,
+            | crate::reply_read::UpstreamMark::ScopeUnknown
+            | crate::reply_read::UpstreamMark::SystemThread,
         ) => UPSTREAM_READ_NOT_ASKED_NOTICE,
         _ => UPSTREAM_READ_NOTICE,
     };
@@ -8637,6 +8658,7 @@ pub async fn mark_read(
         &state,
         &channel_id,
         &crate::model::MessageId(request.message_id),
+        request.thread_id.as_deref(),
         request.epoch,
     )
     .await?;

@@ -681,6 +681,87 @@ pub enum StaleReason {
     NotScheduled,
 }
 
+/// What an All page left out of the threads rooted on it, by thread where the
+/// provider can name one (`#3470`).
+///
+/// The page's `notice` says this in one formatted sentence, and a sentence
+/// can't be recounted once this server hides some of the threads behind it.
+/// So the provider also hands over what it counted: the threads whose replies
+/// the reply cap cut, the threads it didn't read just now, and how many of
+/// each had a root this server can't hold an id for. Those last ones stay
+/// counted in any recount, since dropping a thread nobody can name would
+/// understate the shortfall; a named thread is whatever the recount's view
+/// says it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct FlatShortfall {
+    /// The most replies of one thread the read brought, which the notice
+    /// names. Slack reads the newest 50 upstream, while the server's own
+    /// copy answers with fewer, so the cap travels with the counts rather
+    /// than living in whichever module rebuilds the sentence.
+    pub cap: usize,
+    /// Thread ids the reply cap cut: the read brought the newest
+    /// [`Self::cap`] replies of each, not all of them.
+    pub long: Vec<String>,
+    /// Thread ids not read just now — past the read's costly-thread bound,
+    /// out of its time budget, or failed — so none of their replies came
+    /// from this read.
+    pub unread: Vec<String>,
+    /// Threads the cap cut whose root has no id this server can hold.
+    pub long_anonymous: usize,
+    /// Threads not read just now whose root has no id this server can hold.
+    pub unread_anonymous: usize,
+}
+
+impl FlatShortfall {
+    /// The notice for the whole shortfall, as the provider counted it.
+    #[must_use]
+    pub fn notice(&self) -> Option<String> {
+        flat_notice(
+            self.cap,
+            self.long.len() + self.long_anonymous,
+            self.unread.len() + self.unread_anonymous,
+        )
+    }
+}
+
+/// The notice of an All page some of whose threads' replies it does not carry: `long` threads with
+/// more replies than it brings (the newest `cap` of each), and `unread` threads not read this
+/// time (`#611 timeline-read-failures`). In threads, not pages (`#578 search-status-clarity`); its
+/// opening words are the ones the page recognises (`BOUNDED_ALL_NOTICE`), which tell it not to
+/// take a reply All lacks for deleted.
+///
+/// One builder for the provider that first counts a shortfall and for this server when it recounts
+/// one from [`FlatShortfall`] (`#3470`), so the two can't drift into different sentences.
+#[must_use]
+pub fn flat_notice(cap: usize, long: usize, unread: usize) -> Option<String> {
+    let threads = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 thread here {one}")
+        } else {
+            format!("{n} threads here {many}")
+        }
+    };
+    let mut parts = Vec::new();
+    if long > 0 {
+        parts.push(format!(
+            "{} more than {cap} replies, and All brings the newest {cap} of each",
+            threads(long, "has", "have")
+        ));
+    }
+    if unread > 0 {
+        parts.push(format!(
+            "{} not read just now",
+            threads(unread, "was", "were")
+        ));
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "Some threads' replies are not in All: {}; open a thread to read all of it.",
+            parts.join("; ")
+        )
+    })
+}
+
 /// One complete page from a channel view, never a silently truncated discovery result.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct TimelinePage {
@@ -777,6 +858,48 @@ pub struct TimelinePage {
     /// writer applying those very deletions.
     #[serde(skip)]
     pub deleted_threads: std::collections::HashMap<String, Option<String>>,
+    /// The threads this page's `has_threads` was counted from, as summaries
+    /// this server can teach a classification and then filter (`#3470`).
+    /// Never sent.
+    ///
+    /// `Some` is a claim about the whole basis of the count, not about the
+    /// channel: a thread list names every thread its scan or inventory
+    /// found, past the limit and past its cursor alike, while a thread
+    /// detail names the thread it read, which is all that read counted.
+    /// `Some` of nothing says the count had no thread behind it, as a
+    /// channel narrowed to one conversation has no child threads. A
+    /// provider that genuinely can't name what it counted — a bridge, whose
+    /// wire carries no counted list, or a forward delta standing on a
+    /// cursor's bare bool — answers `None` rather than a partial list that
+    /// looks whole, and the recount then falls back to what this server
+    /// holds beside the page's own rows.
+    ///
+    /// Summaries rather than bare ids, because an id on its own teaches
+    /// nothing: a sole forum thread sitting past the limit carries its
+    /// held name here, and a Slack root carries its words, which may be
+    /// older than the page where the client remembered it from an earlier
+    /// read. Whoever teaches this list should teach it before the page's
+    /// own rows, so a root the page read just now wins over a remembered
+    /// copy of itself.
+    #[serde(skip)]
+    pub counted_threads: Option<Vec<ThreadSummary>>,
+    /// What this All page left out of the threads rooted on it, where the
+    /// provider counted a shortfall for its `notice` (`#3470`; see
+    /// [`FlatShortfall`]). Never sent. Present on a Slack All page even
+    /// when nothing was left out, so a recount knows the notice is its to
+    /// rebuild; absent where the notice isn't a counted shortfall at all,
+    /// as a thread container's statement about its own shape isn't.
+    #[serde(skip)]
+    pub flat_shortfall: Option<FlatShortfall>,
+    /// Messages of this page whose words this server hasn't proven whole:
+    /// rows its own copy holds from a push snippet rather than a read
+    /// (`#3470`). Never sent, and empty on a provider page, whose rows the
+    /// read itself proved. Teaching skips these, since a truncated text
+    /// that happens to equal a fixed title shouldn't class a conversation
+    /// from words nobody proved whole; the row still stands and counts as
+    /// ordinary until a read proves it.
+    #[serde(skip)]
+    pub partial: Vec<MessageId>,
 }
 
 impl TimelinePage {
@@ -1041,5 +1164,50 @@ mod summary_schedule_tests {
         assert_eq!(card_max_lines(Some("0")), MIN_CARD_MAX_LINES);
         assert_eq!(card_max_lines(Some("99")), MAX_CARD_MAX_LINES);
         assert_eq!(card_max_lines(Some("-inf")), DEFAULT_CARD_MAX_LINES);
+    }
+
+    /// `#3470`: one sentence for a provider's first count and this server's
+    /// recount of it, with the cap travelling in the shortfall; and the
+    /// evidence itself never reaches the wire.
+    #[test]
+    fn an_all_notice_counts_anonymous_threads_and_its_evidence_stays_home() {
+        use super::{flat_notice, FlatShortfall, MessageId, TimelinePage};
+
+        let shortfall = FlatShortfall {
+            cap: 50,
+            long: vec!["t1".to_owned()],
+            unread: Vec::new(),
+            long_anonymous: 1,
+            unread_anonymous: 1,
+        };
+        assert_eq!(
+            shortfall.notice().as_deref(),
+            Some(
+                "Some threads' replies are not in All: 2 threads here have more than 50 \
+                 replies, and All brings the newest 50 of each; 1 thread here was not read \
+                 just now; open a thread to read all of it."
+            ),
+            "a thread nobody can name still counts, or the notice understates the shortfall"
+        );
+        assert_eq!(
+            flat_notice(20, 1, 0).as_deref(),
+            Some(
+                "Some threads' replies are not in All: 1 thread here has more than 20 \
+                 replies, and All brings the newest 20 of each; open a thread to read all \
+                 of it."
+            ),
+            "the same words under another cap"
+        );
+        assert_eq!(flat_notice(50, 0, 0), None);
+        let page = TimelinePage {
+            counted_threads: Some(Vec::new()),
+            flat_shortfall: Some(shortfall),
+            partial: vec![MessageId("1".to_owned())],
+            ..TimelinePage::default()
+        };
+        let wire = serde_json::to_value(&page).expect("a page serialises");
+        for field in ["counted_threads", "flat_shortfall", "partial"] {
+            assert!(wire.get(field).is_none(), "{field} reached the wire");
+        }
     }
 }

@@ -90,6 +90,10 @@ pub enum UpstreamMark {
     /// The channel's provider cannot say whether its marker covers more than the channel; nothing
     /// was asked.
     ScopeUnknown,
+    /// The message stands in this server's own system thread, which no automatic mark may move
+    /// a provider cursor past ordinary unread for (`#3470`); nothing was asked. The owner's
+    /// explicit **Mark read in** doesn't come through here and isn't guarded.
+    SystemThread,
 }
 
 /// Every channel's floor, each behind a lock of its own, so a slow provider in one channel holds up
@@ -219,9 +223,21 @@ pub async fn mark_upstream(
     state: &AppState,
     channel: &ChannelId,
     message: &MessageId,
+    thread_id: Option<&str>,
 ) -> Result<UpstreamMark, ChatError> {
     if !supported(state, channel) {
         return Ok(UpstreamMark::Unsupported);
+    }
+    // Shift+E and a voice reply share this path, and neither is the
+    // owner's explicit mark: collapsing a shown envelope mustn't clear
+    // ordinary unread at the provider (`#3470` cold review). A
+    // classification that can't load skips the mark too, since a provider
+    // cursor can't be taken back.
+    if crate::ops::is_system_id(state, channel, message, thread_id)
+        .await
+        .is_none_or(|system| system)
+    {
+        return Ok(UpstreamMark::SystemThread);
     }
     let floor = state.reply_reads.floor(channel);
     let mut floor = floor.lock().await;
@@ -290,6 +306,19 @@ pub async fn after_voice_send(
     // in the surfacing's own millisecond doesn't count either. Renewing
     // first is what makes the Done stick. Where the surfacing failed, the
     // mark still lands and the timed read drops it, surfacing included.
+    // Surfacing normally ran first, but a hook that couldn't class the
+    // thread leaves this writing Done for infrastructure, and the
+    // upstream move would stand where the local mark drops on read.
+    // A classification that can't load skips both halves.
+    if crate::ops::is_system_id(state, &channel.id, &message, None)
+        .await
+        .is_none_or(|system| system)
+    {
+        return VoiceMark {
+            done: false,
+            upstream: None,
+        };
+    }
     if let Ok(classification) = crate::ops::resolved_classification(state, &channel.id, true).await
     {
         if let Err(error) = crate::ops::renew_stale_ids(
@@ -328,7 +357,7 @@ pub async fn after_voice_send(
         let state = state.clone();
         let channel = channel.id.clone();
         tokio::spawn(async move {
-            let marked = mark_upstream(&state, &channel, &message).await;
+            let marked = mark_upstream(&state, &channel, &message, None).await;
             if let Err(error) = &marked {
                 tracing::warn!(
                     channel = %channel,

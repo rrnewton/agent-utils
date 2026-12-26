@@ -77,14 +77,194 @@ pub enum LayoutAnswer {
 /// SQLite sorts a missing `numeric_id` below every number; this stands for it in comparisons.
 const NO_NUMBER: i64 = i64::MIN;
 
-/// The rows a raw view leaves out are no row of it: excluded threads, and
-/// excluded roots by their own id (`#3453`). The root half is the point — an
-/// unanswered root has a NULL `thread_id`, so the thread test alone lets
-/// exactly the weekly thread, before its first request lands, through every
-/// row query here.
-const NOT_EXCLUDED: &str =
-    "(m.thread_id IS NULL OR m.thread_id NOT IN (SELECT value FROM json_each(?{T}))) \
-                             AND m.message_id NOT IN (SELECT value FROM json_each(?{R}))";
+/// What a raw view leaves out, as the two JSON lists the queries bind, each
+/// `None` where that half excludes nothing (`#3470`).
+///
+/// A row is out where its thread is, or where it's a root the classification
+/// knows only by that root. The thread half is the one that used to leak. An
+/// unanswered root's `thread_id` column is NULL on purpose ([`super::rows`]),
+/// and the thread it belongs to stands in two other places: `extra.thread`,
+/// where the provider gave it a membership, and the thread record naming it
+/// as `root_id`, where a reply wrote one. The timeline filters the rebuilt
+/// message and sees the first, so layout has to see both or the two disagree
+/// about exactly the root this feature is for — a weekly thread known from a
+/// rootless Discord summary, whose row stands here unanswered, and a
+/// transcript's root alike.
+///
+/// Every query here asks [`Self::row`] or counts its terms in
+/// [`excluded_count`]: rows, the position lookup, `total`, `newer`, the
+/// newest row, and All's exactness check. Nothing is paid where nothing is
+/// excluded. The predicate for an empty set is a constant, and the counts
+/// run no statement at all, which is what keeps the steps a plain view costs
+/// where they were.
+struct ExcludedSql<'a> {
+    threads: Option<&'a str>,
+    roots: Option<&'a str>,
+}
+
+impl ExcludedSql<'_> {
+    fn threads_json(&self) -> &str {
+        self.threads.unwrap_or("[]")
+    }
+
+    fn roots_json(&self) -> &str {
+        self.roots.unwrap_or("[]")
+    }
+
+    /// Whether message `m` stands in an excluded thread, with the thread ids
+    /// bound at `?{t}`: its column, or — where the column is NULL — the
+    /// thread its `extra` names or a thread record names it the root of. The
+    /// NULL tests come first in each half, because a NULL `IN` answers NULL
+    /// rather than false and `NOT` of that would drop every ordinary
+    /// top-level row from the view.
+    fn thread(&self, t: usize) -> String {
+        match self.threads {
+            None => "0".to_owned(),
+            Some(_) => format!(
+                "((m.thread_id IS NOT NULL \
+                       AND m.thread_id IN (SELECT value FROM json_each(?{t}))) \
+                  OR (m.thread_id IS NULL \
+                      AND ((json_extract(m.extra, '$.thread.id') IS NOT NULL \
+                                AND json_extract(m.extra, '$.thread.id') \
+                                        IN (SELECT value FROM json_each(?{t}))) \
+                           OR EXISTS (SELECT 1 FROM thread tr \
+                                      WHERE tr.chan = m.chan AND tr.root_id = m.message_id \
+                                        AND tr.thread_id \
+                                            IN (SELECT value FROM json_each(?{t}))))))"
+            ),
+        }
+    }
+
+    /// Whether message `m` is out of the view at all, threads at `?{t}` and
+    /// root ids at `?{r}`.
+    fn row(&self, t: usize, r: usize) -> String {
+        match (self.threads, self.roots) {
+            (None, None) => "0".to_owned(),
+            (Some(_), None) => self.thread(t),
+            (None, Some(_)) => {
+                format!("m.message_id IN (SELECT value FROM json_each(?{r}))")
+            }
+            (Some(_), Some(_)) => format!(
+                "({} OR m.message_id IN (SELECT value FROM json_each(?{r})))",
+                self.thread(t)
+            ),
+        }
+    }
+
+    /// [`Self::row`] negated, for a query listing what stands. The last
+    /// parameter stands in it whatever the set holds, because the queries
+    /// bind fixed places and SQLite refuses a binding no placeholder names.
+    fn kept(&self, t: usize, r: usize) -> String {
+        format!("(NOT {} AND ?{r} IS NOT NULL)", self.row(t, r))
+    }
+}
+
+/// How many rows of a view the exclusion takes out, and the steps that cost:
+/// the terms of [`ExcludedSql::row`], counted apart so each keeps its index,
+/// and made disjoint so no row goes twice. `scope` narrows to one scope's
+/// members and `position` to the rows at or above it; with neither, it's the
+/// whole channel's total.
+///
+/// The counts don't use the row filter, because a total is a range count less
+/// what's out rather than a walk of what stands. That's exactly why the terms
+/// have to cover the same three places the predicate does, and why they live
+/// in one function here instead of beside each total: a count that knew only
+/// the column disagreed with the rows about an unanswered root.
+///
+/// - The column, from `message_by_thread`, so the cost is the excluded
+///   threads' own rows and not the view's.
+/// - A NULL row whose `extra` names an excluded thread, from
+///   `message_by_extra_thread` (schema 8).
+/// - A NULL row a thread record names the root of, driven from the excluded
+///   records themselves, distinct by row where two records name one root,
+///   and leaving out the rows the `extra` term already counted.
+/// - An excluded root by its own id, by the `(chan, message_id)` index,
+///   leaving out everything a thread term counted, so an answered root isn't
+///   subtracted twice.
+///
+/// Parameters stand at fixed places whatever the view is — channel, scope key,
+/// threads, roots, then the position — so the terms don't each renumber them.
+fn excluded_count(
+    connection: &Connection,
+    id: i64,
+    scope: Option<&str>,
+    excluded: &ExcludedSql<'_>,
+    position: Option<&Position>,
+) -> rusqlite::Result<(u64, u64)> {
+    if excluded.threads.is_none() && excluded.roots.is_none() {
+        return Ok((0, 0));
+    }
+    let in_scope = match scope {
+        Some(_) => {
+            "AND EXISTS (SELECT 1 FROM message_scope s \
+                                WHERE s.chan = ?1 AND s.scope_key = ?2 AND s.row_id = m.row_id)"
+        }
+        None => "",
+    };
+    let at_or_above = match position {
+        Some(_) => format!(
+            "AND (m.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id) >= (?5, ?6, ?7)"
+        ),
+        None => String::new(),
+    };
+    let (at_ms, number, message_id) = match position {
+        Some((at_ms, number, message_id)) => (*at_ms, *number, message_id.as_str()),
+        None => (0, 0, ""),
+    };
+    let bound = params![
+        id,
+        scope.unwrap_or_default(),
+        excluded.threads_json(),
+        excluded.roots_json(),
+        at_ms,
+        number,
+        message_id
+    ];
+    let mut total = 0;
+    let mut steps = 0;
+    let mut add = |sql: String| -> rusqlite::Result<()> {
+        // As `kept`: the fixed places need their last placeholder named.
+        let (n, cost) = count(connection, &format!("{sql} AND ?7 IS NOT NULL"), bound)?;
+        total += n;
+        steps += cost;
+        Ok(())
+    };
+    if excluded.threads.is_some() {
+        add(format!(
+            "SELECT COUNT(*) FROM message m INDEXED BY message_by_thread \
+             WHERE m.chan = ?1 AND m.thread_id IN (SELECT value FROM json_each(?3)) \
+               {in_scope} {at_or_above}"
+        ))?;
+        add(format!(
+            "SELECT COUNT(*) FROM message m \
+             WHERE m.chan = ?1 AND m.thread_id IS NULL \
+               AND json_extract(m.extra, '$.thread.id') \
+                   IN (SELECT value FROM json_each(?3)) {in_scope} {at_or_above}"
+        ))?;
+        add(format!(
+            "SELECT COUNT(DISTINCT m.row_id) FROM thread tr \
+             JOIN message m ON m.chan = tr.chan AND m.message_id = tr.root_id \
+             WHERE tr.chan = ?1 AND tr.thread_id IN (SELECT value FROM json_each(?3)) \
+               AND m.thread_id IS NULL \
+               AND (json_extract(m.extra, '$.thread.id') IS NULL \
+                    OR json_extract(m.extra, '$.thread.id') \
+                           NOT IN (SELECT value FROM json_each(?3))) \
+               {in_scope} {at_or_above}"
+        ))?;
+    }
+    if excluded.roots.is_some() {
+        let not_by_thread = match excluded.threads {
+            Some(_) => format!("AND NOT {}", excluded.thread(3)),
+            None => String::new(),
+        };
+        add(format!(
+            "SELECT COUNT(*) FROM message m \
+             WHERE m.chan = ?1 AND m.message_id IN (SELECT value FROM json_each(?4)) \
+               {not_by_thread} {in_scope} {at_or_above}"
+        ))?;
+    }
+    Ok((total, steps))
+}
 
 /// A position in the view's order: creation time, then numeric id, then id.
 type Position = (i64, i64, String);
@@ -122,8 +302,8 @@ fn count(
 }
 
 /// Read `view` of `chan`: up to `limit` messages older than `before` (newest when `None`), with
-/// `excluded` left out of rows and counts alike — its threads whole, and its roots by their own
-/// id for the rows that name no thread (`#3453`).
+/// `excluded` left out of rows and counts alike — its threads whole wherever a row names one,
+/// and its roots by their own id (`#3470`, [`ExcludedSql`]).
 pub(crate) fn read(
     connection: &Connection,
     chan: &ChanKey,
@@ -139,21 +319,24 @@ pub(crate) fn read(
             None => LayoutAnswer::Read(LayoutRead::default()),
         });
     };
-    let threads =
-        serde_json::to_string(&excluded.thread_id_list()).unwrap_or_else(|_| "[]".to_owned());
-    // `None` when no root is excluded, so the counts skip their root term
-    // whole instead of paying a statement to learn it's zero.
-    let roots = (!excluded.root_message_ids.is_empty()).then(|| {
-        serde_json::to_string(&excluded.root_message_id_list()).unwrap_or_else(|_| "[]".to_owned())
-    });
-    let excluded = (threads.as_str(), roots.as_deref());
+    // `None` for a half that excludes nothing, so the queries skip it whole
+    // instead of paying a statement, or a row's `extra`, to learn it's zero.
+    let json = |ids: Vec<String>| {
+        (!ids.is_empty()).then(|| serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned()))
+    };
+    let threads = json(excluded.thread_id_list());
+    let roots = json(excluded.root_message_id_list());
+    let excluded = ExcludedSql {
+        threads: threads.as_deref(),
+        roots: roots.as_deref(),
+    };
     let scope_key = match view {
         LayoutView::Scope(scope) => Some(scope.key()),
         LayoutView::AllRows => None,
     };
     let answer = match &scope_key {
-        Some(key) => scope_read(&snapshot, chan, id, key, before, limit, excluded)?,
-        None => all_rows_read(&snapshot, chan, id, before, limit, excluded)?,
+        Some(key) => scope_read(&snapshot, chan, id, key, before, limit, &excluded)?,
+        None => all_rows_read(&snapshot, chan, id, before, limit, &excluded)?,
     };
     snapshot.finish()?;
     Ok(answer)
@@ -167,10 +350,10 @@ fn scope_read(
     key: &str,
     before: Option<&str>,
     limit: usize,
-    (excluded, roots): (&str, Option<&str>),
+    excluded: &ExcludedSql<'_>,
 ) -> rusqlite::Result<LayoutAnswer> {
-    let filter = NOT_EXCLUDED.replace("{T}", "3").replace("{R}", "4");
-    let root_ids = roots.unwrap_or("[]");
+    let filter = excluded.kept(3, 4);
+    let (excluded_threads, root_ids) = (excluded.threads_json(), excluded.roots_json());
     let position: Option<Position> = match before {
         None => None,
         Some(message_id) => {
@@ -182,7 +365,7 @@ fn scope_read(
                          WHERE m.chan = ?1 AND s.chan = ?1 AND s.scope_key = ?2 AND {filter}
                            AND m.message_id = ?5"
                     ),
-                    params![id, key, excluded, root_ids, message_id],
+                    params![id, key, excluded_threads, root_ids, message_id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
@@ -202,7 +385,7 @@ fn scope_read(
                  WHERE s.chan = ?1 AND s.scope_key = ?2 AND {filter} {order} LIMIT ?5"
             ))?;
             let rows = statement
-                .query_map(params![id, key, excluded, root_ids, take], |row| {
+                .query_map(params![id, key, excluded_threads, root_ids, take], |row| {
                     scoped(&chan.channel_id, row)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -218,7 +401,16 @@ fn scope_read(
             ))?;
             let rows = statement
                 .query_map(
-                    params![id, key, excluded, root_ids, at_ms, number, message_id, take],
+                    params![
+                        id,
+                        key,
+                        excluded_threads,
+                        root_ids,
+                        at_ms,
+                        number,
+                        message_id,
+                        take
+                    ],
                     |row| scoped(&chan.channel_id, row),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -227,47 +419,14 @@ fn scope_read(
     };
     let more_before = rows.len() > limit;
     rows.truncate(limit);
-    // The total: the scope's primary-key range, less the rows the view leaves out. The counts
-    // don't use the row filter at all, so the root half has to stand here too or they'd disagree
-    // with the rows about an unanswered root (`#3453`).
+    // The total: the scope's primary-key range, less the rows the view leaves out
+    // ([`excluded_count`], whose terms cover every place the row filter looks).
     let (all, all_steps) = count(
         connection,
         "SELECT COUNT(*) FROM message_scope WHERE chan = ?1 AND scope_key = ?2",
         params![id, key],
     )?;
-    // Driven from the excluded threads' own rows (`message_by_thread`), so the cost is theirs,
-    // not the view's; a view member is found by its scope row.
-    let in_excluded = "m.thread_id IN (SELECT value FROM json_each(?3))
-         AND EXISTS (SELECT 1 FROM message_scope s
-                     WHERE s.chan = ?1 AND s.scope_key = ?2 AND s.row_id = m.row_id)";
-    // The roots that term didn't already count: an answered root has a `thread_id` and would
-    // otherwise go twice. Counted on its own, by the `(chan, message_id)` index, rather than
-    // OR-ed into a statement `INDEXED BY message_by_thread`, because an OR there is how the
-    // index is lost.
-    let root_only = "m.message_id IN (SELECT value FROM json_each(?4))
-         AND (m.thread_id IS NULL OR m.thread_id NOT IN (SELECT value FROM json_each(?3)))
-         AND EXISTS (SELECT 1 FROM message_scope s
-                     WHERE s.chan = ?1 AND s.scope_key = ?2 AND s.row_id = m.row_id)";
-    let (out, mut out_steps) = count(
-        connection,
-        &format!(
-            "SELECT COUNT(*) FROM message m INDEXED BY message_by_thread
-             WHERE m.chan = ?1 AND {in_excluded}"
-        ),
-        params![id, key, excluded],
-    )?;
-    let out = match roots {
-        None => out,
-        Some(roots) => {
-            let (roots_out, steps) = count(
-                connection,
-                &format!("SELECT COUNT(*) FROM message m WHERE m.chan = ?1 AND {root_only}"),
-                params![id, key, excluded, roots],
-            )?;
-            out_steps += steps;
-            out + roots_out
-        }
-    };
+    let (out, out_steps) = excluded_count(connection, id, Some(key), excluded, None)?;
     let total = all.saturating_sub(out);
     // Newer: the position and everything above it, the range past its millisecond plus the rows
     // tied on it at or above it, less the rows the view leaves out among them.
@@ -289,32 +448,8 @@ fn scope_read(
                 ),
                 params![id, key, at_ms, number, message_id],
             )?;
-            let (out_above, mut o) = count(
-                connection,
-                &format!(
-                    "SELECT COUNT(*) FROM message m INDEXED BY message_by_thread
-                     WHERE m.chan = ?1 AND {in_excluded}
-                       AND (m.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id)
-                           >= (?4, ?5, ?6)"
-                ),
-                params![id, key, excluded, at_ms, number, message_id],
-            )?;
-            let out_above = match roots {
-                None => out_above,
-                Some(roots) => {
-                    let (roots_out, steps) = count(
-                        connection,
-                        &format!(
-                            "SELECT COUNT(*) FROM message m WHERE m.chan = ?1 AND {root_only}
-                               AND (m.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id)
-                                   >= (?5, ?6, ?7)"
-                        ),
-                        params![id, key, excluded, roots, at_ms, number, message_id],
-                    )?;
-                    o += steps;
-                    out_above + roots_out
-                }
-            };
+            let (out_above, o) =
+                excluded_count(connection, id, Some(key), excluded, position.as_ref())?;
             ((above + tied).saturating_sub(out_above), a + t + o)
         }
     };
@@ -325,7 +460,7 @@ fn scope_read(
              FROM message_scope s JOIN message m ON m.row_id = s.row_id
              WHERE s.chan = ?1 AND s.scope_key = ?2 AND {filter} {order} LIMIT 1"
         ),
-        params![id, key, excluded, root_ids],
+        params![id, key, excluded_threads, root_ids],
     )?;
     let coverage = coverage_by_id(connection, id, key)?;
     let head = head_by_id(connection, id, key)?;
@@ -358,10 +493,10 @@ fn all_rows_read(
     id: i64,
     before: Option<&str>,
     limit: usize,
-    (excluded, roots): (&str, Option<&str>),
+    excluded: &ExcludedSql<'_>,
 ) -> rusqlite::Result<LayoutAnswer> {
-    let filter = NOT_EXCLUDED.replace("{T}", "2").replace("{R}", "3");
-    let root_ids = roots.unwrap_or("[]");
+    let filter = excluded.kept(2, 3);
+    let (excluded_threads, root_ids) = (excluded.threads_json(), excluded.roots_json());
     let position: Option<Position> = match before {
         None => None,
         Some(message_id) => {
@@ -371,7 +506,7 @@ fn all_rows_read(
                         "SELECT m.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id
                          FROM message m WHERE m.chan = ?1 AND {filter} AND m.message_id = ?4"
                     ),
-                    params![id, excluded, root_ids, message_id],
+                    params![id, excluded_threads, root_ids, message_id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
@@ -390,7 +525,7 @@ fn all_rows_read(
                  WHERE m.chan = ?1 AND {filter} {order} LIMIT ?4"
             ))?;
             let rows = statement
-                .query_map(params![id, excluded, root_ids, take], |row| {
+                .query_map(params![id, excluded_threads, root_ids, take], |row| {
                     cached(&chan.channel_id, row)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -405,7 +540,15 @@ fn all_rows_read(
             ))?;
             let rows = statement
                 .query_map(
-                    params![id, excluded, root_ids, at_ms, number, message_id, take],
+                    params![
+                        id,
+                        excluded_threads,
+                        root_ids,
+                        at_ms,
+                        number,
+                        message_id,
+                        take
+                    ],
                     |row| cached(&chan.channel_id, row),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -414,34 +557,12 @@ fn all_rows_read(
     };
     let more_before = rows.len() > limit;
     rows.truncate(limit);
-    let in_excluded = "thread_id IN (SELECT value FROM json_each(?2))";
-    // The excluded roots that term didn't already count (`#3453`), as in `scope_read`: an
-    // answered root has a `thread_id`, an unanswered one is only its own id.
-    let root_only = "message_id IN (SELECT value FROM json_each(?3))
-         AND (thread_id IS NULL OR thread_id NOT IN (SELECT value FROM json_each(?2)))";
-    let by_thread = "message INDEXED BY message_by_thread";
     let (all, all_steps) = count(
         connection,
         "SELECT COUNT(*) FROM message WHERE chan = ?1",
         params![id],
     )?;
-    let (out, mut out_steps) = count(
-        connection,
-        &format!("SELECT COUNT(*) FROM {by_thread} WHERE chan = ?1 AND {in_excluded}"),
-        params![id, excluded],
-    )?;
-    let out = match roots {
-        None => out,
-        Some(roots) => {
-            let (roots_out, steps) = count(
-                connection,
-                &format!("SELECT COUNT(*) FROM message WHERE chan = ?1 AND {root_only}"),
-                params![id, excluded, roots],
-            )?;
-            out_steps += steps;
-            out + roots_out
-        }
-    };
+    let (out, out_steps) = excluded_count(connection, id, None, excluded, None)?;
     let total = all.saturating_sub(out);
     let (newer, newer_steps) = match &position {
         None => (0, 0),
@@ -459,30 +580,7 @@ fn all_rows_read(
                 ),
                 params![id, at_ms, number, message_id],
             )?;
-            let (out_above, mut o) = count(
-                connection,
-                &format!(
-                    "SELECT COUNT(*) FROM {by_thread} WHERE chan = ?1 AND {in_excluded}
-                       AND (created_ms, IFNULL(numeric_id, {NO_NUMBER}), message_id) >= (?3, ?4, ?5)"
-                ),
-                params![id, excluded, at_ms, number, message_id],
-            )?;
-            let out_above = match roots {
-                None => out_above,
-                Some(roots) => {
-                    let (roots_out, steps) = count(
-                        connection,
-                        &format!(
-                            "SELECT COUNT(*) FROM message WHERE chan = ?1 AND {root_only}
-                               AND (created_ms, IFNULL(numeric_id, {NO_NUMBER}), message_id)
-                                   >= (?4, ?5, ?6)"
-                        ),
-                        params![id, excluded, roots, at_ms, number, message_id],
-                    )?;
-                    o += steps;
-                    out_above + roots_out
-                }
-            };
+            let (out_above, o) = excluded_count(connection, id, None, excluded, position.as_ref())?;
             ((above + tied).saturating_sub(out_above), a + t + o)
         }
     };
@@ -492,20 +590,45 @@ fn all_rows_read(
             "SELECT m.message_id, m.observed_ms, m.created_ms FROM message m
              WHERE m.chan = ?1 AND {filter} {order} LIMIT 1"
         ),
-        params![id, excluded, root_ids],
+        params![id, excluded_threads, root_ids],
     )?;
     // Exact: Main's claims cover the conversation from its start to the newest message, and every
-    // thread (but an excluded one) is counted exactly with all its replies held.
+    // thread (but an excluded one) is counted exactly with all its replies held. A record is
+    // excluded by the same predicate its rows are (`#3470`): its thread, the root it names where
+    // the classification knows only that root, or a held root row the view leaves out through a
+    // NULL column. Filtering the thread id alone left a short hidden thread making a whole
+    // visible view inexact, in both flag states.
     let main = coverage_by_id(connection, id, &Scope::Main.key())?;
     let main_head = head_by_id(connection, id, &Scope::Main.key())?;
+    let record_out = {
+        let mut parts = Vec::new();
+        if excluded.threads.is_some() {
+            parts.push("t.thread_id IN (SELECT value FROM json_each(?2))".to_owned());
+        }
+        if excluded.roots.is_some() {
+            parts.push("t.root_id IN (SELECT value FROM json_each(?3))".to_owned());
+        }
+        if !parts.is_empty() {
+            parts.push(format!(
+                "EXISTS (SELECT 1 FROM message m \
+                         WHERE m.chan = t.chan AND m.message_id = t.root_id AND {})",
+                excluded.row(2, 3)
+            ));
+            format!("AND NOT ({})", parts.join(" OR "))
+        } else {
+            String::new()
+        }
+    };
     let short: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM thread t
-         WHERE t.chan = ?1 AND t.thread_id NOT IN (SELECT value FROM json_each(?2))
-           AND NOT (t.reply_count_exact = 1 AND t.reply_count IS NOT NULL
-                    AND t.reply_count <= (SELECT COUNT(*) FROM message m
-                                          WHERE m.chan = t.chan AND m.thread_id = t.thread_id
-                                            AND m.is_root = 0))",
-        params![id, excluded],
+        &format!(
+            "SELECT COUNT(*) FROM thread t
+             WHERE t.chan = ?1 AND ?3 IS NOT NULL {record_out}
+               AND NOT (t.reply_count_exact = 1 AND t.reply_count IS NOT NULL
+                        AND t.reply_count <= (SELECT COUNT(*) FROM message m
+                                              WHERE m.chan = t.chan AND m.thread_id = t.thread_id
+                                                AND m.is_root = 0))"
+        ),
+        params![id, excluded_threads, root_ids],
         |row| row.get(0),
     )?;
     // Main's own newest: a reply newer than every top-level message is vouched by its thread.
@@ -1006,5 +1129,284 @@ mod tests {
             (8.0..=12.0).contains(&ratio),
             "ten times the messages costs about ten times the steps, not {ratio:.2}"
         );
+    }
+    #[tokio::test]
+    async fn a_null_root_contributes_the_thread_it_names_in_rows_counts_and_exactness() {
+        // `#3470`, the cold review's layout blocker, with the classification
+        // derived through the real code rather than built by hand — building
+        // it was how this passed, since a hand-made set carried the root id
+        // no rootless summary could give it.
+        //
+        // Three hidden roots stand in Main with a NULL `thread_id`, each
+        // naming its thread in a different place or not at all: a weekly
+        // root a rootless Discord summary classed (its `extra` names the
+        // thread), a transcript root the store alone classes (the same), a
+        // threadless root only a thread record places, and a threadless
+        // weekly root nothing has joined, whose short record mustn't make
+        // the visible view inexact either.
+        use crate::cache::tests::threaded_root;
+        use crate::cache::{Observation, ThreadRecord};
+        use crate::classification::Classification;
+        use crate::model::ChannelId;
+        use crate::store::fake::FakeStore;
+        use crate::store::StateStore as _;
+        use crate::system_threads::glossary_definition_title;
+        use crate::threads::ThreadSummary;
+        use crate::transcripts::{ClassSource, ThreadClass};
+
+        let fx = unlimited("layout-null-root-thread");
+        let bare = fixtures::message(
+            "orphan-root",
+            "bridge",
+            &glossary_definition_title("2026-12-14"),
+            T0 - 6_500,
+        );
+        fx.list(
+            vec![
+                fixtures::message("old", "ann", "older work", T0 - 10_000),
+                // Forum text, not the title: no candidate finds this root,
+                // and the summary that classes it carries no root at all.
+                threaded_root(
+                    "weekly-root",
+                    "weekly",
+                    "Definition requests for this week go here.",
+                    T0 - 9_000,
+                    0,
+                ),
+                threaded_root(
+                    "trace-root",
+                    "trace",
+                    "coordx main session trace, 2026-12-25 ET",
+                    T0 - 8_000,
+                    0,
+                ),
+                fixtures::message("recorded-root", "ann", "requests here", T0 - 7_000),
+                bare.clone(),
+                threaded_root("ord-root", "ord-root", "ordinary work", T0 - 6_000, 1),
+                fixtures::message("new", "ann", "newer work", T0 - 5_000),
+            ],
+            T0,
+            Some(newest_proof(ListStart::ScopeStart)),
+        );
+        fx.list_scope(
+            Scope::Thread("ord-root".into()),
+            vec![fixtures::reply(
+                "ord-reply",
+                "ord-root",
+                "an answer",
+                T0 - 5_500,
+            )],
+            T0,
+            None,
+        );
+        // Short records for the two threadless roots: three replies counted
+        // exactly, none held. A visible thread in that state makes All
+        // inexact, which is what makes the hidden answer below mean
+        // something.
+        fx.offer(
+            &fx.chan,
+            Observation::Threads {
+                threads: [("recorded", "recorded-root"), ("orphan", "orphan-root")]
+                    .iter()
+                    .map(|(thread, root)| ThreadRecord {
+                        thread_id: (*thread).to_owned(),
+                        root_id: Some(MessageId((*root).to_owned())),
+                        reply_count: Some(3),
+                        reply_count_exact: true,
+                        last_activity_ms: T0 - 6_000,
+                        held_name: None,
+                    })
+                    .collect(),
+                observed_ms: T0,
+            },
+        );
+        // The state the SQL has to read: no hidden root has a column.
+        fx.settle();
+        let connection = rusqlite::Connection::open(fx.path()).expect("the file opens");
+        let columns: Vec<(String, Option<String>)> = connection
+            .prepare(
+                "SELECT message_id, thread_id FROM message \
+                 WHERE message_id LIKE '%-root' ORDER BY message_id",
+            )
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert_eq!(
+            columns,
+            [
+                ("ord-root".to_owned(), Some("ord-root".to_owned())),
+                ("orphan-root".to_owned(), None),
+                ("recorded-root".to_owned(), None),
+                ("trace-root".to_owned(), None),
+                ("weekly-root".to_owned(), None),
+            ],
+            "an unanswered root gained a thread column, so this proves nothing"
+        );
+        drop(connection);
+
+        let store = FakeStore::new();
+        store
+            .set_thread_class(
+                &ChannelId("C1".to_owned()),
+                "trace",
+                &ThreadClass {
+                    agent: "coordx".to_owned(),
+                    team: None,
+                    day: "2026-12-25".to_owned(),
+                    source: ClassSource::Metadata,
+                },
+            )
+            .await
+            .expect("a trace entry classed it");
+        let mut view = Classification::load(&store, &ChannelId("C1".to_owned()))
+            .await
+            .expect("load");
+        let rootless = |id: &str, week: &str| ThreadSummary {
+            class: None,
+            system: None,
+            id: id.to_owned(),
+            root: None,
+            title: glossary_definition_title(week),
+            reply_count: Some(3),
+            reply_count_exact: false,
+            updated_at: crate::clock::iso_from_ms(T0),
+            display_name: None,
+            summary: None,
+            hue: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        };
+        view.observe_summaries(
+            &store,
+            &[
+                rootless("weekly", "2026-12-21"),
+                rootless("recorded", "2026-12-28"),
+            ],
+            true,
+        )
+        .await
+        .expect("Discord's rootless summaries");
+        view.observe_messages(&store, &[bare], true)
+            .await
+            .expect("the threadless weekly root");
+        let hidden = view.excluded(false);
+        assert_eq!(hidden.thread_id_list(), ["recorded", "trace", "weekly"]);
+        assert_eq!(
+            hidden.root_message_id_list(),
+            ["orphan-root"],
+            "a summary or a transcript row named a root it couldn't know"
+        );
+
+        for (name, view, rows, total) in [
+            ("main", LayoutView::Scope(Scope::Main), 3_u64, 3_u64),
+            ("all", LayoutView::AllRows, 4, 4),
+        ] {
+            let LayoutAnswer::Read(read) = read_excluded(&fx, &view, None, 10, &hidden) else {
+                panic!("{name} served");
+            };
+            assert_eq!(read.rows.len() as u64, rows, "{name}: {:?}", ids(&read));
+            assert_eq!(read.total, total, "{name} counted a root its rows left out");
+            assert_eq!(
+                read.newest.as_ref().map(|(id, _)| id.as_str()),
+                Some("new"),
+                "{name}"
+            );
+            for root in ["weekly-root", "trace-root", "recorded-root", "orphan-root"] {
+                assert!(
+                    matches!(
+                        read_excluded(&fx, &view, Some(root), 10, &hidden),
+                        LayoutAnswer::NotInView
+                    ),
+                    "{name}: {root} stood as a position of a view that hides it"
+                );
+            }
+        }
+        let LayoutAnswer::Read(main) =
+            read_excluded(&fx, &LayoutView::Scope(Scope::Main), None, 10, &hidden)
+        else {
+            panic!("served");
+        };
+        assert_eq!(ids(&main), ["new", "ord-root", "old"]);
+        let LayoutAnswer::Read(below) = read_excluded(
+            &fx,
+            &LayoutView::Scope(Scope::Main),
+            Some("ord-root"),
+            10,
+            &hidden,
+        ) else {
+            panic!("served");
+        };
+        assert_eq!(ids(&below), ["old"]);
+        assert_eq!(
+            below.newer, 2,
+            "the position and the plain message above it"
+        );
+        let LayoutAnswer::Read(all) = read_excluded(&fx, &LayoutView::AllRows, None, 10, &hidden)
+        else {
+            panic!("served");
+        };
+        assert_eq!(ids(&all), ["new", "ord-reply", "ord-root", "old"]);
+        assert!(
+            all.exact,
+            "a short hidden thread made a whole visible view inexact"
+        );
+        let LayoutAnswer::Read(below) =
+            read_excluded(&fx, &LayoutView::AllRows, Some("new"), 10, &hidden)
+        else {
+            panic!("served");
+        };
+        assert_eq!(ids(&below), ["ord-reply", "ord-root", "old"]);
+        assert_eq!(below.newer, 1);
+
+        // Shown, the system roots count beside their rows and the transcript
+        // root stays out, which is the agreement the hidden answer owes.
+        let shown = view.excluded(true);
+        let LayoutAnswer::Read(main) =
+            read_excluded(&fx, &LayoutView::Scope(Scope::Main), None, 10, &shown)
+        else {
+            panic!("served");
+        };
+        assert_eq!(
+            ids(&main),
+            [
+                "new",
+                "ord-root",
+                "orphan-root",
+                "recorded-root",
+                "weekly-root",
+                "old"
+            ]
+        );
+        assert_eq!(main.total, 6);
+        let LayoutAnswer::Read(all) = read_excluded(&fx, &LayoutView::AllRows, None, 10, &shown)
+        else {
+            panic!("served");
+        };
+        assert_eq!(all.total, 7);
+        assert!(
+            !all.exact,
+            "shown, the short threads are the view's own and it isn't exact"
+        );
+        // And nothing excluded at all pays for none of it: the plain view's
+        // counts run their range count alone.
+        let LayoutAnswer::Read(plain) =
+            read_excluded(&fx, &LayoutView::AllRows, None, 10, &Excluded::default())
+        else {
+            panic!("served");
+        };
+        assert_eq!(plain.total, 8);
+        assert!(plain.steps.total < all.steps.total);
     }
 }

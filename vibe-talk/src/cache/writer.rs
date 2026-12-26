@@ -348,15 +348,19 @@ impl<'c> Hot<'c> {
                  WHERE chan = ?1 AND scope_key = ?2 AND t0_ms <= ?3
                  ORDER BY t0_ms DESC LIMIT 1",
             )?,
-            // A record derived from a reply carries no count, and changes the stored one only
-            // when it moves the activity forward or names the root: re-listing a thread's
-            // replies writes nothing.
+            // A record derived from a reply carries no count and no held name, and changes the
+            // stored one only when it moves the activity forward or names the root: re-listing a
+            // thread's replies writes nothing. The name coalesces (`#3470`), so such a record
+            // never erases the forum name a provider read kept, while a later summary naming the
+            // thread differently — or naming it at all, where the count and activity haven't
+            // moved — still writes.
             thread_upsert: conn.prepare(
                 "INSERT INTO thread (chan, thread_id, root_id, reply_count, reply_count_exact,
-                        last_activity_ms, verified_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                        last_activity_ms, verified_ms, held_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (chan, thread_id) DO UPDATE SET
                     root_id = COALESCE(excluded.root_id, thread.root_id),
+                    held_name = COALESCE(excluded.held_name, thread.held_name),
                     reply_count = CASE
                         WHEN excluded.reply_count IS NOT NULL
                          AND excluded.verified_ms >= thread.verified_ms
@@ -371,6 +375,8 @@ impl<'c> Hot<'c> {
                         THEN MAX(thread.verified_ms, excluded.verified_ms)
                         ELSE thread.verified_ms END
                  WHERE (excluded.root_id IS NOT NULL AND thread.root_id IS NOT excluded.root_id)
+                    OR (excluded.held_name IS NOT NULL
+                        AND thread.held_name IS NOT excluded.held_name)
                     OR excluded.last_activity_ms > thread.last_activity_ms
                     OR (excluded.reply_count IS NOT NULL
                         AND (excluded.verified_ms > thread.verified_ms
@@ -1592,7 +1598,14 @@ impl Writer<'_> {
                 threads,
                 observed_ms,
             } => {
-                for thread in threads.iter().filter(|t| t.reply_count != Some(0)) {
+                // A record counted at no replies isn't a thread yet, unless
+                // the provider holds a name for it (`#3470`): a Discord forum
+                // thread exists before anybody answers it, and dropping the
+                // record would drop the only evidence of what it is.
+                for thread in threads
+                    .iter()
+                    .filter(|t| t.reply_count != Some(0) || t.held_name.is_some())
+                {
                     self.upsert_thread(chan_id, thread, *observed_ms)?;
                 }
                 Ok(())
@@ -2459,6 +2472,7 @@ impl Writer<'_> {
                     reply_count: thread.reply_count,
                     reply_count_exact: thread.reply_count_exact,
                     last_activity_ms: created,
+                    held_name: None,
                 }
             }
             (Some(thread), _) => ThreadRecord {
@@ -2467,6 +2481,7 @@ impl Writer<'_> {
                 reply_count: None,
                 reply_count_exact: false,
                 last_activity_ms: created,
+                held_name: None,
             },
             (None, Scope::Thread(thread_id)) => ThreadRecord {
                 thread_id: thread_id.clone(),
@@ -2474,6 +2489,7 @@ impl Writer<'_> {
                 reply_count: None,
                 reply_count_exact: false,
                 last_activity_ms: created,
+                held_name: None,
             },
             (None, _) => return Ok(()),
         };
@@ -2496,6 +2512,7 @@ impl Writer<'_> {
             record.reply_count_exact,
             record.last_activity_ms,
             observed_ms,
+            record.held_name,
         ])?;
         Ok(())
     }

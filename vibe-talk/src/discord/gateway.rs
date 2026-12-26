@@ -193,7 +193,18 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                                 ready = true;
                                 tracing::info!(provider, "Discord Gateway push resumed");
                             }
-                            _ => dispatch(session, state, provider, threads, own_user.as_ref(), event, &packet.d),
+                            _ => {
+                                dispatch(
+                                    session,
+                                    state,
+                                    provider,
+                                    threads,
+                                    own_user.as_ref(),
+                                    event,
+                                    &packet.d,
+                                )
+                                .await
+                            }
                         }
                         session.sequence = Some(seq);
                     }
@@ -284,7 +295,7 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn dispatch(
+async fn dispatch(
     session: &mut Session,
     state: &AppState,
     provider: &str,
@@ -294,7 +305,7 @@ fn dispatch(
     data: &Value,
 ) {
     if event == "MESSAGE_CREATE" {
-        publish_message(session, state, provider, threads, own_user, data);
+        publish_message(session, state, provider, threads, own_user, data).await;
     } else if threads {
         match event {
             "GUILD_CREATE" | "THREAD_LIST_SYNC" => {
@@ -356,7 +367,7 @@ fn track_thread(session: &mut Session, guild: &str, thread: &Value) {
     }
 }
 
-fn publish_message(
+async fn publish_message(
     session: &Session,
     state: &AppState,
     provider: &str,
@@ -406,6 +417,15 @@ fn publish_message(
         }
         message.channel_id = ChannelId(channel.to_owned());
         crate::ops::stamp(state, std::slice::from_mut(&mut message));
+        // `#3470`: a Gateway create is classed before the hub funnel, as
+        // an adapter's event and a pushed Slack record already were. The
+        // root of a native thread arrives ahead of its replies here, so
+        // recording it in this call is what lets a reply the REST poller
+        // or a later dispatch brings join its thread, and an owner's reply
+        // surfaces that thread at publish time. Awaited in the dispatch
+        // loop rather than spawned, because a root and the reply behind it
+        // mustn't reach the hub in the other order.
+        crate::ops::prepare_arrival(state, crate::auth::Scope::Write, &info.id, &mut message).await;
         state
             .live
             .publish_gateway_create(&info.id, message, reply, crate::store::now_ms());
@@ -632,6 +652,69 @@ mod tests {
         assert!(
             subscription.receiver.try_recv().is_err(),
             "a replay does not publish twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_root_and_its_reply_arrive_classed() {
+        // `#3470`: a native thread's root reaches the Gateway ahead of its
+        // replies, and nothing has recorded it when it does. Classing each
+        // dispatch before the funnel is what lets the reply behind it join
+        // the thread its title proved, with no cache in between.
+        let (state, _fake) = testing::state();
+        let channel = ChannelId(READ_CHANNEL.to_owned());
+        let snowflake = (u64::try_from(crate::store::now_ms()).unwrap() - 1_420_070_400_000) << 22;
+        let root = MessageId(snowflake.to_string());
+        let answer = MessageId((snowflake + 1).to_string());
+        let mut session = Session::default();
+        let create = |id: &MessageId, physical: &str, content: &str| {
+            json!({
+                "id": id.as_str(), "channel_id": physical, "guild_id": GUILD, "type": 0,
+                "author": {"id": "111111111111111115", "username": "jules"},
+                "timestamp": jiff::Timestamp::now().to_string(), "content": content
+            })
+        };
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        dispatch(
+            &mut session,
+            &state,
+            PROVIDER,
+            true,
+            None,
+            "MESSAGE_CREATE",
+            &create(&root, READ_CHANNEL, &title),
+        )
+        .await;
+        dispatch(
+            &mut session,
+            &state,
+            PROVIDER,
+            true,
+            None,
+            "THREAD_CREATE",
+            &thread(root.as_str(), READ_CHANNEL),
+        )
+        .await;
+        dispatch(
+            &mut session,
+            &state,
+            PROVIDER,
+            true,
+            None,
+            "MESSAGE_CREATE",
+            &create(&answer, root.as_str(), "the answer"),
+        )
+        .await;
+
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(tail.len(), 2, "{tail:?}");
+        assert!(
+            tail.iter().all(|live| live
+                .message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_some())),
+            "a Gateway create reached the hub unclassed: {tail:?}"
         );
     }
 }

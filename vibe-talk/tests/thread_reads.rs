@@ -305,6 +305,9 @@ fn deps(chat: Arc<dyn ChatClient>, summarizer: Arc<FakeSummarizer>) -> ThreadDep
     ThreadDeps {
         cache: None,
         chat,
+        // No server behind these deps, so naming classes from the store and
+        // the page alone; nothing here is infrastructure.
+        state: None,
         store: Arc::new(FakeStore::new()),
         summarizer,
         version: Arc::from("thread-reads-test"),

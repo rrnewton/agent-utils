@@ -381,18 +381,38 @@ struct RawPage {
     next_before: Option<String>,
 }
 
+/// One Flat root as the page's evidence names it (`#3470`): the thread id
+/// where this server can hold an id for the root, and that id itself where
+/// the thread is owed a later read. A root with no such id is anonymous in
+/// the shortfall rather than named by a `ts` nothing else here can place.
+struct CountedRoot {
+    thread: Option<String>,
+    root_id: Option<MessageId>,
+}
+
+impl CountedRoot {
+    fn of(root: &Raw) -> Self {
+        let root_id = ids::message_id_from_ts(&root.ts);
+        Self {
+            thread: root_id.as_ref().map(|_| root.ts.clone()),
+            root_id,
+        }
+    }
+}
+
 /// Where one thread's replies on a Flat page came from.
 enum Replies {
     /// The server's own copy, whole: messages, not yet in the page.
     Held(Vec<Message>),
-    /// Read upstream: what the root counts, and the newest replies read.
-    Upstream(u64, Vec<Raw>),
+    /// Read upstream: which thread, what its root counts, and the newest
+    /// replies read.
+    Upstream(CountedRoot, u64, Vec<Raw>),
     /// Not read: past [`FLAT_UPSTREAM_THREADS`], or after a rate limit stopped this read's
     /// reads. The root (when it names one) is owed a later read (`#2278`).
-    Skipped(Option<MessageId>),
+    Skipped(CountedRoot),
     /// The read failed; the thread is left out of the page rather than failing it, and
     /// owed a later read (`#2278`).
-    Failed(Option<MessageId>, ChatError),
+    Failed(CountedRoot, ChatError),
 }
 
 /// How many threads one All read may read upstream that cost a call — a thread its memory cannot
@@ -496,9 +516,7 @@ impl HttpSlackClient {
             (None, Some(after)) => self.history_oldest_after(conversation, after, want).await?,
             (None, None) => self.history_newest(conversation, before, want).await?.real,
         };
-        if raws.iter().any(Raw::is_thread_root) {
-            self.mark_threaded(conversation);
-        }
+        self.note_thread_roots(conversation, raws.iter().filter(|raw| raw.is_thread_root()));
         Ok(self.messages(channel, &raws).await)
     }
 
@@ -606,7 +624,7 @@ impl HttpSlackClient {
         let (mut raws, thread) = if request.view == TimelineView::Thread {
             let thread = thread_ts(request.thread_id.as_deref().unwrap_or_default())?;
             let root = self.thread_root(conversation, &thread).await?;
-            self.mark_threaded(conversation);
+            self.note_thread_roots(conversation, std::iter::once(&root));
             let raws = self
                 .replies_oldest_after(conversation, &thread, Some(after), limit + 1)
                 .await?;
@@ -622,16 +640,28 @@ impl HttpSlackClient {
         raws.sort_by_key(|raw| raw.micros);
         raws.dedup_by_key(|raw| raw.micros);
         let more = raws.len() > limit;
+        // Before the cut, so a root in the one row past the limit is a
+        // thread this read saw rather than one it threw away (`#3470`).
+        self.note_thread_roots(conversation, raws.iter().filter(|raw| raw.is_thread_root()));
         raws.truncate(limit);
-        if raws.iter().any(Raw::is_thread_root) {
-            self.mark_threaded(conversation);
-        }
         let next = raws
             .last()
             .map_or_else(|| ids::micros_ts(after), |raw| raw.ts.clone());
+        let messages = self.messages(channel, &raws).await;
+        // A delta's rows are only what changed, so the count needs its own
+        // basis (`#3470`): the verified thread for a thread delta, and
+        // every remembered root for Main, whose bool is the sticky one.
+        // The bool comes from the evidence itself, since a read running
+        // beside this one could otherwise clear the memory between the
+        // two questions and leave them disagreeing.
+        let counted = match &thread {
+            Some(summary) => vec![summary.clone()],
+            None => self.sticky_summaries(channel, conversation),
+        };
         Ok(TimelinePage {
-            messages: self.messages(channel, &raws).await,
-            has_threads: thread.is_some() || self.is_threaded(conversation),
+            messages,
+            has_threads: !counted.is_empty(),
+            counted_threads: Some(counted),
             thread,
             next_after: Some(self.forward_cursor(channel, request, next)?),
             delta: Some(TimelineDelta {
@@ -658,9 +688,12 @@ impl HttpSlackClient {
                 let page = self
                     .main_raw(channel, conversation, request, cursor.as_ref(), limit)
                     .await?;
+                let messages = self.messages(channel, &page.raws).await;
+                let counted = self.sticky_summaries(channel, conversation);
                 Ok(TimelinePage {
-                    messages: self.messages(channel, &page.raws).await,
-                    has_threads: self.is_threaded(conversation),
+                    messages,
+                    has_threads: !counted.is_empty(),
+                    counted_threads: Some(counted),
                     has_more: page.has_more,
                     next_before: page.next_before,
                     ..TimelinePage::default()
@@ -677,7 +710,7 @@ impl HttpSlackClient {
             TimelineView::Thread => {
                 let thread = thread_ts(request.thread_id.as_deref().unwrap_or_default())?;
                 let root = self.thread_root(conversation, &thread).await?;
-                self.mark_threaded(conversation);
+                self.note_thread_roots(conversation, std::iter::once(&root));
                 let page = self
                     .thread_raw(
                         channel,
@@ -688,9 +721,11 @@ impl HttpSlackClient {
                         limit,
                     )
                     .await?;
+                let summary = self.summary(channel, &root).await;
                 Ok(TimelinePage {
                     messages: self.messages(channel, &page.raws).await,
-                    thread: Some(self.summary(channel, &root).await),
+                    counted_threads: Some(vec![summary.clone()]),
+                    thread: Some(summary),
                     has_threads: true,
                     has_more: page.has_more,
                     next_before: page.next_before,
@@ -724,6 +759,9 @@ impl HttpSlackClient {
         if request.view == TimelineView::Threads {
             return Ok(TimelinePage {
                 thread: Some(summary),
+                // No child threads is a counted fact here, not an unknown
+                // (`#3470`): the scope stands beside it in `thread`.
+                counted_threads: Some(Vec::new()),
                 ..TimelinePage::default()
             });
         }
@@ -741,6 +779,7 @@ impl HttpSlackClient {
             messages: self.messages(channel, &page.raws).await,
             thread: Some(summary),
             has_threads: false,
+            counted_threads: Some(Vec::new()),
             has_more: page.has_more,
             next_before: page.next_before,
             ..TimelinePage::default()
@@ -760,11 +799,10 @@ impl HttpSlackClient {
         let run = self.history_newest(conversation, before, limit + 1).await?;
         let mut raws = run.real;
         let overflow = raws.len() > limit;
+        // Before the overflow goes, for the forward read's reason.
+        self.note_thread_roots(conversation, raws.iter().filter(|raw| raw.is_thread_root()));
         if overflow {
             raws.drain(..raws.len() - limit);
-        }
-        if raws.iter().any(Raw::is_thread_root) {
-            self.mark_threaded(conversation);
         }
         // On its page budget the walk stopped short, not at the end: continue from where it
         // stopped, which is at or before the oldest message returned.
@@ -879,26 +917,26 @@ impl HttpSlackClient {
                     }
                     let ordering = std::sync::atomic::Ordering::SeqCst;
                     // A root parsed from Slack always converts; without an id there is
-                    // nothing to name as owed, and the notice's count still says so.
-                    let root_id = ids::message_id_from_ts(&root.ts);
+                    // nothing to name as owed, and the shortfall counts it anonymously.
+                    let counted = CountedRoot::of(root);
                     if !self.flat_free(conversation, root) {
                         // Past the budget a costly thread is owed, not begun: every thread already
                         // being read still runs to its answer and is kept (`#2433`).
                         if super::budget::past_deadline(tokio::time::Instant::now()) {
                             out_of_time.fetch_add(1, ordering);
-                            return Replies::Skipped(root_id);
+                            return Replies::Skipped(counted);
                         }
                         if stopped.load(ordering) || costly.fetch_add(1, ordering) >= upstream_cap {
-                            return Replies::Skipped(root_id);
+                            return Replies::Skipped(counted);
                         }
                     }
                     match self.flat_replies(conversation, root).await {
-                        Ok(read) => Replies::Upstream(root.reply_count(), read),
+                        Ok(read) => Replies::Upstream(counted, root.reply_count(), read),
                         Err(error) => {
                             if matches!(error.cause(), ChatError::RateLimited(_)) {
                                 stopped.store(true, ordering);
                             }
-                            Replies::Failed(root_id, error)
+                            Replies::Failed(counted, error)
                         }
                     }
                 }
@@ -908,24 +946,44 @@ impl HttpSlackClient {
         let mut raws = page.raws;
         let mut held = Vec::new();
         let mut owed_threads = Vec::new();
-        let (mut cut, mut skipped, mut failed) = (0_usize, 0_usize, 0_usize);
+        // The notice's counts with the threads behind them (`#3470`). A
+        // thread the copy held whole is in neither list: it's only offered
+        // where its root counts no more than the cap, and all of it came.
+        let mut shortfall = crate::threads::FlatShortfall {
+            cap: FLAT_MAX_REPLIES,
+            ..crate::threads::FlatShortfall::default()
+        };
+        let (mut skipped, mut failed) = (0_usize, 0_usize);
         let mut upstream = 0_usize;
         let mut failure = None;
         for read in replies {
             match read {
                 Replies::Held(messages) => held.extend(messages),
-                Replies::Upstream(count, read) => {
+                Replies::Upstream(counted, count, read) => {
                     upstream += 1;
-                    cut += usize::from(count > FLAT_MAX_REPLIES as u64);
+                    if count > FLAT_MAX_REPLIES as u64 {
+                        match counted.thread {
+                            Some(thread) => shortfall.long.push(thread),
+                            None => shortfall.long_anonymous += 1,
+                        }
+                    }
                     raws.extend(read);
                 }
-                Replies::Skipped(root) => {
+                Replies::Skipped(counted) => {
                     skipped += 1;
-                    owed_threads.extend(root);
+                    match counted.thread {
+                        Some(thread) => shortfall.unread.push(thread),
+                        None => shortfall.unread_anonymous += 1,
+                    }
+                    owed_threads.extend(counted.root_id);
                 }
-                Replies::Failed(root, error) => {
+                Replies::Failed(counted, error) => {
                     failed += 1;
-                    owed_threads.extend(root);
+                    match counted.thread {
+                        Some(thread) => shortfall.unread.push(thread),
+                        None => shortfall.unread_anonymous += 1,
+                    }
+                    owed_threads.extend(counted.root_id);
                     failure.get_or_insert(error);
                 }
             }
@@ -965,12 +1023,17 @@ impl HttpSlackClient {
         messages.sort_by_key(|message| {
             ids::ts_from_message_id(&message.id).and_then(|ts| ids::ts_micros(&ts))
         });
+        let counted = self.sticky_summaries(channel, conversation);
         Ok(TimelinePage {
             messages,
-            has_threads: self.is_threaded(conversation),
+            has_threads: !counted.is_empty(),
+            counted_threads: Some(counted),
             has_more: page.has_more,
             next_before: page.next_before,
-            notice: flat_notice(cut, skipped + failed),
+            // The shortfall's own sentence, so the words and the evidence
+            // can't disagree about what was counted (`#3470`).
+            notice: shortfall.notice(),
+            flat_shortfall: Some(shortfall),
             held: held_ids,
             owed_threads,
             ..TimelinePage::default()
@@ -1018,9 +1081,7 @@ impl HttpSlackClient {
         let want = usize::from(limit.max(1));
         let run = self.history_newest(conversation, None, want).await?;
         let mut raws = run.real;
-        if raws.iter().any(Raw::is_thread_root) {
-            self.mark_threaded(conversation);
-        }
+        self.note_thread_roots(conversation, raws.iter().filter(|raw| raw.is_thread_root()));
         // How far back the window reaches: to its oldest message when it is full, to where a walk
         // that ran out of pages stopped, and otherwise to the beginning of the conversation.
         let reach = if raws.len() >= want {
@@ -1304,10 +1365,14 @@ impl HttpSlackClient {
                 scan
             }
         };
-        if !roots.is_empty() {
-            self.mark_threaded(conversation);
-        }
+        self.note_thread_roots(conversation, roots.iter());
         let has_threads = !roots.is_empty();
+        // The scan whole, before the cursor and the limit below cut it to
+        // a page (`#3470`): `has_threads` is the scan's, and a sole hidden
+        // thread past the limit has to be in the evidence for a recount to
+        // know the bool rested on it. Not the sticky memory, which may
+        // hold older threads this scan didn't reach and didn't count.
+        let scanned_roots = roots.clone();
         let key = |raw: &Raw| (raw.activity_micros(), raw.micros);
         roots.retain(|raw| boundary.is_none_or(|boundary| key(raw) < boundary));
         let has_more = roots.len() > limit;
@@ -1327,6 +1392,7 @@ impl HttpSlackClient {
         Ok(TimelinePage {
             threads,
             has_threads,
+            counted_threads: Some(self.counted_summaries(channel, &scanned_roots)),
             has_more,
             next_before,
             notice: (!complete).then(|| {
@@ -1465,6 +1531,43 @@ impl HttpSlackClient {
             .await
             .into_iter()
             .next();
+        Self::summary_of(root, message)
+    }
+
+    /// The threads a page counted, as summaries of `roots` (`#3470`).
+    ///
+    /// Roots convert from what the client already holds
+    /// ([`HttpSlackClient::remembered_messages`]), so evidence costs no
+    /// provider call however many threads a scan or the sticky memory
+    /// names. A root that won't convert — no author of any kind, or an
+    /// instant this server can't hold an id for — still names its thread,
+    /// with no root and the neutral title [`title`] gives it (a shared
+    /// file's name where the root said nothing at all), never a title
+    /// derived from words the summary withholds.
+    pub(super) fn counted_summaries(
+        &self,
+        channel: &ChannelId,
+        roots: &[Raw],
+    ) -> Vec<ThreadSummary> {
+        roots
+            .iter()
+            .zip(self.remembered_messages(channel, roots))
+            .map(|(root, message)| Self::summary_of(root, message))
+            .collect()
+    }
+
+    /// What `conversation`'s sticky `has_threads` was counted from: every
+    /// root this client has seen there (`#3470`).
+    pub(super) fn sticky_summaries(
+        &self,
+        channel: &ChannelId,
+        conversation: &str,
+    ) -> Vec<ThreadSummary> {
+        let roots = self.thread_roots(conversation);
+        self.counted_summaries(channel, &roots)
+    }
+
+    fn summary_of(root: &Raw, message: Option<Message>) -> ThreadSummary {
         ThreadSummary {
             class: message
                 .as_ref()
@@ -2135,40 +2238,6 @@ impl HttpSlackClient {
     }
 }
 
-/// The notice of an All page some of whose threads' replies it does not carry: `long` threads with
-/// more replies than it brings, and `unread` threads not read this time (`#611
-/// timeline-read-failures`). In threads, not pages (`#578 search-status-clarity`); its opening words
-/// are the ones the page recognises (`BOUNDED_ALL_NOTICE`), which tell it not to take a reply All
-/// lacks for deleted.
-fn flat_notice(long: usize, unread: usize) -> Option<String> {
-    let threads = |n: usize, one: &str, many: &str| {
-        if n == 1 {
-            format!("1 thread here {one}")
-        } else {
-            format!("{n} threads here {many}")
-        }
-    };
-    let mut parts = Vec::new();
-    if long > 0 {
-        parts.push(format!(
-            "{} more than {FLAT_MAX_REPLIES} replies, and All brings the newest {FLAT_MAX_REPLIES} of each",
-            threads(long, "has", "have")
-        ));
-    }
-    if unread > 0 {
-        parts.push(format!(
-            "{} not read just now",
-            threads(unread, "was", "were")
-        ));
-    }
-    (!parts.is_empty()).then(|| {
-        format!(
-            "Some threads' replies are not in All: {}; open a thread to read all of it.",
-            parts.join("; ")
-        )
-    })
-}
-
 fn encode_directory(cursor: &DirectoryCursor) -> Result<String, ChatError> {
     serde_json::to_vec(cursor)
         .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
@@ -2177,9 +2246,18 @@ fn encode_directory(cursor: &DirectoryCursor) -> Result<String, ChatError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use axum::http::Uri;
+    use axum::response::IntoResponse as _;
+    use axum::{Json, Router};
     use serde_json::json;
 
-    use super::{flat_upstream_cap, root_says_replies_after, Raw};
+    use super::{flat_upstream_cap, root_says_replies_after, Raw, FLAT_MAX_REPLIES};
+    use crate::chat::ChatClient as _;
+    use crate::model::ChannelId;
+    use crate::slack::{HttpSlackClient, SlackConfig};
+    use crate::threads::{TimelineRequest, TimelineView};
 
     fn root(fields: serde_json::Value) -> Raw {
         let mut value = json!({"type": "message", "ts": "1700000000.000100", "text": "root"});
@@ -2239,5 +2317,164 @@ mod tests {
         ] {
             assert_eq!(flat_upstream_cap(reason), FLAT_UPSTREAM_THREADS, "{reason}");
         }
+    }
+
+    /// Five roots, the most recently active of them longer than an All read
+    /// brings, answered whole by history and one reply at a time by
+    /// `conversations.replies`. Returns the client, the roots' `ts` oldest
+    /// activity first, and the server to keep alive.
+    async fn five_threads() -> (HttpSlackClient, Vec<String>, tokio::task::JoinHandle<()>) {
+        let roots: Vec<serde_json::Value> = (0..5_i64)
+            .map(|i| {
+                let ts = format!("{}.000100", 1_700_000_000 + i * 10);
+                json!({"type":"message","ts":ts,"thread_ts":ts,"user":"UADA00001",
+                    "user_profile":{"display_name":"Ada"},
+                    "text":format!("root {i}"),
+                    "reply_count":if i == 4 { 80 } else { 1 },
+                    "latest_reply":format!("{}.000200", 1_700_001_000 + i * 10)})
+            })
+            .collect();
+        let ids: Vec<String> = roots
+            .iter()
+            .map(|root| root["ts"].as_str().expect("ts").to_owned())
+            .collect();
+        let held = Arc::new(roots);
+        let app = Router::new().fallback(move |uri: Uri, body: axum::body::Bytes| {
+            let held = Arc::clone(&held);
+            async move {
+                let answer = if uri.path().ends_with("conversations.history") {
+                    json!({"ok":true,"messages":held.iter().rev().collect::<Vec<_>>(),
+                        "has_more":false})
+                } else if uri.path().ends_with("conversations.replies") {
+                    let body = String::from_utf8_lossy(&body);
+                    let root = held
+                        .iter()
+                        .find(|root| {
+                            body.split('&').any(|pair| {
+                                pair == format!("ts={}", root["ts"].as_str().expect("ts"))
+                            })
+                        })
+                        .expect("a thread this fake holds")
+                        .clone();
+                    let reply = json!({"type":"message","ts":root["latest_reply"],
+                        "thread_ts":root["ts"],"user":"UREPLIER1",
+                        "user_profile":{"display_name":"Replier"},"text":"a reply"});
+                    json!({"ok":true,"messages":[root, reply],"has_more":false})
+                } else {
+                    json!({"ok":false,"error":"unknown_method"})
+                };
+                Json(answer).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("server");
+        });
+        let client = HttpSlackClient::new(&SlackConfig {
+            provider_name: "Slack".to_owned(),
+            api_base: format!("http://{address}/api/"),
+            token: crate::config::Secret::new("test-token"),
+            owner_user_id: None,
+            request_timeout_seconds: 5,
+            channel_registration: false,
+            registered_channels_writable: false,
+            channel_discovery: false,
+            upstream_clear: false,
+            max_post_chars: None,
+            max_post_bytes: None,
+            workspace_url: None,
+        })
+        .expect("client");
+        (client, ids, server)
+    }
+
+    /// `#3470`: every Slack page names what its count rested on. The list
+    /// names its whole scan past the limit, a Main page holding one row
+    /// names every root the client remembers, and an All notice comes with
+    /// the long and unread threads behind its sentence.
+    #[tokio::test]
+    async fn slack_pages_name_the_threads_they_counted() {
+        use crate::read_reason::ReadReason;
+
+        let (client, ids, _server) = five_threads().await;
+        let channel = ChannelId("C0123ABCD".to_owned());
+        let read = |view, limit| {
+            let (client, channel) = (&client, &channel);
+            async move {
+                client
+                    .fetch_timeline(
+                        channel,
+                        &TimelineRequest {
+                            view,
+                            limit,
+                            ..TimelineRequest::default()
+                        },
+                    )
+                    .await
+            }
+        };
+        let counted = |page: &crate::threads::TimelinePage| {
+            page.counted_threads
+                .as_deref()
+                .expect("evidence")
+                .iter()
+                .map(|thread| thread.id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let list = read(TimelineView::Threads, 2).await.expect("the list");
+        assert_eq!(list.threads.len(), 2, "the limit cut the list itself");
+        assert_eq!(counted(&list), ids, "the scan whole, past the limit");
+        assert_eq!(
+            list.counted_threads.as_deref().expect("evidence")[0]
+                .root
+                .as_ref()
+                .map(|root| root.content.as_str()),
+            Some("root 0"),
+            "a root carries its words, which is where its title lives"
+        );
+
+        let main = read(TimelineView::Main, 1).await.expect("Main");
+        assert_eq!(main.messages.len(), 1);
+        assert!(main.has_threads);
+        assert_eq!(
+            counted(&main),
+            ids,
+            "the sticky bool names every root behind it, not the page's one row"
+        );
+
+        // A page poll reads three threads that cost a call, so the two least
+        // recently active go unread and the long one is among those read.
+        let flat = ReadReason::Poll
+            .scope(read(TimelineView::Flat, 10))
+            .await
+            .expect("All");
+        assert_eq!(counted(&flat), ids);
+        let shortfall = flat.flat_shortfall.as_ref().expect("the shortfall");
+        assert_eq!(shortfall.cap, FLAT_MAX_REPLIES);
+        assert_eq!(shortfall.long, [ids[4].clone()]);
+        assert_eq!(
+            shortfall.unread,
+            [ids[1].clone(), ids[0].clone()],
+            "the threads the costly bound left, most recently active first"
+        );
+        assert_eq!(
+            (shortfall.long_anonymous, shortfall.unread_anonymous),
+            (0, 0)
+        );
+        assert_eq!(flat.owed_threads.len(), 2);
+        assert_eq!(
+            flat.notice.as_deref(),
+            Some(
+                "Some threads' replies are not in All: 1 thread here has more than 50 \
+                 replies, and All brings the newest 50 of each; 2 threads here were not \
+                 read just now; open a thread to read all of it."
+            ),
+            "the sentence and the evidence count the same threads"
+        );
+        assert_eq!(shortfall.notice(), flat.notice);
     }
 }

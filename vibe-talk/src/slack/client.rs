@@ -4,7 +4,7 @@
 //! [`super::timeline`]; this file owns the one function that talks to the network, so the token,
 //! the rate-limit budget and the translation of Slack's `{ok:false}` answers live in one place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -88,8 +88,13 @@ const USER_CACHE_MAX: usize = 2000;
 const USER_CACHE_TTL: Duration = Duration::from_secs(3600);
 /// How long a failed lookup is remembered, so a missing scope does not cost a call per message.
 const USER_FAILURE_TTL: Duration = Duration::from_secs(300);
-/// Most conversations remembered as having threads.
+/// Most conversations whose thread roots are remembered.
 const THREADED_MAX: usize = 1000;
+/// Most thread roots remembered across every conversation (`#3470`). A
+/// thread list's scan finds at most a few thousand in one conversation, and
+/// each root is the message as Slack sent it, so this bounds the memory
+/// without being a number an ordinary deployment meets.
+const THREADED_ROOTS_MAX: usize = 8192;
 
 /// Slackbot's user id, the same in every workspace. `users.info` reports it with `is_bot: false`.
 const SLACKBOT_USER_ID: &str = "USLACKBOT";
@@ -218,9 +223,15 @@ pub struct HttpSlackClient {
     /// The names of channels messages mention without naming them. `#318 slack-mention-names`;
     /// see `super::mentions`.
     pub(super) channel_names: super::mentions::ChannelNames,
-    /// Conversations in which a thread root has been seen, so `has_threads` does not flicker
-    /// between pages that happen to contain none.
-    threaded: Mutex<HashSet<String>>,
+    /// The thread roots seen in each conversation, by their own instant, so `has_threads` does
+    /// not flicker between pages that happen to contain none — and so a page can name the
+    /// threads that bool was counted from (`#3470`), which a bare set of conversations
+    /// couldn't. The root as Slack sent it rather than an id, because its title is in its
+    /// words and a deployment with no message cache open has nowhere else to get them.
+    /// A remembered root may be older than the thread now stands, an edit included; the
+    /// latest sighting of a root replaces the earlier one, and a page's own rows are
+    /// fresher still where both stand.
+    threaded: Mutex<HashMap<String, BTreeMap<i64, Raw>>>,
     /// Stretches after a cursor proven to hold no real messages, so a walk that ran out of
     /// requests while crossing system events resumes rather than restarts. See `super::history`.
     pub(super) proven: Mutex<HashMap<(String, i64), (i64, Instant)>>,
@@ -340,7 +351,7 @@ impl HttpSlackClient {
             users: Mutex::new(HashMap::new()),
             group_members: GroupMembers::default(),
             channel_names: super::mentions::ChannelNames::default(),
-            threaded: Mutex::new(HashSet::new()),
+            threaded: Mutex::new(HashMap::new()),
             proven: Mutex::new(HashMap::new()),
             flat_memory: Mutex::default(),
             thread_scans: Mutex::default(),
@@ -943,24 +954,102 @@ impl HttpSlackClient {
             .clone()
     }
 
-    /// Note that `conversation` has threads.
-    pub(super) fn mark_threaded(&self, conversation: &str) {
+    /// Remember the thread roots a read saw in `conversation` (`#3470`).
+    ///
+    /// Every caller has the roots in hand — it filtered for them, or it read
+    /// the one root itself — so nothing here costs a call. The latest
+    /// sighting of a root replaces the earlier one, which is what keeps a
+    /// root edited since it was first seen from standing in its old words
+    /// once any later read meets it again.
+    ///
+    /// Past [`THREADED_MAX`] conversations or [`THREADED_ROOTS_MAX`] roots
+    /// the whole memory goes, as the set of conversations it replaces always
+    /// did. Clearing rather than evicting the oldest root is deliberate: an
+    /// evicted list would still look like everything a page counted, while
+    /// the one ordinary thread among many hidden ones could be exactly the
+    /// root that went. A cleared memory counts from what the read in hand
+    /// saw, and says so by naming only that.
+    pub(super) fn note_thread_roots<'a>(
+        &self,
+        conversation: &str,
+        roots: impl IntoIterator<Item = &'a Raw>,
+    ) {
+        let mut fresh: BTreeMap<i64, Raw> = BTreeMap::new();
+        for root in roots {
+            fresh.insert(root.micros, root.clone());
+        }
+        if fresh.is_empty() {
+            return;
+        }
         let mut threaded = self
             .threaded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if threaded.len() >= THREADED_MAX {
+        let held: usize = threaded.values().map(BTreeMap::len).sum();
+        let added = threaded.get(conversation).map_or(fresh.len(), |known| {
+            fresh.keys().filter(|at| !known.contains_key(at)).count()
+        });
+        if added > 0
+            && (held + added > THREADED_ROOTS_MAX
+                || (threaded.len() >= THREADED_MAX && !threaded.contains_key(conversation)))
+        {
             threaded.clear();
         }
-        threaded.insert(conversation.to_owned());
+        threaded
+            .entry(conversation.to_owned())
+            .or_default()
+            .extend(fresh);
     }
 
-    /// Whether a thread root has been seen in `conversation`.
-    pub(super) fn is_threaded(&self, conversation: &str) -> bool {
+    /// The thread roots seen in `conversation`, oldest first: the whole
+    /// basis of a sticky `has_threads`, for the page to carry (`#3470`).
+    pub(super) fn thread_roots(&self, conversation: &str) -> Vec<Raw> {
         self.threaded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(conversation)
+            .get(conversation)
+            .map(|roots| roots.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// `raws` as messages from what this client already holds, one place per
+    /// raw and `None` where [`Raw::to_message`] can't make one (`#3470`).
+    ///
+    /// No lookup: a remembered root is evidence for a recount, never a row
+    /// anybody reads, so naming its author from the name cache where a name
+    /// stands — and by id where none does — is enough. Going through
+    /// [`Self::messages`] instead would put `users.info` calls behind every
+    /// Main page for authors whose names had aged out, which is a real
+    /// provider cost for a list that never leaves the server. The root's own
+    /// words are the same either way, and those are what a title is judged
+    /// from.
+    pub(super) fn remembered_messages(
+        &self,
+        channel: &ChannelId,
+        raws: &[Raw],
+    ) -> Vec<Option<Message>> {
+        let resolved: HashMap<String, (String, bool)> = self
+            .users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|(id, cached)| {
+                cached
+                    .name
+                    .clone()
+                    .map(|name| (id.clone(), (name, cached.is_bot)))
+            })
+            .collect();
+        let channels: HashMap<String, String> = self
+            .channel_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|(id, (name, _))| name.clone().map(|name| (id.clone(), name)))
+            .collect();
+        raws.iter()
+            .map(|raw| raw.to_message(channel, &resolved, &channels, self.owner_user_id.as_deref()))
+            .collect()
     }
 
     /// Whether `id`'s name is in the cache, found or not, and still trusted: looking it up costs no
@@ -1411,6 +1500,17 @@ impl ChatClient for HttpSlackClient {
 
     fn self_author_id(&self) -> Option<String> {
         self.self_id()
+    }
+
+    fn self_author(&self) -> crate::chat::SelfAuthor {
+        // Pending rather than unavailable (`#3470`): `auth.test` names the
+        // token's account, and startup spawns an identity check for every
+        // provider, so an unknown account here is one that read hasn't
+        // answered yet — or one a first post will teach.
+        self.self_id().map_or(
+            crate::chat::SelfAuthor::Pending,
+            crate::chat::SelfAuthor::Known,
+        )
     }
 
     fn posting_identity(&self) -> Option<crate::chat::ChatIdentity> {
@@ -2339,6 +2439,23 @@ mod tests {
             workspace_url: None,
         })
         .expect("client")
+    }
+
+    /// `#3470`: Slack's account is pending until `auth.test` or a first post
+    /// teaches it, never unavailable, so a once-only decision waits it out.
+    #[test]
+    fn a_slack_self_account_is_pending_until_it_is_learned() {
+        use crate::chat::SelfAuthor;
+
+        let client = client();
+        assert_eq!(client.self_author(), SelfAuthor::Pending);
+        assert_eq!(client.self_author().id(), None);
+        client.learn_self("UBOT00001");
+        assert_eq!(
+            client.self_author(),
+            SelfAuthor::Known("UBOT00001".to_owned())
+        );
+        assert_eq!(client.self_author().id(), Some("UBOT00001"));
     }
 
     /// `#2962 vibe-talk-restart-reprove-serve-stale`: the fingerprint moves with

@@ -626,7 +626,11 @@ fn a_second_held_reply_makes_an_exact_count_a_lower_bound() {
         !root_count.reply_count_exact,
         "a count the held replies outgrew is a lower bound, not exact"
     );
-    let list = fx.cache.thread_list(&fx.chan, 10).served().expect("listed");
+    let list = fx
+        .cache
+        .thread_list(&fx.chan, 10, &crate::classification::Excluded::default())
+        .served()
+        .expect("listed");
     let (record, _) = list
         .threads
         .iter()

@@ -165,7 +165,8 @@ pub fn definition_week_of_root(root: &crate::model::Message) -> Option<String> {
 /// the provider holds separately, and only when the root can't explain it:
 /// Slack summaries, cache-built lists and pinned threads all derive their
 /// title from the root's first line ([`crate::threads::root_title`], or a
-/// line of the root a bridge cut its own way), and the fixed title fits
+/// line of the root a bridge cut its own way, markdown and all), and the
+/// fixed title fits
 /// easily inside that cut. Without this check, a long root discussing this
 /// very feature with the title on its first line — or under a quote —
 /// would class its whole conversation, which is the whole-text rule
@@ -184,14 +185,127 @@ pub fn definition_week_of_summary(summary: &crate::threads::ThreadSummary) -> Op
         if let Some(week) = definition_week_of_root(root) {
             return Some(week);
         }
-        let title = summary.title.trim();
-        if summary.title == crate::threads::root_title(root)
-            || root.content.lines().any(|line| line.trim() == title)
-        {
+        if root_explains_title(root, &summary.title) {
             return None;
         }
     }
     definition_week_of_title(&summary.title)
+}
+
+/// The name a provider holds separately for a summary's thread, when the
+/// summary proves it's holding one (`#3470`).
+///
+/// What the message copy keeps on a thread record, and the only thing it may
+/// keep: a title the root can explain isn't a held name at all, it's this
+/// server's or a bridge's derivation from that root, and storing it would
+/// let a later read class a conversation from a title nobody held. So a
+/// rooted summary answers here only where [`root_explains_title`] says no,
+/// while a rootless summary's title stands on its own under the same
+/// obligation [`definition_week_of_summary`] states — whoever built it gave
+/// a held name or a neutral fallback, never a derivation from a root it
+/// withheld. The name comes back trimmed, and an empty one is no name.
+///
+/// Keeping it doesn't decide anything. The copy hands it back as a summary,
+/// root attached where it holds one whole, and [`definition_week_of_summary`]
+/// judges it again — which is what stops a name kept while the root was
+/// missing from classing the thread once the root turns up and explains it.
+#[must_use]
+pub(crate) fn held_name_of_summary(summary: &crate::threads::ThreadSummary) -> Option<String> {
+    let title = summary.title.trim();
+    if title.is_empty()
+        || summary
+            .root
+            .as_ref()
+            .is_some_and(|root| root_explains_title(root, title))
+    {
+        return None;
+    }
+    Some(title.to_owned())
+}
+
+/// Whether `root` can explain `title` as a title derived from it.
+///
+/// This server's own derivation counts, and so does any line of the root a
+/// bridge could have cut its own way: trimmed, with the markdown a line
+/// wears taken off, and cut to a title's length if it runs past it. The
+/// markdown half is the one that used to leak. Only a leading quote came off
+/// through [`crate::threads::root_title`], so a bridge that stripped the
+/// marks from a quoted line further down — or from a heading, a bullet or a
+/// bold line — handed back the fixed title exactly, and the guard that was
+/// supposed to refuse derived titles let it class the conversation whole.
+fn root_explains_title(root: &crate::model::Message, title: &str) -> bool {
+    let title = title.trim();
+    if title.is_empty() {
+        return true;
+    }
+    if crate::threads::root_title(root) == title {
+        return true;
+    }
+    let named = crate::model::MentionName::write_names(&root.content, &root.mentions, "@");
+    named.lines().any(|line| {
+        let bare = line_without_markdown(line);
+        bare == title || crate::threads::title_from_line(bare) == title
+    })
+}
+
+/// One line of a root with the markdown it wears taken off: quote marks,
+/// heading hashes, a bullet or an ordered marker, a checkbox, and a matching
+/// pair of emphasis marks around the whole line. Prefixes come off in a loop,
+/// because a quoted bulleted heading is still one line somebody wrote.
+fn line_without_markdown(line: &str) -> &str {
+    let mut line = line.trim();
+    loop {
+        let before = line;
+        // A quote, however deep, and a heading of one to six hashes.
+        while let Some(rest) = line.strip_prefix('>') {
+            line = rest.trim_start();
+        }
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) {
+            if let Some(rest) = line[hashes..].strip_prefix(|c: char| c.is_whitespace()) {
+                line = rest.trim_start();
+            }
+        }
+        // A bullet, an ordered marker, and the checkbox either may carry.
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("+ "))
+            .or_else(|| line.strip_prefix("* "))
+        {
+            line = rest.trim_start();
+        } else {
+            let digits = line.chars().take_while(char::is_ascii_digit).count();
+            if digits > 0 {
+                if let Some(rest) = line[digits..]
+                    .strip_prefix(". ")
+                    .or_else(|| line[digits..].strip_prefix(") "))
+                {
+                    line = rest.trim_start();
+                }
+            }
+        }
+        if let Some(rest) = line
+            .strip_prefix("[ ] ")
+            .or_else(|| line.strip_prefix("[x] "))
+            .or_else(|| line.strip_prefix("[X] "))
+        {
+            line = rest.trim_start();
+        }
+        // Emphasis around the whole line, longest marks first.
+        for mark in ["**", "__", "~~", "*", "_", "`"] {
+            if let Some(rest) = line
+                .strip_prefix(mark)
+                .and_then(|rest| rest.strip_suffix(mark))
+                .filter(|rest| !rest.is_empty())
+            {
+                line = rest.trim();
+                break;
+            }
+        }
+        if line == before {
+            return line;
+        }
+    }
 }
 
 /// The week of a fixed definition title, or `None`.
@@ -353,6 +467,45 @@ mod tests {
             )),
             None
         );
+        // Nor does one that strips the markdown a line wears (`#3470`).
+        // Only a leading quote came off through `root_title`, so each of
+        // these handed back the fixed title exactly and classed the
+        // conversation whole.
+        for content in [
+            format!("about the feature\n> {fixed}\nmore"),
+            format!("> someone said\n> > {fixed}"),
+            format!("# {fixed}\nmore"),
+            format!("### {fixed}"),
+            format!("- {fixed}\n- and another"),
+            format!("* {fixed}"),
+            format!("1. {fixed}\n2. more"),
+            format!("2) {fixed}"),
+            format!("- [ ] {fixed}"),
+            format!("- [x] {fixed}"),
+            format!("**{fixed}**\nmore"),
+            format!("__{fixed}__"),
+            format!("*{fixed}*"),
+            format!("~~{fixed}~~"),
+            format!("`{fixed}`"),
+            format!("> - **{fixed}**"),
+        ] {
+            let held = summary(fixed.clone(), Some(root(&content)));
+            assert_eq!(
+                definition_week_of_summary(&held),
+                None,
+                "{content:?} classed by a title a bridge stripped bare"
+            );
+            assert_eq!(
+                held_name_of_summary(&held),
+                None,
+                "{content:?} left a derived title for the copy to keep"
+            );
+        }
+        // A line that's merely long, cut to a title's length by whoever
+        // derived it, is explained the same way.
+        let long = format!("> {fixed} and a great deal more besides, at some length here");
+        let cut = crate::threads::title_from_line(line_without_markdown(&long));
+        assert_eq!(held_name_of_summary(&summary(cut, Some(root(&long)))), None);
 
         // What does class: a root standing alone before any thread record
         // exists, a name the provider holds apart from the first message,
@@ -377,6 +530,30 @@ mod tests {
         assert_eq!(
             definition_week_of_summary(&summary("Thread".to_owned(), None)),
             None
+        );
+        // What the copy may keep: a name the root can't explain, and a
+        // rootless name on its own. An ordinary forum name counts here,
+        // since keeping it decides nothing.
+        assert_eq!(
+            held_name_of_summary(&summary(
+                fixed.clone(),
+                Some(root("Definition requests for this week go here.")),
+            ))
+            .as_deref(),
+            Some(fixed.as_str())
+        );
+        assert_eq!(
+            held_name_of_summary(&summary("  Weekly planning  ".to_owned(), None)).as_deref(),
+            Some("Weekly planning")
+        );
+        assert_eq!(held_name_of_summary(&summary("   ".to_owned(), None)), None);
+        assert_eq!(
+            held_name_of_summary(&summary(
+                "Definition requests for this week go here.".to_owned(),
+                Some(root("Definition requests for this week go here.")),
+            )),
+            None,
+            "the root's own first line isn't a held name"
         );
         // The root answers before a held name that disagrees with it, and a
         // reply quoting the title exactly classes nothing at all.

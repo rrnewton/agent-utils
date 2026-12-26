@@ -1162,17 +1162,39 @@ async fn a_store_that_cannot_be_read_never_gives_a_thread_a_second_name() {
     let names_before = page_names(&page);
 
     // A restart, so nothing is in memory, and the store's next read fails.
+    // The classification arrives already loaded, as a route hands it over,
+    // because `fail_next` fails whatever operation comes first: left to
+    // load its own, `annotate` would spend the failure there and return
+    // before ever looking a name up, and every assertion below would pass
+    // for a reason this test isn't about (`#3470` cold review, T2).
     let names = Arc::new(unpaced());
+    let classification =
+        vibe_talk::classification::Classification::load(&*h.state.store, &channel())
+            .await
+            .expect("the channel classes before the failure is armed");
     h.store.fail_next("the disk is busy");
     let (request, mut page) = thread_page(&h.threads).await;
     names
-        .annotate(&deps, &channel(), &request, &mut page, true, None)
+        .annotate(
+            &deps,
+            &channel(),
+            &request,
+            &mut page,
+            true,
+            Some(&classification),
+        )
         .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         page_names(&page)[0].1,
         None,
         "the name that could not be read is not invented"
+    );
+    assert_eq!(
+        page_names(&page)[1].1,
+        names_before[1].1,
+        "the lookup behind the failed one still ran, so the failure landed \
+         on a name lookup rather than on the way in"
     );
     assert_eq!(
         names.pending() + names.named(),

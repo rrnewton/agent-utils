@@ -480,12 +480,26 @@ fn now_seconds() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
-/// What naming a thread needs from the server, gathered so the background work holds no
-/// reference to the whole server state.
+/// What naming a thread needs from the server, gathered at the call that queues it.
 #[derive(Clone)]
 pub struct ThreadDeps {
     /// Where the thread's messages are read from.
     pub chat: Arc<dyn ChatClient>,
+    /// The server state classification resolves through (`#3470
+    /// system-raw-surfaces`), when naming is running inside a server.
+    ///
+    /// Naming can't re-derive surfacing from the store alone: a store-less
+    /// server remembers nothing between reads, so whether the owner joined
+    /// a weekly thread lives in the held replies, this process's landed
+    /// posts and the owner accounts, and [`crate::ops`] owns the one
+    /// resolver that reads all three. Rebuilding a narrower copy here would
+    /// drift from that resolver the first time either side changed, which
+    /// is how the sweep came to title-class a surfaced thread for good.
+    /// A clone is a bundle of `Arc`s, and a queued turn holds it only until
+    /// the turn settles. `None` is a caller with no server behind it (a
+    /// test building deps by hand); production always comes through
+    /// [`ThreadDeps::from_state`], which always sets it.
+    pub state: Option<crate::state::AppState>,
     /// The server's own message copy, for naming from what is already held (`#1563`).
     pub cache: Option<Arc<dyn ThreadCache>>,
     /// Where records are filed.
@@ -504,6 +518,7 @@ impl ThreadDeps {
     pub fn from_state(state: &crate::state::AppState) -> Self {
         Self {
             chat: Arc::clone(&state.chat),
+            state: Some(state.clone()),
             cache: Some(Arc::new(SinkThreadCache(Arc::clone(&state.message_cache)))),
             store: Arc::clone(&state.store),
             summarizer: Arc::clone(&state.summarizer),
@@ -886,6 +901,68 @@ fn unnamed(classification: &Classification, thread_id: &str) -> bool {
     classification.is_transcript(thread_id) || classification.is_system(thread_id)
 }
 
+/// The classification naming decides by when no route handed it one: the
+/// sweep's raw provider page, and the turn's own read (`#3467
+/// system-derived-exclude`, landed with `#3470 system-raw-surfaces`).
+///
+/// This goes through the resolved view every raw surface asks, taught what
+/// `page` proves, because the store and the page's titles aren't enough on
+/// their own. Without a store nothing remembers that the owner joined a
+/// weekly thread, and a surfacing only memory holds (a page reply that
+/// went out as the bot) is in no record either, so a narrower view
+/// title-classes that thread system on every sweep and every turn: the
+/// route considers it ordinary and queues it, and the turn then throws the
+/// queue entry away, for good. The held replies and this process's landed
+/// posts are what re-derive it, and they live behind the server state.
+///
+/// Nothing is recorded. Naming is a reader here, and the decision stands in
+/// memory for this sweep or this turn; the next read that may write records
+/// what it proves, and a store-less server simply derives it again, as
+/// every other surface does.
+///
+/// Deps with no server behind them ([`ThreadDeps::state`]) get the store
+/// and the page alone, since there's no copy, no hub and no owner test to
+/// ask. That shape can't re-derive surfacing, and the comment on the field
+/// says who builds it.
+async fn classification_for_naming(
+    deps: &ThreadDeps,
+    channel: &ChannelId,
+    page: &mut TimelinePage,
+    thread: Option<&str>,
+) -> Result<Classification, String> {
+    if let Some(state) = server_state(deps) {
+        // One thread's turn gets the thread view's resolver, which also
+        // finds a held root the read itself may not reach; a sweep page
+        // gets the page's.
+        let classed = match thread {
+            Some(thread) => {
+                crate::ops::classify_thread_page(&state, channel, page, thread, false).await
+            }
+            None => crate::ops::classification_for_page(&state, channel, page, false).await,
+        };
+        return classed.map_err(|error| error.to_string());
+    }
+    let mut classification = Classification::load(&*deps.store, channel)
+        .await
+        .map_err(|error| error.to_string())?;
+    classification
+        .observe_page(&*deps.store, page, false)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(classification)
+}
+
+/// The server state naming classifies through, with naming's own store in
+/// it. The two are the same `Arc` whenever deps come from
+/// [`ThreadDeps::from_state`] whole, and a caller that overrides the store
+/// afterwards (a test putting naming on a real SQLite file) shouldn't have
+/// classification quietly reading the store it replaced.
+fn server_state(deps: &ThreadDeps) -> Option<crate::state::AppState> {
+    let mut state = deps.state.clone()?;
+    state.store = Arc::clone(&deps.store);
+    Some(state)
+}
+
 /// Take the name and sentence off every summary, root and message of a thread
 /// nobody names, including one a bridge or an earlier naming pass gave it.
 /// Done before anything else `annotate` does, so the early return for a
@@ -1177,9 +1254,10 @@ impl ThreadNames {
     /// A route passes the classification it served the page by (`#3470`),
     /// so naming can't disagree with the rows about a surfacing only memory
     /// holds. The sweep has none — it annotates a raw provider page no route
-    /// ever touched — so it loads the store's and derives the page's titles
-    /// without recording them; surfacing isn't re-derived there, and a store
-    /// that can't answer names nothing, rather than naming infrastructure.
+    /// ever touched — so it resolves the same view itself, surfacing
+    /// included, without recording anything ([`classification_for_naming`]).
+    /// A store that can't answer names nothing, rather than naming
+    /// infrastructure.
     pub async fn annotate(
         self: &Arc<Self>,
         deps: &ThreadDeps,
@@ -1191,20 +1269,13 @@ impl ThreadNames {
     ) {
         let mut classification = match classed {
             Some(classification) => classification.clone(),
-            None => {
-                let mut classification = match Classification::load(&*deps.store, channel).await {
-                    Ok(classification) => classification,
-                    Err(error) => {
-                        tracing::warn!(%error, "a channel could not be classed; nothing on the page was named");
-                        return;
-                    }
-                };
-                if let Err(error) = classification.observe_page(&*deps.store, page, false).await {
+            None => match classification_for_naming(deps, channel, page, None).await {
+                Ok(classification) => classification,
+                Err(error) => {
                     tracing::warn!(%error, "a page could not be classed; nothing on it was named");
                     return;
                 }
-                classification
-            }
+            },
         };
         clear_unnamed(page, &classification);
         let max_lines = self
@@ -1293,11 +1364,33 @@ impl ThreadNames {
             // This door extends the page after the route excluded everything, so
             // a thread named before anyone classed it would come back through it,
             // names and all (`#3453`). The renamed summaries derive their own
-            // titles first, since one may be title-only and in no store yet.
-            match classification
-                .observe_summaries(&*deps.store, &renamed, false)
-                .await
-            {
+            // titles first, since one may be title-only and in no store yet,
+            // and then the held replies get their say about the ones that
+            // classed: the view was resolved before these summaries taught
+            // it anything, so a weekly thread the owner joined would
+            // otherwise leave the delta on the strength of its title alone.
+            let classed = async {
+                classification
+                    .observe_summaries(&*deps.store, &renamed, false)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Some(state) = server_state(deps) {
+                    let threads: Vec<String> =
+                        renamed.iter().map(|summary| summary.id.clone()).collect();
+                    crate::ops::surface_held_owner_replies(
+                        &state,
+                        channel,
+                        &mut classification,
+                        &threads,
+                        false,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            match classed {
                 Ok(()) => renamed.retain(|summary| !unnamed(&classification, &summary.id)),
                 Err(error) => {
                     tracing::warn!(%error, "renamed threads could not be classed; none joined the delta");
@@ -2002,31 +2095,26 @@ impl ThreadNames {
         // `#3453`: classed again at the turn, from the read itself, because the
         // queue only proves what was known when the thread was queued. A record
         // this server wrote since, or a root the queueing page didn't carry,
-        // shouldn't reach the model just because it waited.
-        let mut classification =
-            Classification::load(&*deps.store, channel)
+        // shouldn't reach the model just because it waited. The snapshot and
+        // the read go in as one page, so a name only the snapshot holds (a
+        // forum thread's) classes the thread before surfacing is asked, and
+        // an owner's reply in the read itself — or one only the copy holds,
+        // or a landing only memory remembers — surfaces it again here.
+        // Without that second half a store-less server queues the thread as
+        // ordinary and this recheck throws the entry away every time.
+        let mut read_page = TimelinePage {
+            thread: Some(snapshot.clone()),
+            messages: messages.clone(),
+            ..TimelinePage::default()
+        };
+        let classification =
+            classification_for_naming(deps, channel, &mut read_page, Some(&snapshot.id))
                 .await
                 .map_err(|error| {
                     TurnFailure::Other(SummaryError::Transport(format!(
-                        "the channel could not be classed, so nothing was named: {error}"
+                        "the thread could not be classed, so nothing was named: {error}"
                     )))
                 })?;
-        classification
-            .observe_summaries(&*deps.store, std::slice::from_ref(snapshot), false)
-            .await
-            .map_err(|error| {
-                TurnFailure::Other(SummaryError::Transport(format!(
-                    "the thread could not be classed, so nothing was named: {error}"
-                )))
-            })?;
-        classification
-            .observe_messages(&*deps.store, &messages, false)
-            .await
-            .map_err(|error| {
-                TurnFailure::Other(SummaryError::Transport(format!(
-                    "the thread could not be classed, so nothing was named: {error}"
-                )))
-            })?;
         if unnamed(&classification, &snapshot.id) {
             tracing::info!(
                 "a thread classed since it was queued was not named; no model call was spent"
@@ -3172,5 +3260,171 @@ mod tests {
                 assert_eq!((&thread.display_name, &thread.summary), (&None, &None));
             }
         }
+    }
+
+    /// Wait for a queued turn to land a name. Generous, since a hot machine
+    /// is the design case and the turn itself does no waiting.
+    async fn named_eventually(names: &ThreadNames, channel: &ChannelId, thread: &str) -> bool {
+        for _ in 0..500 {
+            if names.known_name(channel, thread).is_some() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_weekly_thread_the_owner_joined_is_named_without_a_store() {
+        // `#3470`, the cold review's S1. Nothing remembers the surfacing, so
+        // the queueing page and the turn's recheck each have to derive it
+        // again from the owner's reply. Before this, both classed from the
+        // store and the titles alone: the route queued the thread as
+        // ordinary and the turn threw the entry away, on every read, for
+        // good. The week nobody joined stands beside it as the control.
+        let summarizer = Arc::new(crate::summarize::fake::FakeSummarizer::naming_threads());
+        // The fake mints author ids in seeding order, and "owner" is the
+        // second author seeded below; the read asserts that rather than
+        // leaving it as lore.
+        let config = format!(
+            "{}\n[owner]\nuser_ids = [\"2000000000000000002\"]\n",
+            crate::testing::config_toml()
+        );
+        let (mut state, discord, _store) = crate::testing::state_with_backend(&config, summarizer);
+        state.store = Arc::new(crate::store::disabled::DisabledStore);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let joined = discord.seed_thread_at(
+            &channel,
+            "app-bot",
+            &crate::system_threads::glossary_definition_title("2026-12-21"),
+            "weekly-joined",
+            true,
+            None,
+            None,
+        );
+        discord.seed_thread_at(
+            &channel,
+            "owner",
+            "what does this one mean here?",
+            "weekly-joined",
+            false,
+            Some(&joined),
+            None,
+        );
+        for (tid, week) in [
+            ("weekly-joined", None),
+            ("weekly-hidden", Some("2026-12-14")),
+        ] {
+            let root = match week {
+                Some(week) => discord.seed_thread_at(
+                    &channel,
+                    "app-bot",
+                    &crate::system_threads::glossary_definition_title(week),
+                    tid,
+                    true,
+                    None,
+                    None,
+                ),
+                None => joined.clone(),
+            };
+            for idx in 1..=3 {
+                discord.seed_thread_at(
+                    &channel,
+                    "bob",
+                    &format!("reply {idx} in {tid}"),
+                    tid,
+                    false,
+                    Some(&root),
+                    None,
+                );
+            }
+        }
+        let request = TimelineRequest {
+            view: TimelineView::Flat,
+            ..TimelineRequest::default()
+        };
+        let mut page = state
+            .chat
+            .fetch_timeline(&channel, &request)
+            .await
+            .expect("flat timeline");
+        assert!(
+            page.messages.iter().any(|message| {
+                message.author == "owner" && message.author_id.as_str() == "2000000000000000002"
+            }),
+            "the configured owner is the author the fixture seeded"
+        );
+        let names = Arc::new(ThreadNames::with_interval(Duration::ZERO));
+        let deps = ThreadDeps::from_state(&state);
+        names
+            .annotate(&deps, &channel, &request, &mut page, true, None)
+            .await;
+        assert!(
+            named_eventually(&names, &channel, "weekly-joined").await,
+            "a weekly thread the owner joined never got a name without a store"
+        );
+        assert_eq!(
+            names.known_name(&channel, "weekly-hidden"),
+            None,
+            "the week nobody joined is still infrastructure"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sweep_names_a_thread_whose_surfacing_only_memory_holds() {
+        // `#3470`, the sweep's half of S1. A reply typed on the page went
+        // out as the bot, so no inbound test and (without a store) no record
+        // can re-derive the surfacing; this process's note of the landing is
+        // all there is. The sweep annotates a raw provider page that holds
+        // roots and summaries alone, so it has to ask the resolved view
+        // rather than the titles, and the turn behind it has to agree.
+        let summarizer = Arc::new(crate::summarize::fake::FakeSummarizer::naming_threads());
+        let (mut state, discord, _store) =
+            crate::testing::state_with_backend(&crate::testing::config_toml(), summarizer);
+        state.store = Arc::new(crate::store::disabled::DisabledStore);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        for (tid, week) in [
+            ("weekly-joined", "2026-12-21"),
+            ("weekly-hidden", "2026-12-14"),
+        ] {
+            let root = discord.seed_thread_at(
+                &channel,
+                "app-bot",
+                &crate::system_threads::glossary_definition_title(week),
+                tid,
+                true,
+                None,
+                None,
+            );
+            for idx in 1..=3 {
+                discord.seed_thread_at(
+                    &channel,
+                    "bob",
+                    &format!("reply {idx} in {tid}"),
+                    tid,
+                    false,
+                    Some(&root),
+                    None,
+                );
+            }
+        }
+        state.live.note_surfaced(&channel, "weekly-joined", 1);
+        let names = Arc::new(ThreadNames::with_interval(Duration::ZERO));
+        let deps = ThreadDeps::from_state(&state);
+        assert_eq!(
+            names
+                .sweep_channels(&deps, std::slice::from_ref(&channel))
+                .await,
+            1
+        );
+        assert!(
+            named_eventually(&names, &channel, "weekly-joined").await,
+            "the sweep never named a thread whose surfacing only memory holds"
+        );
+        assert_eq!(
+            names.known_name(&channel, "weekly-hidden"),
+            None,
+            "the week nobody joined is still infrastructure"
+        );
     }
 }

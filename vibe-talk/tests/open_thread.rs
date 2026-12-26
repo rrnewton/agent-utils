@@ -4,6 +4,7 @@
 //! the fake a browser walk serves are what is proved.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -12,10 +13,11 @@ use serde_json::{json, Value};
 use tower::ServiceExt as _;
 use vibe_talk::chat::ChatClient;
 use vibe_talk::discord::fake::FakeDiscord;
-use vibe_talk::model::ChannelId;
+use vibe_talk::model::{ChannelId, MessageId};
 use vibe_talk::providers::ChatRouter;
 use vibe_talk::state::AppState;
-use vibe_talk::testing::{self, CountingChat, WRITE_CHANNEL, WRITE_TOKEN};
+use vibe_talk::testing::{self, CountingChat, ManualClock, TempDir, WRITE_CHANNEL, WRITE_TOKEN};
+use vibe_talk::threads::TimelineView;
 
 async fn call(
     state: &AppState,
@@ -417,4 +419,464 @@ async fn a_forum_name_classes_a_rooted_thread_and_a_derived_title_doesnt() {
     );
     assert_eq!(card["system"]["kind"], "glossary_definitions", "{card}");
     assert!(card["root"]["thread"]["system"].is_object(), "{card}");
+}
+
+// --- `#3470` cold review: the forum name, with a copy -------------------
+
+async fn get(state: &AppState, uri: &str) -> Value {
+    let (status, body) = call(state, "GET", uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    body
+}
+
+fn message_texts(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|message| message["content"].as_str().expect("text").to_owned())
+        .collect()
+}
+
+fn channel_layout_ids(body: &Value) -> Vec<String> {
+    body["entries"]["ids"]
+        .as_array()
+        .expect("ids")
+        .iter()
+        .map(|id| id.as_str().expect("an id").to_owned())
+        .collect()
+}
+
+/// A forum in a real message cache: an ordinary thread, and a weekly
+/// thread Discord names apart from its first message. Internal reads
+/// fill the copy, as the cache-serve tests fill theirs, because those
+/// reads class nothing — whatever hides, shows or surfaces the thread
+/// afterwards derived it from the name the copy kept.
+struct CachedForum {
+    state: AppState,
+    fake: Arc<FakeDiscord>,
+    clock: Arc<ManualClock>,
+    weekly: String,
+    root: MessageId,
+    request: MessageId,
+    answer: MessageId,
+    ordinary_root: MessageId,
+    ordinary_reply: MessageId,
+    _dir: TempDir,
+}
+
+impl CachedForum {
+    async fn fill(&self) {
+        self.clock.advance(60_000);
+        for request in [
+            vibe_talk::threads::TimelineRequest {
+                view: TimelineView::Threads,
+                limit: 50,
+                ..Default::default()
+            },
+            vibe_talk::threads::TimelineRequest {
+                view: TimelineView::Main,
+                limit: 50,
+                ..Default::default()
+            },
+            vibe_talk::threads::TimelineRequest {
+                view: TimelineView::Thread,
+                limit: 50,
+                thread_id: Some(self.weekly.clone()),
+                ..Default::default()
+            },
+            vibe_talk::threads::TimelineRequest {
+                view: TimelineView::Thread,
+                limit: 50,
+                thread_id: Some("9001".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            vibe_talk::ops::timeline(
+                &self.state,
+                vibe_talk::auth::Scope::Write,
+                WRITE_CHANNEL,
+                &request,
+            )
+            .await
+            .expect("the internal read answered");
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while self.state.message_cache.any_refresh_running() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the behind reads finished");
+        assert!(
+            self.state
+                .message_cache
+                .shadow_settled(Duration::from_secs(20))
+                .await,
+            "every evaluation was counted"
+        );
+        if let Some(cache) = self
+            .state
+            .message_cache
+            .cache()
+            .filter(|cache| cache.is_open())
+        {
+            assert!(
+                cache.quiesce_blocking(Duration::from_secs(20)),
+                "the writer caught up"
+            );
+        }
+        self.state.landed.age(Duration::from_secs(3600));
+        self.state.refresh_schedule.age(Duration::from_secs(3600));
+    }
+}
+
+async fn cached_forum(tag: &str, stored: bool) -> CachedForum {
+    let (mut state, fake, _counting) = counted();
+    if !stored {
+        state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
+    }
+    let dir = TempDir::new(tag);
+    // The fake writes its messages a minute apart from 12:00 on
+    // 2026-08-18, so the copy's clock reads an hour after that.
+    let clock = ManualClock::at(1_787_054_400_000 + 3_600_000);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    let (status, seeded) = post(
+        &state,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/fake-seed"),
+        json!({"author": "someone", "text": "an earlier thread", "thread_container": true,
+               "thread_id": "9001", "thread_root": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{seeded}");
+    let ordinary_root = MessageId(seeded["id"].as_str().expect("the root").to_owned());
+    let weekly_title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let rooted = fake
+        .open_thread(&channel(), &weekly_title, "what does a widget mean?", None)
+        .await
+        .expect("the forum opens it");
+    let root = rooted.id.clone();
+    let weekly = root.0.clone();
+    let request = fake.seed_thread_at(
+        &channel(),
+        "agent-bot",
+        "Definition request: what does gate mean here?",
+        &weekly,
+        false,
+        Some(&root),
+        None,
+    );
+    let answer = fake.seed_thread_at(
+        &channel(),
+        "agent-bot",
+        "Definition answer: a gate is the validation run.",
+        &weekly,
+        false,
+        Some(&root),
+        None,
+    );
+    let ordinary_reply = fake.seed_thread_at(
+        &channel(),
+        "someone",
+        "an ordinary reply",
+        "9001",
+        false,
+        Some(&ordinary_root),
+        None,
+    );
+    let forum = CachedForum {
+        state,
+        fake,
+        clock,
+        weekly,
+        root,
+        request,
+        answer,
+        ordinary_root,
+        ordinary_reply,
+        _dir: dir,
+    };
+    forum.fill().await;
+    // Guards, so a hidden row below means the name classed the thread
+    // rather than the copy never holding it. The root's own words can't
+    // class anything, which is the shape a Slack fixture can't make.
+    let held = forum
+        .state
+        .message_cache
+        .held_message(&channel(), &forum.root)
+        .await
+        .expect("the copy holds the forum root");
+    assert_eq!(held.content, "what does a widget mean?", "{held:?}");
+    assert!(
+        forum
+            .state
+            .message_cache
+            .held_message(&channel(), &forum.answer)
+            .await
+            .is_some(),
+        "the copy doesn't hold the answer"
+    );
+    if stored {
+        assert!(
+            forum
+                .state
+                .store
+                .system_thread(&channel(), &forum.weekly)
+                .await
+                .expect("reads")
+                .is_none(),
+            "the internal fill classed the forum thread"
+        );
+    }
+    forum
+}
+
+#[tokio::test]
+async fn a_forum_name_in_the_copy_hides_shows_and_surfaces_without_a_store() {
+    // The name used to die with the provider read that derived it. The
+    // copy didn't keep it, so layout, pinned threads and the post hook
+    // rebuilt from a store plus title candidates, neither of which held
+    // it — and a page post into that thread surfaced nothing, because
+    // the reply then went out as the bot where no inbound test could
+    // recognise it. There's no store here at all, and layout goes first
+    // because it records nothing even where one stands.
+    //
+    // Dismissal gets a stored twin below for a plain reason: a server
+    // with no store can't hold a dismissal of any kind, so the guard
+    // that matters is the one deciding what a store may write.
+    let forum = cached_forum("forum-name-no-store", false).await;
+    let state = &forum.state;
+    let weekly = &forum.weekly;
+    let timeline = |query: String| format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?{query}");
+    let layout = |query: &str| format!("/api/v1/channels/{WRITE_CHANNEL}/layout{query}");
+    let thread_layout =
+        |query: &str| format!("/api/v1/channels/{WRITE_CHANNEL}/threads/{weekly}/layout{query}");
+
+    let hidden = get(state, &layout("?view=main")).await;
+    assert_eq!(
+        channel_layout_ids(&hidden),
+        std::slice::from_ref(&forum.ordinary_root.0),
+        "{hidden}"
+    );
+    assert_eq!(hidden["total"], 1, "{hidden}");
+    let shown = get(state, &layout("?view=main&include_system=true")).await;
+    assert_eq!(
+        channel_layout_ids(&shown),
+        [forum.root.0.clone(), forum.ordinary_root.0.clone()],
+        "{shown}"
+    );
+    assert_eq!(shown["total"], 2, "{shown}");
+    let system_bit = u64::from(vibe_talk::channel_layout::FLAG_SYSTEM);
+    let flags: Vec<u64> = shown["entries"]["flags"]
+        .as_array()
+        .expect("flags")
+        .iter()
+        .map(|word| word.as_u64().expect("a word"))
+        .collect();
+    for (id, flags) in channel_layout_ids(&shown).iter().zip(flags) {
+        assert_eq!(
+            flags & system_bit != 0,
+            id == &forum.root.0,
+            "{id}: {shown}"
+        );
+    }
+    let hidden = get(state, &thread_layout("")).await;
+    assert_eq!(hidden["entries"], json!([]), "{hidden}");
+    assert!(hidden["total"].is_null(), "{hidden}");
+    let shown = get(state, &thread_layout("?include_system=true")).await;
+    assert_eq!(
+        shown["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("an id").to_owned())
+            .collect::<Vec<_>>(),
+        [forum.request.0.clone(), forum.answer.0.clone()],
+        "{shown}"
+    );
+    assert_eq!(shown["total"], 2, "{shown}");
+
+    // The timeline agrees in every view that could carry it, twice over:
+    // nothing remembers a decision, so each read derives it again.
+    for _ in 0..2 {
+        let main = get(state, &timeline("view=main&limit=50".to_owned())).await;
+        assert_eq!(message_texts(&main), ["an earlier thread"], "{main}");
+        assert_eq!(main["channel_summary"]["thread_count"], 1, "{main}");
+        let threads = get(state, &timeline("view=threads&limit=50".to_owned())).await;
+        assert_eq!(
+            threads["threads"]
+                .as_array()
+                .expect("threads")
+                .iter()
+                .map(|thread| thread["id"].as_str().expect("an id").to_owned())
+                .collect::<Vec<_>>(),
+            ["9001"],
+            "{threads}"
+        );
+        let detail = get(
+            state,
+            &timeline(format!("view=thread&thread_id={weekly}&limit=50")),
+        )
+        .await;
+        assert!(message_texts(&detail).is_empty(), "{detail}");
+        assert!(
+            detail["notice"]
+                .as_str()
+                .is_some_and(|notice| notice.contains("Show system messages")),
+            "{detail}"
+        );
+    }
+    let shown = get(
+        state,
+        &timeline("view=threads&limit=50&include_system=true".to_owned()),
+    )
+    .await;
+    let card = shown["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .find(|thread| thread["id"] == weekly.as_str())
+        .unwrap_or_else(|| panic!("the weekly card didn't show: {shown}"));
+    assert_eq!(
+        card["title"],
+        vibe_talk::system_threads::glossary_definition_title("2026-12-21").as_str(),
+        "the copy titled it from its root: {card}"
+    );
+    assert_eq!(
+        card["root"]["content"], "what does a widget mean?",
+        "{card}"
+    );
+    assert_eq!(card["system"]["kind"], "glossary_definitions", "{card}");
+    assert_eq!(shown["channel_summary"]["thread_count"], 2, "{shown}");
+
+    // A reply typed on the page surfaces it. The post goes out as the
+    // bot and there's nowhere to record the surfacing, so this process's
+    // memory is the only thing layout and the timeline can consult.
+    let (status, posted) = post(
+        state,
+        &reply(),
+        json!({"text": "I have a question about this definition.", "thread_id": weekly}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert_eq!(
+        posted["posted"]["thread"]["id"],
+        weekly.as_str(),
+        "{posted}"
+    );
+    let main = get(state, &timeline("view=main&limit=50".to_owned())).await;
+    assert!(
+        message_texts(&main)
+            .iter()
+            .any(|text| text == "what does a widget mean?"),
+        "a landed page reply didn't surface it: {main}"
+    );
+    assert!(
+        main["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .all(|message| message["thread"].get("system").is_none()),
+        "{main}"
+    );
+    let layout = get(state, &layout("?view=main")).await;
+    assert_eq!(
+        channel_layout_ids(&layout),
+        [forum.root.0.clone(), forum.ordinary_root.0.clone()],
+        "{layout}"
+    );
+
+    forum.fill().await;
+    let detail = get(
+        state,
+        &timeline(format!("view=thread&thread_id={weekly}&limit=50")),
+    )
+    .await;
+    assert!(
+        message_texts(&detail)
+            .iter()
+            .any(|text| text.contains("Definition answer"))
+            && message_texts(&detail)
+                .iter()
+                .any(|text| text == "I have a question about this definition."),
+        "{detail}"
+    );
+    assert!(detail["notice"].is_null(), "{detail}");
+    assert!(
+        detail["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .all(|message| message["thread"].get("system").is_none()),
+        "a system stamp survived surfacing: {detail}"
+    );
+    assert_eq!(
+        forum.fake.posted().len(),
+        2,
+        "the opening and the page reply"
+    );
+
+    // The stored twin, where dismissal has something to write to. The
+    // batch is the first act that can record anything — layout went
+    // before it and records nothing — so a mark missing from the store
+    // means the guard classed the forum name itself.
+    let forum = cached_forum("forum-name-dismissal", true).await;
+    let hidden = get(
+        &forum.state,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/layout?view=main"),
+    )
+    .await;
+    assert_eq!(
+        channel_layout_ids(&hidden),
+        std::slice::from_ref(&forum.ordinary_root.0),
+        "{hidden}"
+    );
+    assert!(
+        forum
+            .state
+            .store
+            .system_thread(&channel(), &forum.weekly)
+            .await
+            .expect("reads")
+            .is_none(),
+        "layout recorded the forum thread"
+    );
+    let (status, body) = post(
+        &forum.state,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/dismiss"),
+        json!({"messages": [
+            forum.root.0.clone(),
+            forum.answer.0.clone(),
+            forum.ordinary_reply.0.clone(),
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["messages"],
+        json!([forum.ordinary_reply.0.clone()]),
+        "dismissal kept infrastructure: {body}"
+    );
+    assert_eq!(body["count"], 1, "{body}");
+    let marks = forum
+        .state
+        .store
+        .dismissals(&channel())
+        .await
+        .expect("reads");
+    assert_eq!(
+        marks,
+        std::slice::from_ref(&forum.ordinary_reply),
+        "{marks:?}"
+    );
+    assert!(
+        forum
+            .state
+            .store
+            .system_thread(&channel(), &forum.weekly)
+            .await
+            .expect("reads")
+            .is_some(),
+        "the dismissal didn't class the thread it refused"
+    );
 }

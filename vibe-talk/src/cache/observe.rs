@@ -758,7 +758,10 @@ fn listing(
 }
 
 /// The thread records a page carries, and their roots as rows. A narrowed Slack channel has no
-/// threads of its own.
+/// threads of its own. A record keeps the name the provider holds separately for its thread where
+/// the root couldn't explain it as a derived title (`#3470`): this read is the only one that can
+/// know the difference, because it's the one holding the summary and its root together, and a
+/// derived title stored here would class a conversation on some later read that can't tell.
 fn threads(shape: Shape, page: &TimelinePage, observed_ms: i64) -> Vec<Observation> {
     let summaries: Vec<_> = page.threads.iter().chain(page.thread.iter()).collect();
     let mut out = Vec::new();
@@ -774,6 +777,7 @@ fn threads(shape: Shape, page: &TimelinePage, observed_ms: i64) -> Vec<Observati
                     reply_count: summary.reply_count,
                     reply_count_exact: summary.reply_count_exact,
                     last_activity_ms,
+                    held_name: crate::system_threads::held_name_of_summary(summary),
                 })
             })
             .collect();
@@ -1167,6 +1171,89 @@ mod tests {
             OBSERVED,
         );
         assert_eq!(describe(&narrowed), ["rows in=- m100=main,m200=main"]);
+    }
+
+    #[test]
+    fn a_record_keeps_only_a_name_the_root_cant_explain() {
+        // `#3470`: this read is the only one that can tell a forum name
+        // from a title derived out of the root, because it's the one holding
+        // both together.
+        let fixed = crate::system_threads::glossary_definition_title("2026-12-21");
+        let summary = |id: &str, title: &str, root: Option<Message>| ThreadSummary {
+            class: None,
+            system: None,
+            hue: None,
+            id: id.to_owned(),
+            root,
+            title: title.to_owned(),
+            reply_count: Some(2),
+            reply_count_exact: false,
+            updated_at: crate::clock::iso_from_ms(T + 600_000),
+            display_name: None,
+            summary: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        };
+        let held = |id: &str, content: &str| {
+            let mut root = root(id, T, 2);
+            root.content = content.to_owned();
+            root
+        };
+        let page = TimelinePage {
+            threads: vec![
+                summary(
+                    "forum",
+                    &fixed,
+                    Some(held("forum", "Definition requests for this week go here.")),
+                ),
+                summary(
+                    "derived",
+                    &fixed,
+                    Some(held("derived", &format!("about it\n> {fixed}\nmore"))),
+                ),
+                // Discord's rootless shape: the lookup withheld the root, and
+                // the name stands on its own.
+                summary("rootless", &fixed, None),
+                summary("ordinary", "Weekly planning", None),
+            ],
+            ..TimelinePage::default()
+        };
+        let got = timeline(
+            Shape::DiscordNative,
+            &request(TimelineView::Threads, None),
+            TimelineRead::Newest,
+            &page,
+            OBSERVED,
+        );
+        let Observation::Threads { threads, .. } = &got[0] else {
+            panic!("thread records first: {:?}", describe(&got));
+        };
+        assert_eq!(
+            threads
+                .iter()
+                .map(|t| (t.thread_id.as_str(), t.held_name.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("forum", Some(fixed.as_str())),
+                ("derived", None),
+                ("rootless", Some(fixed.as_str())),
+                ("ordinary", Some("Weekly planning")),
+            ]
+        );
+        assert_eq!(
+            threads[2].root_id, None,
+            "a rootless summary names no root yet"
+        );
     }
 
     #[test]

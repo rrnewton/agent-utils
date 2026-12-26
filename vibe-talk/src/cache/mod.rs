@@ -487,6 +487,36 @@ pub struct ThreadRecord {
     pub reply_count_exact: bool,
     /// Provider time of the latest activity known.
     pub last_activity_ms: i64,
+    /// The name the provider holds separately for this thread — a Discord
+    /// forum thread's — where a summary's root couldn't explain it as a
+    /// derived title (`#3470`, schema 8). `None` where no provider read
+    /// gave one, including every record a reply derived: such a record
+    /// never erases a name the file already holds.
+    pub held_name: Option<String>,
+}
+
+/// [`reader::classification_evidence`]'s answer, before the blocked scopes
+/// have had their say: each candidate and held root carries its home scope
+/// key.
+pub(crate) struct RawClassificationEvidence {
+    pub(crate) candidates: Vec<(CachedMessage, String)>,
+    pub(crate) held_names: Vec<reader::HeldNameRow>,
+    pub(crate) joins: Vec<(String, MessageId)>,
+}
+
+/// Everything one channel's classification can learn from the copy
+/// ([`MessageCache::classification_evidence`], `#3470`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheClassificationEvidence {
+    /// Whole roots whose text might be the fixed weekly title.
+    pub candidates: Vec<CachedMessage>,
+    /// Thread records whose held name might be it, each with its root where
+    /// the copy holds that root whole. The record names the root id either
+    /// way, so a rootless summary still joins.
+    pub held_names: Vec<(ThreadRecord, Option<CachedMessage>)>,
+    /// The `(thread_id, root_id)` joins the records name for the candidates,
+    /// the held names, and the threads the caller already knew.
+    pub joins: Vec<(String, MessageId)>,
 }
 
 /// What an around read of Slack's All may carry of one thread rooted in its stretch
@@ -559,8 +589,13 @@ pub const MAX_PIN_SCAN_ROWS: usize = 2000;
 /// timeline-read-failures`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadList {
-    /// The threads with the latest activity, newest first, each with its root.
+    /// The threads with the latest activity this view may list, newest first, each with its
+    /// root: at most the asked limit whose root the file holds whole, plus every one whose root
+    /// is a partial text, which the caller counts as unlisted rather than lists.
     pub threads: Vec<(ThreadRecord, CachedMessage)>,
+    /// Whether the file holds a further thread this view could list past the limit. The list
+    /// carries no cursor, so this is the only honest way it can say more remain (`#3470`).
+    pub has_more: bool,
     /// When the latest read of Main's newest end the file records began, local time.
     pub main_checked_ms: Option<i64>,
 }
@@ -2180,6 +2215,17 @@ impl MessageCache {
             .contains(&(chan.clone(), scope_key.to_owned()))
     }
 
+    /// The threads of `chan` whose own scope is blocked, for a read that has
+    /// to leave them out in SQL rather than after its limit.
+    fn blocked_threads(&self, chan: &ChanKey) -> std::collections::HashSet<String> {
+        lock(&self.shared.blocks)
+            .scopes
+            .iter()
+            .filter(|(held, _)| held == chan)
+            .filter_map(|(_, key)| key.strip_prefix("thread:").map(str::to_owned))
+            .collect()
+    }
+
     /// Record that `provider_key`'s rows are read as the account `account_id`, in `workspace_id`
     /// where the provider has workspaces. A control operation, so a full queue never drops it; the
     /// writer applies it only while the route snapshot names the provider, as it does rows. The
@@ -2707,6 +2753,141 @@ impl MessageCache {
                 .map(|(row, _)| row)
                 .collect()
         })
+    }
+
+    /// Everything `chan`'s classification can learn from the copy, in one
+    /// snapshot ([`reader::classification_evidence`], `#3470`): title
+    /// candidates, plausible held names, and the joins for either half plus
+    /// the `threads` the caller already knew from the store.
+    ///
+    /// Blocked scopes answer as they do for the candidates alone. A row
+    /// whose home is in doubt goes without discarding the rest, a thread
+    /// whose own scope is blocked contributes no name and no join, and a
+    /// held root in a blocked home leaves its name rootless rather than
+    /// taking the record with it — the name is the thread's, and only the
+    /// root's text is in doubt.
+    #[must_use]
+    pub fn classification_evidence(
+        &self,
+        chan: &ChanKey,
+        threads: &[String],
+    ) -> Read<CacheClassificationEvidence> {
+        let read = self.read(Some(chan), |connection| {
+            reader::classification_evidence(connection, chan, threads)
+        });
+        read.map(|raw| {
+            let blocked = self.blocked_threads(chan);
+            CacheClassificationEvidence {
+                candidates: raw
+                    .candidates
+                    .into_iter()
+                    .filter(|(_, home)| !self.scope_blocked(chan, home))
+                    .map(|(row, _)| row)
+                    .collect(),
+                held_names: self.kept_held_names(chan, &blocked, raw.held_names),
+                joins: raw
+                    .joins
+                    .into_iter()
+                    .filter(|(thread, _)| !blocked.contains(thread))
+                    .collect(),
+            }
+        })
+    }
+
+    /// Held-name records with the blocked scopes applied, as
+    /// [`Self::classification_evidence`] states them.
+    fn kept_held_names(
+        &self,
+        chan: &ChanKey,
+        blocked: &HashSet<String>,
+        records: Vec<reader::HeldNameRow>,
+    ) -> Vec<(ThreadRecord, Option<CachedMessage>)> {
+        records
+            .into_iter()
+            .filter(|(record, _)| !blocked.contains(&record.thread_id))
+            .map(|(record, root)| {
+                let root = root
+                    .filter(|(_, home)| !self.scope_blocked(chan, home))
+                    .map(|(root, _)| root);
+                (record, root)
+            })
+            .collect()
+    }
+
+    /// Plausible held names for `chan`, or for one thread of it
+    /// ([`reader::held_name_records`], `#3470`), under
+    /// [`Self::classification_evidence`]'s gates. The one-thread form is
+    /// what live egress asks, where the whole channel's evidence is more
+    /// than a frame should pay for.
+    #[must_use]
+    pub fn held_name_records(
+        &self,
+        chan: &ChanKey,
+        thread: Option<&str>,
+    ) -> Read<Vec<(ThreadRecord, Option<CachedMessage>)>> {
+        let read = self.read(Some(chan), |connection| {
+            reader::held_name_records(connection, chan, thread)
+        });
+        read.map(|records| self.kept_held_names(chan, &self.blocked_threads(chan), records))
+    }
+
+    /// The `(thread_id, root_id)` joins the records name for `threads` and
+    /// for `roots` ([`reader::thread_joins`], `#3470`). A thread whose
+    /// scope is blocked contributes none.
+    #[must_use]
+    pub fn thread_joins(
+        &self,
+        chan: &ChanKey,
+        threads: &[String],
+        roots: &[MessageId],
+    ) -> Read<Vec<(String, MessageId)>> {
+        let read = self.read(Some(chan), |connection| {
+            reader::thread_joins(connection, chan, threads, roots)
+        });
+        read.map(|joins| {
+            let blocked = self.blocked_threads(chan);
+            joins
+                .into_iter()
+                .filter(|(thread, _)| !blocked.contains(thread))
+                .collect()
+        })
+    }
+
+    /// The thread record naming `root` as its root
+    /// ([`reader::thread_by_root`], `#3470`). `None` where that thread's
+    /// scope is blocked, as [`Self::thread`] answers.
+    #[must_use]
+    pub fn thread_by_root(&self, chan: &ChanKey, root: &MessageId) -> Read<Option<ThreadRecord>> {
+        let read = self.read(Some(chan), |connection| {
+            reader::thread_by_root(connection, chan, root)
+        });
+        if let Read::Served(Some(record)) = &read {
+            if self.scope_blocked(chan, &Scope::Thread(record.thread_id.clone()).key()) {
+                return Read::Blocked;
+            }
+        }
+        read
+    }
+
+    /// The whole root the file holds for `thread`, where the root row itself
+    /// names it ([`reader::held_root_for_thread`], `#3470`). Blocked while
+    /// the thread's scope is, or the root's home is.
+    #[must_use]
+    pub fn held_root_for_thread(
+        &self,
+        chan: &ChanKey,
+        thread: &str,
+    ) -> Read<Option<CachedMessage>> {
+        let scope_key = Scope::Thread(thread.to_owned()).key();
+        let read = self.read_scope(chan, &scope_key, |connection| {
+            reader::held_root_for_thread(connection, chan, thread)
+        });
+        if let Read::Served(Some((_, home))) = &read {
+            if self.scope_blocked(chan, home) {
+                return Read::Blocked;
+            }
+        }
+        read.map(|found| found.map(|(root, _)| root))
     }
 
     /// Whether the cache holds a tombstone for a message.
@@ -3241,20 +3422,22 @@ impl MessageCache {
         })
     }
 
-    /// The `limit` threads of a channel with the latest activity, each with its held root, newest
-    /// first: what a thread list put together from the file lists. Blocked while Main is (the
-    /// roots are Main's); a thread whose own scope is blocked is left out. `#614
-    /// timeline-read-failures`.
+    /// The `limit` threads of a channel with the latest activity this view may list, each with
+    /// its held root, newest first: what a thread list put together from the file lists.
+    /// `excluded` and a blocked thread scope leave the SQL before the limit does, and
+    /// [`ThreadList::has_more`] says whether a further listable thread remains (`#3470`): the
+    /// list has no cursor, so a limit a hidden thread filled used to strand everything under
+    /// it. Blocked while Main is (the roots are Main's). `#614 timeline-read-failures`.
     #[must_use]
-    pub fn thread_list(&self, chan: &ChanKey, limit: usize) -> Read<ThreadList> {
-        let read = self.read_scope(chan, &Scope::Main.key(), |connection| {
-            reader::thread_list(connection, chan, limit)
-        });
-        read.map(|mut list| {
-            list.threads.retain(|(record, _)| {
-                !self.scope_blocked(chan, &Scope::Thread(record.thread_id.clone()).key())
-            });
-            list
+    pub fn thread_list(
+        &self,
+        chan: &ChanKey,
+        limit: usize,
+        excluded: &Excluded,
+    ) -> Read<ThreadList> {
+        let blocked = self.blocked_threads(chan);
+        self.read_scope(chan, &Scope::Main.key(), |connection| {
+            reader::thread_list(connection, chan, limit, excluded, &blocked)
         })
     }
 
@@ -3277,12 +3460,7 @@ impl MessageCache {
         limit: usize,
         before: Option<(i64, &str)>,
     ) -> Read<PinnedThreads> {
-        let blocked: std::collections::HashSet<String> = lock(&self.shared.blocks)
-            .scopes
-            .iter()
-            .filter(|(held, _)| held == chan)
-            .filter_map(|(_, key)| key.strip_prefix("thread:").map(str::to_owned))
-            .collect();
+        let blocked = self.blocked_threads(chan);
         self.read_scope(chan, &Scope::Main.key(), |connection| {
             reader::pinned_threads(
                 connection, chan, explicit, excluded, no_bang, &blocked, limit, before,

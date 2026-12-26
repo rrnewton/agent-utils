@@ -96,6 +96,12 @@ async fn add_reaction(
         count: 1,
         owner_reacted: false,
     });
+    // `#3470`: the copy came from the hub or the cache, and the cache
+    // scrubs a system stamp on the way in, so this update is classed
+    // before the funnel like the bridge's own posts are. Without it a
+    // trace-classed reply in the weekly thread loses exactly the reaction
+    // update a bridge record exists to deliver.
+    crate::ops::prepare_arrival(state, crate::auth::Scope::Write, channel, &mut message).await;
     state.live.publish_update(channel, message);
     Some(true)
 }
@@ -383,5 +389,58 @@ pub async fn ingest(
             }
             Ok(outcome)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{self, READ_CHANNEL};
+
+    #[tokio::test]
+    async fn a_bridge_reaction_update_in_the_weekly_thread_arrives_classed() {
+        // `#3470`: the copy this update is built from carries no stamp, as
+        // a cache copy never does, so the title root the hub holds is what
+        // has to class it before the funnel.
+        let (state, fake) = testing::state();
+        let channel = ChannelId(READ_CHANNEL.to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        let root = fake.seed_thread_at(&channel, "ada", &title, "weekly", true, None, None);
+        let answer = fake.seed_thread_at(
+            &channel,
+            "agent",
+            "the answer",
+            "weekly",
+            false,
+            Some(&root),
+            None,
+        );
+        state
+            .live
+            .publish(&channel, fake.message(&root).expect("held"));
+        let mut held = fake.message(&answer).expect("held");
+        held.reactions = Some(Vec::new());
+        state.live.publish_reply(&channel, held);
+
+        let added = add_reaction(
+            &state,
+            &channel,
+            &answer,
+            "\u{1f44d}",
+            false,
+            crate::store::now_ms(),
+        )
+        .await;
+        assert_eq!(added, Some(true));
+        let tail = state.live.subscribe(&channel, None).replay;
+        let last = tail.last().expect("an update");
+        assert_eq!(last.kind, crate::live::LiveKind::Update);
+        assert!(
+            last.message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_some()),
+            "the bridge reaction update went out unclassed"
+        );
     }
 }

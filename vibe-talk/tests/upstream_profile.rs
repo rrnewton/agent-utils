@@ -24,7 +24,7 @@ use tower::ServiceExt as _;
 use vibe_talk::chat::{
     ChannelHead, ChatClient, ChatError, ChatIdentity, HeadAnswers, LiveRead, Lookup, PostLimit,
     RangeOrder, RangeRead, ReadCaps, ReadScope, RecentAnswers, RecentAsk, RecentRead,
-    RegisteredChannel, SourceClaim, Support, ThreadAnswers, ThreadAsk, TimeRange,
+    RegisteredChannel, SelfAuthor, SourceClaim, Support, ThreadAnswers, ThreadAsk, TimeRange,
     UpstreamClearOutcome, UpstreamReadScope,
 };
 use vibe_talk::directory::{DirectoryPage, DirectoryRequest};
@@ -305,6 +305,14 @@ impl ChatClient for Recorder {
     fn self_author_id(&self) -> Option<String> {
         self.note("self_author_id");
         Some("self".to_owned())
+    }
+    fn self_author(&self) -> SelfAuthor {
+        self.note("self_author");
+        // Not what the trait's default would make of `self_author_id` above
+        // (`#3470 system-raw-surfaces`): a wrapper that leaves this to
+        // the default turns a pending account, whose id isn't known yet,
+        // unavailable, and the value says so here.
+        SelfAuthor::Pending
     }
     fn posting_identity(&self) -> Option<vibe_talk::chat::ChatIdentity> {
         self.note("posting_identity");
@@ -837,6 +845,8 @@ async fn every_method_reaches_the_wrapped_clients_own_override_and_each_upstream
     ran("claims_source");
     assert_eq!(client.self_author_id().as_deref(), Some("self"));
     ran("self_author_id");
+    assert_eq!(client.self_author(), SelfAuthor::Pending);
+    ran("self_author");
     assert_eq!(
         client
             .posting_identity()

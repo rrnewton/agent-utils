@@ -206,9 +206,7 @@ impl HttpSlackClient {
                 .transpose()?;
             (raws, next, exhausted)
         };
-        if raws.iter().any(Raw::is_thread_root) {
-            self.mark_threaded(conversation);
-        }
+        self.note_thread_roots(conversation, raws.iter().filter(|raw| raw.is_thread_root()));
         Ok(RangeRead {
             messages: self.messages(channel, &raws).await,
             next,

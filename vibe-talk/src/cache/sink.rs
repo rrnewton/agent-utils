@@ -1302,7 +1302,7 @@ fn synthesise_flat(
             .map_or(512, |(total, _)| {
                 usize::try_from(total).unwrap_or(usize::MAX)
             });
-        if let Read::Served(list) = cache.thread_list(chan, scan) {
+        if let Read::Served(list) = cache.thread_list(chan, scan, &Excluded::default()) {
             for (record, root) in &list.threads {
                 if root.created_ms >= bottom_ms
                     || roots.iter().any(|(id, _, _)| id == &record.thread_id)
@@ -1409,6 +1409,82 @@ fn root_over_no_gap(held: usize, asked: usize, more_held: bool, record: &ThreadR
     whole && !more_held && held < asked
 }
 
+/// One thread's held name as a summary a classifier can judge (`#3470`),
+/// with the root id its record names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldNameSummary {
+    /// The summary: the held name as its title, and its root where the copy
+    /// holds that root whole. A partial or missing root answers rootless,
+    /// which is Discord's own shape where the lookup withheld it.
+    pub summary: crate::threads::ThreadSummary,
+    /// The root the thread record names, where it names one. It stands
+    /// beside the summary because a rootless summary can't carry it, and
+    /// the join shouldn't be lost with the root's text: teach
+    /// `(summary.id, root_id)` through the classification's joins.
+    pub root_id: Option<MessageId>,
+}
+
+/// Everything one channel's classification can learn from the copy, read in
+/// one snapshot ([`Sink::classification_evidence`], `#3470`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClassificationEvidence {
+    /// Whole roots whose text might be the fixed weekly title. Replies
+    /// never stand here, since a reply can't class anything by its text.
+    pub candidates: Vec<Message>,
+    /// The plausible held names, each judged again by whoever observes them.
+    pub held_names: Vec<HeldNameSummary>,
+    /// The `(thread_id, root_id)` joins the thread records name for the
+    /// candidates, the held names, and the threads the caller already knew.
+    /// Teach them before the messages, so a threadless candidate root
+    /// promotes straight into its thread.
+    pub joins: Vec<(String, MessageId)>,
+}
+
+/// A held-name record as the summary a classifier judges, beside the root id
+/// the record names. The title is the held name and nothing else: titling
+/// from the root here is exactly the shape that couldn't class a forum
+/// thread, and the guard in `definition_week_of_summary` needs the name and
+/// the root together to tell a held name from a derivation.
+fn held_name_summary(record: ThreadRecord, root: Option<CachedMessage>) -> Option<HeldNameSummary> {
+    let title = record.held_name.clone()?;
+    let (root, root_ms) = match root {
+        Some(root) => {
+            let mut message = root.message;
+            message.observed_ms = Some(root.observed_ms);
+            (Some(message), root.created_ms)
+        }
+        None => (None, record.last_activity_ms),
+    };
+    Some(HeldNameSummary {
+        root_id: record.root_id.clone(),
+        summary: crate::threads::ThreadSummary {
+            class: None,
+            system: None,
+            id: record.thread_id,
+            title,
+            reply_count: record.reply_count,
+            reply_count_exact: record.reply_count.is_some() && record.reply_count_exact,
+            updated_at: crate::clock::iso_from_ms(record.last_activity_ms.max(root_ms)),
+            root,
+            display_name: None,
+            summary: None,
+            hue: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        },
+    })
+}
+
 /// What the cache holds of a newest timeline page, handed back because upstream could not answer
 /// it in time ([`Sink::stale_timeline`]). `#611 timeline-read-failures`.
 #[derive(Clone, Debug)]
@@ -1425,6 +1501,12 @@ pub struct StaleTimeline {
     /// The thread list's summaries, oldest activity first, for the Threads view (and no
     /// messages); empty for every other view. `#614 timeline-read-failures`.
     pub threads: Vec<crate::threads::ThreadSummary>,
+    /// The thread list only: whether the file holds a further thread this
+    /// view could list past the limit (`#3470`). The list carries no cursor
+    /// of its own, so a page must take its `has_more` from here as well as
+    /// from `next_before`, or a limit that filled reads as the end of the
+    /// channel. False for every other view, whose way back is a cursor.
+    pub has_more: bool,
     /// The thread list's way back, and its notice, taken from the upstream list it was merged
     /// into; `None` from the cache alone.
     pub next_before: Option<String>,
@@ -1628,6 +1710,13 @@ pub struct HeldAround {
     /// whole ([`MessageCache::around_replies`]), by thread id, oldest root first. Their replies
     /// are left out of `messages`.
     pub replies_left_out: Vec<String>,
+    /// The messages among them whose text the file hasn't proven whole, by
+    /// id (`#3470`). Around keeps a partial neighbour where other reads drop
+    /// one, and a snippet that happens to equal a fixed title mustn't class
+    /// a conversation: the caller serves these rows and teaches its
+    /// classification everything else. The target is never here, since a
+    /// partial target isn't held at all.
+    pub partial: Vec<MessageId>,
 }
 
 impl HeldAround {
@@ -1642,6 +1731,7 @@ impl HeldAround {
             more_above: true,
             observed_ms: None,
             replies_left_out: Vec::new(),
+            partial: Vec::new(),
         }
     }
 }
@@ -1747,6 +1837,11 @@ fn held_answer(
         .map(|row| row.observed_ms)
         .chain(proof.listed_ms)
         .min();
+    let partial = served
+        .iter()
+        .filter(|row| row.content_partial)
+        .map(|row| row.message.id.clone())
+        .collect();
     HeldAround {
         messages: served
             .into_iter()
@@ -1762,6 +1857,7 @@ fn held_answer(
         more_above: proof.more_above,
         observed_ms,
         replies_left_out,
+        partial,
     }
 }
 
@@ -3287,11 +3383,12 @@ impl Sink {
     /// so a thread whose replies Slack will not give out yet still has something to answer with.
     ///
     /// `excluded` is the view's set (`#3470`): it decides `has_threads`,
-    /// the thread list's unlisted count, All's counts and which withheld
-    /// partial texts the doubt may name, and it never touches a row. The
-    /// route drops hidden rows once its raw cursors are minted, while
-    /// catchup, recap and the tools pass an empty set and keep the whole
-    /// file's answer.
+    /// All's counts and which withheld partial texts the doubt may name, and
+    /// it never touches a message row, since the route drops hidden rows
+    /// once its raw cursors are minted. The thread list is the exception,
+    /// because it has no cursor: its limit, its `has_more` and its unlisted
+    /// count all follow the set. Catchup, recap and the tools pass an empty
+    /// set and keep the whole file's answer.
     pub async fn stale_timeline(
         &self,
         channel: &ChannelId,
@@ -3469,6 +3566,7 @@ impl Sink {
                 })
                 .collect(),
             threads: Vec::new(),
+            has_more: false,
             next_before: None,
             notice,
             incomplete,
@@ -3563,7 +3661,7 @@ impl Sink {
                 move || blocked_reason(&cache, &chan)
             };
             tokio::task::spawn_blocking(move || {
-                let list = match cache.thread_list(&chan, asked) {
+                let list = match cache.thread_list(&chan, asked, &excluded) {
                     Read::Served(list) => list,
                     Read::Blocked => return Some(MissAnswer::Gated(erasing())),
                     Read::Moved => return Some(MissAnswer::Gated(GateReason::ErasePending)),
@@ -3578,9 +3676,10 @@ impl Sink {
                 }
                 // The view's total (`#3470`), so a hidden weekly record
                 // can't make this answer say threads exist or that some
-                // aren't shown yet. What counts as a miss above stays raw:
-                // a whole hidden list is a stale answer, which the route
-                // then retains down to nothing.
+                // aren't shown yet. The list itself excludes before its
+                // limit now, so a channel whose only thread is hidden is a
+                // miss the total can prove empty, rather than a stale list
+                // the route retains down to nothing.
                 let (total, _) = cache.thread_totals(&chan, &excluded).served()?;
                 Some(MissAnswer::Miss(MissTimeline {
                     has_threads: total > 0,
@@ -3827,11 +3926,15 @@ impl Sink {
     /// hold, and on Discord a thread counted at no replies, which its inventory lists — make
     /// the answer incomplete ([`CopyIncomplete`]), never an upstream wait.
     ///
-    /// The summaries stay raw, limit and all, because the route's paging
-    /// describes the unfiltered list. `has_threads` and every part of the
-    /// unlisted count follow `excluded` instead (`#3470`): the totals and
-    /// the aggregate leave hidden records out in SQL, and a partial root
-    /// joins the count only where this view could have listed it.
+    /// The limit applies after `excluded` (`#3470`,
+    /// [`super::MessageCache::thread_list`]), because this list has no
+    /// cursor: a hidden newest thread filling a limit of one used to empty
+    /// the answer and offer no way back to the ordinary thread under it.
+    /// `has_more` says whether a further listable thread remains, and
+    /// `has_threads` and every part of the unlisted count follow the same
+    /// set in SQL. A summary's title is the name the provider held where the
+    /// record keeps one, and the root's first line otherwise, so a forum
+    /// thread doesn't come back titled from its first message.
     async fn stale_thread_list(
         &self,
         key: &str,
@@ -3844,7 +3947,7 @@ impl Sink {
         let chan = ChanKey::new(key.to_owned(), channel.as_str());
         let held_excluded = excluded.clone();
         let (list, unlisted, total) = tokio::task::spawn_blocking(move || {
-            let list = cache.thread_list(&chan, limit).served()?;
+            let list = cache.thread_list(&chan, limit, &held_excluded).served()?;
             let unlisted = cache.thread_unlisted(&chan, &held_excluded).served()?;
             let (total, _) = cache.thread_totals(&chan, &held_excluded).served()?;
             Some((list, unlisted, total))
@@ -3854,17 +3957,17 @@ impl Sink {
         .flatten()?;
         let (rootless, zero_reply) = unlisted;
         // A root held only as a push brought it is left out below, and is
-        // unlisted too, where this view could have listed its thread.
+        // unlisted too. The list already excluded what this view couldn't
+        // have listed, and it carries every partial root beside the limit
+        // rather than only the ones a limit happened to reach.
         let partial_roots = u64::try_from(
             list.threads
                 .iter()
-                .filter(|(record, root)| {
-                    root.content_partial
-                        && !excluded.covers(Some(&record.thread_id), root.message.id.as_str())
-                })
+                .filter(|(_, root)| root.content_partial)
                 .count(),
         )
         .unwrap_or(u64::MAX);
+        let has_more = list.has_more;
         let unlisted = rootless
             + partial_roots
             + if shape == Shape::DiscordNative {
@@ -3887,7 +3990,10 @@ impl Sink {
                     class: None,
                     system: None,
                     id: record.thread_id,
-                    title: crate::threads::root_title(&message),
+                    title: record
+                        .held_name
+                        .clone()
+                        .unwrap_or_else(|| crate::threads::root_title(&message)),
                     reply_count: record.reply_count.or(counted),
                     reply_count_exact: record.reply_count.is_some() && record.reply_count_exact,
                     updated_at: crate::clock::iso_from_ms(
@@ -3929,12 +4035,12 @@ impl Sink {
         });
         Some(StaleTimeline {
             messages: Vec::new(),
-            // Not `true` for a list that stands: every summary on it may
-            // be one this view leaves out, and threads beyond the limit
-            // are the totals' to count either way.
+            // The totals' answer, since threads beyond the limit and
+            // records the list can't carry are theirs to count either way.
             has_threads: total > 0,
             checked_ms: list.main_checked_ms,
             threads,
+            has_more,
             next_before: None,
             notice: None,
             reaches_start: false,
@@ -3990,6 +4096,172 @@ impl Sink {
             return Vec::new();
         }
         found
+    }
+
+    /// One classification fact read under the serve-time gates, off the
+    /// async threads and rechecked after it, as
+    /// [`Self::definition_title_candidates`] is: a route or account that
+    /// changed under the read withholds what it found. `None` where the copy
+    /// may not answer at all.
+    async fn classification_read<T, F>(&self, channel: &ChannelId, read: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<MessageCache>, ChanKey) -> Option<T> + Send + 'static,
+    {
+        let (cache, chan) = self.facts_cache(channel)?;
+        let key = chan.provider_key.clone();
+        let found = tokio::task::spawn_blocking(move || read(cache, chan))
+            .await
+            .ok()
+            .flatten()?;
+        self.facts_cache(channel)
+            .is_some_and(|(_, again)| again.provider_key == key)
+            .then_some(found)
+    }
+
+    /// Everything `channel`'s classification can learn from the copy, in one
+    /// snapshot (`#3470`): the title candidates, the plausible held names,
+    /// and the joins for either half plus the `threads` the caller already
+    /// knew from the store. Empty where the copy may not answer, which
+    /// leaves the classifier with the store and the rows in hand.
+    ///
+    /// This is what a resolver should ask for rather than the candidates
+    /// alone. Candidates can't see a forum name, because a forum root's text
+    /// isn't the title, and they can't place a threadless root whose reply
+    /// the copy holds, because only the thread record names both halves.
+    pub async fn classification_evidence(
+        &self,
+        channel: &ChannelId,
+        threads: &[String],
+    ) -> ClassificationEvidence {
+        let threads = threads.to_vec();
+        self.classification_read(channel, move |cache, chan| {
+            let raw = cache.classification_evidence(&chan, &threads).served()?;
+            Some(ClassificationEvidence {
+                candidates: raw.candidates.into_iter().map(|row| row.message).collect(),
+                held_names: raw
+                    .held_names
+                    .into_iter()
+                    .filter_map(|(record, root)| held_name_summary(record, root))
+                    .collect(),
+                joins: raw.joins,
+            })
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The channel's plausible held names alone (`#3470`), for a caller that
+    /// doesn't want the whole evidence snapshot.
+    pub async fn held_name_summaries(&self, channel: &ChannelId) -> Vec<HeldNameSummary> {
+        self.classification_read(channel, |cache, chan| {
+            Some(
+                cache
+                    .held_name_records(&chan, None)
+                    .served()?
+                    .into_iter()
+                    .filter_map(|(record, root)| held_name_summary(record, root))
+                    .collect(),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// One thread's plausible held name, when its record keeps one
+    /// (`#3470`): what live egress asks, where the whole channel's evidence
+    /// is more than a frame should pay for. `None` for an ordinary name as
+    /// much as for no name, since only a plausible weekly title can class
+    /// anything and the root shouldn't travel for the rest.
+    pub async fn held_name_summary(
+        &self,
+        channel: &ChannelId,
+        thread: &str,
+    ) -> Option<HeldNameSummary> {
+        if thread.is_empty() {
+            return None;
+        }
+        let thread = thread.to_owned();
+        self.classification_read(channel, move |cache, chan| {
+            cache
+                .held_name_records(&chan, Some(&thread))
+                .served()?
+                .into_iter()
+                .find_map(|(record, root)| held_name_summary(record, root))
+        })
+        .await
+    }
+
+    /// The `(thread_id, root_id)` joins the thread records name for `roots`
+    /// (`#3470`): how a threadless candidate root finds the thread a held
+    /// reply put it in. A record is enough, because the writer derives one
+    /// from every reply that names its root.
+    pub async fn thread_joins_for_roots(
+        &self,
+        channel: &ChannelId,
+        roots: &[MessageId],
+    ) -> Vec<(String, MessageId)> {
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let roots = roots.to_vec();
+        self.classification_read(channel, move |cache, chan| {
+            cache.thread_joins(&chan, &[], &roots).served()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The joins for `threads` (`#3470`), for the transcript and system
+    /// threads a store row names no root for.
+    pub async fn thread_joins_for_threads(
+        &self,
+        channel: &ChannelId,
+        threads: &[String],
+    ) -> Vec<(String, MessageId)> {
+        if threads.is_empty() {
+            return Vec::new();
+        }
+        let threads = threads.to_vec();
+        self.classification_read(channel, move |cache, chan| {
+            cache.thread_joins(&chan, &threads, &[]).served()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The thread record naming `root` as its root (`#3470`), held name and
+    /// all: what live egress asks for a threadless message, whose own text
+    /// usually isn't the title where the thread is a forum one.
+    pub async fn thread_record_by_root(
+        &self,
+        channel: &ChannelId,
+        root: &MessageId,
+    ) -> Option<ThreadRecord> {
+        let root = root.clone();
+        self.classification_read(channel, move |cache, chan| {
+            cache.thread_by_root(&chan, &root).served().flatten()
+        })
+        .await
+    }
+
+    /// The whole root the copy holds for `thread`, where the root row itself
+    /// names it (`#3470`): the targeted lookup behind a reply that names no
+    /// root in a thread with no held record, without running the trigram
+    /// query for every frame.
+    pub async fn held_root_for_thread(&self, channel: &ChannelId, thread: &str) -> Option<Message> {
+        if thread.is_empty() {
+            return None;
+        }
+        let thread = thread.to_owned();
+        self.classification_read(channel, move |cache, chan| {
+            cache
+                .held_root_for_thread(&chan, &thread)
+                .served()
+                .flatten()
+                .map(|row| row.message)
+        })
+        .await
     }
 
     /// Held root pins for `agents` newer than `after_ms` (`#2812`): `None` on the same
@@ -5511,6 +5783,7 @@ mod tests {
             reply_count: count,
             reply_count_exact: exact,
             last_activity_ms: 0,
+            held_name: None,
         };
         // Nothing held of the thread: the root alone has nothing older above it.
         assert!(root_over_no_gap(0, 50, false, &record(Some(40), true)));
@@ -5589,6 +5862,7 @@ mod tests {
             reply_count: Some(counted),
             reply_count_exact: true,
             last_activity_ms: activity,
+            held_name: None,
         };
         let mut records: Vec<ThreadRecord> = shapes
             .iter()
@@ -5679,7 +5953,8 @@ mod tests {
     async fn a_thread_list_and_a_miss_describe_the_view_not_the_file() {
         // `#3470`: the list's unlisted sentence (a rootless record and a
         // partial root, each beside an ordinary control), then a channel
-        // whose only thread is hidden, as a miss and then as a list.
+        // whose only thread is hidden. The classification comes from the
+        // real code over store rows, never a set built by hand.
         use super::super::fixtures::{newest_proof, T0 as BASE};
         use super::super::tests::{threaded_root, STEP};
         use super::super::{Incoming, ListStart, Listing, Observation, Push};
@@ -5720,15 +5995,45 @@ mod tests {
             reply_count: Some(1),
             reply_count_exact: true,
             last_activity_ms: activity,
+            held_name: None,
         };
         let ask = Ask::Timeline {
             view: TimelineView::Threads,
             thread: None,
             limit: 50,
         };
-        let hidden = |threads: &[&str]| Excluded {
-            thread_ids: threads.iter().map(|thread| (*thread).to_owned()).collect(),
-            root_message_ids: Default::default(),
+        let store = crate::store::fake::FakeStore::new();
+        for (channel, threads) in [
+            (&read, vec!["sys-whole", "sys-partial", "sys-ghost"]),
+            (&write, vec!["sys-ghost", "sys-only"]),
+        ] {
+            for thread in threads {
+                crate::store::StateStore::record_system_thread(
+                    &store,
+                    channel,
+                    &crate::store::SystemThreadRecord {
+                        thread_id: thread.to_owned(),
+                        system: crate::system_threads::SystemThread {
+                            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                            source: crate::system_threads::SOURCE_TITLE.to_owned(),
+                        },
+                        week: Some("2026-12-21".to_owned()),
+                        root_message_id: None,
+                    },
+                )
+                .await
+                .expect("record");
+            }
+        }
+        let hidden = |channel: &ChannelId| {
+            let store = &store;
+            let channel = channel.clone();
+            async move {
+                crate::classification::Classification::load(store, &channel)
+                    .await
+                    .expect("load")
+                    .excluded(false)
+            }
         };
 
         offer(
@@ -5773,7 +6078,7 @@ mod tests {
                 observed_ms: BASE + 102 * STEP,
             },
         );
-        let set = hidden(&["sys-whole", "sys-partial", "sys-ghost"]);
+        let set = hidden(&read).await;
         let list = state
             .message_cache
             .stale_timeline(&read, &ask, &set)
@@ -5785,8 +6090,8 @@ mod tests {
                 .iter()
                 .map(|thread| thread.id.as_str())
                 .collect::<Vec<_>>(),
-            ["ord-whole", "sys-whole"],
-            "the summaries weren't raw"
+            ["ord-whole"],
+            "a hidden summary stood in a list with no cursor to page past it"
         );
         assert_eq!(
             list.incomplete.as_ref().map(|doubt| doubt.why.as_str()),
@@ -5817,7 +6122,7 @@ mod tests {
         );
         let Some(MissAnswer::Miss(miss)) = state
             .message_cache
-            .miss_timeline(&write, &ask, &hidden(&["sys-ghost"]))
+            .miss_timeline(&write, &ask, &hidden(&write).await)
             .await
         else {
             panic!("a miss");
@@ -5835,8 +6140,8 @@ mod tests {
         assert!(whole.has_threads && !whole.threads_empty_proven);
         assert!(whole.incomplete.is_some());
 
-        // The same hidden thread, whole: a list that stands doesn't by
-        // itself say the channel has threads this view may see.
+        // The same hidden thread, whole: this view's list is empty, and
+        // the miss proves it rather than saying more is coming.
         offer(
             &write,
             listing(
@@ -5851,20 +6156,318 @@ mod tests {
                 observed_ms: BASE + 102 * STEP,
             },
         );
-        let list = state
+        assert!(
+            state
+                .message_cache
+                .stale_timeline(&write, &ask, &hidden(&write).await)
+                .await
+                .is_none(),
+            "a hidden list answered as a list"
+        );
+        let Some(MissAnswer::Miss(miss)) = state
             .message_cache
-            .stale_timeline(&write, &ask, &hidden(&["sys-ghost", "sys-only"]))
+            .miss_timeline(&write, &ask, &hidden(&write).await)
             .await
-            .expect("a list");
-        assert!(!list.has_threads, "a hidden list said threads exist");
+        else {
+            panic!("a miss");
+        };
+        assert!(!miss.has_threads && miss.threads_empty_proven);
+        assert_eq!(miss.incomplete, None);
+    }
+
+    #[tokio::test]
+    async fn a_forum_name_classes_without_a_store_and_a_hidden_thread_cant_fill_the_list() {
+        // `#3470`, two of the cold review's findings in one channel. A forum
+        // weekly thread is the newest thread, its root's text is ordinary,
+        // and no store stands behind anything: the copy's held name is the
+        // only evidence, and layout and the thread list have to agree with
+        // the timeline about it. Asking for one thread then has to answer
+        // with the ordinary one under it, saying more remain, rather than
+        // emptying itself with no way back.
+        use super::super::fixtures::T0 as BASE;
+        use super::super::tests::{threaded_root, STEP};
+        use crate::classification::Classification;
+        use crate::store::disabled::DisabledStore;
+        use crate::threads::{ThreadSummary, TimelinePage as Page, TimelineRequest};
+
+        let dir = crate::testing::TempDir::new("sink-forum-no-store");
+        let (state, _fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(BASE + 1000 * STEP);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let read = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let chan = ChanKey::new(crate::config::LEGACY_DISCORD_PROVIDER_KEY, read.as_str());
+        let fixed = crate::system_threads::glossary_definition_title("2026-12-21");
+        let root = |thread: &str, content: &str, at: i64| {
+            let mut root = threaded_root(&format!("{thread}-root"), thread, content, at, 2);
+            root.channel_id = read.clone();
+            root
+        };
+        let summary = |id: &str, title: &str, root: Message, activity: i64| ThreadSummary {
+            class: None,
+            system: None,
+            hue: None,
+            id: id.to_owned(),
+            root: Some(root),
+            title: title.to_owned(),
+            reply_count: Some(2),
+            reply_count_exact: false,
+            updated_at: crate::clock::iso_from_ms(activity),
+            display_name: None,
+            summary: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        };
+        let page = Page {
+            threads: vec![
+                summary(
+                    "older",
+                    "older work",
+                    root("older", "older work", BASE),
+                    BASE + STEP,
+                ),
+                summary(
+                    "ordinary",
+                    "ordinary work",
+                    root("ordinary", "ordinary work", BASE + STEP),
+                    BASE + 2 * STEP,
+                ),
+                summary(
+                    "forum",
+                    &fixed,
+                    root(
+                        "forum",
+                        "Definition requests for this week go here.",
+                        BASE + 2 * STEP,
+                    ),
+                    BASE + 3 * STEP,
+                ),
+            ],
+            ..Page::default()
+        };
+        let request = TimelineRequest {
+            view: TimelineView::Threads,
+            ..TimelineRequest::default()
+        };
+        let offer = |observation: Observation| {
+            let stamp = cache.stamp(&chan);
+            cache.offer(chan.clone(), stamp, observation);
+            assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        };
+        for observation in super::super::observe::timeline(
+            Shape::DiscordNative,
+            &request,
+            super::super::observe::TimelineRead::Newest,
+            &page,
+            BASE + 100 * STEP,
+        ) {
+            offer(observation);
+        }
+        // The exchange itself, so layout has replies to leave out and not
+        // only a root.
+        let mut answer =
+            super::super::fixtures::reply("forum-answer", "forum", "a definition", BASE + 3 * STEP);
+        answer.channel_id = read.clone();
+        answer.thread.as_mut().expect("thread").root_message_id =
+            Some(MessageId("forum-root".to_owned()));
+        offer(Observation::Rows {
+            rows: vec![super::super::Incoming::new(
+                answer.clone(),
+                Scope::Thread("forum".to_owned()),
+            )],
+            scope: Some(Scope::Thread("forum".to_owned())),
+            observed_ms: BASE + 101 * STEP,
+        });
+
+        // No store, and nothing but the copy: the evidence a resolver reads.
+        let evidence = state
+            .message_cache
+            .classification_evidence(&read, &[])
+            .await;
         assert_eq!(
-            list.threads
+            evidence
+                .held_names
+                .iter()
+                .map(|held| (
+                    held.summary.id.as_str(),
+                    held.summary.title.as_str(),
+                    held.root_id.as_ref().map(MessageId::as_str)
+                ))
+                .collect::<Vec<_>>(),
+            [("forum", fixed.as_str(), Some("forum-root"))],
+            "an ordinary derived title travelled, or the forum name didn't"
+        );
+        let mut view = Classification::load(&DisabledStore, &read)
+            .await
+            .expect("no store is a settled answer");
+        view.observe_thread_roots(&DisabledStore, &evidence.joins, true)
+            .await
+            .expect("joins");
+        view.observe_summaries(
+            &DisabledStore,
+            &evidence
+                .held_names
+                .iter()
+                .map(|held| held.summary.clone())
+                .collect::<Vec<_>>(),
+            true,
+        )
+        .await
+        .expect("held names");
+        view.observe_messages(&DisabledStore, &evidence.candidates, true)
+            .await
+            .expect("candidates");
+        assert!(view.is_system("forum"), "the forum name didn't class it");
+        assert!(view.is_system_message(&answer));
+        // The targeted lookups agree, for a surface holding one frame.
+        assert_eq!(
+            state
+                .message_cache
+                .held_name_summary(&read, "forum")
+                .await
+                .expect("a held name")
+                .summary
+                .root
+                .expect("the copy holds the root whole")
+                .id
+                .as_str(),
+            "forum-root"
+        );
+        assert!(state
+            .message_cache
+            .held_name_summary(&read, "ordinary")
+            .await
+            .is_none());
+        assert_eq!(
+            state
+                .message_cache
+                .thread_record_by_root(&read, &MessageId("forum-root".to_owned()))
+                .await
+                .expect("a record")
+                .thread_id,
+            "forum"
+        );
+
+        let list = |limit: usize, excluded: Excluded| {
+            let ask = Ask::Timeline {
+                view: TimelineView::Threads,
+                thread: None,
+                limit,
+            };
+            let state = &state;
+            let read = &read;
+            async move {
+                state
+                    .message_cache
+                    .stale_timeline(read, &ask, &excluded)
+                    .await
+            }
+        };
+        let one = list(1, view.excluded(false))
+            .await
+            .expect("a list, not an empty answer");
+        assert_eq!(
+            one.threads
                 .iter()
                 .map(|thread| thread.id.as_str())
                 .collect::<Vec<_>>(),
-            ["sys-only"]
+            ["ordinary"],
+            "the hidden newest thread filled the limit"
         );
-        assert_eq!(list.incomplete, None);
+        assert!(
+            one.has_threads && one.has_more,
+            "more remain, and it says so"
+        );
+        let both = list(2, view.excluded(false)).await.expect("a list");
+        assert_eq!(
+            both.threads
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["older", "ordinary"]
+        );
+        assert!(!both.has_more, "nothing listable remains past these");
+        let shown = list(1, view.excluded(true)).await.expect("a list");
+        assert_eq!(shown.threads[0].id, "forum");
+        assert_eq!(
+            shown.threads[0].title, fixed,
+            "the copy titled a forum thread from its first message again"
+        );
+        assert!(shown.has_more);
+
+        // Layout agrees with the list, in both states, replies included.
+        for (excluded, total) in [(view.excluded(false), 2), (view.excluded(true), 4)] {
+            let Some(super::super::LayoutAnswer::Read(layout)) = state
+                .message_cache
+                .channel_layout(&read, TimelineView::Flat, None, 10, excluded)
+                .await
+            else {
+                panic!("a layout");
+            };
+            assert_eq!(
+                layout.total,
+                total,
+                "{:?}",
+                layout
+                    .rows
+                    .iter()
+                    .map(|r| r.message.id.as_str())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(layout.rows.len() as u64, total);
+        }
+
+        // The owner joining it surfaces the thread the name classed, with
+        // no store to remember it in.
+        assert!(view
+            .surface_thread(&DisabledStore, "forum", true)
+            .await
+            .expect("surface"));
+        let joined = list(1, view.excluded(false)).await.expect("a list");
+        assert_eq!(joined.threads[0].id, "forum");
+    }
+
+    #[test]
+    fn an_around_answer_names_the_neighbours_it_hasnt_proven_whole() {
+        // `#3470`: around keeps a partial neighbour where other reads drop
+        // one, and the caller mustn't teach a classification from a snippet.
+        let row = |id: &str, partial: bool| super::super::CachedMessage {
+            message: super::super::fixtures::message(id, "ann", "text", 1_000),
+            created_ms: 1_000,
+            observed_ms: 2_000,
+            content_partial: partial,
+            vouched_ms: None,
+        };
+        let proof = super::super::around::Around {
+            older_from: 0,
+            newer_to: 1,
+            more_below: false,
+            more_above: true,
+            listed_ms: Some(2_000),
+        };
+        let held = held_answer(
+            vec![
+                row("snippet", true),
+                row("target", false),
+                row("whole", false),
+            ],
+            &proof,
+            true,
+            Vec::new(),
+        );
+        assert_eq!(held.partial, [MessageId("snippet".to_owned())]);
+        assert_eq!(held.messages.len(), 3, "the row itself still stands");
+        assert!(HeldAround::unheld().partial.is_empty());
     }
 
     #[test]

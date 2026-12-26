@@ -861,6 +861,15 @@ impl ChatClient for ChatRouter {
             .and_then(|index| self.entries[index].client.self_author_id())
     }
 
+    fn self_author(&self) -> crate::chat::SelfAuthor {
+        // The default provider's, as `self_author_id` is; a question about
+        // one channel goes through `client_for`.
+        self.default
+            .map_or(crate::chat::SelfAuthor::Unavailable, |index| {
+                self.entries[index].client.self_author()
+            })
+    }
+
     fn posting_identity(&self) -> Option<crate::chat::ChatIdentity> {
         self.default
             .and_then(|index| self.entries[index].client.posting_identity())

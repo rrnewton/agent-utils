@@ -296,6 +296,9 @@ export function createSentRead(deps: SentReadDependencies): SentRead {
     if (outcome === "scope_unknown") {
       return "it cannot say whether its read marker covers more than this channel.";
     }
+    if (outcome === "system_thread") {
+      return "this message stands in vibe-talk's own system thread, and an automatic mark doesn't move the service's marker for it.";
+    }
     return null;
   }
 

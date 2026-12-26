@@ -193,6 +193,44 @@ impl NativeThread {
     }
 }
 
+/// The threads an inventory counted, whole (`#3470`): every thread discovery
+/// found, past the page's limit and its cursor alike, since `has_threads`
+/// is the inventory's and a page-only list would let a sole hidden thread
+/// past the limit go unnamed.
+///
+/// A summary starts rootless, carrying the name Discord holds for the
+/// thread, which is what classes a forum thread whose root says something
+/// else. `rooted` are summaries this read already looked a root up for, and
+/// `messages` the rows it held before cutting a page; either roots the
+/// summary it belongs to. Rooting where the read has the root matters, and
+/// isn't decoration: a rootless name classes on its own, while a rooted one
+/// is judged against the root, so a held name that merely repeats a line of
+/// a long root shouldn't hide the conversation. No root is fetched here —
+/// evidence costs no request the page wasn't already making.
+fn counted_inventory(
+    inventory: &Inventory,
+    rooted: &[ThreadSummary],
+    messages: &[Message],
+) -> Result<Vec<ThreadSummary>, ChatError> {
+    // One copy of each row held: a Flat read holds a root from Main and
+    // from its own thread alike, and either copy answers.
+    let mut held: HashMap<&str, &Message> = HashMap::new();
+    for message in messages {
+        held.entry(message.id.as_str()).or_insert(message);
+    }
+    let mut summaries = Vec::with_capacity(inventory.threads.len());
+    for thread in &inventory.threads {
+        if let Some(summary) = rooted.iter().find(|summary| summary.id == thread.id) {
+            summaries.push(summary.clone());
+            continue;
+        }
+        let mut summary = thread.summary()?;
+        summary.root = held.get(thread.id.as_str()).map(|root| (*root).clone());
+        summaries.push(summary);
+    }
+    Ok(summaries)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NativeCursor {
@@ -966,7 +1004,7 @@ impl HttpDiscordClient {
         limit: usize,
     ) -> Result<TimelinePage, ChatError> {
         let ask = u16::try_from(limit + 1).unwrap_or(crate::discord::http::DISCORD_MAX_LIMIT);
-        let (mut messages, thread, has_threads) = match request.view {
+        let (mut messages, thread, has_threads, counted_threads) = match request.view {
             TimelineView::Thread => {
                 let id = request.thread_id.as_deref().expect("validated thread id");
                 let thread = self.verified_thread(channel, id).await?;
@@ -979,7 +1017,9 @@ impl HttpDiscordClient {
                 let parent_kind = self.noted_kind(channel, &parent)?;
                 let mut summary = thread.summary()?;
                 summary.root = self.thread_root(channel, &thread, parent_kind).await?;
-                (messages, Some(summary), true)
+                // The verified thread is all this delta counted (`#3470`).
+                let counted = Some(vec![summary.clone()]);
+                (messages, Some(summary), true, counted)
             }
             TimelineView::Main => {
                 native_id(channel.as_str())?;
@@ -1010,8 +1050,23 @@ impl HttpDiscordClient {
                         }
                     }
                 }
-                let found = inventory.is_some_and(|inventory| !inventory.threads.is_empty());
-                (messages, None, forward.threads || found)
+                let found = inventory
+                    .as_ref()
+                    .is_some_and(|inventory| !inventory.threads.is_empty());
+                // A standing snapshot names the whole inventory (`#3470`).
+                // Without one the cursor's bare bool is all there is, and
+                // reading an inventory now would spend the call the cursor
+                // exists to avoid, so the evidence is `None` and the
+                // recount falls back to what the server holds. A snapshot
+                // that found nothing while the cursor says threads stood is
+                // the same: an empty list would claim a basis it hasn't got.
+                let counted = match &inventory {
+                    Some(inventory) if found || !forward.threads => {
+                        Some(counted_inventory(inventory, &[], &messages)?)
+                    }
+                    _ => None,
+                };
+                (messages, None, forward.threads || found, counted)
             }
             // Never issued for this view, so the cursor came from another backend: see
             // `NativeForward::decode`.
@@ -1031,6 +1086,7 @@ impl HttpDiscordClient {
             messages,
             thread,
             has_threads,
+            counted_threads,
             delta: Some(TimelineDelta {
                 more,
                 complete: false,
@@ -1080,6 +1136,9 @@ impl HttpDiscordClient {
             }
             let mut page = message_page(messages, channel, request, None, limit)?;
             page.has_threads = true;
+            // A detail reads no inventory, so the verified thread is the
+            // whole of what it counted (`#3470`).
+            page.counted_threads = Some(vec![summary.clone()]);
             page.thread = Some(summary);
             return Ok(page);
         }
@@ -1109,16 +1168,17 @@ impl HttpDiscordClient {
             }
             let start = end.saturating_sub(limit);
             let parent_kind = inventory.parent_kind;
-            let threads = stream::iter(inventory.threads[start..end].iter().cloned().map(
-                |thread| async move {
-                    let mut summary = thread.summary()?;
-                    summary.root = self.thread_root(channel, &thread, parent_kind).await?;
-                    Ok::<_, ChatError>(summary)
-                },
-            ))
-            .buffered(4)
-            .try_collect()
-            .await?;
+            let threads: Vec<ThreadSummary> =
+                stream::iter(inventory.threads[start..end].iter().cloned().map(
+                    |thread| async move {
+                        let mut summary = thread.summary()?;
+                        summary.root = self.thread_root(channel, &thread, parent_kind).await?;
+                        Ok::<_, ChatError>(summary)
+                    },
+                ))
+                .buffered(4)
+                .try_collect()
+                .await?;
             let next_before = if start > 0 {
                 Some(
                     NativeCursor {
@@ -1133,9 +1193,13 @@ impl HttpDiscordClient {
             } else {
                 None
             };
+            // Rooted where the slice's lookup answered, and carrying the
+            // held name alone past the limit (`#3470`).
+            let counted_threads = Some(counted_inventory(&inventory, &threads, &[])?);
             return Ok(TimelinePage {
                 threads,
                 has_threads,
+                counted_threads,
                 has_more: next_before.is_some(),
                 next_before,
                 notice: matches!(inventory.parent_kind, 15 | 16)
@@ -1162,17 +1226,20 @@ impl HttpDiscordClient {
             candidates
                 .sort_by_key(|thread| std::cmp::Reverse(thread.id.parse::<u64>().unwrap_or(0)));
             let parent_kind = inventory.parent_kind;
-            let messages = stream::iter(candidates.into_iter().map(|thread| async move {
-                self.verified_thread(channel, &thread.id).await?;
-                self.thread_root(channel, &thread, parent_kind).await
-            }))
-            .buffered(4)
-            .try_filter_map(|root| std::future::ready(Ok(root)))
-            .take(limit + 1)
-            .try_collect()
-            .await?;
+            let messages: Vec<Message> =
+                stream::iter(candidates.into_iter().map(|thread| async move {
+                    self.verified_thread(channel, &thread.id).await?;
+                    self.thread_root(channel, &thread, parent_kind).await
+                }))
+                .buffered(4)
+                .try_filter_map(|root| std::future::ready(Ok(root)))
+                .take(limit + 1)
+                .try_collect()
+                .await?;
+            let counted_threads = Some(counted_inventory(&inventory, &[], &messages)?);
             let mut page = message_page(messages, channel, request, Some(inventory.serial), limit)?;
             page.has_threads = has_threads;
+            page.counted_threads = counted_threads;
             page.notice = Some(THREAD_CONTAINER_NOTICE.to_owned());
             return Ok(page);
         }
@@ -1206,8 +1273,12 @@ impl HttpDiscordClient {
                 message.thread = Some(thread.membership(true));
             }
         }
+        // Before the page cut, while every root this read held is still in
+        // hand to root its summary (`#3470`).
+        let counted_threads = Some(counted_inventory(&inventory, &[], &messages)?);
         let mut page = message_page(messages, channel, request, Some(inventory.serial), limit)?;
         page.has_threads = has_threads;
+        page.counted_threads = counted_threads;
         if matches!(inventory.parent_kind, 15 | 16) {
             page.notice = Some(THREAD_CONTAINER_NOTICE.to_owned());
         }
@@ -1496,6 +1567,7 @@ impl HttpDiscordClient {
             }
             let mut page = message_page(messages, channel, &request, None, limit)?;
             page.has_threads = true;
+            page.counted_threads = Some(vec![summary.clone()]);
             page.thread = Some(summary);
             page.next_after = Some(forward_from(channel, &request, &page, &thread.id)?);
             return Ok(page);
@@ -1531,6 +1603,9 @@ impl HttpDiscordClient {
         messages.truncate(limit);
         Ok(TimelinePage {
             messages,
+            // Rootless where the root wasn't news, so the held name stands
+            // on its own (`#3470`); the summary beside it says the same.
+            counted_threads: Some(vec![summary.clone()]),
             thread: Some(summary),
             has_threads: true,
             delta: Some(TimelineDelta {
@@ -2059,6 +2134,15 @@ pub(super) fn parse_bridge_page(
     }
     page.messages = messages;
     page.threads = threads;
+    // No counted evidence (`#3470`): the bridge contract carries a bool and
+    // a sentence, with no list behind either, and the page's own rows would
+    // be a partial list that looks whole. The recount falls back to what
+    // this server holds beside those rows, which fixes a sole hidden
+    // thread it can place and leaves an off-page ordinary one uncounted
+    // where the copy hasn't got it. Naming the counted threads on the wire
+    // is a bridge contract change, and not this slice's to make quietly.
+    page.counted_threads = None;
+    page.flat_shortfall = None;
     // Outside the thread view, `thread` names the one conversation a narrowed registration is
     // scoped to. That channel has no child threads: the only summary it can list is itself, and
     // offering it under Threads presents the channel as though it were a different conversation.
@@ -2066,6 +2150,10 @@ pub(super) fn parse_bridge_page(
         if let Some(scope) = &thread {
             page.threads.retain(|summary| summary.id != scope.id);
             page.has_threads = false;
+            // This one count the server does know whole, whatever the
+            // bridge said, since it just decided the channel has no
+            // children and the scope stands beside it in `thread`.
+            page.counted_threads = Some(Vec::new());
         }
     }
     page.thread = thread;
@@ -2240,6 +2328,123 @@ mod tests {
             message("100", "301", "second root"),
         );
         routes
+    }
+
+    /// `#3470`: a native page names the whole inventory its `has_threads`
+    /// came from, rooted only where that read looked a root up, and a Main
+    /// delta names it exactly while a snapshot stands behind its cursor's
+    /// bool — `None` where nothing does, rather than a partial list.
+    #[tokio::test]
+    async fn native_pages_carry_the_inventory_they_counted() {
+        let mut routes = inventory_routes();
+        // Name the thread past the limit as Discord holds it, so the test
+        // can tell a held name from a title cut from its root.
+        routes.insert(
+            "GET /channels/100/threads/archived/public?limit=100".into(),
+            (
+                StatusCode::OK,
+                json!({"threads":[{"id":"301","type":11,"parent_id":"100","last_message_id":"801",
+                    "name":"Held weekly name","message_count":2,
+                    "thread_metadata":{"archive_timestamp":"2026-09-18T10:00:00Z"}}],
+                    "has_more":false}),
+            ),
+        );
+        ok(
+            &mut routes,
+            "/channels/100/messages?limit=2&after=850",
+            json!([message("100", "860", "news")]),
+        );
+        let native = mock(routes, ThreadApi::Native).await;
+        let channel = ChannelId("100".into());
+        let page = native
+            .client
+            .fetch_timeline(
+                &channel,
+                &TimelineRequest {
+                    view: TimelineView::Threads,
+                    limit: 1,
+                    ..TimelineRequest::default()
+                },
+            )
+            .await
+            .expect("thread list");
+        assert_eq!(
+            page.threads
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["201"],
+            "the limit cut the list itself"
+        );
+        let counted = page.counted_threads.as_deref().expect("the inventory");
+        assert_eq!(
+            counted
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["301", "201"],
+            "the evidence holds the thread past the limit too"
+        );
+        assert_eq!(counted[0].title, "Held weekly name");
+        assert!(
+            counted[0].root.is_none(),
+            "no root was fetched for evidence alone"
+        );
+        assert_eq!(
+            counted[1].root.as_ref().map(|root| root.content.as_str()),
+            Some("first root"),
+            "the slice's own lookup roots its summary"
+        );
+        assert!(page.has_threads && page.flat_shortfall.is_none());
+
+        let cursor = NativeForward {
+            channel: channel.0.clone(),
+            view: TimelineView::Main,
+            thread_id: None,
+            after: "850".into(),
+            threads: true,
+        }
+        .encode()
+        .expect("a Main cursor");
+        let request = TimelineRequest {
+            view: TimelineView::Main,
+            after: Some(cursor),
+            limit: 1,
+            ..TimelineRequest::default()
+        };
+        let delta = native
+            .client
+            .fetch_timeline(&channel, &request)
+            .await
+            .expect("a delta with a snapshot standing");
+        assert_eq!(
+            delta
+                .counted_threads
+                .as_deref()
+                .expect("the snapshot's inventory")
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["301", "201"],
+            "a delta's rows describe only what changed, so its evidence describes the channel"
+        );
+
+        // The same delta on a client that has read no inventory: the
+        // cursor's bool names no thread, so nothing here claims a basis.
+        let mut alone = Replies::new();
+        ok(
+            &mut alone,
+            "/channels/100/messages?limit=2&after=850",
+            json!([message("100", "860", "news")]),
+        );
+        let fresh = mock(alone, ThreadApi::Native).await;
+        let delta = fresh
+            .client
+            .fetch_timeline(&channel, &request)
+            .await
+            .expect("a delta with no snapshot");
+        assert!(delta.has_threads, "the cursor still says threads stood");
+        assert_eq!(delta.counted_threads, None);
     }
 
     #[tokio::test]
@@ -2693,6 +2898,10 @@ mod tests {
             page.messages[0].thread.as_ref().expect("membership").id,
             "opaque/thread"
         );
+        // `#3470`: the wire carries no counted list, so the page claims no
+        // basis for its bool rather than offering its own rows as one.
+        assert_eq!(page.counted_threads, None);
+        assert_eq!(page.flat_shortfall, None);
         assert_eq!(
             mock.client
                 .fetch_thread_message(&channel, "opaque/thread", &MessageId("message-id".into()))
@@ -2755,6 +2964,11 @@ mod tests {
             assert!(
                 page.threads.is_empty(),
                 "{view:?} listed the channel as its own child"
+            );
+            assert_eq!(
+                page.counted_threads,
+                Some(Vec::new()),
+                "{view:?}: no children is a count this server knows whole"
             );
             assert_eq!(page.thread.expect("scope").id, "opaque/scope");
         }

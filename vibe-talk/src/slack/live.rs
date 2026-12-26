@@ -427,9 +427,15 @@ impl HttpSlackClient {
             .iter()
             .filter(|raw| raw.is_thread_root())
             .collect();
-        if !roots.is_empty() || own.iter().any(Raw::is_thread_root) {
-            self.mark_threaded(conversation);
-        }
+        // The newest page's roots and any the forward stretch held that it
+        // didn't (`#3470`): the map keeps one copy of a root either way.
+        self.note_thread_roots(
+            conversation,
+            roots
+                .iter()
+                .copied()
+                .chain(own.iter().filter(|raw| raw.is_thread_root())),
+        );
         let owner = self.owner_id();
         let held = after.and_then(|_| self.live_threads(conversation));
         let (replies, replies_behind, changed) = match held {

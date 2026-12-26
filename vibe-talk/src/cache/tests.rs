@@ -1015,6 +1015,7 @@ fn listing_a_threads_replies_again_rewrites_neither_its_rows_nor_its_record() {
                 reply_count: Some(2),
                 reply_count_exact: true,
                 last_activity_ms: T0 + STEP + 2,
+                held_name: None,
             }],
             observed_ms: T0 + 60,
         },
@@ -1102,6 +1103,7 @@ fn thread_counts_leave_excluded_records_out_by_thread_or_root() {
         reply_count: Some(1),
         reply_count_exact: true,
         last_activity_ms: activity,
+        held_name: None,
     };
     fx.offer(
         &fx.chan,
@@ -1203,9 +1205,11 @@ fn thread_counts_leave_excluded_records_out_by_thread_or_root() {
 
 #[test]
 fn a_blocked_scopes_title_candidate_goes_and_the_rest_stand() {
-    // `#3470`: candidates aren't Main's alone. Blocking Main used to
-    // refuse the whole read, and a doubted thread's row classed its
-    // thread all the same, so each row now answers for its own home.
+    // `#3470`: candidates aren't Main's alone, and they're roots alone.
+    // Blocking Main used to refuse the whole read, and a doubted thread's
+    // row classed its thread all the same, so each row now answers for its
+    // own home. A reply discussing the title can't class anything by its
+    // text, so it shouldn't come back in full on every resolve either.
     let fx = Fixture::new("cache-title-candidates-blocked");
     let title = crate::system_threads::glossary_definition_title("2026-12-21");
     fx.list(
@@ -1215,13 +1219,27 @@ fn a_blocked_scopes_title_candidate_goes_and_the_rest_stand() {
     );
     fx.list_scope(
         Scope::Thread("weekly".to_owned()),
-        vec![reply(
-            "weekly-answer",
-            "weekly",
-            &format!("about {title}, at some length"),
-            T0 + STEP,
-        )],
+        vec![
+            threaded_root("thread-root", "weekly", &title, T0 + STEP, 1),
+            reply(
+                "weekly-answer",
+                "weekly",
+                &format!("about {title}, at some length"),
+                T0 + 2 * STEP,
+            ),
+            reply("weekly-quote", "weekly", &title, T0 + 3 * STEP),
+        ],
         T0 + STEP,
+        None,
+    );
+    // A threadless root is a root for this read, and a plain top-level
+    // message discussing the title is a candidate and nothing more.
+    fx.list(
+        vec![
+            message("bare-root", "bridge", &title, T0 + 4 * STEP),
+            message("plain", "ann", &format!("about {title}"), T0 + 5 * STEP),
+        ],
+        T0 + 6 * STEP,
         None,
     );
     let candidates = || {
@@ -1233,12 +1251,16 @@ fn a_blocked_scopes_title_candidate_goes_and_the_rest_stand() {
             .map(|row| row.message.id.0)
             .collect::<Vec<_>>()
     };
-    assert_eq!(candidates(), ["weekly-root", "weekly-answer"]);
+    assert_eq!(
+        candidates(),
+        ["weekly-root", "thread-root", "bare-root", "plain"],
+        "a reply came back as a title candidate"
+    );
     fx.cache
         .block_scope(&fx.chan, &Scope::Thread("weekly".to_owned()));
     assert_eq!(
         candidates(),
-        ["weekly-root"],
+        ["weekly-root", "bare-root", "plain"],
         "a doubted thread's row stood"
     );
     fx.cache
@@ -1246,9 +1268,339 @@ fn a_blocked_scopes_title_candidate_goes_and_the_rest_stand() {
     fx.cache.block_scope(&fx.chan, &Scope::Main);
     assert_eq!(
         candidates(),
-        ["weekly-answer"],
+        ["thread-root"],
         "Main in doubt discarded a row nobody doubted"
     );
+}
+
+#[tokio::test]
+async fn a_forum_name_survives_in_the_copy_and_joins_its_root() {
+    // `#3470`: the copy didn't keep a forum thread's held name, so without
+    // a store the decision died with the provider read that derived it and
+    // layout never caught up. This drives a real Discord thread list
+    // through `observe::timeline`, replies and all, and reads the evidence
+    // back in one snapshot.
+    use crate::system_threads::glossary_definition_title;
+    use crate::threads::{ThreadSummary, TimelinePage, TimelineRequest, TimelineView};
+
+    let fx = Fixture::new("cache-forum-held-name");
+    let forum_title = glossary_definition_title("2026-12-21");
+    let rootless_title = glossary_definition_title("2026-12-28");
+    let summary = |id: &str, title: &str, root: Option<Message>| ThreadSummary {
+        class: None,
+        system: None,
+        hue: None,
+        id: id.to_owned(),
+        root,
+        title: title.to_owned(),
+        reply_count: Some(2),
+        reply_count_exact: false,
+        updated_at: crate::clock::iso_from_ms(T0 + STEP),
+        display_name: None,
+        summary: None,
+        unread_count: None,
+        unread_exact: false,
+        last_reply_at: None,
+        last_reply_author: None,
+        last_reply_author_id: None,
+        last_reply_excerpt: None,
+        participants: Vec::new(),
+        participants_more: 0,
+        pinned: None,
+        root_done: None,
+        replies_done: None,
+        binding: None,
+    };
+    let page = TimelinePage {
+        threads: vec![
+            summary(
+                "forum",
+                &forum_title,
+                Some(threaded_root(
+                    "forum-root",
+                    "forum",
+                    "Definition requests for this week go here.",
+                    T0,
+                    2,
+                )),
+            ),
+            // Discord builds the summary rootless and fills the root only
+            // where the lookup answers. This one didn't.
+            summary("rootless", &rootless_title, None),
+            summary(
+                "derived",
+                &forum_title,
+                Some(threaded_root(
+                    "derived-root",
+                    "derived",
+                    &format!("about it\n> {forum_title}\nmore"),
+                    T0,
+                    2,
+                )),
+            ),
+        ],
+        ..TimelinePage::default()
+    };
+    let request = TimelineRequest {
+        view: TimelineView::Threads,
+        ..TimelineRequest::default()
+    };
+    for observation in super::observe::timeline(
+        super::observe::Shape::DiscordNative,
+        &request,
+        super::observe::TimelineRead::Newest,
+        &page,
+        T0 + STEP,
+    ) {
+        fx.offer(&fx.chan, observation);
+    }
+    // Replies derive records with no name and no count. One mustn't erase
+    // the forum name, and the other is what first names the rootless
+    // thread's root.
+    let mut answer = reply("forum-answer", "forum", "a definition", T0 + 2 * STEP);
+    answer.thread.as_mut().expect("thread").root_message_id = Some(mid("forum-root"));
+    let mut request_row = reply("rootless-request", "rootless", "what is it?", T0 + 2 * STEP);
+    request_row.thread.as_mut().expect("thread").root_message_id = Some(mid("rootless-root"));
+    fx.list_scope(
+        Scope::Thread("forum".to_owned()),
+        vec![answer],
+        T0 + 3 * STEP,
+        None,
+    );
+    fx.list_scope(
+        Scope::Thread("rootless".to_owned()),
+        vec![request_row],
+        T0 + 3 * STEP,
+        None,
+    );
+    // A threadless weekly root whose reply the copy holds, and a transcript
+    // thread the caller already knows from the store.
+    fx.list(
+        vec![message(
+            "bare-root",
+            "bridge",
+            &glossary_definition_title("2026-12-14"),
+            T0 + STEP,
+        )],
+        T0 + 3 * STEP,
+        None,
+    );
+    let mut bare_answer = reply("bare-answer", "bare", "a definition", T0 + 2 * STEP);
+    bare_answer.thread.as_mut().expect("thread").root_message_id = Some(mid("bare-root"));
+    fx.list_scope(
+        Scope::Thread("bare".to_owned()),
+        vec![bare_answer],
+        T0 + 3 * STEP,
+        None,
+    );
+    // A forum thread nobody has answered: the name keeps its record.
+    fx.offer(
+        &fx.chan,
+        Observation::Threads {
+            threads: vec![ThreadRecord {
+                thread_id: "unanswered".to_owned(),
+                root_id: Some(mid("unanswered-root")),
+                reply_count: Some(0),
+                reply_count_exact: true,
+                last_activity_ms: T0,
+                held_name: Some(crate::system_threads::glossary_definition_title(
+                    "2027-01-04",
+                )),
+            }],
+            observed_ms: T0 + 3 * STEP,
+        },
+    );
+    fx.offer(
+        &fx.chan,
+        Observation::Threads {
+            threads: vec![ThreadRecord {
+                thread_id: "trace".to_owned(),
+                root_id: Some(mid("trace-root")),
+                reply_count: Some(4),
+                reply_count_exact: false,
+                last_activity_ms: T0,
+                held_name: None,
+            }],
+            observed_ms: T0 + 3 * STEP,
+        },
+    );
+
+    let evidence = fx
+        .cache
+        .classification_evidence(&fx.chan, &["trace".to_owned()])
+        .served()
+        .expect("served");
+    assert_eq!(
+        evidence
+            .held_names
+            .iter()
+            .map(|(record, root)| (
+                record.thread_id.as_str(),
+                record.held_name.as_deref(),
+                record.root_id.as_ref().map(MessageId::as_str),
+                root.as_ref().map(|root| root.message.id.as_str()),
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "forum",
+                Some(forum_title.as_str()),
+                Some("forum-root"),
+                Some("forum-root")
+            ),
+            (
+                "rootless",
+                Some(rootless_title.as_str()),
+                Some("rootless-root"),
+                None
+            ),
+            (
+                "unanswered",
+                Some("vibe-talk glossary definitions, week of 2027-01-04"),
+                Some("unanswered-root"),
+                None
+            ),
+        ],
+        "a reply erased a name, a derived title was kept, or a root id was lost with its text"
+    );
+    assert!(
+        evidence
+            .candidates
+            .iter()
+            .any(|row| row.message.id.as_str() == "bare-root"),
+        "the threadless root wasn't a candidate"
+    );
+    assert!(
+        !evidence
+            .candidates
+            .iter()
+            .any(|row| row.message.id.as_str() == "forum-answer"),
+        "a reply was a candidate"
+    );
+    assert_eq!(
+        evidence.joins,
+        [
+            ("bare".to_owned(), mid("bare-root")),
+            ("derived".to_owned(), mid("derived-root")),
+            ("forum".to_owned(), mid("forum-root")),
+            ("rootless".to_owned(), mid("rootless-root")),
+            ("trace".to_owned(), mid("trace-root")),
+            ("unanswered".to_owned(), mid("unanswered-root")),
+        ],
+        "a candidate, a held name, or a known thread didn't join"
+    );
+    // The targeted lookups live egress asks for.
+    assert_eq!(
+        fx.cache
+            .thread_by_root(&fx.chan, &mid("forum-root"))
+            .served()
+            .expect("served")
+            .expect("a record")
+            .held_name
+            .as_deref(),
+        Some(forum_title.as_str())
+    );
+    assert_eq!(
+        fx.cache
+            .held_root_for_thread(&fx.chan, "forum")
+            .served()
+            .expect("served")
+            .expect("the root row names its thread")
+            .message
+            .id
+            .as_str(),
+        "forum-root"
+    );
+    assert_eq!(
+        fx.cache
+            .held_name_records(&fx.chan, Some("rootless"))
+            .served()
+            .expect("served")
+            .len(),
+        1
+    );
+    assert!(
+        fx.cache
+            .held_name_records(&fx.chan, Some("derived"))
+            .served()
+            .expect("served")
+            .is_empty(),
+        "a derived title answered as a held name"
+    );
+
+    // The root turns up, but only as a snippet a push brought: the name
+    // still answers rootless, since a partial text mustn't answer first.
+    fx.offer(
+        &fx.chan,
+        Observation::Push {
+            push: Push::Upsert {
+                message: Box::new(Incoming::new(
+                    threaded_root("rootless-root", "rootless", "requests", T0, 2),
+                    Scope::Main,
+                )),
+                update: false,
+                partial: true,
+            },
+            observed_ms: T0 + 4 * STEP,
+        },
+    );
+    let records = fx
+        .cache
+        .held_name_records(&fx.chan, Some("rootless"))
+        .served()
+        .expect("served");
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0].1.is_none(),
+        "a partial root travelled with the name"
+    );
+    assert_eq!(
+        records[0].0.root_id.as_ref().map(MessageId::as_str),
+        Some("rootless-root")
+    );
+
+    // An explicit pin for the threadless root's thread goes with the root,
+    // even where nothing has taught this view the join yet: the record is
+    // what names both halves, and the pin read never consulted it.
+    let mut view = crate::classification::Classification::empty(&ChannelId("C1".to_owned()));
+    view.observe_messages(
+        &crate::store::disabled::DisabledStore,
+        &[message(
+            "bare-root",
+            "bridge",
+            &glossary_definition_title("2026-12-14"),
+            T0 + STEP,
+        )],
+        true,
+    )
+    .await
+    .expect("the threadless root alone");
+    assert!(view.excluded(false).thread_ids.is_empty());
+    let explicit = vec![
+        ("bare".to_owned(), true, T0 + 9 * STEP),
+        ("forum".to_owned(), true, T0 + 8 * STEP),
+    ];
+    let pinned = fx
+        .cache
+        .pinned_threads(
+            &fx.chan,
+            &explicit,
+            &view.excluded(false),
+            &view.excluded(false),
+            10,
+            None,
+        )
+        .served()
+        .expect("served");
+    assert_eq!(
+        pinned
+            .rows
+            .iter()
+            .map(|row| row.thread_id.as_str())
+            .collect::<Vec<_>>(),
+        ["forum"]
+    );
+    assert_eq!(pinned.total, 1);
 }
 
 #[test]
@@ -1388,6 +1740,7 @@ fn a_complete_deltas_deletions_remove_ghosts_but_not_what_was_seen_after_it_star
                 reply_count: Some(4),
                 reply_count_exact: true,
                 last_activity_ms: T0 + 9,
+                held_name: None,
             }],
             observed_ms: T0 + 500,
         },
@@ -1401,6 +1754,7 @@ fn a_complete_deltas_deletions_remove_ghosts_but_not_what_was_seen_after_it_star
                 reply_count: Some(1),
                 reply_count_exact: true,
                 last_activity_ms: T0 + 5,
+                held_name: None,
             }],
             observed_ms: T0 + 450,
         },
@@ -1689,6 +2043,7 @@ fn thread_records_need_replies_and_their_activity_only_moves_forward() {
                 reply_count: Some(0),
                 reply_count_exact: true,
                 last_activity_ms: T0,
+                held_name: None,
             }],
             observed_ms: T0 + 30,
         },

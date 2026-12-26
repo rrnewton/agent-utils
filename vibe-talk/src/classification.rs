@@ -35,6 +35,17 @@
 //! messages shown and hidden again after the owner joined it, which is the
 //! one thing surfacing has to undo. The stored transcript row stays where
 //! it is; this view simply never holds the two together.
+//!
+//! # Loading fails closed, recording doesn't
+//!
+//! Loading a configured store that can't answer is an error, because
+//! guessing empty would show infrastructure as ordinary work. A recording
+//! is different: this view has already made the decision from evidence in
+//! hand, so a write the store refuses — a full disk, one malformed
+//! candidate naming an empty thread — leaves the decision standing in
+//! memory, marked unrecorded so a later recording pass tries again, rather
+//! than taking the whole channel away over a write nobody needed for this
+//! answer.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -140,13 +151,36 @@ pub struct Classification {
     /// Roots a provider brought without any thread record, by their own
     /// message id (`#3470`). The landed contract says such a root still
     /// counts, and nothing keyed on a thread id can hold it, so the view
-    /// keeps it in memory alone: it never persists, because there's no
-    /// thread to record, and the moment a sighting of the same root names
-    /// a thread the ordinary row takes over. A shown one can't carry the
-    /// wire stamp either, since that stamp lives inside the thread record
-    /// the provider hasn't given it; hidden, noise and read state still
-    /// treat it as infrastructure, which is the half that matters.
-    root_only: BTreeMap<String, SystemThread>,
+    /// keeps it in memory alone, week and all: the week is what lets a later
+    /// join promote it to an ordinary recordable row instead of a row that
+    /// has forgotten which week it was for. It never persists on its own,
+    /// because there's no thread to record, and the moment anything names
+    /// both halves — a reply, a summary, a cache record — the ordinary row
+    /// takes over. A shown one can't carry the wire stamp either, since that
+    /// stamp lives inside the thread record the provider hasn't given it;
+    /// hidden, noise and read state still treat it as infrastructure, which
+    /// is the half that matters. One may stand beside an unsurfaced
+    /// validated row that no weaker sighting may fill in, since that row
+    /// can't answer for a bare copy of its root; it never stands beside a
+    /// surfaced one.
+    root_only: BTreeMap<String, RootOnly>,
+    /// Which thread each root this view has seen named belongs to, by root
+    /// message id. A reply read before its root is ordinary provider state,
+    /// and without this the root would arrive threadless and stay that way,
+    /// so the join is remembered across observe calls and the later root
+    /// promotes straight into its thread. The same joins name a transcript's
+    /// root, which the store's transcript row doesn't carry, and fill the
+    /// root a rootless summary couldn't name where a reply already did. A
+    /// join classes nothing on its own.
+    joins: BTreeMap<String, String>,
+}
+
+/// A weekly root no thread has claimed yet: the stamp it earns, and the week
+/// its title proved, kept so promotion doesn't lose it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootOnly {
+    system: SystemThread,
+    week: String,
 }
 
 impl Classification {
@@ -162,6 +196,7 @@ impl Classification {
             unrecorded_transcripts: HashSet::new(),
             unrecorded_system: HashSet::new(),
             root_only: BTreeMap::new(),
+            joins: BTreeMap::new(),
         }
     }
 
@@ -248,12 +283,6 @@ impl Classification {
         Ok(classification)
     }
 
-    /// The channel this view is of.
-    #[must_use]
-    pub fn channel(&self) -> &ChannelId {
-        &self.channel
-    }
-
     /// Whether `thread_id` is unsurfaced system traffic.
     ///
     /// No display flag, deliberately: see the module documentation. A
@@ -297,7 +326,8 @@ impl Classification {
     }
 
     /// The system thread `message_id` roots, surfaced rows included, when a
-    /// store row names that root. What a post answering a bare root id asks
+    /// store row names that root or a join places a threadless root in a
+    /// thread that has one. What a post answering a bare root id asks
     /// before it needs the cache to place the message.
     #[must_use]
     pub fn thread_of_root(&self, message_id: &str) -> Option<String> {
@@ -306,6 +336,25 @@ impl Classification {
             .chain(self.surfaced.values())
             .find(|row| row.root_message_id.as_ref().map(MessageId::as_str) == Some(message_id))
             .map(|row| row.thread_id.clone())
+            .or_else(|| {
+                self.joins
+                    .get(message_id)
+                    .filter(|thread| self.has_system_row(thread))
+                    .cloned()
+            })
+    }
+
+    /// The weekly roots no thread has claimed in this view yet, sorted by
+    /// id. What a resolver asks the message cache to join from its thread
+    /// records ([`Self::observe_thread_root`]): a reply the copy holds wrote
+    /// a record naming both halves, even where no read in hand carries the
+    /// reply itself.
+    #[must_use]
+    pub fn root_only_message_ids(&self) -> Vec<MessageId> {
+        self.root_only
+            .keys()
+            .map(|id| MessageId(id.clone()))
+            .collect()
     }
 
     /// Whether `thread_id` was system until the owner joined it. Such a
@@ -353,7 +402,11 @@ impl Classification {
             .values()
             .find(|row| row.root_message_id.as_ref().map(MessageId::as_str) == Some(message_id))
             .map(|row| row.system.clone())
-            .or_else(|| self.root_only.get(message_id).cloned())
+            .or_else(|| {
+                self.root_only
+                    .get(message_id)
+                    .map(|root| root.system.clone())
+            })
     }
 
     /// When the thread a held row stands in surfaced, by its thread or by
@@ -482,15 +535,40 @@ impl Classification {
     /// ask for `excluded(false)` whatever the flag says.
     #[must_use]
     pub fn excluded(&self, show_system: bool) -> Excluded {
-        let mut excluded = Excluded {
-            thread_ids: self.transcript_thread_ids(),
-            root_message_ids: HashSet::new(),
-        };
-        if !show_system {
-            excluded.thread_ids.extend(self.system.keys().cloned());
-            excluded.root_message_ids = self.system_root_message_ids();
-        }
+        let mut excluded = self.excluded_system(show_system);
+        excluded.thread_ids.extend(self.transcript_thread_ids());
+        // A transcript's known root stands beside its thread, for the same
+        // reason a system root does: an unanswered root names no thread in
+        // the cache's column, and leaving the root ids to system alone let
+        // a trace root stand in a view its thread had left. The joins are
+        // what know it, since the store's transcript row doesn't carry a
+        // root.
+        excluded.root_message_ids.extend(
+            self.joins
+                .iter()
+                .filter(|(_, thread)| self.transcripts.contains_key(*thread))
+                .map(|(root, _)| root.clone()),
+        );
         excluded
+    }
+
+    /// What a surface holding the owner's own records leaves out: system
+    /// traffic while it's hidden, and nothing else (`#3470`).
+    ///
+    /// A pin or a label isn't a view. It's a choice the owner made about one
+    /// message, and dropping a transcript's from the list leaves a revision
+    /// counting a pin nobody can see or unpin, with no flag on those routes
+    /// to ask for it back. System traffic has the flag, so it follows it
+    /// here exactly as [`Self::excluded`] has it.
+    #[must_use]
+    pub fn excluded_system(&self, show_system: bool) -> Excluded {
+        if show_system {
+            return Excluded::default();
+        }
+        Excluded {
+            thread_ids: self.system.keys().cloned().collect(),
+            root_message_ids: self.system_root_message_ids(),
+        }
     }
 
     /// The system stamp `message` earns: its thread's, or the row whose root
@@ -514,6 +592,22 @@ impl Classification {
         self.unrecorded_transcripts.remove(&row.thread_id);
         if let Some(root) = &row.root_message_id {
             self.root_only.remove(root.as_str());
+            self.joins
+                .insert(root.as_str().to_owned(), row.thread_id.clone());
+        }
+        if row.surfaced_ms.is_some() {
+            // The owner joined it, so no threadless copy of its root stays
+            // infrastructure beside the ordinary thread — including the
+            // one a validated row missing its root kept in memory.
+            let joined: Vec<String> = self
+                .joins
+                .iter()
+                .filter(|(_, thread)| *thread == &row.thread_id)
+                .map(|(root, _)| root.clone())
+                .collect();
+            for root in joined {
+                self.root_only.remove(&root);
+            }
         }
         if row.surfaced_ms.is_some() {
             self.surfaced.insert(row.thread_id.clone(), row);
@@ -524,6 +618,81 @@ impl Classification {
 }
 
 impl Classification {
+    /// Teach this view that `root` belongs to `thread_id`, from anything that
+    /// names both halves: a reply, a summary standing beside its root, or a
+    /// message-cache thread record (`#3470`).
+    ///
+    /// This is the join the classification couldn't make before. A weekly
+    /// root this view knows only by its own id promotes here to an ordinary
+    /// row under the thread — week kept, recorded when `record` — so its
+    /// replies, its thread detail, its pin and an owner's reply in it all
+    /// answer as they would for a thread that was never split. A thread that
+    /// already has a row learns the root it was missing, at the title's rank
+    /// ([`Self::backfill_root`]); where a validated row refuses that, an
+    /// unsurfaced threadless root stays in memory beside it and a surfaced
+    /// one goes. The join itself is remembered whatever else stands, so a
+    /// root read in a later observe call still finds its thread, and a
+    /// transcript's root joins its thread in [`Self::excluded`]. A join
+    /// classes nothing on its own, and the latest naming of a root wins.
+    ///
+    /// # Errors
+    ///
+    /// None for a recording the store refuses: the decision degrades to
+    /// memory, as the module documentation says. Loading is what fails
+    /// closed.
+    pub(crate) async fn observe_thread_root(
+        &mut self,
+        store: &dyn StateStore,
+        thread_id: &str,
+        root: &MessageId,
+        record: bool,
+    ) -> Result<(), StoreError> {
+        self.joins
+            .insert(root.as_str().to_owned(), thread_id.to_owned());
+        if let Some(held) = self.root_only.get(root.as_str()).cloned() {
+            self.apply_system(
+                store,
+                SystemThreadRecord {
+                    thread_id: thread_id.to_owned(),
+                    system: held.system,
+                    week: Some(held.week),
+                    root_message_id: Some(root.clone()),
+                },
+                record,
+            )
+            .await?;
+            if self.is_surfaced(thread_id) {
+                self.root_only.remove(root.as_str());
+            }
+            return Ok(());
+        }
+        self.backfill_root(store, thread_id, root.clone(), record)
+            .await
+    }
+
+    /// [`Self::observe_thread_root`] for a list of joins, as a resolver reads
+    /// them from the message cache's thread records: each `(thread_id,
+    /// root)` in turn. Feed it the records for
+    /// [`Self::root_only_message_ids`] to promote threadless roots no read in
+    /// hand joins, and the records for known transcript or system threads to
+    /// name their roots.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::observe_thread_root`].
+    pub(crate) async fn observe_thread_roots(
+        &mut self,
+        store: &dyn StateStore,
+        joins: &[(String, MessageId)],
+        record: bool,
+    ) -> Result<(), StoreError> {
+        for (thread_id, root) in joins {
+            self.observe_thread_root(store, thread_id, root, record)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Teach this view what `messages` prove, and record what's new when
     /// `record`.
     ///
@@ -535,34 +704,47 @@ impl Classification {
     ///
     /// `record: false` is the test credential, whose reads write nothing:
     /// the decision still stands in memory, so its answer is the answer a
-    /// recorded read would have given. An unavailable store does the same.
-    /// Any other store error propagates, for [`Self::load`]'s reason.
+    /// recorded read would have given. An unavailable store does the same,
+    /// and so does a recording a configured store refuses.
     ///
     /// # Errors
     ///
-    /// The store's own error, when a configured store refuses a recording.
+    /// As [`Self::observe_thread_root`]: recording degrades to memory.
     pub async fn observe_messages(
         &mut self,
         store: &dyn StateStore,
         messages: &[Message],
         record: bool,
     ) -> Result<(), StoreError> {
+        // Joins first, so either arrival order inside one call answers the
+        // same way, and a reply met in an earlier call has already left its
+        // join behind for the root met now (`#3470`). A threadless weekly
+        // root an earlier call filed by its own id promotes here, before any
+        // transcript class in the same page can be written for its thread.
+        for message in messages {
+            if let Some((thread_id, root)) = message.thread.as_ref().and_then(|thread| {
+                let root = if thread.is_root {
+                    Some(message.id.clone())
+                } else {
+                    thread.root_message_id.clone()
+                };
+                root.map(|root| (thread.id.clone(), root))
+            }) {
+                self.observe_thread_root(store, &thread_id, &root, record)
+                    .await?;
+            }
+        }
         for message in messages {
             let Some(thread) = &message.thread else {
                 // No thread record at all still counts (`#3470`): an
                 // unanswered root is exactly the one a provider may not
-                // have given a thread to yet. It stands in memory by its
-                // own id, unless a row already names that root.
-                if definition_week_of_root(message).is_some()
-                    && self.thread_of_root(message.id.as_str()).is_none()
-                {
-                    self.root_only.insert(
-                        message.id.as_str().to_owned(),
-                        SystemThread {
-                            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
-                            source: crate::system_threads::SOURCE_TITLE.to_owned(),
-                        },
-                    );
+                // have given a thread to yet. Where a reply or a record
+                // already named its thread it records as the ordinary row;
+                // otherwise it stands in memory by its own id, week kept,
+                // unless a row already names that root.
+                if let Some(week) = definition_week_of_root(message) {
+                    self.observe_definition_root_only(store, &message.id, &week, record)
+                        .await?;
                 }
                 continue;
             };
@@ -583,9 +765,6 @@ impl Classification {
                 )
                 .await?;
             }
-            if thread.is_root {
-                self.root_only.remove(message.id.as_str());
-            }
             if let Some(class) = &thread.class {
                 self.apply_transcript(store, &thread.id, class, record)
                     .await?;
@@ -595,9 +774,10 @@ impl Classification {
                     .await?;
             }
         }
-        // Roots backfill in a second pass, so a reply that arrived ahead of
-        // its root, or a thread a rootless summary classed earlier in the
-        // same page, still gives up the root id it was carrying.
+        // Roots backfill in a last pass too, so a thread this page's own
+        // titles classed still gives up the root id a reply was carrying,
+        // and a decision made in memory reaches the store on the first
+        // recording pass over the same sightings.
         for message in messages {
             let Some(thread) = &message.thread else {
                 continue;
@@ -626,14 +806,16 @@ impl Classification {
     /// under a quote, classes nothing, while a name the provider holds
     /// separately — a Discord forum thread's, say — still does.
     ///
-    /// The provider's name doesn't survive into the message cache, whose
-    /// thread list titles a thread from its root again, so a forum thread
-    /// whose record was lost classes itself on a provider read that carries
-    /// a summary and not on a cached one.
+    /// The message cache keeps a name the root can't explain on the thread
+    /// record itself (`#3470`), and a resolver feeds those names back
+    /// through here as summaries, root attached where the copy holds it
+    /// whole. That's what lets a forum thread class without a store and
+    /// without a fresh provider read, while this same guard still refuses a
+    /// name the held root turns out to explain.
     ///
     /// # Errors
     ///
-    /// The store's own error, when a configured store refuses a recording.
+    /// As [`Self::observe_thread_root`]: recording degrades to memory.
     pub async fn observe_summaries(
         &mut self,
         store: &dyn StateStore,
@@ -652,7 +834,7 @@ impl Classification {
     ///
     /// # Errors
     ///
-    /// The store's own error, when a configured store refuses a recording.
+    /// As [`Self::observe_thread_root`]: recording degrades to memory.
     pub async fn observe_page(
         &mut self,
         store: &dyn StateStore,
@@ -671,6 +853,13 @@ impl Classification {
         summary: &ThreadSummary,
         record: bool,
     ) -> Result<(), StoreError> {
+        // The join first: a summary standing beside its root names both
+        // halves, so a weekly root known only by its own id promotes here
+        // even where its text has since been edited away from the title.
+        if let Some(root) = &summary.root {
+            self.observe_thread_root(store, &summary.id, &root.id, record)
+                .await?;
+        }
         // System first, for `observe_messages`' reason, and it goes through the typed entry point alone (`#3470`). It lets
         // the root answer first and counts the title only when the root
         // can't explain it, so a long root with the fixed title on its first
@@ -751,7 +940,7 @@ impl Classification {
     ///
     /// # Errors
     ///
-    /// The store's own error, as [`Self::observe_messages`] gives it.
+    /// As [`Self::observe_thread_root`]: recording degrades to memory.
     pub(crate) async fn observe_definition_root(
         &mut self,
         store: &dyn StateStore,
@@ -769,11 +958,79 @@ impl Classification {
                     source: crate::system_threads::SOURCE_TITLE.to_owned(),
                 },
                 week: Some(week.to_owned()),
-                root_message_id: root,
+                root_message_id: root.clone(),
             },
             record,
         )
-        .await
+        .await?;
+        // A validated row no weaker sighting may fill in can still be
+        // missing this root, and then nothing in the row answers for a bare
+        // copy of it. The threadless entry stands beside an unsurfaced row
+        // for exactly that copy; a surfaced thread keeps none.
+        if let Some(root) = root {
+            if self
+                .system
+                .get(thread_id)
+                .is_some_and(|row| row.root_message_id.as_ref() != Some(&root))
+            {
+                self.root_only.insert(
+                    root.as_str().to_owned(),
+                    RootOnly {
+                        system: SystemThread {
+                            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                            source: crate::system_threads::SOURCE_TITLE.to_owned(),
+                        },
+                        week: week.to_owned(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// File a weekly root that arrived without a thread, from the week a
+    /// caller already derived (`#3470`).
+    ///
+    /// An own-read sighting is the case, as it is for
+    /// [`Self::observe_definition_root`]: the hub notes one under its feed
+    /// lock, so a threadless root reaches the decision as an id and a week,
+    /// never a message. Where a join already names its thread — a reply's
+    /// sighting taught through [`Self::observe_thread_root`], say — it
+    /// records as the ordinary row instead, and where a row already names
+    /// the root nothing stands beside it. Teach the sightings' joins first
+    /// and this never depends on which of them the feed noted first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::observe_thread_root`]: recording degrades to memory.
+    pub(crate) async fn observe_definition_root_only(
+        &mut self,
+        store: &dyn StateStore,
+        root: &MessageId,
+        week: &str,
+        record: bool,
+    ) -> Result<(), StoreError> {
+        match self.joins.get(root.as_str()).cloned() {
+            Some(thread_id) => {
+                self.observe_definition_root(store, &thread_id, week, Some(root.clone()), record)
+                    .await
+            }
+            None => {
+                if self.thread_of_root(root.as_str()).is_none() {
+                    self.root_only.insert(
+                        root.as_str().to_owned(),
+                        RootOnly {
+                            system: SystemThread {
+                                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                                source: crate::system_threads::SOURCE_TITLE.to_owned(),
+                            },
+                            week: week.to_owned(),
+                        },
+                    );
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Keep a transcript class under the store's own stickiness: an existing
@@ -816,7 +1073,13 @@ impl Classification {
                 Err(StoreError::Unavailable(_)) => {
                     self.unrecorded_transcripts.insert(thread_id.to_owned());
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(
+                        channel = %self.channel, %error,
+                        "a transcript class could not be recorded; it stands in memory for this view"
+                    );
+                    self.unrecorded_transcripts.insert(thread_id.to_owned());
+                }
             }
         } else {
             self.unrecorded_transcripts.insert(thread_id.to_owned());
@@ -832,9 +1095,23 @@ impl Classification {
     async fn apply_system(
         &mut self,
         store: &dyn StateStore,
-        sighting: SystemThreadRecord,
+        mut sighting: SystemThreadRecord,
         record: bool,
     ) -> Result<(), StoreError> {
+        // A rootless summary classes a thread a reply may already have
+        // joined to its root, and a sighting naming both halves leaves the
+        // join behind for whatever meets the root next.
+        if sighting.root_message_id.is_none() {
+            sighting.root_message_id = self
+                .joins
+                .iter()
+                .find(|(_, thread)| *thread == &sighting.thread_id)
+                .map(|(root, _)| MessageId(root.clone()));
+        }
+        if let Some(root) = &sighting.root_message_id {
+            self.joins
+                .insert(root.as_str().to_owned(), sighting.thread_id.clone());
+        }
         let standing = self
             .system
             .get(&sighting.thread_id)
@@ -860,7 +1137,7 @@ impl Classification {
             self.place(merged);
             return Ok(());
         }
-        match self.persist_system(store, &merged).await? {
+        match self.persist_system(store, &merged).await {
             Some(row) => {
                 self.unrecorded_system.remove(&row.thread_id);
                 self.place(row);
@@ -874,7 +1151,11 @@ impl Classification {
     }
 
     /// Write one row as this view holds it, whole, and answer the store's
-    /// row — or `None` when there's no store to write in.
+    /// row — or `None` when there's no store to write in, or the store
+    /// refused the recording. Refusal covers the read of what's standing
+    /// as much as the write, and one malformed row the store won't take:
+    /// the caller keeps its own row in memory, marked unrecorded, because
+    /// this answer never needed the write.
     ///
     /// The whole row rather than the sighting that prompted it, because a
     /// decision made in memory may already know a root the current sighting
@@ -892,11 +1173,21 @@ impl Classification {
         &self,
         store: &dyn StateStore,
         row: &SystemThreadRow,
-    ) -> Result<Option<SystemThreadRow>, StoreError> {
+    ) -> Option<SystemThreadRow> {
+        let refused = |error: &StoreError| {
+            if !matches!(error, StoreError::Unavailable(_)) {
+                tracing::warn!(
+                    channel = %self.channel, %error,
+                    "a system thread could not be recorded; it stands in memory for this view"
+                );
+            }
+        };
         let existing = match store.system_thread(&self.channel, &row.thread_id).await {
             Ok(existing) => existing,
-            Err(StoreError::Unavailable(_)) => return Ok(None),
-            Err(error) => return Err(error),
+            Err(error) => {
+                refused(&error);
+                return None;
+            }
         };
         let record = SystemThreadRecord {
             thread_id: row.thread_id.clone(),
@@ -911,23 +1202,27 @@ impl Classification {
         };
         let standing = match store.record_system_thread(&self.channel, &record).await {
             Ok(standing) => standing,
-            Err(StoreError::Unavailable(_)) => return Ok(None),
-            Err(error) => return Err(error),
+            Err(error) => {
+                refused(&error);
+                return None;
+            }
         };
         if row.surfaced_ms.is_none() || standing.surfaced_ms.is_some() {
-            return Ok(Some(standing));
+            return Some(standing);
         }
         match store
             .surface_system_thread(&self.channel, &row.thread_id)
             .await
         {
-            Ok(Some(surfaced)) => Ok(Some(surfaced)),
+            Ok(Some(surfaced)) => Some(surfaced),
             // The row was standing a moment ago, so a purge took it. Next
             // load it's ordinary anyway; this view shouldn't go on hiding a
             // thread on the strength of a row that no longer exists.
-            Ok(None) => Ok(Some(row.clone())),
-            Err(StoreError::Unavailable(_)) => Ok(None),
-            Err(error) => Err(error),
+            Ok(None) => Some(row.clone()),
+            Err(error) => {
+                refused(&error);
+                None
+            }
         }
     }
 
@@ -1124,10 +1419,7 @@ impl Classification {
             }
         };
         for message in &mut page.messages {
-            let class = arrived(message);
-            let vetoed = self.has_system_row_for(message);
-            self.stamp_message(message);
-            restore(message, class, vetoed);
+            self.stamp_message_for_hub(message);
         }
         for summary in page.threads.iter_mut().chain(page.thread.iter_mut()) {
             let class = summary.root.as_ref().map(&arrived);
@@ -1139,6 +1431,28 @@ impl Classification {
             self.stamp_summary(summary);
             if let (Some(root), Some(class)) = (&mut summary.root, class) {
                 restore(root, class, vetoed);
+            }
+        }
+    }
+
+    /// [`Self::stamp_page_for_hub`]'s rule for one message on its way into
+    /// the live hub: the system stamp whole, and the transcript class it
+    /// arrived with kept — unless a system row vetoes that class, where
+    /// restoring it would let the funnel drop a definition answer, or keep
+    /// dropping an ordinary thread's messages after the owner surfaced it.
+    ///
+    /// What a cache correction asks (`#3470`): the copy scrubbed the stamp
+    /// on the way in while keeping a trace class a reply carried, so
+    /// publishing it raw lost the correction to the funnel, and stamping it
+    /// whole would add store-known classes to replies and quietly change
+    /// what the hub keeps.
+    pub fn stamp_message_for_hub(&self, message: &mut Message) {
+        let arrived = message.thread.as_ref().map(|thread| thread.class.clone());
+        let vetoed = self.has_system_row_for(message);
+        self.stamp_message(message);
+        if !vetoed {
+            if let (Some(class), Some(thread)) = (arrived, &mut message.thread) {
+                thread.class = class;
             }
         }
     }
@@ -1156,8 +1470,8 @@ impl Classification {
     ///
     /// # Errors
     ///
-    /// The store's own error, when a configured store refuses the write. An
-    /// unavailable store surfaces in memory, as observing does.
+    /// As [`Self::observe_thread_root`]: a surfacing the store refuses, or
+    /// has no store to land in, stands in memory.
     pub async fn surface_thread(
         &mut self,
         store: &dyn StateStore,
@@ -1184,7 +1498,7 @@ impl Classification {
             self.place(local);
             return Ok(true);
         }
-        match self.persist_system(store, &local).await? {
+        match self.persist_system(store, &local).await {
             Some(row) => {
                 self.unrecorded_system.remove(thread_id);
                 local = row;
@@ -1225,7 +1539,7 @@ impl Classification {
     ///
     /// # Errors
     ///
-    /// The store's own error, as [`Self::surface_thread`] gives it.
+    /// As [`Self::surface_thread`].
     pub async fn surface_owner_replies(
         &mut self,
         store: &dyn StateStore,
@@ -1379,17 +1693,90 @@ mod tests {
             ),
             "failing open would show infrastructure as unread work"
         );
+        // Recording is the other half (`#3470`): the view made this
+        // decision from the root in hand, so a refused write leaves it
+        // standing in memory rather than taking the channel away, and a
+        // later recording pass over the same sighting tries again.
+        let mut view = Classification::empty(&channel());
+        let weekly = root("r1", "t1", &glossary_definition_title("2026-12-21"));
+        store.fail_next("the disk is full");
+        // A rootless summary, so no backfill pass in the same call retries
+        // the write and hides what the refusal left behind.
+        view.observe_summaries(
+            &store,
+            &[summary(
+                "t1",
+                &glossary_definition_title("2026-12-21"),
+                None,
+            )],
+            true,
+        )
+        .await
+        .expect("a refused recording isn't a refused channel");
+        assert!(view.is_system("t1"));
+        assert!(store
+            .system_threads(&channel())
+            .await
+            .expect("list")
+            .is_empty());
+        view.observe_messages(&store, &[weekly], true)
+            .await
+            .expect("the store takes writes again");
+        assert!(
+            store
+                .system_thread(&channel(), "t1")
+                .await
+                .expect("read")
+                .is_some(),
+            "the unrecorded decision reached the store on the next pass"
+        );
+        // One malformed candidate degrades the same way: an empty thread id
+        // is a row the store won't take, and it mustn't cost the ordinary
+        // decision standing beside it, or this one in memory.
+        let mut view = Classification::empty(&channel());
+        view.observe_messages(
+            &store,
+            &[
+                root("r2", "", &glossary_definition_title("2026-12-21")),
+                root("r3", "t3", &glossary_definition_title("2026-12-28")),
+            ],
+            true,
+        )
+        .await
+        .expect("a malformed candidate isn't a refused channel");
+        assert!(view.is_system(""));
+        assert!(view.is_system("t3"));
+        assert!(store
+            .system_thread(&channel(), "t3")
+            .await
+            .expect("read")
+            .is_some());
+        // A refused transcript write and a refused surfacing stand in
+        // memory too.
         let mut view = Classification::empty(&channel());
         store.fail_next("the disk is full");
-        assert!(matches!(
-            view.observe_messages(
-                &store,
-                &[root("r1", "t1", &glossary_definition_title("2026-12-21"))],
-                true,
-            )
-            .await,
-            Err(StoreError::Backend(_))
-        ));
+        view.observe_messages(
+            &store,
+            &[root("r4", "t4", "coordx main session trace, 2026-12-25 ET")],
+            true,
+        )
+        .await
+        .expect("observe");
+        assert!(view.is_transcript("t4"));
+        let mut view = Classification::empty(&channel());
+        view.observe_messages(
+            &DisabledStore,
+            &[root("r5", "t5", &glossary_definition_title("2026-12-21"))],
+            true,
+        )
+        .await
+        .expect("in memory");
+        store.fail_next("the disk is full");
+        assert!(view
+            .surface_thread(&store, "t5", true)
+            .await
+            .expect("a refused surfacing still surfaces here"));
+        assert!(view.is_surfaced("t5"));
     }
 
     #[tokio::test]
@@ -1436,7 +1823,11 @@ mod tests {
         // Rows follow the flag. The class doesn't.
         let hidden = view.excluded(false);
         assert_eq!(hidden.thread_id_list(), ["t1", "t2", "t4"]);
-        assert_eq!(hidden.root_message_id_list(), ["r1"]);
+        assert_eq!(
+            hidden.root_message_id_list(),
+            ["r1", "r2", "root-t4"],
+            "a transcript's known root goes with its thread, as a system root does"
+        );
         assert!(
             hidden.covers(None, "r1"),
             "an unanswered root has no thread column"
@@ -1447,11 +1838,20 @@ mod tests {
             ["t2", "t4"],
             "transcripts always go"
         );
-        assert!(shown.root_message_ids.is_empty());
+        assert_eq!(
+            shown.root_message_id_list(),
+            ["r2", "root-t4"],
+            "and it stays gone with system messages shown"
+        );
         assert!(
             view.is_system("t1"),
             "showing shouldn't give it a read state"
         );
+        // The owner's own records: a transcript pin stays reachable, and
+        // system traffic still follows the flag.
+        assert_eq!(view.excluded_system(false).thread_id_list(), ["t1"]);
+        assert_eq!(view.excluded_system(false).root_message_id_list(), ["r1"]);
+        assert!(view.excluded_system(true).is_empty());
 
         let mut envelope = reply("m1", "agent", "t1", "Working…");
         envelope.noise = true;
@@ -1930,6 +2330,17 @@ mod tests {
             None,
             "but its root goes through the hub as a message"
         );
+        // One message at a time, as a cache correction asks: a trace class
+        // the copy kept on a definition answer goes, and an ordinary trace
+        // reply keeps exactly what it arrived with.
+        let mut correction = reply("m9", "agent", "weekly", "a definition, corrected");
+        correction.thread.as_mut().expect("thread").class = Some(trace_class());
+        view.stamp_message_for_hub(&mut correction);
+        assert_eq!(thread(&correction).class, None);
+        assert!(thread(&correction).system.is_some());
+        let mut trace = reply("e9", "agent", "trace", "thinking");
+        view.stamp_message_for_hub(&mut trace);
+        assert_eq!(thread(&trace).class, None, "no store-known class was added");
     }
     fn system_row(thread: &str, root: Option<&str>, surfaced_ms: Option<i64>) -> SystemThreadRow {
         SystemThreadRow {
@@ -2227,5 +2638,191 @@ mod tests {
                 None
             );
         }
+    }
+    #[tokio::test]
+    async fn a_threadless_root_joins_its_thread_in_either_order_and_across_calls() {
+        // `#3470`, the cold review's first blocker, through the real code:
+        // Discord's parser gives a top-level message no thread until one
+        // exists, so the root hides by its own id while a reply names a
+        // thread nothing has classed. Every door that names both halves has
+        // to promote it, and a reply read first has to be remembered.
+        let title = glossary_definition_title("2026-12-21");
+        let bare = |id: &str| message(id, "bridge", &title, None);
+        let answer = |id: &str, thread: &str, root: &str, author: &str| {
+            let mut reply = reply(id, author, thread, "a definition");
+            reply.thread.as_mut().expect("thread").root_message_id =
+                Some(MessageId(root.to_owned()));
+            reply
+        };
+
+        // Root first, then a reply in a separate call. The owner joining
+        // the promoted thread surfaces it, which no surfacing path could
+        // do while the root stood alone.
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        view.observe_messages(&store, &[bare("100")], true)
+            .await
+            .expect("the threadless root");
+        assert!(view.is_system_message(&bare("100")));
+        assert_eq!(view.root_only_message_ids(), [MessageId("100".to_owned())]);
+        let held = answer("101", "100-thread", "100", "agent");
+        view.observe_messages(&store, std::slice::from_ref(&held), true)
+            .await
+            .expect("a later reply, in its own call");
+        assert!(view.is_system("100-thread"), "the root didn't promote");
+        assert!(view.is_system_message(&held));
+        assert!(view.root_only_message_ids().is_empty());
+        assert!(!view.mark_counts(Some("100-thread"), "101", i64::MAX));
+        let row = store
+            .system_thread(&channel(), "100-thread")
+            .await
+            .expect("read")
+            .expect("promotion recorded an ordinary row");
+        assert_eq!(
+            row.week.as_deref(),
+            Some("2026-12-21"),
+            "the week came with it"
+        );
+        assert_eq!(
+            row.root_message_id.as_ref().map(MessageId::as_str),
+            Some("100")
+        );
+        assert_eq!(
+            view.surface_owner_replies(
+                &store,
+                &[answer("102", "100-thread", "100", "owner")],
+                &Choice::default(),
+                &accounts(),
+                true,
+            )
+            .await
+            .expect("the owner joined"),
+            ["100-thread"]
+        );
+        assert!(!view.is_system("100-thread") && view.excluded(false).is_empty());
+
+        // Reply first, in its own call and in one page ahead of its root:
+        // the join is what the later threadless root finds.
+        for together in [false, true] {
+            let store = FakeStore::new();
+            let mut view = Classification::empty(&channel());
+            let held = answer("201", "200-thread", "200", "agent");
+            if together {
+                view.observe_messages(&store, &[held.clone(), bare("200")], true)
+                    .await
+                    .expect("one page, reply ahead of its root");
+            } else {
+                view.observe_messages(&store, std::slice::from_ref(&held), true)
+                    .await
+                    .expect("the reply alone classes nothing");
+                assert!(!view.is_system("200-thread"));
+                view.observe_messages(&store, &[bare("200")], true)
+                    .await
+                    .expect("the root, in a later call");
+            }
+            assert!(view.is_system("200-thread"), "together: {together}");
+            assert!(view.is_system_message(&held));
+            assert_eq!(
+                store
+                    .system_thread(&channel(), "200-thread")
+                    .await
+                    .expect("read")
+                    .expect("recorded")
+                    .week
+                    .as_deref(),
+                Some("2026-12-21")
+            );
+        }
+
+        // A summary beside its root, and a cache thread record, join the
+        // same way — the summary even where the root's text was edited away
+        // from the title after this view filed it.
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        view.observe_messages(&store, &[bare("300"), bare("400")], true)
+            .await
+            .expect("two threadless roots");
+        view.observe_summaries(
+            &store,
+            &[summary(
+                "300-thread",
+                "edited away",
+                Some(message("300", "bridge", "edited away", None)),
+            )],
+            true,
+        )
+        .await
+        .expect("a summary names both halves");
+        assert!(view.is_system("300-thread"));
+        view.observe_thread_roots(
+            &store,
+            &[("400-thread".to_owned(), MessageId("400".to_owned()))],
+            true,
+        )
+        .await
+        .expect("a cache record names both halves");
+        assert!(view.is_system("400-thread"));
+        assert!(view.is_system_message(&answer("401", "400-thread", "400", "agent")));
+
+        // A rootless summary (Discord's shape, the lookup withheld the
+        // root) takes the root an earlier reply joined to its thread, so
+        // the row doesn't stand rootless beside a copy that holds it.
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        view.observe_messages(&store, &[answer("501", "500-thread", "500", "agent")], true)
+            .await
+            .expect("the reply");
+        view.observe_summaries(&store, &[summary("500-thread", &title, None)], true)
+            .await
+            .expect("the rootless held name");
+        assert_eq!(
+            view.system_row("500-thread")
+                .expect("system")
+                .root_message_id
+                .as_ref()
+                .map(MessageId::as_str),
+            Some("500")
+        );
+
+        // A sighting with no message behind it (own-read): joins first, so
+        // the threadless root promotes in either order too.
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        view.observe_thread_root(&store, "600-thread", &MessageId("600".to_owned()), true)
+            .await
+            .expect("a reply's sighting");
+        view.observe_definition_root_only(&store, &MessageId("600".to_owned()), "2026-12-21", true)
+            .await
+            .expect("the root's sighting");
+        assert!(view.is_system("600-thread"));
+        let mut view = Classification::empty(&channel());
+        view.observe_definition_root_only(&store, &MessageId("700".to_owned()), "2026-12-21", true)
+            .await
+            .expect("the root alone");
+        assert!(
+            !view.mark_counts(None, "700", i64::MAX),
+            "no read state by its own id"
+        );
+        view.observe_thread_root(&store, "700-thread", &MessageId("700".to_owned()), true)
+            .await
+            .expect("then the reply's join");
+        assert!(view.is_system("700-thread"));
+
+        // A transcript's root arrives by join too, whichever half classes
+        // first, and it leaves every view with its thread.
+        let store = FakeStore::new();
+        store
+            .set_thread_class(&channel(), "trace", &trace_class())
+            .await
+            .expect("a trace entry classed it");
+        let mut view = Classification::load(&store, &channel())
+            .await
+            .expect("load");
+        assert!(view.excluded(true).root_message_ids.is_empty());
+        view.observe_thread_root(&store, "trace", &MessageId("t-root".to_owned()), true)
+            .await
+            .expect("the cache record");
+        assert_eq!(view.excluded(true).root_message_id_list(), ["t-root"]);
+        assert_eq!(view.excluded(false).root_message_id_list(), ["t-root"]);
     }
 }

@@ -287,6 +287,35 @@ const V7: &str = "
 ALTER TABLE account ADD COLUMN credential_fingerprint TEXT;
 ";
 
+/// Cache schema 8: a thread's held name, and the two joins a NULL
+/// `thread_id` needs (`#3470 vibe-talk-system-messages`).
+///
+/// - `thread.held_name`: the name a provider holds separately for the thread
+///   — a Discord forum thread's, standing apart from its first message —
+///   where the root couldn't explain it as a derived title
+///   (`crate::system_threads::held_name_of_summary`). The copy didn't keep
+///   it before, so without a store a forum weekly thread classed only on the
+///   provider read that carried its summary, and layout never caught up.
+///   `NULL` where no provider read gave one, which is every Slack thread and
+///   every record a reply derived.
+/// - `thread_by_root`: the thread record naming a root, so a row with a NULL
+///   `thread_id` contributes the thread its record names without a scan of
+///   the channel's records for every such row.
+/// - `message_by_extra_thread`: the thread an unanswered root names in its
+///   `extra`, for the rows whose column is NULL. Layout's counts ask for the
+///   excluded threads' NULL rows by this, rather than reading every
+///   top-level row's `extra` on a channel that hides anything.
+///
+/// Its compat is 3: code of schema 7 ignores the column, its thread writes
+/// name their columns and leave a held name standing, and SQLite maintains
+/// both indexes for whatever writes the file.
+const V8: &str = "
+ALTER TABLE thread ADD COLUMN held_name TEXT;
+CREATE INDEX thread_by_root ON thread (chan, root_id) WHERE root_id IS NOT NULL;
+CREATE INDEX message_by_extra_thread
+    ON message (chan, json_extract(extra, '$.thread.id')) WHERE thread_id IS NULL;
+";
+
 /// Every step this code knows, in order. Step `n` (from 1) brings a file to `user_version = n`.
 pub const STEPS: &[Step] = &[
     Step { sql: V1, compat: 1 },
@@ -296,6 +325,7 @@ pub const STEPS: &[Step] = &[
     Step { sql: V5, compat: 3 },
     Step { sql: V6, compat: 3 },
     Step { sql: V7, compat: 3 },
+    Step { sql: V8, compat: 3 },
 ];
 
 /// Why a file cannot be used.
@@ -810,5 +840,73 @@ mod tests {
         assert_eq!(frontier.updated_ms, 6_000);
         assert_eq!(frontier.last_progress_ms, 9_000);
         assert_eq!(frontier.effective_progress_ms(), 9_000);
+    }
+    #[test]
+    fn v8_held_name_file_opens_under_the_deployed_thread_write() {
+        // `#3470`: an additive column and two indexes, so code of schema 7
+        // still uses the file and its thread write leaves a held name
+        // standing rather than erasing what it doesn't know about.
+        assert_eq!(STEPS[7].compat, 3);
+        let connection = Connection::open_in_memory().expect("memory");
+        for step in &STEPS[..7] {
+            connection.execute_batch(step.sql).expect("schema 7");
+        }
+        connection
+            .execute(
+                "INSERT INTO channel (provider_key, channel_id) VALUES ('discord', 'C1')",
+                [],
+            )
+            .expect("channel");
+        let chan: i64 = connection
+            .query_row("SELECT chan FROM channel", [], |row| row.get(0))
+            .expect("chan");
+        connection
+            .execute(
+                "INSERT INTO thread (chan, thread_id, root_id, reply_count, reply_count_exact,
+                                     last_activity_ms, verified_ms)
+                 VALUES (?1, 'forum', 'forum-root', 2, 0, 1000, 2000)",
+                [chan],
+            )
+            .expect("a record from before the step");
+        connection.execute_batch(V8).expect("schema 8");
+        let name = |connection: &Connection| {
+            connection
+                .query_row("SELECT held_name FROM thread", [], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .expect("held name")
+        };
+        assert_eq!(name(&connection), None);
+        let indexes: Vec<String> = connection
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'index'
+                   AND name IN ('thread_by_root', 'message_by_extra_thread') ORDER BY name",
+            )
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("indexes");
+        assert_eq!(indexes, ["message_by_extra_thread", "thread_by_root"]);
+        connection
+            .execute("UPDATE thread SET held_name = 'Weekly planning'", [])
+            .expect("a provider read kept the name");
+        // The deployed (schema 7) thread write: seven named columns, `chan`
+        // included, coalescing nothing it doesn't know about.
+        connection
+            .execute(
+                "INSERT INTO thread (chan, thread_id, root_id, reply_count, reply_count_exact,
+                                     last_activity_ms, verified_ms)
+                 VALUES (?1, 'forum', 'forum-root', 3, 0, 3000, 4000)
+                 ON CONFLICT (chan, thread_id) DO UPDATE SET
+                    root_id = COALESCE(excluded.root_id, thread.root_id),
+                    reply_count = excluded.reply_count,
+                    reply_count_exact = excluded.reply_count_exact,
+                    last_activity_ms = MAX(thread.last_activity_ms, excluded.last_activity_ms),
+                    verified_ms = MAX(thread.verified_ms, excluded.verified_ms)",
+                [chan],
+            )
+            .expect("the deployed thread write");
+        assert_eq!(name(&connection).as_deref(), Some("Weekly planning"));
     }
 }

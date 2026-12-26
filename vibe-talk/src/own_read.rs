@@ -271,7 +271,7 @@ impl OwnRead {
     /// [`OwnRead::choice`], or `None` when the store failed to answer: a decision that is written
     /// once and never again must not be made from a default stood in for a failed read. A server
     /// with no store at all has the default, and has nothing to write a decision in either.
-    async fn read_choice(&self, store: &dyn StateStore) -> Option<Choice> {
+    pub(crate) async fn read_choice(&self, store: &dyn StateStore) -> Option<Choice> {
         let generation = {
             let held = self
                 .choice
@@ -325,6 +325,7 @@ struct Sighting {
     posted_here: bool,
     thread: Option<String>,
     is_root: bool,
+    root_message_id: Option<MessageId>,
     definition_week: Option<String>,
 }
 
@@ -338,10 +339,12 @@ impl Sighting {
             posted_here,
             thread: thread.map(|thread| thread.id.clone()),
             is_root: thread.is_some_and(|thread| thread.is_root),
-            definition_week: thread
-                .is_some_and(|thread| thread.is_root)
-                .then(|| crate::system_threads::definition_week_of_root(message))
-                .flatten(),
+            root_message_id: thread.and_then(|thread| thread.root_message_id.clone()),
+            // A threadless root counts (`#3470` cold review): the typed
+            // entry point already refuses a reply, so gating on a thread
+            // record here only lost exactly the root Discord brings
+            // before a thread exists.
+            definition_week: crate::system_threads::definition_week_of_root(message),
         }
     }
 }
@@ -428,7 +431,10 @@ pub async fn decide_waiting(state: &AppState) {
         by_channel.entry(channel).or_default().push(sighting);
     }
     for (channel, sightings) in by_channel {
-        if decide(state, true, &channel, &sightings).await.is_none() {
+        if decide(state, true, &channel, &sightings, None)
+            .await
+            .is_none()
+        {
             let back: Vec<(ChannelId, Sighting)> = sightings
                 .into_iter()
                 .map(|s| (channel.clone(), s))
@@ -446,11 +452,17 @@ pub async fn decide_waiting(state: &AppState) {
 /// With write scope the decision is recorded, once ([`StateStore::decide_own`]); with read scope
 /// nothing is written, and the messages not yet decided are answered as if decided now. Whatever
 /// the live hub has noted is decided first, so a read never answers ahead of a message the hub saw.
+///
+/// A caller holding the request's classification passes it (`#3470` cold review): settling used
+/// to resolve a second view, which could write a mark the request's own view would have refused
+/// and made every timeline pay for the whole resolution twice. Sightings still teach that clone
+/// what they prove before anything is decided.
 pub async fn settle(
     state: &AppState,
     caller: crate::auth::Scope,
     channel: &ChannelId,
     messages: &[Message],
+    classification: Option<&crate::classification::Classification>,
 ) -> HashSet<MessageId> {
     // `#2060` follow-up: a test read decides nothing (its reads also
     // never reach here with a fill grant, but the skip is explicit).
@@ -469,6 +481,7 @@ pub async fn settle(
         caller >= crate::auth::Scope::Write,
         channel,
         &sightings,
+        classification.cloned(),
     )
     .await
     .unwrap_or_default()
@@ -480,7 +493,7 @@ pub async fn settle_posted(state: &AppState, channel: &ChannelId, posted: &[Mess
         .iter()
         .map(|message| Sighting::of(message, true))
         .collect();
-    decide(state, true, channel, &sightings).await;
+    decide(state, true, channel, &sightings, None).await;
 }
 
 /// Decide the first read state of each of `sightings` that is his and not decided yet, recording it
@@ -493,6 +506,7 @@ async fn decide(
     write: bool,
     channel: &ChannelId,
     sightings: &[Sighting],
+    provided: Option<crate::classification::Classification>,
 ) -> Option<HashSet<MessageId>> {
     if sightings.is_empty() {
         return Some(HashSet::new());
@@ -507,33 +521,59 @@ async fn decide(
     // reason, so `decide_waiting` puts the sightings back rather than
     // losing them; a disabled store is title-only, and a read-scope call
     // surfaces in memory rather than recording anything.
-    let mut classification = match crate::ops::resolved_classification(state, channel, write).await
-    {
-        Ok(classification) => classification,
-        Err(error) => {
-            tracing::warn!(channel = %channel, %error, "could not read the channel's classification");
-            return None;
-        }
+    let mut classification = match provided {
+        Some(classification) => classification,
+        None => match crate::ops::resolved_classification(state, channel, write).await {
+            Ok(classification) => classification,
+            Err(error) => {
+                tracing::warn!(channel = %channel, %error, "could not read the channel's classification");
+                return None;
+            }
+        },
     };
+    // Joins first, then roots, so a root and a reply noted in either
+    // order meet (`#3470` cold review). A threadless root files by its
+    // own id where no join names it yet, which is what keeps the server's
+    // own weekly root from being decided Done.
     for sighting in sightings {
-        let (Some(thread), Some(week)) = (&sighting.thread, &sighting.definition_week) else {
+        if let (Some(thread), Some(root)) = (&sighting.thread, &sighting.root_message_id) {
+            if let Err(error) = classification
+                .observe_thread_root(&*state.store, thread, root, write)
+                .await
+            {
+                note_failure(channel, &error, "record a join a sighting proved");
+                return None;
+            }
+        }
+    }
+    for sighting in sightings {
+        let Some(week) = &sighting.definition_week else {
             continue;
         };
-        if let Err(error) = classification
-            .observe_definition_root(
-                &*state.store,
-                thread,
-                week,
-                Some(sighting.id.clone()),
-                write,
-            )
-            .await
-        {
+        let taught = match &sighting.thread {
+            Some(thread) => {
+                classification
+                    .observe_definition_root(
+                        &*state.store,
+                        thread,
+                        week,
+                        Some(sighting.id.clone()),
+                        write,
+                    )
+                    .await
+            }
+            None => {
+                classification
+                    .observe_definition_root_only(&*state.store, &sighting.id, week, write)
+                    .await
+            }
+        };
+        if let Err(error) = taught {
             note_failure(channel, &error, "record a system thread a sighting proved");
             return None;
         }
     }
-    if classification.has_system() {
+    if classification.has_system() && accounts_for_surfacing(state, channel).is_some() {
         // A reply counts and a root doesn't, as everywhere: an owner-authored
         // root shouldn't hide and unhide itself in one decision. What this
         // server posted is out too, since the post path knows who asked for
@@ -660,6 +700,21 @@ fn note_failure(channel: &ChannelId, error: &StoreError, what: &str) {
     if !matches!(error, StoreError::Unavailable(_)) {
         tracing::warn!(channel = %channel, %error, "could not {what}");
     }
+}
+
+/// [`accounts_of`] for a once-only question about `channel`, or `None`
+/// while its provider hasn't learned the account it posts as (`#3470`
+/// cold review). After a restart, a cache-first read before Slack's
+/// `auth.test` lands could see this server's own request as the owner's
+/// reply and surface the thread for good; waiting costs one read. A
+/// provider that names no self at all doesn't block anything, since
+/// waiting wouldn't help.
+pub(crate) fn accounts_for_surfacing(state: &AppState, channel: &ChannelId) -> Option<Accounts> {
+    let pending = state
+        .providers
+        .client_for(channel)
+        .is_some_and(|client| client.self_author() == crate::chat::SelfAuthor::Pending);
+    (!pending).then(|| accounts_of(state))
 }
 
 /// The configured accounts, and the accounts this server posts as.
@@ -864,6 +919,7 @@ mod tests {
             crate::auth::Scope::Write,
             &channel,
             &[root, request, joined],
+            None,
         )
         .await;
         assert!(

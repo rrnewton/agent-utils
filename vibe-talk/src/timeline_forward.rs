@@ -559,6 +559,15 @@ pub async fn generic_since<C: ChatClient + ?Sized>(
             owed_threads: newest.owed_threads,
             // This delta deletes nothing, so no deleted id needs placing.
             deleted_threads: Default::default(),
+            // The newest page's evidence beside its `has_threads` and
+            // `notice` (`#3470`). The delta's rows are only what changed,
+            // so the counted list is the one thing here that still
+            // describes the channel the counts were made from; leaving it
+            // behind would repeat an uncountable bool and sentence on
+            // every poll.
+            counted_threads: newest.counted_threads,
+            flat_shortfall: newest.flat_shortfall,
+            partial: newest.partial,
         },
         position,
     })
@@ -643,6 +652,9 @@ mod tests {
         threads: Mutex<Vec<ThreadSummary>>,
         page: usize,
         reads: Mutex<usize>,
+        /// What every newest page says its counts rested on (`#3470`).
+        counted: Mutex<Option<Vec<ThreadSummary>>>,
+        shortfall: Mutex<Option<crate::threads::FlatShortfall>>,
     }
 
     impl History {
@@ -652,6 +664,8 @@ mod tests {
                 threads: Mutex::new(Vec::new()),
                 page,
                 reads: Mutex::new(0),
+                counted: Mutex::new(None),
+                shortfall: Mutex::new(None),
             }
         }
         fn push(&self, message: Message) {
@@ -728,6 +742,8 @@ mod tests {
                 has_more,
                 next_before,
                 notice: Some("current notice".to_owned()),
+                counted_threads: self.counted.lock().unwrap().clone(),
+                flat_shortfall: self.shortfall.lock().unwrap().clone(),
                 ..TimelinePage::default()
             })
         }
@@ -1136,5 +1152,44 @@ mod tests {
             reacted_plain.key()
         );
         assert_ne!(reacted_edited.key(), reacted_plain.key());
+    }
+
+    /// `#3470`: a delta's rows are only what changed, while its
+    /// `has_threads` and notice are the newest page's, so the evidence
+    /// behind both travels with them. Without it every poll would repeat a
+    /// bool and a sentence nobody could recount.
+    #[tokio::test]
+    async fn a_delta_carries_the_newest_pages_evidence_beside_its_counts() {
+        let history = History::of(vec![message("1", "2026-10-04T07:00:00Z")], 50);
+        *history.counted.lock().unwrap() = Some(vec![
+            summary("t1", "2026-10-04T07:00:00Z"),
+            summary("t2", "2026-10-04T07:01:00Z"),
+        ]);
+        *history.shortfall.lock().unwrap() = Some(crate::threads::FlatShortfall {
+            cap: 50,
+            long: vec!["t1".to_owned()],
+            unread: vec!["t2".to_owned()],
+            long_anonymous: 0,
+            unread_anonymous: 1,
+        });
+        let position = start(&history, TimelineView::Main).await;
+        history.push(message("2", "2026-10-04T07:05:00Z"));
+        let (ids, delta) = since(&history, &position).await;
+        assert_eq!(ids, ["2"], "only what changed came back as rows");
+        assert_eq!(
+            delta
+                .page
+                .counted_threads
+                .as_deref()
+                .expect("the counted threads")
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t1", "t2"]
+        );
+        let shortfall = delta.page.flat_shortfall.expect("the shortfall");
+        assert_eq!(shortfall.long, ["t1"]);
+        assert_eq!(shortfall.unread, ["t2"]);
+        assert_eq!(shortfall.unread_anonymous, 1);
     }
 }

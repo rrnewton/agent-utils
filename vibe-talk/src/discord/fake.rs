@@ -931,6 +931,94 @@ impl FakeDiscord {
     }
 }
 
+/// The threads `all` holds, as summaries (`#3470`), newest activity first.
+///
+/// `roots_only` is the thread list's basis, one summary per root carrying a
+/// thread record. The message views count any thread record at all, so their
+/// evidence also names a thread a fixture seeded replies for without a
+/// root: rootless, with the title the thread was opened under where one
+/// stands and a neutral one otherwise, never a title derived from a root
+/// the summary withholds. A held title wins over the root's own words either
+/// way, as the name Discord holds for a forum thread does.
+fn summaries_of(
+    all: &[Message],
+    titles: &BTreeMap<String, String>,
+    roots_only: bool,
+) -> Vec<crate::threads::ThreadSummary> {
+    let mut ids: Vec<String> = Vec::new();
+    for held in all {
+        if let Some(thread) = &held.thread {
+            if (!roots_only || thread.is_root) && !ids.contains(&thread.id) {
+                ids.push(thread.id.clone());
+            }
+        }
+    }
+    let mut summaries: Vec<crate::threads::ThreadSummary> = ids
+        .into_iter()
+        .map(|id| {
+            let root = all.iter().find(|held| {
+                held.thread
+                    .as_ref()
+                    .is_some_and(|thread| thread.is_root && thread.id == id)
+            });
+            let record = root.and_then(|root| root.thread.as_ref());
+            let replies: Vec<&Message> = all
+                .iter()
+                .filter(|held| {
+                    held.thread
+                        .as_ref()
+                        .is_some_and(|thread| !thread.is_root && thread.id == id)
+                })
+                .collect();
+            let updated_at = replies
+                .iter()
+                .map(|held| held.timestamp.clone())
+                .max()
+                .or_else(|| root.map(|root| root.timestamp.clone()))
+                .unwrap_or_default();
+            crate::threads::ThreadSummary {
+                title: titles
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| root.map(|root| root.content.clone()))
+                    .unwrap_or_else(|| "Thread".to_owned()),
+                id,
+                root: root.cloned(),
+                display_name: None,
+                summary: None,
+                class: None,
+                system: None,
+                hue: None,
+                pinned: None,
+                root_done: None,
+                reply_count: Some(
+                    record
+                        .and_then(|thread| thread.reply_count)
+                        .unwrap_or_else(|| u64::try_from(replies.len()).unwrap_or(0)),
+                ),
+                reply_count_exact: record.is_some_and(|thread| thread.reply_count_exact),
+                updated_at,
+                last_reply_at: replies.iter().map(|held| held.timestamp.clone()).max(),
+                last_reply_author: None,
+                last_reply_author_id: None,
+                last_reply_excerpt: None,
+                participants: Vec::new(),
+                participants_more: 0,
+                unread_count: None,
+                unread_exact: false,
+                replies_done: None,
+                binding: None,
+            }
+        })
+        .collect();
+    summaries.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    summaries
+}
+
 #[async_trait]
 impl ChatClient for FakeDiscord {
     fn op_key_carrier(&self, _channel: &ChannelId) -> crate::chat::OpKeyCarrier {
@@ -1471,63 +1559,7 @@ impl ChatClient for FakeDiscord {
                 // listing would: one summary per root carrying a thread record, newest
                 // activity first. Without it the thread list's refresh always failed
                 // against this fake, however the threads were formed.
-                let mut summaries: Vec<crate::threads::ThreadSummary> = all
-                    .iter()
-                    .filter(|held| held.thread.as_ref().is_some_and(|thread| thread.is_root))
-                    .map(|root| {
-                        let thread = root.thread.as_ref().expect("a root record");
-                        let replies: Vec<&Message> = all
-                            .iter()
-                            .filter(|held| {
-                                held.thread.as_ref().is_some_and(|held_thread| {
-                                    !held_thread.is_root && held_thread.id == thread.id
-                                })
-                            })
-                            .collect();
-                        let updated_at = replies
-                            .iter()
-                            .map(|held| held.timestamp.clone())
-                            .max()
-                            .unwrap_or_else(|| root.timestamp.clone());
-                        crate::threads::ThreadSummary {
-                            id: thread.id.clone(),
-                            root: Some(root.clone()),
-                            title: titles
-                                .get(&thread.id)
-                                .cloned()
-                                .unwrap_or_else(|| root.content.clone()),
-                            display_name: None,
-                            summary: None,
-                            class: None,
-                            system: None,
-                            hue: None,
-                            pinned: None,
-                            root_done: None,
-                            reply_count: Some(
-                                thread
-                                    .reply_count
-                                    .unwrap_or_else(|| u64::try_from(replies.len()).unwrap_or(0)),
-                            ),
-                            reply_count_exact: thread.reply_count_exact,
-                            updated_at,
-                            last_reply_at: replies.iter().map(|held| held.timestamp.clone()).max(),
-                            last_reply_author: None,
-                            last_reply_author_id: None,
-                            last_reply_excerpt: None,
-                            participants: Vec::new(),
-                            participants_more: 0,
-                            unread_count: None,
-                            unread_exact: false,
-                            replies_done: None,
-                            binding: None,
-                        }
-                    })
-                    .collect();
-                summaries.sort_by(|a, b| {
-                    b.updated_at
-                        .cmp(&a.updated_at)
-                        .then_with(|| b.id.cmp(&a.id))
-                });
+                let summaries = summaries_of(&all, &titles, true);
                 let limit = usize::from(request.limit.max(1));
                 let start = match &request.before {
                     Some(cursor) => summaries
@@ -1540,6 +1572,9 @@ impl ChatClient for FakeDiscord {
                 let page = summaries[start..end].to_vec();
                 return Ok(crate::threads::TimelinePage {
                     has_threads: !summaries.is_empty(),
+                    // Whole, past the limit and the cursor (`#3470`), as a
+                    // native inventory is.
+                    counted_threads: Some(summaries.clone()),
                     has_more: end < summaries.len(),
                     next_before: (end < summaries.len())
                         .then(|| page.last().map(|held| held.id.clone()))
@@ -1563,6 +1598,7 @@ impl ChatClient for FakeDiscord {
         let page = messages[start..end].to_vec();
         Ok(crate::threads::TimelinePage {
             has_threads: all.iter().any(|held| held.thread.is_some()),
+            counted_threads: Some(summaries_of(&all, &titles, false)),
             has_more: start > 0,
             next_before: (start > 0)
                 .then(|| page.first().map(|held| held.id.as_str().to_owned()))
@@ -1990,6 +2026,75 @@ mod tests {
             .await
             .expect("timeline before");
         assert_eq!(contents(&back), vec!["m2", "m3"]);
+    }
+
+    /// `#3470`: the fake names its summaries whole, as a native inventory
+    /// does, so a test of the recount doesn't pass here on evidence the
+    /// real client wouldn't have given it — or fail for its absence.
+    #[tokio::test]
+    async fn timeline_pages_name_every_thread_past_the_limit() {
+        let fake = FakeDiscord::new();
+        for i in 0..3 {
+            let root = fake.seed_thread_at(
+                &channel(),
+                "a",
+                &format!("root {i}"),
+                &format!("t{i}"),
+                true,
+                None,
+                None,
+            );
+            fake.seed_thread_at(
+                &channel(),
+                "b",
+                "a reply",
+                &format!("t{i}"),
+                false,
+                Some(&root),
+                None,
+            );
+        }
+        // Replies with no root: the message views count the record, and the
+        // list, which lists roots, doesn't.
+        fake.seed_thread_at(&channel(), "b", "orphan", "t-orphan", false, None, None);
+        let read = |view| {
+            let fake = &fake;
+            async move {
+                fake.fetch_timeline(
+                    &channel(),
+                    &crate::threads::TimelineRequest {
+                        view,
+                        limit: 1,
+                        ..crate::threads::TimelineRequest::default()
+                    },
+                )
+                .await
+                .expect("a page")
+            }
+        };
+        let list = read(crate::threads::TimelineView::Threads).await;
+        assert_eq!(list.threads.len(), 1);
+        let mut counted: Vec<&str> = list
+            .counted_threads
+            .as_deref()
+            .expect("the summaries")
+            .iter()
+            .map(|thread| thread.id.as_str())
+            .collect();
+        counted.sort_unstable();
+        assert_eq!(counted, ["t0", "t1", "t2"]);
+        let main = read(crate::threads::TimelineView::Main).await;
+        assert_eq!(main.messages.len(), 1);
+        let evidence = main.counted_threads.as_deref().expect("the summaries");
+        let mut counted: Vec<&str> = evidence.iter().map(|thread| thread.id.as_str()).collect();
+        counted.sort_unstable();
+        assert_eq!(counted, ["t-orphan", "t0", "t1", "t2"]);
+        let orphan = evidence
+            .iter()
+            .find(|thread| thread.id == "t-orphan")
+            .expect("the reply-only thread");
+        assert!(orphan.root.is_none());
+        assert_eq!(orphan.title, "Thread", "no title from a withheld root");
     }
 
     #[tokio::test]

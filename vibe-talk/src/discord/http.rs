@@ -1407,6 +1407,27 @@ impl ChatClient for HttpDiscordClient {
         super::self_user_id_from_token(self.bot_token.expose())
     }
 
+    fn self_author(&self) -> crate::chat::SelfAuthor {
+        // The token answers at once for a native client, and an identity
+        // read the server already made answers where it doesn't (`#3470`).
+        // Past that, only Discord itself is pending: its identity read
+        // names the account, where a bridge's token isn't a snowflake and
+        // nothing promises its `/users/@me` will name one either. Threads
+        // turned off against a bridge's address is a bridge for this
+        // question, whatever its thread setting says.
+        if let Some(id) = self.self_author_id() {
+            return crate::chat::SelfAuthor::Known(id);
+        }
+        if let Some(identity) = self.posting_identity() {
+            return crate::chat::SelfAuthor::Known(identity.id);
+        }
+        if self.is_discord_itself() || self.thread_api == crate::threads::ThreadApi::Native {
+            crate::chat::SelfAuthor::Pending
+        } else {
+            crate::chat::SelfAuthor::Unavailable
+        }
+    }
+
     fn owner_author_id(&self) -> Option<String> {
         self.owner_user_id.clone()
     }
@@ -2273,6 +2294,73 @@ mod tests {
                 .expect("a fingerprint"),
             "another account fingerprinted the same"
         );
+    }
+
+    /// `#3470`: an unknown self account is pending only where a read will
+    /// teach it. Failing closed on a bridge's would stop its deployment
+    /// surfacing anything at all.
+    #[test]
+    fn only_discord_itself_has_a_pending_self_account() {
+        use crate::chat::SelfAuthor;
+
+        // A bot token carries its account, whatever the address.
+        let mut config = client_config(BASE, false);
+        config.bot_token =
+            Secret::new("MTAwMDAwMDAwMDAwMDAwMDAwOQ.Gabcde.fghijklmnopqrstuvwxyz0123456789");
+        let client = HttpDiscordClient::new(&config).expect("client");
+        assert_eq!(
+            client.self_author(),
+            SelfAuthor::Known("1000000000000000009".to_owned())
+        );
+
+        let client = HttpDiscordClient::new(&client_config(BASE, false)).expect("client");
+        assert_eq!(client.self_author(), SelfAuthor::Pending);
+        *client.posting.lock().expect("posting") = Some(ChatIdentity {
+            id: "42".to_owned(),
+            username: "bot".to_owned(),
+            workspace: None,
+        });
+        assert_eq!(
+            client.self_author(),
+            SelfAuthor::Known("42".to_owned()),
+            "an identity read already made answers where the token didn't"
+        );
+
+        for thread_api in [
+            crate::threads::ThreadApi::Bridge,
+            crate::threads::ThreadApi::Off,
+        ] {
+            let mut config = client_config("https://bridge.example/v1", false);
+            config.thread_api = thread_api;
+            let client = HttpDiscordClient::new(&config).expect("client");
+            assert_eq!(
+                client.self_author(),
+                SelfAuthor::Unavailable,
+                "{thread_api:?} against a bridge's address"
+            );
+        }
+
+        // `#3471 provider-name-from-backend` widened what counts as
+        // Discord itself to every official host and version, and this
+        // question takes that answer too: threads off against an official
+        // address is still Discord, so its account is pending rather than
+        // unavailable. Native would hide the point, since it answers
+        // pending on its own. The display name says Google Chat
+        // throughout, as `client_config` writes it, and it decides
+        // nothing.
+        for base in [
+            "https://discord.com/api/v9",
+            "https://discordapp.com/api/v10/",
+        ] {
+            let mut config = client_config(base, false);
+            config.thread_api = crate::threads::ThreadApi::Off;
+            let client = HttpDiscordClient::new(&config).expect("client");
+            assert_eq!(
+                client.self_author(),
+                SelfAuthor::Pending,
+                "threads off against {base}"
+            );
+        }
     }
 
     fn client_config(api_base: &str, channel_registration: bool) -> DiscordConfig {

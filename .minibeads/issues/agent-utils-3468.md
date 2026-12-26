@@ -7,7 +7,7 @@ assignee: mu-bigprogram
 labels:
 - vibe-talk
 created_at: 2026-12-25T22:08:52.657464119+00:00
-updated_at: 2026-12-25T22:08:52.657464119+00:00
+updated_at: 2026-12-26T02:53:25.955637000+00:00
 ---
 
 # Description
@@ -30,3 +30,15 @@ This slice flips `system_messages_supported` on, and no earlier slice may. By he
 - Every agent tool is checked, including the three counting paths.
 - The prompts CLI still shows an owner reply in a system thread.
 - The capability turns true in this slice and no earlier one, with and without a store configured.
+
+# Notes
+
+## Cold review fold, 2026-12-25 ET: `/page` is already filtered, and the CLI and MCP disagree
+
+[galaxy-preview] This issue's premise isn't quite the tree it will start from. One route behind a tool didn't wait, because `GET /api/v1/channels/{id}/page` is both the page's history walk and the manifest's `read_page`, and #3470 system-raw-surfaces had to filter the history walk. Filtering it there was probably right. The divergence it left behind belongs here by name rather than as something this slice finds.
+
+The generated tool CLI builds REST requests, so its `read_page` now hides system traffic by default, and the manifest offers no `include_system` argument for a caller to ask for it with. The route itself does take `include_system=true` or `include_system=false`, in the settled spelling, so the plumbing this slice owes the CLI is the manifest argument rather than a new filter. MCP went the other way entirely. Its `run_page` calls `ops::page` directly instead of going through the route, and the internal read stays unfiltered on purpose for catchup and recap, so MCP's `read_page` still returns everything, system traffic included, whatever anybody asked for.
+
+Transcripts widen the same split, and they're the part the flag won't close on its own. The route's excluded set always holds transcripts, so the CLI's `read_page` lost agent transcript roots that MCP's still carries, and `include_system=true` doesn't bring them back. This slice should decide what each tool owes a transcript and pin it in the every-tool check, instead of letting the answer fall out of which door a caller happened to use.
+
+One MCP change in #3470 system-raw-surfaces isn't a read filter and doesn't need redoing: `mark_read` goes through the dismissal guard and reports what dismissal kept, offers no flag, and hides nothing. Everything else above stands, the capability included.

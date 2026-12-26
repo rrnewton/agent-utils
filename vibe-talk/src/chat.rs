@@ -283,6 +283,39 @@ pub struct ChatIdentity {
     pub workspace: Option<String>,
 }
 
+/// The account a provider posts as, and whether an unknown one is still coming (`#3470`).
+///
+/// [`ChatClient::self_author_id`]'s `None` folds two different facts together. Slack learns its
+/// account from `auth.test` or its first post, and a native Discord client whose token doesn't
+/// carry one learns it from an identity read, so those really are pending. A bridge whose token
+/// isn't a snowflake names none from its token, and whether an identity read would teach it one
+/// depends on the bridge, so there's nothing definite to wait for; a fake that overrides nothing
+/// is the same. Anything once-only that must not mistake this server's own post for the
+/// owner's words — surfacing a hidden thread on an owner reply, above all — has to wait out the
+/// first and get on with it under the second, since failing closed on a bare `None` would mean a
+/// bridge deployment never surfaces anything, for good.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelfAuthor {
+    /// The account, by the id messages carry for it.
+    Known(String),
+    /// Not learned yet, and a read this server already makes will teach it: the identity check
+    /// startup spawns for every provider, an identity read after that, or a first post.
+    Pending,
+    /// This provider names no such account, so waiting wouldn't help.
+    Unavailable,
+}
+
+impl SelfAuthor {
+    /// The account id, where it's known.
+    #[must_use]
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Known(id) => Some(id),
+            Self::Pending | Self::Unavailable => None,
+        }
+    }
+}
+
 /// A channel created or resolved by a provider-side registration bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredChannel {
@@ -934,6 +967,18 @@ pub trait ChatClient: Send + Sync {
     /// yet, which degrades to learning it from the first post rather than guessing.
     fn self_author_id(&self) -> Option<String> {
         None
+    }
+
+    /// [`Self::self_author_id`], with an unknown account told apart from one that isn't coming
+    /// (`#3470`; see [`SelfAuthor`]).
+    ///
+    /// Unavailable by default where the id is unknown, because a provider that says nothing
+    /// about learning one shouldn't make the server wait forever. A wrapper around another
+    /// client has to forward this beside `self_author_id`, or it turns that client's pending
+    /// account into an unavailable one.
+    fn self_author(&self) -> SelfAuthor {
+        self.self_author_id()
+            .map_or(SelfAuthor::Unavailable, SelfAuthor::Known)
     }
 
     /// The owner's own account at this provider, when the deployment has said what it is.
@@ -2252,6 +2297,13 @@ pub fn newer_than_trimmed(
         owed_threads: page.owed_threads,
         // This delta deletes nothing, so no deleted id needs placing.
         deleted_threads: Default::default(),
+        // The newest page's own evidence (`#3470`): the rows left are only
+        // what came after the instant, while `has_threads` and `notice`
+        // above are still that page's, so what they were counted from
+        // travels with them.
+        counted_threads: page.counted_threads,
+        flat_shortfall: page.flat_shortfall,
+        partial: page.partial,
     }
 }
 

@@ -29,7 +29,8 @@ use vibe_talk::model::{ChannelId, MessageId};
 use vibe_talk::providers::ChatRouter;
 use vibe_talk::state::AppState;
 use vibe_talk::testing::{
-    self, CountingChat, ManualClock, TempDir, TimelineChat, READ_CHANNEL, READ_TOKEN, WRITE_TOKEN,
+    self, CountingChat, ManualClock, TempDir, TimelineChat, READ_CHANNEL, READ_TOKEN,
+    WRITE_CHANNEL, WRITE_TOKEN,
 };
 use vibe_talk::threads::TimelineView;
 
@@ -6092,15 +6093,16 @@ async fn system_threads_hide_from_every_raw_surface_and_show_marked_when_asked()
         hidden["channel_summary"]["unread_exact"], shown["channel_summary"]["unread_exact"],
         "a shown system thread made the summary inexact: {shown}"
     );
-    if let (Some(hidden_count), Some(shown_count)) = (
-        hidden["channel_summary"]["thread_count"].as_u64(),
-        shown["channel_summary"]["thread_count"].as_u64(),
-    ) {
-        assert!(
-            shown_count > hidden_count,
-            "row counts follow the rows: {hidden_count} {shown_count}"
-        );
-    }
+    let hidden_count = hidden["channel_summary"]["thread_count"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no thread count: {hidden}"));
+    let shown_count = shown["channel_summary"]["thread_count"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no thread count: {shown}"));
+    assert!(
+        shown_count > hidden_count,
+        "row counts follow the rows: {hidden_count} {shown_count}"
+    );
 
     // A deep link isn't a way in, and the notice names the toggle.
     let detail = ok(
@@ -8601,11 +8603,11 @@ async fn system_traffic_takes_no_read_state_and_legacy_marks_drop_on_the_way_out
 
     // The cursor won't move onto a shown envelope, and it says where it
     // stands instead of clamping to a predecessor it would have to guess.
-    let (_, marked) = vibe_talk::ops::mark_read(&state, SLACK_CH, &before, None)
+    let (_, marked) = vibe_talk::ops::mark_read(&state, SLACK_CH, &before, None, None)
         .await
         .expect("marks");
     assert!(marked.applied);
-    let (_, refused) = vibe_talk::ops::mark_read(&state, SLACK_CH, &weekly, None)
+    let (_, refused) = vibe_talk::ops::mark_read(&state, SLACK_CH, &weekly, None, None)
         .await
         .expect("answers");
     assert!(!refused.applied, "the cursor moved onto infrastructure");
@@ -11424,4 +11426,947 @@ async fn a_page_reply_surfaces_the_weekly_thread_without_a_store() {
         "a landed page reply didn't surface it store-less: {main}"
     );
     layout_agrees_with_main(&state, "no store, page reply").await;
+}
+
+// --- `#3470` cold review: shapes a warm Slack cache can't see ----------
+
+#[tokio::test]
+async fn a_cursor_naming_a_system_reply_the_copy_cant_place_is_refused_by_its_thread() {
+    // The sequence test sends `thread_id` too, but its answer stands in
+    // the copy, so placement alone would refuse that cursor. Here only
+    // Main is ever read: the weekly root classes the thread through the
+    // real route, while the answer stays at the provider, and then the
+    // copy closes. Nothing can place the reply after that, which leaves
+    // the thread the request names as the one thing that can refuse a
+    // monotonic cursor it would otherwise move for good.
+    let (state, fake, clock, _dir) =
+        slack_system_sequence_deployment("system-cursor-unplaced").await;
+    let channel = ChannelId(SLACK_CH.to_owned());
+    let weekly = slack_fake::ts(600, 0);
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(720, 0),
+                SYSTEM_APP,
+                "agent",
+                "Definition answer: a gate is the validation run.",
+            ),
+        );
+        fixture
+            .history
+            .get_mut(SLACK_CH)
+            .expect("the channel")
+            .push(slack_fake::profiled(
+                &slack_fake::ts(960, 0),
+                "UADA00001",
+                "Ada",
+                "ordinary after",
+            ));
+    });
+    clock.advance(MINUTE);
+    in_band(&state, SLACK_CH, ask(TimelineView::Main, 50)).await;
+    filled(&state).await;
+    assert!(
+        stored_system(&state, &weekly).await.is_none(),
+        "the internal fill classed the weekly thread"
+    );
+    // Slack refuses from here, so no read behind the route can bring the
+    // answer in while the test is proving the copy hasn't got it.
+    rate_limit(&fake, "conversations.history");
+    rate_limit(&fake, "conversations.replies");
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    filled(&state).await;
+    let row = stored_system(&state, &weekly)
+        .await
+        .expect("the Main read recorded the title");
+    assert_eq!(row.week.as_deref(), Some("2026-12-21"), "{row:?}");
+    assert!(
+        state
+            .message_cache
+            .held_message(&channel, &system_id(720))
+            .await
+            .is_none(),
+        "the copy held the answer after all"
+    );
+    assert!(
+        state.live.known_copy(&channel, &system_id(720)).is_none(),
+        "the hub could place the answer"
+    );
+    state
+        .message_cache
+        .cache()
+        .expect("a cache")
+        .erase_file(false)
+        .expect("close the copy");
+
+    let (status, marked) = post(
+        &state,
+        &path(SLACK_CH, "/read"),
+        &serde_json::json!({ "message_id": system_id(0).0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(marked["applied"], true, "{marked}");
+    let (status, refused) = post(
+        &state,
+        &path(SLACK_CH, "/read"),
+        &serde_json::json!({ "message_id": system_id(720).0, "thread_id": weekly }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(
+        refused["applied"], false,
+        "the cursor moved onto a reply nothing could place: {refused}"
+    );
+    assert_eq!(
+        refused["mark"]["last_read"],
+        system_id(0).0.as_str(),
+        "a refused mark answers the standing one: {refused}"
+    );
+    assert_eq!(refused["epoch"], marked["epoch"], "{refused}");
+    assert_eq!(
+        state
+            .store
+            .read_mark(&channel)
+            .await
+            .expect("reads")
+            .expect("the standing mark")
+            .last_read,
+        system_id(0),
+        "the store moved even though the answer didn't"
+    );
+
+    // An ordinary message past the exchange still moves it, so the
+    // refusal above was the thread and not a cursor that stopped working
+    // when the copy closed.
+    let (status, after) = post(
+        &state,
+        &path(SLACK_CH, "/read"),
+        &serde_json::json!({ "message_id": system_id(960).0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["applied"], true, "{after}");
+    assert_eq!(after["mark"]["last_read"], system_id(960).0.as_str());
+}
+
+#[tokio::test]
+async fn a_provider_counts_no_thread_where_its_only_one_is_the_weekly_thread() {
+    // The cache twin of this test rate-limits Slack on purpose, which is
+    // why it never saw a provider page keeping its own `has_threads` and
+    // its own sentence about All. Every view here gets a cold deployment
+    // of its own: the first read answers dated and empty, the read behind
+    // it lands, and the second read takes the provider's page ahead of
+    // the copy. `settled` in between lets the writer catch up, so the
+    // channel summary counts from a copy that really holds the thread
+    // rather than agreeing at zero because it holds nothing.
+    //
+    // Fifty-five replies matter. The copy's All caps a thread at twenty,
+    // while Slack's own All brings fifty, so the twenty-five answers the
+    // cache test uses wouldn't earn a provider notice at all.
+    async fn provider_page(tag: &str, view: TimelineView, flag: &str) -> Value {
+        let (state, fake, _clock, _dir) = slack_system_sequence_deployment(tag).await;
+        let weekly = slack_fake::ts(600, 0);
+        fake.with(|fixture| {
+            fixture
+                .replies
+                .remove(&(SLACK_CH.to_owned(), slack_fake::ts(60, 0)));
+            for message in fixture.history.get_mut(SLACK_CH).expect("history") {
+                if message["ts"] == slack_fake::ts(60, 0) {
+                    let message = message.as_object_mut().expect("a message");
+                    message.remove("thread_ts");
+                    message.remove("reply_count");
+                    message.remove("latest_reply");
+                }
+            }
+            for n in 0..55 {
+                slack_fake::add_reply_message(
+                    fixture,
+                    SLACK_CH,
+                    &weekly,
+                    slack_fake::profiled(
+                        &slack_fake::ts(660 + n * 30, 0),
+                        SYSTEM_APP,
+                        "agent",
+                        &format!("definition answer {n}"),
+                    ),
+                );
+            }
+        });
+        let name = match view {
+            TimelineView::Main => "main",
+            TimelineView::Flat => "flat",
+            TimelineView::Threads => "threads",
+            TimelineView::Thread => unreachable!("a detail knows only its own thread"),
+        };
+        let uri = path(SLACK_CH, &format!("/timeline?view={name}&limit=50{flag}"));
+        let cold = ok(&state, &uri, WRITE_TOKEN).await;
+        assert!(texts(&cold).is_empty(), "{name}{flag}: {cold}");
+        assert_eq!(
+            cold["threads"],
+            serde_json::json!([]),
+            "{name}{flag}: {cold}"
+        );
+        assert!(
+            cold["refresh_failed"].is_string(),
+            "{name}{flag} wasn't a cold miss: {cold}"
+        );
+        landed(&state, &newest_key(SLACK_CH, view, 50), None).await;
+        settled(&state).await;
+        let page = ok(&state, &uri, WRITE_TOKEN).await;
+        assert!(
+            page.get("refresh_failed").is_none(),
+            "{name}{flag} answered from the copy, not the landed page: {page}"
+        );
+        assert!(
+            stored_system(&state, &weekly).await.is_some(),
+            "{name}{flag} never classed the thread it counted"
+        );
+        page
+    }
+
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let weekly = slack_fake::ts(600, 0);
+    let summary = |body: &Value| {
+        body["channel_summary"]["thread_count"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no channel summary: {body}"))
+    };
+
+    let main = provider_page("system-provider-main", TimelineView::Main, "").await;
+    assert_eq!(texts(&main), ["ordinary before", "ordinary root"], "{main}");
+    assert_eq!(main["has_threads"], false, "{main}");
+    assert_eq!(summary(&main), 0, "{main}");
+
+    let flat = provider_page("system-provider-flat", TimelineView::Flat, "").await;
+    assert_eq!(texts(&flat), ["ordinary before", "ordinary root"], "{flat}");
+    assert_eq!(flat["has_threads"], false, "{flat}");
+    assert_eq!(summary(&flat), 0, "{flat}");
+    assert!(
+        flat["notice"].is_null(),
+        "All counted replies from a thread it didn't show: {flat}"
+    );
+
+    let threads = provider_page("system-provider-threads", TimelineView::Threads, "").await;
+    assert_eq!(threads["threads"], serde_json::json!([]), "{threads}");
+    assert_eq!(threads["has_threads"], false, "{threads}");
+    assert_eq!(summary(&threads), 0, "{threads}");
+
+    // Shown, the same provider pages count the one thread they carry.
+    // Without this half, a recount that simply answered no threads
+    // everywhere would pass everything above.
+    let flag = "&include_system=true";
+    let main = provider_page("system-provider-main-shown", TimelineView::Main, flag).await;
+    assert!(texts(&main).iter().any(|text| text == &title), "{main}");
+    assert_eq!(main["has_threads"], true, "{main}");
+    assert_eq!(summary(&main), 1, "{main}");
+    assert_eq!(
+        system_row(&main, 600)["thread"]["system"]["kind"],
+        "glossary_definitions",
+        "{main}"
+    );
+
+    let flat = provider_page("system-provider-flat-shown", TimelineView::Flat, flag).await;
+    assert!(
+        texts(&flat)
+            .iter()
+            .any(|text| text == "definition answer 54"),
+        "{flat}"
+    );
+    assert!(
+        !texts(&flat)
+            .iter()
+            .any(|text| text == "definition answer 0"),
+        "the provider brought the whole long thread: {flat}"
+    );
+    assert_eq!(flat["has_threads"], true, "{flat}");
+    assert_eq!(summary(&flat), 1, "{flat}");
+    assert_eq!(
+        flat["notice"],
+        "Some threads' replies are not in All: 1 thread here has more than 50 \
+         replies, and All brings the newest 50 of each; open a thread to \
+         read all of it.",
+        "{flat}"
+    );
+
+    let threads = provider_page("system-provider-threads-shown", TimelineView::Threads, flag).await;
+    assert_eq!(thread_ids(&threads), [weekly], "{threads}");
+    assert_eq!(threads["has_threads"], true, "{threads}");
+    assert_eq!(summary(&threads), 1, "{threads}");
+    assert!(threads["threads"][0]["system"].is_object(), "{threads}");
+}
+
+#[tokio::test]
+async fn a_transcript_pin_comes_back_and_unpins_beside_a_hidden_system_pin() {
+    // A pin isn't a view, so transcript class shouldn't swallow one the
+    // owner made before the trace entry classed its thread. Both pins
+    // go through the route while the server has read nothing, which is
+    // that order exactly, and the Main read afterwards is what classes
+    // the trace and the weekly neighbour through the real code. System
+    // traffic goes on following the flag beside it, since the flag is a
+    // way back to that pin and transcripts never had one.
+    let (state, fake, clock, _dir) = slack_transcript_deployment("transcript-pin-system").await;
+    let channel = ChannelId(SLACK_CH.to_owned());
+    let trace = slack_fake::ts(600, 0);
+    let weekly = slack_fake::ts(300, 0);
+    fake.with(|fixture| {
+        fixture
+            .history
+            .get_mut(SLACK_CH)
+            .expect("the channel")
+            .push(slack_fake::profiled(
+                &weekly,
+                "UVIBETALK",
+                "vibe-talk",
+                &vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
+            ));
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(690, 0),
+                "ULIAISON1",
+                "liaison-bot",
+                "definition answer",
+            ),
+        );
+    });
+    for (at, thread, content, author, author_id) in [
+        (
+            660,
+            &trace,
+            "thinking about the cache",
+            "liaison-bot",
+            "ULIAISON1",
+        ),
+        (
+            690,
+            &weekly,
+            "definition answer",
+            "liaison-bot",
+            "ULIAISON1",
+        ),
+    ] {
+        let (status, answer) = put(
+            &state,
+            &path(SLACK_CH, &format!("/pins/{}", system_id(at).0)),
+            &serde_json::json!({
+                "author": author,
+                "author_id": author_id,
+                "author_is_bot": true,
+                "content": content,
+                "timestamp": "2026-11-18T12:00:00Z",
+                "thread_id": thread,
+                "thread_root": false,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["changed"], true, "{answer}");
+    }
+
+    clock.advance(MINUTE);
+    in_band(&state, SLACK_CH, ask(TimelineView::Main, 50)).await;
+    for thread in [&trace, &weekly] {
+        in_band(
+            &state,
+            SLACK_CH,
+            vibe_talk::threads::TimelineRequest {
+                thread_id: Some(thread.clone()),
+                ..ask(TimelineView::Thread, 50)
+            },
+        )
+        .await;
+    }
+    filled(&state).await;
+    assert!(
+        state
+            .store
+            .thread_class(&channel, &trace)
+            .await
+            .expect("reads")
+            .is_none()
+            && stored_system(&state, &weekly).await.is_none(),
+        "the internal fill classed something"
+    );
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    filled(&state).await;
+    assert!(
+        state
+            .store
+            .thread_class(&channel, &trace)
+            .await
+            .expect("reads")
+            .is_some(),
+        "the Main read didn't class the trace"
+    );
+    assert!(
+        stored_system(&state, &weekly).await.is_some(),
+        "the Main read didn't class the weekly thread"
+    );
+
+    let pin_ids = |body: &Value| -> Vec<String> {
+        body["pins"]
+            .as_array()
+            .expect("pins")
+            .iter()
+            .map(|pin| pin["message_id"].as_str().expect("an id").to_owned())
+            .collect()
+    };
+    let hidden = ok(&state, &path(SLACK_CH, "/pins"), WRITE_TOKEN).await;
+    assert_eq!(
+        pin_ids(&hidden),
+        [system_id(660).0],
+        "the transcript pin didn't come back, or the system one did: {hidden}"
+    );
+    assert!(hidden["pins"][0].get("system").is_none(), "{hidden}");
+    assert_eq!(
+        hidden["pins"][0]["content"], "thinking about the cache",
+        "{hidden}"
+    );
+    let shown = ok(
+        &state,
+        &path(SLACK_CH, "/pins?include_system=true"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        pin_ids(&shown),
+        [system_id(660).0, system_id(690).0],
+        "{shown}"
+    );
+    assert_eq!(
+        shown["pins"][1]["system"],
+        serde_json::json!({"kind": "glossary_definitions", "source": "title"}),
+        "{shown}"
+    );
+    assert_eq!(
+        hidden["revision"], shown["revision"],
+        "filtering moved the revision"
+    );
+
+    // The point of coming back: the page can unpin what it can see.
+    let (status, unpinned) = write(
+        &state,
+        "DELETE",
+        &path(SLACK_CH, &format!("/pins/{}", system_id(660).0)),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unpinned}");
+    assert_eq!(unpinned["pinned"], false, "{unpinned}");
+    assert_eq!(unpinned["changed"], true, "{unpinned}");
+    let hidden = ok(&state, &path(SLACK_CH, "/pins"), WRITE_TOKEN).await;
+    assert_eq!(hidden["pins"], serde_json::json!([]), "{hidden}");
+    let shown = ok(
+        &state,
+        &path(SLACK_CH, "/pins?include_system=true"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        pin_ids(&shown),
+        [system_id(690).0],
+        "unpinning the trace took the system record with it: {shown}"
+    );
+}
+
+#[tokio::test]
+async fn the_transcripts_index_doesnt_list_a_root_that_now_carries_the_weekly_title() {
+    // The mirror of the both-rows test, without seeding either row. A
+    // trace root earns its transcript row from a real Main read, and
+    // then somebody edits that root to the weekly title at the provider.
+    // An internal fill brings the edit into the copy and classes
+    // nothing, so the index meets a title-only system thread holding a
+    // transcript row. Store rows alone list it; the resolved view
+    // doesn't, and the control trace beside it says the index still
+    // works.
+    let (state, fake, clock, _dir) = slack_transcript_deployment("transcripts-index-title").await;
+    let channel = ChannelId(SLACK_CH.to_owned());
+    let edited = slack_fake::ts(600, 0);
+    let control = slack_fake::ts(1500, 0);
+    fake.with(|fixture| {
+        let mut root = slack_fake::profiled(
+            &control,
+            "ULIAISON1",
+            "liaison-bot",
+            "control main session trace, 2026-11-18 ET",
+        );
+        root["metadata"] = trace_meta("root", "2026-11-18");
+        fixture
+            .history
+            .get_mut(SLACK_CH)
+            .expect("the channel")
+            .push(root);
+        let mut entry = slack_fake::profiled(
+            &slack_fake::ts(1560, 0),
+            "ULIAISON1",
+            "liaison-bot",
+            "control thinking",
+        );
+        entry["metadata"] = trace_meta("entry", "2026-11-18");
+        slack_fake::add_reply_message(fixture, SLACK_CH, &control, entry);
+    });
+    let index_ids = |body: &Value| -> Vec<String> {
+        body["transcripts"]
+            .as_array()
+            .expect("transcripts")
+            .iter()
+            .map(|row| row["thread_id"].as_str().expect("an id").to_owned())
+            .collect()
+    };
+
+    clock.advance(MINUTE);
+    in_band(&state, SLACK_CH, ask(TimelineView::Main, 50)).await;
+    filled(&state).await;
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    filled(&state).await;
+    let before = ok(&state, "/api/v1/transcripts", WRITE_TOKEN).await;
+    assert!(
+        index_ids(&before).contains(&edited) && index_ids(&before).contains(&control),
+        "the fixture's traces never listed: {before}"
+    );
+
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    fake.with(|fixture| {
+        let root = fixture
+            .history
+            .get_mut(SLACK_CH)
+            .expect("the channel")
+            .iter_mut()
+            .find(|message| message["ts"] == edited)
+            .expect("the trace root");
+        root["text"] = Value::String(title.clone());
+        root.as_object_mut().expect("a message").remove("metadata");
+    });
+    clock.advance(MINUTE);
+    // The edit reaches the copy as a lookup stores it. A timeline fill
+    // would class it on the way through a behind page or a correction,
+    // and then this wouldn't be title-only at all.
+    let mut root = state
+        .message_cache
+        .held_message(&channel, &system_id(600))
+        .await
+        .expect("the copy holds the root");
+    root.content = title.clone();
+    if let Some(thread) = &mut root.thread {
+        thread.class = None;
+    }
+    state
+        .message_cache
+        .begin_foreground(vibe_talk::auth::Scope::Write, &channel)
+        .expect("a fill")
+        .offer_looked_up(&[root], None);
+    filled(&state).await;
+    assert_eq!(
+        state
+            .message_cache
+            .held_message(&channel, &system_id(600))
+            .await
+            .expect("the copy holds the root")
+            .content,
+        title,
+        "the edit never reached the copy"
+    );
+    assert!(
+        stored_system(&state, &edited).await.is_none(),
+        "something recorded the weekly thread, so this isn't title-only"
+    );
+    assert!(
+        state
+            .store
+            .thread_class(&channel, &edited)
+            .await
+            .expect("reads")
+            .is_some(),
+        "the transcript row went away with the edit"
+    );
+
+    let index = ok(&state, "/api/v1/transcripts", WRITE_TOKEN).await;
+    assert!(
+        !index_ids(&index).contains(&edited),
+        "the index listed infrastructure it would refuse to open: {index}"
+    );
+    assert!(
+        index_ids(&index).contains(&control),
+        "the control trace went with it: {index}"
+    );
+    assert!(
+        stored_system(&state, &edited).await.is_none(),
+        "an index read recorded a sticky row"
+    );
+}
+
+#[tokio::test]
+async fn a_cached_thread_list_at_one_skips_the_hidden_newest_thread_on_first_sight() {
+    // The list carries no cursor of its own, so reading one raw summary
+    // and dropping the weekly thread from it answered no threads beside
+    // `has_threads: true` and no way back. Nothing has classed the
+    // thread before this read, which makes it a first-sight count as
+    // well as a limit: the copy has to exclude in SQL what the same
+    // request only learned from the copy. Ageing the remembered
+    // upstream list away matters, since a merged list of fifty would
+    // hand the ordinary thread over whatever the cache's limit did.
+    let replies = vec![
+        (660, slack_fake::SELF_USER, "definition request".to_owned()),
+        (720, SYSTEM_APP, "definition answer".to_owned()),
+    ];
+    let (state, fake, _clock, _dir) =
+        held_system_deployment("system-thread-list-one", &replies).await;
+    let weekly = slack_fake::ts(600, 0);
+    let ordinary = slack_fake::ts(60, 0);
+    state
+        .message_cache
+        .age_upstream_reads(Duration::from_secs(3600));
+    rate_limit(&fake, "conversations.history");
+    rate_limit(&fake, "conversations.replies");
+
+    let hidden = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=threads&limit=1"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        thread_ids(&hidden),
+        [ordinary],
+        "the hidden newest thread filled the only place: {hidden}"
+    );
+    assert_eq!(hidden["has_threads"], true, "{hidden}");
+    assert_eq!(
+        hidden["has_more"], false,
+        "nothing listable remains: {hidden}"
+    );
+    assert_eq!(hidden["channel_summary"]["thread_count"], 1, "{hidden}");
+    assert!(
+        stored_system(&state, &weekly).await.is_some(),
+        "this read didn't class the thread, so it wasn't first sight"
+    );
+
+    let shown = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            "/timeline?view=threads&limit=1&include_system=true",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(thread_ids(&shown), [weekly], "{shown}");
+    assert_eq!(shown["has_threads"], true, "{shown}");
+    assert_eq!(
+        shown["has_more"], true,
+        "the ordinary thread remains past the limit: {shown}"
+    );
+    assert_eq!(shown["channel_summary"]["thread_count"], 2, "{shown}");
+    assert!(shown["threads"][0]["system"].is_object(), "{shown}");
+}
+
+#[tokio::test]
+async fn a_threadless_discord_root_adopts_its_replies_until_the_owner_joins_it() {
+    // Discord gives a top-level message no thread record until a thread
+    // exists, and the copy can still hold it that way beside replies
+    // that name both their thread and their root. Two seeds make the
+    // shape, which the test proves from the copy rather than assuming:
+    // the held root really has no thread, and the held answer really
+    // names it. The root hiding on its own was never enough, because
+    // the request and answer read as ordinary work and no owner reply
+    // could surface a thread that had no system row.
+    //
+    // Ada is seeded first because the fake numbers authors as it meets
+    // them, and the owner has to be configured before the server starts.
+    let text = testing::config_toml() + "\n[owner]\nuser_ids = [\"2000000000000000001\"]\n";
+    let (state, fake, _store) = testing::state_with_store_from_toml(&text);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let weekly = "3000000000000000001";
+    let ordinary_thread = "3000000000000000002";
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let before = fake.seed_at(&channel, "Ada", "ordinary before", T0);
+    let ordinary = fake.seed_thread_at(
+        &channel,
+        "Ada",
+        "ordinary root",
+        ordinary_thread,
+        true,
+        None,
+        Some(T0 + MINUTE),
+    );
+    fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "ordinary reply",
+        ordinary_thread,
+        false,
+        Some(&ordinary),
+        Some(T0 + 2 * MINUTE),
+    );
+    let root = fake.seed_at(&channel, "agent-bot", &title, T0 + 10 * MINUTE);
+    let request = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "Definition request: what does gate mean here?",
+        weekly,
+        false,
+        Some(&root),
+        Some(T0 + 11 * MINUTE),
+    );
+    let answer = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "Definition answer: a gate is the validation run.",
+        weekly,
+        false,
+        Some(&root),
+        Some(T0 + 12 * MINUTE),
+    );
+    let after = fake.seed_at(&channel, "Ada", "ordinary after", T0 + 20 * MINUTE);
+    let dir = TempDir::new("system-discord-threadless");
+    let clock = ManualClock::at(T0 + HOUR);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+
+    async fn fill(state: &AppState, clock: &ManualClock, threads: &[&str]) {
+        clock.advance(MINUTE);
+        in_band(state, WRITE_CHANNEL, ask(TimelineView::Main, 50)).await;
+        for thread in threads {
+            in_band(
+                state,
+                WRITE_CHANNEL,
+                vibe_talk::threads::TimelineRequest {
+                    thread_id: Some((*thread).to_owned()),
+                    ..ask(TimelineView::Thread, 50)
+                },
+            )
+            .await;
+        }
+        filled(state).await;
+    }
+    fill(&state, &clock, &[weekly, ordinary_thread]).await;
+    let held_root = state
+        .message_cache
+        .held_message(&channel, &root)
+        .await
+        .expect("the copy holds the root");
+    assert!(
+        held_root.thread.is_none(),
+        "the fixture's root gained a thread: {held_root:?}"
+    );
+    let held_answer = state
+        .message_cache
+        .held_message(&channel, &answer)
+        .await
+        .expect("the copy holds the answer");
+    assert_eq!(
+        held_answer.thread.as_ref().map(|thread| (
+            thread.id.as_str(),
+            thread.root_message_id.clone(),
+            thread.is_root
+        )),
+        Some((weekly, Some(root.clone()), false)),
+        "{held_answer:?}"
+    );
+    assert!(
+        state
+            .store
+            .system_thread(&channel, weekly)
+            .await
+            .expect("reads")
+            .is_none(),
+        "the internal fill classed the weekly thread"
+    );
+
+    // Layout first, because it records nothing: the join it makes from
+    // the copy is the whole proof, and no earlier route can have
+    // written a row for it to lean on.
+    let layout = |query: &str| path(WRITE_CHANNEL, &format!("/layout{query}"));
+    let hidden = ok(&state, &layout("?view=main"), READ_TOKEN).await;
+    assert_eq!(
+        layout_ids(&hidden),
+        [after.0.clone(), ordinary.0.clone(), before.0.clone()],
+        "{hidden}"
+    );
+    assert_eq!(hidden["total"], 3, "{hidden}");
+    let shown = ok(
+        &state,
+        &layout("?view=main&include_system=true"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        layout_ids(&shown),
+        [
+            after.0.clone(),
+            root.0.clone(),
+            ordinary.0.clone(),
+            before.0.clone()
+        ],
+        "{shown}"
+    );
+    assert_eq!(shown["total"], 4, "{shown}");
+    let system_bit = u64::from(vibe_talk::channel_layout::FLAG_SYSTEM);
+    for (id, flags) in layout_ids(&shown).iter().zip(layout_flags(&shown)) {
+        assert_eq!(flags & system_bit != 0, id == &root.0, "{id}: {shown}");
+    }
+    let thread_layout =
+        |query: &str| path(WRITE_CHANNEL, &format!("/threads/{weekly}/layout{query}"));
+    let hidden = ok(&state, &thread_layout(""), READ_TOKEN).await;
+    assert_eq!(hidden["entries"], serde_json::json!([]), "{hidden}");
+    assert!(hidden["total"].is_null(), "{hidden}");
+    let shown = ok(&state, &thread_layout("?include_system=true"), READ_TOKEN).await;
+    assert_eq!(
+        shown["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("an id").to_owned())
+            .collect::<Vec<_>>(),
+        [request.0.clone(), answer.0.clone()],
+        "{shown}"
+    );
+    // The record's count isn't exact, so thread layout honestly answers
+    // no total; the entries are the proof here.
+    assert!(shown["total"].is_null(), "{shown}");
+    assert!(
+        state
+            .store
+            .system_thread(&channel, weekly)
+            .await
+            .expect("reads")
+            .is_none(),
+        "a layout read recorded the join"
+    );
+
+    let detail = |flag: &str| {
+        path(
+            WRITE_CHANNEL,
+            &format!("/timeline?view=thread&thread_id={weekly}&limit=50{flag}"),
+        )
+    };
+    let hidden = ok(&state, &detail(""), WRITE_TOKEN).await;
+    assert!(
+        texts(&hidden).is_empty(),
+        "a deep link read the exchange as ordinary work: {hidden}"
+    );
+    assert!(
+        hidden["notice"]
+            .as_str()
+            .is_some_and(|notice| notice.contains("Show system messages")),
+        "{hidden}"
+    );
+    assert_eq!(hidden["has_more"], false, "{hidden}");
+    let row = state
+        .store
+        .system_thread(&channel, weekly)
+        .await
+        .expect("reads")
+        .expect("the detail recorded the joined thread");
+    assert_eq!(row.week.as_deref(), Some("2026-12-21"), "{row:?}");
+    assert_eq!(row.root_message_id, Some(root.clone()), "{row:?}");
+    assert!(row.surfaced_ms.is_none(), "{row:?}");
+    let shown = ok(&state, &detail("&include_system=true"), WRITE_TOKEN).await;
+    assert!(
+        texts(&shown)
+            .iter()
+            .any(|text| text.contains("Definition answer")),
+        "{shown}"
+    );
+    assert!(
+        shown["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|message| message["id"] == answer.0.as_str())
+            .all(|message| message["thread"]["system"].is_object()),
+        "{shown}"
+    );
+    let main = ok(
+        &state,
+        &path(WRITE_CHANNEL, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        texts(&main),
+        ["ordinary before", "ordinary root", "ordinary after"],
+        "{main}"
+    );
+
+    // The owner joins in Discord. A thread with no system row couldn't
+    // surface at all before the join, so this half is the one that says
+    // the row the detail wrote is a real thread rather than a label.
+    fake.seed_thread_at(
+        &channel,
+        "Ada",
+        "Thanks, that definition works for me.",
+        weekly,
+        false,
+        Some(&root),
+        Some(T0 + 30 * MINUTE),
+    );
+    fill(&state, &clock, &[weekly]).await;
+    let detail = ok(&state, &detail(""), WRITE_TOKEN).await;
+    assert!(
+        texts(&detail)
+            .iter()
+            .any(|text| text.contains("Definition answer"))
+            && texts(&detail)
+                .iter()
+                .any(|text| text == "Thanks, that definition works for me."),
+        "the owner's reply didn't surface the joined thread: {detail}"
+    );
+    assert!(detail["notice"].is_null(), "{detail}");
+    assert!(
+        detail["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .all(|message| message["thread"].get("system").is_none()),
+        "a system stamp survived surfacing: {detail}"
+    );
+    assert!(
+        state
+            .store
+            .system_thread(&channel, weekly)
+            .await
+            .expect("reads")
+            .is_some_and(|row| row.surfaced_ms.is_some()),
+        "the surfacing wasn't recorded"
+    );
+    let main = ok(
+        &state,
+        &path(WRITE_CHANNEL, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(texts(&main).iter().any(|text| text == &title), "{main}");
+    let layout = ok(&state, &layout("?view=main"), READ_TOKEN).await;
+    assert_eq!(
+        layout_ids(&layout),
+        [after.0, root.0, ordinary.0, before.0],
+        "{layout}"
+    );
+    assert!(
+        layout_flags(&layout)
+            .iter()
+            .all(|flags| flags & system_bit == 0),
+        "layout still priced the joined thread as infrastructure: {layout}"
+    );
 }

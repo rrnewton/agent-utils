@@ -600,13 +600,6 @@ impl NoiseFilter {
         self
     }
 
-    /// Whether this filter knows `thread_id` as system. What a caller that
-    /// counts held copies asks when the row itself carries no stamp.
-    #[must_use]
-    pub fn is_system_thread(&self, thread_id: &str) -> bool {
-        self.system_threads.contains(thread_id)
-    }
-
     /// The same filter, knowing the accounts the owner classified as something else.
     #[must_use]
     pub fn with_excluded(mut self, excluded: HashSet<String>) -> Self {
@@ -1444,7 +1437,6 @@ mod tests {
         );
         // A held root with no thread record, recognisable only by its id.
         assert_eq!(filter.kind(&message("root-1", "_Working…_")), None);
-        assert!(filter.is_system_thread("weekly"));
         // A thread the owner joined is ordinary, and its system row still
         // vetoes the transcript class the store holds for it, so a bridge
         // warning there isn't suppressed as trace text.

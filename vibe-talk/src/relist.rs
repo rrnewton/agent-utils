@@ -124,9 +124,24 @@ async fn relist_scope(
         .message_cache
         .begin(&FillGrant::server(ServerFill::Refresher), channel);
     let began_ms = jiff::Timestamp::now().as_millisecond();
-    let page = state.providers.fetch_timeline(channel, &request).await?;
+    let mut page = state.providers.fetch_timeline(channel, &request).await?;
     if let Some(fill) = fill {
         fill.offer_timeline(&request, TimelineRead::Newest, &page);
+    }
+    // `#3470`: the listing is classed whole before its updates meet the
+    // hub funnel, summaries included, since a name a provider holds
+    // separately may stand only in one of those. A trace-classed reply in
+    // the weekly thread whose text moved would otherwise vanish as an
+    // update, exactly as it did as a create, and an owner's reply in the
+    // listing surfaces its thread at publish time. The stamp is the hub's
+    // own, which adds no transcript class a message didn't arrive with.
+    // A store that can't answer doesn't lose the relist: the hub still
+    // takes it, and egress fails closed on its own.
+    match crate::ops::classification_for_page(state, channel, &page, true).await {
+        Ok(classification) => classification.stamp_page_for_hub(&mut page),
+        Err(error) => {
+            tracing::warn!(%error, %channel, "a relist could not be classed; it is published unclassed");
+        }
     }
     // A page the provider served from a copy it could not bring up to date, or with a notice,
     // proves nothing past its own newest message.
@@ -280,5 +295,63 @@ pub async fn relist_forever(state: AppState, interval: Duration, limit: u16, thr
             relist_once(&state, Some(&wanted), options, now_ms).await;
         }
         tokio::time::sleep(RELIST_WAKE.min(interval)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{self, READ_CHANNEL};
+
+    #[tokio::test]
+    async fn a_relist_update_in_the_weekly_thread_arrives_classed() {
+        // `#3470`: the listing classes from its own title, with no record
+        // standing beforehand and no cache to consult, so the edit reaches
+        // the tail stamped rather than meeting the funnel bare.
+        let (state, fake) = testing::state();
+        let channel = ChannelId(READ_CHANNEL.to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        let root = fake.seed_thread_at(&channel, "ada", &title, "weekly", true, None, None);
+        let answer = fake.seed_thread_at(
+            &channel,
+            "agent",
+            "the answer",
+            "weekly",
+            false,
+            Some(&root),
+            None,
+        );
+        state
+            .live
+            .publish(&channel, fake.message(&root).expect("held"));
+        state
+            .live
+            .publish_reply(&channel, fake.message(&answer).expect("held"));
+        fake.edit(&answer, "the edited answer");
+
+        let (updates, deletes) = relist_scope(
+            &state,
+            &channel,
+            TimelineRequest {
+                view: TimelineView::Thread,
+                thread_id: Some("weekly".to_owned()),
+                limit: RELIST_LIMIT,
+                ..TimelineRequest::default()
+            },
+            Duration::ZERO,
+        )
+        .await
+        .expect("the thread relists");
+        assert_eq!((updates, deletes), (1, 0));
+        let tail = state.live.subscribe(&channel, None).replay;
+        let last = tail.last().expect("an update");
+        assert_eq!(last.message.content, "the edited answer");
+        assert!(
+            last.message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_some()),
+            "the relist published its update unclassed"
+        );
     }
 }

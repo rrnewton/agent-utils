@@ -187,7 +187,7 @@ impl HttpSlackClient {
                 "that ts is not the root of a thread in the configured channel",
             ));
         }
-        self.mark_threaded(conversation);
+        self.note_thread_roots(conversation, std::iter::once(root));
         let mut raws = nearest(&primary, limit + 1, Toward::Older);
         let has_more = raws.len() > limit;
         if has_more {
@@ -202,9 +202,13 @@ impl HttpSlackClient {
         } else {
             None
         };
+        let summary = self.summary(channel, root).await;
         let mut page = TimelinePage {
             messages: self.messages(channel, &raws).await,
-            thread: Some(self.summary(channel, root).await),
+            // This read counted the one thread it verified (`#3470`); what
+            // else the channel holds is the server's copy to say.
+            counted_threads: Some(vec![summary.clone()]),
+            thread: Some(summary),
             has_threads: true,
             has_more,
             next_before,
@@ -237,7 +241,7 @@ impl HttpSlackClient {
             Some(root) => root.clone(),
             None => self.thread_root(conversation, thread).await?,
         };
-        self.mark_threaded(conversation);
+        self.note_thread_roots(conversation, std::iter::once(&root));
         let limit = usize::from(ask.limit.clamp(1, MAX_TIMELINE_LIMIT));
         // The last microsecond of the instant's millisecond: everything after it is newer.
         let after = newer_than_ms.saturating_mul(1_000).saturating_add(999);
@@ -256,9 +260,11 @@ impl HttpSlackClient {
         raws.dedup_by_key(|raw| raw.micros);
         let more = raws.len() > limit;
         raws.truncate(limit);
+        let summary = self.summary(channel, &root).await;
         Ok(TimelinePage {
             messages: self.messages(channel, &raws).await,
-            thread: Some(self.summary(channel, &root).await),
+            counted_threads: Some(vec![summary.clone()]),
+            thread: Some(summary),
             has_threads: true,
             delta: Some(TimelineDelta {
                 more,

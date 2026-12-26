@@ -228,6 +228,7 @@ mod tests {
             reply_count: Some(9),
             reply_count_exact: true,
             last_activity_ms: 40,
+            held_name: None,
         };
         let rows = vec![
             row("100.000", 1, "the root", true),

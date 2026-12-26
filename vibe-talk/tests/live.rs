@@ -1544,13 +1544,16 @@ async fn a_threads_event_reaches_a_subscriber_with_its_own_flag_applied() {
     let channel = ChannelId(READ_CHANNEL.to_owned());
     let summary = |id: &str, system: bool| vibe_talk::threads::ThreadSummary {
         class: None,
-        system: system.then(|| vibe_talk::system_threads::SystemThread {
-            kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
-            source: vibe_talk::system_threads::SOURCE_OWN_RECORD.to_owned(),
-        }),
+        // No stamp: the fixed title classes the weekly summary at egress,
+        // since nothing in this slice records an own record for it.
+        system: None,
         id: id.to_owned(),
         root: None,
-        title: id.to_owned(),
+        title: if system {
+            vibe_talk::system_threads::glossary_definition_title("2026-12-21")
+        } else {
+            id.to_owned()
+        },
         reply_count: Some(1),
         reply_count_exact: true,
         updated_at: "2026-12-21T12:00:00Z".to_owned(),
@@ -1693,4 +1696,699 @@ async fn a_labels_event_for_a_hidden_system_reply_reaches_only_the_subscriber_wh
             "{text:?}"
         );
     }
+}
+
+// --- the cold review's live findings: `#3470` --------------------------------------------------
+//
+// Nothing below pre-records an own record, since nothing in this slice
+// writes one. A thread classes from its fixed title, from a Discord root
+// a provider brought without a thread record, or from a name only a
+// summary carries, and the message cache is off throughout unless a test
+// says otherwise: a cold cache is the world the server actually starts in.
+
+fn harness_from(state: AppState, discord: Arc<FakeDiscord>) -> Harness {
+    let live = Arc::clone(&state.live);
+    Harness {
+        router: router(state.clone()),
+        discord,
+        live,
+        state,
+    }
+}
+
+/// A server that knows the owner, with no store to remember a decision in
+/// and no message cache: every classification below stands in memory or
+/// it doesn't stand at all.
+fn owner_harness_without_a_store() -> Harness {
+    let text = vibe_talk::testing::config_toml() + "\n[owner]\nuser_ids = [\"U0OWNER\"]\n";
+    let (mut state, discord, _store) = vibe_talk::testing::state_with_store_from_toml(&text);
+    state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
+    harness_from(state, discord)
+}
+
+fn in_thread(
+    mut message: vibe_talk::model::Message,
+    thread: &str,
+    root: Option<&vibe_talk::model::MessageId>,
+    is_root: bool,
+) -> vibe_talk::model::Message {
+    message.thread = Some(vibe_talk::threads::MessageThread {
+        class: None,
+        system: None,
+        hue: None,
+        display_name: None,
+        summary: None,
+        id: thread.to_owned(),
+        root_message_id: root.cloned(),
+        is_root,
+        broadcast: false,
+        reply_count: Some(1),
+        reply_count_exact: true,
+        unread_count: None,
+        unread_exact: false,
+        last_reply_at: None,
+        last_reply_author: None,
+        last_reply_author_id: None,
+        last_reply_excerpt: None,
+        participants: Vec::new(),
+        participants_more: 0,
+        pinned: None,
+        root_done: None,
+        replies_done: None,
+        binding: None,
+    });
+    message
+}
+
+fn seeded(harness: &Harness, channel: &ChannelId, content: &str) -> vibe_talk::model::Message {
+    let id = harness.discord.seed(channel, "ada", content);
+    harness.discord.message(&id).expect("seeded")
+}
+
+/// The weekly root, an answer and the owner's reply, by title alone.
+fn weekly_exchange(harness: &Harness, channel: &ChannelId) -> Vec<vibe_talk::model::Message> {
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let root = seeded(harness, channel, &title);
+    let root_id = root.id.clone();
+    vec![
+        in_thread(root, "weekly", Some(&root_id), true),
+        in_thread(
+            seeded(harness, channel, "the definition answer"),
+            "weekly",
+            Some(&root_id),
+            false,
+        ),
+        {
+            let mut owner = seeded(harness, channel, "owner thanks for that");
+            owner.author_id = vibe_talk::model::UserId("U0OWNER".to_owned());
+            in_thread(owner, "weekly", Some(&root_id), false)
+        },
+    ]
+}
+
+#[tokio::test]
+async fn a_reset_during_replay_ends_both_streams() {
+    // The shipped test asserted `stream_egress` returns `Reset`, which is
+    // the half that worked. Driven through the router, both streams used
+    // to send the reset and then carry on replaying behind the frame that
+    // failed, with that frame skipped for good.
+    let (state, discord, store) = vibe_talk::testing::state_with_store();
+    let harness = harness_from(state, discord);
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    harness
+        .live
+        .publish(&channel, seeded(&harness, &channel, "first ordinary"));
+    harness
+        .live
+        .publish(&channel, seeded(&harness, &channel, "second ordinary"));
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    store.fail_next("transient");
+    let text = read_to_end(&mut body).await;
+    assert!(text.contains("event: reset"), "{text:?}");
+    assert!(
+        !text.contains("ordinary"),
+        "the channel stream replayed after its reset: {text:?}"
+    );
+
+    // The all-channel stream, resumed from a cursor taken before two more
+    // messages landed, so its replay holds exactly those two.
+    let response = open(&harness, "/api/v1/live/stream", Some(READ_TOKEN), None).await;
+    let mut body = response.into_body();
+    let cursor = event_ids(&read_events(&mut body, 1).await)[0].clone();
+    drop(body);
+    harness
+        .live
+        .publish(&channel, seeded(&harness, &channel, "third ordinary"));
+    harness
+        .live
+        .publish(&channel, seeded(&harness, &channel, "fourth ordinary"));
+    let response = open(
+        &harness,
+        "/api/v1/live/stream",
+        Some(READ_TOKEN),
+        Some(&cursor),
+    )
+    .await;
+    let mut body = response.into_body();
+    store.fail_next("transient");
+    let text = read_to_end(&mut body).await;
+    assert!(text.contains("event: reset"), "{text:?}");
+    assert!(
+        !text.contains("ordinary"),
+        "the all-channel stream replayed after its reset: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_reconnect_gets_a_whole_exchange_the_tail_itself_surfaces() {
+    // No store and a cold cache, so the surfacing can't come from a row or
+    // from held replies: the tail is all there is. Frame by frame the root
+    // and the answer were suppressed before the owner's reply surfaced
+    // them, and the cursor then stood on that reply for good.
+    let harness = owner_harness_without_a_store();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let response = open(&harness, "/api/v1/live/stream", Some(READ_TOKEN), None).await;
+    let mut body = response.into_body();
+    let cursor = event_ids(&read_events(&mut body, 1).await)[0].clone();
+    drop(body);
+
+    for (at, message) in weekly_exchange(&harness, &channel).into_iter().enumerate() {
+        if at == 0 {
+            harness.live.publish(&channel, message);
+        } else {
+            harness.live.publish_reply(&channel, message);
+        }
+    }
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    let text = read_events(&mut body, 3).await;
+    let contents: Vec<_> = payloads(&text)
+        .iter()
+        .map(|payload| {
+            payload["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(contents.len(), 3, "{text:?}");
+    assert!(contents[0].contains("glossary definitions"), "{text:?}");
+    assert_eq!(contents[1], "the definition answer", "{text:?}");
+    assert_eq!(contents[2], "owner thanks for that", "{text:?}");
+    assert!(
+        payloads(&text)
+            .iter()
+            .all(|payload| payload["message"]["thread"]["system"].is_null()),
+        "a surfaced thread is ordinary, stamp included: {text:?}"
+    );
+    drop(body);
+
+    // Resumed on the all-channel stream, where a bare cursor would have
+    // moved the resume point past the root and the answer: three
+    // messages, and no cursor standing in for any of them.
+    let response = open(
+        &harness,
+        "/api/v1/live/stream",
+        Some(READ_TOKEN),
+        Some(&cursor),
+    )
+    .await;
+    let mut body = response.into_body();
+    let text = read_events(&mut body, 3).await;
+    assert_eq!(payloads(&text).len(), 3, "{text:?}");
+    assert!(text.contains("the definition answer"), "{text:?}");
+}
+
+#[tokio::test]
+async fn a_live_surfacing_resets_a_connection_that_suppressed_the_rows_before_it() {
+    // Live, no later frame can put a suppressed root back in front of the
+    // owner's reply, so the connection ends with a reset and the page
+    // re-reads. The fresh attach below is that re-read's stream: the
+    // exchange whole, in order.
+    let harness = owner_harness_without_a_store();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let exchange = weekly_exchange(&harness, &channel);
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    harness.live.publish(&channel, exchange[0].clone());
+    harness.live.publish_reply(&channel, exchange[1].clone());
+    harness
+        .live
+        .publish(&channel, seeded(&harness, &channel, "ordinary sentinel"));
+    // The sentinel behind them proves the two were suppressed rather than
+    // merely late.
+    let text = read_events(&mut body, 1).await;
+    assert!(text.contains("ordinary sentinel"), "{text:?}");
+    assert!(!text.contains("definition answer"), "{text:?}");
+
+    harness.live.publish_reply(&channel, exchange[2].clone());
+    let text = read_to_end(&mut body).await;
+    assert!(text.contains("event: reset"), "{text:?}");
+    assert!(
+        !text.contains("owner thanks"),
+        "the owner's reply went out without its exchange: {text:?}"
+    );
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    let text = read_events(&mut body, 4).await;
+    assert_eq!(payloads(&text).len(), 4, "{text:?}");
+    assert!(text.contains("the definition answer"), "{text:?}");
+    assert!(text.contains("owner thanks for that"), "{text:?}");
+}
+
+#[tokio::test]
+async fn a_threadless_title_root_and_its_reply_stay_hidden_with_a_cold_cache() {
+    // An unanswered Discord root a provider hasn't given a thread to, then
+    // a reply naming it. Nothing is recorded and the cache holds nothing,
+    // so the reply joins its thread only because the tail is classed
+    // together.
+    let harness = harness();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let root = seeded(&harness, &channel, &title);
+    assert!(root.thread.is_none(), "the fixture lost its shape");
+    let root_id = root.id.clone();
+    harness.live.publish(&channel, root);
+    harness.live.publish_reply(
+        &channel,
+        in_thread(
+            seeded(&harness, &channel, "the threadless answer"),
+            "weekly",
+            Some(&root_id),
+            false,
+        ),
+    );
+    harness
+        .live
+        .publish(&channel, seeded(&harness, &channel, "ordinary sentinel"));
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    let text = read_events(&mut body, 1).await;
+    assert!(text.contains("ordinary sentinel"), "{text:?}");
+    assert!(
+        !text.contains("threadless answer") && !text.contains(&title),
+        "a reply whose root arrived threadless leaked: {text:?}"
+    );
+    drop(body);
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream?include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    let text = read_events(&mut body, 3).await;
+    let shown = payloads(&text);
+    assert_eq!(shown.len(), 3, "{text:?}");
+    assert!(
+        shown[1]["message"]["thread"]["system"].is_object(),
+        "a shown answer arrived unmarked: {text:?}"
+    );
+}
+
+/// A provider that reads replies apart, holding one seed and then one page:
+/// the poller's own shape, with a trace class on a reply as Slack's
+/// metadata gives it.
+struct ApartProvider {
+    seed: Vec<vibe_talk::model::Message>,
+    messages: Vec<vibe_talk::model::Message>,
+    replies: Vec<vibe_talk::model::Message>,
+}
+
+#[async_trait::async_trait]
+impl vibe_talk::chat::ChatClient for ApartProvider {
+    async fn identity(&self) -> Result<vibe_talk::chat::ChatIdentity, vibe_talk::chat::ChatError> {
+        Err(vibe_talk::chat::ChatError::Refused("stub".to_owned()))
+    }
+    async fn fetch_page(
+        &self,
+        _channel: &ChannelId,
+        _limit: u16,
+        _before: Option<&vibe_talk::model::MessageId>,
+        _after: Option<&vibe_talk::model::MessageId>,
+    ) -> Result<Vec<vibe_talk::model::Message>, vibe_talk::chat::ChatError> {
+        Ok(Vec::new())
+    }
+    async fn fetch_recent(
+        &self,
+        _channel: &ChannelId,
+        _limit: u16,
+    ) -> Result<Vec<vibe_talk::model::Message>, vibe_talk::chat::ChatError> {
+        Ok(self.seed.clone())
+    }
+    async fn post_message(
+        &self,
+        _channel: &ChannelId,
+        _content: &str,
+        _reply_to: Option<&vibe_talk::model::MessageId>,
+    ) -> Result<vibe_talk::model::Message, vibe_talk::chat::ChatError> {
+        Err(vibe_talk::chat::ChatError::Refused("stub".to_owned()))
+    }
+    fn polls_thread_replies(&self, _channel: &ChannelId) -> bool {
+        true
+    }
+    async fn fetch_live(
+        &self,
+        _channel: &ChannelId,
+        _limit: u16,
+        after: Option<&vibe_talk::model::MessageId>,
+    ) -> Result<vibe_talk::chat::LiveRead, vibe_talk::chat::ChatError> {
+        Ok(match after {
+            None => vibe_talk::chat::LiveRead {
+                messages: self.seed.clone(),
+                ..vibe_talk::chat::LiveRead::default()
+            },
+            Some(_) => vibe_talk::chat::LiveRead {
+                messages: self.messages.clone(),
+                replies: self.replies.clone(),
+                ..vibe_talk::chat::LiveRead::default()
+            },
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_poller_keeps_a_trace_classed_reply_in_the_weekly_thread() {
+    // Through the real tick, not through `publish_reply`: Slack carries a
+    // trace class in a reply's metadata, and the poller published it with
+    // that class and no stamp, so the funnel dropped it before the cache
+    // offer and both tails. The root stands in the same page and the cache
+    // is cold, so nothing but the batch can join them.
+    let harness = harness();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let seed = seeded(&harness, &channel, "already here");
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let root = seeded(&harness, &channel, &title);
+    let root_id = root.id.clone();
+    let mut answer = in_thread(
+        seeded(&harness, &channel, "the trace-classed answer"),
+        "weekly",
+        Some(&root_id),
+        false,
+    );
+    answer.thread.as_mut().expect("a thread").class = Some(vibe_talk::transcripts::ThreadClass {
+        agent: "liaison".to_owned(),
+        team: None,
+        day: "2026-12-21".to_owned(),
+        source: vibe_talk::transcripts::ClassSource::Metadata,
+    });
+    let provider = ApartProvider {
+        seed: vec![seed],
+        messages: vec![
+            in_thread(root, "weekly", Some(&root_id), true),
+            seeded(&harness, &channel, "ordinary work"),
+        ],
+        replies: vec![answer],
+    };
+    let mut cursor = None;
+    vibe_talk::live::poll_once_for_state(&harness.state, &provider, &channel, 50, &mut cursor)
+        .await
+        .expect("the seed reads");
+    let tick =
+        vibe_talk::live::poll_once_for_state(&harness.state, &provider, &channel, 50, &mut cursor)
+            .await
+            .expect("the walk reads");
+    assert_eq!(tick.published, 3, "the funnel dropped part of the page");
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    let text = read_events(&mut body, 1).await;
+    assert!(text.contains("ordinary work"), "{text:?}");
+    assert!(!text.contains("trace-classed"), "{text:?}");
+    drop(body);
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream?include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    let text = read_events(&mut body, 3).await;
+    let shown = payloads(&text);
+    assert_eq!(shown.len(), 3, "{text:?}");
+    assert_eq!(
+        shown[1]["message"]["content"], "the trace-classed answer",
+        "{text:?}"
+    );
+    assert!(
+        shown[1]["message"]["thread"]["system"].is_object()
+            && shown[1]["message"]["thread"]["class"].is_null(),
+        "the system row didn't veto the trace class: {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn labels_nobody_can_place_and_an_older_walk_in_a_system_thread_stay_hidden() {
+    let harness = harness();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    harness
+        .state
+        .store
+        .set_thread_class(
+            &channel,
+            "trace",
+            &vibe_talk::transcripts::ThreadClass {
+                agent: "liaison".to_owned(),
+                team: None,
+                day: "2026-12-21".to_owned(),
+                source: vibe_talk::transcripts::ClassSource::Metadata,
+            },
+        )
+        .await
+        .expect("the trace classes");
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let root = seeded(&harness, &channel, &title);
+    let root_id = root.id.clone();
+    let answer = in_thread(
+        seeded(&harness, &channel, "a definition #glossary"),
+        "weekly",
+        Some(&root_id),
+        false,
+    );
+    let ordinary = seeded(&harness, &channel, "ordinary work #kvm");
+    let traced = in_thread(
+        seeded(&harness, &channel, "a trace entry"),
+        "trace",
+        None,
+        false,
+    );
+    let labels =
+        |id: vibe_talk::model::MessageId, name: &str| vibe_talk::contract::LiveLabelsEvent {
+            channel_id: channel.clone(),
+            message_id: id,
+            labels: vec![name.to_owned()],
+            plain_labels: Vec::new(),
+            manual_labels: vec![name.to_owned()],
+            derived: true,
+            revision: 1,
+        };
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut hidden = response.into_body();
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream?include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut shown = response.into_body();
+
+    harness
+        .live
+        .publish(&channel, in_thread(root, "weekly", Some(&root_id), true));
+    harness.live.publish_reply(&channel, answer.clone());
+    harness.live.publish(&channel, ordinary.clone());
+    harness.live.publish_reply(&channel, traced.clone());
+    // Hidden: the ordinary message alone. Shown: the root, the answer and
+    // the ordinary one, with the transcript suppressed for both.
+    let _ = read_events(&mut hidden, 1).await;
+    let _ = read_events(&mut shown, 3).await;
+
+    // Deletion is how an id becomes unplaceable in practice: the hub
+    // answers no copy for a message it remembers as gone.
+    harness.live.publish_ingested(
+        "gone-1".to_owned(),
+        vibe_talk::live::LiveKind::Delete,
+        false,
+        &channel,
+        answer.clone(),
+    );
+    let _ = read_events(&mut hidden, 1).await;
+    let _ = read_events(&mut shown, 1).await;
+
+    harness.live.publish_labels(labels(
+        vibe_talk::model::MessageId("424242".to_owned()),
+        "unplaced-secret",
+    ));
+    harness
+        .live
+        .publish_labels(labels(answer.id.clone(), "deleted-secret"));
+    harness
+        .live
+        .publish_labels(labels(traced.id.clone(), "trace-label"));
+    harness
+        .live
+        .publish_labels(labels(ordinary.id.clone(), "kvm"));
+    // A menu label is the owner's own record, so the transcript's arrives
+    // for both; only hidden system traffic follows the flag.
+    let text = read_events(&mut hidden, 2).await;
+    assert!(
+        text.contains("trace-label") && text.contains("kvm"),
+        "{text:?}"
+    );
+    assert!(
+        !text.contains("secret"),
+        "labels nobody can place reached a hidden subscriber: {text:?}"
+    );
+    let text = read_events(&mut shown, 4).await;
+    assert!(text.contains("unplaced-secret"), "{text:?}");
+    assert!(text.contains("deleted-secret"), "{text:?}");
+
+    let older = |thread: Option<&str>, before: &str| vibe_talk::contract::LiveOlderEvent {
+        channel_id: channel.clone(),
+        view: if thread.is_some() {
+            vibe_talk::threads::TimelineView::Thread
+        } else {
+            vibe_talk::threads::TimelineView::Main
+        },
+        thread_id: thread.map(str::to_owned),
+        before: before.to_owned(),
+        ok: true,
+    };
+    harness
+        .live
+        .publish_older(older(Some("weekly"), "weekly-cursor"));
+    harness
+        .live
+        .publish_older(older(Some("trace"), "trace-cursor"));
+    harness.live.publish_older(older(None, "main-cursor"));
+    let text = read_events(&mut hidden, 1).await;
+    assert!(text.contains("main-cursor"), "{text:?}");
+    assert!(
+        !text.contains("weekly-cursor") && !text.contains("trace-cursor"),
+        "an older walk leaked its thread: {text:?}"
+    );
+    let text = read_events(&mut shown, 2).await;
+    assert!(text.contains("weekly-cursor"), "{text:?}");
+    assert!(!text.contains("trace-cursor"), "{text:?}");
+}
+
+#[tokio::test]
+async fn a_threads_event_is_reclassed_for_each_subscriber_in_both_directions() {
+    // The event's stamp is wrong twice here. First the weekly summary
+    // arrives unmarked, as a race with the behind read produces, and only
+    // the name it carries classes it. Then it arrives stamped after a
+    // landed post joined the thread, and a hidden subscriber is owed it
+    // back as ordinary work.
+    let harness = harness();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let summary = |id: &str, title: &str, stamped: bool| vibe_talk::threads::ThreadSummary {
+        class: None,
+        system: stamped.then(|| vibe_talk::system_threads::SystemThread {
+            kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: vibe_talk::system_threads::SOURCE_TITLE.to_owned(),
+        }),
+        id: id.to_owned(),
+        root: None,
+        title: title.to_owned(),
+        reply_count: Some(1),
+        reply_count_exact: true,
+        updated_at: "2026-12-21T12:00:00Z".to_owned(),
+        display_name: None,
+        summary: None,
+        hue: None,
+        unread_count: Some(3),
+        unread_exact: true,
+        last_reply_at: None,
+        last_reply_author: None,
+        last_reply_author_id: None,
+        last_reply_excerpt: Some(format!("{id} opening")),
+        participants: Vec::new(),
+        participants_more: 0,
+        pinned: None,
+        root_done: None,
+        replies_done: None,
+        binding: None,
+    };
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let event = |stamped: bool| vibe_talk::contract::LiveThreadsEvent {
+        channel_id: channel.clone(),
+        threads: vec![
+            summary("ordinary", "ordinary", false),
+            summary("weekly", &title, stamped),
+        ],
+        next_before: Some("back".to_owned()),
+        has_more: true,
+        observed_ms: 7,
+    };
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut hidden = response.into_body();
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream?include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut shown = response.into_body();
+
+    harness.live.publish_threads(event(false));
+    let text = read_events(&mut hidden, 1).await;
+    assert!(text.contains("ordinary"), "{text:?}");
+    assert!(
+        !text.contains("weekly"),
+        "an unmarked summary reached a hidden subscriber whole: {text:?}"
+    );
+    let text = read_events(&mut shown, 1).await;
+    assert!(text.contains("glossary_definitions"), "{text:?}");
+
+    harness.live.note_joined(&channel, "weekly", 1_000);
+    harness.live.publish_threads(event(true));
+    let text = read_events(&mut hidden, 1).await;
+    assert!(
+        text.contains("weekly"),
+        "a surfaced thread stayed dropped on its stale stamp: {text:?}"
+    );
+    assert!(
+        !text.contains("glossary_definitions"),
+        "the stale stamp rode along: {text:?}"
+    );
 }

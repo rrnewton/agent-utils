@@ -653,9 +653,14 @@ async fn a_settings_read_that_fails_decides_nothing_and_the_next_sight_decides()
         .map(|id| b.discord.message(id).expect("held"))
         .collect();
     b.store.fail_next("the store is busy");
-    let done =
-        vibe_talk::own_read::settle(&b.state, vibe_talk::auth::Scope::Write, &channel, &messages)
-            .await;
+    let done = vibe_talk::own_read::settle(
+        &b.state,
+        vibe_talk::auth::Scope::Write,
+        &channel,
+        &messages,
+        None,
+    )
+    .await;
     assert!(done.is_empty(), "{done:?}");
     assert!(b
         .store

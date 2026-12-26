@@ -896,6 +896,9 @@ impl crate::chat::ChatClient for TimelineChat {
             Self::held(&self.hold).await;
             return Ok(TimelinePage {
                 has_threads: !summaries.is_empty(),
+                // The list whole, past the limit (`#3470`), as a native
+                // provider's inventory is.
+                counted_threads: Some(summaries),
                 has_more: next_before.is_some(),
                 next_before,
                 threads: page,
@@ -903,6 +906,10 @@ impl crate::chat::ChatClient for TimelineChat {
                 ..TimelinePage::default()
             });
         }
+        // The message views leave `counted_threads` absent (`#3470`): this
+        // fake counts no threads for them — `has_threads` stands at its
+        // default — and a list cut from the page it happened to fetch
+        // would look whole without being the basis of any count.
         let limit = usize::from(request.limit.clamp(1, 99));
         let thread = request.thread_id.as_deref();
         // A thread is picked out of the channel's newest hundred: a test channel holds fewer.
@@ -1261,6 +1268,10 @@ impl crate::chat::ChatClient for CountingChat {
 
     fn self_author_id(&self) -> Option<String> {
         self.inner.self_author_id()
+    }
+
+    fn self_author(&self) -> crate::chat::SelfAuthor {
+        self.inner.self_author()
     }
 
     fn posting_identity(&self) -> Option<crate::chat::ChatIdentity> {

@@ -435,13 +435,13 @@ fn around(
 
 /// A thread record the view hasn't left out, as SQL over a `thread` row
 /// with the excluded thread ids bound at `?2` and their root message ids
-/// at `?3` (both JSON, from [`excluded_json`]). The root stands beside
+/// at `?3` (both JSON, from [`excluded_json`], over a `thread t` row). The root stands beside
 /// the thread id because a record can name a root the classification
 /// knows only by that root, and counting it would describe a thread the
 /// rows beside the count haven't got.
-const THREAD_KEPT: &str = "thread_id NOT IN (SELECT value FROM json_each(?2)) \
-                           AND (root_id IS NULL \
-                                OR root_id NOT IN (SELECT value FROM json_each(?3)))";
+const THREAD_KEPT: &str = "t.thread_id NOT IN (SELECT value FROM json_each(?2)) \
+                           AND (t.root_id IS NULL \
+                                OR t.root_id NOT IN (SELECT value FROM json_each(?3)))";
 
 /// `excluded` as the two JSON lists [`THREAD_KEPT`] binds, sorted so two
 /// identical views build identical queries.
@@ -475,7 +475,7 @@ pub(crate) fn shadow_view(
     // the rows it is served with, never as of some later fill.
     let (threads, roots) = excluded_json(excluded);
     let has_threads: bool = snapshot.query_row(
-        &format!("SELECT EXISTS (SELECT 1 FROM thread WHERE chan = ?1 AND {THREAD_KEPT})"),
+        &format!("SELECT EXISTS (SELECT 1 FROM thread t WHERE t.chan = ?1 AND {THREAD_KEPT})"),
         params![chan_id, threads, roots],
         |row| row.get(0),
     )?;
@@ -692,7 +692,11 @@ pub(crate) fn threads_of(
 /// rows at all — channel layout, pinned threads, a dismissal — agree
 /// with the timeline about a title nobody has recorded, without scanning
 /// the channel's content. Push snippets stay out: a text no read has
-/// proven whole shouldn't class its thread. Each row carries its home
+/// proven whole shouldn't class its thread, and replies stay out whole
+/// (`#3470`): a reply can't class anything by its text, so every message
+/// discussing this feature used to come back in full on every resolve. A
+/// root is a row the file marks one, or a top-level row with no thread
+/// column — the threadless root included. Each row carries its home
 /// scope key, as [`threads_of`]'s rows do, so the caller can leave a
 /// blocked scope's row out without discarding the rest.
 pub(crate) fn definition_title_candidates(
@@ -709,7 +713,8 @@ pub(crate) fn definition_title_candidates(
          FROM (SELECT rowid AS r FROM message_fts \
          WHERE message_fts MATCH ?2) AS f \
          CROSS JOIN message AS m ON m.row_id = f.r \
-         WHERE m.chan = ?1 AND m.content_partial = 0 ORDER BY m.created_ms"
+         WHERE m.chan = ?1 AND m.content_partial = 0 \
+           AND (m.is_root = 1 OR m.thread_id IS NULL) ORDER BY m.created_ms"
     ))?;
     let rows = statement
         .query_map(params![chan_id, query], |row| {
@@ -721,6 +726,278 @@ pub(crate) fn definition_title_candidates(
         })?
         .collect();
     rows
+}
+
+/// A thread record from the columns every record read here selects, in
+/// order, starting at `at`.
+fn thread_record(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<ThreadRecord> {
+    Ok(ThreadRecord {
+        thread_id: row.get(at)?,
+        root_id: row.get::<_, Option<String>>(at + 1)?.map(MessageId),
+        reply_count: row
+            .get::<_, Option<i64>>(at + 2)?
+            .and_then(|n| u64::try_from(n).ok()),
+        reply_count_exact: row.get(at + 3)?,
+        last_activity_ms: row.get(at + 4)?,
+        held_name: row.get(at + 5)?,
+    })
+}
+
+/// The columns [`thread_record`] reads, over a `thread t` row.
+const THREAD_COLUMNS: &str =
+    "t.thread_id, t.root_id, t.reply_count, t.reply_count_exact, t.last_activity_ms, t.held_name";
+
+/// A held-name record beside its whole root and that root's home, where the
+/// copy holds one.
+pub(crate) type HeldNameRow = (ThreadRecord, Option<(CachedMessage, String)>);
+
+/// Thread records whose held name might be the fixed weekly title (`#3470`),
+/// each with its root where the copy holds that root whole and the root's
+/// home scope key: what a resolver judges through
+/// `definition_week_of_summary`, so a forum thread classes without a store
+/// and without a fresh provider read. `thread` narrows to one thread, for
+/// live egress.
+///
+/// Only plausible names come back — the copy keeps every forum name, and a
+/// resolve shouldn't carry them all — and a name is only ever a candidate,
+/// as a title candidate is. A partial or missing root answers rootless,
+/// which is Discord's own shape where the lookup withheld it: a snippet
+/// nobody proved whole mustn't answer before the name does, and the name
+/// still classes the thread. The record's `root_id` travels either way, so
+/// the join isn't lost with the root.
+pub(crate) fn held_name_records(
+    connection: &Connection,
+    chan: &ChanKey,
+    thread: Option<&str>,
+) -> rusqlite::Result<Vec<HeldNameRow>> {
+    let Some(chan_id) = chan_id(connection, chan)? else {
+        return Ok(Vec::new());
+    };
+    let records = {
+        let mut statement = connection.prepare(&format!(
+            "SELECT {THREAD_COLUMNS} FROM thread t
+             WHERE t.chan = ?1 AND t.held_name IS NOT NULL AND instr(t.held_name, ?2) > 0
+               AND (?3 IS NULL OR t.thread_id = ?3)
+             ORDER BY t.thread_id"
+        ))?;
+        let rows = statement
+            .query_map(
+                params![
+                    chan_id,
+                    crate::system_threads::DEFINITION_TITLE_SEARCH_PHRASE,
+                    thread
+                ],
+                |row| thread_record(row, 0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut roots: std::collections::HashMap<String, (CachedMessage, String)> =
+        std::collections::HashMap::new();
+    let ids: Vec<String> = records
+        .iter()
+        .filter_map(|record| record.root_id.as_ref().map(|id| id.as_str().to_owned()))
+        .collect();
+    for chunk in ids.chunks(400) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let mut statement = connection.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS}, m.home_scope, m.thread_id FROM message m
+             WHERE m.chan = ? AND m.content_partial = 0 AND m.message_id IN ({marks})"
+        ))?;
+        let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
+        values.extend(chunk.iter().cloned().map(rusqlite::types::Value::from));
+        let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
+            let home = home_key(
+                &row.get::<_, String>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            );
+            Ok((cached(&chan.channel_id, row)?, home))
+        })?;
+        for row in rows {
+            let (root, home) = row?;
+            roots.insert(root.message.id.as_str().to_owned(), (root, home));
+        }
+    }
+    Ok(records
+        .into_iter()
+        .map(|record| {
+            let root = record
+                .root_id
+                .as_ref()
+                .and_then(|id| roots.remove(id.as_str()));
+            (record, root)
+        })
+        .collect())
+}
+
+/// The `(thread_id, root_id)` joins the file's thread records name, for the
+/// threads in `threads` and the roots in `roots` (`#3470`).
+///
+/// A record is enough, and no reply has to be read for it: the writer derives
+/// one from every reply that names its root ([`super::writer`]), and a later
+/// reply naming one fills a record that started without it. What this joins
+/// is the threadless weekly root whose reply the copy holds — nothing in a
+/// title candidate says which thread it belongs to — and the transcript or
+/// system thread whose store row names no root.
+pub(crate) fn thread_joins(
+    connection: &Connection,
+    chan: &ChanKey,
+    threads: &[String],
+    roots: &[MessageId],
+) -> rusqlite::Result<Vec<(String, MessageId)>> {
+    let Some(chan_id) = chan_id(connection, chan)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for (column, ids) in [
+        (
+            "t.thread_id",
+            threads.iter().map(String::as_str).collect::<Vec<_>>(),
+        ),
+        (
+            "t.root_id",
+            roots.iter().map(MessageId::as_str).collect::<Vec<_>>(),
+        ),
+    ] {
+        for chunk in ids.chunks(400) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let mut statement = connection.prepare(&format!(
+                "SELECT t.thread_id, t.root_id FROM thread t
+                 WHERE t.chan = ? AND t.root_id IS NOT NULL AND {column} IN ({marks})"
+            ))?;
+            let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::from((*id).to_owned())),
+            );
+            let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    MessageId(row.get::<_, String>(1)?),
+                ))
+            })?;
+            for row in rows {
+                found.push(row?);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+/// The thread record naming `root` as its root, when the file holds one
+/// (`#3470`): what live egress asks for a threadless message, whose own text
+/// usually isn't the title where the thread is a forum one.
+pub(crate) fn thread_by_root(
+    connection: &Connection,
+    chan: &ChanKey,
+    root: &MessageId,
+) -> rusqlite::Result<Option<ThreadRecord>> {
+    let Some(chan_id) = chan_id(connection, chan)? else {
+        return Ok(None);
+    };
+    connection
+        .query_row(
+            &format!(
+                "SELECT {THREAD_COLUMNS} FROM thread t
+                 WHERE t.chan = ?1 AND t.root_id = ?2 ORDER BY t.thread_id LIMIT 1"
+            ),
+            params![chan_id, root.as_str()],
+            |row| thread_record(row, 0),
+        )
+        .optional()
+}
+
+/// The whole root the file holds for `thread`, with its home scope key, where
+/// the root row itself names the thread — in its column once a reply
+/// answered it, or in its `extra` while it stands unanswered (`#3470`).
+///
+/// What live egress asks where a reply names no root and no record stands
+/// for its thread: the resolved view classes that thread from the title
+/// candidates, and this is the same root without running the trigram query
+/// for every frame. A partial root answers nothing, as a candidate doesn't.
+pub(crate) fn held_root_for_thread(
+    connection: &Connection,
+    chan: &ChanKey,
+    thread: &str,
+) -> rusqlite::Result<Option<(CachedMessage, String)>> {
+    let Some(chan_id) = chan_id(connection, chan)? else {
+        return Ok(None);
+    };
+    connection
+        .query_row(
+            &format!(
+                "SELECT {MESSAGE_COLUMNS}, m.home_scope, m.thread_id FROM message m
+                 WHERE m.chan = ?1 AND m.is_root = 1 AND m.content_partial = 0
+                   AND (m.thread_id = ?2
+                        OR (m.thread_id IS NULL
+                            AND json_extract(m.extra, '$.thread.id') = ?2))
+                 ORDER BY m.created_ms LIMIT 1"
+            ),
+            params![chan_id, thread],
+            |row| {
+                let home = home_key(
+                    &row.get::<_, String>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                );
+                Ok((cached(&chan.channel_id, row)?, home))
+            },
+        )
+        .optional()
+}
+
+/// Everything one channel's classification can learn from the copy, in ONE
+/// read transaction (`#3470`): the weekly-title candidates, the plausible
+/// held names with their whole roots, and the joins that place either half.
+///
+/// One snapshot because three reads can answer from three moments, and a
+/// candidate root joined by a record read a moment later is a thread the
+/// answer beside it may not hold. `threads` are the threads the caller
+/// already knows from the store, whose roots only a record names; the joins
+/// also cover every candidate root and every held name, since the caller
+/// can't know which candidates are threadless until it has observed them.
+/// They don't cover every record in the channel. A channel's thread table is
+/// every thread it ever held, and a resolve shouldn't carry thousands of
+/// joins for threads nothing here classes.
+///
+/// Carried transcript classes aren't here. Nothing indexes them, so finding
+/// the replies that carry one means reading every row's `extra` on every
+/// resolve; a page or an around read that meets such a row still teaches it,
+/// and the counts beside it are that read's to re-run.
+pub(crate) fn classification_evidence(
+    connection: &Connection,
+    chan: &ChanKey,
+    threads: &[String],
+) -> rusqlite::Result<super::RawClassificationEvidence> {
+    let snapshot = connection.unchecked_transaction()?;
+    let candidates = definition_title_candidates(&snapshot, chan)?;
+    let held_names = held_name_records(&snapshot, chan, None)?;
+    let roots: Vec<MessageId> = candidates
+        .iter()
+        .map(|(row, _)| row.message.id.clone())
+        .chain(
+            held_names
+                .iter()
+                .filter_map(|(record, _)| record.root_id.clone()),
+        )
+        .collect();
+    let mut wanted: Vec<String> = threads.to_vec();
+    wanted.extend(
+        held_names
+            .iter()
+            .map(|(record, _)| record.thread_id.clone()),
+    );
+    wanted.sort();
+    wanted.dedup();
+    let joins = thread_joins(&snapshot, chan, &wanted, &roots)?;
+    snapshot.finish()?;
+    Ok(super::RawClassificationEvidence {
+        candidates,
+        held_names,
+        joins,
+    })
 }
 
 /// One row a cache search tests: the message, and what the matcher needs beyond it.
@@ -1020,7 +1297,7 @@ pub(crate) fn thread(
     };
     connection
         .query_row(
-            "SELECT root_id, reply_count, reply_count_exact, last_activity_ms FROM thread
+            "SELECT root_id, reply_count, reply_count_exact, last_activity_ms, held_name FROM thread
              WHERE chan = ?1 AND thread_id = ?2",
             params![chan_id, thread_id],
             |row| {
@@ -1032,6 +1309,7 @@ pub(crate) fn thread(
                         .and_then(|n| u64::try_from(n).ok()),
                     reply_count_exact: row.get(2)?,
                     last_activity_ms: row.get(3)?,
+                    held_name: row.get(4)?,
                 })
             },
         )
@@ -1181,14 +1459,26 @@ pub(crate) fn bang_pins(
     Ok((pins, examined))
 }
 
-/// The `limit` threads of `chan` with the latest activity, newest first, each with its root as the
-/// file holds it: a thread whose root the file does not hold, or that says it has no replies, is
-/// not listed. Also when the latest read of Main's newest end began. In ONE read transaction. `#614
+/// The `limit` threads of `chan` with the latest activity this view may list, newest first,
+/// each with its root as the file holds it: a thread whose root the file does not hold, or that
+/// says it has no replies, is not listed. Also when the latest read of Main's newest end began,
+/// and whether a further listable thread stands past the limit. In ONE read transaction. `#614
 /// timeline-read-failures`; see [`super::MessageCache::thread_list`].
+///
+/// The limit applies after exclusion (`#3470`), and that's the whole point of this read's shape.
+/// The list carries no cursor, so a limit the hidden weekly thread filled used to empty the
+/// answer and offer no way back to the ordinary threads under it. `excluded` and `blocked`
+/// therefore leave the SQL before `LIMIT` does, a root held only as a partial text doesn't spend
+/// a place either (those threads all come back beside the limit, for the caller's unlisted
+/// count), and one thread past the limit is what `has_more` answers from. A caller scanning for
+/// nobody — the All synthesis looking for threads rooted before its stretch — passes an empty
+/// set and keeps the whole file's list.
 pub(crate) fn thread_list(
     connection: &Connection,
     chan: &ChanKey,
     limit: usize,
+    excluded: &Excluded,
+    blocked: &std::collections::HashSet<String>,
 ) -> rusqlite::Result<super::ThreadList> {
     let snapshot = connection.unchecked_transaction()?;
     let Some(chan_id) = chan_id(&snapshot, chan)? else {
@@ -1196,37 +1486,60 @@ pub(crate) fn thread_list(
     };
     let main_checked_ms =
         head_by_id(&snapshot, chan_id, &Scope::Main.key())?.map(|record| record.checked_ms);
-    let mut statement = snapshot.prepare(&format!(
-        "SELECT {MESSAGE_COLUMNS}, t.thread_id, t.reply_count, t.reply_count_exact,
-                t.last_activity_ms
-         FROM thread t JOIN message m ON m.chan = t.chan AND m.message_id = t.root_id
-         WHERE t.chan = ?1 AND m.is_root = 1 AND COALESCE(t.reply_count, 1) > 0
-         ORDER BY t.last_activity_ms DESC, t.thread_id DESC LIMIT ?2"
-    ))?;
-    let threads = statement
-        .query_map(
-            params![chan_id, i64::try_from(limit).unwrap_or(i64::MAX)],
-            |row| {
-                let root = cached(&chan.channel_id, row)?;
-                Ok((
-                    ThreadRecord {
-                        thread_id: row.get(10)?,
-                        root_id: Some(root.message.id.clone()),
-                        reply_count: row
-                            .get::<_, Option<i64>>(11)?
-                            .and_then(|n| u64::try_from(n).ok()),
-                        reply_count_exact: row.get(12)?,
-                        last_activity_ms: row.get(13)?,
-                    },
-                    root,
-                ))
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(statement);
+    let (threads, roots) = excluded_json(excluded);
+    let mut blocked: Vec<&String> = blocked.iter().collect();
+    blocked.sort();
+    let blocked = serde_json::to_string(&blocked).unwrap_or_else(|_| "[]".to_owned());
+    let read = |partial: i64, take: i64| -> rusqlite::Result<Vec<(ThreadRecord, CachedMessage)>> {
+        let mut statement = snapshot.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS}, t.thread_id, t.reply_count, t.reply_count_exact,
+                    t.last_activity_ms, t.held_name
+             FROM thread t JOIN message m ON m.chan = t.chan AND m.message_id = t.root_id
+             WHERE t.chan = ?1 AND {THREAD_KEPT}
+               AND t.thread_id NOT IN (SELECT value FROM json_each(?4))
+               AND m.is_root = 1 AND COALESCE(t.reply_count, 1) > 0
+               AND m.content_partial = ?5
+             ORDER BY t.last_activity_ms DESC, t.thread_id DESC LIMIT ?6"
+        ))?;
+        let rows = statement
+            .query_map(
+                params![chan_id, threads, roots, blocked, partial, take],
+                |row| {
+                    let root = cached(&chan.channel_id, row)?;
+                    Ok((
+                        ThreadRecord {
+                            thread_id: row.get(10)?,
+                            root_id: Some(root.message.id.clone()),
+                            reply_count: row
+                                .get::<_, Option<i64>>(11)?
+                                .and_then(|n| u64::try_from(n).ok()),
+                            reply_count_exact: row.get(12)?,
+                            last_activity_ms: row.get(13)?,
+                            held_name: row.get(14)?,
+                        },
+                        root,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    let mut listed = read(
+        0,
+        i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX),
+    )?;
+    let has_more = listed.len() > limit;
+    listed.truncate(limit);
+    listed.extend(read(1, i64::MAX)?);
+    listed.sort_by(|a, b| {
+        b.0.last_activity_ms
+            .cmp(&a.0.last_activity_ms)
+            .then_with(|| b.0.thread_id.cmp(&a.0.thread_id))
+    });
     snapshot.finish()?;
     Ok(super::ThreadList {
-        threads,
+        threads: listed,
+        has_more,
         main_checked_ms,
     })
 }
@@ -1236,7 +1549,10 @@ pub(crate) fn thread_list(
 /// binding scan: SQL prefilters to roots that can pin (`!@` first, top-level), Rust validates
 /// the agent name with the same rule the page derives a default pin by, and past
 /// [`super::MAX_PINNED_BANG_CANDIDATES`] examined roots the answer is marked incomplete.
-/// `excluded` is the view's own set (`#3453`), dropped before paging so `total` stays honest;
+/// `excluded` is the view's own set (`#3470`), dropped before paging so `total` stays honest —
+/// by thread id, and by the root a record names where the classification knows only that root,
+/// since an explicit pin for a threadless weekly root's thread shouldn't survive hiding on the
+/// strength of a thread id nobody classed;
 /// `no_bang` is the always-excluded one, because a shown system thread shouldn't acquire a
 /// bang default pin even though a pin the owner recorded for it still stands. Excluded
 /// candidates still consume the bang scan's cap, so `complete` stays conservative.
@@ -1397,7 +1713,7 @@ pub(crate) fn pinned_threads(
         let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         {
             let mut statement = snapshot.prepare(&format!(
-                "SELECT thread_id, root_id, reply_count, reply_count_exact, last_activity_ms
+                "SELECT thread_id, root_id, reply_count, reply_count_exact, last_activity_ms, held_name
                  FROM thread WHERE chan = ? AND thread_id IN ({marks})"
             ))?;
             let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
@@ -1415,6 +1731,7 @@ pub(crate) fn pinned_threads(
                         .and_then(|n| u64::try_from(n).ok()),
                     reply_count_exact: row.get(3)?,
                     last_activity_ms: row.get(4)?,
+                    held_name: row.get(5)?,
                 })
             })?;
             for row in rows {
@@ -1521,9 +1838,16 @@ pub(crate) fn pinned_threads(
     }
     let mut rows: Vec<super::PinnedThreadRow> = candidates
         .into_iter()
-        .map(|thread_id| {
+        .filter_map(|thread_id| {
             let pin = pin_ms.get(&thread_id).copied().unwrap_or(0);
             let record = records.remove(&thread_id);
+            if record
+                .as_ref()
+                .and_then(|record| record.root_id.as_ref())
+                .is_some_and(|root| excluded.contains_root(root.as_str()))
+            {
+                return None;
+            }
             let root = roots.remove(&thread_id).and_then(|root| {
                 if root.content_partial {
                     complete = false;
@@ -1541,13 +1865,13 @@ pub(crate) fn pinned_threads(
             .flatten()
             .max()
             .unwrap_or(pin);
-            super::PinnedThreadRow {
+            Some(super::PinnedThreadRow {
                 thread_id,
                 record,
                 root,
                 activity_ms: newest,
                 pin_ms: pin,
-            }
+            })
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -1578,8 +1902,8 @@ pub(crate) fn thread_totals(
     let (threads, roots) = excluded_json(excluded);
     connection.query_row(
         &format!(
-            "SELECT COUNT(*), MAX(last_activity_ms) FROM thread \
-             WHERE chan = ?1 AND {THREAD_KEPT}"
+            "SELECT COUNT(*), MAX(t.last_activity_ms) FROM thread t \
+             WHERE t.chan = ?1 AND {THREAD_KEPT}"
         ),
         params![chan_id, threads, roots],
         |row| {
