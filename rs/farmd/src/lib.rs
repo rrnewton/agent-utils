@@ -35,6 +35,8 @@ mod accounting;
 /// Cache custody acceptance: prove the slot and the destination.
 #[cfg(not(windows))]
 pub(crate) mod cache_custody;
+/// Three-tier locality-aware content-addressed artifact resolver.
+pub mod cas_resolver;
 /// Checkout-plus-target custody: one exclusive lease over the pair.
 #[cfg(not(windows))]
 pub mod checkout_target_lease;
