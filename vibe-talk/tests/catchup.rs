@@ -3161,3 +3161,286 @@ async fn a_discuss_read_of_only_system_traffic_says_so_without_a_model_call() {
         "the answer blames an empty cache: {text}"
     );
 }
+
+// --- `#3467` cold review: the gate stands before the walk's cap too ------
+//
+// The author's cap fixture fit in one walk page, which is exactly why it
+// couldn't see the walk spending the window on raw rows. These corpora
+// all pass `MAX_PAGE`, and each one pins a different way the first page
+// used to decide the answer: one weekly thread at the boundary, fifty
+// weekly roots crowding out a root whose reply is newest, placeholders
+// doing the same work without any classification at all, and a bound
+// that stops the walk with ordinary work still standing below it.
+
+#[tokio::test]
+async fn a_walk_steps_back_until_the_clean_window_reaches_its_limit() {
+    // 120 ordinary messages with the weekly thread newest, so Main's
+    // first page holds 98 of them and the root. A limit of 99 used to
+    // answer the same 98 as a limit of 98, and the period form dropped
+    // 22 messages the copy held while saying it wasn't truncated.
+    // Five placeholders stand oldest, which is what says how far each
+    // walk actually read: `noise_hidden` counts the whole walk, so a
+    // small read that walked everything would name them.
+    let placeholders: Vec<Message> = (0..5).map(|seq| message(seq, None, true)).collect();
+    let ordinary: Vec<Message> = (0..120)
+        .map(|i| said(10 + i, SYSTEM_ADA, &format!("ordinary {i}")))
+        .collect();
+    let weekly = weekly_thread(200, 201, 202);
+    let mut messages = placeholders.clone();
+    messages.extend(ordinary.clone());
+    messages.extend(weekly.clone());
+    let backend = backend_with(messages.clone());
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    fill_system(&state, &[WEEKLY]).await;
+    assert_held(&state, &messages).await;
+    assert_no_system_rows(&store).await;
+
+    let ids = |range: std::ops::Range<usize>| -> Vec<&str> {
+        ordinary[range]
+            .iter()
+            .map(|held| held.id.as_str())
+            .collect()
+    };
+    // Exactly what the first page cleans to, and no step back is owed.
+    let exact = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 98),
+    )
+    .await;
+    assert_eq!(fetched_ids(&exact), ids(22..120));
+    assert_eq!(exact.system_hidden, 3);
+    assert_eq!(
+        exact.noise_hidden, 0,
+        "a window its first page filled still walked to the oldest rows"
+    );
+    assert!(!exact.truncated(), "{:?}", exact.truncation);
+
+    for (view, hidden) in [(TimelineView::Flat, 3), (TimelineView::Main, 1)] {
+        let filled = system_fetch(
+            &state,
+            &backend,
+            CatchupWindowRequest::channel(WRITE_CHANNEL, view, 99),
+        )
+        .await;
+        assert_eq!(
+            fetched_ids(&filled),
+            ids(21..120),
+            "{view:?} stopped at its first page's raw rows"
+        );
+        assert_eq!(filled.system_hidden, hidden, "{view:?}");
+        assert_eq!(filled.noise_hidden, 5, "{view:?} didn't step back");
+        assert!(!filled.truncated(), "{view:?}: {:?}", filled.truncation);
+    }
+
+    // Daily's form. The limit really did stop short of the period's
+    // start now that the window filled, so the reason the period rule
+    // couldn't reach before stands.
+    let period = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 99).in_period(
+            CatchupPeriod {
+                from_ms: base_ms(),
+                until_ms: base_ms() + 300_000,
+            },
+        ),
+    )
+    .await;
+    assert_eq!(fetched_ids(&period), ids(21..120));
+    assert_eq!(
+        period.truncation.reasons(),
+        [CatchupTruncationReason::PeriodMessageLimit]
+    );
+
+    // A small read pays for one page. Walking 2,000 rows under it would
+    // be correct and far too dear, and the placeholders say it didn't.
+    let small = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 2),
+    )
+    .await;
+    assert_eq!(fetched_ids(&small), ids(118..120));
+    assert_eq!(small.noise_hidden, 0);
+    assert_eq!(small.system_hidden, 3);
+}
+
+#[tokio::test]
+async fn fifty_weekly_roots_cant_crowd_an_ordinary_root_or_its_newest_reply_out() {
+    // The crowding without leaning on the exact page size, plus Flat's
+    // second version of the loss. An ordinary root stands oldest and
+    // its reply newest; fifty weekly roots between them push that root
+    // out of Main's first page, so the old walk never opened its thread
+    // and limits of 50, 80 and 99 all answered the same 49 messages.
+    let root = said(0, SYSTEM_ADA, "ordinary root about the cache");
+    let root_id = root.id.clone();
+    let root = in_thread(root, ORDINARY_THREAD, true, &root_id);
+    let plain: Vec<Message> = (0..79)
+        .map(|i| said(1 + i, SYSTEM_ADA, &format!("ordinary {}", i + 1)))
+        .collect();
+    let mut messages = vec![root.clone()];
+    messages.extend(plain.clone());
+    for i in 0..50i64 {
+        let title = vibe_talk::system_threads::glossary_definition_title(&format!(
+            "2025-{:02}-{:02}",
+            1 + i / 28,
+            1 + i % 28
+        ));
+        let weekly = said(100 + i, SYSTEM_BOT, &title);
+        let weekly_id = weekly.id.clone();
+        messages.push(in_thread(weekly, &format!("weekly-{i}"), true, &weekly_id));
+    }
+    let reply = in_thread(
+        said(500, SYSTEM_AGENT, "ordinary reply, newest of everything"),
+        ORDINARY_THREAD,
+        false,
+        &root_id,
+    );
+    messages.push(reply.clone());
+    let backend = backend_with(messages.clone());
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    fill_system(&state, &[ORDINARY_THREAD]).await;
+    assert_held(&state, &messages).await;
+    assert_no_system_rows(&store).await;
+
+    let capped = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 50),
+    )
+    .await;
+    let mut want: Vec<&str> = plain[30..].iter().map(|held| held.id.as_str()).collect();
+    want.push(reply.id.as_str());
+    assert_eq!(
+        fetched_ids(&capped),
+        want,
+        "fifty weekly roots spent the window, or the reply never arrived"
+    );
+    assert_eq!(capped.system_hidden, 50);
+
+    let whole = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 99),
+    )
+    .await;
+    let mut want = vec![root.id.as_str()];
+    want.extend(plain.iter().map(|held| held.id.as_str()));
+    want.push(reply.id.as_str());
+    assert_eq!(fetched_ids(&whole), want, "the copy held 81 clean");
+    assert_eq!(whole.system_hidden, 50);
+
+    // Main has no reply to rescue, so this is the page arithmetic alone.
+    // At 99 the walk goes looking for clean work the copy doesn't hold,
+    // and the file can't prove what stands below its oldest row: an
+    // unproven walk, not a bound and not a whole window.
+    for (limit, count, reasons) in [
+        (50, 50, &[][..]),
+        (80, 80, &[][..]),
+        (99, 80, &[CatchupTruncationReason::CacheWalkUnproven][..]),
+    ] {
+        let main = system_fetch(
+            &state,
+            &backend,
+            CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Main, limit),
+        )
+        .await;
+        assert_eq!(main.messages.len(), count, "Main at {limit}");
+        assert_eq!(main.system_hidden, 50, "Main at {limit}");
+        assert_eq!(main.truncation.reasons(), reasons, "Main at {limit}");
+    }
+}
+
+#[tokio::test]
+async fn placeholders_spend_no_more_of_the_window_than_infrastructure_does() {
+    // The clean count has to know both kinds. No classification is in
+    // play here at all, so a walk that only discounted system traffic
+    // would stop at the first page's 89 ordinary messages and call a
+    // limit of 99 answered.
+    let ordinary: Vec<Message> = (0..120)
+        .map(|i| said(i, SYSTEM_ADA, &format!("ordinary {i}")))
+        .collect();
+    let mut messages = ordinary.clone();
+    messages.extend((200..210).map(|seq| message(seq, None, true)));
+    let backend = backend_with(messages.clone());
+    let (state, _store, _summarizer, _dir) =
+        cached_state(&testing::config_toml(), backend.clone()).await;
+    fill(&state, TimelineView::Main, None).await;
+    assert_held(&state, &messages).await;
+
+    let filled = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 99),
+    )
+    .await;
+    assert_eq!(
+        fetched_ids(&filled),
+        ordinary[21..]
+            .iter()
+            .map(|held| held.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(filled.noise_hidden, 10);
+    assert!(!filled.truncated(), "{:?}", filled.truncation);
+}
+
+#[tokio::test]
+async fn a_bound_that_stops_the_walk_says_so_instead_of_calling_the_window_whole() {
+    // Ordinary work stands below more placeholders than the walk may
+    // read. The bound is a real one and the walk keeps it, but the
+    // answer has to name it: the period rule only fires where the
+    // cleaned fetch filled its limit, and an empty period earns no
+    // reason there at all, so without its own reason this read as a
+    // quiet channel nobody had finished reading.
+    let ordinary: Vec<Message> = (0..10)
+        .map(|i| said(i, SYSTEM_ADA, &format!("ordinary {i}")))
+        .collect();
+    let mut messages = ordinary.clone();
+    messages.extend((20..2220).map(|seq| message(seq, None, true)));
+    let backend = backend_with(messages.clone());
+    let (state, _store, _summarizer, _dir) =
+        cached_state(&testing::config_toml(), backend.clone()).await;
+    fill(&state, TimelineView::Main, None).await;
+    assert_held(&state, &ordinary).await;
+
+    let fetched = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 10),
+    )
+    .await;
+    assert!(
+        fetched.messages.is_empty(),
+        "the bound didn't hold: {:?}",
+        fetched_ids(&fetched)
+    );
+    assert_eq!(
+        fetched.truncation.reasons(),
+        [CatchupTruncationReason::CacheWalkBound]
+    );
+    assert!(
+        (2_000..2_200).contains(&fetched.noise_hidden),
+        "the walk read {} placeholders",
+        fetched.noise_hidden
+    );
+
+    let period = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 10).in_period(
+            CatchupPeriod {
+                from_ms: base_ms(),
+                until_ms: base_ms() + 3_000_000,
+            },
+        ),
+    )
+    .await;
+    assert!(period.messages.is_empty());
+    assert_eq!(
+        period.truncation.reasons(),
+        [CatchupTruncationReason::CacheWalkBound],
+        "an empty period the bound emptied read as quiet"
+    );
+}

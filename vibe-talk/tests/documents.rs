@@ -416,7 +416,9 @@ async fn fetch_recent_and_freshness_and_since_sync() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["fetched"][0]["version"], "v2");
 
-    // since_revision sync: from 0 everything is a change; from current, nothing.
+    // since_revision sync: from 0 everything is a change, and from the
+    // cursor that answer carried — revision and classification digest
+    // together — nothing is.
     let (status, body) = call(
         &app,
         "GET",
@@ -427,8 +429,7 @@ async fn fetch_recent_and_freshness_and_since_sync() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["changed"].as_array().expect("changed").len(), 2);
-    let revision = body["revision"].as_u64().expect("revision");
-    let uri = format!("/api/v1/documents?since_revision={revision}");
+    let uri = sync_uri(&body);
     let (status, body) = call(&app, "GET", &uri, Some(READ_TOKEN), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["changed"].as_array().expect("changed").is_empty());
@@ -2826,6 +2827,16 @@ fn document_files(body: &Value, field: &str) -> Vec<String> {
         .collect()
 }
 
+/// The sync a client holding `body`'s cursor would ask for: its revision
+/// and the classification digest that answer carried beside it.
+fn sync_uri(body: &Value) -> String {
+    format!(
+        "/api/v1/documents?since_revision={}&classification_digest={}",
+        body["revision"].as_u64().expect("a revision"),
+        body["classification_digest"].as_str().expect("a digest")
+    )
+}
+
 async fn get_ok(app: &axum::Router, uri: &str) -> Value {
     let (status, body) = call(app, "GET", uri, Some(READ_TOKEN), None).await;
     assert_eq!(status, StatusCode::OK, "{uri}: {body}");
@@ -3133,11 +3144,12 @@ async fn a_definition_answers_sources_arent_documents_until_the_owner_joins() {
     assert_eq!(body["searched"], 1, "{body}");
     assert_eq!(document_files(&body, "hits"), ["ordinary.md"], "{body}");
 
-    // A sync from the current revision still reconciles the classed keys.
-    // Classification moves without the fold changing — this thread was
-    // classed from the copy, after the fold last moved — so a cursor
-    // that trusted fold revisions alone would keep a hidden document on
-    // the page for good, and keep the stripped row's old mentions beside it.
+    // A cursor carrying only a revision resyncs whole. Classification
+    // moves without the fold changing — this thread was classed from the
+    // copy, after the fold last moved — so the server can't know whether
+    // that client is keeping the hidden document, missing a surfaced
+    // one, or holding the stripped row's old mentions. The whole answer
+    // settles all three: everything visible, and the hidden key deleted.
     let revision = state.documents.index.revision();
     let body = get_ok(
         &app,
@@ -3152,11 +3164,22 @@ async fn a_definition_answers_sources_arent_documents_until_the_owner_joins() {
     );
     assert_eq!(
         document_files(&body, "changed"),
-        ["shared.md"],
+        ["shared.md", "ordinary.md"],
         "the sync left the stripped row as the page held it: {body}"
     );
     assert_eq!(body["changed"][0]["mention_count"], 1, "{body}");
     assert_eq!(body["changed"][0]["last_mentioned_ms"], SYSTEM_T0, "{body}");
+    assert_eq!(body["total"], 2, "{body}");
+    // The cursor that answer carried does describe this classification,
+    // so the next sync has nothing to say. Without that, every sync
+    // would be a whole resync wearing a cursor.
+    let hidden_cursor = sync_uri(&body);
+    let body = get_ok(&app, &hidden_cursor).await;
+    assert!(
+        document_files(&body, "changed").is_empty()
+            && body["deleted"].as_array().expect("deleted").is_empty(),
+        "a matching digest still resynced whole: {body}"
+    );
     assert_eq!(body["total"], 2, "{body}");
 
     // The owner joins the thread, and everything comes back. This stage
@@ -3188,19 +3211,16 @@ async fn a_definition_answers_sources_arent_documents_until_the_owner_joins() {
     );
     assert_eq!(body["documents"][1]["mention_count"], 1, "{body}");
     // The copy search couldn't see is ordinary evidence now, and a sync
-    // from the current revision carries both classed keys back as changes.
+    // from the cursor captured while the thread was hidden brings
+    // everything back. The fold never moved for the owner's reply, so
+    // the digest is the only part of that cursor that can know.
     let body = get_ok(&app, "/api/v1/documents/search?q=envelopeword").await;
     assert_eq!(body["searched"], 3, "{body}");
     assert_eq!(document_files(&body, "hits"), ["system.md"], "{body}");
-    let revision = state.documents.index.revision();
-    let body = get_ok(
-        &app,
-        &format!("/api/v1/documents?since_revision={revision}"),
-    )
-    .await;
+    let body = get_ok(&app, &hidden_cursor).await;
     let mut changed = document_files(&body, "changed");
     changed.sort();
-    assert_eq!(changed, ["shared.md", "system.md"], "{body}");
+    assert_eq!(changed, ["ordinary.md", "shared.md", "system.md"], "{body}");
     assert!(
         body["deleted"].as_array().expect("deleted").is_empty(),
         "{body}"
@@ -3495,8 +3515,9 @@ async fn a_cold_cache_answers_from_the_own_record_and_the_fold_alone() {
     );
     assert_eq!(body["total"], 2, "{body}");
     assert_eq!(body["documents"][0]["mention_count"], 0, "{body}");
-    // A sync from the current revision deletes both hidden keys, the
-    // root's included, where a fold-only cursor would leave them standing.
+    // A sync from a revision-only cursor deletes both hidden keys, the
+    // root's included, where trusting that revision would leave them
+    // standing on a client that had ever been sent them.
     let revision = state.documents.index.revision();
     let body = get_ok(
         &app,
@@ -3552,4 +3573,142 @@ async fn a_cold_cache_answers_from_the_own_record_and_the_fold_alone() {
         assert_eq!(body["searched"], 2, "{body}");
         assert!(document_files(&body, "hits").is_empty(), "{word}: {body}");
     }
+}
+
+#[tokio::test]
+async fn a_thread_renamed_away_from_the_weekly_title_syncs_its_document_back() {
+    // `#3467` cold review, the classification move no fixture made: out
+    // of the classed set altogether. Reconciling the keys classed now
+    // handles a title arriving and the owner joining, but a renamed
+    // forum thread leaves nothing classed to reconcile, so the list
+    // brought its document back while a sync from the hidden revision
+    // never mentioned it — one document locally against a stated total
+    // of two. The document is linked only by the root, whose own words
+    // class nothing, and only the Threads list is re-read after the
+    // rename, because that's where a forum name lives.
+    use vibe_talk::chat::ChatClient as _;
+    use vibe_talk::threads::TimelineView::{Main, Thread, Threads};
+    let write = testing::WRITE_CHANNEL;
+    let (mut state, fake, _store) = testing::state_with_store();
+    let github = Arc::new(FakeGithub::default());
+    documents_behind(&mut state, &github);
+    let channel = ChannelId(write.to_owned());
+    let dir = testing::TempDir::new("documents-forum-rename");
+    let clock = testing::ManualClock::at(SYSTEM_T0 + 60 * SYSTEM_MINUTE);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    fake.mark_thread_container(&channel);
+    fake.seed_thread_at(
+        &channel,
+        "Ada",
+        &format!("ordinary work {}", system_doc_url("ordinary")),
+        "9001",
+        true,
+        None,
+        Some(SYSTEM_T0),
+    );
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let rooted = fake
+        .open_thread(
+            &channel,
+            &title,
+            &format!("what does a widget mean? {}", system_doc_url("system")),
+            None,
+        )
+        .await
+        .expect("the forum opens it");
+    let weekly = rooted.id.0.clone();
+    fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "Definition answer: a gate is the validation run.",
+        &weekly,
+        false,
+        Some(&rooted.id),
+        None,
+    );
+    fill_document_views(
+        &state,
+        &clock,
+        &[
+            (write, Threads, None),
+            (write, Main, None),
+            (write, Thread, Some(&weekly)),
+            (write, Thread, Some("9001")),
+        ],
+    )
+    .await;
+    assert_no_system_rows(&state, &[write]).await;
+    assert_eq!(state.documents.index.len(), 2, "a fill lost a link");
+    let app = router(state.clone());
+
+    let hidden = get_ok(&app, "/api/v1/documents?limit=100").await;
+    assert_eq!(
+        document_files(&hidden, "documents"),
+        ["ordinary.md"],
+        "{hidden}"
+    );
+    assert_eq!(hidden["total"], 1, "{hidden}");
+    let hidden_cursor = sync_uri(&hidden);
+    let body = get_ok(&app, &hidden_cursor).await;
+    assert!(
+        document_files(&body, "changed").is_empty()
+            && body["deleted"].as_array().expect("deleted").is_empty(),
+        "a matching digest resynced whole: {body}"
+    );
+
+    fake.rename_thread(&weekly, "weekly notes, renamed");
+    fill_document_views(&state, &clock, &[(write, Threads, None)]).await;
+    assert_no_system_rows(&state, &[write]).await;
+    let body = get_ok(&app, "/api/v1/documents?limit=100").await;
+    assert_eq!(body["total"], 2, "the rename didn't bring it back: {body}");
+    assert_ne!(
+        body["classification_digest"], hidden["classification_digest"],
+        "the digest didn't move when the thread left the classed set: {body}"
+    );
+
+    // The sync the review drove: from the hidden cursor, with the fold
+    // itself unmoved by a rename.
+    let body = get_ok(&app, &hidden_cursor).await;
+    let mut changed = document_files(&body, "changed");
+    changed.sort();
+    assert_eq!(
+        changed,
+        ["ordinary.md", "system.md"],
+        "yesterday's classed key never came back: {body}"
+    );
+    assert!(
+        body["deleted"].as_array().expect("deleted").is_empty(),
+        "{body}"
+    );
+    assert_eq!(body["total"], 2, "{body}");
+    assert_eq!(body["truncated"], false, "{body}");
+
+    // Ordinary fold work after that still syncs as one changed key. A
+    // digest over every entry would move for a new ordinary document
+    // and make every sync a whole resync, which is the price this
+    // fixture exists to refuse.
+    let cursor = sync_uri(&body);
+    fake.seed_thread_at(
+        &channel,
+        "Ada",
+        &format!("later work {}", system_doc_url("later")),
+        "9002",
+        true,
+        None,
+        Some(SYSTEM_T0 + 90 * SYSTEM_MINUTE),
+    );
+    // Its thread alone, since re-reading Main re-folds every root in it
+    // and the log would rightly name them all.
+    fill_document_views(&state, &clock, &[(write, Thread, Some("9002"))]).await;
+    let body = get_ok(&app, &cursor).await;
+    assert_eq!(
+        document_files(&body, "changed"),
+        ["later.md"],
+        "an ordinary document resynced the whole copy: {body}"
+    );
+    assert!(
+        body["deleted"].as_array().expect("deleted").is_empty(),
+        "{body}"
+    );
+    assert_eq!(body["total"], 3, "{body}");
 }

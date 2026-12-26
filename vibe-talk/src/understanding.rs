@@ -73,11 +73,13 @@ pub const RECORD_VERSION: u32 = 3;
 ///   closes that.
 ///
 /// `v4` (`#3467`) measures a window infrastructure never entered. The
-/// catchup gate drops system traffic before its cap, so shown bodies,
-/// candidates and the period denominators all shrink by exactly what
-/// the app said to itself, and a rate pooled across that line would
-/// credit the summary with understanding its own envelopes. The record
-/// shape moved with it ([`RECORD_VERSION`] 3): denominators carry
+/// catchup gate drops system traffic before its cap and the walk keeps
+/// stepping back until the clean window fills, so shown bodies,
+/// candidates and the period denominators describe ordinary work alone
+/// — not the old denominators minus what the app said to itself, since
+/// a capped window admits older ordinary work in infrastructure's
+/// place. A rate pooled across that line would still credit the summary
+/// with understanding its own envelopes. The record shape moved with it ([`RECORD_VERSION`] 3): denominators carry
 /// `system_hidden`, absent as zero from a record an older server wrote,
 /// which is honest there because no older fetch excluded anything.
 pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v4";

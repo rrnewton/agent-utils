@@ -802,3 +802,76 @@ async fn an_own_record_alone_takes_a_renamed_threads_labels_out() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn the_test_credential_counts_a_surfaced_thread_and_notes_nothing() {
+    // `#3467` cold review. The tally resolved with `Writes::Memory` and
+    // its route discarded the scope, so the one caller whose reads must
+    // leave nothing behind could leave an in-process surfacing note.
+    // The owner has already joined here and nobody has read the channel
+    // since, which is the only shape where the tally itself derives the
+    // surfacing; an ordinary tally afterwards is the control that says
+    // the note really was absent rather than unobservable.
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let labels = system_labels("labels-test-credential", &title).await;
+    labels.menu_labels().await;
+    labels.fake.seed_thread_at(
+        &labels.channel(),
+        "Ada",
+        "Thanks, that definition works for me.",
+        WEEKLY,
+        false,
+        Some(&labels.root),
+        Some(SYSTEM_T0 + 50 * SYSTEM_MINUTE),
+    );
+    labels.fill().await;
+    assert!(
+        labels
+            .state
+            .live
+            .surfaced_in_process(&labels.channel())
+            .is_empty(),
+        "the fill noted the surfacing before the tally could"
+    );
+
+    let counted_labels = vibe_talk::ops::labels(&labels.state, vibe_talk::auth::Scope::TestRead)
+        .await
+        .expect("the test credential's tally");
+    let rows: Vec<(&str, usize)> = counted_labels
+        .labels
+        .iter()
+        .map(|row| (row.name.as_str(), row.count))
+        .collect();
+    assert_eq!(
+        rows,
+        [("envelope", 1), ("followup", 1), ("kvm", 2)],
+        "the test credential didn't get the answer an ordinary caller would"
+    );
+    assert!(
+        labels
+            .state
+            .live
+            .surfaced_in_process(&labels.channel())
+            .is_empty(),
+        "the test credential noted a surfacing"
+    );
+    labels.assert_no_system_rows().await;
+
+    let body = labels.browse().await;
+    assert_eq!(
+        counted(&body, "labels"),
+        pairs(&[("envelope", 1), ("followup", 1), ("kvm", 2)]),
+        "{body}"
+    );
+    assert_eq!(
+        labels
+            .state
+            .live
+            .surfaced_in_process(&labels.channel())
+            .iter()
+            .map(|(thread, _)| thread.clone())
+            .collect::<Vec<_>>(),
+        [WEEKLY],
+        "an ordinary tally derived the surfacing and noted it nowhere"
+    );
+}
