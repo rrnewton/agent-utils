@@ -185,6 +185,8 @@ pub(crate) struct WorkerItem {
     pub(crate) budget_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode_offer: Option<crate::ModeOffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cuda_probe_status: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -555,6 +557,7 @@ pub(crate) fn workers_rollup(
             budget_percent: r.ad.budget_percent,
             budget_reason: r.ad.budget_reason.clone(),
             mode_offer: r.ad.mode_offer.clone(),
+            cuda_probe_status: r.ad.cuda_probe_status.clone(),
         })
         .collect();
     w
@@ -934,6 +937,13 @@ pub(crate) fn snapshot(
                 if item.budget_percent.is_some_and(|p| p > 100) {
                     item.budget_percent = None;
                 }
+                if item
+                    .cuda_probe_status
+                    .as_deref()
+                    .is_some_and(|s| !crate::shared::valid_cuda_probe_status(s))
+                {
+                    item.cuda_probe_status = None;
+                }
             }
             (
                 s.backend,
@@ -1205,6 +1215,8 @@ mod tests {
                 gpu_tflops: None,
                 net_zone: None,
                 cas_peer_url: None,
+                cuda_probe_status: None,
+                oci_runner: None,
             },
         }
     }
@@ -1431,6 +1443,7 @@ mod tests {
                     budget_percent: None,
                     budget_reason: None,
                     mode_offer: None,
+                    cuda_probe_status: None,
                 }],
                 items_omitted: 0,
             },

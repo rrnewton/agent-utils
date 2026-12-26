@@ -696,6 +696,7 @@ mod tests {
             outputs: outputs.iter().map(|s| s.to_string()).collect(),
             validate: None,
             category: None,
+            oci_image: None,
         }
     }
 

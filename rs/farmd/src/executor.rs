@@ -3581,12 +3581,22 @@ pub(crate) fn plan_with(preflighted: PreflightedPlan<'_>) -> Result<Plan, String
         // Capabilities are all dropped and privileges cannot be gained.
         args.push("--user=0:0".into());
     }
-    args.extend([
-        "--entrypoint".into(),
-        argv[0].clone(),
-        ex.image.clone().unwrap_or_default(),
-    ]);
-    args.extend(argv[1..].iter().cloned());
+    if argv.is_empty() {
+        // Generic signed-OCI runner (`podman-oci`): execute the digest-pinned
+        // image's baked ENTRYPOINT/CMD with an opaque job-id env var only.
+        args.extend([
+            "--env".into(),
+            format!("FARMD_JOB_ID={}", job.id),
+            ex.image.clone().unwrap_or_default(),
+        ]);
+    } else {
+        args.extend([
+            "--entrypoint".into(),
+            argv[0].clone(),
+            ex.image.clone().unwrap_or_default(),
+        ]);
+        args.extend(argv[1..].iter().cloned());
+    }
     let program = match governed {
         // The CLI itself trampolines into the leaf, endpoint pin
         // and all: split only governs what the CLI's own cgroup

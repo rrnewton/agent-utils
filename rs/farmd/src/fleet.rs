@@ -80,6 +80,10 @@ struct WorkerRow {
     net_zone: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     budget_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cuda_probe_status: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    oci_runner: bool,
     profiles: Vec<String>,
     labels: Vec<String>,
 }
@@ -167,6 +171,8 @@ fn survey(
             gpu_tflops: w.ad.gpu_tflops,
             net_zone: w.ad.net_zone.clone(),
             budget_reason: w.ad.budget_reason.clone(),
+            cuda_probe_status: w.ad.cuda_probe_status.clone(),
+            oci_runner: w.ad.oci_runner.is_some(),
             profiles,
             labels: w.ad.labels.clone(),
         };
@@ -178,8 +184,10 @@ fn survey(
             load.cpu_allocated_millicores = load.cpu_allocated_millicores.saturating_add(h.cpu);
             load.memory_bytes = load.memory_bytes.saturating_add(row.memory_bytes);
             load.memory_allocated_bytes = load.memory_allocated_bytes.saturating_add(h.memory);
-            load.gpu_workers +=
-                u64::from(row.gpu_memory_bytes.is_some() || row.gpu_tflops.is_some());
+            let gpu_healthy = row.cuda_probe_status.as_deref() != Some("failed");
+            load.gpu_workers += u64::from(
+                gpu_healthy && (row.gpu_memory_bytes.is_some() || row.gpu_tflops.is_some()),
+            );
             if let Some(tflops) = row.gpu_tflops {
                 load.gpu_workers_with_tflops += 1;
                 load.gpu_tflops += u64::from(tflops);
@@ -821,6 +829,15 @@ mod tests {
             effective_category(Some("custom"), "selfplay-podman-v1", "backfill"),
             "custom"
         );
+        // Legacy "selfplay" category collapses into canonical "self-play".
+        assert_eq!(
+            effective_category(Some("selfplay"), "probe", "backfill"),
+            "self-play"
+        );
+        assert_eq!(
+            effective_category(Some("SelfPlay"), "probe", "backfill"),
+            "self-play"
+        );
 
         assert_eq!(
             priority_bucket("backfill", "selfplay-podman-v1"),
@@ -865,6 +882,14 @@ mod tests {
             .map(|c| c["priority_class"].as_str().unwrap())
             .collect();
         assert_eq!(pcs, ["foreground-normal", "low-priority-background"]);
+
+        // Failed CUDA probe excludes worker from healthy gpu_workers while exposing cuda_probe_status.
+        let mut gpu_bad = worker("gpu-box", Some(40), NOW);
+        gpu_bad.ad.gpu_memory_bytes = Some(16u64 << 30);
+        gpu_bad.ad.cuda_probe_status = Some("failed".into());
+        let now_bad = now_view(&[], &[gpu_bad], NOW, |_| true);
+        assert_eq!(now_bad["load"]["gpu_workers"], 0);
+        assert_eq!(now_bad["workers"][0]["cuda_probe_status"], "failed");
         std::fs::remove_dir_all(state).unwrap();
     }
 }

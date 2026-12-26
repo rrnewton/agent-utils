@@ -112,7 +112,8 @@ pub struct WorkerConfig {
     /// `state_dir/bundles/` until evicted or purged; see the guide.
     #[serde(default)]
     pub bundle_cache_bytes: u64,
-    /// Profiles by name.
+    /// Profiles by name (may be empty when `oci_runner` is configured).
+    #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
     /// Foreground governor; absence preserves ungoverned behaviour.
     /// Absent as a field on Windows for the executor's reason: the
@@ -172,6 +173,126 @@ pub struct WorkerConfig {
     /// socket's `http://<local_addr>` when omitted.
     #[serde(default)]
     pub cas_peer_url: Option<String>,
+    /// Optional bounded, non-disruptive CUDA smoke-test capability probe.
+    /// When configured and enabled, this worker only advertises free GPU/CUDA
+    /// eligibility when the probe passes, and periodic re-probes never run
+    /// while a GPU job is active.
+    #[serde(default)]
+    pub cuda_probe: Option<CudaProbeConfig>,
+    /// Optional single generic signed-OCI rootless-Podman runner capability
+    /// (`podman-oci`). Eliminates per-workload profile proliferation while
+    /// keeping digest-pinned image allowlisting and `--network none --read-only`
+    /// volunteer container isolation.
+    #[serde(default)]
+    pub oci_runner: Option<OciRunnerConfig>,
+}
+
+/// Canonical profile name for jobs routed to the generic signed-OCI runner.
+pub const GENERIC_OCI_PROFILE: &str = "podman-oci";
+
+fn cuda_probe_enabled_default() -> bool {
+    true
+}
+fn cuda_probe_timeout_default() -> u64 {
+    15
+}
+fn cuda_probe_interval_default() -> u64 {
+    300
+}
+
+/// Bounded worker CUDA smoke-test probe configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CudaProbeConfig {
+    /// Gate GPU/CUDA eligibility on this probe (default true when block is set).
+    #[serde(default = "cuda_probe_enabled_default")]
+    pub enabled: bool,
+    /// Optional custom smoke-test argv; when empty, uses built-in bounded
+    /// `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader`.
+    #[serde(default)]
+    pub argv: Vec<String>,
+    /// Maximum wall seconds for one probe invocation (default 15, range 1..=120).
+    #[serde(default = "cuda_probe_timeout_default")]
+    pub timeout_secs: u64,
+    /// Seconds between idle periodic re-probes (default 300, range 10..=86400).
+    #[serde(default = "cuda_probe_interval_default")]
+    pub interval_secs: u64,
+}
+
+fn oci_networks_default() -> Vec<String> {
+    vec!["none".into()]
+}
+fn oci_pids_default() -> u64 {
+    256
+}
+fn oci_limits_default() -> String {
+    LIMITS_CGROUP.into()
+}
+
+/// Single generic rootless-Podman signed-OCI runner capability (`podman-oci`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OciRunnerConfig {
+    /// Allowed job classes (e.g. `["ci", "batch", "backfill"]`).
+    pub classes: Vec<String>,
+    /// Allowed placements (default `["foreground"]`).
+    #[serde(default = "fg")]
+    pub placements: Vec<String>,
+    /// Allowed network modes (default `["none"]`; `"egress"` optional).
+    #[serde(default = "oci_networks_default")]
+    pub networks: Vec<String>,
+    /// Allowed digest-pinned image prefixes (e.g. `["localhost/deepscry-", "ghcr.io/deepscryai/"]`).
+    #[serde(default)]
+    pub allowed_image_prefixes: Vec<String>,
+    /// Allowed exact 64-hex SHA-256 image digests (e.g. signed OCI manifest digests).
+    #[serde(default)]
+    pub allowed_digests: Vec<String>,
+    /// Optional explicit Podman binary path (default `"podman"`).
+    #[serde(default)]
+    pub binary: Option<String>,
+    /// Podman `--pids-limit` (default 256, range 16..=65536).
+    #[serde(default = "oci_pids_default")]
+    pub pids: u64,
+    /// Optional isolated Podman storage directory.
+    #[serde(default)]
+    pub storage_root: Option<PathBuf>,
+    /// Limits policy: `cgroup` (default) or `wall-timeout-only`.
+    #[serde(default = "oci_limits_default")]
+    pub limits: String,
+    /// Permit GPU/CUDA OCI jobs when GPU memory is configured and CUDA probe passes.
+    #[serde(default)]
+    pub allow_gpu: bool,
+    /// Optional allowlisted GPU device grants attached only to GPU-requesting OCI jobs.
+    #[cfg(not(windows))]
+    #[serde(default)]
+    pub gpu_devices: Vec<executor::DeviceGrant>,
+}
+
+/// Cross-platform check that `image` is strictly `name@sha256:<64 lowercase hex>`
+/// with no mutable tag on the last component (a registry port is allowed).
+pub fn digest_pinned_image(image: &str) -> bool {
+    let Some((name, digest)) = image.split_once('@') else {
+        return false;
+    };
+    let last = name.rsplit('/').next().unwrap_or("");
+    !name.is_empty()
+        && image.len() <= 512
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c))
+        && !name.starts_with('-')
+        && !last.is_empty()
+        && !last.contains(':')
+        && digest.len() == 71
+        && digest.starts_with("sha256:")
+        && digest[7..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// Closed set of CUDA smoke-test probe status codes carried on the wire.
+pub(crate) fn valid_cuda_probe_status(status: &str) -> bool {
+    matches!(status, "passed" | "failed" | "pending")
 }
 
 fn auto_update_default() -> bool {
@@ -205,6 +326,9 @@ pub(crate) fn effective_category<'a>(
     _class: &str,
 ) -> &'a str {
     if let Some(c) = category.map(str::trim).filter(|c| !c.is_empty()) {
+        if c.eq_ignore_ascii_case("selfplay") || c.eq_ignore_ascii_case("self-play") {
+            return "self-play";
+        }
         return c;
     }
     let p = profile.to_ascii_lowercase();

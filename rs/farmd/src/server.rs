@@ -1406,12 +1406,37 @@ fn quota(
 
 pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str) -> bool {
     let r = &spec.resources;
+    let placement = if spec.background() {
+        "background"
+    } else {
+        "foreground"
+    };
+    let wants_gpu = is_gpu_spec(&spec.profile, &spec.requirements);
+    let runner_matches = if spec.profile == shared::GENERIC_OCI_PROFILE {
+        ad.oci_runner.as_ref().is_some_and(|oci| {
+            oci.classes.contains(&spec.class)
+                && oci.placements.iter().any(|x| x == placement)
+                && oci.networks.iter().any(|n| n == &spec.network)
+                && spec
+                    .oci_image
+                    .as_deref()
+                    .is_some_and(|img| oci.admits_image(img))
+                && (!wants_gpu || (oci.allow_gpu && ad.gpu_memory_bytes.is_some_and(|g| g > 0)))
+        })
+    } else {
+        ad.profiles.iter().any(|p| {
+            p.name == spec.profile
+                && p.classes.contains(&spec.class)
+                && p.placements.iter().any(|x| x == placement)
+                && p.network == spec.network
+                && (p.tokens.is_empty()
+                    || p.tokens.contains(&format!("{}:{placement}", spec.class)))
+        })
+    };
     tier_admits(&spec.classification, ad.data_tier.as_deref())
         && (ad.allowed_submitters.is_empty()
             || ad.allowed_submitters.iter().any(|s| s == submitter))
-        && ad.profiles.iter().any(|p| {
-            p.name == spec.profile && p.classes.contains(&spec.class) && p.placements.iter().any(|x| x==if spec.background(){"background"}else{"foreground"}) && p.network == spec.network && (p.tokens.is_empty() || p.tokens.contains(&format!("{}:{}",spec.class,if spec.background(){"background"}else{"foreground"})))
-        })
+        && runner_matches
         && spec.requirements.iter().all(|l| ad.labels.contains(l))
         && if spec.background() {
             !r.exclusive && ad.soak.as_ref().is_some_and(|s|
@@ -1446,6 +1471,9 @@ pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str)
 /// grant, reserve, or drain for a job asks here. Old records and
 /// host profiles are ready.
 fn profile_image_ready(ad: &Advertisement, profile: &str) -> bool {
+    if profile == shared::GENERIC_OCI_PROFILE {
+        return ad.oci_runner.is_some();
+    }
     ad.profiles
         .iter()
         .find(|p| p.name == profile)
@@ -1474,6 +1502,18 @@ fn current_fit(ad: &Advertisement, j: &Job) -> bool {
         || r.disk_bytes > ad.free_disk_bytes
     {
         return false;
+    }
+    if is_gpu_spec(&j.spec.profile, &j.spec.requirements) {
+        if ad
+            .cuda_probe_status
+            .as_deref()
+            .is_some_and(|s| s != "passed")
+        {
+            return false;
+        }
+        if ad.free_gpu_memory_bytes == Some(0) {
+            return false;
+        }
     }
     if j.spec.background() {
         return ad.soak.as_ref().is_some_and(|s| {
@@ -5383,6 +5423,7 @@ mod tests {
             validate: None,
             placement: "foreground".into(),
             category: None,
+            oci_image: None,
         };
 
         let manifest = GraphManifest {
@@ -5633,6 +5674,7 @@ mod tests {
             validate: None,
             placement: "foreground".into(),
             category: None,
+            oci_image: None,
         };
         let ad = json!({
             "labels": [],
@@ -5863,6 +5905,7 @@ mod tests {
             validate: None,
             placement: "foreground".into(),
             category: None,
+            oci_image: None,
         };
         let mk_ad = |zone: &str| {
             json!({
