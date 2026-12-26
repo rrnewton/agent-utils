@@ -962,7 +962,39 @@ pub struct Artifact {
     /// Content SHA-256.
     pub sha256: String,
     /// Size, bytes.
+    /// Exact size in bytes.
     pub bytes: u64,
+}
+
+/// Content-addressed artifact handle resolved from an upstream DAG parent and
+/// attached to a downstream child job when its dependencies succeed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedArtifactInput {
+    /// Upstream producer node name in the graph (`None` for pre-pinned blobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_node: Option<String>,
+    /// Upstream producer `farmd` job ID (`None` for pre-pinned blobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_job_id: Option<String>,
+    /// Declared output name on the producer node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Read-only mount path visible to the consumer job (e.g. `/inputs/bins-web.tar.zst`).
+    pub mount_as: String,
+    /// Verified 64-lowercase-hex SHA-256 content digest.
+    pub sha256: String,
+    /// Zero-leak opaque CAS blob key (`blobs/sha256/<ab>/<64hex>`).
+    pub blob_key: String,
+    /// Exact artifact byte length when known from producer upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Worker identity that executed the producer node (for Tier 1 peer lookup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_worker_id: Option<String>,
+    /// Network locality zone advertised by the producer worker (e.g. `eu-hel1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_net_zone: Option<String>,
 }
 
 /// The durable job record (`farmd/job/v1`), one file per job.
@@ -1016,6 +1048,18 @@ pub struct Job {
     /// and the ceiling that ends a livelock needs the whole number.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub givebacks: u64,
+    /// Parent dependency-graph identifier when this job belongs to a `farmd/graph/v1` DAG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_id: Option<String>,
+    /// Node name within `graph_id` when this job belongs to a `farmd/graph/v1` DAG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_node: Option<String>,
+    /// Upstream parent job IDs that must reach `succeeded` before this job becomes `queued`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// Content-addressed artifact handles handed off from completed upstream DAG parents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_artifact_inputs: Vec<ResolvedArtifactInput>,
 }
 
 impl Job {
@@ -1736,6 +1780,18 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
                 .map(|a| a.path.clone())
                 .collect::<Vec<_>>(),
         )
+        || j.graph_id.as_deref().is_some_and(|g| !safe_id(g))
+        || j.graph_node.as_deref().is_some_and(|n| !safe_id(n))
+        || j.depends_on.iter().any(|p| !safe_id(p))
+        || j.resolved_artifact_inputs.iter().any(|a| {
+            !sha256_id(&a.sha256)
+                || crate::dag::opaque_blob_key(&a.sha256).ok().as_deref()
+                    != Some(a.blob_key.as_str())
+                || a.mount_as.is_empty()
+                || a.mount_as.len() > 256
+                || a.peer_worker_id.as_deref().is_some_and(|w| !safe_id(w))
+                || a.peer_net_zone.as_deref().is_some_and(|z| !safe_id(z))
+        })
     {
         return Err(bad(&format!("job {:?} schema/id/state/fields", j.id)));
     }

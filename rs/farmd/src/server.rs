@@ -513,6 +513,222 @@ fn save_job(state: &Path, j: &Job) -> Result<(), String> {
     write_job(state, j)
 }
 
+/// Durable reference-server dependency graph record (`<state>/graphs/<id>.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceGraphRecord {
+    schema: String,
+    id: String,
+    sequence: u64,
+    submitter: String,
+    idempotency_key: String,
+    body_sha256: String,
+    submitted_ms: u64,
+    nodes: Vec<crate::dag::GraphNodeLink>,
+}
+
+fn load_reference_graphs(state: &Path) -> Result<Vec<ReferenceGraphRecord>, String> {
+    let dir = state.join("graphs");
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let entries = std::fs::read_dir(&dir).map_err(|e| format!("read graphs dir: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("graphs dir entry: {e}"))?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("read graph {}: {e}", path.display()))?;
+        let rec: ReferenceGraphRecord = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("corrupt-graph {}: {e}", path.display()))?;
+        out.push(rec);
+    }
+    out.sort_by_key(|g| g.sequence);
+    Ok(out)
+}
+
+fn save_reference_graph(state: &Path, g: &ReferenceGraphRecord) -> Result<(), String> {
+    atomic_write(
+        &state.join("graphs").join(format!("{}.json", g.id)),
+        serde_json::to_string_pretty(g).unwrap().as_bytes(),
+    )
+}
+
+/// Reconcile all reference-server DAGs against current job states:
+/// - When every parent of a `waiting` child has reached `succeeded`, resolve its
+///   `artifact_inputs` from parents' uploaded artifacts (attaching `sha256`,
+///   zero-leak `blob_key`, `bytes`, `peer_worker_id`, and `peer_net_zone`) and
+///   unblock it to `queued` (or fail-closed to `blocked` if a required parent
+///   artifact is missing or disagrees with a pinned digest).
+/// - When any parent reaches a failed/cancelled/aborted/blocked terminal state,
+///   fail-fast transition all downstream `waiting` nodes to `blocked`.
+fn reconcile_reference_graphs(
+    state: &Path,
+    all: &mut [Job],
+    workers: &[WorkerRecord],
+    now: u64,
+) -> Result<(), String> {
+    let graphs = load_reference_graphs(state)?;
+    if graphs.is_empty() {
+        return Ok(());
+    }
+    let job_states: BTreeMap<String, String> = all
+        .iter()
+        .map(|j| (j.id.clone(), j.state.clone()))
+        .collect();
+    let job_idx: BTreeMap<String, usize> = all
+        .iter()
+        .enumerate()
+        .map(|(i, j)| (j.id.clone(), i))
+        .collect();
+    let worker_zones: BTreeMap<&str, &str> = workers
+        .iter()
+        .filter_map(|w| Some((w.id.as_str(), w.ad.net_zone.as_deref()?)))
+        .collect();
+
+    for g in &graphs {
+        let resolved = crate::dag::resolve_dag_node_states(&g.nodes, &job_states);
+        let node_to_job_id: BTreeMap<&str, &str> = g
+            .nodes
+            .iter()
+            .map(|n| (n.node.as_str(), n.job_id.as_str()))
+            .collect();
+
+        for link in &g.nodes {
+            let Some(&idx) = job_idx.get(&link.job_id) else {
+                continue;
+            };
+            if all[idx].state != "waiting" {
+                continue;
+            }
+            let Some(next) = resolved.get(&link.node) else {
+                continue;
+            };
+            if next.state == "blocked" {
+                let j = &mut all[idx];
+                j.state = "blocked".into();
+                j.result_reason = Some(next.reason.clone());
+                j.updated_ms = now;
+                save_job(state, j)?;
+                continue;
+            }
+            if next.state != "queued" {
+                continue;
+            }
+
+            // All parents reached `succeeded`: resolve parent CAS artifact handles before unblocking.
+            let mut handed_off: Vec<ResolvedArtifactInput> = Vec::new();
+            let mut block_reason: Option<String> = None;
+            for art in &link.artifact_inputs {
+                match (&art.from_node, &art.output) {
+                    (Some(from_node), Some(output)) => {
+                        let parent_job = node_to_job_id
+                            .get(from_node.as_str())
+                            .and_then(|jid| job_idx.get(*jid))
+                            .map(|&pi| &all[pi]);
+                        let Some(pj) = parent_job else {
+                            if art.required {
+                                block_reason = Some(format!(
+                                    "missing-parent-job: node {:?} parent {:?} missing",
+                                    link.node, from_node
+                                ));
+                                break;
+                            }
+                            continue;
+                        };
+                        let uploaded = pj.artifacts.iter().find(|a| a.path == *output);
+                        let (sha256, bytes) = match (uploaded, &art.sha256) {
+                            (Some(u), Some(pinned)) => {
+                                if u.sha256 != *pinned {
+                                    block_reason = Some(format!(
+                                        "artifact-digest-mismatch: parent {:?} output {:?} sha256 {} != pinned {}",
+                                        from_node, output, u.sha256, pinned
+                                    ));
+                                    break;
+                                }
+                                (u.sha256.clone(), Some(u.bytes))
+                            }
+                            (Some(u), None) => (u.sha256.clone(), Some(u.bytes)),
+                            (None, Some(pinned)) => (pinned.clone(), None),
+                            (None, None) => {
+                                if art.required {
+                                    block_reason = Some(format!(
+                                        "missing-parent-artifact: parent {:?} ({}) did not publish required output {:?}",
+                                        from_node, pj.id, output
+                                    ));
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let blob_key = match crate::dag::opaque_blob_key(&sha256) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                block_reason = Some(e);
+                                break;
+                            }
+                        };
+                        let peer_worker_id = pj.attempts.last().map(|a| a.worker.clone());
+                        let peer_net_zone = peer_worker_id
+                            .as_deref()
+                            .and_then(|wid| worker_zones.get(wid).copied())
+                            .map(String::from);
+                        handed_off.push(ResolvedArtifactInput {
+                            from_node: Some(from_node.clone()),
+                            from_job_id: Some(pj.id.clone()),
+                            output: Some(output.clone()),
+                            mount_as: art.mount_as.clone(),
+                            sha256,
+                            blob_key,
+                            bytes,
+                            peer_worker_id,
+                            peer_net_zone,
+                        });
+                    }
+                    (None, None) => {
+                        if let Some(pinned) = &art.sha256 {
+                            let blob_key = match crate::dag::opaque_blob_key(pinned) {
+                                Ok(k) => k,
+                                Err(e) => {
+                                    block_reason = Some(e);
+                                    break;
+                                }
+                            };
+                            handed_off.push(ResolvedArtifactInput {
+                                from_node: None,
+                                from_job_id: None,
+                                output: None,
+                                mount_as: art.mount_as.clone(),
+                                sha256: pinned.clone(),
+                                blob_key,
+                                bytes: None,
+                                peer_worker_id: None,
+                                peer_net_zone: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let j = &mut all[idx];
+            if let Some(reason) = block_reason {
+                j.state = "blocked".into();
+                j.result_reason = Some(reason);
+            } else {
+                j.state = "queued".into();
+                j.resolved_artifact_inputs = handed_off;
+            }
+            j.updated_ms = now;
+            save_job(state, j)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_job(state: &Path, j: &Job) -> Result<(), String> {
     atomic_write(
         &state.join("jobs").join(format!("{}.json", j.id)),
@@ -1306,6 +1522,9 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
         return format!("{}: {}", j.state, j.result_reason.as_deref().unwrap_or(""));
     }
     if j.state == "waiting" {
+        if !j.depends_on.is_empty() {
+            return format!("waiting on parent job(s): {}", j.depends_on.join(", "));
+        }
         return "held by request; release to resume scheduling".into();
     }
     let workers: Vec<&WorkerRecord> = workers.iter().filter(|w| fresh(cfg, w, now)).collect();
@@ -2113,6 +2332,9 @@ fn handle(
     }
     let workers = worker_records(&cfg.state)?;
     let state = &cfg.state;
+    if !matches!(req.verb.as_str(), "health" | "worker-jobs") && !scoped_queue {
+        reconcile_reference_graphs(state, &mut all, &workers, now)?;
+    }
     match req.verb.as_str() {
         // Any role: a worker token can prove connectivity without
         // claiming work or reading the queue.
@@ -2310,10 +2532,229 @@ fn handle(
                 progress: None,
                 evictions: 0,
                 givebacks: 0,
+                graph_id: None,
+                graph_node: None,
+                depends_on: vec![],
+                resolved_artifact_inputs: vec![],
             };
             save_job(state, &job)?;
             Ok((
                 json!({"job": job, "duplicate": false, "workers_registered": workers.len()}),
+                no_blob(),
+            ))
+        }
+        "submit-graph" => {
+            role(&who, "submit-graph", &["submitter", "admin"])?;
+            let manifest: crate::dag::GraphManifest =
+                serde_json::from_value(req.body).map_err(|e| format!("bad-graph-manifest: {e}"))?;
+            let topo = crate::dag::validate_graph(&manifest)?;
+            let graph_body_sha = sha256_hex(serde_json::to_string(&manifest).unwrap().as_bytes());
+
+            let existing_graphs = load_reference_graphs(state)?;
+            if let Some(prev) = existing_graphs
+                .iter()
+                .find(|g| g.submitter == who.id && g.idempotency_key == manifest.idempotency_key)
+            {
+                if prev.body_sha256 == graph_body_sha {
+                    return Ok((
+                        json!({"schema": "farmd/graph-submit/v1", "graph": prev, "duplicate": true}),
+                        no_blob(),
+                    ));
+                }
+                return Err(format!(
+                    "idempotency-conflict: graph key {} already names {} with a different body",
+                    manifest.idempotency_key, prev.id
+                ));
+            }
+
+            let queued_now = all
+                .iter()
+                .filter(|j| matches!(j.state.as_str(), "queued" | "waiting"))
+                .count() as u64;
+            let active_now = all
+                .iter()
+                .filter(|j| j.submitter == who.id && !j.terminal())
+                .count() as u64;
+            let n_nodes = manifest.nodes.len() as u64;
+            if queued_now.saturating_add(n_nodes) > cfg.max_queued_jobs
+                || active_now.saturating_add(n_nodes) > cfg.max_active_per_submitter
+            {
+                return Err(format!(
+                    "quota: {}+{} queued (max {}), {}+{} active (max {}) for {}",
+                    queued_now,
+                    n_nodes,
+                    cfg.max_queued_jobs,
+                    active_now,
+                    n_nodes,
+                    cfg.max_active_per_submitter,
+                    who.id
+                ));
+            }
+
+            let fresh_workers: Vec<&WorkerRecord> =
+                workers.iter().filter(|w| fresh(cfg, w, now)).collect();
+            let by_name: BTreeMap<&str, &crate::dag::GraphNode> = manifest
+                .nodes
+                .iter()
+                .map(|n| (n.node.as_str(), n))
+                .collect();
+
+            // Atomic upfront validation of EVERY node before mutating disk state.
+            let mut seen_keys = std::collections::BTreeSet::new();
+            let mut validated_specs: BTreeMap<String, (SubmitBody, String)> = BTreeMap::new();
+            for name in &topo {
+                let node = by_name[name.as_str()];
+                let mut spec = node.spec.clone();
+                // Ensure CAS-published outputs are also present in spec.outputs so workers can upload them.
+                for ao in &node.artifact_outputs {
+                    if !spec.outputs.contains(&ao.name) {
+                        spec.outputs.push(ao.name.clone());
+                    }
+                }
+                validate_submit(state, &all, &who, &mut spec, &blob)?;
+                if !seen_keys.insert(spec.idempotency_key.clone()) {
+                    return Err(format!(
+                        "duplicate-node-idempotency-key: {:?} repeated in graph",
+                        spec.idempotency_key
+                    ));
+                }
+                if let Some(j) = all.iter().find(|j| {
+                    j.submitter == who.id && j.spec.idempotency_key == spec.idempotency_key
+                }) {
+                    return Err(format!(
+                        "idempotency-conflict: node {:?} key {} already names {}",
+                        name, spec.idempotency_key, j.id
+                    ));
+                }
+                if !fresh_workers.is_empty()
+                    && !fresh_workers
+                        .iter()
+                        .any(|w| static_fit(&w.ad, &spec, &who.id))
+                {
+                    return Err(format!(
+                        "no-worker-can-fit: graph node {:?} profile {} class {} labels {:?}",
+                        name, spec.profile, spec.class, spec.requirements
+                    ));
+                }
+                let body_sha = sha256_hex(serde_json::to_string(&spec).unwrap().as_bytes());
+                validated_specs.insert(name.clone(), (spec, body_sha));
+            }
+
+            let graph_seq = existing_graphs
+                .iter()
+                .map(|g| g.sequence)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or("corrupt-record: graph sequence overflow")?;
+            let graph_id = format!("graph-{graph_seq:06}");
+
+            let start_job_seq = all
+                .iter()
+                .map(|j| j.sequence)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or("corrupt-record: sequence overflow")?;
+            let mut node_to_job_id: BTreeMap<String, String> = BTreeMap::new();
+            let mut node_to_seq: BTreeMap<String, u64> = BTreeMap::new();
+            for (next_job_seq, name) in (start_job_seq..).zip(topo.iter()) {
+                if next_job_seq >= u64::MAX - 1 {
+                    return Err("corrupt-record: sequence overflow".into());
+                }
+                node_to_job_id.insert(name.clone(), format!("job-{next_job_seq:06}"));
+                node_to_seq.insert(name.clone(), next_job_seq);
+            }
+
+            let mut links = Vec::with_capacity(topo.len());
+            let mut created_jobs = Vec::with_capacity(topo.len());
+            for name in &topo {
+                let node = by_name[name.as_str()];
+                let parents = crate::dag::effective_parents(node);
+                let depends_on: Vec<String> =
+                    parents.iter().map(|p| node_to_job_id[p].clone()).collect();
+                let initial_state = if parents.is_empty() {
+                    "queued"
+                } else {
+                    "waiting"
+                };
+                // Pre-populate pre-pinned external CAS inputs on root nodes immediately.
+                let mut resolved_inputs = Vec::new();
+                if parents.is_empty() {
+                    for art in &node.artifact_inputs {
+                        if let Some(pinned) = &art.sha256 {
+                            resolved_inputs.push(ResolvedArtifactInput {
+                                from_node: None,
+                                from_job_id: None,
+                                output: None,
+                                mount_as: art.mount_as.clone(),
+                                sha256: pinned.clone(),
+                                blob_key: crate::dag::opaque_blob_key(pinned)?,
+                                bytes: None,
+                                peer_worker_id: None,
+                                peer_net_zone: None,
+                            });
+                        }
+                    }
+                }
+                let (spec, body_sha256) = validated_specs.remove(name).unwrap();
+                let job_id = node_to_job_id[name].clone();
+                let job = Job {
+                    schema: JOB_SCHEMA.into(),
+                    id: job_id.clone(),
+                    sequence: node_to_seq[name],
+                    submitter: who.id.clone(),
+                    body_sha256,
+                    spec,
+                    state: initial_state.into(),
+                    submitted_ms: now,
+                    updated_ms: now,
+                    attempts: vec![],
+                    cancel_requested: false,
+                    log_bytes: 0,
+                    log_truncated: false,
+                    artifacts: vec![],
+                    missing_outputs: vec![],
+                    stale_rejections: vec![],
+                    result_reason: None,
+                    exit_code: None,
+                    progress: None,
+                    evictions: 0,
+                    givebacks: 0,
+                    graph_id: Some(graph_id.clone()),
+                    graph_node: Some(name.clone()),
+                    depends_on,
+                    resolved_artifact_inputs: resolved_inputs,
+                };
+                save_job(state, &job)?;
+                created_jobs.push(job);
+                links.push(crate::dag::GraphNodeLink {
+                    node: name.clone(),
+                    job_id,
+                    parents,
+                    input_refs: node.input_refs.clone(),
+                    artifact_inputs: node.artifact_inputs.clone(),
+                });
+            }
+
+            let graph_rec = ReferenceGraphRecord {
+                schema: "farmd/graph-record/v1".into(),
+                id: graph_id,
+                sequence: graph_seq,
+                submitter: who.id.clone(),
+                idempotency_key: manifest.idempotency_key.clone(),
+                body_sha256: graph_body_sha,
+                submitted_ms: now,
+                nodes: links,
+            };
+            save_reference_graph(state, &graph_rec)?;
+            Ok((
+                json!({
+                    "schema": "farmd/graph-submit/v1",
+                    "graph": graph_rec,
+                    "duplicate": false,
+                    "jobs": created_jobs,
+                }),
                 no_blob(),
             ))
         }
@@ -2748,7 +3189,11 @@ fn handle_rest(
                 b.measurements
             };
             finish_job_update(state, j, true, usage)?;
-            Ok((json!({"job": j}), no_blob()))
+            let reported = j.clone();
+            if reported.terminal() {
+                reconcile_reference_graphs(state, all, workers, now)?;
+            }
+            Ok((json!({"job": reported}), no_blob()))
         }
         _ => handle_read(cfg, who, all, workers, now, req),
     }
@@ -2868,6 +3313,15 @@ fn handle_read(
                     priority
                 }
                 QueueControl::Hold | QueueControl::Release => {
+                    if matches!(control, QueueControl::Release)
+                        && j.state == "waiting"
+                        && !j.depends_on.is_empty()
+                    {
+                        return Err(format!(
+                            "waiting-on-parents: {} waits on {:?}",
+                            j.id, j.depends_on
+                        ));
+                    }
                     let priority = job_priority(state, j)?;
                     let next = if matches!(control, QueueControl::Hold) {
                         "waiting"
@@ -2900,7 +3354,66 @@ fn handle_read(
             }
             j.updated_ms = now;
             finish_job_update(state, j, false, None)?;
-            Ok((json!({"job": j}), no_blob()))
+            let cancelled_job = j.clone();
+            if cancelled_job.terminal() {
+                reconcile_reference_graphs(state, all, workers, now)?;
+            }
+            Ok((json!({"job": cancelled_job}), no_blob()))
+        }
+        "graph-status" => {
+            role(
+                who,
+                "graph-status",
+                &["client", "submitter", "worker", "admin"],
+            )?;
+            let gid = req.body["graph_id"]
+                .as_str()
+                .filter(|s| safe_id(s))
+                .ok_or("bad-graph-id")?;
+            let graphs = load_reference_graphs(state)?;
+            let g = graphs
+                .into_iter()
+                .find(|g| g.id == gid && (who.role == "admin" || g.submitter == who.id))
+                .ok_or_else(|| format!("unknown-graph: {gid}"))?;
+            let job_by_id: BTreeMap<&str, &Job> = all.iter().map(|j| (j.id.as_str(), j)).collect();
+            let job_states: BTreeMap<String, String> = all
+                .iter()
+                .map(|j| (j.id.clone(), j.state.clone()))
+                .collect();
+            let resolved = crate::dag::resolve_dag_node_states(&g.nodes, &job_states);
+            let nodes: Vec<Value> = g
+                .nodes
+                .iter()
+                .map(|link| {
+                    let st = resolved.get(&link.node);
+                    let job_opt = job_by_id.get(link.job_id.as_str()).copied();
+                    let effective_state = job_opt
+                        .map(|j| j.state.as_str())
+                        .or_else(|| st.map(|s| s.state.as_str()))
+                        .unwrap_or("waiting");
+                    let effective_reason = job_opt
+                        .and_then(|j| j.result_reason.as_deref())
+                        .or_else(|| st.map(|s| s.reason.as_str()))
+                        .unwrap_or(effective_state);
+                    json!({
+                        "node": link.node,
+                        "job_id": link.job_id,
+                        "parents": link.parents,
+                        "state": effective_state,
+                        "reason": effective_reason,
+                        "resolved_artifact_inputs": job_opt.map(|j| &j.resolved_artifact_inputs),
+                    })
+                })
+                .collect();
+            Ok((
+                json!({
+                    "schema": "farmd/graph-status/v1",
+                    "id": g.id,
+                    "idempotency_key": g.idempotency_key,
+                    "nodes": nodes,
+                }),
+                no_blob(),
+            ))
         }
         "status" => {
             let b: IdBody = parse(req.body, "status")?;
@@ -4684,5 +5197,483 @@ mod tests {
         assert!(verb_caps(&cfg, "queue-health").is_some());
         assert!(verb_caps(&cfg, "graph-status").is_some());
         assert!(verb_caps(&cfg, "submit-graph").is_some());
+    }
+
+    #[test]
+    fn reference_dag_happy_path_blocks_child_until_parent_succeeds_and_hands_off_cas_artifact() {
+        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::scheduler::{ReferenceScheduler, Scheduler};
+
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-ref-dag-ok-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        dirs(&state).unwrap();
+        let server_key = identity(&state).unwrap();
+        let sub_tok = mint(&state, "alice", "submitter").unwrap();
+        let wrk_tok = mint(&state, "worker-eu-1", "worker").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let srv_cfg = ServerConfig::new(state.clone());
+        let addr_bg = addr.clone();
+        std::thread::spawn(move || {
+            let _ = serve(srv_cfg, &addr_bg);
+        });
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(&addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let sched = ReferenceScheduler::new(addr.clone(), sub_tok.clone(), server_key.clone());
+        let mk_spec = |key: &str, profile: &str, outputs: Vec<&str>| SubmitBody {
+            idempotency_key: key.into(),
+            label: key.into(),
+            class: "ci".into(),
+            profile: profile.into(),
+            input: Input {
+                kind: "none".into(),
+                blob_sha256: None,
+                commit: None,
+                tree: None,
+            },
+            resources: Resources {
+                cpus: 1,
+                cpu_millicores: None,
+                memory_bytes: 128 << 20,
+                disk_bytes: 0,
+                exclusive: false,
+            },
+            requirements: vec![],
+            timeout_secs: 60,
+            max_attempts: 1,
+            outputs: outputs.into_iter().map(String::from).collect(),
+            network: "none".into(),
+            classification: "undecided".into(),
+            approval_ref: None,
+            validate: None,
+            placement: "foreground".into(),
+            category: None,
+        };
+
+        let manifest = GraphManifest {
+            schema: GRAPH_SCHEMA.into(),
+            idempotency_key: "ref-dag-e2e-happy".into(),
+            nodes: vec![
+                GraphNode {
+                    node: "n0".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![ArtifactOutput {
+                        name: "bins-web.tar.zst".into(),
+                        cas_publish: true,
+                        ttl_secs: 86_400,
+                        media_type: Some("application/zstd".into()),
+                    }],
+                    artifact_inputs: vec![],
+                    retries: 0,
+                    spec: mk_spec("n0-build", "ci-build", vec!["bins-web.tar.zst"]),
+                },
+                GraphNode {
+                    node: "n1".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![ArtifactInput {
+                        from_node: Some("n0".into()),
+                        output: Some("bins-web.tar.zst".into()),
+                        sha256: None,
+                        mount_as: "/inputs/bins-web.tar.zst".into(),
+                        required: true,
+                    }],
+                    retries: 0,
+                    spec: mk_spec("n1-shard", "ci-shard", vec![]),
+                },
+            ],
+        };
+
+        // 1. Atomic submit-graph + idempotent duplicate resubmit.
+        let sub = sched.submit_graph(&manifest).unwrap();
+        assert_eq!(sub["duplicate"], false);
+        let graph_id = sub["graph"]["id"].as_str().unwrap().to_string();
+        let dup = sched.submit_graph(&manifest).unwrap();
+        assert_eq!(dup["duplicate"], true);
+        assert_eq!(dup["graph"]["id"], graph_id);
+
+        let gs0 = sched.graph_status(&graph_id).unwrap();
+        assert_eq!(gs0["nodes"][0]["state"], "queued");
+        assert_eq!(gs0["nodes"][1]["state"], "waiting");
+        let n0_id = gs0["nodes"][0]["job_id"].as_str().unwrap().to_string();
+        let n1_id = gs0["nodes"][1]["job_id"].as_str().unwrap().to_string();
+
+        // 2. Worker in `eu-hel1` claims `n0`; second claim while `n0` is running gets null (`n1` stays waiting!).
+        let ad = json!({
+            "labels": [],
+            "profiles": [
+                {"name": "ci-build", "classes": ["ci"]},
+                {"name": "ci-shard", "classes": ["ci"]}
+            ],
+            "allowed_submitters": [],
+            "slots": 2,
+            "cpus": 4,
+            "memory_bytes": 4u64 << 30,
+            "disk_bytes": 10u64 << 30,
+            "free_cpus": 4,
+            "free_memory_bytes": 4u64 << 30,
+            "free_disk_bytes": 10u64 << 30,
+            "running": 0,
+            "vetoed": false,
+            "can_claim": true,
+            "net_zone": "eu-hel1"
+        });
+        let (c1, _) = request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "claim",
+            json!({"ad": ad}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c1["job"]["id"], n0_id);
+        let gen0 = c1["generation"].as_u64().unwrap();
+
+        let (c_none, _) = request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "claim",
+            json!({"ad": ad}),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            c_none["job"].is_null(),
+            "child n1 must stay unclaimable while n0 runs: {c_none}"
+        );
+
+        // 3. Worker uploads `bins-web.tar.zst` and reports `n0` succeeded.
+        let payload = b"reference-server-dag-bins-web-payload-bytes";
+        let expected_sha = sha256_hex(payload);
+        request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "upload",
+            json!({"job_id": n0_id, "generation": gen0, "path": "bins-web.tar.zst"}),
+            payload,
+        )
+        .unwrap();
+        request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "report",
+            json!({
+                "job_id": n0_id,
+                "generation": gen0,
+                "outcome": "succeeded",
+                "reason": "ok",
+                "exit_code": 0,
+                "missing_outputs": []
+            }),
+            &[],
+        )
+        .unwrap();
+
+        // 4. Child `n1` is automatically unblocked to `queued` with parent's CAS handle + peer zone!
+        let gs1 = sched.graph_status(&graph_id).unwrap();
+        assert_eq!(gs1["nodes"][0]["state"], "succeeded");
+        assert_eq!(gs1["nodes"][1]["state"], "queued");
+        let handed = gs1["nodes"][1]["resolved_artifact_inputs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0]["sha256"], expected_sha);
+        assert_eq!(
+            handed[0]["blob_key"],
+            format!("blobs/sha256/{}/{}", &expected_sha[..2], expected_sha)
+        );
+        assert_eq!(handed[0]["bytes"], payload.len() as u64);
+        assert_eq!(handed[0]["peer_worker_id"], "worker-eu-1");
+        assert_eq!(handed[0]["peer_net_zone"], "eu-hel1");
+
+        // 5. Worker claims `n1`, sees resolved CAS artifact handle on claimed job, and completes it.
+        let (c2, _) = request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "claim",
+            json!({"ad": ad}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c2["job"]["id"], n1_id);
+        assert_eq!(
+            c2["job"]["resolved_artifact_inputs"][0]["sha256"],
+            expected_sha
+        );
+        assert_eq!(
+            c2["job"]["resolved_artifact_inputs"][0]["mount_as"],
+            "/inputs/bins-web.tar.zst"
+        );
+        let gen1 = c2["generation"].as_u64().unwrap();
+        request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "report",
+            json!({
+                "job_id": n1_id,
+                "generation": gen1,
+                "outcome": "succeeded",
+                "reason": "ok",
+                "exit_code": 0,
+                "missing_outputs": []
+            }),
+            &[],
+        )
+        .unwrap();
+
+        let gs2 = sched.graph_status(&graph_id).unwrap();
+        assert_eq!(gs2["nodes"][0]["state"], "succeeded");
+        assert_eq!(gs2["nodes"][1]["state"], "succeeded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reference_dag_parent_failure_and_missing_artifact_block_downstream_fail_closed() {
+        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::scheduler::{ReferenceScheduler, Scheduler};
+
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-ref-dag-fail-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        dirs(&state).unwrap();
+        let server_key = identity(&state).unwrap();
+        let sub_tok = mint(&state, "alice", "submitter").unwrap();
+        let wrk_tok = mint(&state, "worker-1", "worker").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let srv_cfg = ServerConfig::new(state.clone());
+        let addr_bg = addr.clone();
+        std::thread::spawn(move || {
+            let _ = serve(srv_cfg, &addr_bg);
+        });
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(&addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let sched = ReferenceScheduler::new(addr.clone(), sub_tok.clone(), server_key.clone());
+        let mk_spec = |key: &str, outputs: Vec<&str>| SubmitBody {
+            idempotency_key: key.into(),
+            label: key.into(),
+            class: "ci".into(),
+            profile: "ci".into(),
+            input: Input {
+                kind: "none".into(),
+                blob_sha256: None,
+                commit: None,
+                tree: None,
+            },
+            resources: Resources {
+                cpus: 1,
+                cpu_millicores: None,
+                memory_bytes: 128 << 20,
+                disk_bytes: 0,
+                exclusive: false,
+            },
+            requirements: vec![],
+            timeout_secs: 60,
+            max_attempts: 1,
+            outputs: outputs.into_iter().map(String::from).collect(),
+            network: "none".into(),
+            classification: "undecided".into(),
+            approval_ref: None,
+            validate: None,
+            placement: "foreground".into(),
+            category: None,
+        };
+        let ad = json!({
+            "labels": [],
+            "profiles": [{"name": "ci", "classes": ["ci"]}],
+            "allowed_submitters": [],
+            "slots": 1,
+            "cpus": 2,
+            "memory_bytes": 2u64 << 30,
+            "disk_bytes": 10u64 << 30,
+            "free_cpus": 2,
+            "free_memory_bytes": 2u64 << 30,
+            "free_disk_bytes": 10u64 << 30,
+            "running": 0,
+            "vetoed": false,
+            "can_claim": true
+        });
+
+        // Case A: 3-node chain n0 -> n1 -> n2; n0 fails -> BOTH n1 and n2 transition to `blocked`.
+        let g_fail = GraphManifest {
+            schema: GRAPH_SCHEMA.into(),
+            idempotency_key: "ref-dag-fail-chain".into(),
+            nodes: vec![
+                GraphNode {
+                    node: "n0".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
+                    retries: 0,
+                    spec: mk_spec("f-n0", vec![]),
+                },
+                GraphNode {
+                    node: "n1".into(),
+                    after: vec!["n0".into()],
+                    input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
+                    retries: 0,
+                    spec: mk_spec("f-n1", vec![]),
+                },
+                GraphNode {
+                    node: "n2".into(),
+                    after: vec!["n1".into()],
+                    input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![],
+                    retries: 0,
+                    spec: mk_spec("f-n2", vec![]),
+                },
+            ],
+        };
+        let r1 = sched.submit_graph(&g_fail).unwrap();
+        let gid1 = r1["graph"]["id"].as_str().unwrap().to_string();
+        let (c1, _) = request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "claim",
+            json!({"ad": ad}),
+            &[],
+        )
+        .unwrap();
+        let j0 = c1["job"]["id"].as_str().unwrap().to_string();
+        request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "report",
+            json!({
+                "job_id": j0,
+                "generation": c1["generation"],
+                "outcome": "failed",
+                "reason": "unit test failed",
+                "exit_code": 1,
+                "missing_outputs": []
+            }),
+            &[],
+        )
+        .unwrap();
+        let gs1 = sched.graph_status(&gid1).unwrap();
+        assert_eq!(gs1["nodes"][0]["state"], "failed");
+        assert_eq!(gs1["nodes"][1]["state"], "blocked");
+        assert_eq!(gs1["nodes"][2]["state"], "blocked");
+        let (c_empty, _) = request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "claim",
+            json!({"ad": ad}),
+            &[],
+        )
+        .unwrap();
+        assert!(c_empty["job"].is_null());
+
+        // Case B: Parent succeeds WITHOUT uploading required artifact -> child fails closed to `blocked`.
+        let g_missing = GraphManifest {
+            schema: GRAPH_SCHEMA.into(),
+            idempotency_key: "ref-dag-missing-art".into(),
+            nodes: vec![
+                GraphNode {
+                    node: "n0".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![ArtifactOutput {
+                        name: "bins-web.tar.zst".into(),
+                        cas_publish: true,
+                        ttl_secs: 86_400,
+                        media_type: None,
+                    }],
+                    artifact_inputs: vec![],
+                    retries: 0,
+                    spec: mk_spec("m-n0", vec!["bins-web.tar.zst"]),
+                },
+                GraphNode {
+                    node: "n1".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![ArtifactInput {
+                        from_node: Some("n0".into()),
+                        output: Some("bins-web.tar.zst".into()),
+                        sha256: None,
+                        mount_as: "/inputs/bins-web.tar.zst".into(),
+                        required: true,
+                    }],
+                    retries: 0,
+                    spec: mk_spec("m-n1", vec![]),
+                },
+            ],
+        };
+        let r2 = sched.submit_graph(&g_missing).unwrap();
+        let gid2 = r2["graph"]["id"].as_str().unwrap().to_string();
+        let (c2, _) = request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "claim",
+            json!({"ad": ad}),
+            &[],
+        )
+        .unwrap();
+        request(
+            &addr,
+            &server_key,
+            Some(&wrk_tok),
+            "report",
+            json!({
+                "job_id": c2["job"]["id"],
+                "generation": c2["generation"],
+                "outcome": "succeeded",
+                "reason": "ok",
+                "exit_code": 0,
+                "missing_outputs": ["bins-web.tar.zst"]
+            }),
+            &[],
+        )
+        .unwrap();
+        let gs2 = sched.graph_status(&gid2).unwrap();
+        assert_eq!(gs2["nodes"][0]["state"], "succeeded");
+        assert_eq!(gs2["nodes"][1]["state"], "blocked");
+        assert!(gs2["nodes"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing-parent-artifact"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

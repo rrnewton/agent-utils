@@ -803,6 +803,20 @@ impl Scheduler for ReferenceScheduler {
                   "log_bytes": log.len(), "artifacts": job.artifacts, "missing_outputs": job.missing_outputs}),
         )
     }
+    fn submit_graph(&self, manifest: &crate::dag::GraphManifest) -> Result<Value, String> {
+        Ok(self
+            .call(
+                "submit-graph",
+                serde_json::to_value(manifest).map_err(|e| e.to_string())?,
+                &[],
+            )?
+            .0)
+    }
+    fn graph_status(&self, graph_id: &str) -> Result<Value, String> {
+        Ok(self
+            .call("graph-status", json!({"graph_id": graph_id}), &[])?
+            .0)
+    }
 }
 
 /// Why a declared output can't be written on Windows, when it
