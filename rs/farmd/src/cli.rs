@@ -1825,6 +1825,8 @@ fn submit(rest: &[String]) -> Result<(), String> {
             vec![],
         ),
     };
+    let idempotency_key: String = o.req("idempotency-key")?.into();
+    let label: String = o.get("label").unwrap_or(&idempotency_key).into();
     let oci_image = o.get("oci-image").map(String::from);
     let profile = match o.get("profile") {
         Some(p) => p.into(),
@@ -1832,8 +1834,8 @@ fn submit(rest: &[String]) -> Result<(), String> {
         None => o.req("profile")?.into(),
     };
     let spec = SubmitBody {
-        idempotency_key: o.req("idempotency-key")?.into(),
-        label: o.get("label").unwrap_or(o.req("idempotency-key")?).into(),
+        idempotency_key,
+        label,
         class: o.get("class").unwrap_or("ci").into(),
         profile,
         input,
