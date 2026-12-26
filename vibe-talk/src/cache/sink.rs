@@ -3234,6 +3234,7 @@ impl Sink {
         &self,
         channel: &ChannelId,
         manual: &std::collections::HashMap<String, Vec<String>>,
+        excluded: &Excluded,
     ) -> Result<super::LabelTally, super::search::SearchRefusal> {
         use super::search::{SearchRefusal, SearchView};
         let cache = self
@@ -3260,7 +3261,7 @@ impl Sink {
         };
         let chan = ChanKey::new(route.key.clone(), channel.as_str());
         cache
-            .label_counts(&chan, view, LABEL_COUNT_BUDGET, manual)
+            .label_counts(&chan, view, LABEL_COUNT_BUDGET, manual, excluded)
             .served()
             .ok_or(SearchRefusal::Blocked)
     }
@@ -3714,7 +3715,7 @@ impl Sink {
                     Read::Blocked => return Some(MissAnswer::Gated(erasing())),
                     Read::Moved => return Some(MissAnswer::Gated(GateReason::ErasePending)),
                     Read::Off | Read::Failed(_) => {
-                        return Some(MissAnswer::Gated(GateReason::CopyFailed))
+                        return Some(MissAnswer::Gated(GateReason::CopyFailed));
                     }
                 };
                 // A miss only where the stale list itself would be empty: every record

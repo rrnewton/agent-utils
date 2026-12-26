@@ -3212,14 +3212,15 @@ impl Service {
         slot.wait().await
     }
 
-    /// Queue the most recent unfetched documents behind one sequential
-    /// batch (`#2852`): the answer names each attempt `running` or
-    /// `queued`; completions arrive by document event.
-    pub fn start_fetch_recent(&self, n: usize) -> Vec<FetchAttempt> {
+    /// Queue the most recent unfetched of `entries` behind one
+    /// sequential batch (`#2852`): the answer names each attempt
+    /// `running` or `queued`; completions arrive by document event. The
+    /// caller hands in what a reader may see (`#3467`), so credentials
+    /// never go to a document only infrastructure linked and the
+    /// attempt list never names one.
+    pub fn start_fetch_recent(&self, n: usize, entries: Vec<Entry>) -> Vec<FetchAttempt> {
         let n = n.clamp(1, MAX_FETCH_RECENT);
-        let mut candidates: Vec<Entry> = self
-            .index
-            .list()
+        let mut candidates: Vec<Entry> = entries
             .into_iter()
             .filter(|e| self.cached(&e.key).is_none())
             .collect();
@@ -3433,13 +3434,13 @@ impl Service {
         self.fetch_wait(key, true).await
     }
 
-    /// Fetch the most recent `n` unfetched documents, newest mention first in
-    /// the attempt order. Returns what was fetched; failures are skipped.
-    pub async fn fetch_recent(&self, n: usize) -> Vec<Fetched> {
+    /// Fetch the most recent `n` unfetched of `entries`, newest mention
+    /// first in the attempt order. Returns what was fetched; failures
+    /// are skipped. `entries` is what a reader may see, as in
+    /// [`Service::start_fetch_recent`].
+    pub async fn fetch_recent(&self, n: usize, entries: Vec<Entry>) -> Vec<Fetched> {
         let n = n.clamp(1, MAX_FETCH_RECENT);
-        let mut candidates: Vec<Entry> = self
-            .index
-            .list()
+        let mut candidates: Vec<Entry> = entries
             .into_iter()
             .filter(|e| self.cached(&e.key).is_none())
             .collect();
@@ -3473,12 +3474,17 @@ impl Service {
     /// `channel` scopes the copies to documents mentioned there
     /// (`#3417 docs-channel-filter`), as the list's scope does; `None`
     /// searches every channel, which is what the glossary asks for.
+    /// `entries` is what a reader may see, system mentions already
+    /// stripped (`#3467`): a copy the fold alone still holds isn't
+    /// examined, so `searched` counts only copies search may surface,
+    /// and a channel scope answers to surviving mentions alone.
     #[must_use]
     pub fn search_documents(
         &self,
         query: &crate::search_query::Query,
         limit: usize,
         channel: Option<&str>,
+        entries: &[Entry],
     ) -> DocSearch {
         let limit = limit.clamp(1, 50);
         let terms = query.positive_terms();
@@ -3488,8 +3494,12 @@ impl Service {
         // mention dropped are never examined, so `searched` counts
         // only copies search may surface.
         let mut all = self.cached_all();
+        let by_key: HashMap<&str, &Entry> = entries
+            .iter()
+            .map(|entry| (entry.key.as_str(), entry))
+            .collect();
         all.retain(|doc| {
-            self.index.get(&doc.key).is_some_and(|entry| {
+            by_key.get(doc.key.as_str()).is_some_and(|entry| {
                 channel.is_none_or(|channel| {
                     entry
                         .mentions

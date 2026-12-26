@@ -6388,3 +6388,70 @@ fn a_close_past_its_backstop_names_the_held_handle_and_then_closes() {
         .expect("the cache closes once the handle goes");
     let _reopened = fixtures::open(&dir, &clock, Limits::default());
 }
+
+#[tokio::test]
+async fn the_label_budget_is_spent_on_rows_a_reader_may_see() {
+    // `#3467`. The scan's budget is rows it may count, so the exclusion
+    // has to stand in the SQL before `LIMIT`: filtering afterwards would
+    // let a busy weekly thread spend the whole budget on traffic nobody
+    // sees, and an ordinary label would vanish from the browse exactly
+    // when the channel was busiest. Two rows are enough to tell those
+    // apart, since the newest ordinary row and one definition answer
+    // fill a budget of two between them. Every row gets its own
+    // millisecond, because a scan always ends on a whole one.
+    let fx = Fixture::new("cache-label-budget");
+    let title = crate::system_threads::glossary_definition_title("2026-12-21");
+    fx.list(
+        vec![
+            message("old", "ada", "ordinary work #old", T0),
+            threaded_root("weekly", "weekly", &title, T0 + 1_000, 3),
+            message("new", "ada", "newer work #new", T0 + 5_000),
+        ],
+        T0 + 10_000,
+        None,
+    );
+    fx.list_scope(
+        Scope::Thread("weekly".to_owned()),
+        (0..3_i64)
+            .map(|n| {
+                reply(
+                    &format!("answer-{n}"),
+                    "weekly",
+                    "Definition answer #sys",
+                    T0 + 2_000 + n * 1_000,
+                )
+            })
+            .collect(),
+        T0 + 10_000,
+        None,
+    );
+    assert_eq!(
+        sql_count(&fx.cache, "SELECT COUNT(*) FROM message"),
+        6,
+        "the copy doesn't hold the thread, so nothing below proves a filter"
+    );
+    // The exclusion comes from the copy, as the resolver derives it. A
+    // set built here would only prove the SQL agrees with the fixture.
+    let view = classification_from_copy(&fx).await;
+    assert!(view.is_system("weekly"), "the copy didn't class the title");
+
+    let tally = fx
+        .cache
+        .label_counts(
+            &fx.chan,
+            super::search::SearchView::All,
+            2,
+            &std::collections::HashMap::new(),
+            &view.excluded_system(false),
+        )
+        .served()
+        .expect("served");
+    assert_eq!(
+        tally.hashtags,
+        [("new".to_owned(), 1), ("old".to_owned(), 1)]
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "infrastructure spent the budget, or counted beside it: {tally:?}"
+    );
+    assert!(tally.plain.is_empty(), "{tally:?}");
+}

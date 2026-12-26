@@ -92,23 +92,39 @@ const NO_NUMBER: i64 = i64::MIN;
 /// rootless Discord summary, whose row stands here unanswered, and a
 /// transcript's root alike.
 ///
-/// Every query here asks [`Self::row`] or counts its terms in
+/// The label scan asks [`Self::kept`] too (`#3467`), which is why this
+/// stands open to the cache: a count that knew only the column would
+/// disagree with layout about the same unanswered root. Every query
+/// here asks [`Self::row`] or counts its terms in
 /// [`excluded_count`]: rows, the position lookup, `total`, `newer`, the
 /// newest row, and All's exactness check. Nothing is paid where nothing is
 /// excluded. The predicate for an empty set is a constant, and the counts
 /// run no statement at all, which is what keeps the steps a plain view costs
 /// where they were.
-struct ExcludedSql<'a> {
-    threads: Option<&'a str>,
-    roots: Option<&'a str>,
+pub(super) struct ExcludedSql<'a> {
+    pub(super) threads: Option<&'a str>,
+    pub(super) roots: Option<&'a str>,
+}
+
+/// `excluded` as the JSON lists [`ExcludedSql`] binds, each `None`
+/// where that half excludes nothing, so a query skips it whole instead
+/// of paying a row's `extra` to learn it's zero.
+pub(super) fn excluded_lists(excluded: &Excluded) -> (Option<String>, Option<String>) {
+    let json = |ids: Vec<String>| {
+        (!ids.is_empty()).then(|| serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned()))
+    };
+    (
+        json(excluded.thread_id_list()),
+        json(excluded.root_message_id_list()),
+    )
 }
 
 impl ExcludedSql<'_> {
-    fn threads_json(&self) -> &str {
+    pub(super) fn threads_json(&self) -> &str {
         self.threads.unwrap_or("[]")
     }
 
-    fn roots_json(&self) -> &str {
+    pub(super) fn roots_json(&self) -> &str {
         self.roots.unwrap_or("[]")
     }
 
@@ -155,7 +171,7 @@ impl ExcludedSql<'_> {
     /// [`Self::row`] negated, for a query listing what stands. The last
     /// parameter stands in it whatever the set holds, because the queries
     /// bind fixed places and SQLite refuses a binding no placeholder names.
-    fn kept(&self, t: usize, r: usize) -> String {
+    pub(super) fn kept(&self, t: usize, r: usize) -> String {
         format!("(NOT {} AND ?{r} IS NOT NULL)", self.row(t, r))
     }
 }
@@ -320,13 +336,7 @@ pub(crate) fn read(
             None => LayoutAnswer::Read(LayoutRead::default()),
         });
     };
-    // `None` for a half that excludes nothing, so the queries skip it whole
-    // instead of paying a statement, or a row's `extra`, to learn it's zero.
-    let json = |ids: Vec<String>| {
-        (!ids.is_empty()).then(|| serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned()))
-    };
-    let threads = json(excluded.thread_id_list());
-    let roots = json(excluded.root_message_id_list());
+    let (threads, roots) = excluded_lists(excluded);
     let excluded = ExcludedSql {
         threads: threads.as_deref(),
         roots: roots.as_deref(),

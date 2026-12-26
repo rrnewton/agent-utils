@@ -116,15 +116,18 @@ pub struct SpendReceipt {
     pub model_calls: usize,
     /// Searches counted here, which isn't every read retrieval made.
     /// Reply extraction counts each search page it asked for, a failed
-    /// page included, and a lookup counts its all-channel searches.
-    /// Document searches, thread and recent-channel scans, and a
-    /// snapshot's source check per learned row don't count as searches.
+    /// page included, and a lookup counts its all-channel searches. An
+    /// extraction that read a recorded definition thread asked for no
+    /// page (`#3467`), so it counts none. Document searches, thread and
+    /// recent-channel scans, and a snapshot's source check per learned
+    /// row don't count as searches either.
     pub retrieval_searches: usize,
     /// Milliseconds the counted retrieval took, failures included. A
     /// lookup's span runs from its thread and recent-channel scans
     /// through its all-channel searches, while its document search and
     /// every snapshot source check stay outside it; reply extraction
-    /// charges its whole paging loop, an error exit included.
+    /// charges its whole paging loop, an error exit included, or its
+    /// recorded-thread scan where it read one instead.
     pub retrieval_ms: u64,
 }
 

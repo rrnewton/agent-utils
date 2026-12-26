@@ -112,16 +112,35 @@ impl ChatClient for Backend {
         request: &TimelineRequest,
     ) -> Result<TimelinePage, ChatError> {
         let all = self.messages.lock().expect("messages").clone();
+        // The view decides what a read holds (`#3467`), as the catchup
+        // fixture's provider already had it. Answering every scope with
+        // everything put thread replies in Main, which no provider does
+        // and which would let a system fixture pass on a shape production
+        // never files.
+        let source: Vec<Message> = match request.view {
+            TimelineView::Flat => all,
+            TimelineView::Main => all
+                .into_iter()
+                .filter(|held| held.thread.as_ref().is_none_or(|held| held.is_root))
+                .collect(),
+            TimelineView::Thread => {
+                let thread = request.thread_id.as_deref().unwrap_or("");
+                all.into_iter()
+                    .filter(|held| held.thread.as_ref().is_some_and(|held| held.id == thread))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let limit = usize::from(request.limit.max(1));
         let end = match &request.before {
-            Some(cursor) => all
+            Some(cursor) => source
                 .iter()
                 .position(|held| held.id.as_str() == cursor)
-                .unwrap_or(all.len()),
-            None => all.len(),
+                .unwrap_or(source.len()),
+            None => source.len(),
         };
         let start = end.saturating_sub(limit);
-        let page = all[start..end].to_vec();
+        let page = source[start..end].to_vec();
         Ok(TimelinePage {
             messages: page.clone(),
             has_threads: true,
@@ -211,10 +230,27 @@ async fn cached_state_at(
     Arc<vibe_talk::summarize::fake::FakeSummarizer>,
     testing::TempDir,
 ) {
+    cached_state_from(backend, &testing::config_toml(), extra, clock_ms).await
+}
+
+/// As [`cached_state_at`], over a base configuration the caller already
+/// edited (`#3467`): `coding_agent_user_ids` belongs in the legacy
+/// `[discord]` section, so a fixture naming the agents can't append it the
+/// way `extra` appends `[summaries]`.
+async fn cached_state_from(
+    backend: Arc<Backend>,
+    base_config: &str,
+    extra: &str,
+    clock_ms: i64,
+) -> (
+    vibe_talk::state::AppState,
+    Arc<vibe_talk::summarize::fake::FakeSummarizer>,
+    testing::TempDir,
+) {
     let dir = testing::TempDir::new("daily-summaries");
     let text = format!(
         "{}\n[owner]\nuser_ids = [\"owner\"]\n[storage]\npath = \"{}\"\n{extra}",
-        testing::config_toml(),
+        base_config,
         dir.path().join("store.db").display()
     );
     let (mut state, _discord, _store, summarizer) = testing::state_with_summarizer(&text);
@@ -227,19 +263,39 @@ async fn cached_state_at(
 }
 
 async fn fill(state: &vibe_talk::state::AppState) {
+    fill_view(state, TimelineView::Flat, None).await;
+}
+
+/// Fill one scope through the internal read, as a page's ordinary read
+/// would (`#3467`). That read records nothing, so whatever Daily leaves
+/// out afterwards it classified itself. A thread's replies need their own
+/// fill beside Main, exactly as a reader opening the thread files them.
+async fn fill_view(
+    state: &vibe_talk::state::AppState,
+    view: TimelineView,
+    thread_id: Option<&str>,
+) {
     state
         .refresh_schedule
         .age(vibe_talk::cache_first::REFRESH_EVERY);
-    let request = TimelineRequest {
-        view: TimelineView::Flat,
-        thread_id: None,
-        before: None,
-        after: None,
-        limit: 99,
-    };
-    let _ = vibe_talk::ops::timeline(state, Scope::Read, WRITE_CHANNEL, &request)
-        .await
-        .expect("fill read");
+    let mut before: Option<String> = None;
+    loop {
+        let request = TimelineRequest {
+            view,
+            thread_id: thread_id.map(str::to_owned),
+            before: before.clone(),
+            after: None,
+            limit: 99,
+        };
+        let (_, page) = vibe_talk::ops::timeline(state, Scope::Read, WRITE_CHANNEL, &request)
+            .await
+            .expect("fill read");
+        if !page.has_more {
+            break;
+        }
+        before = page.next_before;
+        assert!(before.is_some(), "a page with more names its way back");
+    }
     let cache = state.message_cache.cache().expect("installed");
     assert!(cache.quiesce_blocking(std::time::Duration::from_secs(20)));
 }
@@ -1257,4 +1313,620 @@ async fn malformed_and_missing_unknown_headings_read_as_not_reported() {
         .expect("learning ran");
     assert!(!learning.unknowns_reported, "no heading is no data");
     assert!(learning.outcomes.is_empty());
+}
+
+// --- `#3467`: Daily never ingests infrastructure, extraction still learns ----
+//
+// The same hard rules as the catchup fixtures. The copy fills through
+// `ops::timeline`, which records nothing, and a title-only case asserts
+// the store empty first. Where the poster recorded its weekly thread, the
+// record goes through `record_system_thread`, because that's the producer
+// shape rather than a classification assembled in a fixture. Accounts stay
+// distinct: `bot` is vibe-talk's own identity, `agent` is the configured
+// coding agent who may answer, Ada does ordinary work, and `owner` owns it.
+
+const WEEKLY: &str = "weekly-definitions";
+const HOUR: i64 = 3_600_000;
+
+/// The test configuration with the coding agent named in the legacy
+/// `[discord]` section, where the provider actually reads it.
+fn system_config() -> String {
+    testing::config_toml().replacen(
+        "[discord]\n",
+        "[discord]\ncoding_agent_user_ids = [\"agent\"]\n",
+        1,
+    )
+}
+
+/// One fixture message whose name and bot flag agree with its account.
+fn said_at(ms: i64, author_id: &str, content: &str) -> Message {
+    let mut held = message_at(ms, author_id, content);
+    held.author = match author_id {
+        "bot" => "vibe-talk".to_owned(),
+        "agent" => "coding agent".to_owned(),
+        "owner" => "Reader".to_owned(),
+        _ => "Ada".to_owned(),
+    };
+    held.author_is_bot = matches!(author_id, "bot" | "agent");
+    held
+}
+
+/// `held` standing in `thread`, naming `root` as its root the way both
+/// providers' replies do. The root carries its own id there too, so a
+/// reply and its root join from either half the copy holds.
+fn in_thread(mut held: Message, thread: &str, is_root: bool, root: &MessageId) -> Message {
+    held.thread = Some(vibe_talk::threads::MessageThread {
+        class: None,
+        system: None,
+        hue: None,
+        display_name: None,
+        summary: None,
+        id: thread.to_owned(),
+        root_message_id: Some(root.clone()),
+        is_root,
+        broadcast: false,
+        reply_count: None,
+        reply_count_exact: false,
+        unread_count: None,
+        unread_exact: false,
+        last_reply_at: None,
+        last_reply_author: None,
+        last_reply_author_id: None,
+        last_reply_excerpt: None,
+        participants: Vec::new(),
+        participants_more: 0,
+        pinned: None,
+        root_done: None,
+        replies_done: None,
+        binding: None,
+    });
+    held
+}
+
+/// Fill Main and the weekly thread, as page reads would.
+async fn fill_weekly(state: &vibe_talk::state::AppState) {
+    fill_view(state, TimelineView::Main, None).await;
+    fill_view(state, TimelineView::Thread, Some(WEEKLY)).await;
+}
+
+/// The store holds no system row: the fill recorded nothing.
+async fn assert_no_system_rows(state: &vibe_talk::state::AppState) {
+    let rows = state
+        .store
+        .system_threads(&ChannelId(WRITE_CHANNEL.to_owned()))
+        .await
+        .expect("system rows");
+    assert!(rows.is_empty(), "the fill classed something: {rows:?}");
+}
+
+/// Every one of `messages` really reached the copy, words and all. An
+/// empty day means nothing without this control beside it.
+async fn assert_held(state: &vibe_talk::state::AppState, messages: &[Message]) {
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    for wanted in messages {
+        let held = state
+            .message_cache
+            .held_message(&channel, &wanted.id)
+            .await
+            .unwrap_or_else(|| panic!("the copy doesn't hold {:?}: {}", wanted.id, wanted.content));
+        assert_eq!(held.content, wanted.content);
+    }
+}
+
+/// The definition this run learned for `term`, and the message it cites.
+fn learned_source(state: &vibe_talk::state::AppState, term: &str) -> (String, String) {
+    let entries = vibe_talk::glossary_resolver::learned_entries(state);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.term == term)
+        .unwrap_or_else(|| panic!("nothing learned {term}: {entries:?}"));
+    let source = match &entry.source {
+        Some(vibe_talk::glossary_dynamic::GlossarySource::Message { message, .. }) => {
+            message.clone()
+        }
+        other => panic!("the learned row doesn't cite a message: {other:?}"),
+    };
+    (entry.definition.clone(), source)
+}
+
+/// Seed one posted pending question, the way a crash or yesterday's run
+/// leaves it on disk.
+fn seed_pending(dir: &testing::TempDir, question_id: &MessageId, asked_ms: i64, terms: &[&str]) {
+    let mut daily = DailyState {
+        v: 1,
+        channels: std::collections::BTreeMap::new(),
+    };
+    daily.channels.insert(
+        WRITE_CHANNEL.to_owned(),
+        ChannelState {
+            pending_question: Some(PendingQuestion {
+                question_id: Some(question_id.as_str().to_owned()),
+                asked_ms,
+                terms: terms.iter().map(|term| (*term).to_owned()).collect(),
+                key: format!("daily-glossary-0123456789abcdef-{asked_ms}"),
+                posted: true,
+                reply_to: None,
+            }),
+            asked_terms: terms.iter().map(|term| term.to_lowercase()).collect(),
+            ..ChannelState::default()
+        },
+    );
+    save_state(&dir.path().join("daily-summaries/state.json"), &daily)
+        .expect("seed the standing question");
+}
+
+#[tokio::test]
+async fn a_day_of_only_a_definition_exchange_is_empty_not_quiet_unproven() {
+    // `#3467`, the acceptance case. The cache demonstrably held the
+    // period, so calling it quiet-unproven would blame ingest for a gate
+    // working as intended. The exchange's next request stands the day
+    // after, because a record that counted it would be claiming
+    // infrastructure from outside the period it measured.
+    let base = base_ms();
+    let until = base + DAY;
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let root = said_at(base + HOUR, "bot", &title);
+    let root_id = root.id.clone();
+    let weekly = vec![
+        in_thread(root, WEEKLY, true, &root_id),
+        in_thread(
+            said_at(
+                base + 2 * HOUR,
+                "bot",
+                "Definition request ENVELOPE-MARKER: what does moonbase mean here?",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+        in_thread(
+            said_at(
+                base + 3 * HOUR,
+                "agent",
+                "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+        in_thread(
+            said_at(
+                until + HOUR,
+                "bot",
+                "Definition request TOMORROW-MARKER: what does quiesce mean here?",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+    ];
+    let outside = vec![
+        said_at(base - HOUR, "ada", "ordinary work the day before"),
+        said_at(until + 2 * HOUR, "ada", "ordinary work the day after"),
+    ];
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(outside.clone());
+    backend.add(weekly.clone());
+    let (state, summarizer, dir) = cached_state_from(
+        backend.clone(),
+        &system_config(),
+        &daily_config(true),
+        base + 2 * DAY,
+    )
+    .await;
+    fill_weekly(&state).await;
+    assert_held(&state, &weekly).await;
+    assert_held(&state, &outside).await;
+    assert_no_system_rows(&state).await;
+
+    // The fake answers an unscripted prompt happily, so an empty call list
+    // is the assertion that matters: no summary, no extraction, no lookup.
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!(
+        (
+            report.due,
+            report.summarised,
+            report.empty,
+            report.failed,
+            report.quiet_unproven
+        ),
+        (1, 0, 1, 0, 0)
+    );
+    assert!(
+        summarizer.prompt_calls().is_empty(),
+        "a day of infrastructure spent a model call"
+    );
+    assert_eq!(backend.posts.lock().expect("posts").len(), 0);
+
+    let filed = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    let held = &filed.channels[WRITE_CHANNEL];
+    assert_eq!(held.outcome, "empty");
+    assert!(held.failure.is_none(), "{held:?}");
+    assert!(
+        held.last_success_ms.is_some(),
+        "an empty day still succeeds"
+    );
+    assert_eq!(held.messages, 0);
+    assert_eq!(vibe_talk::http::daily::health(&state)["quiet_unproven"], 0);
+    assert!(
+        state
+            .store
+            .discuss_record(&ChannelId(WRITE_CHANNEL.to_owned()), "")
+            .await
+            .expect("record")
+            .is_none(),
+        "a summary was filed for a day nobody worked"
+    );
+
+    let records = vibe_talk::understanding::read_records(dir.path());
+    assert_eq!(records.len(), 1);
+    let metric = &records[0];
+    assert_eq!(metric.outcome, "empty");
+    let denominators = &metric.denominators;
+    assert_eq!(
+        denominators.system_hidden, 3,
+        "root, envelope and answer, and not tomorrow's request"
+    );
+    assert_eq!(
+        (
+            denominators.period_messages_held,
+            denominators.period_words_held,
+            denominators.shown_messages,
+            denominators.shown_words,
+            denominators.candidates,
+            denominators.noise_hidden,
+        ),
+        (0, 0, 0, 0, 0, 0),
+        "infrastructure reached a denominator: {denominators:?}"
+    );
+    assert_eq!(metric.rates.grounded_of_candidates, None);
+    assert_eq!(metric.rates.unknown_per_100_shown_messages, None);
+}
+
+#[tokio::test]
+async fn extraction_reads_the_recorded_weekly_thread_and_the_day_never_sees_it() {
+    // `#3467`, the load-bearing counter-case to every other exclusion.
+    // A term search with system included would also return the envelope
+    // that asked, and one without it would never find the answer, so
+    // extraction reads the recorded thread explicitly. Three ordinary
+    // usages stand between the question and the answer — enough to spend
+    // every candidate a search would have offered — and another bot
+    // envelope in the thread guesses at the term, because only a
+    // configured coding agent may answer.
+    let base = base_ms();
+    let until = base + DAY;
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let root = said_at(base + HOUR, "bot", &title);
+    let root_id = root.id.clone();
+    let question = in_thread(
+        said_at(
+            base + 2 * HOUR,
+            "bot",
+            "Definition request ENVELOPE-MARKER: Moonbase came up in the daily summary. \
+             What does Moonbase mean here?",
+        ),
+        WEEKLY,
+        false,
+        &root_id,
+    );
+    let other_envelope = in_thread(
+        said_at(
+            base + 3 * HOUR,
+            "bot",
+            "Definition request OTHER-ENVELOPE: Moonbase is the bot's own guess at a cache job.",
+        ),
+        WEEKLY,
+        false,
+        &root_id,
+    );
+    let answer = in_thread(
+        said_at(
+            base + 4 * HOUR,
+            "agent",
+            "Moonbase is the nightly job that sweeps regenerable caches from idle slots. \
+             ANSWER-MARKER",
+        ),
+        WEEKLY,
+        false,
+        &root_id,
+    );
+    let tomorrow = in_thread(
+        said_at(
+            until + HOUR,
+            "bot",
+            "Definition request TOMORROW-MARKER: what does quiesce mean here?",
+        ),
+        WEEKLY,
+        false,
+        &root_id,
+    );
+    let weekly = vec![
+        in_thread(root, WEEKLY, true, &root_id),
+        question.clone(),
+        other_envelope,
+        answer.clone(),
+        tomorrow,
+    ];
+    let decoys: Vec<Message> = [
+        ("DECOY-ONE", 2 * HOUR + 1_800_000),
+        ("DECOY-TWO", 2 * HOUR + 2_400_000),
+        ("DECOY-THREE", 2 * HOUR + 3_000_000),
+    ]
+    .into_iter()
+    .map(|(marker, at)| {
+        said_at(
+            base + at,
+            "agent",
+            &format!("Moonbase ran cleanly again {marker}, so the gate had room."),
+        )
+    })
+    .collect();
+    let product = said_at(
+        base + 6 * HOUR,
+        "agent",
+        "Search now finds bookmarked passages by their words, and a reader can return to a \
+         place they saved after a reload. Moonbase still owns the nightly cache sweep.",
+    );
+    let owners = said_at(
+        base + 7 * HOUR,
+        "owner",
+        "Bookmarks were the point; I don't need the sweep mixed into that.",
+    );
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(weekly.clone());
+    backend.add(decoys.clone());
+    backend.add(vec![product.clone(), owners.clone()]);
+    let (state, summarizer, dir) = cached_state_from(
+        backend.clone(),
+        &system_config(),
+        &daily_config(true),
+        base + 2 * DAY,
+    )
+    .await;
+    fill_weekly(&state).await;
+    assert_held(&state, &weekly).await;
+    assert_held(&state, &decoys).await;
+    assert_no_system_rows(&state).await;
+    // The poster recorded the thread when it opened it. Recording after
+    // the fill keeps the empty-store control honest without inventing a
+    // second producer for the record.
+    state
+        .store
+        .record_system_thread(
+            &ChannelId(WRITE_CHANNEL.to_owned()),
+            &vibe_talk::store::SystemThreadRecord {
+                thread_id: WEEKLY.to_owned(),
+                system: vibe_talk::system_threads::SystemThread {
+                    kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                    source: vibe_talk::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                },
+                week: Some("2026-09-20".to_owned()),
+                root_message_id: Some(root_id),
+            },
+        )
+        .await
+        .expect("the poster records its thread");
+    seed_pending(&dir, &question.id, base + 2 * HOUR, &["Moonbase"]);
+
+    summarizer.answer_prompts_with(vec![
+        "{\"defined\":true,\"definition\":\"the nightly job that sweeps regenerable caches \
+         from idle slots\"}"
+            .to_owned(),
+        format!(
+            "## Product changes\n\nSearch can now find a bookmarked passage by its words [m:{}].\n\n\
+             ## Ops and infrastructure\n\nThe nightly cache sweep ran cleanly, and nothing blocked \
+             the feature.\n\n## Terms I didn't understand\n- None",
+            product.id
+        ),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    assert_eq!(
+        backend.posts.lock().expect("posts").len(),
+        0,
+        "no new question"
+    );
+
+    // One extraction call, then the summary. The extraction saw the answer
+    // and nothing else that mentions the term.
+    let calls = summarizer.prompt_calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let extraction = &calls[0].1;
+    assert!(extraction.contains("ANSWER-MARKER"), "{extraction}");
+    for marker in [
+        "DECOY-ONE",
+        "DECOY-TWO",
+        "DECOY-THREE",
+        "ENVELOPE-MARKER",
+        "OTHER-ENVELOPE",
+        "glossary definitions, week of",
+    ] {
+        assert!(!extraction.contains(marker), "{marker} reached extraction");
+    }
+    // The summary got what extraction learned, never where it learned it.
+    // The decoys stand in its prompt because they're ordinary work, which
+    // is also the control that the window wasn't simply empty.
+    let summary_prompt = &calls[1].1;
+    assert!(
+        summary_prompt.contains("learned-glossary (unreviewed)"),
+        "{summary_prompt}"
+    );
+    assert!(
+        summary_prompt.contains("the nightly job that sweeps regenerable caches from idle slots"),
+        "the warm-up doesn't carry the definition: {summary_prompt}"
+    );
+    assert!(summary_prompt.contains("DECOY-ONE"), "{summary_prompt}");
+    assert!(
+        summary_prompt.contains("bookmarked passages"),
+        "{summary_prompt}"
+    );
+    for marker in [
+        "ENVELOPE-MARKER",
+        "OTHER-ENVELOPE",
+        "ANSWER-MARKER",
+        "TOMORROW-MARKER",
+        "glossary definitions, week of",
+    ] {
+        assert!(
+            !summary_prompt.contains(marker),
+            "{marker} reached the summary"
+        );
+    }
+
+    let filed = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    let held = &filed.channels[WRITE_CHANNEL];
+    assert!(held.pending_question.is_none(), "{held:?}");
+    assert_eq!(held.learned_terms, vec!["Moonbase".to_owned()]);
+    let pending = &held.calibration.pending;
+    assert_eq!(pending.term_budget_used, 1);
+    assert_eq!(pending.extractions, 1);
+    assert_eq!(pending.learned, vec!["Moonbase".to_owned()]);
+    assert_eq!(pending.spend.model_calls, 1, "{pending:?}");
+    assert_eq!(
+        pending.spend.retrieval_searches, 0,
+        "a recorded thread isn't found by searching: {pending:?}"
+    );
+    let (definition, source) = learned_source(&state, "Moonbase");
+    assert_eq!(
+        definition,
+        "the nightly job that sweeps regenerable caches from idle slots"
+    );
+    assert_eq!(
+        source,
+        answer.id.as_str(),
+        "the learned row cites another message"
+    );
+
+    // Four system messages stood in the period and tomorrow's request
+    // didn't, in the saved window and the metric alike.
+    let record = state
+        .store
+        .discuss_record(&ChannelId(WRITE_CHANNEL.to_owned()), "")
+        .await
+        .expect("record")
+        .expect("a summary stands");
+    let summary = record.current_summary.expect("daily summary");
+    assert_eq!(summary.window.system_hidden, 4, "{summary:?}");
+    assert_eq!(
+        summary.window.count, 5,
+        "three decoys, the product report, the owner"
+    );
+    for system in &weekly {
+        assert!(
+            !summary.covered_ids.contains(&system.id),
+            "infrastructure in the covered set: {:?}",
+            summary.covered_ids
+        );
+    }
+    let records = vibe_talk::understanding::read_records(dir.path());
+    assert_eq!(records.len(), 1);
+    let metric = &records[0];
+    assert_eq!(metric.outcome, "summarised");
+    assert_eq!(metric.denominators.system_hidden, 4);
+    assert_eq!(metric.denominators.period_messages_held, 5);
+    assert_eq!(metric.denominators.shown_messages, 5);
+    assert_eq!(metric.views.learned_from_pending, 1);
+}
+
+#[tokio::test]
+async fn a_question_outside_any_recorded_thread_never_learns_from_a_system_hit() {
+    // `#3467`. Older questions stand in the channel itself, and those keep
+    // the term search the ordinary tests above pin. What changes is what
+    // the search may teach: the weekly thread's answer is earlier and
+    // defines the term outright, so a fallback that accepted it would file
+    // infrastructure as the source and never reach the ordinary reply.
+    let base = base_ms();
+    let until = base + DAY;
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let root = said_at(base + HOUR, "bot", &title);
+    let root_id = root.id.clone();
+    let weekly = vec![
+        in_thread(root, WEEKLY, true, &root_id),
+        in_thread(
+            said_at(
+                base + 3 * HOUR,
+                "agent",
+                "Moonbase is a lunar scheduling robot for cache maintenance. \
+                 SYSTEM-ANSWER-MARKER",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+    ];
+    let question = said_at(
+        base + 2 * HOUR,
+        "bot",
+        "The daily Discuss summary couldn't define Moonbase. What does Moonbase mean here?",
+    );
+    let reply = said_at(
+        base + 4 * HOUR,
+        "agent",
+        "Moonbase is the nightly job that sweeps regenerable caches from idle slots.",
+    );
+    let product = said_at(
+        base + 6 * HOUR,
+        "agent",
+        "Search now finds bookmarked passages by their words. Moonbase ran cleanly before \
+         the final cache check.",
+    );
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(weekly.clone());
+    backend.add(vec![question.clone(), reply.clone(), product.clone()]);
+    let (state, summarizer, dir) = cached_state_from(
+        backend.clone(),
+        &system_config(),
+        &daily_config(true),
+        base + 2 * DAY,
+    )
+    .await;
+    fill_weekly(&state).await;
+    assert_held(&state, &weekly).await;
+    assert_no_system_rows(&state).await;
+    seed_pending(&dir, &question.id, base + 2 * HOUR, &["Moonbase"]);
+
+    summarizer.answer_prompts_with(vec![
+        "{\"defined\":true,\"definition\":\"the nightly job that sweeps regenerable caches \
+         from idle slots\"}"
+            .to_owned(),
+        "## Product changes\n\nSearch can now find a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nThe nightly cache sweep ran cleanly.\n\n\
+         ## Terms I didn't understand\n- None"
+            .to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+
+    let calls = summarizer.prompt_calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        !calls[0].1.contains("SYSTEM-ANSWER-MARKER"),
+        "a system hit reached the extraction model: {}",
+        calls[0].1
+    );
+    assert!(
+        calls[0].1.contains("sweeps regenerable caches"),
+        "{}",
+        calls[0].1
+    );
+    assert!(
+        !calls[1].1.contains("SYSTEM-ANSWER-MARKER")
+            && !calls[1].1.contains("glossary definitions, week of"),
+        "the day saw the weekly thread: {}",
+        calls[1].1
+    );
+    let filed = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    let pending = &filed.channels[WRITE_CHANNEL].calibration.pending;
+    assert_eq!(pending.extractions, 1);
+    assert!(
+        pending.spend.retrieval_searches > 0,
+        "this half is supposed to search: {pending:?}"
+    );
+    let (_, source) = learned_source(&state, "Moonbase");
+    assert_eq!(source, reply.id.as_str());
+    let records = vibe_talk::understanding::read_records(dir.path());
+    assert_eq!(records[0].denominators.system_hidden, 2);
 }
