@@ -768,16 +768,34 @@ fn utc(ms: u64) -> String {
 
 /// A bar where a denominator really exists, and nothing where one
 /// doesn't. A bar against an invented total is worse than a number.
+/// Utilization color tone for farm CPU capacity:
+/// - `>= 90%` -> `util-good` (green — healthy saturation of offered CPUs)
+/// - `50%..=89%` -> `util-warn` (amber — moderate utilization)
+/// - `< 50%` -> `util-low` (red — under-utilized farm alert)
+/// - `0` offered -> `util-none` (neutral grey — never red when nothing is offered)
+fn utilization_tone(used: u64, total: u64) -> (&'static str, Option<u64>) {
+    if total == 0 {
+        return ("util-none", None);
+    }
+    let percent = (u128::from(used) * 100 / u128::from(total)).min(100) as u64;
+    let tone = if percent >= 90 {
+        "util-good"
+    } else if percent >= 50 {
+        "util-warn"
+    } else {
+        "util-low"
+    };
+    (tone, Some(percent))
+}
+
 fn bar(used: u64, total: u64) -> String {
     labeled_bar(used, total, None)
 }
 
 fn labeled_bar(used: u64, total: u64, label: Option<(&str, &str)>) -> String {
-    if total == 0 {
+    let (tone, Some(percent)) = utilization_tone(used, total) else {
         return String::new();
-    }
-    let percent = (u128::from(used) * 100 / u128::from(total)).min(100) as u64;
-    let hot = if percent >= 90 { " class=\"hot\"" } else { "" };
+    };
     let label = label.map_or_else(String::new, |(name, value)| {
         format!(
             " aria-label=\"{}\" aria-valuetext=\"{}\"",
@@ -785,7 +803,9 @@ fn labeled_bar(used: u64, total: u64, label: Option<(&str, &str)>) -> String {
             esc(value)
         )
     });
-    format!("<progress{hot}{label} max=\"100\" value=\"{percent}\">{percent}%</progress>")
+    format!(
+        "<progress class=\"{tone}\"{label} max=\"100\" value=\"{percent}\">{percent}%</progress>"
+    )
 }
 
 fn rows(pairs: &[(&str, String)]) -> String {
@@ -1152,10 +1172,21 @@ fn worker_boxes(d: &Dashboard, w: &crate::health::WorkerItem, running: u64) -> S
     } else {
         format!("This machine ({})", w.id)
     };
-    let metric = |title: &str, used: u64, offered: u64, figure: fn(u64) -> String, sub: &str| {
+    let metric = |title: &str,
+                  used: u64,
+                  offered: u64,
+                  figure: fn(u64) -> String,
+                  color_cpu: bool,
+                  sub: &str| {
+        let (raw_tone, pct_opt) = utilization_tone(used, offered);
+        let badge_tone = if color_cpu { raw_tone } else { "util-none" };
+        let pct_badge = match pct_opt {
+            Some(p) => format!("<span class=\"util-badge {badge_tone}\">{p}% utilized</span>"),
+            None => "<span class=\"util-badge util-none\">0 offered</span>".into(),
+        };
         format!(
             "<div class=\"metric-box\"><div class=\"metric-head\"><span>{}</span>\
-             <strong>{} allocated · {} offered</strong></div>{}\
+             <span><strong>{} allocated · {} offered</strong>{pct_badge}</span></div>{}\
              <div class=\"metric-sub\">{sub}</div></div>",
             esc(title),
             figure(used),
@@ -1175,6 +1206,7 @@ fn worker_boxes(d: &Dashboard, w: &crate::health::WorkerItem, running: u64) -> S
         cpu,
         cpu_offered,
         cores_decimal,
+        true,
         &format!(
             "Offering {} of {} ({cap_label}){gpu_bit}{above_offer}",
             cores_decimal(cpu_offered),
@@ -1185,6 +1217,7 @@ fn worker_boxes(d: &Dashboard, w: &crate::health::WorkerItem, running: u64) -> S
         mem,
         mem_offered,
         bytes,
+        false,
         &format!(
             "Reserved by running jobs · {} configured",
             bytes(w.memory_bytes)
@@ -1208,8 +1241,22 @@ fn job_filter(name: &str, label: &str, values: impl Iterator<Item = String>) -> 
 /// The jobs table. The page's script sorts and filters its rows from their
 /// `data-` attributes, so the choices survive the refresh that replaces them.
 fn jobs_table(rows: &[&JobRow], with_log: bool) -> String {
-    let category = |r: &JobRow| r.category.clone().unwrap_or_else(|| "uncategorized".into());
-    let mut out = String::from("<div class=\"job-filters\">");
+    let category = |r: &JobRow| {
+        crate::fleet::effective_category(r.category.as_deref(), &r.profile, &r.class).to_string()
+    };
+    let bg_count = rows
+        .iter()
+        .filter(|r| {
+            crate::fleet::priority_bucket(&r.class, &r.profile) == "low-priority-background"
+        })
+        .count();
+    let fg_count = rows.len().saturating_sub(bg_count);
+    let mut out = format!(
+        "<div class=\"priority-summary\">Priority classes: \
+         <strong>{fg_count} foreground/normal</strong> · \
+         <strong>{bg_count} low-priority background</strong> (backfill/soak)</div>\
+         <div class=\"job-filters\">"
+    );
     out += &job_filter("state", "State", rows.iter().map(|r| r.state.clone()));
     out += &job_filter("category", "Category", rows.iter().map(|r| category(r)));
     out += &job_filter("class", "Class", rows.iter().map(|r| r.class.clone()));
@@ -3130,7 +3177,10 @@ MemAvailable: 1248 kB"
         assert_eq!(duration(14 * 60000), "14 min");
         assert_eq!(duration(3 * 86400000 + 5 * 3600000), "3 d 5 h");
         assert_eq!(bar(1, 0), "");
-        assert!(bar(95, 100).contains("class=\"hot\""));
+        assert_eq!(utilization_tone(0, 0), ("util-none", None));
+        assert!(bar(95, 100).contains("class=\"util-good\""));
+        assert!(bar(70, 100).contains("class=\"util-warn\""));
+        assert!(bar(25, 100).contains("class=\"util-low\""));
         assert!(bar(u64::MAX, u64::MAX).contains("value=\"100\""));
         for (ms, want) in [
             (0, "1970-01-01 00:00:00 UTC"),
