@@ -130,6 +130,207 @@ struct HostProbes {
     /// `CONTAINER_HOST` as the snapshot found it, carried along so
     /// the probes and the shape checks can't disagree about it.
     container_host: bool,
+    /// Latest CUDA smoke-test capability probe status (`passed | failed | pending`),
+    /// present only when `cfg.cuda_probe` is configured and enabled.
+    cuda_status: Option<&'static str>,
+}
+
+/// Convert worker `OciRunnerConfig` to its advertised wire form (`OciRunnerAd`).
+pub(crate) fn oci_runner_ad(oci: &shared::OciRunnerConfig) -> OciRunnerAd {
+    OciRunnerAd {
+        runtime: shared::GENERIC_OCI_PROFILE.into(),
+        classes: oci.classes.clone(),
+        placements: oci.placements.clone(),
+        networks: oci.networks.clone(),
+        limits: oci.limits.clone(),
+        allowed_image_prefixes: oci.allowed_image_prefixes.clone(),
+        allowed_digests: oci.allowed_digests.clone(),
+        allow_gpu: oci.allow_gpu,
+    }
+}
+
+/// Live worker-local state for the bounded CUDA smoke-test probe.
+#[derive(Clone, Debug)]
+struct CudaProbeState {
+    status: &'static str,
+    last_checked: Option<Instant>,
+}
+
+impl Default for CudaProbeState {
+    fn default() -> Self {
+        Self {
+            status: "pending",
+            last_checked: None,
+        }
+    }
+}
+
+/// Execute one bounded CUDA smoke-test probe with strict wall-clock timeout.
+/// Uses `cfg.argv` when provided, otherwise `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader`.
+pub(crate) fn run_cuda_smoke_probe(probe: &shared::CudaProbeConfig) -> Result<String, String> {
+    let default_argv = [
+        "nvidia-smi".to_string(),
+        "--query-gpu=name,memory.total".to_string(),
+        "--format=csv,noheader".to_string(),
+    ];
+    let argv: &[String] = if probe.argv.is_empty() {
+        &default_argv
+    } else {
+        &probe.argv
+    };
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cuda-probe-spawn: {}: {e}", argv[0]))?;
+    let deadline = Instant::now() + Duration::from_secs(probe.timeout_secs.clamp(1, 120));
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "cuda-probe-timeout: exceeded {}s",
+                        probe.timeout_secs
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cuda-probe-wait: {e}"));
+            }
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("cuda-probe-output: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into());
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!(
+            "cuda-probe-exit-{code}: {}",
+            truncate_str(&clean_text(&msg), 200)
+        ));
+    }
+    let first = stdout.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        return Err("cuda-probe-empty: smoke command exited 0 with empty stdout".into());
+    }
+    Ok(truncate_str(&clean_text(first), 200))
+}
+
+/// Refresh the CUDA smoke-test probe at startup or when idle between GPU jobs.
+/// NEVER runs while any GPU job is active on this worker.
+fn maybe_refresh_cuda_probe(ctx: &Ctx, running: &[RunningJob]) {
+    let Some(probe) = ctx.cfg.cuda_probe.as_ref().filter(|p| p.enabled) else {
+        return;
+    };
+    if running.iter().any(|j| j.is_gpu) {
+        return;
+    }
+    let due = {
+        let st = lock_recover(&ctx.cuda_probe);
+        st.last_checked
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(probe.interval_secs))
+    };
+    if !due {
+        return;
+    }
+    let res = run_cuda_smoke_probe(probe);
+    let mut st = lock_recover(&ctx.cuda_probe);
+    let prev = st.status;
+    st.last_checked = Some(Instant::now());
+    match res {
+        Ok(detail) => {
+            st.status = "passed";
+            if prev != "passed" {
+                eprintln!("farmd worker: CUDA smoke-test probe PASSED ({detail})");
+            }
+        }
+        Err(reason) => {
+            st.status = "failed";
+            if prev != "failed" {
+                eprintln!(
+                    "farmd worker: CUDA smoke-test probe FAILED — GPU eligibility gated off ({reason})"
+                );
+            }
+        }
+    }
+}
+
+/// Synthesize a hardened rootless-Podman `Profile` for a job routed to the
+/// generic signed-OCI runner (`profile == "podman-oci"`).
+fn synthesize_oci_profile(cfg: &WorkerConfig, job: &Job) -> Result<Option<Profile>, String> {
+    if job.spec.profile != shared::GENERIC_OCI_PROFILE {
+        return Ok(None);
+    }
+    let Some(oci) = cfg.oci_runner.as_ref() else {
+        return Err("podman-oci runner not configured on this worker".into());
+    };
+    let placement = if job.spec.background() {
+        "background"
+    } else {
+        "foreground"
+    };
+    if !oci.classes.contains(&job.spec.class) || !oci.placements.iter().any(|p| p == placement) {
+        return Err(format!(
+            "podman-oci runner does not allow class {} placement {placement}",
+            job.spec.class
+        ));
+    }
+    if !oci.networks.iter().any(|n| n == &job.spec.network) {
+        return Err(format!(
+            "network-{}-not-configured: podman-oci allows {:?}",
+            job.spec.network, oci.networks
+        ));
+    }
+    let Some(img) = job.spec.oci_image.as_deref() else {
+        return Err("podman-oci job missing digest-pinned oci_image".into());
+    };
+    let ad = oci_runner_ad(oci);
+    if !ad.admits_image(img) {
+        return Err(format!(
+            "oci-image-not-allowed: {img:?} is not admitted by this worker's signed/allowlisted OCI policy"
+        ));
+    }
+    let wants_gpu = is_gpu_spec(&job.spec.profile, &job.spec.requirements);
+    if wants_gpu && (!oci.allow_gpu || cfg.gpu_memory_bytes.unwrap_or(0) == 0) {
+        return Err("podman-oci runner on this worker does not permit GPU jobs".into());
+    }
+    let mut executor = executor::Executor {
+        kind: "podman".into(),
+        image: Some(img.to_string()),
+        binary: oci.binary.clone(),
+        pids: oci.pids,
+        storage_root: oci.storage_root.clone(),
+        writable_rootfs: false,
+        limits: oci.limits.clone(),
+        ..executor::Executor::default()
+    };
+    if wants_gpu {
+        executor.devices = oci.gpu_devices.clone();
+    }
+    Ok(Some(Profile {
+        argv: vec![],
+        classes: oci.classes.clone(),
+        placements: oci.placements.clone(),
+        executor,
+        network: job.spec.network.clone(),
+        cpuset: false,
+    }))
 }
 
 /// Distinct allowlisted grants across every profile, by path.
@@ -142,16 +343,41 @@ fn configured_devices(cfg: &WorkerConfig) -> Vec<executor::DeviceGrant> {
             }
         }
     }
+    if let Some(oci) = cfg.oci_runner.as_ref() {
+        for g in &oci.gpu_devices {
+            if executor::device_label(&g.path).is_some() && !out.iter().any(|d| d.path == g.path) {
+                out.push(g.clone());
+            }
+        }
+    }
     out
 }
 /// Labels a probe earned: configured on some profile and opened on
 /// this host. Never typed, never carried from a stale config.
-fn generated_labels(cfg: &WorkerConfig, probes: &DeviceProbes) -> Vec<String> {
-    configured_devices(cfg)
+fn generated_labels(
+    cfg: &WorkerConfig,
+    probes: &DeviceProbes,
+    cuda_status: Option<&str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = configured_devices(cfg)
         .iter()
         .filter(|g| matches!(probes.get(&g.path), Some(Ok(_))))
         .filter_map(|g| executor::device_label(&g.path).map(String::from))
-        .collect()
+        .collect();
+    if cfg.oci_runner.is_some()
+        && !cfg.labels.iter().any(|l| l == shared::GENERIC_OCI_PROFILE)
+        && !out.iter().any(|l| l == shared::GENERIC_OCI_PROFILE)
+    {
+        out.push(shared::GENERIC_OCI_PROFILE.into());
+    }
+    if cfg.cuda_probe.as_ref().is_some_and(|p| p.enabled) && cuda_status == Some("passed") {
+        for label in ["cuda", "cuda-verified"] {
+            if !cfg.labels.iter().any(|l| l == label) && !out.iter().any(|l| l == label) {
+                out.push(label.into());
+            }
+        }
+    }
+    out
 }
 /// Why this profile refuses a job over devices, if so: a required
 /// device the profile never granted, or a granted device whose
@@ -241,7 +467,7 @@ fn image_refusal(
     probes: &ImageProbes,
     now: Instant,
 ) -> Option<String> {
-    if !profile.executor.probes_image() {
+    if name == shared::GENERIC_OCI_PROFILE || !profile.executor.probes_image() {
         return None;
     }
     let Some(verdict) = probes.get(name) else {
@@ -598,7 +824,7 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
     let cfg: WorkerConfig =
         serde_json::from_str(text).map_err(|e| format!("worker config {}: {e}", path.display()))?;
     if !(1..=256).contains(&cfg.slots)
-        || cfg.profiles.is_empty()
+        || (cfg.profiles.is_empty() && cfg.oci_runner.is_none())
         || cfg.profiles.len() > 64
         || cfg.cpus > 100_000
         || cfg.memory_bytes > 1 << 55
@@ -630,6 +856,65 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
     }
     if let Some(u) = cfg.cas_peer_url.as_deref() {
         crate::cas_resolver::validate_peer_base_url(u).map_err(|e| format!("bad-config: {e}"))?;
+    }
+    if let Some(probe) = cfg.cuda_probe.as_ref() {
+        if !(1..=120).contains(&probe.timeout_secs)
+            || !(10..=86_400).contains(&probe.interval_secs)
+            || probe.argv.len() > 32
+            || probe.argv.iter().any(|a| a.is_empty() || a.len() > 4096)
+        {
+            return Err(
+                "bad-config: cuda_probe timeout_secs must be 1..=120, interval_secs 10..=86400, argv <= 32"
+                    .into(),
+            );
+        }
+    }
+    if let Some(oci) = cfg.oci_runner.as_ref() {
+        let ad = oci_runner_ad(oci);
+        if !ad.valid() || !(16..=65_536).contains(&oci.pids) {
+            return Err(
+                "bad-config: oci_runner requires valid classes, placements, networks (none|egress), pids 16..=65536, and non-empty allowed_image_prefixes or allowed_digests"
+                    .into(),
+            );
+        }
+        if oci
+            .binary
+            .as_deref()
+            .is_some_and(|b| b.is_empty() || b.starts_with('-'))
+        {
+            return Err("bad-config: oci_runner has invalid binary".into());
+        }
+        if oci.storage_root.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err("bad-config: oci_runner storage_root must be absolute".into());
+        }
+        if oci.limits == shared::LIMITS_WALL_TIMEOUT_ONLY && cfg.slots != 1 {
+            return Err(format!(
+                "limits-wall-timeout-slots: oci_runner names wall-timeout-only on a {}-slot worker (want slots 1)",
+                cfg.slots
+            ));
+        }
+        if !oci.gpu_devices.is_empty() {
+            if !oci.allow_gpu {
+                return Err("bad-config: oci_runner gpu_devices requires allow_gpu=true".into());
+            }
+            if cfg.allowed_submitters.is_empty() {
+                return Err(
+                    "bad-config: oci_runner gpu_devices requires non-empty allowed_submitters"
+                        .into(),
+                );
+            }
+            for net in &oci.networks {
+                if let Some(e) = executor::device_shape_error(
+                    &oci.gpu_devices,
+                    "podman",
+                    net,
+                    cfg.governor.is_some(),
+                    false,
+                ) {
+                    return Err(format!("{e} (oci_runner)"));
+                }
+            }
+        }
     }
     // A device label is generated by a probe that opened the device,
     // never typed beside it.
@@ -983,6 +1268,8 @@ struct Ctx {
     image_gates: Arc<ImageGates>,
     /// Manifest claims produced once at startup, off the claim loop.
     manifests: Arc<Mutex<BTreeMap<String, ManifestAd>>>,
+    /// Bounded CUDA smoke-test capability probe state (idle-only refreshes).
+    cuda_probe: Arc<Mutex<CudaProbeState>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1220,6 +1507,11 @@ fn start_image_probes(cfg: &WorkerConfig, cache: Arc<Mutex<ImageCache>>) {
 /// minute, which is what the device cache already did.
 fn host_snapshot(ctx: &Ctx) -> HostProbes {
     let container_host = executor::container_host_set();
+    let cuda_status = if ctx.cfg.cuda_probe.as_ref().is_some_and(|p| p.enabled) {
+        Some(lock_recover(&ctx.cuda_probe).status)
+    } else {
+        None
+    };
     // The image probes ride along under a service too: the probe
     // goes through the same CLI and endpoint a job would, so its
     // verdict is about the store that would actually run the job,
@@ -1232,6 +1524,7 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
             identities: IdentityProbes::new(),
             images,
             container_host,
+            cuda_status,
         };
     }
     let devices = {
@@ -1261,6 +1554,7 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
         identities,
         images,
         container_host,
+        cuda_status,
     }
 }
 
@@ -1309,6 +1603,7 @@ pub(crate) struct RunningJob {
     class: String,
     res: Resources,
     cpus: Option<Vec<u32>>,
+    is_gpu: bool,
 }
 type Running = Vec<RunningJob>;
 
@@ -1438,16 +1733,32 @@ fn admit(
         return Admission::Duplicate;
     }
     let r = &job.spec.resources;
-    let profile = cfg.profiles.get(&job.spec.profile).filter(|p| {
-        p.classes.contains(&job.spec.class)
-            && p.placements.iter().any(|x| {
-                x == if job.spec.background() {
-                    "background"
-                } else {
-                    "foreground"
-                }
-            })
-    });
+    let mut oci_refusal: Option<String> = None;
+    let synthesized_oci: Option<Profile> = if job.spec.profile == shared::GENERIC_OCI_PROFILE {
+        match synthesize_oci_profile(cfg, job) {
+            Ok(p) => p,
+            Err(e) => {
+                oci_refusal = Some(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let profile: Option<&Profile> = if job.spec.profile == shared::GENERIC_OCI_PROFILE {
+        synthesized_oci.as_ref()
+    } else {
+        cfg.profiles.get(&job.spec.profile).filter(|p| {
+            p.classes.contains(&job.spec.class)
+                && p.placements.iter().any(|x| {
+                    x == if job.spec.background() {
+                        "background"
+                    } else {
+                        "foreground"
+                    }
+                })
+        })
+    };
     let presence_budget = resolve_presence_budget(cfg, now_ms());
     let bounds = gov
         .map(|g| g.bounds(cfg.slots, cfg.disk_bytes))
@@ -1500,7 +1811,7 @@ fn admit(
     // The generated label is worker-global, so it is necessary but
     // not sufficient: this profile's own grants, against the cached
     // probe, decide. Refusal requeues and burns no attempt.
-    let generated = generated_labels(cfg, &probes.devices);
+    let generated = generated_labels(cfg, &probes.devices, probes.cuda_status);
     let device = profile.and_then(|p| {
         device_refusal(
             &job.spec.profile,
@@ -1618,6 +1929,14 @@ fn admit(
     {
         Some("vetoed here: the local veto stands".to_string())
     } else if is_gpu_job_request(profile, &job.spec.profile, &job.spec.requirements)
+        && cfg.cuda_probe.as_ref().is_some_and(|p| p.enabled)
+        && probes.cuda_status != Some("passed")
+    {
+        Some(format!(
+            "cuda-probe-unhealthy: GPU eligibility gated off (status={})",
+            probes.cuda_status.unwrap_or("pending")
+        ))
+    } else if is_gpu_job_request(profile, &job.spec.profile, &job.spec.requirements)
         && presence_budget
             .as_ref()
             .and_then(|b| b.limits.as_ref())
@@ -1626,6 +1945,8 @@ fn admit(
             })
     {
         Some("gpu-paused-in-current-mode: GPU jobs wait while desktop is active/Light".to_string())
+    } else if oci_refusal.is_some() {
+        oci_refusal
     } else if job.spec.background() && r.exclusive {
         Some("exclusive-background-refused: background never takes a worker alone".into())
     } else if !job.spec.background() && used.primary_slots >= cfg.slots {
@@ -1752,11 +2073,14 @@ fn admit(
                     return Admission::Refused(e);
                 }
             }
+            let job_is_gpu =
+                is_gpu_job_request(Some(&profile), &job.spec.profile, &job.spec.requirements);
             running.push(RunningJob {
                 key: (job.id.clone(), generation),
                 class: job.spec.admission_key().into(),
                 res: r.clone(),
                 cpus: cpus.clone(),
+                is_gpu: job_is_gpu,
             });
             if gov.is_some() {
                 // Before this attempt's image exists, not only after an
@@ -1851,10 +2175,13 @@ pub fn run_with_token_file(
         images: Arc::new(Mutex::new(ImageCache::default())),
         image_gates: Arc::new(Mutex::new(BTreeMap::new())),
         manifests: Arc::new(Mutex::new(BTreeMap::new())),
+        cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
     prune_attempts(&ctx.cfg, &[]);
+    // Run the initial bounded CUDA smoke-test probe at startup while 0 jobs run.
+    maybe_refresh_cuda_probe(&ctx, &[]);
     let _peer_cas = match ctx.cfg.cas_peer_bind.as_deref() {
         Some(bind_addr) => {
             let store = cas_store(&ctx.cfg)?;
@@ -2021,14 +2348,19 @@ pub fn run_with_token_file(
                 }
             }
         }
+        {
+            let snap = running.lock().unwrap().clone();
+            maybe_refresh_cuda_probe(&ctx, &snap);
+        }
         let mut probes = host_snapshot(&ctx);
         let ad = advertise_probed(
             &ctx.cfg,
             &running.lock().unwrap(),
             ctx.governor.as_ref(),
-            &generated_labels(&ctx.cfg, &probes.devices),
+            &generated_labels(&ctx.cfg, &probes.devices, probes.cuda_status),
             &ctx.manifests.lock().unwrap(),
             &probes.images,
+            probes.cuda_status,
         );
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
@@ -2169,7 +2501,20 @@ pub(crate) fn advertise(
     generated: &[String],
     manifests: &BTreeMap<String, ManifestAd>,
 ) -> Advertisement {
-    advertise_probed(cfg, running, gov, generated, manifests, &ImageProbes::new())
+    let cuda_status = cfg
+        .cuda_probe
+        .as_ref()
+        .filter(|p| p.enabled)
+        .map(|_| "pending");
+    advertise_probed(
+        cfg,
+        running,
+        gov,
+        generated,
+        manifests,
+        &ImageProbes::new(),
+        cuda_status,
+    )
 }
 
 const PRESENCE_MAX_AGE_MS: u64 = 90_000;
@@ -2416,6 +2761,7 @@ fn advertise_probed(
     generated: &[String],
     manifests: &BTreeMap<String, ManifestAd>,
     images: &ImageProbes,
+    cuda_status: Option<&str>,
 ) -> Advertisement {
     let presence_budget = resolve_presence_budget(cfg, now_ms());
     let vetoed = cfg.veto_file.as_ref().is_some_and(|p| p.exists())
@@ -2519,9 +2865,12 @@ fn advertise_probed(
     } else {
         (free_milli, free_memory)
     };
+    let cuda_probe_gated_off =
+        cfg.cuda_probe.as_ref().is_some_and(|p| p.enabled) && cuda_status != Some("passed");
     let (gpu_memory_bytes, free_gpu_memory_bytes) = match cfg.gpu_memory_bytes {
         Some(total_gpu) => {
             let free = if vetoed
+                || cuda_probe_gated_off
                 || mode_offer
                     .as_ref()
                     .is_some_and(|offer| offer.gpu_compute_percent == 0)
@@ -2617,6 +2966,12 @@ fn advertise_probed(
         } else {
             None
         },
+        cuda_probe_status: if cfg.cuda_probe.as_ref().is_some_and(|p| p.enabled) {
+            Some(cuda_status.unwrap_or("pending").to_string())
+        } else {
+            None
+        },
+        oci_runner: cfg.oci_runner.as_ref().map(oci_runner_ad),
     }
 }
 
@@ -5990,7 +6345,7 @@ mod tests {
                 &cfg,
                 &[],
                 None,
-                &generated_labels(&cfg, &ok),
+                &generated_labels(&cfg, &ok, None),
                 &BTreeMap::new()
             )
             .labels,
@@ -6001,7 +6356,7 @@ mod tests {
                 &cfg,
                 &[],
                 None,
-                &generated_labels(&cfg, &bad),
+                &generated_labels(&cfg, &bad, None),
                 &BTreeMap::new()
             )
             .labels,
@@ -6012,7 +6367,7 @@ mod tests {
                 &cfg,
                 &[],
                 None,
-                &generated_labels(&cfg, &service),
+                &generated_labels(&cfg, &service, None),
                 &BTreeMap::new()
             )
             .labels,
@@ -6446,7 +6801,7 @@ mod tests {
             ("twin".into(), expired_verdict(Ok(()))),
         ]
         .into();
-        let ad = advertise_probed(&cfg, &[], None, &[], &BTreeMap::new(), &images);
+        let ad = advertise_probed(&cfg, &[], None, &[], &BTreeMap::new(), &images, None);
         assert!(ad.can_claim, "a partly cold worker stopped polling");
         assert_eq!(
             ad.profiles
@@ -7599,6 +7954,7 @@ mod tests {
             class: "ci".into(),
             res: res(600_000_000),
             cpus: None,
+            is_gpu: false,
         }];
         assert_eq!(
             advertise(&cfg, &running, Some(&gov), &[], &BTreeMap::new()).free_memory_bytes,
@@ -7928,6 +8284,7 @@ mod tests {
             validate: None,
             placement: "foreground".into(),
             category: None,
+            oci_image: None,
         };
 
         // 1. Define & validate a 2-stage DAG (`n0` builder -> `n1` shard) with CAS artifact edge.
@@ -8180,6 +8537,7 @@ mod tests {
             validate: None,
             placement: "foreground".into(),
             category: None,
+            oci_image: None,
         };
         let manifest = GraphManifest {
             schema: GRAPH_SCHEMA.into(),
@@ -8306,6 +8664,7 @@ mod tests {
             images: Arc::new(Mutex::new(ImageCache::default())),
             image_gates: Arc::new(Mutex::new(BTreeMap::new())),
             manifests: Arc::new(Mutex::new(BTreeMap::new())),
+            cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
         };
         let attempt1 = dir.join("attempt1");
         std::fs::create_dir_all(&attempt1).unwrap();
@@ -8433,6 +8792,7 @@ mod tests {
             validate: None,
             placement: "foreground".into(),
             category: None,
+            oci_image: None,
         };
 
         // Submit 3-node fan-out DAG: n0 (producer on worker-a) -> n1 (same-zone eu-hel1) & n2 (cross-zone us-ash).
@@ -8578,6 +8938,7 @@ mod tests {
                 images: Arc::new(Mutex::new(ImageCache::default())),
                 image_gates: Arc::new(Mutex::new(BTreeMap::new())),
                 manifests: Arc::new(Mutex::new(BTreeMap::new())),
+                cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
             }
         };
 
@@ -8731,6 +9092,438 @@ mod tests {
         std::fs::write(&bin, b"elf").unwrap();
         let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
         assert_eq!(resolve_live_exe(deleted), bin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cuda_smoke_probe_gates_gpu_eligibility_and_skips_active_gpu_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-cuda-probe-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Direct bounded probe checks: pass, fail, empty stdout, and timeout kill.
+        let ok_probe = shared::CudaProbeConfig {
+            enabled: true,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo RTX-5080,16384MiB".into(),
+            ],
+            timeout_secs: 5,
+            interval_secs: 60,
+        };
+        assert_eq!(
+            run_cuda_smoke_probe(&ok_probe).unwrap(),
+            "RTX-5080,16384MiB"
+        );
+
+        let fail_probe = shared::CudaProbeConfig {
+            enabled: true,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo no-gpu >&2; exit 2".into(),
+            ],
+            timeout_secs: 5,
+            interval_secs: 60,
+        };
+        assert!(run_cuda_smoke_probe(&fail_probe)
+            .unwrap_err()
+            .contains("cuda-probe-exit-2"));
+
+        let empty_probe = shared::CudaProbeConfig {
+            enabled: true,
+            argv: vec!["/bin/true".into()],
+            timeout_secs: 5,
+            interval_secs: 60,
+        };
+        assert!(run_cuda_smoke_probe(&empty_probe)
+            .unwrap_err()
+            .contains("cuda-probe-empty"));
+
+        let hang_probe = shared::CudaProbeConfig {
+            enabled: true,
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 10".into()],
+            timeout_secs: 1,
+            interval_secs: 60,
+        };
+        assert!(run_cuda_smoke_probe(&hang_probe)
+            .unwrap_err()
+            .contains("cuda-probe-timeout"));
+
+        // 2. Worker config with cuda_probe enabled: fail-closed when pending/failed, open when passed.
+        let marker = dir.join("probe-ran.marker");
+        let cfg_path = dir.join("worker.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "state_dir": dir.join("state"),
+                "slots": 2,
+                "cpus": 8,
+                "memory_bytes": 16u64 << 30,
+                "disk_bytes": 20u64 << 30,
+                "gpu_memory_bytes": 16u64 << 30,
+                "cuda_probe": {
+                    "enabled": true,
+                    "argv": ["/bin/sh", "-c", format!("echo ok > {}; echo RTX-5080", marker.display())],
+                    "timeout_secs": 5,
+                    "interval_secs": 10
+                },
+                "profiles": {
+                    "nn-train-cuda": {"argv": ["/bin/true"], "classes": ["batch"]},
+                    "cpu-work": {"argv": ["/bin/true"], "classes": ["backfill"]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = load_config(&cfg_path).unwrap();
+
+        let ad_failed = advertise_probed(
+            &cfg,
+            &[],
+            None,
+            &generated_labels(&cfg, &DeviceProbes::new(), Some("failed")),
+            &BTreeMap::new(),
+            &ImageProbes::new(),
+            Some("failed"),
+        );
+        validate_ad(&ad_failed).unwrap();
+        assert_eq!(ad_failed.cuda_probe_status.as_deref(), Some("failed"));
+        assert_eq!(ad_failed.free_gpu_memory_bytes, Some(0));
+        assert!(!ad_failed.labels.iter().any(|l| l == "cuda"));
+        assert!(!ad_failed.labels.iter().any(|l| l == "cuda-verified"));
+
+        let ad_passed = advertise_probed(
+            &cfg,
+            &[],
+            None,
+            &generated_labels(&cfg, &DeviceProbes::new(), Some("passed")),
+            &BTreeMap::new(),
+            &ImageProbes::new(),
+            Some("passed"),
+        );
+        validate_ad(&ad_passed).unwrap();
+        assert_eq!(ad_passed.cuda_probe_status.as_deref(), Some("passed"));
+        assert_eq!(ad_passed.free_gpu_memory_bytes, Some(16u64 << 30));
+        assert!(ad_passed.labels.iter().any(|l| l == "cuda"));
+        assert!(ad_passed.labels.iter().any(|l| l == "cuda-verified"));
+
+        // Admission gates GPU job when probe failed, permits CPU job, permits GPU job when passed.
+        let mk_job = |id: &str, profile: &str, class: &str| -> Job {
+            serde_json::from_value(json!({
+                "schema":"farmd/job/v1","id":id,"sequence":1,"submitter":"me","body_sha256":"0".repeat(64),
+                "state":"running","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+                "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+                "result_reason":null,"exit_code":null,"progress":null,
+                "spec":{
+                    "idempotency_key":id,"label":id,"class":class,"profile":profile,
+                    "input":{"kind":"none"},
+                    "resources":{"cpus":2,"memory_bytes":1u64 << 30,"disk_bytes":0,"exclusive":false},
+                    "requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]
+                }
+            }))
+            .unwrap()
+        };
+        let gpu_job = mk_job("job-gpu", "nn-train-cuda", "batch");
+        let cpu_job = mk_job("job-cpu", "cpu-work", "backfill");
+
+        let mut running: Running = vec![];
+        let failed_probes = HostProbes {
+            cuda_status: Some("failed"),
+            ..HostProbes::default()
+        };
+        match admit(&cfg, None, &mut running, &gpu_job, 1, &failed_probes) {
+            Admission::Refused(r) => assert!(r.contains("cuda-probe-unhealthy"), "{r}"),
+            _ => panic!("GPU job must be refused when CUDA probe failed"),
+        }
+        assert!(matches!(
+            admit(&cfg, None, &mut running, &cpu_job, 1, &failed_probes),
+            Admission::Admitted(_, _)
+        ));
+        running.clear();
+        let passed_probes = HostProbes {
+            cuda_status: Some("passed"),
+            ..HostProbes::default()
+        };
+        assert!(matches!(
+            admit(&cfg, None, &mut running, &gpu_job, 1, &passed_probes),
+            Admission::Admitted(_, _)
+        ));
+        assert!(running[0].is_gpu);
+
+        // 3. Idle-only refresh invariant: NEVER probes while a GPU job is running!
+        let ctx = Ctx {
+            addr: "127.0.0.1:1".into(),
+            server_key: "0".repeat(64),
+            token: "tok".into(),
+            #[cfg(target_os = "linux")]
+            gpu_duty_disabled: Arc::new(AtomicBool::new(false)),
+            cfg,
+            governor: None,
+            bundles: Arc::new(BundleCache::new(dir.join("bundles"), 0)),
+            devices: Arc::new(Mutex::new((None, BTreeMap::new()))),
+            identities: Arc::new(Mutex::new((None, BTreeMap::new()))),
+            images: Arc::new(Mutex::new(ImageCache::default())),
+            image_gates: Arc::new(Mutex::new(BTreeMap::new())),
+            manifests: Arc::new(Mutex::new(BTreeMap::new())),
+            cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
+        };
+        maybe_refresh_cuda_probe(&ctx, &running);
+        assert!(
+            !marker.exists(),
+            "CUDA probe MUST NOT run while a GPU job is active"
+        );
+        assert_eq!(lock_recover(&ctx.cuda_probe).status, "pending");
+
+        // Once GPU job finishes (idle), probe runs and flips status -> passed!
+        maybe_refresh_cuda_probe(&ctx, &[]);
+        assert!(marker.exists(), "CUDA probe should run once idle");
+        assert_eq!(lock_recover(&ctx.cuda_probe).status, "passed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generic_signed_oci_runner_routes_by_resources_without_profiles() {
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-oci-runner-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        let selfplay_img = format!("localhost/deepscry-selfplay@sha256:{digest_a}");
+        let ci_img = format!("ghcr.io/deepscryai/validate@sha256:{digest_b}");
+        let untrusted_img = format!("docker.io/evil/miner@sha256:{}", "c".repeat(64));
+
+        // Small 2-CPU / 2-GiB box with ZERO legacy profiles — only `oci_runner`.
+        let small_path = dir.join("small.json");
+        std::fs::write(
+            &small_path,
+            json!({
+                "state_dir": dir.join("small-state"),
+                "slots": 1,
+                "cpus": 2,
+                "memory_bytes": 2u64 << 30,
+                "disk_bytes": 10u64 << 30,
+                "oci_runner": {
+                    "classes": ["backfill", "ci"],
+                    "networks": ["none"],
+                    "allowed_image_prefixes": ["localhost/deepscry-", "ghcr.io/deepscryai/"],
+                    "allow_gpu": false
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let small_cfg = load_config(&small_path).unwrap();
+        assert!(small_cfg.profiles.is_empty());
+        let small_ad = advertise_probed(
+            &small_cfg,
+            &[],
+            None,
+            &generated_labels(&small_cfg, &DeviceProbes::new(), None),
+            &BTreeMap::new(),
+            &ImageProbes::new(),
+            None,
+        );
+        validate_ad(&small_ad).unwrap();
+        assert!(small_ad.labels.iter().any(|l| l == "podman-oci"));
+
+        // Big 16-CPU / 32-GiB / 16-GiB-GPU box with `oci_runner` (`allow_gpu: true`) + CUDA probe.
+        let big_path = dir.join("big.json");
+        std::fs::write(
+            &big_path,
+            json!({
+                "state_dir": dir.join("big-state"),
+                "slots": 4,
+                "cpus": 16,
+                "memory_bytes": 32u64 << 30,
+                "disk_bytes": 100u64 << 30,
+                "gpu_memory_bytes": 16u64 << 30,
+                "cuda_probe": {"enabled": true},
+                "oci_runner": {
+                    "classes": ["backfill", "ci", "batch"],
+                    "networks": ["none"],
+                    "allowed_image_prefixes": ["localhost/deepscry-", "ghcr.io/deepscryai/"],
+                    "allowed_digests": [digest_b.clone()],
+                    "allow_gpu": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let big_cfg = load_config(&big_path).unwrap();
+        let big_ad_unverified = advertise_probed(
+            &big_cfg,
+            &[],
+            None,
+            &generated_labels(&big_cfg, &DeviceProbes::new(), Some("failed")),
+            &BTreeMap::new(),
+            &ImageProbes::new(),
+            Some("failed"),
+        );
+        let big_ad_verified = advertise_probed(
+            &big_cfg,
+            &[],
+            None,
+            &generated_labels(&big_cfg, &DeviceProbes::new(), Some("passed")),
+            &BTreeMap::new(),
+            &ImageProbes::new(),
+            Some("passed"),
+        );
+
+        let mk_spec = |key: &str,
+                       class: &str,
+                       cpus: u64,
+                       mem_gib: u64,
+                       img: Option<&str>,
+                       reqs: Vec<&str>| SubmitBody {
+            idempotency_key: key.into(),
+            label: key.into(),
+            class: class.into(),
+            profile: shared::GENERIC_OCI_PROFILE.into(),
+            input: Input {
+                kind: "none".into(),
+                blob_sha256: None,
+                commit: None,
+                tree: None,
+            },
+            resources: Resources {
+                cpus,
+                cpu_millicores: None,
+                memory_bytes: mem_gib << 30,
+                disk_bytes: 0,
+                exclusive: false,
+            },
+            requirements: reqs.into_iter().map(String::from).collect(),
+            timeout_secs: 600,
+            max_attempts: 1,
+            outputs: vec![],
+            network: "none".into(),
+            classification: "undecided".into(),
+            approval_ref: None,
+            validate: None,
+            placement: "foreground".into(),
+            category: Some("self-play".into()),
+            oci_image: img.map(String::from),
+        };
+
+        // Spec validation rejects missing or mutable-tag oci_image.
+        assert!(validate_spec(&mk_spec("bad1", "backfill", 2, 1, None, vec![]), false).is_err());
+        assert!(validate_spec(
+            &mk_spec(
+                "bad2",
+                "backfill",
+                2,
+                1,
+                Some("localhost/deepscry-selfplay:latest"),
+                vec![]
+            ),
+            false
+        )
+        .is_err());
+
+        let sp_spec = mk_spec("sp", "backfill", 2, 1, Some(&selfplay_img), vec![]);
+        let ci_spec = mk_spec("ci", "ci", 8, 16, Some(&ci_img), vec![]);
+        let evil_spec = mk_spec("evil", "backfill", 1, 1, Some(&untrusted_img), vec![]);
+        let gpu_spec = mk_spec("gpu", "batch", 4, 8, Some(&ci_img), vec!["cuda"]);
+        validate_spec(&sp_spec, false).unwrap();
+        validate_spec(&ci_spec, false).unwrap();
+        validate_spec(&gpu_spec, false).unwrap();
+
+        // Small box takes self-play by emergent CPU/RAM, rejects 8-CPU CI, rejects untrusted image, rejects GPU.
+        assert!(crate::server::static_fit(&small_ad, &sp_spec, "me"));
+        assert!(!crate::server::static_fit(&small_ad, &ci_spec, "me"));
+        assert!(!crate::server::static_fit(&small_ad, &evil_spec, "me"));
+        assert!(!crate::server::static_fit(&small_ad, &gpu_spec, "me"));
+
+        // Big box takes all three statically, and admits GPU job ONLY once CUDA probe passes.
+        assert!(crate::server::static_fit(&big_ad_verified, &sp_spec, "me"));
+        assert!(crate::server::static_fit(&big_ad_verified, &ci_spec, "me"));
+        assert!(crate::server::static_fit(&big_ad_verified, &gpu_spec, "me"));
+
+        let gpu_job: Job = serde_json::from_value(json!({
+            "schema":"farmd/job/v1","id":"job-oci-gpu","sequence":1,"submitter":"me","body_sha256":"0".repeat(64),
+            "state":"queued","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+            "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+            "result_reason":null,"exit_code":null,"progress":null,
+            "spec": gpu_spec
+        }))
+        .unwrap();
+        let sp_job: Job = serde_json::from_value(json!({
+            "schema":"farmd/job/v1","id":"job-oci-sp","sequence":2,"submitter":"me","body_sha256":"0".repeat(64),
+            "state":"queued","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+            "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+            "result_reason":null,"exit_code":null,"progress":null,
+            "spec": sp_spec
+        }))
+        .unwrap();
+
+        // Server current_fit & worker admit both refuse GPU job until CUDA probe passes.
+        assert!(!crate::server::static_fit(&small_ad, &gpu_spec, "me"));
+        assert_eq!(big_ad_unverified.free_gpu_memory_bytes, Some(0));
+        let mut running: Running = vec![];
+        match admit(
+            &big_cfg,
+            None,
+            &mut running,
+            &gpu_job,
+            1,
+            &HostProbes {
+                cuda_status: Some("failed"),
+                ..HostProbes::default()
+            },
+        ) {
+            Admission::Refused(r) => assert!(r.contains("cuda-probe-unhealthy"), "{r}"),
+            _ => panic!("expected CUDA refusal on unverified GPU worker"),
+        }
+        // Once CUDA probe passed, synthesized hardened podman profile is admitted with empty argv (image ENTRYPOINT) & read-only rootfs.
+        match admit(
+            &big_cfg,
+            None,
+            &mut running,
+            &gpu_job,
+            1,
+            &HostProbes {
+                cuda_status: Some("passed"),
+                ..HostProbes::default()
+            },
+        ) {
+            Admission::Admitted(prof, _) => {
+                assert_eq!(prof.executor.kind, "podman");
+                assert_eq!(prof.executor.image.as_deref(), Some(ci_img.as_str()));
+                assert!(!prof.executor.writable_rootfs);
+                assert!(prof.argv.is_empty());
+                assert_eq!(prof.network, "none");
+            }
+            other => panic!(
+                "expected admission, got {:?}",
+                matches!(other, Admission::Duplicate)
+            ),
+        }
+        // Small box admits self-play OCI job directly without any named profile!
+        let mut small_running: Running = vec![];
+        assert!(matches!(
+            admit(
+                &small_cfg,
+                None,
+                &mut small_running,
+                &sp_job,
+                1,
+                &HostProbes::default()
+            ),
+            Admission::Admitted(_, _)
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

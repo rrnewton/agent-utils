@@ -1140,22 +1140,32 @@ fn worker_boxes(d: &Dashboard, w: &crate::health::WorkerItem, running: u64) -> S
         mem_offered,
         w.free_memory_bytes,
     );
+    let cuda_bit = match w.cuda_probe_status.as_deref() {
+        Some("passed") => " · CUDA probe passed",
+        Some("failed") => " · CUDA probe FAILED (GPU gated off)",
+        Some("pending") => " · CUDA probe pending",
+        _ => "",
+    };
     let gpu_bit = match (caps, w.free_gpu_memory_bytes, w.gpu_memory_bytes) {
         (Some(cap), _, _) if cap.gpu_memory_bytes.is_some() => {
             let vram = bytes(cap.gpu_memory_bytes.unwrap_or(0));
             if cap.gpu_compute_percent == 0 {
-                format!(" · GPU compute paused · {vram} VRAM limit")
+                format!(" · GPU compute paused · {vram} VRAM limit{cuda_bit}")
             } else {
                 format!(
-                    " · {vram} VRAM limit · {}% GPU compute duty",
+                    " · {vram} VRAM limit · {}% GPU compute duty{cuda_bit}",
                     cap.gpu_compute_percent
                 )
             }
         }
         (_, Some(free), Some(total)) if total > 0 => {
-            format!(" · {} of {} GPU offered", bytes(free), bytes(total))
+            format!(
+                " · {} of {} GPU offered{cuda_bit}",
+                bytes(free),
+                bytes(total)
+            )
         }
-        _ => String::new(),
+        _ => cuda_bit.to_string(),
     };
     let cap_label = if caps.is_some() {
         "mode cap".into()
@@ -3095,6 +3105,7 @@ MemAvailable: 1248 kB"
                     budget_percent: Some(50),
                     budget_reason: Some("desktop-active".into()),
                     mode_offer: None,
+                    cuda_probe_status: None,
                 },
                 crate::health::WorkerItem {
                     id: "srv1".into(),
@@ -3116,6 +3127,7 @@ MemAvailable: 1248 kB"
                     budget_percent: None,
                     budget_reason: None,
                     mode_offer: None,
+                    cuda_probe_status: None,
                 },
             ],
             items_omitted: 0,
@@ -3129,6 +3141,15 @@ MemAvailable: 1248 kB"
         assert!(page.contains("href=\"https://farm.example.com\""), "{page}");
         assert!(page.contains("No farm jobs running"), "{page}");
         assert!(!page.contains("Idle · Full"), "{page}");
+
+        // Failed CUDA probe status renders clearly on the worker card.
+        let mut bad_doc = doc.clone();
+        bad_doc.health.workers.as_mut().unwrap().items[0].cuda_probe_status = Some("failed".into());
+        let bad_page = render(&bad_doc);
+        assert!(
+            bad_page.contains("CUDA probe FAILED (GPU gated off)"),
+            "{bad_page}"
+        );
     }
 
     #[test]

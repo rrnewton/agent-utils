@@ -1764,6 +1764,8 @@ impl HtCondorScheduler {
                     mode_offer: None,
                     net_zone: None,
                     cas_peer_url: None,
+                    cuda_probe_status: None,
+                    oci_runner: None,
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.
@@ -6728,6 +6730,7 @@ mod tests {
             outputs: outputs.iter().map(|s| s.to_string()).collect(),
             validate: None,
             category: None,
+            oci_image: None,
         };
 
         let manifest = crate::dag::GraphManifest {

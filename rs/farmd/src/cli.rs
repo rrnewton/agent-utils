@@ -1777,6 +1777,7 @@ fn submit(rest: &[String]) -> Result<(), String> {
             "class",
             "placement",
             "profile",
+            "oci-image",
             "bundle",
             "commit",
             "tree",
@@ -1824,11 +1825,17 @@ fn submit(rest: &[String]) -> Result<(), String> {
             vec![],
         ),
     };
+    let oci_image = o.get("oci-image").map(String::from);
+    let profile = match o.get("profile") {
+        Some(p) => p.into(),
+        None if oci_image.is_some() => shared::GENERIC_OCI_PROFILE.into(),
+        None => o.req("profile")?.into(),
+    };
     let spec = SubmitBody {
         idempotency_key: o.req("idempotency-key")?.into(),
         label: o.get("label").unwrap_or(o.req("idempotency-key")?).into(),
         class: o.get("class").unwrap_or("ci").into(),
-        profile: o.req("profile")?.into(),
+        profile,
         input,
         resources: Resources {
             cpus: match o.get("cpu-millicores") {
@@ -1853,6 +1860,7 @@ fn submit(rest: &[String]) -> Result<(), String> {
         validate: None,
         placement: o.get("placement").unwrap_or("foreground").into(),
         category: o.get("category").map(String::from),
+        oci_image,
     };
     print(&backend(&o)?.submit(&spec, &blob)?);
     Ok(())

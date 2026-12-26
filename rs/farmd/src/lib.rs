@@ -523,6 +523,23 @@ pub struct SubmitBody {
     /// Farmd only groups and filters by it; it means nothing to scheduling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// Digest-pinned OCI image (`name@sha256:<64hex>`) for jobs submitted
+    /// against the generic signed-OCI runner (`profile == "podman-oci"`).
+    /// Omitted on legacy named-profile jobs so wire serialization stays unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_image: Option<String>,
+}
+
+/// Cross-platform check whether a job spec requests GPU/CUDA execution.
+pub(crate) fn is_gpu_spec(profile_name: &str, requirements: &[String]) -> bool {
+    let lower_profile = profile_name.to_ascii_lowercase();
+    if lower_profile.contains("gpu") || lower_profile.contains("cuda") {
+        return true;
+    }
+    requirements.iter().any(|r| {
+        let lower = r.to_ascii_lowercase();
+        lower.contains("gpu") || lower.contains("cuda") || lower.contains("nvidia")
+    })
 }
 
 /// Whether `s` can be a job category: 1 to 64 of `[a-zA-Z0-9._-]`.
@@ -1280,6 +1297,86 @@ pub struct ModeOffer {
     pub gpu_compute_percent: u8,
 }
 
+/// Advertised generic signed-OCI runner capability (`podman-oci`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OciRunnerAd {
+    /// Canonical runtime name (`"podman-oci"`).
+    pub runtime: String,
+    /// Classes permitted on this runner.
+    pub classes: Vec<String>,
+    /// Placements permitted (`foreground`, `background`).
+    #[serde(default = "foregrounds", skip_serializing_if = "only_foreground")]
+    pub placements: Vec<String>,
+    /// Network modes permitted (`none`, optionally `egress`).
+    pub networks: Vec<String>,
+    /// Limits policy (`cgroup` or `wall-timeout-only`).
+    #[serde(default = "limits_cgroup", skip_serializing_if = "is_limits_cgroup")]
+    pub limits: String,
+    /// Allowed digest-pinned image repository prefixes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_image_prefixes: Vec<String>,
+    /// Allowed exact 64-hex SHA-256 image digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_digests: Vec<String>,
+    /// Whether this runner accepts GPU/CUDA OCI jobs (still gated by CUDA probe).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_gpu: bool,
+}
+
+impl OciRunnerAd {
+    /// Whether `image` is strictly digest-pinned AND admitted by this worker's
+    /// digest or prefix allowlist.
+    pub fn admits_image(&self, image: &str) -> bool {
+        if !shared::digest_pinned_image(image) {
+            return false;
+        }
+        let digest_hex = image.split_once("@sha256:").map(|(_, h)| h).unwrap_or("");
+        if self.allowed_digests.iter().any(|d| d == digest_hex) {
+            return true;
+        }
+        self.allowed_image_prefixes
+            .iter()
+            .any(|prefix| !prefix.is_empty() && image.starts_with(prefix))
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.runtime == shared::GENERIC_OCI_PROFILE
+            && !self.classes.is_empty()
+            && self.classes.len() <= CLASSES.len()
+            && self.classes.iter().all(|c| CLASSES.contains(&c.as_str()))
+            && unique(&self.classes)
+            && !self.placements.is_empty()
+            && self.placements.len() <= 2
+            && self
+                .placements
+                .iter()
+                .all(|p| matches!(p.as_str(), "foreground" | "background"))
+            && unique(&self.placements)
+            && !self.networks.is_empty()
+            && self.networks.len() <= 2
+            && self
+                .networks
+                .iter()
+                .all(|n| matches!(n.as_str(), "none" | "egress"))
+            && unique(&self.networks)
+            && matches!(
+                self.limits.as_str(),
+                shared::LIMITS_CGROUP | shared::LIMITS_WALL_TIMEOUT_ONLY
+            )
+            && (!self.allowed_image_prefixes.is_empty() || !self.allowed_digests.is_empty())
+            && self.allowed_image_prefixes.len() <= 64
+            && self
+                .allowed_image_prefixes
+                .iter()
+                .all(|p| !p.is_empty() && bounded(p, 256) && !p.starts_with('-'))
+            && unique(&self.allowed_image_prefixes)
+            && self.allowed_digests.len() <= 128
+            && self.allowed_digests.iter().all(|d| sha256_id(d))
+            && unique(&self.allowed_digests)
+    }
+}
+
 /// What a worker advertises on every claim poll, vetoed and full included,
 /// so `queue --explain` reads the same records the claim pass reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1356,6 +1453,14 @@ pub struct Advertisement {
     /// advertised when this worker runs an active `PeerCasServer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cas_peer_url: Option<String>,
+    /// Closed CUDA smoke-test capability probe status (`passed | failed | pending`),
+    /// present when the worker has `cuda_probe` enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_probe_status: Option<String>,
+    /// Single generic signed-OCI runner capability (`podman-oci`), absent on
+    /// legacy profile-only workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_runner: Option<OciRunnerAd>,
 }
 
 impl Advertisement {
@@ -1672,6 +1777,20 @@ pub fn validate_spec(spec: &SubmitBody, stored: bool) -> Result<(), String> {
     if spec.category.as_deref().is_some_and(|c| !valid_category(c)) {
         return Err(bad("job category (1 to 64 of a-z A-Z 0-9 . _ -)"));
     }
+    if spec.profile == shared::GENERIC_OCI_PROFILE {
+        let Some(img) = spec.oci_image.as_deref() else {
+            return Err(bad(
+                "podman-oci profile requires a digest-pinned oci_image (name@sha256:<64hex>)",
+            ));
+        };
+        if !shared::digest_pinned_image(img) {
+            return Err(bad(
+                "oci_image must be digest-pinned (name@sha256:<64 lowercase hex>, no mutable tag)",
+            ));
+        }
+    } else if spec.oci_image.is_some() {
+        return Err(bad("oci_image is only valid with profile \"podman-oci\""));
+    }
     if !safe_id(&spec.idempotency_key)
         || !safe_id(&spec.profile)
         || spec.label.is_empty()
@@ -1954,6 +2073,14 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
             .cas_peer_url
             .as_deref()
             .is_some_and(|u| crate::cas_resolver::validate_peer_base_url(u).is_err())
+        || ad
+            .cuda_probe_status
+            .as_deref()
+            .is_some_and(|s| !shared::valid_cuda_probe_status(s))
+        || ad.oci_runner.as_ref().is_some_and(|oci| {
+            !oci.valid()
+                || (oci.limits == shared::LIMITS_WALL_TIMEOUT_ONLY && ad.slots != 1)
+        })
         || ad.free_cpus > ad.cpus
         || ad.free_memory_bytes > ad.memory_bytes
         || ad.free_disk_bytes > ad.disk_bytes
@@ -1983,7 +2110,7 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || !unique(&ad.labels)
         || ad.allowed_submitters.len() > 256
         || ad.allowed_submitters.iter().any(|s| !safe_id(s))
-        || ad.profiles.is_empty()
+        || (ad.profiles.is_empty() && ad.oci_runner.is_none())
         || ad.profiles.iter().any(|p| {
             p.placements.is_empty()
                 || p.placements.len() > 2
