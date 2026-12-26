@@ -3777,6 +3777,7 @@ impl Sink {
                     .and_then(|thread| thread.reply_count);
                 crate::threads::ThreadSummary {
                     class: None,
+                    system: None,
                     id: record.thread_id,
                     title: crate::threads::root_title(&message),
                     reply_count: record.reply_count.or(counted),

@@ -83,6 +83,7 @@ fn message(at_ms: i64, text: &str) -> Message {
 fn thread_record(root: &MessageId, is_root: bool, count: Option<u64>) -> MessageThread {
     MessageThread {
         class: None,
+        system: None,
         id: root.as_str().to_owned(),
         root_message_id: Some(root.clone()),
         is_root,

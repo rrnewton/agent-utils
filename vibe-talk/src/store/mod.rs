@@ -1448,6 +1448,18 @@ pub struct Pin {
     /// [`crate::model::Message::upstream_app_url`]'s rules. `#481 slack-app-deep-link`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_app_url: Option<String>,
+    /// This server's system class for the pinned message's thread, decided
+    /// when the pin is SERVED and never stored (`#3453
+    /// vibe-talk-system-messages`), by [`crate::threads::MessageThread::system`]'s
+    /// rules. A snapshot outlives the classification it was taken under, so
+    /// storing the stamp would let a surfaced thread's pin go on reading as
+    /// infrastructure; the route decides it afresh, which is also what lets
+    /// a page mark a shown system pin whose thread it doesn't hold elsewhere.
+    /// Absent is an ordinary message, a surfaced thread's included, and a pin
+    /// this server couldn't place in a thread at all. No route stamps one
+    /// yet; this build only defines the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<crate::system_threads::SystemThread>,
 }
 
 /// A channel's pins, and the revision they are at.
@@ -1514,6 +1526,79 @@ pub struct TranscriptThreadRow {
     pub class: crate::transcripts::ThreadClass,
     /// When this server decided it, Unix milliseconds.
     pub decided_ms: i64,
+}
+
+/// What a caller knows about one system thread (`#3453
+/// vibe-talk-system-messages`). The times aren't here on purpose: the store
+/// stamps its own records, so a caller can't backdate a decision or claim a
+/// thread surfaced before anybody joined it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemThreadRecord {
+    /// The thread, in its channel's namespace.
+    pub thread_id: String,
+    /// The class decided for it.
+    pub system: crate::system_threads::SystemThread,
+    /// The week the thread belongs to, for a kind that has one. `None` is a
+    /// caller that doesn't know it yet, or a kind with no week at all, and a
+    /// later sighting may backfill it.
+    pub week: Option<String>,
+    /// The root message, when the caller has seen it. A title decided from a
+    /// rootless summary has none, which is why this backfills too: without a
+    /// root id, an unanswered root can't be kept out of layout.
+    pub root_message_id: Option<MessageId>,
+}
+
+/// One system thread as it stands in the store (`#3453`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemThreadRow {
+    /// The channel the thread sits in.
+    pub channel: ChannelId,
+    /// The thread, in that channel's namespace.
+    pub thread_id: String,
+    /// The class standing for it, unknown kinds and sources included.
+    pub system: crate::system_threads::SystemThread,
+    /// See [`SystemThreadRecord::week`].
+    pub week: Option<String>,
+    /// See [`SystemThreadRecord::root_message_id`].
+    pub root_message_id: Option<MessageId>,
+    /// When this server first decided it, Unix milliseconds. A later
+    /// sighting never moves it, because the earliest own root is what
+    /// answers for a week that somehow holds two.
+    pub decided_ms: i64,
+    /// When the owner joined the thread and it became ordinary, if they
+    /// have. Terminal: no recording clears it, so a title re-read can't
+    /// hide a thread the owner is reading.
+    pub surfaced_ms: Option<i64>,
+}
+
+/// Fold one sighting into a system thread that already stands.
+///
+/// Only an own record upgrades the class, and only over something that isn't
+/// one already, so a title read back later can't downgrade this server's own
+/// thread into a guess. Missing facts backfill in every case, since the
+/// first sighting is often the one that knew least, and neither time is
+/// touched.
+///
+/// An own record also corrects a standing week or root id when it brings
+/// one, even over an own row. A reply can backfill a wrong root before this
+/// server records the real one — or after an own record that knew no root —
+/// and keeping the wrong id would go on hiding an arbitrary message in
+/// layout and refusing its dismissal. A fact the record doesn't bring
+/// preserves what's standing, and the kind isn't corrected own-over-own,
+/// since nothing here re-decides what sort of infrastructure a thread is.
+/// SQLite spells the same merge in its conflict clause; the shared lattice
+/// check is what catches the two drifting apart.
+pub(crate) fn merge_system_thread(row: &mut SystemThreadRow, record: &SystemThreadRecord) {
+    let own = record.system.source == crate::system_threads::SOURCE_OWN_RECORD;
+    if own && row.system.source != crate::system_threads::SOURCE_OWN_RECORD {
+        row.system = record.system.clone();
+    }
+    if row.week.is_none() || (own && record.week.is_some()) {
+        row.week.clone_from(&record.week);
+    }
+    if row.root_message_id.is_none() || (own && record.root_message_id.is_some()) {
+        row.root_message_id.clone_from(&record.root_message_id);
+    }
 }
 
 /// What one thread pin or unpin did.
@@ -2911,6 +2996,60 @@ pub trait StateStore: Send + Sync {
     /// read, so it doesn't scan the whole index to judge one channel.
     async fn transcript_thread_ids(&self, channel: &ChannelId) -> Result<Vec<String>, StoreError>;
 
+    /// Record one system thread, and answer what stands (`#3453
+    /// vibe-talk-system-messages`).
+    ///
+    /// Idempotent, which is what lets every read that meets a fixed title
+    /// say so without first asking. An own record upgrades a title row and
+    /// corrects a standing week or root id it brings with it, a missing
+    /// fact backfills, and neither `decided_ms` nor
+    /// `surfaced_ms` ever moves — so recording a thread the owner has
+    /// already joined answers the surfaced row rather than hiding it again.
+    /// There's no uniqueness by week: a restore that leaves two own roots
+    /// for one week mustn't turn the second request into an error.
+    async fn record_system_thread(
+        &self,
+        channel: &ChannelId,
+        record: &SystemThreadRecord,
+    ) -> Result<SystemThreadRow, StoreError>;
+
+    /// One system thread as it stands, surfaced rows included.
+    async fn system_thread(
+        &self,
+        channel: &ChannelId,
+        thread_id: &str,
+    ) -> Result<Option<SystemThreadRow>, StoreError>;
+
+    /// Every system thread in one channel, by thread id. Surfaced rows come
+    /// too, because a stored row is exactly what stops a title re-read from
+    /// hiding a thread again, and the classifier can't partition what it
+    /// can't see.
+    async fn system_threads(&self, channel: &ChannelId)
+        -> Result<Vec<SystemThreadRow>, StoreError>;
+
+    /// This server's own definition thread for one week, when it has one.
+    ///
+    /// Own records only. That's the boundary that keeps a title somebody
+    /// else posted from being adopted as this server's thread, and it's why
+    /// the title signal needs no sender check. Surfaced rows count, since
+    /// the request loop still needs the week's thread after the owner joins
+    /// it, and the earliest of several wins.
+    async fn definition_thread(
+        &self,
+        channel: &ChannelId,
+        week: &str,
+    ) -> Result<Option<SystemThreadRow>, StoreError>;
+
+    /// Make one system thread ordinary for good, and answer what stands.
+    /// The first surfacing's instant is the one that stays, and `None` means
+    /// no row stands at all, which makes record-before-surface the caller's
+    /// visible obligation rather than a silent no-op.
+    async fn surface_system_thread(
+        &self,
+        channel: &ChannelId,
+        thread_id: &str,
+    ) -> Result<Option<SystemThreadRow>, StoreError>;
+
     /// Set one thread's explicit pin state. Idempotent.
     async fn set_thread_pin(
         &self,
@@ -4111,5 +4250,334 @@ pub(crate) mod lattice_checks {
             store.forget_read_mark(&channel).await,
             Err(super::StoreError::NotFound)
         ));
+    }
+
+    /// Wait until the store's clock has moved past `at`, so a test can tell
+    /// "kept the first instant" from "wrote the same millisecond again"
+    /// without sleeping for a guessed duration.
+    async fn clock_past(at: i64) {
+        while super::now_ms() <= at {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// One system thread's whole life (`#3453`): a title decided from
+    /// almost nothing, facts backfilling as reads learn them, this server's
+    /// own record upgrading it, a spoofed title never answering for a week,
+    /// two own roots answering the earliest, surfacing for good, and the
+    /// purge. Run against both backends because SQLite spells the merge in
+    /// SQL and the fake spells it in Rust, and this is what catches the two
+    /// drifting apart.
+    pub(crate) async fn system_threads_stick_and_surface_for_good(store: &dyn StateStore) {
+        use crate::system_threads::{
+            SystemThread, GLOSSARY_DEFINITIONS, SOURCE_OWN_RECORD, SOURCE_TITLE,
+        };
+
+        let channel = ChannelId("chan".to_owned());
+        let other = ChannelId("elsewhere".to_owned());
+        let sighting =
+            |thread_id: &str, kind: &str, source: &str, week: Option<&str>, root: Option<&str>| {
+                super::SystemThreadRecord {
+                    thread_id: thread_id.to_owned(),
+                    system: SystemThread {
+                        kind: kind.to_owned(),
+                        source: source.to_owned(),
+                    },
+                    week: week.map(str::to_owned),
+                    root_message_id: root.map(|id| MessageId(id.to_owned())),
+                }
+            };
+        let title = |thread_id, week, root| {
+            sighting(thread_id, GLOSSARY_DEFINITIONS, SOURCE_TITLE, week, root)
+        };
+        let own = |thread_id, week, root| {
+            sighting(
+                thread_id,
+                GLOSSARY_DEFINITIONS,
+                SOURCE_OWN_RECORD,
+                week,
+                root,
+            )
+        };
+
+        // A rootless summary's title is the weakest sighting there is.
+        let first = store
+            .record_system_thread(&channel, &title("m-week", None, None))
+            .await
+            .expect("the title inserts");
+        assert_eq!(first.system.source, SOURCE_TITLE);
+        assert_eq!(first.week, None);
+        assert_eq!(first.root_message_id, None);
+        assert_eq!(first.surfaced_ms, None);
+        assert!(first.decided_ms > 0, "the store stamped no time");
+        clock_past(first.decided_ms).await;
+
+        // A reply backfills a root id that isn't the real one, and the next
+        // title sighting backfills a week that's wrong beside it. Neither
+        // moves the decision, and a later sighting's claim doesn't replace
+        // either: a sighting isn't the record that gets to correct anything.
+        let rooted = store
+            .record_system_thread(&channel, &title("m-week", None, Some("root-wrong")))
+            .await
+            .expect("the root backfills");
+        assert_eq!(
+            rooted.root_message_id.as_ref().map(MessageId::as_str),
+            Some("root-wrong")
+        );
+        assert_eq!(rooted.decided_ms, first.decided_ms);
+        let again = store
+            .record_system_thread(
+                &channel,
+                &title("m-week", Some("2026-12-14"), Some("root-other")),
+            )
+            .await
+            .expect("the same title again");
+        assert_eq!(again.week.as_deref(), Some("2026-12-14"));
+        assert_eq!(
+            again.root_message_id.as_ref().map(MessageId::as_str),
+            Some("root-wrong"),
+            "a standing root id was replaced by a sighting"
+        );
+        assert_eq!(again.decided_ms, first.decided_ms);
+        assert_eq!(again.surfaced_ms, None);
+
+        // This server's own record upgrades the class and corrects both
+        // facts it brings. Keeping the wrong root would go on hiding an
+        // arbitrary message in layout and refusing its dismissal, which is
+        // exactly what the record of the real root has to undo. The
+        // decision's instant still doesn't move.
+        let upgraded = store
+            .record_system_thread(&channel, &own("m-week", Some("2026-12-21"), Some("root-1")))
+            .await
+            .expect("an own record upgrades");
+        assert_eq!(upgraded.system.source, SOURCE_OWN_RECORD);
+        assert_eq!(upgraded.week.as_deref(), Some("2026-12-21"));
+        assert_eq!(
+            upgraded.root_message_id.as_ref().map(MessageId::as_str),
+            Some("root-1"),
+            "an own record couldn't correct a root a reply got wrong"
+        );
+        assert_eq!(upgraded.decided_ms, first.decided_ms);
+        // A fact an own record doesn't bring stands, and a conflicting title
+        // afterwards changes neither fact nor the class.
+        let bare = store
+            .record_system_thread(&channel, &own("m-week", None, None))
+            .await
+            .expect("an own record bringing nothing");
+        assert_eq!(bare.week.as_deref(), Some("2026-12-21"));
+        assert_eq!(
+            bare.root_message_id.as_ref().map(MessageId::as_str),
+            Some("root-1")
+        );
+        let downgrade = store
+            .record_system_thread(
+                &channel,
+                &title("m-week", Some("2026-12-14"), Some("root-wrong")),
+            )
+            .await
+            .expect("a title read back later");
+        assert_eq!(
+            downgrade.system.source, SOURCE_OWN_RECORD,
+            "a title downgraded this server's own thread into a guess"
+        );
+        assert_eq!(downgrade.week.as_deref(), Some("2026-12-21"));
+        assert_eq!(
+            downgrade.root_message_id.as_ref().map(MessageId::as_str),
+            Some("root-1")
+        );
+
+        // The kind upgrades with the source, and an unknown kind and source
+        // from a newer build read back exactly as they stand.
+        store
+            .record_system_thread(
+                &channel,
+                &sighting("kind-upgrade", "old_kind", SOURCE_TITLE, None, None),
+            )
+            .await
+            .expect("an older kind");
+        let rekindled = store
+            .record_system_thread(&channel, &own("kind-upgrade", Some("2027-01-04"), None))
+            .await
+            .expect("an own record re-kinds");
+        assert_eq!(rekindled.system.kind, GLOSSARY_DEFINITIONS);
+        // An own record corrects an own row too, since a wrong root can
+        // backfill after an own record that knew none. The kind isn't
+        // re-decided own-over-own.
+        let corrected = store
+            .record_system_thread(
+                &channel,
+                &sighting(
+                    "kind-upgrade",
+                    "another_kind",
+                    SOURCE_OWN_RECORD,
+                    Some("2027-01-11"),
+                    Some("root-k"),
+                ),
+            )
+            .await
+            .expect("an own record over an own row");
+        assert_eq!(corrected.system.kind, GLOSSARY_DEFINITIONS);
+        assert_eq!(corrected.week.as_deref(), Some("2027-01-11"));
+        assert_eq!(
+            corrected.root_message_id.as_ref().map(MessageId::as_str),
+            Some("root-k")
+        );
+        let future = store
+            .record_system_thread(
+                &channel,
+                &sighting(
+                    "future",
+                    "cache_maintenance",
+                    "scheduled_job",
+                    None,
+                    Some("root-f"),
+                ),
+            )
+            .await
+            .expect("a kind this build doesn't know");
+        assert_eq!(future.system.kind, "cache_maintenance");
+        assert_eq!(
+            store.system_thread(&channel, "future").await.expect("read"),
+            Some(future)
+        );
+
+        // A title somebody else posted hides by default, and that's all it
+        // does: the week's thread is an own record or it's nothing.
+        store
+            .record_system_thread(
+                &channel,
+                &title("spoof", Some("2026-12-28"), Some("root-s")),
+            )
+            .await
+            .expect("a spoofed title");
+        assert_eq!(
+            store
+                .definition_thread(&channel, "2026-12-28")
+                .await
+                .expect("ask for the week"),
+            None,
+            "a spoofed title was adopted as this server's own thread"
+        );
+
+        // Two own roots for one week, as a restore can leave behind. The
+        // second sorts first by id, so only the decision's instant can be
+        // what's answering.
+        clock_past(first.decided_ms).await;
+        store
+            .record_system_thread(
+                &channel,
+                &own("a-second-own", Some("2026-12-21"), Some("root-2")),
+            )
+            .await
+            .expect("a second own root isn't an error");
+        let weeks = store
+            .definition_thread(&channel, "2026-12-21")
+            .await
+            .expect("ask")
+            .expect("the week's thread");
+        assert_eq!(weeks.thread_id, "m-week", "the earliest own root wins");
+
+        // Channels don't share rows, thread ids notwithstanding.
+        store
+            .record_system_thread(&other, &title("m-week", Some("2026-12-21"), None))
+            .await
+            .expect("the same thread id elsewhere");
+        assert_eq!(
+            store
+                .definition_thread(&other, "2026-12-21")
+                .await
+                .expect("ask"),
+            None
+        );
+        let listed = store.system_threads(&channel).await.expect("list");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|row| row.thread_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a-second-own", "future", "kind-upgrade", "m-week", "spoof"],
+            "one channel's rows, by thread id"
+        );
+
+        // Surfacing needs a row to surface, and the first surfacing is the
+        // one that stands.
+        assert_eq!(
+            store
+                .surface_system_thread(&channel, "never-classed")
+                .await
+                .expect("surface nothing"),
+            None,
+            "record-before-surface is the caller's obligation, said out loud"
+        );
+        let surfaced = store
+            .surface_system_thread(&channel, "m-week")
+            .await
+            .expect("surface")
+            .expect("a row stands");
+        let at = surfaced.surfaced_ms.expect("surfaced");
+        clock_past(at).await;
+        let twice = store
+            .surface_system_thread(&channel, "m-week")
+            .await
+            .expect("surface again")
+            .expect("a row stands");
+        assert_eq!(twice.surfaced_ms, Some(at), "the first surfacing stays");
+        assert_eq!(twice.decided_ms, first.decided_ms);
+
+        // A surfaced thread stays findable and stays ordinary. The request
+        // loop still needs the week's thread, the classifier still needs
+        // the row that vetoes re-hiding, and no recording clears it.
+        let weeks = store
+            .definition_thread(&channel, "2026-12-21")
+            .await
+            .expect("ask")
+            .expect("a surfaced week's thread is still the week's thread");
+        assert_eq!(weeks.thread_id, "m-week");
+        assert_eq!(weeks.surfaced_ms, Some(at));
+        for sighted in [
+            title("m-week", Some("2026-12-21"), Some("root-1")),
+            own("m-week", Some("2026-12-21"), Some("root-1")),
+        ] {
+            let standing = store
+                .record_system_thread(&channel, &sighted)
+                .await
+                .expect("record after surfacing");
+            assert_eq!(
+                standing.surfaced_ms,
+                Some(at),
+                "a recording hid a thread the owner had joined"
+            );
+            assert_eq!(standing.decided_ms, first.decided_ms);
+            assert_eq!(standing.system.source, SOURCE_OWN_RECORD);
+        }
+        assert!(
+            store
+                .system_threads(&channel)
+                .await
+                .expect("list")
+                .iter()
+                .any(|row| row.thread_id == "m-week" && row.surfaced_ms == Some(at)),
+            "surfaced rows are listed too"
+        );
+
+        store.purge_everything().await.expect("purge");
+        assert!(store
+            .system_threads(&channel)
+            .await
+            .expect("list")
+            .is_empty());
+        assert!(store.system_threads(&other).await.expect("list").is_empty());
+        assert_eq!(
+            store.system_thread(&channel, "m-week").await.expect("read"),
+            None
+        );
+        assert_eq!(
+            store
+                .definition_thread(&channel, "2026-12-21")
+                .await
+                .expect("ask"),
+            None,
+            "the purge kept a system thread"
+        );
     }
 }

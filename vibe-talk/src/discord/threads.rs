@@ -167,6 +167,7 @@ impl NativeThread {
             .to_string();
         Ok(ThreadSummary {
             class: None,
+            system: None,
             hue: None,
             id: self.id.clone(),
             root: None,
@@ -1879,6 +1880,7 @@ fn confirm_bridge_post(
         None => {
             message.thread = Some(MessageThread {
                 class: None,
+                system: None,
                 hue: None,
                 display_name: None,
                 summary: None,
@@ -1918,12 +1920,18 @@ fn parse_bridge_summary(mut value: Value, channel: &ChannelId) -> Result<ThreadS
     // `#2812`: binding is this server's serve-time fact, never a bridge's claim — a bridge
     // copy saying `live` is stripped here and recomputed by the facts pass, as hue is.
     summary.binding = None;
+    // `#3453`: so is the system class, and it's decided from this server's
+    // own record or a title the classifier derives itself. A bridge
+    // asserting one could otherwise hide a thread, or hand the classifier a
+    // stamp to persist.
+    summary.system = None;
     if let Some(root) = &root {
         validate_bridge_message(root, channel, Some(&summary.id))?;
     }
     summary.root = root;
     if let Some(thread) = summary.root.as_mut().and_then(|root| root.thread.as_mut()) {
         thread.binding = None;
+        thread.system = None;
     }
     Ok(summary)
 }
@@ -2084,9 +2092,13 @@ mod tests {
             "id": "t1", "root": null, "title": "Thread", "reply_count": 1,
             "reply_count_exact": true, "updated_at": "2026-10-01T00:00:00Z",
             "binding": {"agent": "fake-agent", "state": "live", "source": "bridge"},
+            "system": {"kind": "glossary_definitions", "source": "own_record"},
         });
         let summary = parse_bridge_summary(value, &ChannelId("123".to_owned())).expect("parses");
         assert_eq!(summary.binding, None);
+        // `#3453`: a bridge can't hide a thread by claiming this server
+        // recorded it, either.
+        assert_eq!(summary.system, None);
     }
 
     struct Mock {
@@ -3246,6 +3258,7 @@ mod tests {
             posted.thread,
             Some(MessageThread {
                 class: None,
+                system: None,
                 hue: None,
                 display_name: None,
                 summary: None,

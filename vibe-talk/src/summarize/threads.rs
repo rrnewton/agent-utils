@@ -1377,6 +1377,7 @@ impl ThreadNames {
                 if may_write && !answered.contains(&id) {
                     let summary = ThreadSummary {
                         class: None,
+                        system: None,
                         id: id.clone(),
                         root: Some(message.clone()),
                         title: String::new(),
@@ -2342,6 +2343,7 @@ mod tests {
         let (state, _discord) = crate::testing::state();
         let snapshot = ThreadSummary {
             class: None,
+            system: None,
             hue: None,
             id: "t".to_owned(),
             root: None,
@@ -2636,6 +2638,7 @@ mod tests {
     fn a_thread_is_due_when_unnamed_and_then_on_the_schedule() {
         let thread = |replies: Option<u64>| ThreadSummary {
             class: None,
+            system: None,
             hue: None,
             id: "t".to_owned(),
             root: None,
@@ -2722,6 +2725,7 @@ mod tests {
         };
         let active_at = |seconds: i64| ThreadSummary {
             class: None,
+            system: None,
             hue: None,
             id: "t".to_owned(),
             root: None,
@@ -2758,6 +2762,7 @@ mod tests {
         );
         let unparseable = ThreadSummary {
             class: None,
+            system: None,
             hue: None,
             updated_at: "yesterday".to_owned(),
             ..active_at(0)

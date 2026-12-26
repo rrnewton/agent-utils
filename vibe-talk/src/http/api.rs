@@ -1518,6 +1518,11 @@ pub async fn client_config(
         },
         message_cache,
         client_settings_supported: true,
+        // `#3453`: the contract defines the fields, but no route stamps a
+        // system class or honours the flag yet, so claiming support would
+        // leave a newer page's toggle silently doing nothing. The slice
+        // that wires the routes turns this on.
+        system_messages_supported: false,
     }))
 }
 
@@ -4414,6 +4419,7 @@ pub async fn catchup_preview(
             through_id: fetched.messages.last().map(|message| message.id.clone()),
             truncated: fetched.truncation.is_truncated(),
             noise_hidden: fetched.noise_hidden,
+            system_hidden: 0,
             fetch_blocked: fetched.fetch_blocked,
         },
         unread,
@@ -4675,6 +4681,7 @@ pub async fn catchup(
         through_id: fetched.messages.last().map(|message| message.id.clone()),
         truncated: fetched.truncated(),
         noise_hidden: fetched.noise_hidden,
+        system_hidden: 0,
         fetch_blocked: fetched.fetch_blocked,
     };
     let model = state
@@ -5108,6 +5115,7 @@ pub async fn catchup_update(
         through_id: fetched.messages.last().map(|held| held.id.clone()),
         truncated: fetched.truncated(),
         noise_hidden: fetched.noise_hidden,
+        system_hidden: 0,
         fetch_blocked: fetched.fetch_blocked,
     };
     let stamp = crate::contract::CatchupStamp {
@@ -5358,6 +5366,7 @@ pub async fn catchup_new_summary(
         through_id: delta_messages.last().map(|held| held.id.clone()),
         truncated: fetched.truncated(),
         noise_hidden: 0,
+        system_hidden: 0,
         fetch_blocked: fetched.fetch_blocked,
     };
     let stamp = crate::contract::CatchupStamp {
@@ -7668,6 +7677,8 @@ pub const PURGED: &[&str] = &[
     "discuss_records",
     // `#1608 agent-transcripts-timeline`.
     "thread_class",
+    // `#3453 vibe-talk-system-messages`.
+    "system_thread",
     // `#1840 vibe-talk-draft-sync-across-devices`.
     "composer_drafts",
     "tool_journal",
@@ -8594,6 +8605,7 @@ fn fill_pin_links<'p>(
             .as_deref()
             .map(|id| crate::threads::MessageThread {
                 class: None,
+                system: None,
                 hue: None,
                 display_name: None,
                 summary: None,
@@ -12006,6 +12018,7 @@ mod transcript_exclusion_tests {
                 day: "2026-11-15".to_owned(),
                 source: crate::transcripts::ClassSource::Metadata,
             }),
+            system: None,
             hue: None,
             display_name: None,
             summary: None,

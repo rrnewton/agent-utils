@@ -775,6 +775,7 @@ async fn run_channel(
             through_id: messages.last().map(|message| message.id.clone()),
             truncated,
             noise_hidden: fetched.noise_hidden,
+            system_hidden: 0,
             fetch_blocked: fetched.fetch_blocked,
         },
         covered_ids,

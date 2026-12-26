@@ -389,6 +389,47 @@ impl StateStore for DisabledStore {
         refuse()
     }
 
+    async fn record_system_thread(
+        &self,
+        _: &ChannelId,
+        _: &super::SystemThreadRecord,
+    ) -> Result<super::SystemThreadRow, StoreError> {
+        // The refusal is the feature's own rule (`#3453`): with nowhere to
+        // record a classable thread, the request loop posts nothing.
+        refuse()
+    }
+
+    async fn system_thread(
+        &self,
+        _: &ChannelId,
+        _: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        refuse()
+    }
+
+    async fn system_threads(
+        &self,
+        _: &ChannelId,
+    ) -> Result<Vec<super::SystemThreadRow>, StoreError> {
+        refuse()
+    }
+
+    async fn definition_thread(
+        &self,
+        _: &ChannelId,
+        _: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        refuse()
+    }
+
+    async fn surface_system_thread(
+        &self,
+        _: &ChannelId,
+        _: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        refuse()
+    }
+
     async fn thread_pins(&self, _: &ChannelId) -> Result<ThreadPins, StoreError> {
         refuse()
     }
@@ -691,6 +732,38 @@ mod tests {
                 )
                 .await
                 .expect_err("record upstream clear"),
+            // `#3453`: no classable thread, so the request loop posts nothing.
+            store
+                .record_system_thread(
+                    &channel,
+                    &super::super::SystemThreadRecord {
+                        thread_id: "t1".to_owned(),
+                        system: crate::system_threads::SystemThread {
+                            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                            source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                        },
+                        week: Some("2026-12-21".to_owned()),
+                        root_message_id: Some(message.clone()),
+                    },
+                )
+                .await
+                .expect_err("record system thread"),
+            store
+                .system_thread(&channel, "t1")
+                .await
+                .expect_err("system thread"),
+            store
+                .system_threads(&channel)
+                .await
+                .expect_err("system threads"),
+            store
+                .definition_thread(&channel, "2026-12-21")
+                .await
+                .expect_err("definition thread"),
+            store
+                .surface_system_thread(&channel, "t1")
+                .await
+                .expect_err("surface system thread"),
             store.purge_everything().await.expect_err("purge"),
         ];
         for error in errors {

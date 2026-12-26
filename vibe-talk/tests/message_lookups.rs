@@ -62,6 +62,7 @@ fn thread_message(id: &str, n: i64, content: &str) -> Message {
         manual_labels: Vec::new(),
         thread: Some(MessageThread {
             class: None,
+            system: None,
             hue: None,
             display_name: None,
             summary: None,

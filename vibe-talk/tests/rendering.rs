@@ -127,6 +127,7 @@ impl ChatClient for Threaded {
         Ok(TimelinePage {
             threads: vec![ThreadSummary {
                 class: None,
+                system: None,
                 hue: None,
                 id: "t1".to_owned(),
                 root,

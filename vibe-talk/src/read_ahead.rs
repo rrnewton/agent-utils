@@ -847,6 +847,7 @@ mod tests {
             manual_labels: Vec::new(),
             thread: thread.map(|id| MessageThread {
                 class: None,
+                system: None,
                 hue: None,
                 display_name: None,
                 summary: None,

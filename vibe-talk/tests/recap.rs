@@ -60,6 +60,7 @@ fn message(
         manual_labels: Vec::new(),
         thread: thread.map(|(thread_id, is_root)| MessageThread {
             class: None,
+            system: None,
             hue: None,
             display_name: None,
             summary: None,
@@ -410,6 +411,7 @@ impl ChatClient for MainOnlyBackend {
                     .into_iter()
                     .map(|(id, held)| vibe_talk::threads::ThreadSummary {
                         class: None,
+                        system: None,
                         id,
                         root: None,
                         title: String::new(),

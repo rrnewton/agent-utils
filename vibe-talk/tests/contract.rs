@@ -113,6 +113,7 @@ fn threaded_message(id: &str) -> Message {
     Message {
         thread: Some(MessageThread {
             class: None,
+            system: None,
             hue: None,
             display_name: None,
             summary: None,
@@ -187,6 +188,7 @@ fn threaded_message(id: &str) -> Message {
 fn thread_summary(root: Option<Message>) -> ThreadSummary {
     ThreadSummary {
         class: None,
+        system: None,
         hue: None,
         id: "t1".into(),
         root,
@@ -209,6 +211,55 @@ fn thread_summary(root: Option<Message>) -> ThreadSummary {
         replies_done: None,
         binding: None,
     }
+}
+
+/// `#3453`: a system root of this server's own. Dedicated samples rather
+/// than a stamp on `threaded`, which timeline, search and live samples all
+/// reuse and would all turn into system rows.
+fn system_stamp() -> vibe_talk::system_threads::SystemThread {
+    vibe_talk::system_threads::SystemThread {
+        kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.into(),
+        source: vibe_talk::system_threads::SOURCE_OWN_RECORD.into(),
+    }
+}
+
+fn system_message() -> Message {
+    let mut held = threaded_message("304");
+    held.content = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    held.content_html = String::new();
+    held.heading = None;
+    held.edited_timestamp = None;
+    held.reply_to = None;
+    held.noise = false;
+    if let Some(thread) = &mut held.thread {
+        thread.system = Some(system_stamp());
+        thread.is_root = true;
+        thread.root_message_id = Some(MessageId("304".into()));
+        // Computed, none: the stamp clears a binding as `null`, because an
+        // absent key would leave the page holding the one it already had.
+        thread.binding = Some(None);
+    }
+    held
+}
+
+/// `#3453`: a shown system pin, on its own sample for the same reason. The
+/// threaded pin beside it is a truncated `(ops2) hello`, and making that
+/// the only threaded pin and a system root at once would prove less.
+fn system_pin() -> Pin {
+    let mut held = pin("304", true);
+    held.snapshot.content = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    held.snapshot.truncated = false;
+    held.snapshot.thread_id = Some("t1".into());
+    held.snapshot.thread_root = true;
+    held.system = Some(system_stamp());
+    held
+}
+
+fn system_summary() -> ThreadSummary {
+    let mut summary = thread_summary(Some(system_message()));
+    summary.title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    summary.system = Some(system_stamp());
+    summary
 }
 
 fn client_config(
@@ -398,6 +449,9 @@ fn client_config(
         message_cache: full.then(|| message_cache_status(true)),
         // `#457 settings-server-side`. Sent only when true, like its neighbours.
         client_settings_supported: full,
+        // `#3453`. Present in the full sample, absent in the other, as from a
+        // server that would ignore the flag.
+        system_messages_supported: full,
     }
 }
 
@@ -536,6 +590,8 @@ fn pin(id: &str, threaded: bool) -> Pin {
         upstream_app_url: threaded.then(|| {
             "slack://channel?team=T0123ABCD&id=C0123ABCD&message=1700000000.000100".into()
         }),
+        // `#3453`: absent on both ordinary samples; `system_pin` carries it.
+        system: None,
     }
 }
 
@@ -1288,8 +1344,14 @@ fn samples() -> Value {
                 manual_labels: vec!["#perf".into(), "merge queue".into()],
                 ..message("303")
             }),
+            // `#3453`: a system root, beside the ordinary rows above.
+            to(&system_message()),
         ],
-        "ThreadSummary": [to(&thread_summary(Some(plain.clone()))), to(&thread_summary(None))],
+        "ThreadSummary": [
+            to(&thread_summary(Some(plain.clone()))),
+            to(&thread_summary(None)),
+            to(&system_summary()),
+        ],
         "ThreadPinsResponse": [
             to(&ThreadPinsResponse {
                 channel: channel(),
@@ -1371,7 +1433,7 @@ fn samples() -> Value {
         "PinsResponse": [
             to(&PinsResponse {
                 channel: channel(),
-                pins: vec![pin("300", false), pin("301", true)],
+                pins: vec![pin("300", false), pin("301", true), system_pin()],
                 revision: 1_790_000_000_000,
                 limit: 100,
                 pins_notice: "pins are this server's own",
@@ -1907,6 +1969,7 @@ fn samples() -> Value {
                     through_id: Some(MessageId("1011".into())),
                     truncated: true,
                     noise_hidden: 1,
+                    system_hidden: 0,
                     fetch_blocked: false,
                 },
                 unread_ids: vec![MessageId("1010".into()), MessageId("1011".into())],
@@ -1947,6 +2010,7 @@ fn samples() -> Value {
                     through_id: None,
                     truncated: false,
                     noise_hidden: 0,
+                    system_hidden: 0,
                     fetch_blocked: false,
                 },
                 unread_ids: Vec::new(),
@@ -1985,6 +2049,10 @@ fn samples() -> Value {
                     through_id: Some(MessageId("1011".into())),
                     truncated: false,
                     noise_hidden: 1,
+                    // `#3453`: infrastructure inside the bounds, counted
+                    // rather than silently dropped. Zero elsewhere, so the
+                    // validators see it present and omitted.
+                    system_hidden: 3,
                     fetch_blocked: false,
                 },
                 unread: vec![
@@ -2014,6 +2082,7 @@ fn samples() -> Value {
                     through_id: Some(MessageId("1098".into())),
                     truncated: true,
                     noise_hidden: 0,
+                    system_hidden: 0,
                     fetch_blocked: false,
                 },
                 unread: vec![CatchupUnreadRef {
@@ -2039,6 +2108,7 @@ fn samples() -> Value {
                         through_id: Some(MessageId("1011".into())),
                         truncated: false,
                         noise_hidden: 1,
+                        system_hidden: 0,
                     fetch_blocked: false,
                     },
                     covered_ids: vec![MessageId("1010".into())],

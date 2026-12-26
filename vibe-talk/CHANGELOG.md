@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.26.0 — 2026-12-25
+
+The server gains the vocabulary for its own infrastructure threads, and nothing visible changes yet. A system class names the weekly glossary definition thread by an exact title with a real calendar date, with kind and source kept as open strings so a future kind still reads as system on an older page. The store records one row per thread in a new additive table outside the migration ladder: an own record upgrades a title sighting and corrects the facts it brings, missing facts backfill, surfacing is terminal, only own records answer for a week, a disabled store refuses, and the purge erases the table by name. The wire contract defines the whole shape at once — the stamp on threads, summaries and pins, the catchup coverage count, and a capability — with samples present and omitted and the generated page artifacts rebuilt. No route stamps a class or honours a flag in this build, so the capability stays false, every stamp stays absent, and the coverage count stays zero. A bridge, adapter or cache copy claiming a system class is scrubbed on the way in all the same, since only this server gets to decide one. Discuss, Daily, search, the agent tools, documents, the feed, layouts, live streams, read state and the page toggle still behave exactly as they did, and a hand-posted weekly title hides nothing. (#3453 vibe-talk-system-messages, with #3467–#3469 filed for the slices that follow)
+
 ## 0.25.2 — 2026-12-25
 
 A calibration fixture stops borrowing the real README's name, so the validation graph doesn't count the module as a reader of that file. (#3461 glossary-calibration)

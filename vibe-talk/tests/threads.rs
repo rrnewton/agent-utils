@@ -38,6 +38,7 @@ fn message(id: &str, content: &str, thread: bool) -> Message {
         manual_labels: Vec::new(),
         thread: thread.then(|| MessageThread {
             class: None,
+            system: None,
             hue: None,
             display_name: None,
             summary: None,
@@ -170,6 +171,7 @@ impl ChatClient for ThreadBackend {
         root.reactions = self.root_reactions.lock().unwrap().clone();
         let summary = ThreadSummary {
             class: None,
+            system: None,
             hue: None,
             id: THREAD.to_owned(),
             root: Some(root.clone()),
@@ -1212,6 +1214,7 @@ async fn a_channel_scoped_to_one_conversation_has_no_replies_outside_main_to_spe
     backend.seed("2", 0);
     *backend.scope.lock().unwrap() = Some(ThreadSummary {
         class: None,
+        system: None,
         hue: None,
         id: THREAD.to_owned(),
         root: None,

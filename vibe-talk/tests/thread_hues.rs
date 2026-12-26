@@ -42,6 +42,7 @@ fn message(id: &str, thread: &str, root: bool, minutes: u64) -> Message {
         manual_labels: Vec::new(),
         thread: Some(MessageThread {
             class: None,
+            system: None,
             hue: None,
             display_name: None,
             summary: None,
@@ -133,6 +134,7 @@ impl ChatClient for Backend {
             .enumerate()
             .map(|(i, thread)| ThreadSummary {
                 class: None,
+                system: None,
                 hue: None,
                 id: (*thread).to_owned(),
                 root: Some(messages[i].clone()),

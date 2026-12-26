@@ -893,9 +893,12 @@ pub fn parse_message(value: &serde_json::Value) -> Result<Message, ChatError> {
                 if thread.get("is_root").is_some() {
                     // `#2812`: binding is this server's serve-time fact; a bridge copy's
                     // claim is stripped at ingest, as hue is overwritten at serve time.
+                    // `#3453`: the system class goes the same way, which covers
+                    // bridge pages as well as bridge messages.
                     serde_json::from_value::<crate::threads::MessageThread>(thread.clone())
                         .map(|mut thread| {
                             thread.binding = None;
+                            thread.system = None;
                             thread
                         })
                         .map_err(|error| {
@@ -982,6 +985,7 @@ pub(super) fn native_membership(
 ) -> crate::threads::MessageThread {
     crate::threads::MessageThread {
         class: None,
+        system: None,
         hue: None,
         display_name: None,
         summary: None,
@@ -2131,10 +2135,16 @@ mod tests {
             "author": {"id": "7", "username": "owner"},
             "thread": {"id": "t1", "root_message_id": "100", "is_root": true,
                 "reply_count": 1, "reply_count_exact": true,
-                "binding": {"agent": "fake-agent", "state": "live", "source": "bridge"}},
+                "binding": {"agent": "fake-agent", "state": "live", "source": "bridge"},
+                "system": {"kind": "glossary_definitions", "source": "own_record"}},
         });
         let message = parse_message(&value).expect("a bridge message parses");
-        assert_eq!(message.thread.expect("a root").binding, None);
+        let thread = message.thread.expect("a root");
+        assert_eq!(thread.binding, None);
+        assert_eq!(
+            thread.system, None,
+            "`#3453`: only this server decides system"
+        );
     }
 
     #[test]

@@ -1296,6 +1296,9 @@ impl Raw {
         let reply_count = is_root.then(|| self.reply_count());
         let thread = Some(MessageThread {
             class,
+            // `#3453`: only the classifier decides system, from this
+            // server's record or the title it re-derives itself.
+            system: None,
             hue: None,
             display_name: None,
             summary: None,
@@ -2450,6 +2453,7 @@ mod tests {
         );
         let thread = MessageThread {
             class: None,
+            system: None,
             hue: None,
             display_name: None,
             summary: None,

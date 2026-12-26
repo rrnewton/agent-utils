@@ -1235,6 +1235,7 @@ mod tests {
                 day: "2026-12-23".to_owned(),
                 source: crate::transcripts::ClassSource::Metadata,
             }),
+            system: None,
             id: "trace-1".to_owned(),
             root_message_id: None,
             is_root: false,

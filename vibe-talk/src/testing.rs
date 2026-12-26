@@ -825,6 +825,7 @@ impl crate::chat::ChatClient for TimelineChat {
                     .to_owned();
                 summaries.push(crate::threads::ThreadSummary {
                     class: None,
+                    system: None,
                     id: thread.id.clone(),
                     root: Some(root.clone()),
                     title: crate::threads::root_title(root),

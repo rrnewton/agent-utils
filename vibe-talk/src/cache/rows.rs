@@ -121,6 +121,14 @@ impl Incoming {
         // `#408 copy-upstream-link`: formed when served, from the deployment's current
         // configuration, so a stored one is never read back stale.
         message.upstream_url = None;
+        // `#3453`: a system stamp isn't written in the first place. This is
+        // firmer than the transcript precedent on purpose — a held stamp can
+        // outlive surfacing if nothing re-reads that root, and nothing loses
+        // information by dropping it, since the store row and the root text
+        // both survive.
+        if let Some(thread) = &mut message.thread {
+            thread.system = None;
+        }
         let edited_ms = message
             .edited_timestamp
             .as_deref()
@@ -235,9 +243,12 @@ pub(crate) fn reconstruct(
 ) -> Message {
     let mut extra: Extra = serde_json::from_str(extra).unwrap_or_default();
     // `#2812`: binding is a serve-time fact, never a held one — a row written by any path
-    // serves with it uncomputed, and the facts pass recomputes it.
+    // serves with it uncomputed, and the facts pass recomputes it. `#3453`:
+    // a system stamp is the same kind of fact, and a row an older or a
+    // different path wrote with one shouldn't outlive the thread surfacing.
     if let Some(thread) = extra.thread.as_mut() {
         thread.binding = None;
+        thread.system = None;
     }
     Message {
         thread: extra.thread,
@@ -290,6 +301,7 @@ mod tests {
         assert_eq!(thread_id(&message), None);
         message.thread = Some(MessageThread {
             class: None,
+            system: None,
             hue: None,
             display_name: None,
             summary: None,
@@ -338,6 +350,40 @@ mod tests {
             incoming.message,
             crate::cache::fixtures::message("1", "a", "hello", 5)
         );
+    }
+
+    #[test]
+    fn the_cache_neither_writes_nor_serves_a_system_stamp() {
+        // `#3453`: firmer than the transcript class beside it, which the
+        // cache does hold. A held system stamp can outlive surfacing if
+        // nothing re-reads that root, so the store row and the root text are
+        // the only authorities and this copy isn't a hint at all.
+        let stamp = crate::system_threads::SystemThread {
+            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+        };
+        let mut message = crate::cache::fixtures::reply("2", "t1", "a definition", 5);
+        message.thread.as_mut().expect("thread").system = Some(stamp);
+        let incoming = Incoming::new(message.clone(), Scope::Thread("t1".to_owned()));
+        assert_eq!(incoming.message.thread.expect("thread").system, None);
+
+        // A row some other path wrote with one serves without it.
+        let extra = Extra {
+            timestamp: message.timestamp.clone(),
+            thread: message.thread.clone(),
+            ..Extra::default()
+        };
+        let rebuilt = reconstruct(
+            "C1",
+            "2",
+            "U-a",
+            "a",
+            false,
+            None,
+            "a definition".to_owned(),
+            &serde_json::to_string(&extra).expect("extra"),
+        );
+        assert_eq!(rebuilt.thread.expect("thread").system, None);
     }
 
     #[test]

@@ -4073,6 +4073,7 @@ mod tests {
             let mut message = crate::cache::fixtures::message(id, "liaison", content, 1_000);
             message.thread = Some(crate::threads::MessageThread {
                 class: classed.then(|| class.clone()),
+                system: None,
                 hue: None,
                 display_name: None,
                 summary: None,

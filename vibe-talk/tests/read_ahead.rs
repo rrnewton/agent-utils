@@ -63,6 +63,7 @@ fn message(id: &str, thread: Option<&str>) -> Message {
         manual_labels: Vec::new(),
         thread: thread.map(|thread| MessageThread {
             class: None,
+            system: None,
             hue: None,
             display_name: None,
             summary: None,

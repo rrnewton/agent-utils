@@ -2975,6 +2975,7 @@ fn offer_thread_reply(
         observed_ms: None,
         thread: with_thread_info.then_some(vibe_talk::threads::MessageThread {
             class: None,
+            system: None,
             id: thread.to_owned(),
             root_message_id: Some(root.clone()),
             is_root: false,

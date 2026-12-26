@@ -637,6 +637,7 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
         observed_ms: None,
         thread: Some(MessageThread {
             class: None,
+            system: None,
             id: thread_id.to_owned(),
             root_message_id: Some(MessageId::at_time_ms(at_ms)),
             is_root: true,

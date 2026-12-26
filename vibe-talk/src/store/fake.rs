@@ -112,6 +112,10 @@ struct State {
     composer_drafts: BTreeMap<(String, String, String), crate::contract::ComposerDraft>,
     /// `(channel, thread)` to its transcript class. `#1608 agent-transcripts-timeline`.
     thread_classes: BTreeMap<(String, String), crate::transcripts::ThreadClass>,
+    /// `(channel, thread)` to the system row standing for it. `#3453`. The
+    /// whole row, times included, because ordering by `decided_ms` and
+    /// keeping `surfaced_ms` terminal are the contract a fake has to prove.
+    system_threads: BTreeMap<(String, String), super::SystemThreadRow>,
     /// Label groups by id, and their shared revision. `#1825`.
     label_groups: BTreeMap<i64, super::LabelGroup>,
     label_group_revision: i64,
@@ -1443,6 +1447,7 @@ impl StateStore for FakeStore {
                             heading: None,
                             upstream_url: None,
                             upstream_app_url: None,
+                            system: None,
                         },
                         seq,
                     ),
@@ -1462,6 +1467,7 @@ impl StateStore for FakeStore {
                             heading: None,
                             upstream_url: None,
                             upstream_app_url: None,
+                            system: None,
                         },
                         seq,
                     ),
@@ -1585,6 +1591,102 @@ impl StateStore for FakeStore {
             .filter(|(held, _)| held == channel.as_str())
             .map(|(_, thread)| thread.clone())
             .collect())
+    }
+
+    async fn record_system_thread(
+        &self,
+        channel: &ChannelId,
+        record: &super::SystemThreadRecord,
+    ) -> Result<super::SystemThreadRow, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        let key = (channel.as_str().to_owned(), record.thread_id.clone());
+        let row = state.system_threads.entry(key).or_insert_with(|| {
+            super::SystemThreadRow {
+                channel: channel.clone(),
+                thread_id: record.thread_id.clone(),
+                system: record.system.clone(),
+                week: record.week.clone(),
+                root_message_id: record.root_message_id.clone(),
+                // Real time, unlike the transcript fake's zero: the
+                // earliest own root wins a week, and a fake answering zero
+                // for everything couldn't test that.
+                decided_ms: now_ms(),
+                surfaced_ms: None,
+            }
+        });
+        super::merge_system_thread(row, record);
+        Ok(row.clone())
+    }
+
+    async fn system_thread(
+        &self,
+        channel: &ChannelId,
+        thread_id: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        Ok(state
+            .system_threads
+            .get(&(channel.as_str().to_owned(), thread_id.to_owned()))
+            .cloned())
+    }
+
+    async fn system_threads(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<Vec<super::SystemThreadRow>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        Ok(state
+            .system_threads
+            .iter()
+            .filter(|((held, _), _)| held == channel.as_str())
+            .map(|(_, row)| row.clone())
+            .collect())
+    }
+
+    async fn definition_thread(
+        &self,
+        channel: &ChannelId,
+        week: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        Ok(state
+            .system_threads
+            .values()
+            .filter(|row| {
+                row.channel == *channel
+                    && row.system.kind == crate::system_threads::GLOSSARY_DEFINITIONS
+                    && row.system.source == crate::system_threads::SOURCE_OWN_RECORD
+                    && row.week.as_deref() == Some(week)
+            })
+            .min_by(|a, b| {
+                a.decided_ms
+                    .cmp(&b.decided_ms)
+                    .then_with(|| a.thread_id.cmp(&b.thread_id))
+            })
+            .cloned())
+    }
+
+    async fn surface_system_thread(
+        &self,
+        channel: &ChannelId,
+        thread_id: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        let Some(row) = state
+            .system_threads
+            .get_mut(&(channel.as_str().to_owned(), thread_id.to_owned()))
+        else {
+            return Ok(None);
+        };
+        if row.surfaced_ms.is_none() {
+            row.surfaced_ms = Some(now_ms());
+        }
+        Ok(Some(row.clone()))
     }
 
     async fn thread_pins(&self, channel: &ChannelId) -> Result<ThreadPins, StoreError> {
@@ -2198,6 +2300,7 @@ impl StateStore for FakeStore {
         armed(&mut state)?;
         state.thread_hues.clear();
         state.thread_hue_tombstones.clear();
+        state.system_threads.clear();
         state.message_labels.clear();
         state.message_label_revision = 0;
         state.upstream_clear.clear();
@@ -2266,6 +2369,8 @@ mod tests {
         super::super::lattice_checks::a_stale_mark_cannot_undo_a_forget(&store).await;
         super::super::lattice_checks::post_keys_are_kept_and_bounded(&FakeStore::new()).await;
         super::super::lattice_checks::reply_pointers_are_kept_in_order(&FakeStore::new()).await;
+        super::super::lattice_checks::system_threads_stick_and_surface_for_good(&FakeStore::new())
+            .await;
     }
 
     fn id(text: &str) -> ConversationId {

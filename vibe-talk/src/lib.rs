@@ -137,6 +137,7 @@ pub mod state;
 pub mod store;
 pub mod summarize;
 pub mod summary;
+pub mod system_threads;
 pub mod testing;
 pub mod thread_hues;
 pub mod thread_layout;

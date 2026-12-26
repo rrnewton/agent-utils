@@ -471,6 +471,14 @@ pub(crate) async fn prepare_arrival(
 ) {
     message.content_html = String::new();
     message.heading = None;
+    // `#3453`: an adapter or a tail can't assert a system class. Scrubbing
+    // here covers both arrivals in one place, and it's safe because a
+    // message this server built carries none anyway. `thread.class` stays:
+    // transcripts rely on a carried class, and changing that is its own
+    // decision.
+    if let Some(thread) = &mut message.thread {
+        thread.system = None;
+    }
     // `#934 voice-page-reply-parent-arrow`. A reply this server posted, arriving as one.
     state.reply_pointers.fill(std::slice::from_mut(message));
     message.spoken_time = crate::clock::spoken(&message.timestamp, &state.config.timezone);
@@ -8234,6 +8242,7 @@ async fn post_each(
                         // message that had no replies yet said so; the page draws it as one.
                         one.thread = Some(crate::threads::MessageThread {
                             class: None,
+                            system: None,
                             hue: None,
                             display_name: None,
                             summary: None,
@@ -11392,6 +11401,7 @@ pub async fn pinned_threads(
             };
             crate::threads::ThreadSummary {
                 class: None,
+                system: None,
                 id: row.thread_id,
                 title,
                 reply_count,
@@ -12252,6 +12262,9 @@ fn stamp_root_facts(
 ) {
     let mut probe = crate::threads::ThreadSummary {
         class: thread.class.clone(),
+        // `#3453`: the probe carries the root's system stamp, absent in
+        // this build, rather than dropping it on the way through.
+        system: thread.system.clone(),
         id: thread.id.clone(),
         root: None,
         title: String::new(),
@@ -12908,6 +12921,7 @@ mod tests {
     fn summary(id: &str, updated_at: &str, replies: u64) -> crate::threads::ThreadSummary {
         crate::threads::ThreadSummary {
             class: None,
+            system: None,
             id: id.to_owned(),
             root: None,
             title: id.to_owned(),
@@ -12985,6 +12999,7 @@ mod tests {
         // `#1986` slice 2: a root on the messages page carries what its summary carries.
         let mut thread = crate::threads::MessageThread {
             class: None,
+            system: None,
             id: "t".to_owned(),
             root_message_id: None,
             is_root: true,
@@ -13420,6 +13435,23 @@ mod tests {
             Some(&parent),
             "a restart forgot what the reply answers"
         );
+    }
+
+    #[tokio::test]
+    async fn an_arrival_cant_assert_a_system_class() {
+        // `#3453`: adapter ingest and the Slack tail both come through
+        // here, so neither can hide a thread by claiming this server
+        // recorded it.
+        let (state, _fake) = testing::state();
+        let channel = crate::model::ChannelId(READ_CHANNEL.to_owned());
+        let mut arrived = crate::cache::fixtures::reply("2", "t1", "hello", 5);
+        arrived.thread.as_mut().expect("thread").system =
+            Some(crate::system_threads::SystemThread {
+                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+            });
+        prepare_arrival(&state, Scope::Read, &channel, &mut arrived).await;
+        assert_eq!(arrived.thread.expect("thread").system, None);
     }
 
     #[tokio::test]
