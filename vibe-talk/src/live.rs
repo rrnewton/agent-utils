@@ -163,9 +163,15 @@ pub const CREATED_MEMORY: usize = 512;
 /// total is the only thing that's global, though. One entry stands for
 /// each waiting message, and the bound takes from the channel holding the
 /// most and then from that channel's largest thread
-/// ([`HeldPublishes::bound`]), so genuine transcript traffic can't spend
-/// the queue and evict a definition answer in another channel, or the one
-/// system answer beside thousands of its own channel's trace entries. The
+/// ([`HeldPublishes::bound`]), which protects an answer from concentrated
+/// transcript traffic rather than from every shape of it. Thousands of
+/// entries in one trace thread, and a quiet channel beside a busy one,
+/// both keep their answer, since the traffic that filled the queue is the
+/// traffic that pays. Ties are where it stops helping: singleton threads
+/// or singleton channels all tie at one and the oldest entry goes, which
+/// is the answer where it came first, and an answer whose own thread is
+/// the largest can go the same way. Real trace traffic grows its threads,
+/// so neither shape looks likely, and neither is promised away here. The
 /// channel of anything it does let go is marked unreconciled, so a page
 /// hears that its copy may be missing messages rather than reading a
 /// short channel as a whole one.
@@ -2895,7 +2901,9 @@ impl LiveHub {
                 // A deletion is terminal, so it answers for a copy held
                 // after it too — a stale read that began before it landed.
                 // A published copy only answers for entries held before it,
-                // since one held later is the newer sighting.
+                // since this orders copies by arrival and compares no read
+                // time, so one held later is taken for the newer sighting
+                // even where its read began first.
                 .filter(|(at, fate)| *at > seq || matches!(fate, HeldFate::Deleted))
                 .map(|(_, fate)| fate);
             match fate {

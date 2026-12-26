@@ -1092,3 +1092,127 @@ async fn the_timeline_and_slow_harnesses_carry_the_self_account_state() {
     assert_eq!(slow.self_author(), SelfAuthor::Unavailable);
     assert!(!slow.is_discord_itself());
 }
+
+#[tokio::test]
+async fn a_transcript_the_view_already_knows_takes_no_read_state() {
+    // `#3470`, the last review's major residual. `decide` asked only
+    // whether a row was system, so a trace the resolved view knew whole —
+    // its store row standing, from reads that hid it everywhere — still
+    // got its next entry decided Done, through a hub sighting and through
+    // settling alike. The bot is configured as nobody here, which is the
+    // exposure: a bot named in `coding_agent_user_ids` takes no read state
+    // either way, and nothing leaks in any of it. What stands after this
+    // is the half a sighting can't answer for, and #3470 names it.
+    const TRACE: &str = "3000000000000000008";
+    let text = testing::config_toml() + &format!("\n[owner]\nuser_ids = [\"{SYSTEM_OWNER}\"]\n");
+    let (state, fake, store) = testing::state_with_store_from_toml(&text);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    fake.seed_at(&channel, "Ada", "ordinary before", SYSTEM_T0);
+    let root = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "coordx main session trace, 2026-12-21 ET",
+        TRACE,
+        true,
+        None,
+        Some(SYSTEM_T0 + 10 * SYSTEM_MINUTE),
+    );
+    fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "a trace entry",
+        TRACE,
+        false,
+        Some(&root),
+        Some(SYSTEM_T0 + 12 * SYSTEM_MINUTE),
+    );
+    fake.seed_at(
+        &channel,
+        "Ada",
+        "ordinary after",
+        SYSTEM_T0 + 20 * SYSTEM_MINUTE,
+    );
+    fake.set_identity_id(SYSTEM_BOT);
+    fake.start_without_a_self_account();
+    fake.identity().await.expect("identity");
+
+    let detail = get(
+        &state,
+        &format!(
+            "/api/v1/channels/{WRITE_CHANNEL}/timeline?view=thread&thread_id={TRACE}&limit=50"
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(message_texts(&detail).is_empty(), "detail: {detail}");
+    let main = get(
+        &state,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        message_texts(&main),
+        ["ordinary before", "ordinary after"],
+        "Main: {main}"
+    );
+    assert_eq!(
+        store
+            .channel_transcript_threads(&channel)
+            .await
+            .expect("transcripts")
+            .iter()
+            .map(|row| row.thread_id.as_str())
+            .collect::<Vec<_>>(),
+        [TRACE],
+        "the reads didn't leave the store row the rest of this rests on"
+    );
+
+    // An unclassed copy of a new entry, which is what a gateway or a relist
+    // brings where the producer couldn't answer for the root. A stamped
+    // copy drops at the funnel and never sights at all.
+    let sighted = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "an entry after the trace was known",
+        TRACE,
+        false,
+        Some(&root),
+        Some(SYSTEM_T0 + 22 * SYSTEM_MINUTE),
+    );
+    state
+        .live
+        .publish_reply(&channel, fake.message(&sighted).expect("sighted"));
+    vibe_talk::own_read::decide_waiting(&state).await;
+    let settled = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "another, through settling",
+        TRACE,
+        false,
+        Some(&root),
+        Some(SYSTEM_T0 + 24 * SYSTEM_MINUTE),
+    );
+    let done = vibe_talk::own_read::settle(
+        &state,
+        vibe_talk::auth::Scope::Write,
+        &channel,
+        &[fake.message(&settled).expect("settled")],
+        None,
+    )
+    .await;
+    assert!(done.is_empty(), "settling decided a known trace entry Done");
+    assert!(
+        store
+            .own_decided(&channel, &[sighted.clone(), settled.clone()])
+            .await
+            .expect("decided")
+            .is_empty(),
+        "a known transcript took read state"
+    );
+    let marks = held(&store, WRITE_CHANNEL).await;
+    assert!(
+        !marks.contains(&sighted.0) && !marks.contains(&settled.0),
+        "a known transcript left Done marks nothing removes: {marks:?}"
+    );
+}

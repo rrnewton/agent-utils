@@ -459,7 +459,9 @@ const THREAD_KEPT: &str = "t.thread_id NOT IN (SELECT value FROM json_each(?2)) 
 /// can leave behind, and it goes on counting. A held reply rescues a
 /// clock record too, because a reply-derived record keeps the clearing
 /// read's count of none until some read counts the thread again, and the
-/// thread plainly exists by then.
+/// thread plainly exists by then. [`thread_list`] and the unlisted count
+/// beside it spell the same `EXISTS`, since a thread a total describes
+/// and a list won't carry is the split this rescue exists to stop.
 pub(crate) const THREAD_COUNTED: &str = "NOT (t.reply_count IS 0 AND t.held_name IS NULL \
                                           AND t.held_name_ms IS NOT NULL \
                                           AND NOT EXISTS (SELECT 1 FROM message rm \
@@ -1677,9 +1679,14 @@ pub(crate) fn bang_pins(
 
 /// The `limit` threads of `chan` with the latest activity this view may list, newest first,
 /// each with its root as the file holds it: a thread whose root the file does not hold, or that
-/// says it has no replies, is not listed. Also when the latest read of Main's newest end began,
-/// and whether a further listable thread stands past the limit. In ONE read transaction. `#614
-/// timeline-read-failures`; see [`super::MessageCache::thread_list`].
+/// says it has no replies while the file holds none for it, is not listed. A held reply rescues
+/// a zero count here under the same `EXISTS` [`THREAD_COUNTED`] uses (`#3470`), because a reply
+/// arriving after a clearing read keeps that read's count of none until some read counts the
+/// thread again, and the totals already described it while this list dropped it. The predicate
+/// is the place for it rather than the writer, since a held reply that names no root is one the
+/// writer couldn't place on a record that way. Also when the latest read of Main's newest end
+/// began, and whether a further listable thread stands past the limit. In ONE read transaction.
+/// `#614 timeline-read-failures`; see [`super::MessageCache::thread_list`].
 ///
 /// The limit applies after exclusion (`#3470`), and that's the whole point of this read's shape.
 /// The list carries no cursor, so a limit the hidden weekly thread filled used to empty the
@@ -1713,7 +1720,12 @@ pub(crate) fn thread_list(
              FROM thread t JOIN message m ON m.chan = t.chan AND m.message_id = t.root_id
              WHERE t.chan = ?1 AND {THREAD_KEPT}
                AND t.thread_id NOT IN (SELECT value FROM json_each(?4))
-               AND m.is_root = 1 AND COALESCE(t.reply_count, 1) > 0
+               AND m.is_root = 1
+               AND (COALESCE(t.reply_count, 1) > 0
+                    OR EXISTS (SELECT 1 FROM message rm
+                                 WHERE rm.chan = t.chan
+                                   AND rm.thread_id = t.thread_id
+                                   AND rm.is_root = 0))
                AND m.content_partial = ?5
              ORDER BY t.last_activity_ms DESC, t.thread_id DESC LIMIT ?6"
         ))?;
@@ -2137,7 +2149,9 @@ pub(crate) fn thread_totals(
 }
 
 /// Thread records [`thread_list`] cannot list, in ONE aggregate read: those whose root row the
-/// file does not hold as a root, and rooted ones counted at no replies. A thread list put
+/// file does not hold as a root, and rooted ones counted at no replies with none held for them
+/// either, under the list's own rescue (`#3470`), so the count doesn't call a thread missing
+/// in the same answer that carries it. A thread list put
 /// together from the file says so when either is nonzero for a provider whose own list would
 /// carry them (`#2845 discord-all-cache-answer`). `excluded` threads
 /// aren't among them (`#3470`): a list whose rows leave a hidden weekly
@@ -2161,7 +2175,12 @@ pub(crate) fn thread_unlisted(
                  THEN 1 ELSE 0 END), 0), \
                COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM message m \
                  WHERE m.chan = t.chan AND m.message_id = t.root_id AND m.is_root = 1) \
-                 AND COALESCE(t.reply_count, 1) = 0 THEN 1 ELSE 0 END), 0) \
+                 AND COALESCE(t.reply_count, 1) = 0 \
+                 AND NOT EXISTS (SELECT 1 FROM message rm \
+                                   WHERE rm.chan = t.chan \
+                                     AND rm.thread_id = t.thread_id \
+                                     AND rm.is_root = 0) \
+                 THEN 1 ELSE 0 END), 0) \
              FROM thread t WHERE t.chan = ?1 AND {THREAD_KEPT} AND {THREAD_COUNTED}"
         ),
         params![chan_id, threads, roots],

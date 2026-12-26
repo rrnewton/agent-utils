@@ -3532,13 +3532,17 @@ const TRANSCRIPT_WINDOW: u16 = 50;
 /// they named made this the one surface whose answer depended on what
 /// you opened first — layout already hid a trace standing in the copy,
 /// while the index didn't include it, so for a while it was nowhere, and
-/// without a store it stayed nowhere. The routing rule runs both ways
-/// now: every raw surface excludes exactly what this lists. A thread
-/// with a system row isn't listed whatever transcript row it also holds
-/// (`#3453`), surfaced included, because the resolved view never calls it a
-/// transcript and its home is the channel it stands in. A trace root no
-/// thread has claimed yet isn't listed either, since there's no thread
-/// to open; a join promotes it and it appears then.
+/// without a store it stayed nowhere. What this lists is exactly the
+/// transcript threads the resolved copy-and-store view classes, which
+/// isn't the same set a raw surface excludes: an unanswered threadless
+/// root is excluded everywhere and listed nowhere, by design, since
+/// there's no thread to open, and with no cache the index can't see a
+/// trace only the page in hand or the hub holds, where a raw read teaches
+/// itself both. A thread with a system row isn't listed whatever
+/// transcript row it also holds (`#3453`), surfaced included, because the
+/// resolved view never calls it a transcript and its home is the channel
+/// it stands in. A join promotes an unclaimed trace root, and it appears
+/// then.
 pub async fn transcripts(
     State(state): State<AppState>,
     ReadScope(caller): ReadScope,

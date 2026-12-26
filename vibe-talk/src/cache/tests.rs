@@ -2827,30 +2827,67 @@ async fn a_clearing_read_that_finds_no_record_still_leaves_its_clock() {
     // copy holds derives the record without saying anything about the
     // name, and only then does the older weekly page land. The reply also
     // makes it a thread a count may describe, whatever count the clearing
-    // read left behind.
-    let fx = Fixture::new("cache-clock-reply-derived");
-    offer_summaries(&fx, vec![cleared(Some(0))], Vec::new(), T0 + 20 * STEP);
-    let mut answer = reply("f-1", "forum", "first answer", T0 + STEP);
-    answer.thread.as_mut().expect("thread").root_message_id = Some(mid("froot"));
-    fx.list_scope(
-        Scope::Thread("forum".to_owned()),
-        vec![answer],
-        T0 + 21 * STEP,
-        None,
-    );
-    assert_eq!(
-        held_name_and_clock(&fx, "forum"),
-        (None, Some(T0 + 20 * STEP)),
-        "a reply moved the name's clock"
-    );
-    assert_eq!(totals(&fx), 1, "a thread with a held reply didn't count");
-    offer_summaries(&fx, vec![stale(Some(0))], Vec::new(), T0 + 10 * STEP);
-    assert_eq!(
-        held_name_and_clock(&fx, "forum"),
-        (None, Some(T0 + 20 * STEP)),
-        "the older page won through a reply-derived record"
-    );
-    assert!(!classification_from_copy(&fx).await.is_system("forum"));
+    // read left behind, and a thread the list has to carry for the same
+    // reason: before the clock record existed the reply-derived record
+    // arrived with no count and listed, so a live reply beside a clearing
+    // summary shouldn't leave the list disagreeing with its own total
+    // while a refresh is scheduled, rate-limited or failing. A held reply
+    // that names no root gets the same answer, which is why the rescue
+    // stands in the reader's predicate rather than in the writer.
+    for (tag, root) in [("named-root", Some(mid("froot"))), ("no-root", None)] {
+        let fx = Fixture::new(&format!("cache-clock-reply-derived-{tag}"));
+        offer_summaries(&fx, vec![cleared(Some(0))], Vec::new(), T0 + 20 * STEP);
+        let mut answer = reply("f-1", "forum", "first answer", T0 + STEP);
+        answer.thread.as_mut().expect("thread").root_message_id = root;
+        fx.list_scope(
+            Scope::Thread("forum".to_owned()),
+            vec![answer],
+            T0 + 21 * STEP,
+            None,
+        );
+        assert_eq!(
+            held_name_and_clock(&fx, "forum"),
+            (None, Some(T0 + 20 * STEP)),
+            "{tag}: a reply moved the name's clock"
+        );
+        assert_eq!(
+            totals(&fx),
+            1,
+            "{tag}: a thread with a held reply didn't count"
+        );
+        let list = fx
+            .cache
+            .thread_list(&fx.chan, 10, &Excluded::default())
+            .served()
+            .expect("served");
+        assert_eq!(
+            list.threads
+                .iter()
+                .map(|(record, _)| record.thread_id.as_str())
+                .collect::<Vec<_>>(),
+            ["forum"],
+            "{tag}: the thread counted without listing"
+        );
+        assert!(!list.has_more, "{tag}");
+        assert_eq!(
+            fx.cache
+                .thread_unlisted(&fx.chan, &Excluded::default())
+                .served()
+                .expect("served"),
+            (0, 0),
+            "{tag}: the list said it was missing a thread it carries"
+        );
+        offer_summaries(&fx, vec![stale(Some(0))], Vec::new(), T0 + 10 * STEP);
+        assert_eq!(
+            held_name_and_clock(&fx, "forum"),
+            (None, Some(T0 + 20 * STEP)),
+            "{tag}: the older page won through a reply-derived record"
+        );
+        assert!(
+            !classification_from_copy(&fx).await.is_system("forum"),
+            "{tag}"
+        );
+    }
 
     // Answered and count-less twins already kept their clock, and they go
     // on counting as the threads they are.

@@ -632,9 +632,17 @@ async fn decide(
         .iter()
         // Still system, so no read state at all. Dropped rather than
         // decided, which is what leaves the first sight after surfacing
-        // free to decide it normally.
+        // free to decide it normally. A transcript this view already
+        // knows gets the same answer (`#3470`): asking only the system half
+        // let a trace whose store row was standing take marks and decided
+        // rows nothing later removes. What a sighting can't answer for
+        // stands as the issue names it, since it carries a definition week
+        // and no trace class, so a trace this view doesn't know yet can
+        // still be decided here.
         .filter(|sighting| {
             !classification.is_system_row(sighting.thread.as_deref(), sighting.id.as_str())
+                && !classification
+                    .is_transcript_row(sighting.thread.as_deref(), sighting.id.as_str())
         })
         .filter(|sighting| choice.decides(&accounts, sighting))
         .map(|sighting| sighting.id.clone())

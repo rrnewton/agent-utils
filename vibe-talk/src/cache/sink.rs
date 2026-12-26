@@ -3930,8 +3930,8 @@ impl Sink {
     /// thread's activity forward, and every read of Main or of the list sets the counts. A thread
     /// whose root is older than anything the file holds is not listed, as one older than the
     /// provider's own scan is not. Records the list cannot carry — a root the file does not
-    /// hold, and on Discord a thread counted at no replies, which its inventory lists — make
-    /// the answer incomplete ([`CopyIncomplete`]), never an upstream wait.
+    /// hold, and on Discord a thread counted at no replies with none held for it, which its
+    /// inventory lists — make the answer incomplete ([`CopyIncomplete`]), never an upstream wait.
     ///
     /// The limit applies after `excluded` (`#3470`,
     /// [`super::MessageCache::thread_list`]), because this list has no

@@ -1747,10 +1747,18 @@ pub async fn run_held_publishes(state: AppState) {
 /// waited, this pass's own classing window included. A legitimate
 /// transcript drops there, a definition answer goes out under its
 /// original `ReadStart`, a newer edit or reaction set that went out
-/// normally isn't put back under the stale copy, and a message deleted
-/// while it waited doesn't come back however much traffic followed the
-/// deletion. Safe traffic will have overtaken what waited, so an
-/// answer can reach a page after ordinary messages that followed it;
+/// normally isn't put back under the stale copy where the copies arrive
+/// in the order they were read, and a message deleted while it waited
+/// doesn't come back however much traffic followed the deletion.
+/// Reconciliation orders copies by arrival, as the rest of the hub does,
+/// and compares no read time anywhere: a slow read that began before an
+/// edit and is held after it folds the stale copy past the fate, so the
+/// drain creates that copy last, and a stale relist listing does the same
+/// without any outage at all, which half predates this slice. The cache
+/// isn't fooled either way, since the original `ReadStart` still dates
+/// the offer, so a later relist or correction puts the page right. Safe
+/// traffic will have overtaken what waited, so an answer can reach a page
+/// after ordinary messages that followed it;
 /// that's worth saying plainly rather than building ordering machinery
 /// for an outage path, and nothing leaks meanwhile, since egress ends a
 /// stream with a reset when it can't class a frame.
