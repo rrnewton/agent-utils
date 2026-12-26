@@ -4169,6 +4169,46 @@ pub(crate) fn collect_outputs(
 }
 
 #[cfg(target_os = "linux")]
+fn requires_delegated_pause_cgroup(
+    has_presence_files: bool,
+    has_job_cg: bool,
+    has_pause_scope: bool,
+    has_gpu_duty: bool,
+    has_container: bool,
+) -> bool {
+    has_presence_files && !has_job_cg && !has_pause_scope && !has_gpu_duty && !has_container
+}
+
+#[cfg(target_os = "linux")]
+fn container_needs_owner_pause_requeue(
+    has_container: bool,
+    has_job_cg: bool,
+    has_pause_scope: bool,
+    has_gpu_duty: bool,
+    pause_now: bool,
+) -> bool {
+    has_container && !has_job_cg && !has_pause_scope && !has_gpu_duty && pause_now
+}
+
+/// Resolve the current `farmd` executable path for `__exec` trampolines,
+/// recovering cleanly on Linux when an in-place atomic binary upgrade leaves
+/// `/proc/self/exe` suffixed with `" (deleted)"`.
+fn resolve_live_exe(exe: PathBuf) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(s) = exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        let live = PathBuf::from(s);
+        if live.is_file() {
+            return live;
+        }
+    }
+    exe
+}
+
+fn current_exe_path() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(resolve_live_exe)
+}
+
+#[cfg(target_os = "linux")]
 fn set_owner_pause(
     scope: &mut Option<crate::policy::ScopedGpuDuty>,
     governed: Option<&governor::JobCgroup>,
@@ -4418,7 +4458,7 @@ fn execute(
         unproven.store(true, Ordering::SeqCst);
     }
     let governed = match (&job_cg, profile.executor.kind.as_str()) {
-        (Some(cg), kind) if kind != "host" => match std::env::current_exe() {
+        (Some(cg), kind) if kind != "host" => match current_exe_path() {
             Ok(exe) => Some(executor::GovernedJob {
                 leaf: cg.leaf.clone(),
                 generation,
@@ -4609,11 +4649,13 @@ fn execute(
         None
     };
     #[cfg(target_os = "linux")]
-    if !ctx.cfg.presence_files.is_empty()
-        && job_cg.is_none()
-        && pause_scope.is_none()
-        && gpu_duty.is_none()
-    {
+    if requires_delegated_pause_cgroup(
+        !ctx.cfg.presence_files.is_empty(),
+        job_cg.is_some(),
+        pause_scope.is_some(),
+        gpu_duty.is_some(),
+        container.is_some(),
+    ) {
         if let Some(container) = &container {
             container.discard_records();
         }
@@ -4641,7 +4683,7 @@ fn execute(
     // and the profile network mode either way.
     let mut cmd = match plan.host_argv {
         Some(argv) => {
-            let exe = match std::env::current_exe() {
+            let exe = match current_exe_path() {
                 Ok(e) => e,
                 Err(e) => {
                     log_stop.store(true, Ordering::SeqCst);
@@ -4849,6 +4891,7 @@ fn execute(
     let mut freeze_handle = if !strict_duty
         && pause_scope.is_none()
         && gpu_duty.is_none()
+        && container.is_none()
         && !ctx.cfg.presence_files.is_empty()
     {
         Some(crate::policy::JobFreezeHandle::attach(
@@ -5060,7 +5103,14 @@ fn execute(
                                 == crate::policy::PauseBehavior::Requeue
                         })
                 });
-            if requeue {
+            let container_pause_requeue = container_needs_owner_pause_requeue(
+                container.is_some(),
+                job_cg.is_some(),
+                pause_scope.is_some(),
+                gpu_duty.is_some(),
+                pause_now,
+            );
+            if requeue || container_pause_requeue {
                 if let Some(duty) = &mut gpu_duty {
                     let _ = duty.set_frozen(false);
                 }
@@ -5079,7 +5129,9 @@ fn execute(
                     )
                 };
             }
-            if (job_cg.is_some() || gpu_duty.is_none()) && pause_now != manual_pause {
+            if (job_cg.is_some() || (gpu_duty.is_none() && container.is_none()))
+                && pause_now != manual_pause
+            {
                 match set_owner_pause(&mut pause_scope, job_cg.as_ref(), pause_now) {
                     Ok(()) => {
                         manual_pause = pause_now;
@@ -8631,6 +8683,54 @@ mod tests {
         assert_eq!(tier2_hits.load(Ordering::Relaxed), 2);
 
         drop(peer_srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn podman_with_presence_files_bypasses_delegated_cgroup_refusal_and_requeues_on_pause() {
+        // Ungoverned rootless Podman worker with presence_files (e.g. WSL2 podman-wgpc)
+        // must NOT be refused for lacking a host pause_scope cgroup.
+        assert!(!requires_delegated_pause_cgroup(
+            true,  // presence_files configured
+            false, // no governor job_cg
+            false, // no host pause_scope
+            false, // no gpu_duty
+            true,  // rootless Podman container custody active
+        ));
+        // Host profile without any delegated cgroup must STILL refuse fail-closed.
+        assert!(requires_delegated_pause_cgroup(
+            true, false, false, false, false
+        ));
+        // Host profile with pause_scope or governor cgroup is accepted.
+        assert!(!requires_delegated_pause_cgroup(
+            true, false, true, false, false
+        ));
+        assert!(!requires_delegated_pause_cgroup(
+            true, true, false, false, false
+        ));
+
+        // On owner pause (pause_now=true), ungoverned container cleanly triggers
+        // stop_attempt(&container, ...) + owner-pause-requeued eviction.
+        assert!(container_needs_owner_pause_requeue(
+            true, false, false, false, true
+        ));
+        assert!(!container_needs_owner_pause_requeue(
+            true, false, false, false, false
+        ));
+        // Governed container uses its cgroup freeze path unless policy requests requeue.
+        assert!(!container_needs_owner_pause_requeue(
+            true, true, false, false, true
+        ));
+
+        // Verify resolve_live_exe recovers from Linux atomic-replace "(deleted)" suffix.
+        let dir = std::env::temp_dir().join(format!("farmd-exe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("farmd");
+        std::fs::write(&bin, b"elf").unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
+        assert_eq!(resolve_live_exe(deleted), bin);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
