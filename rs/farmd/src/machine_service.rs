@@ -141,6 +141,9 @@ pub(crate) struct SessionPresenceReport {
 pub(crate) struct PresenceAggregator {
     sessions: BTreeMap<u32, SessionPresenceReport>,
     active_sessions: Option<fn() -> Option<Vec<u32>>>,
+    /// Optional host-wide non-farm GPU 3D usage sampler (usable even from a
+    /// Session 0 Windows service when another signed-in user has no tray).
+    host_gpu_3d: Option<fn() -> Option<u32>>,
 }
 
 impl PresenceAggregator {
@@ -164,18 +167,26 @@ impl PresenceAggregator {
             None => Some(self.sessions.keys().copied().collect()),
         };
         let Some(active) = active else {
-            return (MachinePresenceSignals::default(), 0);
+            return (
+                MachinePresenceSignals {
+                    non_farm_gpu_3d_percent: self.host_gpu_3d.and_then(|f| f()),
+                    ..Default::default()
+                },
+                0,
+            );
         };
         self.sessions.retain(|id, _| active.contains(id));
         let mut min_idle: Option<u64> = None;
         let mut idle_reports = 0;
+        let mut other_user = false;
         let mut fullscreen = false;
-        let mut max_gpu: Option<u32> = None;
+        let mut max_gpu: Option<u32> = self.host_gpu_3d.and_then(|f| f());
         for r in active.iter().filter_map(|id| self.sessions.get(id)) {
             if let Some(ms) = r.idle_ms {
                 idle_reports += 1;
                 min_idle = Some(min_idle.map_or(ms, |cur| cur.min(ms)));
             }
+            other_user |= r.other_user_at_console;
             fullscreen |= r.fullscreen_app_active;
             if let Some(pct) = r.non_farm_gpu_3d_percent {
                 max_gpu = Some(max_gpu.map_or(pct, |cur| cur.max(pct)));
@@ -184,7 +195,7 @@ impl PresenceAggregator {
         (
             MachinePresenceSignals {
                 idle_ms: min_idle.filter(|_| idle_reports == active.len()),
-                other_user_at_console: false,
+                other_user_at_console: other_user,
                 fullscreen_app_active: fullscreen,
                 non_farm_gpu_3d_percent: max_gpu,
             },
@@ -612,6 +623,8 @@ impl BridgePresence {
             aggregator: PresenceAggregator {
                 #[cfg(windows)]
                 active_sessions: Some(crate::win32::active_interactive_sessions),
+                #[cfg(windows)]
+                host_gpu_3d: Some(crate::win32::non_farm_gpu_3d_percent),
                 ..Default::default()
             },
             #[cfg(windows)]
@@ -751,6 +764,8 @@ pub(crate) fn serve_bridge(
     write_foreground_endpoint(&endpoint_path, &body)?;
 
     let aggregator = Arc::new(Mutex::new(presence.aggregator));
+    let refresh_control = control_path.clone();
+    let refresh_aggregator = aggregator.clone();
     #[cfg(windows)]
     if let Some((exe, config_dir)) = presence.tray_exe.zip(control_path.parent()) {
         if let Err(e) = spawn_session_trays(
@@ -1006,10 +1021,23 @@ pub(crate) fn serve_bridge(
             }
         });
 
+    let mut last_presence_refresh: Option<Instant> = None;
+    const PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
     while !stop.load(Ordering::SeqCst) {
         #[cfg(windows)]
         if _manage_wsl_priority {
             priority_monitor.check(&priority_control, &priority_aggregator, &wsl_priority);
+        }
+        // Keep presence.json fresh even when no per-session tray is posting
+        // (for example, a Fast-User-Switched account without a running tray).
+        if last_presence_refresh.is_none_or(|t| t.elapsed() >= PRESENCE_REFRESH_INTERVAL) {
+            let now = now_ms();
+            let (signals, _) = refresh_aggregator.lock().unwrap().aggregate(now);
+            let ctrl = ControlState::load(&refresh_control, now);
+            let _ =
+                crate::tray::publish_presence_with_signals(&refresh_control, &ctrl, signals, now);
+            last_presence_refresh = Some(Instant::now());
         }
         match listener.accept() {
             Ok((stream, _)) => {
@@ -1395,6 +1423,105 @@ mod tests {
 
         let ctrl = client_send_control(&ep_path, "pause-1h").unwrap();
         assert_eq!(ctrl.mode, "paused");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = th.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_gpu_3d_and_other_user_at_console_protect_unreported_sessions() {
+        let now = now_ms();
+        // Fast-User-Switched console session (session 2) has no running tray,
+        // while the host-wide GPU 3D probe sees a 3D game at 65%.
+        let mut agg = PresenceAggregator {
+            active_sessions: Some(|| Some(vec![2])),
+            host_gpu_3d: Some(|| Some(65)),
+            ..Default::default()
+        };
+        let (signals, count) = agg.aggregate(now);
+        assert_eq!(count, 1);
+        assert_eq!(signals.idle_ms, None);
+        assert_eq!(signals.non_farm_gpu_3d_percent, Some(65));
+        assert!(signals.gpu_3d_active());
+        assert!(signals.secondary_active());
+
+        // Active session reporting `other_user_at_console: true` is preserved.
+        let mut agg2 = PresenceAggregator {
+            active_sessions: Some(|| Some(vec![1])),
+            host_gpu_3d: Some(|| Some(0)),
+            ..Default::default()
+        };
+        agg2.record(
+            SessionPresenceReport {
+                session_id: 1,
+                idle_ms: Some(900_000),
+                other_user_at_console: true,
+                fullscreen_app_active: false,
+                non_farm_gpu_3d_percent: Some(0),
+                reported_ms: now,
+            },
+            now,
+        );
+        let (signals2, _) = agg2.aggregate(now);
+        assert!(signals2.other_user_at_console);
+        assert!(signals2.secondary_active());
+    }
+
+    #[test]
+    fn serve_bridge_publishes_presence_periodically_without_tray_posts() {
+        let dir = std::env::temp_dir().join(format!("farmd-periodic-pres-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctrl_path = dir.join("control.json");
+        let ep_path = dir.join("service-endpoint.json");
+        let pres_path = dir.join("presence.json");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let ctrl_bg = ctrl_path.clone();
+        let ep_bg = ep_path.clone();
+        let sample =
+            crate::dashboard::fixture(include_bytes!("../tests/fixtures/dashboard-busy.json"))
+                .unwrap()
+                .health;
+        let fetcher: HealthFetcher = Arc::new(move || Ok(sample.clone()));
+
+        let th = std::thread::spawn(move || {
+            serve_bridge(
+                "127.0.0.1:0",
+                ctrl_bg,
+                ep_bg,
+                fetcher,
+                Arc::new(|| (Vec::new(), None, None)),
+                stop_bg,
+                BridgePresence {
+                    manage_wsl_priority: false,
+                    aggregator: PresenceAggregator {
+                        active_sessions: Some(|| Some(vec![2])),
+                        host_gpu_3d: Some(|| Some(55)),
+                        ..Default::default()
+                    },
+                    #[cfg(windows)]
+                    tray_exe: None,
+                },
+            )
+        });
+
+        for _ in 0..40 {
+            if pres_path.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            pres_path.is_file(),
+            "machine-service should publish presence.json even when no session tray posts"
+        );
+        let snap: PresenceSnapshot =
+            serde_json::from_slice(&std::fs::read(&pres_path).unwrap()).unwrap();
+        assert_eq!(snap.effective_mode.as_deref(), Some("light"));
+        assert_eq!(snap.non_farm_gpu_3d_percent, Some(55));
+        assert_eq!(snap.state, "present");
 
         stop.store(true, Ordering::SeqCst);
         let _ = th.join();

@@ -1009,7 +1009,10 @@ fn actual_gpu_compute(_cfg: &WorkerConfig, configured: u8) -> u8 {
         && scoped_gpu_duty_requested()
         && scoped_gpu_duty_disabled(_cfg)
     {
-        return 100;
+        // Fail closed when fractional GPU cgroup duty cycling cannot be proven
+        // (e.g., WSL2 kernels where `cgroup.freeze` is unproven): pause GPU
+        // compute in Light mode instead of escalating to unthrottled 100% GPU.
+        return 0;
     }
     configured
 }
@@ -1612,7 +1615,9 @@ fn admit(
         && presence_budget
             .as_ref()
             .and_then(|b| b.limits.as_ref())
-            .is_some_and(|l| l.gpu_compute_percent == 0 || l.gpu_memory_gb == 0)
+            .is_some_and(|l| {
+                actual_gpu_compute(cfg, l.gpu_compute_percent) == 0 || l.gpu_memory_gb == 0
+            })
     {
         Some("gpu-paused-in-current-mode: GPU jobs wait while desktop is active/Light".to_string())
     } else if job.spec.background() && r.exclusive {
@@ -2492,7 +2497,11 @@ fn advertise_probed(
     };
     let (gpu_memory_bytes, free_gpu_memory_bytes) = match cfg.gpu_memory_bytes {
         Some(total_gpu) => {
-            let free = if vetoed {
+            let free = if vetoed
+                || mode_offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.gpu_compute_percent == 0)
+            {
                 0
             } else if let Some(ref b) = presence_budget {
                 b.free_gpu_bytes(total_gpu)
@@ -7511,6 +7520,70 @@ mod tests {
             (6_000, 24 << 30)
         );
         assert!(ad.vetoed && !ad.can_claim);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disabled_scoped_gpu_duty_fails_closed_to_zero_in_light_mode() {
+        let dir = std::env::temp_dir().join(format!("farmd-gpu-failclosed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            state_dir.join("gpu-duty.disabled"),
+            "kernel freeze unproven\n",
+        )
+        .unwrap();
+
+        let p = dir.join("presence.json");
+        let cfg_file = dir.join("worker.json");
+        let now = now_ms();
+        let mut policy = crate::policy::ModePolicy::default();
+        policy.light.gpu_compute_percent = 50;
+        policy.light.gpu_memory_gb = 8;
+        let ctrl = tray::ControlState::from_mode("light", None, now).unwrap();
+        let snap = tray::presence_snapshot_for_signals(
+            tray::MachinePresenceSignals {
+                idle_ms: Some(0),
+                ..Default::default()
+            },
+            &ctrl,
+            &policy,
+            now,
+        );
+        std::fs::write(&p, serde_json::to_vec(&snap).unwrap()).unwrap();
+        std::fs::write(
+            &cfg_file,
+            json!({
+                "state_dir": state_dir,
+                "slots": 2,
+                "cpus": 8,
+                "memory_bytes": 16u64 << 30,
+                "disk_bytes": 10u64 << 30,
+                "gpu_memory_bytes": 16u64 << 30,
+                "presence_files": [&p],
+                "profiles": {"nn-train-cuda": {"argv": ["/bin/true"], "classes": ["batch"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = load_config(&cfg_file).unwrap();
+
+        // SAFETY: isolated unit test checks the env-gated WSL2 fallback path.
+        unsafe { std::env::set_var("FARMD_SCOPED_GPU_DUTY", "1") };
+        assert_eq!(actual_gpu_compute(&cfg, 50), 0);
+        assert_eq!(actual_gpu_compute(&cfg, 100), 100);
+        assert_eq!(actual_gpu_compute(&cfg, 0), 0);
+        let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
+        assert_eq!(
+            ad.mode_offer.as_ref().map(|m| m.gpu_compute_percent),
+            Some(0)
+        );
+        assert_eq!(ad.free_gpu_memory_bytes, Some(0));
+        unsafe { std::env::remove_var("FARMD_SCOPED_GPU_DUTY") };
 
         let _ = std::fs::remove_dir_all(&dir);
     }
