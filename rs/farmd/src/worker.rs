@@ -1852,6 +1852,19 @@ pub fn run_with_token_file(
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
     prune_attempts(&ctx.cfg, &[]);
+    let _peer_cas = match ctx.cfg.cas_peer_bind.as_deref() {
+        Some(bind_addr) => {
+            let store = cas_store(&ctx.cfg)?;
+            let secret = sha256_hex(ctx.token.as_bytes()).into_bytes();
+            let srv = crate::cas_resolver::PeerCasServer::bind(bind_addr, store, secret)?;
+            eprintln!(
+                "farmd worker: Tier 1 PeerCasServer listening on {}",
+                srv.base_url()
+            );
+            Some(srv)
+        }
+        None => None,
+    };
     // After custody is reaped, beside the manifest thread: the first
     // round runs at once, and container profiles advertise cold
     // until their store answers.
@@ -2597,6 +2610,66 @@ fn advertise_probed(
 /// Open this worker's local content-addressed artifact store (`<state_dir>/cas`).
 pub fn cas_store(cfg: &WorkerConfig) -> Result<crate::cas_resolver::LocalCasStore, String> {
     crate::cas_resolver::LocalCasStore::new(cfg.state_dir.join("cas"))
+}
+
+/// Live pre-exec CAS input staging inside `execute()`:
+/// checks Tier 0 `LocalCasStore` first, fetches any missing parent blob over the
+/// authenticated `farmd` server `"get-blob"` channel (verifying SHA-256 before
+/// committing atomically to `<state_dir>/cas/blobs/sha256/<ab>/<64hex>`), and
+/// returns `(podman_ro_mounts, attempt_cas_manifest_path)`.
+#[allow(clippy::type_complexity)]
+fn stage_job_cas_inputs(
+    ctx: &Ctx,
+    job: &Job,
+    generation: u64,
+    attempt: &Path,
+) -> Result<(Vec<(PathBuf, String)>, Option<PathBuf>), String> {
+    if job.resolved_artifact_inputs.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let store = cas_store(&ctx.cfg)?;
+    let mut mounts: Vec<(PathBuf, String)> = Vec::with_capacity(job.resolved_artifact_inputs.len());
+    let mut manifest_rows: Vec<serde_json::Value> =
+        Vec::with_capacity(job.resolved_artifact_inputs.len());
+
+    for art in &job.resolved_artifact_inputs {
+        let (cas_path, bytes, tier) = match store.get_verified(&art.sha256)? {
+            Some((p, n)) => (p, n, "local_cas"),
+            None => {
+                let (_, blob_bytes) = ctx.call_deadline(
+                    "get-blob",
+                    json!({
+                        "job_id": job.id,
+                        "generation": generation,
+                        "sha256": art.sha256
+                    }),
+                    &[],
+                    Duration::from_secs(ctx.cfg.setup_timeout_secs),
+                )?;
+                let p = store.put_verified_bytes(&art.sha256, &blob_bytes)?;
+                (p, blob_bytes.len() as u64, "server_cas")
+            }
+        };
+        mounts.push((cas_path.clone(), art.mount_as.clone()));
+        manifest_rows.push(json!({
+            "mount_as": art.mount_as,
+            "cas_path": cas_path.display().to_string(),
+            "sha256": art.sha256,
+            "blob_key": art.blob_key,
+            "bytes": bytes,
+            "tier": tier,
+            "peer_worker_id": art.peer_worker_id,
+            "peer_net_zone": art.peer_net_zone,
+        }));
+    }
+    let manifest_path = attempt.join("cas_inputs.json");
+    atomic_write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest_rows)
+            .unwrap()
+            .as_bytes(),
+    )?;
+    Ok((mounts, Some(manifest_path)))
 }
 
 /// Worker post-exec lifecycle hook: publish every `cas_publish = true` DAG
@@ -4218,6 +4291,17 @@ fn execute(
             return fail_setup(&mut log, e);
         }
     }
+    let (cas_mounts, cas_manifest_path) = match stage_job_cas_inputs(ctx, job, generation, &attempt)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if lease.stale.load(Ordering::SeqCst) {
+                lease.stop_renewal();
+                return;
+            }
+            return fail_setup(&mut log, e);
+        }
+    };
     // Fencing and cancellation rechecked immediately before spawn, however
     // long setup took: a stale or cancelled attempt runs nothing.
     match lease.renew(ctx) {
@@ -4311,7 +4395,7 @@ fn execute(
         &job.spec.profile,
         profile,
         || {
-            executor::plan_check(
+            executor::plan_check_with_cas_mounts(
                 &profile.executor,
                 &profile.argv,
                 job,
@@ -4323,6 +4407,7 @@ fn execute(
                 &profile.network,
                 cpus.as_deref(),
                 governed.as_ref(),
+                &cas_mounts,
             )
         },
         |checked| {
@@ -4534,6 +4619,9 @@ fn execute(
             // its environment stays the worker's own.
             if job_cg.is_some() {
                 c.envs(cpuset::thread_env(job.spec.resources.millicores()));
+            }
+            if let Some(ref manifest_p) = cas_manifest_path {
+                c.env("FARMD_CAS_INPUTS_JSON", manifest_p);
             }
             c
         }
@@ -5176,6 +5264,11 @@ fn execute(
             for note in notes {
                 reason = format!("{reason}; {note}");
             }
+            let dag_cas_store = if job.graph_id.is_some() {
+                cas_store(&ctx.cfg).ok()
+            } else {
+                None
+            };
             for (out, bytes) in got {
                 artifact_bytes = Some(artifact_bytes.unwrap_or(0) + bytes.len() as u64);
                 if let Err(e) = ctx.call(
@@ -5185,6 +5278,10 @@ fn execute(
                 ) {
                     missing.push(out.clone());
                     reason = format!("{reason}; upload {out} refused: {e}");
+                } else if let Some(ref store) = dag_cas_store {
+                    // Warm local CAS immediately so downstream shards on this worker
+                    // hit Tier 0 LocalCas (0.0s, zero network).
+                    let _ = store.put_bytes(&bytes);
                 }
             }
         }
@@ -7903,6 +8000,221 @@ mod tests {
         assert_eq!(staged_t2[0].tier, ResolutionTier::PresignedRemote);
         assert_eq!(std::fs::read(&staged_t2[0].cas_path).unwrap(), payload);
         let _ = r2_thread.join();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_worker_stages_and_caches_dag_cas_inputs_across_tier0_and_server() {
+        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::scheduler::{ReferenceScheduler, Scheduler};
+
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-worker-live-cas-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let srv_state = dir.join("srv-state");
+        let w1_state = dir.join("w1-state");
+        let w2_state = dir.join("w2-state");
+        std::fs::create_dir_all(&w1_state).unwrap();
+        std::fs::create_dir_all(&w2_state).unwrap();
+        server::dirs(&srv_state).unwrap();
+        let server_key = server::identity(&srv_state).unwrap();
+        let sub_tok = server::mint(&srv_state, "alice", "submitter").unwrap();
+        let w1_tok = server::mint(&srv_state, "w-builder", "worker").unwrap();
+        let w2_tok = server::mint(&srv_state, "w-shard", "worker").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let srv_cfg = crate::ServerConfig::new(srv_state);
+        let addr_bg = addr.clone();
+        std::thread::spawn(move || {
+            let _ = server::serve(srv_cfg, &addr_bg);
+        });
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(&addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let sched = ReferenceScheduler::new(addr.clone(), sub_tok, server_key.clone());
+        let mk_spec = |key: &str, outputs: Vec<&str>| SubmitBody {
+            idempotency_key: key.into(),
+            label: key.into(),
+            class: "ci".into(),
+            profile: "ci".into(),
+            input: Input {
+                kind: "none".into(),
+                blob_sha256: None,
+                commit: None,
+                tree: None,
+            },
+            resources: Resources {
+                cpus: 1,
+                cpu_millicores: None,
+                memory_bytes: 128 << 20,
+                disk_bytes: 0,
+                exclusive: false,
+            },
+            requirements: vec![],
+            timeout_secs: 60,
+            max_attempts: 1,
+            outputs: outputs.into_iter().map(String::from).collect(),
+            network: "none".into(),
+            classification: "undecided".into(),
+            approval_ref: None,
+            validate: None,
+            placement: "foreground".into(),
+            category: None,
+        };
+        let manifest = GraphManifest {
+            schema: GRAPH_SCHEMA.into(),
+            idempotency_key: "live-worker-cas-e2e".into(),
+            nodes: vec![
+                GraphNode {
+                    node: "n0".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![ArtifactOutput {
+                        name: "payload.bin".into(),
+                        cas_publish: true,
+                        ttl_secs: 86_400,
+                        media_type: None,
+                    }],
+                    artifact_inputs: vec![],
+                    retries: 0,
+                    spec: mk_spec("lw-n0", vec!["payload.bin"]),
+                },
+                GraphNode {
+                    node: "n1".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![ArtifactInput {
+                        from_node: Some("n0".into()),
+                        output: Some("payload.bin".into()),
+                        sha256: None,
+                        mount_as: "/inputs/payload.bin".into(),
+                        required: true,
+                    }],
+                    retries: 0,
+                    spec: mk_spec("lw-n1", vec![]),
+                },
+            ],
+        };
+        sched.submit_graph(&manifest).unwrap();
+
+        let ad = json!({
+            "labels": [],
+            "profiles": [{"name": "ci", "classes": ["ci"]}],
+            "allowed_submitters": [],
+            "slots": 1,
+            "cpus": 2,
+            "memory_bytes": 2u64 << 30,
+            "disk_bytes": 10u64 << 30,
+            "free_cpus": 2,
+            "free_memory_bytes": 2u64 << 30,
+            "free_disk_bytes": 10u64 << 30,
+            "running": 0,
+            "vetoed": false,
+            "can_claim": true,
+            "net_zone": "eu-hel1"
+        });
+        let (c0, _) = request(
+            &addr,
+            &server_key,
+            Some(&w1_tok),
+            "claim",
+            json!({"ad": ad}),
+            &[],
+        )
+        .unwrap();
+        let payload = b"verified-cas-live-worker-handoff-bytes";
+        request(
+            &addr,
+            &server_key,
+            Some(&w1_tok),
+            "upload",
+            json!({"job_id": c0["job"]["id"], "generation": c0["generation"], "path": "payload.bin"}),
+            payload,
+        )
+        .unwrap();
+        request(
+            &addr,
+            &server_key,
+            Some(&w1_tok),
+            "report",
+            json!({"job_id": c0["job"]["id"], "generation": c0["generation"], "outcome": "succeeded", "reason": "ok", "exit_code": 0, "missing_outputs": []}),
+            &[],
+        )
+        .unwrap();
+
+        // Worker 2 (cold CAS) claims child n1 and runs live `stage_job_cas_inputs` -> fetches from server into CAS!
+        let (c1, _) = request(
+            &addr,
+            &server_key,
+            Some(&w2_tok),
+            "claim",
+            json!({"ad": ad}),
+            &[],
+        )
+        .unwrap();
+        let child_job: Job = serde_json::from_value(c1["job"].clone()).unwrap();
+        let gen1 = c1["generation"].as_u64().unwrap();
+        let w2_cfg_path = dir.join("w2.json");
+        std::fs::write(
+            &w2_cfg_path,
+            json!({
+                "state_dir": w2_state,
+                "slots": 1,
+                "cpus": 2,
+                "memory_bytes": 2u64 << 30,
+                "disk_bytes": 10u64 << 30,
+                "net_zone": "eu-hel1",
+                "profiles": {"ci": {"argv": ["/bin/true"], "classes": ["ci"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let w2_cfg = load_config(&w2_cfg_path).unwrap();
+        let ctx = Ctx {
+            addr: addr.clone(),
+            server_key: server_key.clone(),
+            token: w2_tok,
+            #[cfg(target_os = "linux")]
+            gpu_duty_disabled: Arc::new(AtomicBool::new(false)),
+            cfg: w2_cfg,
+            governor: None,
+            bundles: Arc::new(BundleCache::new(w2_state.join("bundles"), 0)),
+            devices: Arc::new(Mutex::new((None, BTreeMap::new()))),
+            identities: Arc::new(Mutex::new((None, BTreeMap::new()))),
+            images: Arc::new(Mutex::new(ImageCache::default())),
+            image_gates: Arc::new(Mutex::new(BTreeMap::new())),
+            manifests: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let attempt1 = dir.join("attempt1");
+        std::fs::create_dir_all(&attempt1).unwrap();
+        let (mounts1, mpath1) = stage_job_cas_inputs(&ctx, &child_job, gen1, &attempt1).unwrap();
+        assert_eq!(mounts1.len(), 1);
+        assert_eq!(mounts1[0].1, "/inputs/payload.bin");
+        assert!(mounts1[0].0.to_string_lossy().contains("blobs/sha256/"));
+        assert_eq!(std::fs::read(&mounts1[0].0).unwrap(), payload);
+        let rows1: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(mpath1.unwrap()).unwrap()).unwrap();
+        assert_eq!(rows1[0]["tier"], "server_cas");
+
+        // Second call on same worker hits Tier 0 `local_cas` directly!
+        let attempt2 = dir.join("attempt2");
+        std::fs::create_dir_all(&attempt2).unwrap();
+        let (mounts2, mpath2) = stage_job_cas_inputs(&ctx, &child_job, gen1, &attempt2).unwrap();
+        assert_eq!(mounts2[0].0, mounts1[0].0);
+        let rows2: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(mpath2.unwrap()).unwrap()).unwrap();
+        assert_eq!(rows2[0]["tier"], "local_cas");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

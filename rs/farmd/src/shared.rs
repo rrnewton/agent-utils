@@ -163,6 +163,10 @@ pub struct WorkerConfig {
     /// routing (e.g. `eu-hel1`, `home-lan-<hash8>`, `us-ash`).
     #[serde(default)]
     pub net_zone: Option<String>,
+    /// Optional local bind address (e.g. `127.0.0.1:18998` or `10.0.0.5:18998`)
+    /// to expose this worker's local CAS over HMAC-authenticated Tier 1 peer HTTP.
+    #[serde(default)]
+    pub cas_peer_bind: Option<String>,
 }
 
 fn auto_update_default() -> bool {

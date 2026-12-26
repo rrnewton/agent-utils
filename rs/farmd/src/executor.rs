@@ -3002,6 +3002,7 @@ struct ContainerPlan<'a> {
     memory: u64,
     build_tmpfs: Option<u64>,
     network_arg: String,
+    cas_mounts: &'a [(PathBuf, String)],
 }
 
 /// What remains of one plan after a phase: a host plan is already
@@ -3061,6 +3062,20 @@ pub(crate) fn plan_check<'a>(
     network: &'a str,
     cpus: Option<&'a [u32]>,
     governed: Option<&'a GovernedJob>,
+) -> Result<CheckedPlan<'a>, String> {
+    plan_check_with_cas_mounts(ex, argv, job, dirs, network, cpus, governed, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_check_with_cas_mounts<'a>(
+    ex: &'a Executor,
+    argv: &'a [String],
+    job: &'a Job,
+    dirs: &AttemptDirs<'a>,
+    network: &'a str,
+    cpus: Option<&'a [u32]>,
+    governed: Option<&'a GovernedJob>,
+    cas_mounts: &'a [(PathBuf, String)],
 ) -> Result<CheckedPlan<'a>, String> {
     let (attempt, work, checkout) = (dirs.attempt, dirs.work, dirs.checkout);
     // Rechecked here so no construction path grants a device, an
@@ -3227,6 +3242,7 @@ pub(crate) fn plan_check<'a>(
         memory,
         build_tmpfs,
         network_arg,
+        cas_mounts,
     }))))
 }
 
@@ -3282,6 +3298,7 @@ pub(crate) fn plan_with(preflighted: PreflightedPlan<'_>) -> Result<Plan, String
         memory,
         build_tmpfs,
         network_arg,
+        cas_mounts,
     } = *c;
     let r = &job.spec.resources;
     // Per attempt, after rootless is proven: an absent, denied, or
@@ -3465,6 +3482,24 @@ pub(crate) fn plan_with(preflighted: PreflightedPlan<'_>) -> Result<Plan, String
         "-v".into(),
         format!("{}:/checkout:ro", checkout.display()),
     ]);
+    for (host_cas, mount_as) in cas_mounts {
+        if !mount_as.starts_with('/')
+            || mount_as.contains(':')
+            || mount_as.contains("..")
+            || mount_as.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || matches!(
+                mount_as.as_str(),
+                "/" | "/work" | "/checkout" | "/tmp" | "/run" | "/etc" | "/proc" | "/sys" | "/dev"
+            )
+        {
+            return Err(format!(
+                "bad-cas-mount: destination {mount_as:?} is not a safe read-only mount path"
+            ));
+        }
+        let host_canon = canon(host_cas)?;
+        args.push("-v".into());
+        args.push(format!("{}:{}:ro", host_canon.display(), mount_as));
+    }
     // Exactly one flag per mount, sorted, with the options fixed in
     // code. It isn't noexec, unlike /tmp and /run, because a test
     // working directory is where programs get compiled and run, and
