@@ -36,6 +36,11 @@ fn u64_is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// The same for a `usize` count.
+fn usize_is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// A JSON error body.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ApiErrorBody {
@@ -386,6 +391,18 @@ pub struct ClientConfigResponse {
     /// got. Sent only when true: absent means false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_settings_supported: bool,
+    /// Whether this server understands system messages: the classification it
+    /// stamps, and the flag that asks for them. `#3453
+    /// vibe-talk-system-messages`.
+    ///
+    /// Without it a newer page against an older server would send a flag the
+    /// server ignores, and the toggle would silently do nothing — which
+    /// reads as "there's no infrastructure" rather than as a version gap.
+    /// Server-wide rather than per provider, because understanding the flag
+    /// is this server's property, and true whether or not a store is
+    /// configured, since the routes honour it either way. Absent means false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_messages_supported: bool,
 }
 
 /// The tag this server puts before every message the voice agent posts. `#303 voice-post-prefix`.
@@ -2355,6 +2372,15 @@ pub struct CatchupWindow {
     pub truncated: bool,
     /// Messages the owner's noise rules call read, hidden from the window and counted here.
     pub noise_hidden: usize,
+    /// System messages inside the window's bounds, excluded and counted
+    /// here (`#3453`). Discuss leaves infrastructure out even when the page
+    /// is showing it, so the window says how much it left out rather than
+    /// looking like a quieter channel than it was. Bounds-aware and counted
+    /// before any message limit, unlike `noise_hidden`, which counts the
+    /// whole walk. Absent when none, and from a saved record an older
+    /// server wrote.
+    #[serde(default, skip_serializing_if = "usize_is_zero")]
+    pub system_hidden: usize,
     /// Whether filling a thread's missing older pages stopped on a refused or
     /// failed read (`#1761`): the window covers only what is held, and
     /// `truncated` says older messages exist outside it. Absent when false.

@@ -1470,6 +1470,7 @@ impl HttpSlackClient {
                 .as_ref()
                 .and_then(|root_message| root_message.thread.as_ref())
                 .and_then(|thread| thread.class.clone()),
+            system: None,
             hue: None,
             id: root.ts.clone(),
             title: title(root, message.as_ref()),

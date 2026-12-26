@@ -660,6 +660,7 @@ impl FakeDiscord {
             .expect("the message just seeded is present");
         message.thread = Some(crate::threads::MessageThread {
             class: None,
+            system: None,
             id: thread_id.to_owned(),
             root_message_id: Some(if is_root {
                 id.clone()
@@ -1032,6 +1033,7 @@ impl ChatClient for FakeDiscord {
         if state.messages[root_at].thread.is_none() {
             state.messages[root_at].thread = Some(crate::threads::MessageThread {
                 class: None,
+                system: None,
                 id: thread_id.to_owned(),
                 root_message_id: Some(root_id.clone()),
                 is_root: true,
@@ -1069,6 +1071,7 @@ impl ChatClient for FakeDiscord {
             .expect("the message just seeded is present");
         message.thread = Some(crate::threads::MessageThread {
             class: None,
+            system: None,
             id: thread_id.to_owned(),
             root_message_id: Some(root_id),
             is_root: false,
@@ -1148,6 +1151,7 @@ impl ChatClient for FakeDiscord {
             .expect("the message just seeded is present");
         message.thread = Some(crate::threads::MessageThread {
             class: None,
+            system: None,
             id: id.as_str().to_owned(),
             root_message_id: Some(id.clone()),
             is_root: true,
@@ -1491,6 +1495,7 @@ impl ChatClient for FakeDiscord {
                             display_name: None,
                             summary: None,
                             class: None,
+                            system: None,
                             hue: None,
                             pinned: None,
                             root_done: None,

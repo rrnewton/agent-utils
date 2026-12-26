@@ -1021,9 +1021,21 @@ fn thread_facts_holds_every_reply_of_a_thread_longer_than_a_page() {
         facts[0].replies[2].author_is_bot && !facts[0].replies[3].author_is_bot,
         "a held reply lost whether its author is a bot"
     );
-    let (count, latest) = fx.cache.thread_totals(&fx.chan).served().expect("served");
+    let (count, latest) = fx
+        .cache
+        .thread_totals(&fx.chan, &[])
+        .served()
+        .expect("served");
     assert_eq!(count, 1);
     assert_eq!(latest, Some(T0 + STEP + 120));
+    // `#3453`: an excluded thread leaves both halves, so a total beside hidden rows
+    // doesn't claim their thread or their activity.
+    let (count, latest) = fx
+        .cache
+        .thread_totals(&fx.chan, &["m1".to_owned()])
+        .served()
+        .expect("served");
+    assert_eq!((count, latest), (0, None));
 }
 
 #[test]
@@ -1072,6 +1084,7 @@ fn a_deleted_root_with_replies_leaves_its_replies_in_their_thread() {
     let mut root = m(1);
     root.thread = Some(MessageThread {
         class: None,
+        system: None,
         hue: None,
         display_name: None,
         summary: None,
@@ -1399,6 +1412,7 @@ fn thread_records_need_replies_and_their_activity_only_moves_forward() {
     let mut unanswered = m(1);
     unanswered.thread = Some(MessageThread {
         class: None,
+        system: None,
         hue: None,
         display_name: None,
         summary: None,
@@ -1481,6 +1495,7 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
         let mut root = message(id, "ada", content, at);
         root.thread = Some(MessageThread {
             class: None,
+            system: None,
             hue: None,
             display_name: None,
             summary: None,
@@ -1531,10 +1546,10 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
         ("m3".to_owned(), true, T0 + 8 * STEP),
         ("ghost".to_owned(), true, T0 + 7 * STEP),
     ];
-    let excluded = std::collections::HashSet::new();
+    let excluded = crate::classification::Excluded::default();
     let first = fx
         .cache
-        .pinned_threads(&fx.chan, &explicit, &excluded, 2, None)
+        .pinned_threads(&fx.chan, &explicit, &excluded, &excluded, 2, None)
         .served()
         .expect("served");
     assert!(first.complete, "the copy answered whole");
@@ -1561,6 +1576,7 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
             &fx.chan,
             &explicit,
             &excluded,
+            &excluded,
             2,
             Some((ms.parse().expect("ms"), id)),
         )
@@ -1582,10 +1598,13 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
     // A recorded unpin takes the bang-bound default away; an excluded thread is left out.
     let mut unpinned = explicit.clone();
     unpinned.push(("m1".to_owned(), false, T0 + 10 * STEP));
-    let excluded: std::collections::HashSet<String> = ["m2".to_owned()].into_iter().collect();
+    let excluded = crate::classification::Excluded {
+        thread_ids: ["m2".to_owned()].into(),
+        root_message_ids: Default::default(),
+    };
     let rest = fx
         .cache
-        .pinned_threads(&fx.chan, &unpinned, &excluded, 10, None)
+        .pinned_threads(&fx.chan, &unpinned, &excluded, &excluded, 10, None)
         .served()
         .expect("served");
     assert_eq!(rest.total, 2);
@@ -1596,6 +1615,49 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
             .collect::<Vec<_>>(),
         vec!["ghost", "m3"]
     );
+
+    // `#3453`: shown, a system thread is in no excluded set, and it still gets no
+    // bang default — while a pin the owner recorded for it stands, and `total`
+    // counts what's listed either way because exclusion happens before paging.
+    let no_bang = crate::classification::Excluded {
+        thread_ids: ["m1".to_owned()].into(),
+        root_message_ids: ["m1".to_owned()].into(),
+    };
+    let shown = fx
+        .cache
+        .pinned_threads(
+            &fx.chan,
+            &explicit,
+            &crate::classification::Excluded::default(),
+            &no_bang,
+            10,
+            None,
+        )
+        .served()
+        .expect("served");
+    assert_eq!(
+        shown.total, 3,
+        "the bang default went, the explicit pins stayed"
+    );
+    assert!(
+        shown.rows.iter().all(|row| row.thread_id != "m1"),
+        "a shown system root bound an agent"
+    );
+    let mut pinned_anyway = explicit.clone();
+    pinned_anyway.push(("m1".to_owned(), true, T0 + 11 * STEP));
+    let shown = fx
+        .cache
+        .pinned_threads(
+            &fx.chan,
+            &pinned_anyway,
+            &crate::classification::Excluded::default(),
+            &no_bang,
+            10,
+            None,
+        )
+        .served()
+        .expect("served");
+    assert_eq!(shown.total, 4, "the owner's own pin record still stands");
 }
 
 #[test]
@@ -1784,6 +1846,7 @@ fn a_bounded_flat_page_never_deletes_a_reply_or_stamps_a_thread() {
             let mut root = m(i * 10);
             root.thread = Some(MessageThread {
                 class: None,
+                system: None,
                 hue: None,
                 display_name: None,
                 summary: None,
@@ -2462,6 +2525,7 @@ fn a_channel_erase_cascades_everywhere_and_the_index_stays_intact() {
     let mut root = m(1);
     root.thread = Some(MessageThread {
         class: None,
+        system: None,
         hue: None,
         display_name: None,
         summary: None,
@@ -2643,6 +2707,7 @@ fn with_a_thread(tag: &str) -> (Fixture, ChanKey, Scope) {
     let mut root = m(1);
     root.thread = Some(MessageThread {
         class: None,
+        system: None,
         hue: None,
         display_name: None,
         summary: None,

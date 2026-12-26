@@ -679,6 +679,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "system_hidden": {
+          "description": "System messages inside the window's bounds, excluded and counted\nhere (`#3453`). Discuss leaves infrastructure out even when the page\nis showing it, so the window says how much it left out rather than\nlooking like a quieter channel than it was. Bounds-aware and counted\nbefore any message limit, unlike `noise_hidden`, which counts the\nwhole walk. Absent when none, and from a saved record an older\nserver wrote.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "through_id": {
           "anyOf": [
             {
@@ -1393,6 +1399,10 @@
             "string",
             "null"
           ]
+        },
+        "system_messages_supported": {
+          "description": "Whether this server understands system messages: the classification it\nstamps, and the flag that asks for them. `#3453\nvibe-talk-system-messages`.\n\nWithout it a newer page against an older server would send a flag the\nserver ignores, and the toggle would silently do nothing — which\nreads as \"there's no infrastructure\" rather than as a version gap.\nServer-wide rather than per provider, because understanding the flag\nis this server's property, and true whether or not a store is\nconfigured, since the routes honour it either way. Absent means false.",
+          "type": "boolean"
         },
         "test_read_only": {
           "description": "The caller holds the read-only test credential (`#2060\nvibe-talk-realistic-testing` Part B): the server refuses its\nwrites, its server-side speech, and any read the cache cannot\nanswer, so a page can say so instead of discovering it per\nrequest. Sent only when true: absent means an ordinary caller.",
@@ -3079,6 +3089,17 @@
             "null"
           ]
         },
+        "system": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SystemThread"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "This thread's system class, when it's this server's own infrastructure\n(`#3453 vibe-talk-system-messages`; [`crate::system_threads`]). Only\nthis server decides it, from its own record or the root's fixed title:\na bridge's or an adapter's copy is scrubbed on the way in, and the\nmessage cache never holds one, so a stamp here is always current.\nAbsent is an ordinary thread, a system thread the owner surfaced by\nreplying in it included."
+        },
         "unread_count": {
           "description": "On a thread's ROOT, the serve-time facts of [`ThreadSummary`] for the same thread\n(`#1986 vibe-talk-one-page-complete-rows`, slice 2): counted by this server when the\nroot is served, so a row on the messages page itself is complete from the first answer,\nbefore any thread-list read. Absent on replies, when this server cannot count, and from\nan older server. Each field means what [`ThreadSummary`]'s field of the same name means.",
           "format": "uint64",
@@ -3378,6 +3399,17 @@
           "description": "When it was pinned, in milliseconds since the Unix epoch, by this server's clock. The order\nthe bound drops pins in.",
           "format": "int64",
           "type": "integer"
+        },
+        "system": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SystemThread"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "This server's system class for the pinned message's thread, decided\nwhen the pin is SERVED and never stored (`#3453\nvibe-talk-system-messages`), by [`crate::threads::MessageThread::system`]'s\nrules. A snapshot outlives the classification it was taken under, so\nstoring the stamp would let a surfaced thread's pin go on reading as\ninfrastructure; the route decides it afresh, which is also what lets\na page mark a shown system pin whose thread it doesn't hold elsewhere.\nAbsent is an ordinary message, a surfaced thread's included, and a pin\nthis server couldn't place in a thread at all."
         },
         "thread_id": {
           "description": "The thread the message is in, when it is in one — what opens it in its thread.",
@@ -4573,6 +4605,24 @@
       ],
       "type": "object"
     },
+    "SystemThread": {
+      "description": "A thread classed as this server's own infrastructure.\n\n`kind` and `source` are open strings on purpose. The contract's rule\n([`crate::contract`]) is that an added field stays backward compatible\nwhile a new enum value makes an older page refuse every answer carrying\nit, so a future kind must be able to reach a page that has never heard of\nit and still read as system.",
+      "properties": {
+        "kind": {
+          "description": "What sort of infrastructure this is: `\"glossary_definitions\"` today.\nAn unknown kind is still system.",
+          "type": "string"
+        },
+        "source": {
+          "description": "How this server decided: `\"own_record\"`, `\"title\"`, or a later\n`\"envelope\"`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "source"
+      ],
+      "type": "object"
+    },
     "ThreadBindingState": {
       "description": "What a thread card says of the thread's binding to an agent (`#2812\nvibe-talk-thread-card-bound-agent`): formed by THIS server at serve time — from the root's\n`!@NAME` pin word and the channel's newer pins, and (once bridge stamps land) from the\nbridge's published state — never trusted from a provider, a bridge or an adapter, whose\ncopies are overwritten at ingest, as [`MessageThread::hue`] is.",
       "properties": {
@@ -5006,6 +5056,17 @@
             "string",
             "null"
           ]
+        },
+        "system": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SystemThread"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "This thread's system class, when it's this server's own infrastructure\n(`#3453 vibe-talk-system-messages`). Decided by this server alone, as\n[`MessageThread::system`] is, and such a summary carries no display\nname or sentence: nobody names the app's own weekly thread."
         },
         "title": {
           "description": "Provider-supplied title, or a neutral fallback.",

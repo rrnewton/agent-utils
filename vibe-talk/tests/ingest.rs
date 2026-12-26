@@ -907,3 +907,87 @@ async fn a_short_refs_snapshot_needs_the_credential_and_a_channel_this_server_re
         .is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_pushed_weekly_root_is_recorded_and_a_pushed_owner_reply_surfaces_it() {
+    // `#3453`. Layout can't derive a title, so an adapter-pushed root
+    // nobody records leaves it blind, and a pushed reply of the owner's is
+    // an inbound join wherever it arrives from. A copy whose thread has a
+    // system row is stamped on its way in, because the system row vetoes a
+    // carried trace class and the funnel would otherwise drop a definition
+    // answer ahead of the cache; an ordinary reply still gains no
+    // transcript class there, and egress re-stamps its own clone either way.
+    let text = format!(
+        "{}\n[ingest]\ntoken = \"{INGEST_TOKEN}\"\n\n[owner]\nuser_ids = [\"42\"]\n",
+        vibe_talk::testing::config_toml()
+    );
+    let (state, _chat, _voice) = vibe_talk::testing::state_from_toml(&text);
+    let app = router(state.clone());
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let record = |is_root: bool| {
+        json!({
+            "id": "weekly",
+            "root_message_id": "10",
+            "is_root": is_root,
+            "reply_count": 1,
+            "reply_count_exact": true,
+            // An adapter doesn't get to decide this, in either direction.
+            "system": {"kind": "claimed", "source": "adapter"},
+        })
+    };
+    let mut root = create("e-root", "10", false);
+    root["message"]["content"] = json!(vibe_talk::system_threads::glossary_definition_title(
+        "2026-12-21"
+    ));
+    root["message"]["thread"] = record(true);
+    assert_eq!(
+        post(&app, Some(INGEST_TOKEN), root).await.0,
+        StatusCode::ACCEPTED
+    );
+    let row = state
+        .store
+        .system_thread(&channel, "weekly")
+        .await
+        .expect("reads")
+        .expect("a pushed title root wasn't recorded");
+    assert_eq!(
+        row.system.kind, "glossary_definitions",
+        "the adapter's claim stood"
+    );
+    assert!(
+        row.surfaced_ms.is_none(),
+        "an owner-authored root surfaced itself"
+    );
+    let held = state.live.subscribe(&channel, None).replay;
+    let stamps: Vec<_> = held
+        .iter()
+        .filter_map(|live| live.message.thread.as_ref().and_then(|t| t.system.as_ref()))
+        .collect();
+    assert_eq!(stamps.len(), 1, "the hub copy carries no system stamp");
+    assert_eq!(
+        stamps[0].kind, "glossary_definitions",
+        "the stamp is this server's, never the adapter's claim"
+    );
+    assert!(held.iter().all(|live| live
+        .message
+        .thread
+        .as_ref()
+        .is_none_or(|thread| thread.class.is_none())));
+
+    let mut reply = create("e-reply", "11", false);
+    reply["message"]["content"] = json!("thanks");
+    reply["message"]["thread"] = record(false);
+    assert_eq!(
+        post(&app, Some(INGEST_TOKEN), reply).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert!(
+        state
+            .store
+            .system_thread(&channel, "weekly")
+            .await
+            .expect("reads")
+            .is_some_and(|row| row.surfaced_ms.is_some()),
+        "a pushed reply of the owner's didn't surface the thread"
+    );
+}

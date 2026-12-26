@@ -60,6 +60,7 @@ impl Server {
             Scope::Read,
             &window.channel.id,
             &window.messages,
+            None,
         )
         .await
         .expect("reads");
@@ -465,9 +466,15 @@ async fn a_dismissed_read_with_no_store_refuses_rather_than_guessing() {
     let window = ops::messages(&state, Scope::Read, READ_CHANNEL, None)
         .await
         .expect("reads");
-    let error = ops::dismissed_within(&state, Scope::Read, &window.channel.id, &window.messages)
-        .await
-        .expect_err("must refuse");
+    let error = ops::dismissed_within(
+        &state,
+        Scope::Read,
+        &window.channel.id,
+        &window.messages,
+        None,
+    )
+    .await
+    .expect_err("must refuse");
     assert_eq!(error.code(), "storage_not_configured", "{error}");
 
     // THE CONTROL: the same channel, a store that works — and it answers.
@@ -476,12 +483,16 @@ async fn a_dismissed_read_with_no_store_refuses_rather_than_guessing() {
     let window = ops::messages(&state, Scope::Read, READ_CHANNEL, None)
         .await
         .expect("reads");
-    assert!(
-        ops::dismissed_within(&state, Scope::Read, &window.channel.id, &window.messages)
-            .await
-            .expect("reads")
-            .is_empty()
-    );
+    assert!(ops::dismissed_within(
+        &state,
+        Scope::Read,
+        &window.channel.id,
+        &window.messages,
+        None
+    )
+    .await
+    .expect("reads")
+    .is_empty());
 }
 
 #[tokio::test]

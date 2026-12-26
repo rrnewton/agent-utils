@@ -820,6 +820,7 @@ mod tests {
         Message {
             thread: Some(MessageThread {
                 class: None,
+                system: None,
                 hue: None,
                 display_name: None,
                 summary: None,
@@ -1114,6 +1115,7 @@ mod tests {
     fn a_thread_list_gives_thread_records_and_roots_as_rows() {
         let summary = |id: &str, replies: u64| ThreadSummary {
             class: None,
+            system: None,
             hue: None,
             id: id.to_owned(),
             root: Some(root(id, T, replies)),

@@ -372,6 +372,7 @@ fn threaded_message(seq: i64, thread_id: &str, is_root: bool, content: &str) -> 
     let mut held = message(seq, content);
     held.thread = Some(vibe_talk::threads::MessageThread {
         class: None,
+        system: None,
         hue: None,
         display_name: None,
         summary: None,

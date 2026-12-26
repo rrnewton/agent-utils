@@ -15,7 +15,7 @@ use async_trait::async_trait;
 
 use super::{
     Bookmark, BookmarkAnchor, BookmarkChange, CachedSummary, ChannelAlias, ConversationId,
-    ConversationSummary, PinChange, PinSnapshot, Pins, ReadMark, StateStore, StoreError,
+    ConversationSummary, Dismissal, PinChange, PinSnapshot, Pins, ReadMark, StateStore, StoreError,
     SummaryKey, ThreadPinChange, ThreadPins, ToolJournalEntry, TranscriptCursor, TranscriptPage,
     Turn, UpstreamClearAttempt, UpstreamClearMode, UpstreamClearSetting,
 };
@@ -178,7 +178,7 @@ impl StateStore for DisabledStore {
         refuse()
     }
 
-    async fn dismissals(&self, _: &ChannelId) -> Result<Vec<MessageId>, StoreError> {
+    async fn dismissal_marks(&self, _: &ChannelId) -> Result<Vec<Dismissal>, StoreError> {
         refuse()
     }
 
@@ -386,6 +386,54 @@ impl StateStore for DisabledStore {
     }
 
     async fn transcript_thread_ids(&self, _: &ChannelId) -> Result<Vec<String>, StoreError> {
+        refuse()
+    }
+
+    async fn channel_transcript_threads(
+        &self,
+        _: &ChannelId,
+    ) -> Result<Vec<super::TranscriptThreadRow>, StoreError> {
+        refuse()
+    }
+
+    async fn record_system_thread(
+        &self,
+        _: &ChannelId,
+        _: &super::SystemThreadRecord,
+    ) -> Result<super::SystemThreadRow, StoreError> {
+        // The refusal is the feature's own rule (`#3453`): with nowhere to
+        // record a classable thread, the request loop posts nothing.
+        refuse()
+    }
+
+    async fn system_thread(
+        &self,
+        _: &ChannelId,
+        _: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        refuse()
+    }
+
+    async fn system_threads(
+        &self,
+        _: &ChannelId,
+    ) -> Result<Vec<super::SystemThreadRow>, StoreError> {
+        refuse()
+    }
+
+    async fn definition_thread(
+        &self,
+        _: &ChannelId,
+        _: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        refuse()
+    }
+
+    async fn surface_system_thread(
+        &self,
+        _: &ChannelId,
+        _: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
         refuse()
     }
 
@@ -691,6 +739,42 @@ mod tests {
                 )
                 .await
                 .expect_err("record upstream clear"),
+            // `#3453`: no classable thread, so the request loop posts nothing.
+            store
+                .record_system_thread(
+                    &channel,
+                    &super::super::SystemThreadRecord {
+                        thread_id: "t1".to_owned(),
+                        system: crate::system_threads::SystemThread {
+                            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                            source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                        },
+                        week: Some("2026-12-21".to_owned()),
+                        root_message_id: Some(message.clone()),
+                    },
+                )
+                .await
+                .expect_err("record system thread"),
+            store
+                .system_thread(&channel, "t1")
+                .await
+                .expect_err("system thread"),
+            store
+                .system_threads(&channel)
+                .await
+                .expect_err("system threads"),
+            store
+                .definition_thread(&channel, "2026-12-21")
+                .await
+                .expect_err("definition thread"),
+            store
+                .surface_system_thread(&channel, "t1")
+                .await
+                .expect_err("surface system thread"),
+            store
+                .channel_transcript_threads(&channel)
+                .await
+                .expect_err("channel transcripts"),
             store.purge_everything().await.expect_err("purge"),
         ];
         for error in errors {

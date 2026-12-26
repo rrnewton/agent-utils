@@ -985,6 +985,7 @@ mod tests {
             .map(|inside| Message {
                 thread: inside.map(|is_root| crate::threads::MessageThread {
                     class: None,
+                    system: None,
                     hue: None,
                     display_name: None,
                     summary: None,

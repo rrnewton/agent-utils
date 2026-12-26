@@ -110,6 +110,7 @@ fn summary_of(channel: &str, thread: &FakeThread) -> ThreadSummary {
     let second = thread.active_second;
     ThreadSummary {
         class: None,
+        system: None,
         hue: None,
         id: thread.id.clone(),
         root: Some(message(

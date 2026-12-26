@@ -324,3 +324,97 @@ async fn a_text_channel_and_a_confused_or_titleless_opening_post_nothing() {
     assert_eq!(page["thread_container"], true, "{page}");
     assert_eq!(page["messages"].as_array().expect("roots").len(), 1);
 }
+
+#[tokio::test]
+async fn a_forum_name_classes_a_rooted_thread_and_a_derived_title_doesnt() {
+    // `#3453`. Discord names a forum thread apart from its first message,
+    // and the list carries both, so a weekly thread whose own record was
+    // lost has to class from that name even though its root is right there.
+    // This fixture is the one that can prove it: the cache-serve Discord
+    // deployments title a summary from the root, which is exactly the shape
+    // that can't. The thread opens on the fake directly, because the
+    // scenario is a thread the provider already holds.
+    let (state, fake, _counting) = forum().await;
+    let weekly = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let rooted = fake
+        .open_thread(&channel(), &weekly, "what does a widget mean?", None)
+        .await
+        .expect("the forum opens it");
+    let forum_thread = rooted.id.0.clone();
+    // The control: a name that's exactly what this server derives from the
+    // root's first line is conversation about the title, not the thread.
+    let quoted = vibe_talk::system_threads::glossary_definition_title("2026-12-28");
+    let conversation = fake
+        .open_thread(
+            &channel(),
+            &quoted,
+            &format!("{quoted}\nwhat does it do?"),
+            None,
+        )
+        .await
+        .expect("the forum opens it");
+    let conversation = conversation.id.0.clone();
+    for thread in [&forum_thread, &conversation] {
+        assert!(
+            state
+                .store
+                .system_thread(&channel(), thread)
+                .await
+                .expect("reads")
+                .is_none(),
+            "nothing has classed {thread} yet"
+        );
+    }
+
+    let hidden = threads(&state).await;
+    let listed = |id: &str| hidden.iter().find(|held| held["id"] == id);
+    assert!(
+        listed(&forum_thread).is_none(),
+        "the forum name didn't class it: {hidden:?}"
+    );
+    assert!(listed("9001").is_some(), "{hidden:?}");
+    let control = listed(&conversation).expect("the derived title hid conversation");
+    assert!(control.get("system").is_none(), "{control}");
+    let row = state
+        .store
+        .system_thread(&channel(), &forum_thread)
+        .await
+        .expect("reads")
+        .expect("recorded from the name");
+    assert_eq!(row.week.as_deref(), Some("2026-12-21"), "{row:?}");
+    assert_eq!(row.system.source, "title", "{row:?}");
+    assert_eq!(
+        row.root_message_id.as_ref().map(|id| id.as_str()),
+        Some(forum_thread.as_str()),
+        "{row:?}"
+    );
+    assert!(state
+        .store
+        .system_thread(&channel(), &conversation)
+        .await
+        .expect("reads")
+        .is_none());
+
+    let (status, body) = call(
+        &state,
+        "GET",
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads&system=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let card = body["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .find(|held| held["id"] == forum_thread)
+        .expect("shown where it stands");
+    // The pair the classifier had to tell apart, still standing apart.
+    assert_eq!(card["title"], weekly.as_str(), "{card}");
+    assert_eq!(
+        card["root"]["content"], "what does a widget mean?",
+        "{card}"
+    );
+    assert_eq!(card["system"]["kind"], "glossary_definitions", "{card}");
+    assert!(card["root"]["thread"]["system"].is_object(), "{card}");
+}

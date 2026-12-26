@@ -27,12 +27,15 @@
 //! (`noise`, decided at read time as every read decides it, `crate::noise`), a blank body by the
 //! page's own rule (`blank`, the rule read from the page's source) and a reaction (`reacted`).
 //! `partial` says only a pushed snippet is held, so the length is a lower bound. The bits above
-//! the last are reserved and always zero (the contract caps the word at 511).
+//! the last are reserved and always zero (the contract caps the word at 511). System traffic
+//! needs no bit of its own (`#3453`): a shown system row is priced at full height, so its word
+//! never carries Done, noise or blank, and a new bit would break that cap for older pages.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::cache::{CachedMessage, LayoutRead};
+use crate::classification::Classification;
 use crate::contract::{ChannelLayoutAsOf, ChannelLayoutEntries, ChannelLayoutResponse};
 use crate::model::{ChannelId, Message, UserId};
 use crate::noise::NoiseFilter;
@@ -187,9 +190,16 @@ pub fn heads_thread(message: &Message) -> bool {
         .is_some_and(|thread| thread.is_root && thread.reply_count.unwrap_or(0) != 0)
 }
 
-/// One message's flag word.
+/// One message's flag word. A system row (`#3453`, by `classification`, which takes no display
+/// flag) carries no Done, noise or blank bit in either state: it has no read state to price
+/// folded, so a shown one stands at full height.
 #[must_use]
-pub fn flags(row: &CachedMessage, done: &HashSet<String>, noise: &NoiseFilter) -> u16 {
+pub fn flags(
+    row: &CachedMessage,
+    done: &HashSet<String>,
+    noise: &NoiseFilter,
+    classification: &Classification,
+) -> u16 {
     let message = &row.message;
     let length = message.content.encode_utf16().count();
     let mut word = 0;
@@ -207,25 +217,30 @@ pub fn flags(row: &CachedMessage, done: &HashSet<String>, noise: &NoiseFilter) -
         crate::thread_layout::lists_a_file(&message.content),
     );
     set(FLAG_ROOT, heads_thread(message));
-    set(FLAG_DONE, done.contains(message.id.as_str()));
+    let system = classification.is_system_message(message);
+    set(FLAG_DONE, !system && done.contains(message.id.as_str()));
     set(FLAG_PARTIAL, row.content_partial);
     set(FLAG_BOT, message.author_is_bot);
     set(
         FLAG_NOISE,
-        noise.is_noise_parts(&crate::noise::Parts {
-            id: &message.id,
-            author_id: &message.author_id,
-            author_is_bot: message.author_is_bot,
-            thread_id: message.thread.as_ref().map(|thread| thread.id.as_str()),
-            transcript: message
-                .thread
-                .as_ref()
-                .is_some_and(|thread| thread.class.is_some()),
-            partial: row.content_partial,
-            content: &message.content,
-        }),
+        !system
+            && noise.is_noise_parts(&crate::noise::Parts {
+                id: &message.id,
+                author_id: &message.author_id,
+                author_is_bot: message.author_is_bot,
+                thread_id: message.thread.as_ref().map(|thread| thread.id.as_str()),
+                transcript: message
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| thread.class.is_some()),
+                // The cache never holds a system stamp (`#3453`); the classification
+                // is what recognises a held row, roots included.
+                system,
+                partial: row.content_partial,
+                content: &message.content,
+            }),
     );
-    set(FLAG_BLANK, is_blank(&message.content));
+    set(FLAG_BLANK, !system && is_blank(&message.content));
     set(
         FLAG_REACTED,
         message
@@ -242,6 +257,8 @@ pub struct Marks<'a> {
     pub done: &'a HashSet<String>,
     /// This server's noise rules for the channel.
     pub noise: &'a NoiseFilter,
+    /// The channel's classification (`#3453`), for the system set the flags read.
+    pub classification: &'a Classification,
 }
 
 /// The answer for `view` of `channel_id` from the copy's `read`.
@@ -279,7 +296,9 @@ pub fn answer(
                 next
             });
         entries.author.push(index);
-        entries.flags.push(flags(row, marks.done, marks.noise));
+        entries
+            .flags
+            .push(flags(row, marks.done, marks.noise, marks.classification));
     }
     ChannelLayoutResponse {
         channel_id,
@@ -337,7 +356,12 @@ mod tests {
     }
 
     fn word(row: &CachedMessage) -> u16 {
-        flags(row, &HashSet::new(), &NoiseFilter::nothing())
+        flags(
+            row,
+            &HashSet::new(),
+            &NoiseFilter::nothing(),
+            &Classification::empty(&ChannelId("100".into())),
+        )
     }
 
     /// `BLANK_TEXT` as the page defines it today. A change to it fails here first, so whoever
@@ -400,17 +424,32 @@ mod tests {
         assert_eq!(word(&bot), FLAG_BOT);
         let done: HashSet<String> = ["9".to_owned()].into();
         assert_eq!(
-            flags(&row("9", "x"), &done, &NoiseFilter::nothing()),
+            flags(
+                &row("9", "x"),
+                &done,
+                &NoiseFilter::nothing(),
+                &Classification::empty(&ChannelId("100".into()))
+            ),
             FLAG_DONE
         );
         let noise = NoiseFilter::new(&["ack"], &[]);
         assert_eq!(
-            flags(&row("3", "ack"), &HashSet::new(), &noise) & FLAG_NOISE,
+            flags(
+                &row("3", "ack"),
+                &HashSet::new(),
+                &noise,
+                &Classification::empty(&ChannelId("100".into()))
+            ) & FLAG_NOISE,
             FLAG_NOISE
         );
         let exempt = NoiseFilter::new(&["ack"], &[MessageId("3".into())]);
         assert_eq!(
-            flags(&row("3", "ack"), &HashSet::new(), &exempt) & FLAG_NOISE,
+            flags(
+                &row("3", "ack"),
+                &HashSet::new(),
+                &exempt,
+                &Classification::empty(&ChannelId("100".into()))
+            ) & FLAG_NOISE,
             0
         );
         assert_eq!(word(&row("1", "plain")), 0);
@@ -484,6 +523,7 @@ mod tests {
         };
         let done = HashSet::new();
         let noise = NoiseFilter::nothing();
+        let classification = Classification::empty(&ChannelId("100".into()));
         let answer = answer(
             ChannelId("100".into()),
             TimelineView::Main,
@@ -491,6 +531,7 @@ mod tests {
             &Marks {
                 done: &done,
                 noise: &noise,
+                classification: &classification,
             },
         );
         let ids: Vec<&str> = answer.entries.ids.iter().map(|id| id.0.as_str()).collect();
@@ -508,5 +549,39 @@ mod tests {
         let refused = empty(ChannelId("100".into()), TimelineView::Flat);
         assert_eq!(refused.total, None, "a refusal says nothing, not zero");
         assert!(refused.entries.ids.is_empty() && refused.as_of.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_system_row_prices_at_full_height_with_no_new_bit() {
+        // `#3453`: Done, noise and blank would each fold or grey the row, and system
+        // traffic has no read state in either state. The word stays inside 511.
+        let store = crate::store::fake::FakeStore::new();
+        let channel = ChannelId("100".into());
+        let mut root = row("9", "  ");
+        let mut thread = crate::cache::fixtures::reply("9", "weekly", "x", 0)
+            .thread
+            .expect("a thread");
+        thread.is_root = true;
+        thread.reply_count = Some(0);
+        root.message.thread = Some(thread);
+        root.message.content = crate::system_threads::glossary_definition_title("2026-12-21");
+        let mut classification = Classification::empty(&channel);
+        classification
+            .observe_messages(&store, std::slice::from_ref(&root.message), false)
+            .await
+            .expect("derived");
+        assert!(classification.is_system("weekly"));
+        // Archived, and blank or noisy by turns, as a held copy could stand.
+        let done: HashSet<String> = ["9".to_owned()].into();
+        let noise = NoiseFilter::new(&["ack"], &[]);
+        root.message.content = "  ".to_owned();
+        let blank = flags(&root, &done, &noise, &classification);
+        root.message.content = "ack".to_owned();
+        let noisy = flags(&root, &done, &noise, &classification);
+        assert_eq!((blank | noisy) & (FLAG_DONE | FLAG_NOISE | FLAG_BLANK), 0);
+        assert!(
+            blank <= FLAGS_IN_USE && noisy <= FLAGS_IN_USE,
+            "no bit above the contract's cap"
+        );
     }
 }

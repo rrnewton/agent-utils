@@ -1518,6 +1518,7 @@ pub async fn client_config(
         },
         message_cache,
         client_settings_supported: true,
+        system_messages_supported: true,
     }))
 }
 
@@ -2812,6 +2813,13 @@ pub struct SpeakQuery {
     pub speed: Option<f64>,
 }
 
+/// Whether a `system` query flag asks for system messages (`#3453`), following
+/// [`RecordsQuery`]'s precedent exactly: `1` and nothing else, so a page from
+/// before the flag reads the channel the way it always did.
+fn system_wanted(system: Option<u8>) -> bool {
+    system == Some(1)
+}
+
 /// Query parameters for the read endpoints.
 #[derive(Debug, Default, Deserialize)]
 pub struct LimitQuery {
@@ -2829,20 +2837,55 @@ pub struct LimitQuery {
     pub with: Option<String>,
 }
 
+/// Query parameters for the messages read. Its own struct rather than
+/// [`LimitQuery`] (`#3453`), which message-by-id, the digest and message
+/// summaries share: a flag there would silently accept `system` on three
+/// routes that mustn't honour it.
+#[derive(Debug, Default, Deserialize)]
+pub struct MessagesQuery {
+    /// How many recent messages to consider.
+    pub limit: Option<u16>,
+    /// `1` to show this server's own system messages where they stand, marked
+    /// (`#3453 vibe-talk-system-messages`). Absent, or anything else, hides them.
+    pub system: Option<u8>,
+}
+
 /// `GET /api/v1/channels/{channel_id}/messages`
 pub async fn messages(
     State(state): State<AppState>,
     ReadScope(caller): ReadScope,
     Path(channel_id): Path<String>,
-    Query(query): Query<LimitQuery>,
+    Query(query): Query<MessagesQuery>,
 ) -> Result<Json<MessagesResponse>, ApiError> {
     let mut window = ops::messages(&state, caller, &channel_id, query.limit).await?;
+    // `#3453`: read before anything is retained. `is_whole_channel` is a length
+    // against the limit — and the cache-first branch sets that limit to the held
+    // count — so a full window holding one weekly root would otherwise report
+    // itself as the whole channel. `complete` keeps its pre-filter meaning.
+    let complete = window.is_whole_channel();
+    let classification = ops::classify_messages(
+        &state,
+        &window.channel.id,
+        &mut window.messages,
+        caller != Scope::TestRead,
+    )
+    .await?;
+    let excluded = classification.excluded(system_wanted(query.system));
+    window
+        .messages
+        .retain(|message| !excluded.excludes_message(message));
     // `#427 server-thread-hues`: each message carries its thread's colour.
     ops::attach_message_hues(&state, caller, &window.channel.id, &mut window.messages).await;
-    let dismissed =
-        ops::dismissed_within(&state, caller, &window.channel.id, &window.messages).await?;
+    let dismissed = ops::dismissed_within(
+        &state,
+        caller,
+        &window.channel.id,
+        &window.messages,
+        Some(&classification),
+    )
+    .await?;
     Ok(Json(MessagesResponse {
-        complete: window.is_whole_channel(),
+        complete,
         channel: window.channel,
         messages: window.messages,
         dismissed,
@@ -2867,6 +2910,9 @@ pub struct PageQuery {
     pub hours: Option<u64>,
     /// `html` to have each message carry its rendered body, `content_html`. `#217 markdown-blocks`.
     pub render: Option<RenderQuery>,
+    /// `1` to show this server's own system messages where they stand, marked
+    /// (`#3453 vibe-talk-system-messages`). Absent, or anything else, hides them.
+    pub system: Option<u8>,
 }
 
 /// What a read may be asked to render besides the text it returns. `#217 markdown-blocks`.
@@ -2949,6 +2995,22 @@ pub async fn page(
         },
     )
     .await?;
+    // `#3453`: filtered here, which covers all four of `ops::page`'s exits at
+    // once, and before rendering and hues so a hidden row records no heading
+    // tag or thread colour on its way out. `returned` is the length, so it
+    // corrects itself; `has_more` and both cursors stay raw, because recomputing
+    // one from filtered rows would re-read the same stretch or hand back no
+    // cursor at all when a whole page was hidden.
+    let classification = ops::classify_messages(
+        &state,
+        &step.channel.id,
+        &mut step.messages,
+        caller != Scope::TestRead,
+    )
+    .await?;
+    let excluded = classification.excluded(system_wanted(query.system));
+    step.messages
+        .retain(|message| !excluded.excludes_message(message));
     if query.render == Some(RenderQuery::Html) {
         crate::render::fill(
             &state.config,
@@ -2960,7 +3022,14 @@ pub async fn page(
     // `#427 server-thread-hues`: each message carries its thread's colour, rendered or not — it
     // is a number, not a second copy of the body, and the read that meets a thread colours it.
     ops::attach_message_hues(&state, caller, &step.channel.id, &mut step.messages).await;
-    let dismissed = ops::dismissed_within(&state, caller, &step.channel.id, &step.messages).await?;
+    let dismissed = ops::dismissed_within(
+        &state,
+        caller,
+        &step.channel.id,
+        &step.messages,
+        Some(&classification),
+    )
+    .await?;
     let pins_revision = ops::pins_revision(&state, &step.channel.id).await;
     let bookmark = ops::bookmark_state(&state, &step.channel.id).await;
     Ok(Json(PageResponse {
@@ -3007,6 +3076,9 @@ pub struct TimelineQuery {
     /// With `around`: how many messages newer than it to return. Default
     /// [`AROUND_DEFAULT`], at most [`ops::MAX_PAGE`].
     pub above: Option<u16>,
+    /// `1` to show this server's own system messages where they stand, marked
+    /// (`#3453 vibe-talk-system-messages`). Absent, or anything else, hides them.
+    pub system: Option<u8>,
 }
 
 /// How many neighbours an `around` read returns on a side it names no count for: the owner's
@@ -3191,103 +3263,112 @@ pub async fn search_all(
     ))
 }
 
-/// Record the transcript classes a page carries, attach stored classes to
-/// rows that lack one, and return the classed thread ids (`#1608`).
-/// Best-effort: a store that cannot say leaves rows as they arrived.
-async fn attach_transcript_classes(
-    state: &AppState,
-    channel: &crate::model::ChannelId,
-    page: &mut crate::threads::TimelinePage,
-    // `#2060` follow-up: false for the test credential, whose reads
-    // record nothing in the store.
-    record: bool,
-) -> std::collections::HashSet<String> {
-    let mut seen: Vec<(String, crate::transcripts::ThreadClass)> = Vec::new();
-    for summary in page.threads.iter().chain(page.thread.iter()) {
-        if let Some(class) = &summary.class {
-            seen.push((summary.id.clone(), class.clone()));
-        }
-    }
-    for message in &page.messages {
-        if let Some(thread) = &message.thread {
-            if let Some(class) = &thread.class {
-                seen.push((thread.id.clone(), class.clone()));
-            }
-        }
-    }
-    if record {
-        for (thread_id, class) in &seen {
-            let _ = state
-                .store
-                .set_thread_class(channel, thread_id, class)
-                .await;
-        }
-    }
-    let stored: std::collections::HashMap<String, crate::transcripts::ThreadClass> =
-        match state.store.transcript_threads().await {
-            Ok(rows) => rows
-                .into_iter()
-                .filter(|row| row.channel == *channel)
-                .map(|row| (row.thread_id, row.class))
-                .collect(),
-            Err(_) => std::collections::HashMap::new(),
-        };
-    let mut classed = std::collections::HashSet::new();
-    for summary in page.threads.iter_mut().chain(page.thread.iter_mut()) {
-        if summary.class.is_none() {
-            summary.class = stored.get(&summary.id).cloned();
-        }
-        if summary.class.is_some() {
-            classed.insert(summary.id.clone());
-        }
-    }
-    for message in &mut page.messages {
-        if let Some(thread) = &mut message.thread {
-            if thread.class.is_none() {
-                thread.class = stored.get(&thread.id).cloned();
-            }
-            if thread.class.is_some() {
-                classed.insert(thread.id.clone());
-            }
-        }
-    }
-    classed
-}
-
-/// Keep transcript threads out of a raw-feed page (`#1608`, design 2):
-/// the Threads list drops them, Main/Flat drop their messages, and a
-/// direct Thread read of one answers empty — its home is Transcripts.
-fn exclude_transcripts(
+/// Keep the threads a raw-feed view leaves out of `page` (`#1608` design 2,
+/// `#3453`): transcripts always, and system threads with their roots unless
+/// `show_system`. The page arrives classed and stamped
+/// ([`ops::classify_page`]), so this only decides rows.
+///
+/// Cursors stay raw on purpose. `next_before` and `next_after` describe the
+/// unfiltered page, and recomputing either from what's left would either
+/// re-read the same stretch or hand back no cursor at all when a whole page
+/// was hidden. The cost is short pages, a `has_more` that can be true when
+/// only infrastructure lies beyond, and a hidden id sealed inside an opaque
+/// cursor. `has_threads` stays as it is for the same reason: the route can't
+/// know whether other threads exist beyond the page.
+fn exclude_classed(
     page: &mut crate::threads::TimelinePage,
     view: crate::threads::TimelineView,
+    classification: &crate::classification::Classification,
+    show_system: bool,
+    requested_thread: Option<&str>,
 ) {
-    match view {
-        crate::threads::TimelineView::Threads => {
-            page.threads.retain(|summary| summary.class.is_none());
-        }
-        crate::threads::TimelineView::Thread => {
-            if page
-                .thread
-                .as_ref()
-                .is_some_and(|thread| thread.class.is_some())
-                || page
-                    .messages
+    let excluded = classification.excluded(show_system);
+    if view == crate::threads::TimelineView::Thread {
+        // The route knows the id it was asked for before it reads anything, so a
+        // deep link doesn't become a way in just because the rows came back
+        // carrying no stamp.
+        let thread_id = requested_thread
+            .map(str::to_owned)
+            .or_else(|| page.thread.as_ref().map(|thread| thread.id.clone()))
+            .or_else(|| {
+                page.messages
                     .iter()
-                    .any(|m| m.thread.as_ref().is_some_and(|t| t.class.is_some()))
-            {
-                page.messages.clear();
-                page.thread = None;
-                page.notice = Some("transcript thread: open it in Transcripts".to_owned());
-            }
-        }
-        crate::threads::TimelineView::Main | crate::threads::TimelineView::Flat => {
-            page.messages.retain(|message| {
-                message
-                    .thread
-                    .as_ref()
-                    .is_none_or(|thread| thread.class.is_none())
+                    .find_map(|message| message.thread.as_ref().map(|thread| thread.id.clone()))
             });
+        let notice = thread_id.as_deref().and_then(|id| {
+            if classification.is_transcript(id) {
+                Some("transcript thread: open it in Transcripts".to_owned())
+            } else if !show_system && classification.is_system(id) {
+                Some("system thread: turn on \"Show system messages\" to open it".to_owned())
+            } else {
+                None
+            }
+        });
+        if let Some(notice) = notice {
+            // The classification-pending clearing, exactly (`#3453`): a hidden
+            // thread leaves no paging field standing to walk it with, and
+            // transcripts get the same clearing rather than the messages alone.
+            page.messages.clear();
+            page.threads.clear();
+            page.thread = None;
+            page.has_more = false;
+            page.next_before = None;
+            page.next_after = None;
+            page.delta = None;
+            page.settled_below_ms = None;
+            page.older_pending = false;
+            page.notice = Some(notice);
+            return;
         }
+    } else {
+        let removed_system = !show_system
+            && (page
+                .messages
+                .iter()
+                .any(|message| classification.is_system_message(message))
+                || page
+                    .threads
+                    .iter()
+                    .chain(page.thread.iter())
+                    .any(|summary| classification.is_system(&summary.id)));
+        page.messages
+            .retain(|message| !excluded.excludes_message(message));
+        page.threads
+            .retain(|summary| !excluded.contains_thread(&summary.id));
+        if page
+            .thread
+            .as_ref()
+            .is_some_and(|thread| excluded.contains_thread(&thread.id))
+        {
+            // A channel scoped to one conversation carries its thread on Main,
+            // so the summary has to go with the rows.
+            page.thread = None;
+        }
+        if removed_system {
+            // `settled_below_ms` says a message a page holds from before it, and
+            // this page lacks, is gone. That must not be said about a held system
+            // row this answer hid because the flag was off, so a newest page the
+            // exclusion took a system row out of carries no settled instant. The
+            // cost is real: deletion detection is off on every poll for as long as
+            // a weekly thread sits in the newest page, and a transcript alone
+            // doesn't pay it, because no page is ever shown one to hold.
+            page.settled_below_ms = None;
+        }
+    }
+    if let Some(delta) = &mut page.delta {
+        delta
+            .removed_threads
+            .retain(|thread| !excluded.contains_thread(thread));
+        // `deleted` is bare message ids, so only excluded roots can be dropped
+        // from it. Deleted replies can't be filtered reliably in this slice: the
+        // upstream read has already offered the page to the copy, whose writer
+        // applies deletions asynchronously, so looking the ids up now is a race
+        // and capturing them before the offer is a bigger change than this one.
+        // No page holds a system row yet, so a deletion for one is harmless; a
+        // lookup that works most of the time wouldn't be.
+        delta
+            .deleted
+            .retain(|id| !excluded.contains_root(id.as_str()));
     }
 }
 
@@ -3298,10 +3379,22 @@ fn exclude_transcripts(
 /// read starts here, and a reference the cache cannot say is skipped.
 /// A resolved copy is marked `sent_vestigial` and carries no references
 /// of its own. The page then holds the day in time order again.
+///
+/// Every addition goes through the classification the route built (`#3453`),
+/// because a coordinator's trace entry referencing its definition answer is
+/// exactly how infrastructure reached this view unmarked. Hidden means
+/// absent and shown means stamped, as on every other surface. Only system
+/// traffic is filtered: the excluded set always holds transcripts, and a
+/// vestigial message belonging to another transcript isn't this fix's to
+/// drop. A reference into a title-only thread nobody has recorded still
+/// isn't recognised, since observing additions would class a referenced
+/// root without ever identifying a reply whose root isn't here.
 async fn interleave_sent_messages(
     state: &AppState,
     channel: &crate::model::ChannelId,
     page: &mut crate::threads::TimelinePage,
+    classification: &crate::classification::Classification,
+    show_system: bool,
 ) {
     let mut additions: Vec<crate::model::Message> = Vec::new();
     let mut handled: std::collections::HashSet<String> = page
@@ -3320,6 +3413,10 @@ async fn interleave_sent_messages(
             let Some(mut sent) = state.message_cache.held_message(channel, &id).await else {
                 continue;
             };
+            if classification.is_system_message(&sent) && !show_system {
+                continue;
+            }
+            classification.stamp_message(&mut sent);
             sent.sent_vestigial = true;
             sent.sent_refs = Vec::new();
             additions.push(sent);
@@ -3333,17 +3430,32 @@ async fn interleave_sent_messages(
         .sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
 }
 
-/// Query parameters for the transcripts routes: a page-size limit, held
-/// to the same shape as every other read's (`?limit=soon` is refused),
-/// and, for one day, the step-back cursor an earlier answer handed out
-/// (`#1886` part B: a day is read newest-first, a window at a time).
+/// Query parameters for the transcripts index: a page-size limit, held
+/// to the same shape as every other read's (`?limit=soon` is refused).
 #[derive(Debug, Default, Deserialize)]
 pub struct TranscriptsQuery {
     /// Maximum entries requested.
     pub limit: Option<u16>,
-    /// Continuation for the next older window of a day: the `next_before`
-    /// an earlier day answer carried, verbatim.
+    /// Accepted and unused here, as it always was: the index isn't a day.
     pub before: Option<String>,
+}
+
+/// Query parameters for one transcripts day, its own struct rather than the
+/// index's (`#3453`, as [`MessagesQuery`] has it): a shared flag would
+/// silently accept `system` on an index that has no shown state to honour,
+/// since a system row vetoes the transcript class there.
+#[derive(Debug, Default, Deserialize)]
+pub struct TranscriptDayQuery {
+    /// Maximum entries requested.
+    pub limit: Option<u16>,
+    /// Continuation for the next older window of a day: the `next_before`
+    /// an earlier day answer carried, verbatim (`#1886` part B: a day is
+    /// read newest-first, a window at a time).
+    pub before: Option<String>,
+    /// `1` to show this server's own system messages where a trace entry
+    /// references one, marked (`#3453 vibe-talk-system-messages`). Absent,
+    /// or anything else, leaves them out of the day.
+    pub system: Option<u8>,
 }
 
 /// The window a transcripts day read asks for when it names none
@@ -3351,7 +3463,10 @@ pub struct TranscriptsQuery {
 const TRANSCRIPT_WINDOW: u16 = 50;
 
 /// `GET /api/v1/transcripts`: the Transcripts index — classed day-threads,
-/// newest day first, then agent. Store-only; no upstream read.
+/// newest day first, then agent. Store-only; no upstream read. A thread
+/// with a system row isn't listed whatever transcript row it also holds
+/// (`#3453`), surfaced included, because the resolved view never calls it a
+/// transcript and its home is the channel it stands in.
 pub async fn transcripts(
     State(state): State<AppState>,
     ReadScope(_caller): ReadScope,
@@ -3364,8 +3479,23 @@ pub async fn transcripts(
         .map(|channel| (channel.id.as_str().to_owned(), channel))
         .collect();
     let rows = state.store.transcript_threads().await.unwrap_or_default();
+    // There's no all-channels system query, so the channels the rows name
+    // are asked one at a time. Deriving them from the rows keeps a disabled
+    // store answering an empty index, while a backend failure after the
+    // transcript read succeeded propagates rather than listing infrastructure.
+    let mut classed_system: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut asked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for row in &rows {
+        if by_id.contains_key(row.channel.as_str()) && asked.insert(row.channel.0.clone()) {
+            for system in state.store.system_threads(&row.channel).await? {
+                classed_system.insert((row.channel.0.clone(), system.thread_id));
+            }
+        }
+    }
     let transcripts = rows
         .into_iter()
+        .filter(|row| !classed_system.contains(&(row.channel.0.clone(), row.thread_id.clone())))
         .filter_map(|row| {
             let channel = by_id.get(row.channel.as_str())?.clone();
             Some(crate::contract::TranscriptThreadInfo {
@@ -3395,7 +3525,7 @@ pub async fn transcript_thread(
     State(state): State<AppState>,
     ReadScope(caller): ReadScope,
     Path((channel_id, thread_id)): Path<(String, String)>,
-    Query(query): Query<TranscriptsQuery>,
+    Query(query): Query<TranscriptDayQuery>,
 ) -> Result<Response, ApiError> {
     if query.before.as_ref().is_some_and(|cursor| {
         cursor.is_empty() || cursor.len() > 16384 || cursor.chars().any(char::is_control)
@@ -3408,13 +3538,6 @@ pub async fn transcript_thread(
         .limit
         .unwrap_or(TRANSCRIPT_WINDOW)
         .clamp(1, ops::MAX_PAGE);
-    let channel_ref = crate::model::ChannelId(channel_id.clone());
-    let class = state
-        .store
-        .thread_class(&channel_ref, &thread_id)
-        .await
-        .ok()
-        .flatten();
     let request = crate::threads::TimelineRequest {
         view: crate::threads::TimelineView::Thread,
         thread_id: Some(thread_id.clone()),
@@ -3436,8 +3559,18 @@ pub async fn transcript_thread(
     let (channel, mut page) = reason
         .scope(ops::timeline(&state, caller, &channel_id, &request))
         .await?;
-    attach_transcript_classes(&state, &channel.id, &mut page, caller != Scope::TestRead).await;
-    let is_transcript = class.is_some()
+    let classification = ops::classify_thread_page(
+        &state,
+        &channel.id,
+        &mut page,
+        &thread_id,
+        caller != Scope::TestRead,
+    )
+    .await?;
+    // The resolved view decides, not the stored transcript row (`#3453`):
+    // a thread with a system row isn't a transcript here however it was
+    // classed before, and the stamped page can't retain a vetoed class.
+    let is_transcript = classification.is_transcript(&thread_id)
         || page
             .messages
             .iter()
@@ -3481,7 +3614,14 @@ pub async fn transcript_thread(
     // marked vestigial for the page. A reference the cache cannot say
     // is skipped, never invented; one already on the page stands once.
     if !classification_pending {
-        interleave_sent_messages(&state, &channel.id, &mut page).await;
+        interleave_sent_messages(
+            &state,
+            &channel.id,
+            &mut page,
+            &classification,
+            system_wanted(query.system),
+        )
+        .await;
     }
     for message in &mut page.messages {
         let stripped = crate::transcripts::strip_legacy_label(&message.content).to_owned();
@@ -3554,7 +3694,8 @@ pub async fn timeline(
         ));
     }
     let around = around_ask(&query)?;
-    let (limit, request, (channel, mut page), around) = match around {
+    let show_system = system_wanted(query.system);
+    let (limit, request, (channel, mut page), around, classed) = match around {
         // `#2426`: a message and its neighbours, from this server's copy alone.
         Some((target, below, above)) => {
             let limit = below.saturating_add(above).saturating_add(1);
@@ -3565,10 +3706,26 @@ pub async fn timeline(
                 after: None,
                 limit,
             };
-            let (channel, page, around) =
-                ops::timeline_around(&state, &channel_id, query.view, &target, (below, above))
-                    .await?;
-            (limit, request, (channel, page), Some(around))
+            // `#3453`: around classes and filters in ops, where the returned
+            // messages can be observed before `held` is decided, and carries
+            // the classification back so this route still loads one.
+            let (channel, page, around, classification) = ops::timeline_around(
+                &state,
+                caller,
+                &channel_id,
+                query.view,
+                &target,
+                (below, above),
+                show_system,
+            )
+            .await?;
+            (
+                limit,
+                request,
+                (channel, page),
+                Some(around),
+                Some(classification),
+            )
         }
         None => {
             let limit = state.effective_limit(query.limit).min(ops::MAX_PAGE);
@@ -3596,17 +3753,48 @@ pub async fn timeline(
             } else {
                 ops::timeline(&state, caller, &channel_id, &request).await?
             };
-            (limit, request, answer, None)
+            (limit, request, answer, None, None)
         }
     };
     // `#2858`: stamped here, however the page was answered — upstream, cache, served or
     // around — from memory alone, because a held copy can lose the provider's notice and
     // the composer's title field must not depend on that sentence surviving.
     page.thread_container = state.chat.thread_container(&channel.id);
-    // `#1608 agent-transcripts-timeline`: class what this page carries,
-    // then keep transcripts out of every raw-feed view.
-    attach_transcript_classes(&state, &channel.id, &mut page, caller != Scope::TestRead).await;
-    exclude_transcripts(&mut page, request.view);
+    // `#1608 agent-transcripts-timeline`, `#3453`: one classification for the
+    // request, taught what this page carries and surfacing the owner's replies
+    // before anything is excluded, then the rows this view leaves out go. The
+    // transcript route above classes its page the same way and keeps it.
+    let classification = match classed {
+        Some(classification) => classification,
+        // A thread detail may reach neither its root nor the owner's reply,
+        // so it classes from the copy's held rows beside the page.
+        None if request.view == crate::threads::TimelineView::Thread => match &request.thread_id {
+            Some(thread_id) => {
+                ops::classify_thread_page(
+                    &state,
+                    &channel.id,
+                    &mut page,
+                    thread_id,
+                    caller != Scope::TestRead,
+                )
+                .await?
+            }
+            None => {
+                ops::classify_page(&state, &channel.id, &mut page, caller != Scope::TestRead)
+                    .await?
+            }
+        },
+        None => {
+            ops::classify_page(&state, &channel.id, &mut page, caller != Scope::TestRead).await?
+        }
+    };
+    exclude_classed(
+        &mut page,
+        request.view,
+        &classification,
+        show_system,
+        request.thread_id.as_deref(),
+    );
     // `#427 server-thread-hues`. Here beside the rendering, for its reason: this route's only
     // reader is the page. A write-scope read colours threads it is the first to meet; a
     // read-scope one only carries colours already assigned, and the page falls back for the rest.
@@ -3645,9 +3833,18 @@ pub async fn timeline(
         && page.thread.is_none();
     // `#1986 vibe-talk-one-page-complete-rows`: the thread facts this server can count, on the
     // page itself, so a thread row is complete on first render.
-    let thread_facts = ops::attach_thread_facts(&state, &channel.id, &mut page).await;
-    let (dismissed, reply_dismissals) =
-        ops::timeline_read_state(&state, caller, &channel.id, &page.messages, replies).await?;
+    let thread_facts =
+        ops::attach_thread_facts(&state, &channel.id, &mut page, &classification, show_system)
+            .await;
+    let (dismissed, reply_dismissals) = ops::timeline_read_state(
+        &state,
+        caller,
+        &channel.id,
+        &page.messages,
+        replies,
+        &classification,
+    )
+    .await?;
     // `#206 pin-message`. One indexed lookup on every read, delta included: this is how a refresh
     // that is happening anyway tells the page whether another device changed the pins.
     let pins_revision = ops::pins_revision(&state, &channel.id).await;
@@ -3763,6 +3960,9 @@ pub struct ChannelLayoutQuery {
     pub before: Option<String>,
     /// How many messages the chunk carries: 2,000 unless given, at most 5,000.
     pub limit: Option<usize>,
+    /// `1` to show this server's own system messages where they stand, marked
+    /// (`#3453 vibe-talk-system-messages`). Absent, or anything else, hides them.
+    pub system: Option<u8>,
 }
 
 /// `GET /api/v1/channels/{channel_id}/layout` — one chunk of a channel view's messages, newest
@@ -3794,8 +3994,15 @@ pub async fn channel_layout(
         .limit
         .unwrap_or(crate::channel_layout::DEFAULT_LIMIT)
         .clamp(1, crate::channel_layout::MAX_LIMIT);
-    let response =
-        ops::channel_layout(&state, &channel_id, query.view, query.before, limit).await?;
+    let response = ops::channel_layout(
+        &state,
+        &channel_id,
+        query.view,
+        query.before,
+        limit,
+        system_wanted(query.system),
+    )
+    .await?;
     Ok(no_store(Json(response)))
 }
 
@@ -3805,6 +4012,9 @@ pub struct ThreadLayoutQuery {
     /// How many of the thread's newest replies to describe: the page's thread page (50) unless
     /// given, at most a timeline page's maximum.
     pub limit: Option<usize>,
+    /// `1` to show this server's own system messages where they stand, marked
+    /// (`#3453 vibe-talk-system-messages`). Absent, or anything else, hides them.
+    pub system: Option<u8>,
 }
 
 /// `GET /api/v1/channels/{channel_id}/threads/{thread_id}/layout` — one thread's reply count and
@@ -3829,7 +4039,14 @@ pub async fn thread_layout(
         .limit
         .unwrap_or(crate::thread_layout::DEFAULT_LIMIT)
         .clamp(1, crate::thread_layout::MAX_LIMIT);
-    let response = ops::thread_layout(&state, &channel_id, &thread_id, limit).await?;
+    let response = ops::thread_layout(
+        &state,
+        &channel_id,
+        &thread_id,
+        limit,
+        system_wanted(query.system),
+    )
+    .await?;
     Ok(no_store(Json(response)))
 }
 
@@ -4414,6 +4631,7 @@ pub async fn catchup_preview(
             through_id: fetched.messages.last().map(|message| message.id.clone()),
             truncated: fetched.truncation.is_truncated(),
             noise_hidden: fetched.noise_hidden,
+            system_hidden: 0,
             fetch_blocked: fetched.fetch_blocked,
         },
         unread,
@@ -4675,6 +4893,7 @@ pub async fn catchup(
         through_id: fetched.messages.last().map(|message| message.id.clone()),
         truncated: fetched.truncated(),
         noise_hidden: fetched.noise_hidden,
+        system_hidden: 0,
         fetch_blocked: fetched.fetch_blocked,
     };
     let model = state
@@ -5108,6 +5327,7 @@ pub async fn catchup_update(
         through_id: fetched.messages.last().map(|held| held.id.clone()),
         truncated: fetched.truncated(),
         noise_hidden: fetched.noise_hidden,
+        system_hidden: 0,
         fetch_blocked: fetched.fetch_blocked,
     };
     let stamp = crate::contract::CatchupStamp {
@@ -5358,6 +5578,7 @@ pub async fn catchup_new_summary(
         through_id: delta_messages.last().map(|held| held.id.clone()),
         truncated: fetched.truncated(),
         noise_hidden: 0,
+        system_hidden: 0,
         fetch_blocked: fetched.fetch_blocked,
     };
     let stamp = crate::contract::CatchupStamp {
@@ -5826,6 +6047,13 @@ pub struct MessageResponse {
 /// On a provider that looks messages up by id itself the message is found wherever it is in the
 /// channel (remote-ops-audit W11). On any other the lookup is within the recent window this server
 /// fetches, so a very old message answers 404 rather than silently returning something else.
+///
+/// An explicit ask stays readable whatever class the message stands in (`#3453`), and there's no
+/// flag to honour here, but the answer is classed and stamped like any other read's: a caller
+/// folding it into a view shouldn't see infrastructure as an ordinary message. An owner reply
+/// this lookup meets surfaces its thread, and a reply whose root the copy holds classes from that
+/// root. The op underneath stays internal, since the speak route and the agent tools read it too
+/// and a later slice owns their gate.
 pub async fn message_by_id(
     State(state): State<AppState>,
     ReadScope(caller): ReadScope,
@@ -5839,6 +6067,14 @@ pub async fn message_by_id(
         &message_id,
         query.limit,
         query.thread_id.as_deref(),
+    )
+    .await?;
+    ops::classify_messages_with_held_roots(
+        &state,
+        &channel.id,
+        std::slice::from_mut(&mut message),
+        None,
+        caller != Scope::TestRead,
     )
     .await?;
     // `#427 server-thread-hues`: the message carries its thread's colour.
@@ -6277,6 +6513,7 @@ pub async fn reply(
                 request.raw,
                 request.open_thread_title.as_deref(),
                 key,
+                ops::PostOrigin::Owner,
             )
             .await?;
             return Ok((
@@ -6301,6 +6538,7 @@ pub async fn reply(
         request.raw,
         request.open_thread_title.as_deref(),
         request.idempotency_key.as_deref(),
+        ops::PostOrigin::Owner,
     )
     .await;
     reply_answer(&state, result)
@@ -6789,6 +7027,18 @@ pub async fn ask(
     }
 }
 
+/// Query parameters for the two live streams. Their own struct (`#3453`),
+/// since neither route took a query before this.
+#[derive(Debug, Default, Deserialize)]
+pub struct StreamQuery {
+    /// `1` to carry this server's own system messages where they stand,
+    /// marked (`#3453 vibe-talk-system-messages`), in the shape `records`
+    /// established. Absent, or anything else, hides them, so a page from
+    /// before the flag reads the channel the way it always did. The flag
+    /// belongs to the connection, so toggling it means reconnecting.
+    pub system: Option<u8>,
+}
+
 /// `GET /api/v1/channels/{channel_id}/stream` — Server-Sent Events for one channel.
 ///
 /// Read scope, and the same allowlist as every other channel route: see [`ops::watch`] for why the
@@ -6807,6 +7057,12 @@ pub async fn ask(
 /// moment ago — so a page could not avoid announcing two hundred old messages to a live, billed
 /// conversation as news. See [`crate::live::events`].
 ///
+/// **`?system=1` carries this server's own system messages** (`#3453`), marked and where they
+/// stand, in the replay tail and live alike; without it they're skipped with no id of their own,
+/// so a reconnect re-skips them or delivers them if the thread has since surfaced. The flag belongs
+/// to the connection, which is why toggling it means reconnecting. A landed thread list follows the
+/// same flag, and transcripts drop out of both whatever it's set to.
+///
 /// **`Cache-Control: no-store`** because the body is channel text belonging to one credential, and
 /// **`X-Accel-Buffering: no`** because an nginx-shaped reverse proxy in front of this will
 /// otherwise buffer the response and deliver nothing until it is large enough — which presents as
@@ -6822,6 +7078,7 @@ pub async fn stream(
     ReadScope(caller): ReadScope,
     headers: HeaderMap,
     Path(channel_id): Path<String>,
+    Query(query): Query<StreamQuery>,
 ) -> Result<Response, ApiError> {
     let after = headers
         .get("last-event-id")
@@ -6835,6 +7092,7 @@ pub async fn stream(
         state.clone(),
         channel,
         caller,
+        system_wanted(query.system),
     ))
     .keep_alive(axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)));
     Ok((
@@ -6861,11 +7119,14 @@ pub async fn stream(
 /// The same read scope, headers and access-log line as [`stream`], and the same payloads; what
 /// differs is said at [`crate::live::all_events`]: nothing of the past on a fresh attach, one
 /// cursor over every channel as each event's `id`, a channel off the list not carried, and a
-/// cursor it cannot resume from answered with `event: reset`.
+/// cursor it cannot resume from answered with `event: reset`. `?system=1` means what it means
+/// on [`stream`], except that a suppressed envelope goes out as a
+/// bare cursor here, as a message for a channel off the list does.
 pub async fn stream_all(
     State(state): State<AppState>,
     ReadScope(caller): ReadScope,
     headers: HeaderMap,
+    Query(query): Query<StreamQuery>,
 ) -> Response {
     let after = headers
         .get("last-event-id")
@@ -6873,11 +7134,13 @@ pub async fn stream_all(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let subscription = state.live.subscribe_all(after);
-    let body =
-        axum::response::sse::Sse::new(crate::live::all_events(subscription, state.clone(), caller))
-            .keep_alive(
-                axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)),
-            );
+    let body = axum::response::sse::Sse::new(crate::live::all_events(
+        subscription,
+        state.clone(),
+        caller,
+        system_wanted(query.system),
+    ))
+    .keep_alive(axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)));
     (
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -7668,6 +7931,8 @@ pub const PURGED: &[&str] = &[
     "discuss_records",
     // `#1608 agent-transcripts-timeline`.
     "thread_class",
+    // `#3453 vibe-talk-system-messages`.
+    "system_thread",
     // `#1840 vibe-talk-draft-sync-across-devices`.
     "composer_drafts",
     "tool_journal",
@@ -8594,6 +8859,7 @@ fn fill_pin_links<'p>(
             .as_deref()
             .map(|id| crate::threads::MessageThread {
                 class: None,
+                system: None,
                 hue: None,
                 display_name: None,
                 summary: None,
@@ -8623,13 +8889,24 @@ fn fill_pin_links<'p>(
     }
 }
 
+/// Query parameters for the message pins (`#3453`). Thread-pin records get no
+/// flag of their own: they're ids and times, and the page needs them to know a
+/// pin still stands.
+#[derive(Debug, Default, Deserialize)]
+pub struct PinsQuery {
+    /// `1` to show this server's own system messages where they stand, marked
+    /// (`#3453 vibe-talk-system-messages`). Absent, or anything else, hides them.
+    pub system: Option<u8>,
+}
+
 /// `GET /api/v1/channels/{channel_id}/pins` — every pin in the channel, oldest message first.
 pub async fn pins(
     State(state): State<AppState>,
     _scope: ReadScope,
     Path(channel_id): Path<String>,
+    Query(query): Query<PinsQuery>,
 ) -> Result<Response, ApiError> {
-    let (channel, mut pins) = ops::pins(&state, &channel_id).await?;
+    let (channel, mut pins) = ops::pins(&state, &channel_id, system_wanted(query.system)).await?;
     crate::render::fill_pins(&state.config, &state.headings, &channel, &mut pins.pins);
     fill_pin_links(&state, &channel, &mut pins.pins);
     Ok(no_store(Json(crate::contract::PinsResponse {
@@ -8718,6 +8995,9 @@ pub struct PinnedThreadsQuery {
     pub limit: Option<u16>,
     /// The `next_before` an earlier answer handed back, unchanged.
     pub before: Option<String>,
+    /// `1` to show this server's own system messages where they stand, marked
+    /// (`#3453 vibe-talk-system-messages`). Absent, or anything else, hides them.
+    pub system: Option<u8>,
 }
 
 /// The channel's pinned threads as summaries, one keyset page: read scope, answered
@@ -8725,7 +9005,7 @@ pub struct PinnedThreadsQuery {
 /// thread-picker-pinned-paging`.
 ///
 /// The summaries pass through the timeline route's serve-time pipeline in its order
-/// — transcript classes, hues, rendering, filed names, thread facts — so a pinned
+/// — classification, hues, rendering, filed names, thread facts — so a pinned
 /// row agrees with the same thread's card everywhere else.
 pub async fn pinned_threads(
     State(state): State<AppState>,
@@ -8752,11 +9032,21 @@ pub async fn pinned_threads(
         }
     };
     let limit = state.effective_limit(query.limit).min(ops::MAX_PAGE);
+    let show_system = system_wanted(query.system);
     let (channel, mut answered) =
-        ops::pinned_threads(&state, &channel_id, usize::from(limit), before).await?;
+        ops::pinned_threads(&state, &channel_id, usize::from(limit), before, show_system).await?;
     let page = &mut answered.page;
-    attach_transcript_classes(&state, &channel.id, page, caller != Scope::TestRead).await;
-    exclude_transcripts(page, crate::threads::TimelineView::Threads);
+    // `#3453`: ops settled classification before it paged and carried it back,
+    // so stamping and excluding here is a no-op in effect rather than a second
+    // decision that could disagree with `total`.
+    answered.classification.stamp_page(page);
+    exclude_classed(
+        page,
+        crate::threads::TimelineView::Threads,
+        &answered.classification,
+        show_system,
+        None,
+    );
     ops::attach_page_hues(&state, caller, &channel.id, page).await;
     if caller == Scope::TestRead {
         crate::render::fill_page_readonly(&state.config, &state.headings, &channel, page);
@@ -8778,7 +9068,14 @@ pub async fn pinned_threads(
             caller >= crate::auth::Scope::Write,
         )
         .await;
-    let thread_facts = ops::attach_thread_facts(&state, &channel.id, page).await;
+    let thread_facts = ops::attach_thread_facts(
+        &state,
+        &channel.id,
+        page,
+        &answered.classification,
+        show_system,
+    )
+    .await;
     Ok(no_store(Json(crate::contract::PinnedThreadsResponse {
         channel,
         threads: std::mem::take(&mut answered.page.threads),
@@ -11993,9 +12290,32 @@ mod add_check_wait_tests {
 
 #[cfg(test)]
 mod transcript_exclusion_tests {
-    use super::{exclude_transcripts, merged_cited_addresses};
+    use super::{exclude_classed, merged_cited_addresses, system_wanted};
+    use crate::classification::Classification;
     use crate::glossary_resolver::search_reached;
-    use crate::threads::{TimelinePage, TimelineView};
+    use crate::model::ChannelId;
+    use crate::threads::{TimelineDelta, TimelinePage, TimelineView};
+
+    async fn class_of(page: &TimelinePage) -> Classification {
+        let mut classification = Classification::empty(&ChannelId("C1".to_owned()));
+        classification
+            .observe_page(&crate::store::fake::FakeStore::new(), page, false)
+            .await
+            .expect("derived");
+        classification
+    }
+
+    fn weekly(id: &str) -> crate::model::Message {
+        let mut message = classed(&crate::system_threads::glossary_definition_title(
+            "2026-12-21",
+        ));
+        message.id = crate::model::MessageId(id.to_owned());
+        let thread = message.thread.as_mut().expect("a thread");
+        thread.class = None;
+        thread.id = "weekly".to_owned();
+        thread.root_message_id = Some(crate::model::MessageId(id.to_owned()));
+        message
+    }
 
     fn classed(content: &str) -> crate::model::Message {
         let mut message = crate::cache::fixtures::message("m1", "agent", content, 1_000);
@@ -12006,6 +12326,7 @@ mod transcript_exclusion_tests {
                 day: "2026-11-15".to_owned(),
                 source: crate::transcripts::ClassSource::Metadata,
             }),
+            system: None,
             hue: None,
             display_name: None,
             summary: None,
@@ -12031,27 +12352,155 @@ mod transcript_exclusion_tests {
         message
     }
 
-    #[test]
-    fn transcripts_leave_every_raw_feed_view() {
+    #[tokio::test]
+    async fn transcripts_leave_every_raw_feed_view() {
         // `#1608`: Main/Flat drop their messages, Threads drops the summary,
-        // and a direct Thread read answers empty.
+        // and a direct Thread read answers empty. `#3453` gives that read the
+        // classification-pending clearing whole, where it used to leave its
+        // paging fields standing.
         let plain = crate::cache::fixtures::message("m0", "owner", "hello", 500);
         for view in [TimelineView::Main, TimelineView::Flat] {
             let mut page = TimelinePage {
                 messages: vec![plain.clone(), classed("thinking")],
+                settled_below_ms: Some(900),
                 ..TimelinePage::default()
             };
-            exclude_transcripts(&mut page, view);
-            assert_eq!(page.messages.len(), 1);
+            let classification = class_of(&page).await;
+            exclude_classed(&mut page, view, &classification, true, None);
+            assert_eq!(
+                page.messages.len(),
+                1,
+                "shown system never shows a transcript"
+            );
             assert_eq!(page.messages[0].content, "hello");
+            assert_eq!(
+                page.settled_below_ms,
+                Some(900),
+                "no page holds a transcript, so deletion detection stays on"
+            );
         }
         let mut page = TimelinePage {
             messages: vec![classed("thinking")],
+            has_more: true,
+            next_before: Some("older".to_owned()),
+            next_after: Some("forward".to_owned()),
+            settled_below_ms: Some(900),
+            older_pending: true,
             ..TimelinePage::default()
         };
-        exclude_transcripts(&mut page, TimelineView::Thread);
-        assert!(page.messages.is_empty());
+        let classification = class_of(&page).await;
+        exclude_classed(
+            &mut page,
+            TimelineView::Thread,
+            &classification,
+            false,
+            Some("1700.0001"),
+        );
+        assert!(page.messages.is_empty() && page.thread.is_none());
+        assert!(!page.has_more && !page.older_pending);
+        assert_eq!(
+            (page.next_before, page.next_after, page.settled_below_ms),
+            (None, None, None)
+        );
         assert!(page.notice.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_hidden_system_row_costs_the_settled_instant_and_a_shown_one_doesnt() {
+        // `#3453`, the map's contract over the scout's preference: the answer
+        // must not tell a page a held system row is gone because the flag was
+        // off, even though that disables deletion detection while the weekly
+        // thread sits in the newest page.
+        assert!(system_wanted(Some(1)));
+        assert!(!system_wanted(None) && !system_wanted(Some(0)) && !system_wanted(Some(2)));
+        let plain = crate::cache::fixtures::message("m0", "owner", "hello", 500);
+        let page = || TimelinePage {
+            messages: vec![plain.clone(), weekly("m2")],
+            settled_below_ms: Some(900),
+            next_before: Some("raw-cursor".to_owned()),
+            delta: Some(TimelineDelta {
+                more: false,
+                complete: true,
+                deleted: vec![
+                    crate::model::MessageId("m2".to_owned()),
+                    crate::model::MessageId("m0".to_owned()),
+                ],
+                removed_threads: vec!["weekly".to_owned(), "ordinary".to_owned()],
+            }),
+            ..TimelinePage::default()
+        };
+        let mut hidden = page();
+        let classification = class_of(&hidden).await;
+        classification.stamp_page(&mut hidden);
+        exclude_classed(
+            &mut hidden,
+            TimelineView::Main,
+            &classification,
+            false,
+            None,
+        );
+        assert_eq!(hidden.messages.len(), 1);
+        assert_eq!(hidden.settled_below_ms, None);
+        assert_eq!(
+            hidden.next_before.as_deref(),
+            Some("raw-cursor"),
+            "cursors stay raw"
+        );
+        let delta = hidden.delta.expect("a delta");
+        assert_eq!(delta.removed_threads, ["ordinary"]);
+        assert_eq!(
+            delta
+                .deleted
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>(),
+            ["m0"],
+            "the excluded root goes; a deleted reply can't be placed"
+        );
+
+        let mut shown = page();
+        classification.stamp_page(&mut shown);
+        exclude_classed(&mut shown, TimelineView::Main, &classification, true, None);
+        assert_eq!(shown.messages.len(), 2);
+        assert_eq!(shown.settled_below_ms, Some(900));
+        assert!(
+            shown.messages[1]
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_some()),
+            "shown where it stands, and marked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hidden_system_thread_answers_empty_by_the_id_that_was_asked_for() {
+        // `#3453`: the rows carry no stamp here, as a cached copy's wouldn't, so
+        // the requested id is what decides.
+        let mut page = TimelinePage {
+            messages: vec![weekly("m2")],
+            has_more: true,
+            next_before: Some("older".to_owned()),
+            ..TimelinePage::default()
+        };
+        let classification = class_of(&page).await;
+        // A copy whose rows lost the thread altogether.
+        page.messages[0].thread = None;
+        exclude_classed(
+            &mut page,
+            TimelineView::Thread,
+            &classification,
+            false,
+            Some("weekly"),
+        );
+        assert!(page.messages.is_empty() && !page.has_more);
+        assert_eq!(page.next_before, None);
+        assert!(
+            page.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Show system messages")),
+            "{:?}",
+            page.notice
+        );
     }
 
     #[test]

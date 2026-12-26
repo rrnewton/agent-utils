@@ -444,6 +444,7 @@ fn a_new_reply_counts_on_its_held_root() {
     let mut root = message("1700000000.000100", "ada", "question", T0);
     root.thread = Some(crate::threads::MessageThread {
         class: None,
+        system: None,
         hue: None,
         display_name: None,
         summary: None,
@@ -557,6 +558,7 @@ fn a_second_held_reply_makes_an_exact_count_a_lower_bound() {
     let mut root = message("1700000000.000100", "ada", "question", T0);
     root.thread = Some(crate::threads::MessageThread {
         class: None,
+        system: None,
         hue: None,
         display_name: None,
         summary: None,

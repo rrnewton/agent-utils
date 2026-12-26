@@ -13,6 +13,7 @@ use super::rows::{self, CachedMessage, ChanKey, Scope};
 use super::schema::{apply_per_open, sqlite_code};
 use super::shadow::{Query, View};
 use super::{Account, CacheError, Counts, ThreadFact, ThreadFactReply, ThreadRecord};
+use crate::classification::Excluded;
 use crate::model::{MessageId, UserId};
 
 /// Two read-only connections. A read takes whichever is free.
@@ -594,6 +595,63 @@ pub(crate) fn message_and_home(
         .optional()
 }
 
+/// Which thread each of `ids` stands in, for the rows the file holds, with
+/// each row's home scope key (`#3453 vibe-talk-system-messages`).
+///
+/// Ids and thread ids only, never text: a dismissal naming bare ids needs
+/// to know where a message stands, and asking for the message would put
+/// this under the gates that refuse a push snippet — which is precisely
+/// the copy a fresh envelope is likely to be. The provider's thread record
+/// in `extra` answers before the column does, since an unanswered root has
+/// no thread column and still names its own thread there. Rows the file
+/// doesn't hold are simply absent, and a held row naming no thread answers
+/// `None`.
+pub(crate) fn threads_of(
+    connection: &Connection,
+    chan: &ChanKey,
+    ids: &[String],
+) -> rusqlite::Result<Vec<(String, Option<String>, String)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(chan_id) = chan_id(connection, chan)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    // Bounded placeholder counts, as `thread_facts` binds its ids: a
+    // timeline's reply marks can outnumber SQLite's variable limit.
+    for chunk in ids.chunks(400) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT m.message_id, m.thread_id, m.home_scope, m.extra FROM message m
+             WHERE m.chan = ? AND m.message_id IN ({marks})"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        values.push(chan_id.into());
+        values.extend(chunk.iter().map(|id| id.clone().into()));
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(values), |row| {
+                let column: Option<String> = row.get(1)?;
+                let home = match row.get::<_, String>(2)?.as_str() {
+                    "thread" => Scope::Thread(column.clone().unwrap_or_default()),
+                    "flat" => Scope::Flat,
+                    _ => Scope::Main,
+                };
+                let extra: rows::Extra =
+                    serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
+                Ok((
+                    row.get::<_, String>(0)?,
+                    extra.thread.map(|thread| thread.id).or(column),
+                    home.key(),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        found.extend(rows);
+    }
+    Ok(found)
+}
+
 /// One row a cache search tests: the message, and what the matcher needs beyond it.
 pub(crate) struct SearchRow {
     pub(crate) message: CachedMessage,
@@ -969,13 +1027,17 @@ pub(crate) fn thread_facts(
 /// [`super::MAX_PIN_SCAN_ROWS`] rows **examined** (the cap is on the inner scan, before any
 /// filter — none of the pin filters is indexed), then the pin predicate in Rust: top-level
 /// (`is_root = 1 OR thread_id IS NULL`, so an unanswered root counts), human-authored, first
-/// word `!@NAME` for an agent in `agents`. The thread id is the row's `thread_id`, else the
+/// word `!@NAME` for an agent in `agents`, and not in `excluded` (`#3453` — the always-excluded
+/// set, whatever the page is showing, since showing infrastructure shouldn't let it bind an
+/// agent; filtered here, after the bounded scan, because the examined-row cap is deliberately
+/// applied before any filter). The thread id is the row's `thread_id`, else the
 /// held record's `thread.id` from `extra` (an unanswered root's row has no `thread_id`).
 pub(crate) fn bang_pins(
     connection: &Connection,
     chan: &ChanKey,
     after_ms: i64,
     agents: &std::collections::HashSet<String>,
+    excluded: &Excluded,
 ) -> rusqlite::Result<(Vec<super::BangPin>, usize)> {
     let Some(chan_id) = chan_id(connection, chan)? else {
         return Ok((Vec::new(), 0));
@@ -1034,6 +1096,9 @@ pub(crate) fn bang_pins(
                     })
             })
             .unwrap_or_else(|| message_id.clone());
+        if excluded.covers(Some(&thread_id), &message_id) {
+            continue;
+        }
         pins.push(super::BangPin {
             thread_id,
             root_message_id: MessageId(message_id),
@@ -1100,11 +1165,17 @@ pub(crate) fn thread_list(
 /// binding scan: SQL prefilters to roots that can pin (`!@` first, top-level), Rust validates
 /// the agent name with the same rule the page derives a default pin by, and past
 /// [`super::MAX_PINNED_BANG_CANDIDATES`] examined roots the answer is marked incomplete.
+/// `excluded` is the view's own set (`#3453`), dropped before paging so `total` stays honest;
+/// `no_bang` is the always-excluded one, because a shown system thread shouldn't acquire a
+/// bang default pin even though a pin the owner recorded for it still stands. Excluded
+/// candidates still consume the bang scan's cap, so `complete` stays conservative.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pinned_threads(
     connection: &Connection,
     chan: &ChanKey,
     explicit: &[(String, bool, i64)],
-    excluded: &std::collections::HashSet<String>,
+    excluded: &Excluded,
+    no_bang: &Excluded,
     blocked: &std::collections::HashSet<String>,
     limit: usize,
     before: Option<(i64, &str)>,
@@ -1154,7 +1225,7 @@ pub(crate) fn pinned_threads(
         // answer says it may be short (bang-bound defaults are unknowable here).
         let mut rows: Vec<super::PinnedThreadRow> = pin_ms
             .into_iter()
-            .filter(|(id, _)| !excluded.contains(id) && !blocked.contains(id))
+            .filter(|(id, _)| !excluded.contains_thread(id) && !blocked.contains(id))
             .map(|(thread_id, pin_ms)| super::PinnedThreadRow {
                 thread_id,
                 record: None,
@@ -1222,6 +1293,9 @@ pub(crate) fn pinned_threads(
                         })
                 })
                 .unwrap_or_else(|| message_id.clone());
+            if no_bang.covers(Some(&thread_id), &message_id) {
+                continue;
+            }
             pin_ms.entry(thread_id.clone()).or_insert(created_ms);
             bang_roots.entry(thread_id).or_insert(message_id);
         }
@@ -1232,7 +1306,7 @@ pub(crate) fn pinned_threads(
     let mut candidates: Vec<String> = pin_ms
         .keys()
         .filter(|id| {
-            if excluded.contains(*id) {
+            if excluded.contains_thread(id) {
                 return false;
             }
             if blocked.contains(*id) {
@@ -1417,16 +1491,22 @@ pub(crate) fn pinned_threads(
 /// How many threads the file holds for `chan`, and the latest activity among them, in ONE
 /// aggregate read: the channel-wide half of a serve-time channel summary (`#1986
 /// vibe-talk-one-page-complete-rows`). `(0, None)` for a channel the file does not hold.
+/// `excluded` thread ids are left out of both halves (`#3453`; transcripts counted here
+/// until then, whatever the rows beside the total said). A caller using the total as a scan
+/// bound passes an empty list instead, since a filtered bound would under-scan.
 pub(crate) fn thread_totals(
     connection: &Connection,
     chan: &ChanKey,
+    excluded: &[String],
 ) -> rusqlite::Result<(u64, Option<i64>)> {
     let Some(chan_id) = chan_id(connection, chan)? else {
         return Ok((0, None));
     };
+    let excluded = serde_json::to_string(excluded).unwrap_or_else(|_| "[]".to_owned());
     connection.query_row(
-        "SELECT COUNT(*), MAX(last_activity_ms) FROM thread WHERE chan = ?1",
-        params![chan_id],
+        "SELECT COUNT(*), MAX(last_activity_ms) FROM thread
+         WHERE chan = ?1 AND thread_id NOT IN (SELECT value FROM json_each(?2))",
+        params![chan_id, excluded],
         |row| {
             Ok((
                 row.get::<_, i64>(0)

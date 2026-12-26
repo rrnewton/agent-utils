@@ -4,8 +4,8 @@
 //! many messages the view holds and how many are newer than the chunk, counted, never stored; and
 //! whether the claims make that every message of the view. Counts walk the `message_scope`
 //! primary key (`chan, scope_key, created_ms, row_id`) or `message_by_time`, so a total costs a
-//! range count, with a join only for the rows tied on a millisecond and for transcript threads,
-//! which a raw view leaves out (`exclude_transcripts`, `#1608`). The SQLite steps each count took
+//! range count, with a join only for the rows tied on a millisecond and for the threads and roots
+//! a raw view leaves out (`#1608`, `#3453`). The SQLite steps each count took
 //! are kept beside it: the cost a test measures, the same on a busy host as on a quiet one.
 
 use rusqlite::{params, Connection, OptionalExtension, StatementStatus};
@@ -17,6 +17,7 @@ use super::reader::{
 };
 use super::rows::{CachedMessage, Scope};
 use super::ChanKey;
+use crate::classification::Excluded;
 use crate::model::MessageId;
 
 /// Which messages a layout lists.
@@ -76,9 +77,14 @@ pub enum LayoutAnswer {
 /// SQLite sorts a missing `numeric_id` below every number; this stands for it in comparisons.
 const NO_NUMBER: i64 = i64::MIN;
 
-/// The rows of a transcript thread are no row of a raw view.
-const NOT_TRANSCRIPT: &str =
-    "(m.thread_id IS NULL OR m.thread_id NOT IN (SELECT value FROM json_each(?{T})))";
+/// The rows a raw view leaves out are no row of it: excluded threads, and
+/// excluded roots by their own id (`#3453`). The root half is the point — an
+/// unanswered root has a NULL `thread_id`, so the thread test alone lets
+/// exactly the weekly thread, before its first request lands, through every
+/// row query here.
+const NOT_EXCLUDED: &str =
+    "(m.thread_id IS NULL OR m.thread_id NOT IN (SELECT value FROM json_each(?{T}))) \
+                             AND m.message_id NOT IN (SELECT value FROM json_each(?{R}))";
 
 /// A position in the view's order: creation time, then numeric id, then id.
 type Position = (i64, i64, String);
@@ -116,14 +122,15 @@ fn count(
 }
 
 /// Read `view` of `chan`: up to `limit` messages older than `before` (newest when `None`), with
-/// `excluded` threads (transcripts) left out of rows and counts alike.
+/// `excluded` left out of rows and counts alike — its threads whole, and its roots by their own
+/// id for the rows that name no thread (`#3453`).
 pub(crate) fn read(
     connection: &Connection,
     chan: &ChanKey,
     view: &LayoutView,
     before: Option<&str>,
     limit: usize,
-    excluded: &[String],
+    excluded: &Excluded,
 ) -> rusqlite::Result<LayoutAnswer> {
     let snapshot = connection.unchecked_transaction()?;
     let Some(id) = chan_id(&snapshot, chan)? else {
@@ -132,14 +139,21 @@ pub(crate) fn read(
             None => LayoutAnswer::Read(LayoutRead::default()),
         });
     };
-    let excluded = serde_json::to_string(excluded).unwrap_or_else(|_| "[]".to_owned());
+    let threads =
+        serde_json::to_string(&excluded.thread_id_list()).unwrap_or_else(|_| "[]".to_owned());
+    // `None` when no root is excluded, so the counts skip their root term
+    // whole instead of paying a statement to learn it's zero.
+    let roots = (!excluded.root_message_ids.is_empty()).then(|| {
+        serde_json::to_string(&excluded.root_message_id_list()).unwrap_or_else(|_| "[]".to_owned())
+    });
+    let excluded = (threads.as_str(), roots.as_deref());
     let scope_key = match view {
         LayoutView::Scope(scope) => Some(scope.key()),
         LayoutView::AllRows => None,
     };
     let answer = match &scope_key {
-        Some(key) => scope_read(&snapshot, chan, id, key, before, limit, &excluded)?,
-        None => all_rows_read(&snapshot, chan, id, before, limit, &excluded)?,
+        Some(key) => scope_read(&snapshot, chan, id, key, before, limit, excluded)?,
+        None => all_rows_read(&snapshot, chan, id, before, limit, excluded)?,
     };
     snapshot.finish()?;
     Ok(answer)
@@ -153,9 +167,10 @@ fn scope_read(
     key: &str,
     before: Option<&str>,
     limit: usize,
-    excluded: &str,
+    (excluded, roots): (&str, Option<&str>),
 ) -> rusqlite::Result<LayoutAnswer> {
-    let filter = NOT_TRANSCRIPT.replace("{T}", "3");
+    let filter = NOT_EXCLUDED.replace("{T}", "3").replace("{R}", "4");
+    let root_ids = roots.unwrap_or("[]");
     let position: Option<Position> = match before {
         None => None,
         Some(message_id) => {
@@ -165,9 +180,9 @@ fn scope_read(
                         "SELECT s.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id
                          FROM message m JOIN message_scope s ON s.row_id = m.row_id
                          WHERE m.chan = ?1 AND s.chan = ?1 AND s.scope_key = ?2 AND {filter}
-                           AND m.message_id = ?4"
+                           AND m.message_id = ?5"
                     ),
-                    params![id, key, excluded, message_id],
+                    params![id, key, excluded, root_ids, message_id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
@@ -184,10 +199,10 @@ fn scope_read(
             let mut statement = connection.prepare(&format!(
                 "SELECT {MESSAGE_COLUMNS}, s.vouched_ms
                  FROM message_scope s JOIN message m ON m.row_id = s.row_id
-                 WHERE s.chan = ?1 AND s.scope_key = ?2 AND {filter} {order} LIMIT ?4"
+                 WHERE s.chan = ?1 AND s.scope_key = ?2 AND {filter} {order} LIMIT ?5"
             ))?;
             let rows = statement
-                .query_map(params![id, key, excluded, take], |row| {
+                .query_map(params![id, key, excluded, root_ids, take], |row| {
                     scoped(&chan.channel_id, row)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -198,12 +213,12 @@ fn scope_read(
                 "SELECT {MESSAGE_COLUMNS}, s.vouched_ms
                  FROM message_scope s JOIN message m ON m.row_id = s.row_id
                  WHERE s.chan = ?1 AND s.scope_key = ?2 AND {filter}
-                   AND (s.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id) < (?4, ?5, ?6)
-                 {order} LIMIT ?7"
+                   AND (s.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id) < (?5, ?6, ?7)
+                 {order} LIMIT ?8"
             ))?;
             let rows = statement
                 .query_map(
-                    params![id, key, excluded, at_ms, number, message_id, take],
+                    params![id, key, excluded, root_ids, at_ms, number, message_id, take],
                     |row| scoped(&chan.channel_id, row),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -212,28 +227,50 @@ fn scope_read(
     };
     let more_before = rows.len() > limit;
     rows.truncate(limit);
-    // The total: the scope's primary-key range, less its transcript rows.
+    // The total: the scope's primary-key range, less the rows the view leaves out. The counts
+    // don't use the row filter at all, so the root half has to stand here too or they'd disagree
+    // with the rows about an unanswered root (`#3453`).
     let (all, all_steps) = count(
         connection,
         "SELECT COUNT(*) FROM message_scope WHERE chan = ?1 AND scope_key = ?2",
         params![id, key],
     )?;
-    // Driven from the transcript threads' own rows (`message_by_thread`), so the cost is theirs,
+    // Driven from the excluded threads' own rows (`message_by_thread`), so the cost is theirs,
     // not the view's; a view member is found by its scope row.
-    let in_transcripts = "m.thread_id IN (SELECT value FROM json_each(?3))
+    let in_excluded = "m.thread_id IN (SELECT value FROM json_each(?3))
          AND EXISTS (SELECT 1 FROM message_scope s
                      WHERE s.chan = ?1 AND s.scope_key = ?2 AND s.row_id = m.row_id)";
-    let (out, out_steps) = count(
+    // The roots that term didn't already count: an answered root has a `thread_id` and would
+    // otherwise go twice. Counted on its own, by the `(chan, message_id)` index, rather than
+    // OR-ed into a statement `INDEXED BY message_by_thread`, because an OR there is how the
+    // index is lost.
+    let root_only = "m.message_id IN (SELECT value FROM json_each(?4))
+         AND (m.thread_id IS NULL OR m.thread_id NOT IN (SELECT value FROM json_each(?3)))
+         AND EXISTS (SELECT 1 FROM message_scope s
+                     WHERE s.chan = ?1 AND s.scope_key = ?2 AND s.row_id = m.row_id)";
+    let (out, mut out_steps) = count(
         connection,
         &format!(
             "SELECT COUNT(*) FROM message m INDEXED BY message_by_thread
-             WHERE m.chan = ?1 AND {in_transcripts}"
+             WHERE m.chan = ?1 AND {in_excluded}"
         ),
         params![id, key, excluded],
     )?;
+    let out = match roots {
+        None => out,
+        Some(roots) => {
+            let (roots_out, steps) = count(
+                connection,
+                &format!("SELECT COUNT(*) FROM message m WHERE m.chan = ?1 AND {root_only}"),
+                params![id, key, excluded, roots],
+            )?;
+            out_steps += steps;
+            out + roots_out
+        }
+    };
     let total = all.saturating_sub(out);
     // Newer: the position and everything above it, the range past its millisecond plus the rows
-    // tied on it at or above it, less the transcript rows among them.
+    // tied on it at or above it, less the rows the view leaves out among them.
     let (newer, newer_steps) = match &position {
         None => (0, 0),
         Some((at_ms, number, message_id)) => {
@@ -252,16 +289,32 @@ fn scope_read(
                 ),
                 params![id, key, at_ms, number, message_id],
             )?;
-            let (out_above, o) = count(
+            let (out_above, mut o) = count(
                 connection,
                 &format!(
                     "SELECT COUNT(*) FROM message m INDEXED BY message_by_thread
-                     WHERE m.chan = ?1 AND {in_transcripts}
+                     WHERE m.chan = ?1 AND {in_excluded}
                        AND (m.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id)
                            >= (?4, ?5, ?6)"
                 ),
                 params![id, key, excluded, at_ms, number, message_id],
             )?;
+            let out_above = match roots {
+                None => out_above,
+                Some(roots) => {
+                    let (roots_out, steps) = count(
+                        connection,
+                        &format!(
+                            "SELECT COUNT(*) FROM message m WHERE m.chan = ?1 AND {root_only}
+                               AND (m.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id)
+                                   >= (?5, ?6, ?7)"
+                        ),
+                        params![id, key, excluded, roots, at_ms, number, message_id],
+                    )?;
+                    o += steps;
+                    out_above + roots_out
+                }
+            };
             ((above + tied).saturating_sub(out_above), a + t + o)
         }
     };
@@ -272,7 +325,7 @@ fn scope_read(
              FROM message_scope s JOIN message m ON m.row_id = s.row_id
              WHERE s.chan = ?1 AND s.scope_key = ?2 AND {filter} {order} LIMIT 1"
         ),
-        params![id, key, excluded],
+        params![id, key, excluded, root_ids],
     )?;
     let coverage = coverage_by_id(connection, id, key)?;
     let head = head_by_id(connection, id, key)?;
@@ -305,9 +358,10 @@ fn all_rows_read(
     id: i64,
     before: Option<&str>,
     limit: usize,
-    excluded: &str,
+    (excluded, roots): (&str, Option<&str>),
 ) -> rusqlite::Result<LayoutAnswer> {
-    let filter = NOT_TRANSCRIPT.replace("{T}", "2");
+    let filter = NOT_EXCLUDED.replace("{T}", "2").replace("{R}", "3");
+    let root_ids = roots.unwrap_or("[]");
     let position: Option<Position> = match before {
         None => None,
         Some(message_id) => {
@@ -315,9 +369,9 @@ fn all_rows_read(
                 .query_row(
                     &format!(
                         "SELECT m.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id
-                         FROM message m WHERE m.chan = ?1 AND {filter} AND m.message_id = ?3"
+                         FROM message m WHERE m.chan = ?1 AND {filter} AND m.message_id = ?4"
                     ),
-                    params![id, excluded, message_id],
+                    params![id, excluded, root_ids, message_id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
@@ -333,10 +387,10 @@ fn all_rows_read(
         None => {
             let mut statement = connection.prepare(&format!(
                 "SELECT {MESSAGE_COLUMNS} FROM message m
-                 WHERE m.chan = ?1 AND {filter} {order} LIMIT ?3"
+                 WHERE m.chan = ?1 AND {filter} {order} LIMIT ?4"
             ))?;
             let rows = statement
-                .query_map(params![id, excluded, take], |row| {
+                .query_map(params![id, excluded, root_ids, take], |row| {
                     cached(&chan.channel_id, row)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -346,12 +400,12 @@ fn all_rows_read(
             let mut statement = connection.prepare(&format!(
                 "SELECT {MESSAGE_COLUMNS} FROM message m
                  WHERE m.chan = ?1 AND {filter}
-                   AND (m.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id) < (?3, ?4, ?5)
-                 {order} LIMIT ?6"
+                   AND (m.created_ms, IFNULL(m.numeric_id, {NO_NUMBER}), m.message_id) < (?4, ?5, ?6)
+                 {order} LIMIT ?7"
             ))?;
             let rows = statement
                 .query_map(
-                    params![id, excluded, at_ms, number, message_id, take],
+                    params![id, excluded, root_ids, at_ms, number, message_id, take],
                     |row| cached(&chan.channel_id, row),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -360,18 +414,34 @@ fn all_rows_read(
     };
     let more_before = rows.len() > limit;
     rows.truncate(limit);
-    let in_transcripts = "thread_id IN (SELECT value FROM json_each(?2))";
+    let in_excluded = "thread_id IN (SELECT value FROM json_each(?2))";
+    // The excluded roots that term didn't already count (`#3453`), as in `scope_read`: an
+    // answered root has a `thread_id`, an unanswered one is only its own id.
+    let root_only = "message_id IN (SELECT value FROM json_each(?3))
+         AND (thread_id IS NULL OR thread_id NOT IN (SELECT value FROM json_each(?2)))";
     let by_thread = "message INDEXED BY message_by_thread";
     let (all, all_steps) = count(
         connection,
         "SELECT COUNT(*) FROM message WHERE chan = ?1",
         params![id],
     )?;
-    let (out, out_steps) = count(
+    let (out, mut out_steps) = count(
         connection,
-        &format!("SELECT COUNT(*) FROM {by_thread} WHERE chan = ?1 AND {in_transcripts}"),
+        &format!("SELECT COUNT(*) FROM {by_thread} WHERE chan = ?1 AND {in_excluded}"),
         params![id, excluded],
     )?;
+    let out = match roots {
+        None => out,
+        Some(roots) => {
+            let (roots_out, steps) = count(
+                connection,
+                &format!("SELECT COUNT(*) FROM message WHERE chan = ?1 AND {root_only}"),
+                params![id, excluded, roots],
+            )?;
+            out_steps += steps;
+            out + roots_out
+        }
+    };
     let total = all.saturating_sub(out);
     let (newer, newer_steps) = match &position {
         None => (0, 0),
@@ -389,14 +459,30 @@ fn all_rows_read(
                 ),
                 params![id, at_ms, number, message_id],
             )?;
-            let (out_above, o) = count(
+            let (out_above, mut o) = count(
                 connection,
                 &format!(
-                    "SELECT COUNT(*) FROM {by_thread} WHERE chan = ?1 AND {in_transcripts}
+                    "SELECT COUNT(*) FROM {by_thread} WHERE chan = ?1 AND {in_excluded}
                        AND (created_ms, IFNULL(numeric_id, {NO_NUMBER}), message_id) >= (?3, ?4, ?5)"
                 ),
                 params![id, excluded, at_ms, number, message_id],
             )?;
+            let out_above = match roots {
+                None => out_above,
+                Some(roots) => {
+                    let (roots_out, steps) = count(
+                        connection,
+                        &format!(
+                            "SELECT COUNT(*) FROM message WHERE chan = ?1 AND {root_only}
+                               AND (created_ms, IFNULL(numeric_id, {NO_NUMBER}), message_id)
+                                   >= (?4, ?5, ?6)"
+                        ),
+                        params![id, excluded, roots, at_ms, number, message_id],
+                    )?;
+                    o += steps;
+                    out_above + roots_out
+                }
+            };
             ((above + tied).saturating_sub(out_above), a + t + o)
         }
     };
@@ -406,10 +492,10 @@ fn all_rows_read(
             "SELECT m.message_id, m.observed_ms, m.created_ms FROM message m
              WHERE m.chan = ?1 AND {filter} {order} LIMIT 1"
         ),
-        params![id, excluded],
+        params![id, excluded, root_ids],
     )?;
     // Exact: Main's claims cover the conversation from its start to the newest message, and every
-    // thread (but a transcript's) is counted exactly with all its replies held.
+    // thread (but an excluded one) is counted exactly with all its replies held.
     let main = coverage_by_id(connection, id, &Scope::Main.key())?;
     let main_head = head_by_id(connection, id, &Scope::Main.key())?;
     let short: i64 = connection.query_row(
@@ -504,8 +590,26 @@ mod tests {
         limit: usize,
         excluded: &[&str],
     ) -> LayoutAnswer {
-        let excluded: Vec<String> = excluded.iter().map(|s| (*s).to_owned()).collect();
-        match fx.cache.layout(&fx.chan, view, before, limit, &excluded) {
+        read_excluded(
+            fx,
+            view,
+            before,
+            limit,
+            &Excluded {
+                thread_ids: excluded.iter().map(|s| (*s).to_owned()).collect(),
+                root_message_ids: Default::default(),
+            },
+        )
+    }
+
+    fn read_excluded(
+        fx: &Fixture,
+        view: &LayoutView,
+        before: Option<&str>,
+        limit: usize,
+        excluded: &Excluded,
+    ) -> LayoutAnswer {
+        match fx.cache.layout(&fx.chan, view, before, limit, excluded) {
             Read::Served(answer) => answer,
             other => panic!("not served: {other:?}"),
         }
@@ -673,6 +777,96 @@ mod tests {
             read_view(&fx, &LayoutView::AllRows, Some("r1"), 10, &["m000002"]),
             LayoutAnswer::NotInView
         ));
+    }
+
+    #[test]
+    fn an_unanswered_excluded_root_leaves_rows_and_counts_alike() {
+        // `#3453`: the weekly thread before its first request lands. Its root has
+        // a NULL `thread_id`, so the thread test alone let it through the row
+        // queries AND the counts, which would have counted in layout a root the
+        // timeline hides. Once a reply answers it the row gains a thread, and
+        // the counts must not subtract it twice.
+        let fx = Fixture::new("layout-system-root");
+        seed(&fx, 5, true);
+        let hidden = Excluded {
+            thread_ids: ["weekly".to_owned()].into(),
+            root_message_ids: ["m000002".to_owned()].into(),
+        };
+        let LayoutAnswer::Read(main) =
+            read_excluded(&fx, &LayoutView::Scope(Scope::Main), None, 10, &hidden)
+        else {
+            panic!("served");
+        };
+        assert_eq!(ids(&main), ["m000004", "m000003", "m000001", "m000000"]);
+        assert_eq!(main.total, 4, "the count agrees with the rows");
+        assert_eq!(
+            main.newest.as_ref().map(|(id, _)| id.as_str()),
+            Some("m000004")
+        );
+        let LayoutAnswer::Read(below) = read_excluded(
+            &fx,
+            &LayoutView::Scope(Scope::Main),
+            Some("m000003"),
+            10,
+            &hidden,
+        ) else {
+            panic!("served");
+        };
+        assert_eq!(ids(&below), ["m000001", "m000000"]);
+        assert_eq!(
+            below.newer, 2,
+            "m000003 and m000004; the root isn't newer work"
+        );
+        let LayoutAnswer::Read(all) = read_excluded(&fx, &LayoutView::AllRows, None, 10, &hidden)
+        else {
+            panic!("served");
+        };
+        assert_eq!(all.total, 4);
+        assert!(
+            matches!(
+                read_excluded(
+                    &fx,
+                    &LayoutView::Scope(Scope::Main),
+                    Some("m000002"),
+                    10,
+                    &hidden
+                ),
+                LayoutAnswer::NotInView
+            ),
+            "a hidden root isn't a position of the view"
+        );
+        // Answered: the root gains its thread and a reply stands in it, so the
+        // thread term counts both and the root term must add nothing.
+        fx.list_scope(
+            Scope::Thread("weekly".into()),
+            vec![fixtures::reply("r1", "weekly", "a request", T0 - 2_400)],
+            T0,
+            None,
+        );
+        sql(
+            &fx,
+            "UPDATE message SET thread_id = 'weekly', is_root = 1 WHERE message_id = 'm000002'",
+        );
+        let LayoutAnswer::Read(main) =
+            read_excluded(&fx, &LayoutView::Scope(Scope::Main), None, 10, &hidden)
+        else {
+            panic!("served");
+        };
+        assert_eq!(main.total, 4, "not subtracted twice once it has a thread");
+        let LayoutAnswer::Read(all) =
+            read_excluded(&fx, &LayoutView::AllRows, Some("m000003"), 10, &hidden)
+        else {
+            panic!("served");
+        };
+        assert_eq!(all.total, 4, "the reply leaves All with its root");
+        assert_eq!(all.newer, 2);
+        // Shown, it counts beside its rows, because the set carries neither half.
+        let LayoutAnswer::Read(shown) =
+            read_excluded(&fx, &LayoutView::AllRows, None, 10, &Excluded::default())
+        else {
+            panic!("served");
+        };
+        assert_eq!(shown.total, 6);
     }
 
     #[test]

@@ -637,6 +637,7 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
         observed_ms: None,
         thread: Some(MessageThread {
             class: None,
+            system: None,
             id: thread_id.to_owned(),
             root_message_id: Some(MessageId::at_time_ms(at_ms)),
             is_root: true,
@@ -712,7 +713,12 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
     );
     let agents: std::collections::HashSet<String> = ["fake-agent".to_owned()].into_iter().collect();
     let (pins, examined) = cache
-        .bang_pins(&chan, t0 - 1, &agents)
+        .bang_pins(
+            &chan,
+            t0 - 1,
+            &agents,
+            &vibe_talk::classification::Excluded::default(),
+        )
         .served()
         .expect("the pin scan answers");
     assert_eq!(examined, 2000, "the scan examined past its cap");
@@ -750,7 +756,12 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
         "the writer caught up"
     );
     let (pins, examined) = cache
-        .bang_pins(&chan2, t0 - 1, &agents)
+        .bang_pins(
+            &chan2,
+            t0 - 1,
+            &agents,
+            &vibe_talk::classification::Excluded::default(),
+        )
         .served()
         .expect("the pin scan answers");
     assert!(examined <= 2000);

@@ -116,6 +116,15 @@ pub struct MessageThread {
     /// never trusted from a page. Absent is an ordinary conversation thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<crate::transcripts::ThreadClass>,
+    /// This thread's system class, when it's this server's own infrastructure
+    /// (`#3453 vibe-talk-system-messages`; [`crate::system_threads`]). Only
+    /// this server decides it, from its own record or the root's fixed title:
+    /// a bridge's or an adapter's copy is scrubbed on the way in, and the
+    /// message cache never holds one, so a stamp here is always current.
+    /// Absent is an ordinary thread, a system thread the owner surfaced by
+    /// replying in it included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<crate::system_threads::SystemThread>,
     /// Opaque thread identifier, scoped to the configured channel.
     pub id: String,
     /// The original channel message, if this provider exposes one.
@@ -276,6 +285,12 @@ pub struct ThreadSummary {
     /// `slug: description` thread treatment (design section 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<crate::transcripts::ThreadClass>,
+    /// This thread's system class, when it's this server's own infrastructure
+    /// (`#3453 vibe-talk-system-messages`). Decided by this server alone, as
+    /// [`MessageThread::system`] is, and such a summary carries no display
+    /// name or sentence: nobody names the app's own weekly thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<crate::system_threads::SystemThread>,
     /// Opaque identifier used for reading or posting to this thread.
     pub id: String,
     /// The original message, when available and readable.

@@ -3219,6 +3219,7 @@ mod threads_tests {
             messages,
             thread: Some(ThreadSummary {
                 class: None,
+                system: None,
                 hue: None,
                 id: "t".to_owned(),
                 root: Some(root),

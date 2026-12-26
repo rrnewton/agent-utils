@@ -1390,7 +1390,7 @@ async fn read_set(
     messages: &[crate::model::Message],
 ) -> std::collections::HashSet<crate::model::MessageId> {
     let mut read: std::collections::HashSet<_> =
-        ops::dismissed_within(state, caller, channel, messages)
+        ops::dismissed_within(state, caller, channel, messages, None)
             .await
             .unwrap_or_default()
             .into_iter()
@@ -1472,10 +1472,12 @@ async fn run_mark_read(state: &AppState, args: &Value) -> Result<String, OpError
         .map_err(OpError::from)?
         .into_iter()
         .collect();
-    let (was, fresh): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| already.contains(id));
-    if !fresh.is_empty() {
-        ops::dismiss(state, &channel_id, &fresh).await?;
-    }
+    let (was, fresh): (Vec<_>, Vec<_>) = ids.iter().cloned().partition(|id| already.contains(id));
+    // Every id goes through the page's own dismissal, not only the fresh
+    // ones (`#3453`): a mark that predates its thread's surfacing doesn't
+    // count, and `ops::dismiss` is what renews it. The partition above only
+    // shapes the report.
+    ops::dismiss(state, &channel_id, &ids).await?;
     tracing::info!(
         target: "vibe_talk::access",
         marked = fresh.len(),

@@ -35,11 +35,12 @@ use rusqlite::{Connection, OptionalExtension as _};
 
 use super::{
     now_ms, Bookmark, BookmarkAnchor, BookmarkChange, BookmarkPlace, CachedSummary, ChannelAlias,
-    ConversationId, ConversationSummary, HistoryMode, HistoryModeSetting, Pin, PinChange,
-    PinSnapshot, Pins, ReadMark, RecordedTurn, Retention, Speaker, StateStore, StoreError,
-    SummaryKey, ThreadPinChange, ThreadPinRecord, ThreadPins, ToolJournalEntry, TranscriptCursor,
-    TranscriptPage, Turn, UpstreamClearAttempt, UpstreamClearMode, UpstreamClearResult,
-    UpstreamClearSetting, MAX_PINS_PER_CHANNEL, MAX_TRANSCRIPT_PAGE, MAX_TURN_CHARS,
+    ConversationId, ConversationSummary, Dismissal, HistoryMode, HistoryModeSetting, Pin,
+    PinChange, PinSnapshot, Pins, ReadMark, RecordedTurn, Retention, Speaker, StateStore,
+    StoreError, SummaryKey, ThreadPinChange, ThreadPinRecord, ThreadPins, ToolJournalEntry,
+    TranscriptCursor, TranscriptPage, Turn, UpstreamClearAttempt, UpstreamClearMode,
+    UpstreamClearResult, UpstreamClearSetting, MAX_PINS_PER_CHANNEL, MAX_TRANSCRIPT_PAGE,
+    MAX_TURN_CHARS,
 };
 use crate::model::{ChannelId, MessageId, UserId};
 use crate::voice_agent::{EditedPrompt, OwnerPrompt};
@@ -607,6 +608,33 @@ impl SqliteStore {
                 ) STRICT;",
             )
             .map_err(backend)?;
+        // `#3453 vibe-talk-system-messages`, under the same rule and beside
+        // it for the same reason: this server's own infrastructure threads
+        // are additive and outside the ladder, so a rolled-back binary opens
+        // the file and simply never reads them. A table of its own rather
+        // than a wider `thread_class`, whose transcript shape has NOT NULL
+        // agent and day columns a weekly definition thread can't fill.
+        // `root_message_id` isn't decoration — an unanswered root has no
+        // thread column in the cache, so it's the only handle layout has —
+        // and there's deliberately no uniqueness by week. Ids, a class and
+        // two times; no text.
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS system_thread (
+                    channel_id      TEXT    NOT NULL,
+                    thread_id       TEXT    NOT NULL,
+                    kind            TEXT    NOT NULL,
+                    source          TEXT    NOT NULL,
+                    week            TEXT,
+                    root_message_id TEXT,
+                    decided_ms      INTEGER NOT NULL,
+                    surfaced_ms     INTEGER,
+                    PRIMARY KEY (channel_id, thread_id)
+                ) STRICT;
+                 CREATE INDEX IF NOT EXISTS system_thread_kind_week
+                    ON system_thread(channel_id, kind, week);",
+            )
+            .map_err(backend)?;
         // `#1825 vibe-talk-hashtag-labels`: the label-group tables live OUTSIDE the
         // migration ladder ON PURPOSE, so a binary-switch rollback stays possible:
         // `migrate_through` refuses any file whose `user_version` exceeds the
@@ -706,6 +734,48 @@ fn hex(content_hash: u64) -> String {
 
 fn backend(error: rusqlite::Error) -> StoreError {
     StoreError::Backend(error.to_string())
+}
+
+/// The columns a system row is read from, in the order
+/// [`system_thread_row`] expects them.
+const SYSTEM_THREAD_COLUMNS: &str =
+    "channel_id, thread_id, kind, source, week, root_message_id, decided_ms, surfaced_ms";
+
+/// One `system_thread` row, exactly as it stands. Kind and source are open
+/// strings (`#3453`), so a row a newer build wrote reads back here as system
+/// instead of being skipped the way an unknown transcript source is.
+fn system_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<super::SystemThreadRow> {
+    Ok(super::SystemThreadRow {
+        channel: ChannelId(row.get(0)?),
+        thread_id: row.get(1)?,
+        system: crate::system_threads::SystemThread {
+            kind: row.get(2)?,
+            source: row.get(3)?,
+        },
+        week: row.get(4)?,
+        root_message_id: row.get::<_, Option<String>>(5)?.map(MessageId),
+        decided_ms: row.get(6)?,
+        surfaced_ms: row.get(7)?,
+    })
+}
+
+/// One system thread, when a row stands for it.
+fn read_system_thread(
+    connection: &Connection,
+    channel: &str,
+    thread_id: &str,
+) -> Result<Option<super::SystemThreadRow>, StoreError> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT {SYSTEM_THREAD_COLUMNS} FROM system_thread \
+                 WHERE channel_id = ?1 AND thread_id = ?2"
+            ),
+            rusqlite::params![channel, thread_id],
+            system_thread_row,
+        )
+        .optional()
+        .map_err(backend)
 }
 
 /// How long a synced composer draft is kept, in milliseconds: seven days.
@@ -2532,21 +2602,27 @@ impl StateStore for SqliteStore {
         .await
     }
 
-    async fn dismissals(&self, channel: &ChannelId) -> Result<Vec<MessageId>, StoreError> {
+    async fn dismissal_marks(&self, channel: &ChannelId) -> Result<Vec<Dismissal>, StoreError> {
         let channel = channel.clone();
         self.with_connection(move |connection| {
             let mut statement = connection
                 .prepare(
-                    "SELECT message_id FROM dismissals WHERE channel_id = ?1
+                    "SELECT message_id, at_ms FROM dismissals WHERE channel_id = ?1
                      ORDER BY numeric DESC",
                 )
                 .map_err(backend)?;
             let rows = statement
-                .query_map([channel.as_str()], |row| row.get::<_, String>(0))
+                .query_map([channel.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
                 .map_err(backend)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(MessageId(row.map_err(backend)?));
+                let (message, at_ms) = row.map_err(backend)?;
+                out.push(Dismissal {
+                    message: MessageId(message),
+                    at_ms,
+                });
             }
             Ok(out)
         })
@@ -3379,6 +3455,7 @@ impl StateStore for SqliteStore {
                         heading: None,
                         upstream_url: None,
                         upstream_app_url: None,
+                        system: None,
                     })
                 })
                 .map_err(backend)?;
@@ -3502,6 +3579,7 @@ impl StateStore for SqliteStore {
                     heading: None,
                     upstream_url: None,
                     upstream_app_url: None,
+                    system: None,
                 }),
                 unpinned,
                 revision,
@@ -3674,6 +3752,192 @@ impl StateStore for SqliteStore {
                 .query_map([channel], |row| row.get::<_, String>(0))
                 .map_err(backend)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+        })
+        .await
+    }
+
+    async fn channel_transcript_threads(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<Vec<super::TranscriptThreadRow>, StoreError> {
+        let channel = channel.clone();
+        self.with_connection(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT thread_id, agent, team, day, source, decided_ms \
+                     FROM thread_class WHERE channel_id = ?1 ORDER BY thread_id ASC",
+                )
+                .map_err(backend)?;
+            let rows = statement
+                .query_map([channel.as_str()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(backend)?;
+            let mut found = Vec::new();
+            for row in rows {
+                let (thread_id, agent, team, day, source, decided_ms) = row.map_err(backend)?;
+                let Some(source) = crate::transcripts::ClassSource::parse(&source) else {
+                    continue;
+                };
+                found.push(super::TranscriptThreadRow {
+                    channel: channel.clone(),
+                    thread_id,
+                    class: crate::transcripts::ThreadClass {
+                        agent,
+                        team,
+                        day,
+                        source,
+                    },
+                    decided_ms,
+                });
+            }
+            Ok(found)
+        })
+        .await
+    }
+
+    async fn record_system_thread(
+        &self,
+        channel: &ChannelId,
+        record: &super::SystemThreadRecord,
+    ) -> Result<super::SystemThreadRow, StoreError> {
+        let channel = channel.clone();
+        let record = record.clone();
+        self.with_connection(move |connection| {
+            // The merge [`super::merge_system_thread`] spells for the fake:
+            // an own record upgrades anything that isn't one and corrects a
+            // standing fact it brings, missing facts backfill, and omitting
+            // both time columns from the update is
+            // what makes surfacing terminal. Only an own record upgrades, so
+            // an envelope, whenever it's constructed, inserts and backfills
+            // without replacing a title.
+            connection
+                .execute(
+                    "INSERT INTO system_thread \
+                     (channel_id, thread_id, kind, source, week, root_message_id, \
+                      decided_ms, surfaced_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL) \
+                     ON CONFLICT(channel_id, thread_id) DO UPDATE SET \
+                       kind = CASE WHEN excluded.source = 'own_record' \
+                                     AND system_thread.source <> 'own_record' \
+                                   THEN excluded.kind ELSE system_thread.kind END, \
+                       source = CASE WHEN excluded.source = 'own_record' \
+                                       AND system_thread.source <> 'own_record' \
+                                     THEN excluded.source ELSE system_thread.source END, \
+                       week = CASE WHEN excluded.source = 'own_record' \
+                                     AND excluded.week IS NOT NULL \
+                                   THEN excluded.week \
+                                   ELSE COALESCE(system_thread.week, excluded.week) END, \
+                       root_message_id = CASE WHEN excluded.source = 'own_record' \
+                                                  AND excluded.root_message_id IS NOT NULL \
+                                              THEN excluded.root_message_id \
+                                              ELSE COALESCE(system_thread.root_message_id, \
+                                                            excluded.root_message_id) END",
+                    rusqlite::params![
+                        channel.as_str(),
+                        record.thread_id.as_str(),
+                        record.system.kind.as_str(),
+                        record.system.source.as_str(),
+                        record.week.as_deref(),
+                        record.root_message_id.as_ref().map(MessageId::as_str),
+                        now_ms()
+                    ],
+                )
+                .map_err(backend)?;
+            // One closure holds the connection's lock throughout, so the row
+            // read back is the row this write left.
+            read_system_thread(connection, channel.as_str(), &record.thread_id)?.ok_or_else(|| {
+                StoreError::Backend("a system thread just recorded is not there".to_owned())
+            })
+        })
+        .await
+    }
+
+    async fn system_thread(
+        &self,
+        channel: &ChannelId,
+        thread_id: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        let channel = channel.as_str().to_owned();
+        let thread_id = thread_id.to_owned();
+        self.with_connection(move |connection| read_system_thread(connection, &channel, &thread_id))
+            .await
+    }
+
+    async fn system_threads(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<Vec<super::SystemThreadRow>, StoreError> {
+        let channel = channel.as_str().to_owned();
+        self.with_connection(move |connection| {
+            let mut statement = connection
+                .prepare(&format!(
+                    "SELECT {SYSTEM_THREAD_COLUMNS} FROM system_thread \
+                     WHERE channel_id = ?1 ORDER BY thread_id ASC"
+                ))
+                .map_err(backend)?;
+            let rows = statement
+                .query_map([channel], system_thread_row)
+                .map_err(backend)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+        })
+        .await
+    }
+
+    async fn definition_thread(
+        &self,
+        channel: &ChannelId,
+        week: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        let channel = channel.as_str().to_owned();
+        let week = week.to_owned();
+        self.with_connection(move |connection| {
+            connection
+                .query_row(
+                    &format!(
+                        "SELECT {SYSTEM_THREAD_COLUMNS} FROM system_thread \
+                         WHERE channel_id = ?1 AND kind = ?2 AND source = ?3 AND week = ?4 \
+                         ORDER BY decided_ms ASC, thread_id ASC LIMIT 1"
+                    ),
+                    rusqlite::params![
+                        channel,
+                        crate::system_threads::GLOSSARY_DEFINITIONS,
+                        crate::system_threads::SOURCE_OWN_RECORD,
+                        week
+                    ],
+                    system_thread_row,
+                )
+                .optional()
+                .map_err(backend)
+        })
+        .await
+    }
+
+    async fn surface_system_thread(
+        &self,
+        channel: &ChannelId,
+        thread_id: &str,
+    ) -> Result<Option<super::SystemThreadRow>, StoreError> {
+        let channel = channel.as_str().to_owned();
+        let thread_id = thread_id.to_owned();
+        self.with_connection(move |connection| {
+            // Only the first surfacing writes, so the instant that stands
+            // is when the owner actually joined.
+            connection
+                .execute(
+                    "UPDATE system_thread SET surfaced_ms = ?3 \
+                     WHERE channel_id = ?1 AND thread_id = ?2 AND surfaced_ms IS NULL",
+                    rusqlite::params![channel, thread_id, now_ms()],
+                )
+                .map_err(backend)?;
+            read_system_thread(connection, &channel, &thread_id)
         })
         .await
     }
@@ -4563,6 +4827,9 @@ impl StateStore for SqliteStore {
                 .map_err(backend)?;
             transaction
                 .execute("DELETE FROM thread_class", [])
+                .map_err(backend)?;
+            transaction
+                .execute("DELETE FROM system_thread", [])
                 .map_err(backend)?;
             // The bookmarks, revisions and all, for the pins' reason: the next one starts from the
             // clock, past every revision a page may still hold. `#240 reading-bookmark`.
@@ -6236,6 +6503,73 @@ mod tests {
                 .expect("classed")
                 .agent,
             "owner-pick"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_system_thread_survives_restart_inside_the_ladders_own_version() {
+        // `#3453`: durability and the untouched `user_version` are the two
+        // things only a real file can prove. The merge itself runs against
+        // both backends in the lattice checks.
+        let dir = TempDir::new("sqlite-system-thread");
+        let file = dir.path().join("vibe-talk.sqlite3");
+        let channel = ChannelId("C1".to_owned());
+        let record = super::super::SystemThreadRecord {
+            thread_id: "1700.0001".to_owned(),
+            system: crate::system_threads::SystemThread {
+                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+            },
+            week: Some("2026-12-21".to_owned()),
+            root_message_id: Some(MessageId("1700.0001".to_owned())),
+        };
+        let standing = {
+            let store = SqliteStore::open(&file, Retention::default()).expect("open");
+            store
+                .record_system_thread(&channel, &record)
+                .await
+                .expect("record the week's thread");
+            store
+                .surface_system_thread(&channel, "1700.0001")
+                .await
+                .expect("surface")
+                .expect("a row stands")
+        };
+        let store = SqliteStore::open(&file, Retention::default()).expect("reopen");
+        {
+            let connection = Connection::open(&file).expect("raw open");
+            let version: i64 = connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .expect("version");
+            assert_eq!(
+                version,
+                i64::try_from(MIGRATIONS.len()).expect("small"),
+                "an additive table moved the ladder, so a rolled-back binary can't open this"
+            );
+            let indexed: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type = 'index' AND name = 'system_thread_kind_week'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("index");
+            assert_eq!(indexed, 1);
+        }
+        assert_eq!(
+            store
+                .system_thread(&channel, "1700.0001")
+                .await
+                .expect("read back"),
+            Some(standing.clone()),
+            "the row, surfaced instant included, is the one that was written"
+        );
+        assert_eq!(
+            store
+                .definition_thread(&channel, "2026-12-21")
+                .await
+                .expect("ask"),
+            Some(standing)
         );
     }
 
@@ -9267,7 +9601,7 @@ mod tests {
         // there are add tables, dropped here as their notes say.
         connection
             .execute_batch(
-                "DROP TABLE IF EXISTS tool_journal; DROP TABLE IF EXISTS composer_drafts; DROP TABLE IF EXISTS thread_class; DROP TABLE IF EXISTS thread_pins; DROP TABLE IF EXISTS thread_pin_revisions; DROP TABLE IF EXISTS discuss_records; DROP TABLE IF EXISTS reply_pointers; DROP TABLE IF EXISTS history_modes;
+                "DROP TABLE IF EXISTS tool_journal; DROP TABLE IF EXISTS composer_drafts; DROP TABLE IF EXISTS system_thread; DROP TABLE IF EXISTS thread_class; DROP TABLE IF EXISTS thread_pins; DROP TABLE IF EXISTS thread_pin_revisions; DROP TABLE IF EXISTS discuss_records; DROP TABLE IF EXISTS reply_pointers; DROP TABLE IF EXISTS history_modes;
                  DROP TABLE IF EXISTS own_decided; ALTER TABLE dismissals DROP COLUMN own;
                  DROP TABLE IF EXISTS post_keys; DROP TABLE IF EXISTS thread_hue_tombstones;
                  DROP TABLE IF EXISTS read_mark_epochs; DROP TABLE IF EXISTS client_settings;
@@ -9482,6 +9816,7 @@ mod tests {
         super::super::lattice_checks::a_stale_mark_cannot_undo_a_forget(&store).await;
         super::super::lattice_checks::post_keys_are_kept_and_bounded(&store).await;
         super::super::lattice_checks::reply_pointers_are_kept_in_order(&store).await;
+        super::super::lattice_checks::system_threads_stick_and_surface_for_good(&store).await;
         // Both survive a restart: they are rows, not memory.
         let channel = ChannelId("1111111111".to_owned());
         store

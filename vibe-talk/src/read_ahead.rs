@@ -248,6 +248,16 @@ impl ReadAhead {
     /// nothing says which is newer (see the module documentation). And the message expires
     /// [`RECENT_TTL`] after `fetch_began`, not after this call, because that is the oldest the text
     /// can be.
+    ///
+    /// System messages stay in here whole (`#3453`), and that's deliberate rather than an
+    /// oversight. This is synchronous and holds no store, and [`WindowRead`] records every id a
+    /// window answered with while [`Self::recall_window`] is all-or-nothing, so a window holding
+    /// one envelope could never be rebuilt from memory again — the next caller would refetch
+    /// upstream and get the unfiltered window anyway. The memory's consumers want opposite
+    /// things besides: speech by explicit id must keep reading a message the owner asked for,
+    /// since the server can't tell autoplay from a manual tap, while a summary's context
+    /// neighbours aren't an explicit ask at all. That one consumer filters, in
+    /// `ops::summarize_message_scoped`.
     pub fn remember(
         &self,
         channel: &ChannelId,
@@ -847,6 +857,7 @@ mod tests {
             manual_labels: Vec::new(),
             thread: thread.map(|id| MessageThread {
                 class: None,
+                system: None,
                 hue: None,
                 display_name: None,
                 summary: None,

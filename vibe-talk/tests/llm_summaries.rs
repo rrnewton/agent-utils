@@ -302,6 +302,7 @@ impl Threads {
     fn summary(&self, n: usize) -> ThreadSummary {
         ThreadSummary {
             class: None,
+            system: None,
             hue: None,
             id: THREADS[n].to_owned(),
             root: Some(message(
@@ -342,6 +343,7 @@ impl Threads {
         let mut root = summary.root.expect("a root");
         root.thread = Some(MessageThread {
             class: None,
+            system: None,
             id: summary.id,
             root_message_id: Some(root.id.clone()),
             is_root: true,

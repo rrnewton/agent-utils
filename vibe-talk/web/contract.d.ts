@@ -457,6 +457,16 @@ declare namespace VibeTalk {
      */
     read_count: number;
     /**
+     * System messages inside the window's bounds, excluded and counted
+     * here (`#3453`). Discuss leaves infrastructure out even when the page
+     * is showing it, so the window says how much it left out rather than
+     * looking like a quieter channel than it was. Bounds-aware and counted
+     * before any message limit, unlike `noise_hidden`, which counts the
+     * whole walk. Absent when none, and from a saved record an older
+     * server wrote.
+     */
+    system_hidden?: number;
+    /**
      * The window's newest message, when it has one.
      */
     through_id: MessageId | null;
@@ -1081,6 +1091,19 @@ declare namespace VibeTalk {
      * degraded. `#1564`. Absent when healthy; the page shows it as one persistent banner.
      */
     summarizer_warning?: string | null;
+    /**
+     * Whether this server understands system messages: the classification it
+     * stamps, and the flag that asks for them. `#3453
+     * vibe-talk-system-messages`.
+     *
+     * Without it a newer page against an older server would send a flag the
+     * server ignores, and the toggle would silently do nothing — which
+     * reads as "there's no infrastructure" rather than as a version gap.
+     * Server-wide rather than per provider, because understanding the flag
+     * is this server's property, and true whether or not a store is
+     * configured, since the routes honour it either way. Absent means false.
+     */
+    system_messages_supported?: boolean;
     /**
      * The caller holds the read-only test credential (`#2060
      * vibe-talk-realistic-testing` Part B): the server refuses its
@@ -2499,6 +2522,16 @@ declare namespace VibeTalk {
      */
     summary?: string | null;
     /**
+     * This thread's system class, when it's this server's own infrastructure
+     * (`#3453 vibe-talk-system-messages`; [`crate::system_threads`]). Only
+     * this server decides it, from its own record or the root's fixed title:
+     * a bridge's or an adapter's copy is scrubbed on the way in, and the
+     * message cache never holds one, so a stamp here is always current.
+     * Absent is an ordinary thread, a system thread the owner surfaced by
+     * replying in it included.
+     */
+    system?: SystemThread | null;
+    /**
      * On a thread's ROOT, the serve-time facts of [`ThreadSummary`] for the same thread
      * (`#1986 vibe-talk-one-page-complete-rows`, slice 2): counted by this server when the
      * root is served, so a row on the messages page itself is complete from the first answer,
@@ -2751,6 +2784,18 @@ declare namespace VibeTalk {
      * the bound drops pins in.
      */
     pinned_at_ms: number;
+    /**
+     * This server's system class for the pinned message's thread, decided
+     * when the pin is SERVED and never stored (`#3453
+     * vibe-talk-system-messages`), by [`crate::threads::MessageThread::system`]'s
+     * rules. A snapshot outlives the classification it was taken under, so
+     * storing the stamp would let a surfaced thread's pin go on reading as
+     * infrastructure; the route decides it afresh, which is also what lets
+     * a page mark a shown system pin whose thread it doesn't hold elsewhere.
+     * Absent is an ordinary message, a surfaced thread's included, and a pin
+     * this server couldn't place in a thread at all.
+     */
+    system?: SystemThread | null;
     /**
      * The thread the message is in, when it is in one — what opens it in its thread.
      */
@@ -3587,6 +3632,28 @@ declare namespace VibeTalk {
   }
 
   /**
+   * A thread classed as this server's own infrastructure.
+   *
+   * `kind` and `source` are open strings on purpose. The contract's rule
+   * ([`crate::contract`]) is that an added field stays backward compatible
+   * while a new enum value makes an older page refuse every answer carrying
+   * it, so a future kind must be able to reach a page that has never heard of
+   * it and still read as system.
+   */
+  interface SystemThread {
+    /**
+     * What sort of infrastructure this is: `"glossary_definitions"` today.
+     * An unknown kind is still system.
+     */
+    kind: string;
+    /**
+     * How this server decided: `"own_record"`, `"title"`, or a later
+     * `"envelope"`.
+     */
+    source: string;
+  }
+
+  /**
    * What a thread card says of the thread's binding to an agent (`#2812
    * vibe-talk-thread-card-bound-agent`): formed by THIS server at serve time — from the root's
    * `!@NAME` pin word and the channel's newer pins, and (once bridge stamps land) from the
@@ -3915,6 +3982,13 @@ declare namespace VibeTalk {
      * summarised. See [`thread_summary_due`] for when it is refreshed.
      */
     summary?: string | null;
+    /**
+     * This thread's system class, when it's this server's own infrastructure
+     * (`#3453 vibe-talk-system-messages`). Decided by this server alone, as
+     * [`MessageThread::system`] is, and such a summary carries no display
+     * name or sentence: nobody names the app's own weekly thread.
+     */
+    system?: SystemThread | null;
     /**
      * Provider-supplied title, or a neutral fallback.
      */

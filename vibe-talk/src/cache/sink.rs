@@ -181,6 +181,7 @@ use super::{
     Read, RouteSnapshot, Scope, Stamp, ThreadRecord,
 };
 use crate::chat::{ChatClient, ChatError, RecentRead};
+use crate::classification::Excluded;
 use crate::config::{Config, ProviderKind, RecentView};
 use crate::live::LiveMessage;
 use crate::model::{ChannelId, ChannelInfo, Message, MessageId};
@@ -1268,8 +1269,11 @@ fn synthesise_flat(
     // here would hide exactly the old threads this check exists for.
     let mut outside_roots = 0usize;
     if let Some(bottom_ms) = bottom_ms {
+        // An empty exclusion on purpose (`#3453`): this total is a scan bound for
+        // `thread_list`, and a filtered count would make the All synthesis under-scan
+        // and miss old threads.
         let scan = cache
-            .thread_totals(chan)
+            .thread_totals(chan, &[])
             .served()
             .map_or(512, |(total, _)| {
                 usize::try_from(total).unwrap_or(usize::MAX)
@@ -3493,7 +3497,13 @@ impl Sink {
                 if list.threads.iter().any(|(_, root)| !root.content_partial) {
                     return None;
                 }
-                let (total, _) = cache.thread_totals(&chan).served()?;
+                // Unfiltered, and known to be (`#3453`): the sink holds no store, so a
+                // hidden weekly thread can still make this answer say threads exist,
+                // or that some aren't shown yet. Threading an excluded set through
+                // the stale and miss timelines touches their catchup and recap
+                // callers too, so the rows and `thread_count` are right and this
+                // sentence isn't, until somebody gives the sink a classification.
+                let (total, _) = cache.thread_totals(&chan, &[]).served()?;
                 Some(MissAnswer::Miss(MissTimeline {
                     has_threads: total > 0,
                     checked_ms: list.main_checked_ms,
@@ -3685,7 +3695,7 @@ impl Sink {
         view: TimelineView,
         before: Option<String>,
         limit: usize,
-        excluded: Vec<String>,
+        excluded: Excluded,
     ) -> Option<super::LayoutAnswer> {
         let route_of = |sink: &Self| {
             let routes = sink.state.routes();
@@ -3757,6 +3767,10 @@ impl Sink {
                 .count(),
         )
         .unwrap_or(u64::MAX);
+        // `unlisted` is unfiltered (`#3453`): the sink holds no store, so the sentence
+        // below can still count a hidden weekly thread among the threads it may be
+        // missing. The route filters the rows and the totals; this note is a formatted
+        // string by the time the route sees it, and no excluded set reaches here.
         let unlisted = rootless
             + partial_roots
             + if shape == Shape::DiscordNative {
@@ -3777,6 +3791,7 @@ impl Sink {
                     .and_then(|thread| thread.reply_count);
                 crate::threads::ThreadSummary {
                     class: None,
+                    system: None,
                     id: record.thread_id,
                     title: crate::threads::root_title(&message),
                     reply_count: record.reply_count.or(counted),
@@ -3858,12 +3873,13 @@ impl Sink {
         channel: &ChannelId,
         after_ms: i64,
         agents: std::collections::HashSet<String>,
+        excluded: Excluded,
     ) -> Option<Vec<super::BangPin>> {
         let (cache, chan) = self.facts_cache(channel)?;
         self.state.bang_pin_scans.fetch_add(1, Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
             cache
-                .bang_pins(&chan, after_ms, &agents)
+                .bang_pins(&chan, after_ms, &agents, &excluded)
                 .served()
                 .map(|(pins, _examined)| pins)
         })
@@ -3877,12 +3893,16 @@ impl Sink {
         self.state.bang_pin_scans.load(Ordering::Relaxed)
     }
 
-    /// How many threads this file holds for `channel`, and the latest activity among them
-    /// (`#1986 vibe-talk-one-page-complete-rows`): `None` on the same terms as
-    /// [`Sink::thread_facts`].
-    pub async fn thread_totals(&self, channel: &ChannelId) -> Option<(u64, Option<i64>)> {
+    /// How many threads this file holds for `channel` outside `excluded`, and the latest
+    /// activity among them (`#1986 vibe-talk-one-page-complete-rows`, `#3453`): `None` on
+    /// the same terms as [`Sink::thread_facts`].
+    pub async fn thread_totals(
+        &self,
+        channel: &ChannelId,
+        excluded: Vec<String>,
+    ) -> Option<(u64, Option<i64>)> {
         let (cache, chan) = self.facts_cache(channel)?;
-        tokio::task::spawn_blocking(move || cache.thread_totals(&chan).served())
+        tokio::task::spawn_blocking(move || cache.thread_totals(&chan, &excluded).served())
             .await
             .ok()
             .flatten()
@@ -3900,7 +3920,8 @@ impl Sink {
         &self,
         channel: &ChannelId,
         explicit: Vec<(String, bool, i64)>,
-        excluded: std::collections::HashSet<String>,
+        excluded: Excluded,
+        no_bang: Excluded,
         limit: usize,
         before: Option<(i64, String)>,
     ) -> Option<super::PinnedThreads> {
@@ -3926,6 +3947,7 @@ impl Sink {
                     &chan,
                     &explicit,
                     &excluded,
+                    &no_bang,
                     limit,
                     before.as_ref().map(|(ms, id)| (*ms, id.as_str())),
                 )
@@ -4288,6 +4310,39 @@ impl Sink {
             return HashMap::new();
         }
         found
+    }
+
+    /// Which thread each of `ids` stands in, for the rows the cache holds
+    /// (`#3453 vibe-talk-system-messages`).
+    ///
+    /// Deliberately without [`Self::held_messages`]' gates. Nothing here is
+    /// served — an id and a thread id, no text — so the account check that
+    /// guards serving rows has nothing to guard, and the snippet refusal
+    /// would lose exactly the fresh pushed envelope a dismissal most needs
+    /// placed. The cache's own blocks still stand, since an erase in flight
+    /// isn't a serving rule. An id the cache doesn't hold is absent, and
+    /// the caller fails open on it: refusing unknown ids would break the
+    /// local-Done promise a dismissal is built on.
+    pub async fn threads_of(
+        &self,
+        channel: &ChannelId,
+        ids: &[String],
+    ) -> HashMap<String, Option<String>> {
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        let (Some(cache), Some(chan)) = (
+            self.cache().filter(|cache| cache.is_open()),
+            self.chan_key(channel),
+        ) else {
+            return HashMap::new();
+        };
+        let ids = ids.to_vec();
+        tokio::task::spawn_blocking(move || cache.threads_of(&chan, &ids).served())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
     /// `channel` as the cache names it, under the provider the latest routes give it: for a

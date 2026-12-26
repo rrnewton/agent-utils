@@ -2084,6 +2084,7 @@ async fn the_purge_route_erases_all_three_records_and_leaves_the_store_usable() 
             "reply_pointers",
             "discuss_records",
             "thread_class",
+            "system_thread",
             "composer_drafts",
             "tool_journal",
             "message_cache"
