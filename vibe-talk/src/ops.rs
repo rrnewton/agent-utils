@@ -11903,14 +11903,21 @@ pub enum CatchupTruncationReason {
     CacheWalkUnproven,
     /// A real bound stopped the cache walk (`#3467` cold review):
     /// [`MAX_RECAP_MESSAGES`] raw rows or [`MAX_RECAP_PAGES`] steps back,
-    /// with more standing below. The channel walk earns this only where
-    /// the bound arrived before the clean window reached its target —
-    /// a window that filled wasn't cut by whatever the walk didn't read —
-    /// while a thread Flat opened whole earns it whenever the bound is
-    /// what ended it, since replies below it may belong in the window
-    /// however full Main made it look. Before this reason existed, both
-    /// shapes answered `truncated: false` over a window nobody had
-    /// finished reading.
+    /// with more standing below, or a whole thread's ceiling cut it to
+    /// [`MAX_RECAP_MESSAGES`] clean messages. The channel walk earns this
+    /// only where the bound arrived before the clean window reached its
+    /// target — a window that filled wasn't cut by whatever the walk
+    /// didn't read — while a thread Flat opened whole earns it whenever
+    /// the bound is what ended it, since replies below it may belong in
+    /// the window however full Main made it look. A thread scope is that
+    /// second case rather than the first, because it ignores the caller's
+    /// limit precisely because it was asked for whole: clean messages past
+    /// the ceiling earn it where the final cap cuts them, whichever of the
+    /// cache or a completed fill brought them, and exactly the ceiling
+    /// earns it where the walk still had more below. A thread the copy
+    /// exhausted at exactly the ceiling doesn't, since that one really is
+    /// whole. Before this reason existed, both shapes answered
+    /// `truncated: false` over a window nobody had finished reading.
     CacheWalkBound,
     /// A thread fill was asked for and the window still doesn't reach the
     /// thread's start: a `Step` answering what is held while one page goes
@@ -12088,6 +12095,13 @@ pub enum CatchupFill {
 /// the threads that page rooted — and keeps stepping back until the
 /// clean window reaches its target, the copy runs out, or a real bound
 /// stops it with [`CatchupTruncationReason::CacheWalkBound`] saying so.
+/// A whole thread's [`MAX_RECAP_MESSAGES`] is a ceiling rather than a
+/// target anybody asked for, so it says the same where the ceiling cuts
+/// the thread — at the final cap, which a fill that reached the start
+/// can't clear the way it clears the walk's reasons, and in the loop
+/// where the clean count lands exactly on the ceiling with more standing
+/// below. A thread exhausted at exactly the ceiling claims nothing,
+/// because nothing cut it.
 /// A read whose first page already fills the window still reads one
 /// page, because the walk only ever pays for the pages the clean count
 /// left it short. The classification is the resolved
@@ -12262,12 +12276,29 @@ pub async fn catchup_fetch(
             writes,
         )
         .await?;
-        if clean_catchup_count(&held, &classification, &noise_base) >= target {
+        let clean = clean_catchup_count(&held, &classification, &noise_base);
+        // A channel that reached its target wasn't cut, since the target
+        // is the limit somebody asked for, and clean messages past a whole
+        // thread's ceiling belong to the final cap below, which is the one
+        // place a fill's excess also arrives. Exactly the ceiling still
+        // owes the walk's end, though, because the cap won't see an excess
+        // there: an exhausted thread really is whole, an unproven one
+        // keeps its unproven end and the fill that answers it, and one
+        // with more standing below was stopped by the ceiling alone
+        // (`#3467` delta review).
+        if clean > target || (clean == target && !whole_thread) {
             break;
         }
         if let Some(end) = scope.end() {
             scope_unproven = end == CatchupWalkEnd::Unproven;
             record_walk_end(&mut truncation, end);
+            break;
+        }
+        if clean == target {
+            // No end, so more stands below a whole thread that landed
+            // exactly on its ceiling. Nothing here read those rows, and
+            // nothing knows they're only placeholders.
+            truncation.add(CatchupTruncationReason::CacheWalkBound);
             break;
         }
         if scope.bound_reached() {
@@ -12462,6 +12493,17 @@ pub async fn catchup_fetch(
         .filter(|message| !message.placeholder() && !classification.is_system_message(message))
         .collect();
     if messages.len() > target {
+        // The cap names a whole thread's bound (`#3467` delta review),
+        // rather than the loop above alone. An explicit `All` fill that
+        // reaches the start rightly clears every reason the walk and the
+        // fill had, so a thread it filled to more than the ceiling would
+        // cap just as silently as the cache's did; here the excess itself
+        // is in hand, whichever of them brought it. A channel earns
+        // nothing from this, because its target is the limit it was
+        // asked for.
+        if whole_thread {
+            truncation.add(CatchupTruncationReason::CacheWalkBound);
+        }
         messages = messages.split_off(messages.len() - target);
     }
     // How full the capped window stood before any period or bound cut it:

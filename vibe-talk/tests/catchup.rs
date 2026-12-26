@@ -3444,3 +3444,225 @@ async fn a_bound_that_stops_the_walk_says_so_instead_of_calling_the_window_whole
         "an empty period the bound emptied read as quiet"
     );
 }
+
+/// One ordinary thread of `total` rows, with the rows in `placeholders`
+/// standing as placeholders. The root is ordinary in every corpus below,
+/// so a window that doesn't hold it really did stop short of the start.
+fn thread_at_the_ceiling(placeholders: std::ops::Range<i64>, total: i64) -> Vec<Message> {
+    let root = said(0, SYSTEM_ADA, "ordinary root about the cache");
+    let root_id = root.id.clone();
+    let mut messages = vec![in_thread(root, ORDINARY_THREAD, true, &root_id)];
+    messages.extend((1..total).map(|seq| {
+        let held = if placeholders.contains(&seq) {
+            message(seq, None, true)
+        } else {
+            said(seq, SYSTEM_ADA, &format!("reply {seq}"))
+        };
+        in_thread(held, ORDINARY_THREAD, false, &root_id)
+    }));
+    messages
+}
+
+#[tokio::test]
+async fn a_thread_ceiling_that_cuts_a_whole_thread_names_the_bound() {
+    // `#3467` delta review. A channel that reaches its target wasn't cut,
+    // because the target is the limit somebody asked for. A thread scope
+    // ignores the caller's limit precisely because it was asked for whole,
+    // so its 2,000-message ceiling is a bound rather than a target it
+    // filled: the walk used to break on the clean count before it looked
+    // at its own end, and the final cap split the excess off without a
+    // word.
+    //
+    // Past the ceiling, the cap itself holds the excess and can say so.
+    // Exactly on it — 21 pages of 99 make 2,079 raw rows, here 2,000
+    // clean beside 79 placeholders, with 21 ordinary rows still standing
+    // below — the cap sees no excess at all, so the loop has to name the
+    // bound from the walk having more below it, since nothing there read
+    // those rows and nothing knows they're only placeholders. A thread
+    // exhausted at exactly 2,000 is the control beside these, in its own
+    // fixture below, because exhaustion has to be proven rather than
+    // merely held.
+    for (name, messages, want_from, noise) in [
+        (
+            "past the ceiling",
+            thread_at_the_ceiling(0..0, 2_201),
+            201,
+            0,
+        ),
+        (
+            "exactly 2,000 with more below",
+            thread_at_the_ceiling(21..100, 2_100),
+            100,
+            79,
+        ),
+    ] {
+        let backend = backend_with(messages.clone());
+        let (state, _store, _summarizer, _dir) =
+            cached_state(&testing::config_toml(), backend.clone()).await;
+        fill_system(&state, &[ORDINARY_THREAD]).await;
+        assert_held(&state, &messages[..1]).await;
+
+        // A `Step` answers the same window and starts no provider fill:
+        // the ceiling is the walk's own limit on local work, and a fill
+        // past it would make it a suggestion.
+        for fill in [CatchupFill::CacheOnly, CatchupFill::Step] {
+            let fetched = system_fetch(
+                &state,
+                &backend,
+                CatchupWindowRequest::thread(WRITE_CHANNEL, ORDINARY_THREAD, 50).with_fill(fill),
+            )
+            .await;
+            assert_eq!(
+                fetched_ids(&fetched),
+                messages[want_from..]
+                    .iter()
+                    .map(|held| held.id.as_str())
+                    .collect::<Vec<_>>(),
+                "{name} ({fill:?}): the window itself moved"
+            );
+            assert_eq!(fetched.noise_hidden, noise, "{name} ({fill:?})");
+            assert_eq!(
+                fetched.truncation.reasons(),
+                [CatchupTruncationReason::CacheWalkBound],
+                "{name} ({fill:?}): the ceiling's own answer"
+            );
+            assert!(fetched.truncated(), "{name} ({fill:?})");
+            assert!(
+                !fetched.fetch_pending && !fetched.fetch_blocked,
+                "{name} ({fill:?}): a fill started past the ceiling"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_thread_ceiling_doesnt_claim_a_thread_exhausted_at_exactly_two_thousand() {
+    // The control for the boundary above (`#3467` delta review): a thread
+    // the copy exhausted at exactly 2,000 really is whole, and a bound
+    // there would be an overclaim nobody needed.
+    //
+    // Exhaustion has to be proven, which is why this doesn't reuse the
+    // paged fill above. Ordinary `before` pages land as rows only —
+    // nothing joins them to the page above — so a copy holding all 2,000
+    // rows still can't prove that nothing stands below the oldest, and an
+    // unproven step says there is more rather than claiming a row is
+    // absent. The preview's own steps are the real path that proves it,
+    // since each page is offered chained to the one above it, as the
+    // full-history walk offers its own. Stepping to the root therefore
+    // leaves a walk that ends exhausted at the ceiling, not one that
+    // merely ran out of rows to read.
+    let messages = thread_at_the_ceiling(0..0, 2_000);
+    let backend = backend_with(messages.clone());
+    let (state, _store, _summarizer, _dir) =
+        cached_state(&testing::config_toml(), backend.clone()).await;
+    fill_newest_page(&state, TimelineView::Thread, Some(ORDINARY_THREAD)).await;
+
+    let mut ended = state.live.subscribe_older();
+    let mut pages = 0;
+    loop {
+        let stepped = vibe_talk::ops::catchup_fetch(
+            &state,
+            Scope::Write,
+            CatchupWindowRequest::thread(WRITE_CHANNEL, ORDINARY_THREAD, 50)
+                .with_fill(CatchupFill::Step),
+        )
+        .await
+        .expect("step fetch");
+        assert!(!stepped.fetch_blocked, "a preview page was refused");
+        if !stepped.fetch_pending {
+            break;
+        }
+        assert!(
+            stepped.truncated(),
+            "a preview still filling claimed the whole thread"
+        );
+        assert!(older_ended(&mut ended).await.ok, "a preview page failed");
+        pages += 1;
+        assert!(pages <= 25, "the preview never reached the root");
+    }
+    // The newest 99, nineteen more pages of 99, and the root's own 20.
+    assert_eq!(pages, 20, "the preview didn't step to the start");
+    assert_held(&state, &messages[..1]).await;
+
+    for fill in [CatchupFill::CacheOnly, CatchupFill::Step] {
+        let fetched = system_fetch(
+            &state,
+            &backend,
+            CatchupWindowRequest::thread(WRITE_CHANNEL, ORDINARY_THREAD, 50).with_fill(fill),
+        )
+        .await;
+        assert_eq!(
+            fetched_ids(&fetched),
+            messages
+                .iter()
+                .map(|held| held.id.as_str())
+                .collect::<Vec<_>>(),
+            "({fill:?}): the whole thread, root included"
+        );
+        assert_eq!(
+            fetched.truncation.reasons(),
+            &[] as &[CatchupTruncationReason],
+            "({fill:?}): nothing cut a thread exhausted at the ceiling"
+        );
+        assert!(!fetched.truncated(), "({fill:?})");
+        assert!(
+            !fetched.fetch_pending && !fetched.fetch_blocked,
+            "({fill:?})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_thread_ceiling_names_the_bound_after_an_all_fill_cleared_the_rest() {
+    // The reason the cap is the place that closes this, rather than the
+    // loop alone (`#3467` delta review). An explicit `All` fill that
+    // reaches the start rightly clears every reason the walk and the fill
+    // had — and then the cap cuts the thread it just filled whole. Naming
+    // the bound only in the cache walk would leave this one silent.
+    let messages = thread_at_the_ceiling(0..0, 2_101);
+    let backend = backend_with(messages.clone());
+    let (state, _store, _summarizer, _dir) =
+        cached_state(&testing::config_toml(), backend.clone()).await;
+    fill_newest_page(&state, TimelineView::Thread, Some(ORDINARY_THREAD)).await;
+
+    let held_only = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, ORDINARY_THREAD, 50),
+    )
+    .await;
+    assert_eq!(held_only.messages.len(), 99, "the held walk's first page");
+    assert_eq!(
+        held_only.truncation.reasons(),
+        [CatchupTruncationReason::CacheWalkUnproven],
+        "the copy can't prove what stands below its newest page"
+    );
+
+    let reads = backend.reads();
+    let filled = vibe_talk::ops::catchup_fetch(
+        &state,
+        Scope::Write,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, ORDINARY_THREAD, 50)
+            .with_fill(CatchupFill::All),
+    )
+    .await
+    .expect("filled fetch");
+    assert!(backend.reads() > reads, "the fill read nothing upstream");
+    assert_eq!(
+        fetched_ids(&filled),
+        messages[101..]
+            .iter()
+            .map(|held| held.id.as_str())
+            .collect::<Vec<_>>(),
+        "2,000 of the 2,101 the fill brought, the root among the cut"
+    );
+    // The bound alone, which is what says the fill really did reach the
+    // start before the cap cut it: an incomplete fill would still carry
+    // its own reason beside this one.
+    assert_eq!(
+        filled.truncation.reasons(),
+        [CatchupTruncationReason::CacheWalkBound]
+    );
+    assert!(filled.truncated());
+    assert!(!filled.fetch_pending && !filled.fetch_blocked);
+}
