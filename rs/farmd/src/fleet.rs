@@ -21,8 +21,10 @@ const MAX_SAMPLES: usize = 8 * 24 * 12;
 /// The job history file is cut to its newest half past this size.
 const MAX_HISTORY_BYTES: u64 = 16 << 20;
 const RECENT_JOBS: usize = 50;
+#[cfg(test)]
+use crate::shared::UNCATEGORIZED;
 /// How jobs submitted without a category are shown.
-pub(crate) const UNCATEGORIZED: &str = "uncategorized";
+use crate::shared::{effective_category, priority_bucket};
 const HOUR_MS: u64 = 3_600_000;
 
 /// How busy the farm is at one instant. Only online workers count.
@@ -57,45 +59,6 @@ pub(crate) struct Load {
     pub(crate) cpu_allocated_background_millicores: u64,
     #[serde(default)]
     pub(crate) cpu_allocated_foreground_millicores: u64,
-}
-
-/// Infer a stable workload category when a job was submitted without an explicit `--category`.
-///
-/// Maps known farm profiles (`selfplay-*`, `nn-train-*`/`lineage-*`, `validate-*`, `soak-*`/`*bench*`/`*ladder*`/`*probe*`)
-/// into canonical buckets so real production jobs do not pile up under `"uncategorized"`.
-pub(crate) fn effective_category<'a>(
-    category: Option<&'a str>,
-    profile: &str,
-    _class: &str,
-) -> &'a str {
-    if let Some(c) = category.map(str::trim).filter(|c| !c.is_empty()) {
-        return c;
-    }
-    let p = profile.to_ascii_lowercase();
-    if p.starts_with("selfplay") || p.contains("-selfplay") {
-        "self-play"
-    } else if p.contains("train") || p.contains("lineage") || p.starts_with("nn-") {
-        "training"
-    } else if p.starts_with("validate") || p.contains("ci-") {
-        "ci-validation"
-    } else if p.contains("soak")
-        || p.contains("bench")
-        || p.contains("ladder")
-        || p.contains("probe")
-    {
-        "benchmarks-soak"
-    } else {
-        UNCATEGORIZED
-    }
-}
-
-/// Separate low-priority background work (`backfill`, `soak`) from foreground/normal work.
-pub(crate) fn priority_bucket(class: &str, profile: &str) -> &'static str {
-    if class.eq_ignore_ascii_case("backfill") || profile.to_ascii_lowercase().contains("soak") {
-        "low-priority-background"
-    } else {
-        "foreground-normal"
-    }
 }
 
 /// One worker, with the profiles and labels its owner configured.
