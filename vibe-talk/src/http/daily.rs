@@ -714,10 +714,7 @@ async fn run_channel(
         );
     }
 
-    let provider = channel
-        .provider
-        .clone()
-        .unwrap_or_else(|| "discord".to_owned());
+    let provider = state.link_provider_key(channel);
     // Every period message is citable — read, owner and warnings included,
     // and messages in older chunks the cap discarded too, so this set is
     // wider than what the model read — while anything outside the period is

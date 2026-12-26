@@ -157,8 +157,15 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
     "no channel to read — your channel list is empty. " +
     "Add one, or put a removed one back, in Settings.";
 
-  /** The chat service as a noun phrase: its configured name, or a generic one. */
+  /**
+   * The one chat service as a noun phrase: its configured name, or a generic one.
+   * `#3471 provider-name-from-backend`: with several described services there is no one
+   * service to fall back to — the deployment-wide name lists them all ("Discord and
+   * Slack"), and a channel whose provider isn't described belongs to none the page can
+   * name — so the generic words stand, and each described channel names its own.
+   */
   function chatServiceName(): string {
+    if (deps.directory().providers().size > 1) return "the chat service";
     return deps.directory().providerName() || "the chat service";
   }
 

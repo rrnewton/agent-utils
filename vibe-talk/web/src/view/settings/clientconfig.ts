@@ -223,9 +223,13 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
       + `${missing.length ? `Degraded because ${missing.join(", and ")}.` : "Both halves have delivered, and that evidence survives restarts."} `
       + `Poller: every ${poll} seconds.`;
     if (!missing.length) { banner.hidden = true; return; }
-    const service = (config.chat_provider_name || "Chat").replace(/^./, (c) => c.toUpperCase());
+    // `#3471 provider-name-from-backend`: the tail and the bridge sink aren't described
+    // per service, so with several services the banner names none of them rather than
+    // the deployment-wide list; one service keeps its own trait name.
+    const many = Array.isArray(config.providers) && config.providers.length > 1;
+    const service = many ? "" : `${(config.chat_provider_name || "Chat").replace(/^./, (c) => c.toUpperCase())} `;
     const stale = poll ? ` Messages arrive by polling every ${poll} seconds, and later than that under a rate limit.` : "";
-    detail.textContent = `${service} push delivery to vibe-talk server is down.${stale} Fix this installation's push delivery ASAP!`;
+    detail.textContent = `${service}push delivery to vibe-talk server is down.${stale} Fix this installation's push delivery ASAP!`.replace(/^./, (c) => c.toUpperCase());
     (detail as HTMLButtonElement).onclick = () => {
       deps.el("open-settings").click();
       deps.el("settings-push-doctor").scrollIntoView({ block: "center" });

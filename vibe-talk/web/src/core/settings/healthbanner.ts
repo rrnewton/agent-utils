@@ -31,7 +31,9 @@ export function summarizerWarningIdentity(warning: string): string {
   const text = warning.trim();
   if (text.startsWith("Summaries are off:")) return "summaries-off";
   if (text.startsWith("Summaries paused:")) return "summaries-exhausted";
-  if (text.startsWith("thread names delayed: Slack rate limit")) return "rate-limit";
+  // `#3471`: the server no longer blames a chat service for a summariser rate
+  // limit; an older server's named wording still classifies as the same failure.
+  if (/^thread names delayed: (?:\S+ )?rate limit\b/.test(text)) return "rate-limit";
   if (text.startsWith("thread names delayed:")) return "thread-names-starved";
   const fallback = /^using \S+ for (\S+):/.exec(text);
   if (fallback && fallback[1]) return `fallback:${fallback[1]}`;

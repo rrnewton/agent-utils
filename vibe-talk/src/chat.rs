@@ -888,8 +888,22 @@ pub const MAX_SHARED_FILE_BYTES: usize = 32 * 1024 * 1024;
 #[async_trait]
 pub trait ChatClient: Send + Sync {
     /// Human-readable name of the source chat service, including when accessed through a bridge.
+    ///
+    /// A router over several services answers with the list of them, so this name
+    /// describes the deployment and no one channel. Wording about a channel asks
+    /// [`Self::provider_name_for`] instead (`#3471 provider-name-from-backend`).
     fn provider_name(&self) -> &str {
         "Chat"
+    }
+
+    /// Human-readable name of the chat service that serves `channel`, when one does.
+    ///
+    /// The name comes from the backend that actually handles the channel, so a
+    /// notice, an error or a banner about it can't name a service the channel
+    /// isn't on. `None` means no configured backend serves it, and the caller
+    /// says "the chat service" rather than guessing.
+    fn provider_name_for(&self, _channel: &ChannelId) -> Option<&str> {
+        Some(self.provider_name())
     }
 
     /// Whether `source`, an operator-supplied channel link or reference, belongs to this provider.

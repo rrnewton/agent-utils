@@ -4551,11 +4551,7 @@ pub async fn catchup(
     } else {
         u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX)
     };
-    let provider = fetched
-        .channel
-        .provider
-        .clone()
-        .unwrap_or_else(|| "discord".to_owned());
+    let provider = state.link_provider_key(&fetched.channel);
     let (raw, unknown_terms) = {
         let (raw, parsed) = crate::catchup::split_unknown_terms(&raw);
         (raw, parsed.terms)
@@ -5009,11 +5005,7 @@ pub async fn catchup_update(
             .held_messages(&fetched.channel.id, None, &outside_ids)
             .await
     };
-    let provider = fetched
-        .channel
-        .provider
-        .clone()
-        .unwrap_or_else(|| "discord".to_owned());
+    let provider = state.link_provider_key(&fetched.channel);
     let crate::catchup::AnswerPacket {
         text: delta_text,
         cited_ids: delta_cited,
@@ -5296,11 +5288,7 @@ pub async fn catchup_new_summary(
             .held_messages(&fetched.channel.id, None, &outside_ids)
             .await
     };
-    let provider = fetched
-        .channel
-        .provider
-        .clone()
-        .unwrap_or_else(|| "discord".to_owned());
+    let provider = state.link_provider_key(&fetched.channel);
     let crate::catchup::AnswerPacket {
         text,
         cited_ids,
@@ -5665,11 +5653,7 @@ pub async fn catchup_followup(
         })?;
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, _terms) = crate::catchup::split_unknown_terms(&raw);
-    let provider = fetched
-        .channel
-        .provider
-        .clone()
-        .unwrap_or_else(|| "discord".to_owned());
+    let provider = state.link_provider_key(&fetched.channel);
     // The untrimmed fetch is citable and nothing else is: there's no cache
     // resolution here, so a citation to a message the read-only tools found
     // outside the fetch is dropped. The owner's own messages stay, flagged,
@@ -8194,10 +8178,12 @@ async fn upstream_clear_view(
         .find(|setting| setting.channel == channel.id)
         .unwrap_or_else(|| crate::store::UpstreamClearSetting::unset(channel.id.clone()));
     let live = state.live.upstream_clear().status(&channel.id);
-    let provider_name = state.providers.client_for(&channel.id).map_or_else(
-        || state.chat.provider_name().to_owned(),
-        |client| client.provider_name().to_owned(),
-    );
+    // `#3471`: this channel's backend, or the generic words — never the list.
+    let provider_name = state
+        .chat
+        .provider_name_for(&channel.id)
+        .unwrap_or("the chat service")
+        .to_owned();
     Ok(crate::contract::UpstreamClearState {
         channel,
         provider_name,
@@ -10374,11 +10360,17 @@ pub async fn channel_directory(
     let (can_list, service) = match scope {
         Some(entry) => (
             entry.client.supports_channel_discovery(),
-            entry.client.provider_name(),
+            entry.client.provider_name().to_owned(),
+        ),
+        // `#3471`: unscoped among several, the refusal is about all of them, so it
+        // names none as the one that cannot list.
+        None if state.providers.is_multi() => (
+            state.chat.supports_channel_discovery(),
+            "No configured chat service".to_owned(),
         ),
         None => (
             state.chat.supports_channel_discovery(),
-            state.chat.provider_name(),
+            state.chat.provider_name().to_owned(),
         ),
     };
     if !can_list {
@@ -10759,10 +10751,22 @@ async fn add_channel_once(
         Some(entry) => entry.client.supports_channel_registration(),
         None => state.chat.supports_channel_registration(),
     };
-    let service = named.map_or_else(
-        || state.chat.provider_name(),
-        |entry| entry.client.provider_name(),
-    );
+    // `#3471 provider-name-from-backend`: the service this addition actually goes
+    // to. Named, or the only one, or the default a direct id belongs to; a managed
+    // registration below replaces it with the registrar the router chooses, and the
+    // channel's owner replaces it again once that is known. The router's list of
+    // services never stands here, because no channel is on all of them.
+    let mut service = named
+        .map(|entry| entry.client.provider_name().to_owned())
+        .or_else(|| (!multi).then(|| state.chat.provider_name().to_owned()))
+        .or_else(|| {
+            state
+                .config
+                .default_provider_key()
+                .and_then(|key| state.providers.entry(key))
+                .map(|entry| entry.client.provider_name().to_owned())
+        })
+        .unwrap_or_else(|| "The chat service".to_owned());
     // One transaction spans an upstream registration plus the local probe/store update. The two
     // systems cannot commit atomically, so serialize the whole managed lifecycle and make rollback
     // compensation unable to race another add or removal. Among several providers a direct
@@ -10851,6 +10855,9 @@ async fn add_channel_once(
             );
             if let Some(key) = registrar {
                 refuse_shared_namespace(state, key)?;
+                if let Some(entry) = state.providers.entry(key) {
+                    service = entry.client.provider_name().to_owned();
+                }
             }
         }
         let qualified = match named {
@@ -10869,7 +10876,7 @@ async fn add_channel_once(
                 let Some(asked) = error.retry_after() else {
                     return Err(ApiError::from(error));
                 };
-                let refusal = channel_check_unchecked(service, false, Some(asked));
+                let refusal = channel_check_unchecked(&service, false, Some(asked));
                 if let Some(wait) = may_wait
                     .then(|| add_check_wait(started.elapsed(), Some(asked)))
                     .flatten()
@@ -10909,6 +10916,12 @@ async fn add_channel_once(
             |entry| Some(entry.key.clone()),
         ),
     };
+    if let Some(entry) = provider_key
+        .as_deref()
+        .and_then(|key| state.providers.entry(key))
+    {
+        service = entry.client.provider_name().to_owned();
+    }
     // Among several providers every addition records its provider's namespace: it is what says
     // which provider owns the channel when the routes are next derived, which this route does
     // itself once the channel is stored. `#355 provider-grouped-channels`.
@@ -11071,7 +11084,7 @@ async fn add_channel_once(
         // little, and is answered the same way (`#2949`).
         rollback_registration(state, rollback_if_failed).await;
         let refusal = channel_check_unchecked(
-            service,
+            &service,
             matches!(diagnosis, crate::probe::Diagnosis::TimedOut(_)),
             asked,
         );
@@ -11090,7 +11103,7 @@ async fn add_channel_once(
             "channel_unreadable",
             // The PROBE'S own remedy, not a sentence written here. One explanation of "the bot
             // cannot see this channel", used by the startup check and by this route alike.
-            diagnosis.remedy_for(service),
+            diagnosis.remedy_for(&service),
         ));
     }
 

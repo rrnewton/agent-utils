@@ -2446,8 +2446,7 @@ async fn glossary_retrieval(
 fn message_evidence(state: &AppState, message: &Message) -> EvidenceRef {
     let provider = state
         .channel(message.channel_id.as_str())
-        .and_then(|c| c.provider)
-        .unwrap_or_else(|| "discord".to_owned());
+        .map_or_else(|| "chat".to_owned(), |c| state.link_provider_key(&c));
     EvidenceRef {
         kind: SourceKind::Message,
         id: message.id.as_str().to_owned(),

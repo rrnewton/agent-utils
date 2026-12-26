@@ -1005,7 +1005,6 @@ function voiceTranscript() {
     set resumeLast(value) { callResume.setLast(value); },
     get relayAnswerAwaited() { return voiceCall().relayAnswerAwaited; },
     get knownChannels() { return channelDirectory.channels(); },
-    get chatProviderName() { return channelDirectory.providerName(); },
     get sidePane() { return sidePane; },
     get COLLAPSE_OVER_CHARS() { return COLLAPSE_OVER_CHARS; },
     get FOLD_LESS() { return FOLD_LESS; },
@@ -1287,7 +1286,9 @@ const shellNavigation = createPageNavigation({
   rowHolding: (id) => rowHolding(id),
   answeredElsewhere: (target) => answeredElsewhere(target),
   providerNameOf: (channel) => { const held = providerOfChannel(channel); return held && typeof held.name === "string" && held.name.trim() ? held.name.trim() : ""; },
-  providerName: () => channelDirectory.providerName(),
+  // `#3471`: the singular fallback, generic with several services — a link's focus
+  // must not carry the deployment-wide list as one channel's provider.
+  providerName: () => chatServiceName(),
   threadOf: (message) => threadOf(message),
   setStatus: (text) => setStatus(text),
   showError: (message, options) => showError(message, options),
@@ -1607,7 +1608,7 @@ const documentsView = createDocumentsView({
   onBack: () => shellNavigation.documentBack(),
   onJumpToMention: (mention) => {
     void shellNavigation.jumpToSentMessage({
-      service: "discord",
+      service: chatServiceOf(mention.channel_id),
       channel: mention.channel_id,
       message: mention.message_id,
       thread: mention.thread_id,
@@ -6996,7 +6997,6 @@ const channelRows = createChannelRows({
   replyingTo: (message) => replyingTo(message),
   markReplying: (row, on) => markReplying(row, on),
   addThreadDecoration,
-  providerName: () => channelDirectory.providerName(),
   upstreamReadMark: () => providerFacts.upstreamReadMark(),
   scheduleBackSync,
   guardQuietly,
@@ -7631,7 +7631,7 @@ const pinnedMessagesOwner = createPinnedMessages({
     `/api/v1/channels/${encodeURIComponent(channel)}/pins/${encodeURIComponent(id)}`,
     request ? { method: "PUT", body: request() } : { method: "DELETE" })),
   guard: (run) => guardQuietly(run)(),
-  providerName: () => channelDirectory.providerName(),
+  serviceOf: (channel) => chatServiceOf(channel),
   eachColumn,
   preservingScroll,
   renderChannelRows: () => renderChannelRows(),
@@ -9017,7 +9017,7 @@ const olderWalks = mountOlderWalks({
   keepingCardPlace, walkCursorOwed: timelineView.walkCursorOwed, loadOlder: timelineView.loadOlder,
   guardQuietly: (fn) => guardQuietly(fn), renderJumpNewest, applySearch, refreshSearchCount: () => refreshSearchCount(), preservingScroll, inputStamp: () => scrollKeeping.inputStamp(), beginUserChange: () => scrollKeeping.beginUserChange(), toPosition: (area, top) => scrollKeeping.toPosition(area, top), intoView: (element, block) => scrollKeeping.intoView(element, block), setStatus,
   columnWork, columns, sideShowing, inColumn, columnSteps: () => /** @type {any} */ (columnSteps()), filterChanges,
-  replyJumpCurrent: () => replyJumpTicket.current(), idsOf, rowMessages, plainReach, replyTally, providerOfChannel, channelDirectoryName: () => channelDirectory.providerName(),
+  replyJumpCurrent: () => replyJumpTicket.current(), idsOf, rowMessages, plainReach, replyTally, chatServiceOf: (channel) => chatServiceOf(channel),
 });
 const { renderOlderControl, olderControlPressed, searchOlder, searchOlderFromField, searchReplies, searchOffered, searchKey, endSearchWalks, endSearchWalk, stopSearchWalk, renderSearchOlderNote, historyReach, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, renderServerSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory } = olderWalks;
 // `#1608`: the Transcripts view's own search and way back to its index.
@@ -9499,7 +9499,7 @@ const outboxRows = createOutboxRows({
   searchable,
   listState: () => listState(), renderReplyCounts, columnWork,
   roomWatch: outgoingRoomWatch, roomAnchors: outgoingRoomAnchors, selection,
-  serviceOf: (entry) => (typeof chatServiceOf === "function" && chatServiceOf(entry.channel)) || "upstream",
+  serviceOf: (entry) => (typeof chatServiceOf === "function" && chatServiceOf(entry.channel)) || "the chat service",
   nowMs: () => Date.now(), dismissedDays: DISMISSED_SENDS_DAYS,
   unsentText: (entry) => unsentText(entry),
   anchorUnder, columns, eachColumn, edit: (id) => editOutgoingMessage(id), guardQuietly,

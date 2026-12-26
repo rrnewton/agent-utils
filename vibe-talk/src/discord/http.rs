@@ -55,7 +55,9 @@ pub(super) const DISCORD_MAX_THREAD_NAME_LEN: usize = 100;
 pub(super) const THREAD_CONTAINER_NOTICE: &str = "This channel contains threads.";
 /// The one sentence a missing thread permission surfaces (`#2858`), whether the thread was
 /// started from a root or opened with its first message, naming what the bot needs.
-pub(super) const THREAD_PERMISSION_REFUSAL: &str = "Discord refused to start the thread. The bot needs CREATE_PUBLIC_THREADS and SEND_MESSAGES_IN_THREADS in this channel.";
+// `#3471`: the wrapper names the backend that refused; the permissions are this
+// protocol's own, whoever serves it.
+pub(super) const THREAD_PERMISSION_REFUSAL: &str = "starting the thread was refused. The bot needs CREATE_PUBLIC_THREADS and SEND_MESSAGES_IN_THREADS in this channel.";
 
 /// The user snowflakes a message body mentions, in order of first appearance, without duplicates.
 ///

@@ -389,7 +389,8 @@ test("`#624 voice-page-modularity`: pins are read only for a revision not held, 
     guard: (run) => { guarded.push(run()); },
     online: () => true,
     status: (text) => said.push(text),
-    service: () => "Slack",
+    // `#3471`: asked of the channel the pin went to, not of the deployment.
+    service: (channel) => channel === "C1" ? "Slack" : "the wrong service",
     now: () => 1000,
   });
   sync.noteRevision(3);

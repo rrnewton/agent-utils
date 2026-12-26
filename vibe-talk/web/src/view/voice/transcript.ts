@@ -47,7 +47,6 @@ export interface VoiceTranscriptDependencies<Column extends object> {
   resumeLast: ResumeLast;
   relayAnswerAwaited: unknown;
   knownChannels: readonly {id: string; name?: string}[];
-  chatProviderName: string;
   sidePane: object;
   COLLAPSE_OVER_CHARS: number;
   FOLD_LESS: string;
@@ -2574,7 +2573,7 @@ async function openSentMessage(detail: RecordDetail) {
   }
   /** @type {MessageLinkRef} */
   const ref: MessageLinkRef = {
-    service: String(deps.chatProviderName || ""),
+    service: deps.chatServiceOf(channel),
     channel,
     message: String(detail.message_id),
     thread: detail.thread_id ? String(detail.thread_id) : null,

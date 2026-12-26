@@ -566,7 +566,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
    */
   function writeSourceSentence(channel: ChannelInfo) {
     const described = deps.directory.providerOf(channel.id);
-    const service = (described && typeof described.name === "string" && described.name.trim()) || deps.directory.providerName() || "the chat service";
+    const service = (described && typeof described.name === "string" && described.name.trim()) || deps.chatServiceName();
     // Worded by web/src/present/settings (`writeSourceWords`, `#624 voice-page-modularity`).
     return writeSourceWords(channel, service);
   }

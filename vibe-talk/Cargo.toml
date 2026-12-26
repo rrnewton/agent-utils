@@ -3,13 +3,13 @@ members = ["."]
 
 [package]
 name = "vibe-talk"
-version = "0.26.1"
+version = "0.26.2"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/rrnewton/agent-utils"
 authors = ["Ryan Newton"]
-description = "A voice-agent bridge that reads and answers about Discord channels from a phone."
+description = "A voice-agent bridge that reads and answers about chat channels from a phone."
 publish = false
 # There are two binaries, and every `cargo run` in the README, in scripts/, and in CI means the
 # server. Without this, adding the mock turned all of them into "could not determine which binary

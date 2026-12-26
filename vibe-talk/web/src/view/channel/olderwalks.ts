@@ -112,8 +112,8 @@ export interface OlderWalksDependencies {
   plainReach: { saved(): boolean; gapFrom(): number | null };
   replyTally(): ReplyTally;
   threadPresenceAny(): boolean;
-  providerOfChannel(id: string): { name?: unknown } | null;
-  channelDirectoryName(): string;
+  /** The chat service a channel is read through (`chatServiceOf`, `#3471`). */
+  chatServiceOf(channel: string): string;
   /** `#1608`: whether the Transcripts screen is the one searching (its bucket defaults on). */
   transcriptsOpen?(): boolean;
   /** `#1608`: a transcript hit tapped — open the Transcripts view at that message. */
@@ -338,8 +338,7 @@ export function mountOlderWalks(deps: OlderWalksDependencies): OlderWalks {
   const screens = { view: () => deps.screensView(), screen: () => deps.screensScreen() };
   const rowDay = deps.rowDay;
   const threadPresence = { any: () => deps.threadPresenceAny() };
-  const providerOfChannel = deps.providerOfChannel;
-  const channelDirectory = { providerName: () => deps.channelDirectoryName(), channels: () => deps.channelDirectoryChannels() };
+  const channelDirectory = { channels: () => deps.channelDirectoryChannels() };
   const endFilterWalk = deps.endFilterWalk;
   const readerActed = deps.readerActed;
   const pullToRefresh = { fingerDown: () => deps.pullFingerDown() };
@@ -535,9 +534,7 @@ function historyReach(): { total: number; proven: boolean; saved: boolean; dense
 /** The chat service the channel on screen is read from, as a sentence names it: "Slack", or "the chat service". */
 
 function serviceWords() {
-  const provider = providerOfChannel(selectedChannelId());
-  const name = provider && typeof provider.name === "string" ? provider.name.trim() : "";
-  return name || channelDirectory.providerName() || "the chat service";
+  return deps.chatServiceOf(selectedChannelId());
 }
 
 /** What the last walk in the column being worked on found, under its control, until the search changes. */
@@ -1187,7 +1184,7 @@ function serverHitNode(hit: Message): HTMLElement {
   show.setAttribute("type", "button");
   show.textContent = "Show in channel";
   show.addEventListener("click", () => guardQuietly(() => jumpToMessageLink({
-    service: String(channelDirectory.providerName() || ""),
+    service: deps.chatServiceOf(String(hit.channel_id)),
     channel: String(hit.channel_id),
     message: String(hit.id),
     thread: hit.thread && hit.thread.is_root === false ? String(hit.thread.id) : null,

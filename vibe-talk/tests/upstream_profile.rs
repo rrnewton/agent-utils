@@ -286,6 +286,10 @@ impl ChatClient for Recorder {
         self.note("provider_name");
         "Recorder"
     }
+    fn provider_name_for(&self, channel: &ChannelId) -> Option<&str> {
+        self.note("provider_name_for");
+        (channel.as_str() == "C1").then_some("Recorder")
+    }
     fn claims_source(&self, _source: &str) -> SourceClaim {
         self.note("claims_source");
         SourceClaim::Certain
@@ -815,6 +819,8 @@ async fn every_method_reaches_the_wrapped_clients_own_override_and_each_upstream
 
     assert_eq!(client.provider_name(), "Recorder");
     ran("provider_name");
+    assert_eq!(client.provider_name_for(&channel), Some("Recorder"));
+    ran("provider_name_for");
     assert_eq!(client.claims_source("anything"), SourceClaim::Certain);
     ran("claims_source");
     assert_eq!(client.self_author_id().as_deref(), Some("self"));

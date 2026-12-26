@@ -1499,6 +1499,10 @@ impl ChatClient for ProfiledClient {
         self.inner.provider_name()
     }
 
+    fn provider_name_for(&self, channel: &crate::model::ChannelId) -> Option<&str> {
+        self.inner.provider_name_for(channel)
+    }
+
     fn claims_source(&self, source: &str) -> SourceClaim {
         self.inner.claims_source(source)
     }

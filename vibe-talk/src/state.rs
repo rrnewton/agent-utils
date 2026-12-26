@@ -595,6 +595,19 @@ impl AppState {
             .map(|row| added_channel_info(row, &self.providers))
     }
 
+    /// The provider key a link to `channel` carries: the channel's own, else the
+    /// router's route for it, else a neutral word. `#3471 provider-name-from-backend`:
+    /// these links used to default to "discord", so a stray or single-service Slack
+    /// channel's citations claimed a service it was never on.
+    #[must_use]
+    pub fn link_provider_key(&self, channel: &ChannelInfo) -> String {
+        channel
+            .provider
+            .clone()
+            .or_else(|| self.providers.key_for(&channel.id))
+            .unwrap_or_else(|| "chat".to_owned())
+    }
+
     /// Every channel this server will answer for: configured first, then added, in that order.
     ///
     /// Hidden configured channels are left out, and an added row sharing one's id stays out too —

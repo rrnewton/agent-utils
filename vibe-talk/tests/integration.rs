@@ -194,6 +194,9 @@ mod post_split;
 #[path = "provider_diagnostics_ids.rs"]
 mod provider_diagnostics_ids;
 
+#[path = "provider_names.rs"]
+mod provider_names;
+
 #[path = "prompts.rs"]
 mod prompts;
 

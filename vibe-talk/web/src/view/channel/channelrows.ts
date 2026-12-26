@@ -113,7 +113,6 @@ export interface ChannelRowsDependencies extends ChannelRenderPassDependencies {
   replyingTo(message: Message): boolean;
   markReplying(li: HTMLElement, on: boolean): void;
   addThreadDecoration(acts: HTMLElement, message: Message, li: HTMLElement, way: boolean): void;
-  providerName(): string;
   upstreamReadMark(): boolean;
   scheduleBackSync(): void;
   guardQuietly<T>(fn: () => T): (...args: unknown[]) => Promise<unknown>;
@@ -694,7 +693,9 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
     const upstreamRead = document.createElement("button");
     upstreamRead.className = "upstream-read-button";
     upstreamRead.setAttribute("type", "button");
-    const service = deps.providerName() || "the chat service";
+    // `#3471`: this message's channel's service, as its Open-in link names it — never
+    // the deployment-wide list, which names every service the server reads.
+    const service = upstreamServiceName(message);
     upstreamRead.setAttribute(
       "title",
       `Move ${service}'s own read marker for the whole space to this message, so ${service} shows ` +
@@ -1011,7 +1012,7 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
       }
     }
     let upstream = false;
-    const service = deps.providerName() || "the chat service";
+    const service = upstreamServiceName({ channel_id: channel } as Message);
     const count = `${ids.length} message${ids.length === 1 ? "" : "s"}`;
     if (deps.upstreamReadMark() && upstreamId) {
       if (!(await deps.doneSaved(waitingFor, () => String(deps.selectedChannelId()) === channel && deps.doneHeldHere(waitingFor)))) {
@@ -1033,7 +1034,10 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
   }
 
   function upstreamServiceName(message: Message | null): string {
-    for (const id of [message && (message as { channel_id?: unknown }).channel_id, deps.currentChannelId()]) {
+    // A message that names its channel is named by that channel alone (`#3471`): a hit
+    // from a channel whose service isn't described must not borrow the open channel's.
+    const named = message && (message as { channel_id?: unknown }).channel_id;
+    for (const id of [named || deps.currentChannelId()]) {
       if (!id) continue;
       const channel = deps.channels().find((candidate) => String(candidate.id) === String(id));
       const key = channel && typeof channel.provider === "string" ? channel.provider : null;

@@ -354,9 +354,9 @@ impl Check {
         // Display names and remedies describe the actual backend, including compatible provider
         // adapters.
         let provider = if self.id.starts_with("discord.") || self.id.starts_with("slack.") {
-            self.provider
-                .as_deref()
-                .unwrap_or_else(|| state.chat.provider_name())
+            // `#3471`: every chat check carries its backend's name; one that somehow
+            // doesn't gets the generic words, never the router's list of services.
+            self.provider.as_deref().unwrap_or("the chat provider")
         } else if self.id.starts_with("elevenlabs.") {
             "ElevenLabs"
         } else {
@@ -683,15 +683,8 @@ async fn chat_channels(state: &AppState, deadline: &Deadline) -> Vec<Check> {
         .outcomes
         .into_iter()
         .map(|outcome| {
-            let provider = outcome
-                .channel
-                .provider
-                .as_deref()
-                .and_then(|key| state.providers.entry(key))
-                .map_or_else(
-                    || state.chat.provider_name().to_owned(),
-                    |entry| entry.client.provider_name().to_owned(),
-                );
+            // `#3471`: the probe asked the backend that serves this channel.
+            let provider = outcome.provider;
             Check::new(
                 chat_check_id(
                     state,

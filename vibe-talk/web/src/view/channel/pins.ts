@@ -48,8 +48,8 @@ export interface PinSyncDependencies {
   online(): boolean;
   /** Say `text` on the status line. */
   status(text: string): void;
-  /** The chat service as a sentence names it. */
-  service(): string;
+  /** The chat service `channel` is read through, as a sentence names it (`#3471`). */
+  service(channel: string): string;
   /** Now, in milliseconds. */
   now(): number;
 }
@@ -239,7 +239,7 @@ export function createPinSync(deps: PinSyncDependencies): PinSync {
       deps.drawn();
       // The list's revision has moved; read it again unless this change is all that moved it.
       noteRevision(revision);
-      const service = deps.service();
+      const service = deps.service(channel);
       if (!pinning) deps.status("Unpinned.");
       else if (unpinned.length > 0) {
         deps.status(`Pinned. The oldest pin here was unpinned to stay at ${deps.pins.limit() || "the limit of"} pins.`);
@@ -271,7 +271,8 @@ export interface PinnedMessagesDependencies {
   readPins(channel: string): Promise<unknown>;
   writePin(channel: string, id: string, request: (() => object) | null): Promise<unknown>;
   guard(run: () => Promise<void>): void;
-  providerName(): string;
+  /** The chat service a channel is read through (`chatServiceOf`, `#3471`). */
+  serviceOf(channel: string): string;
   eachColumn(fn: () => void): void;
   preservingScroll(fn: () => void, cause?: ScrollCause): void;
   renderChannelRows(): void;
@@ -345,7 +346,7 @@ export function createPinnedMessages(deps: PinnedMessagesDependencies): PinnedMe
     guard: (run: () => Promise<void>) => deps.guard(run),
     online: () => deps.online(),
     status: (text: string) => deps.setStatus(text),
-    service: () => deps.providerName() || "the chat service",
+    service: (channel: string) => deps.serviceOf(channel) || "the chat service",
     now: () => Date.now(),
   });
 

@@ -11520,15 +11520,20 @@ pub async fn resolve_short_ref(
         RefQuery::Slug(slug) => {
             let threads = state.thread_names.threads_with_slug(&channel.id, slug);
             match threads.as_slice() {
-                [thread] => Ok((
-                    channel,
-                    ResolvedRef {
-                        service: "slack".to_owned(),
-                        kind: "thread",
-                        message: None,
-                        thread: Some(thread.clone()),
-                    },
-                )),
+                [thread] => {
+                    // `#3471`: thread names are this server's own on every service,
+                    // so a slug ref carries its channel's provider, not Slack's.
+                    let service = state.link_provider_key(&channel);
+                    Ok((
+                        channel,
+                        ResolvedRef {
+                            service,
+                            kind: "thread",
+                            message: None,
+                            thread: Some(thread.clone()),
+                        },
+                    ))
+                }
                 [] => Err(OpError::UnresolvedRef(format!(
                     "No thread in this channel is called {slug}."
                 ))),

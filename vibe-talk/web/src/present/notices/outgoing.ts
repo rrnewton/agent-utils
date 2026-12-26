@@ -4,6 +4,7 @@
 // snapshots: the blocker, the retry hold and whether the answered message was removed
 // are read by the caller and passed in, with the time.
 
+import { sentenceStart } from "../../foundation/index.ts";
 import { fmtDuration } from "./counts.ts";
 
 /** After this long retrying, the row says how long it has been retrying (`#2614`). */
@@ -57,7 +58,9 @@ export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: Outgoin
     if (progress && progress.parts > 1) {
       return `Posting part ${Math.min(progress.posted + 1, progress.parts)} of ${progress.parts}…`;
     }
-    return entry.confirming ? "Sending… Slack is slow to confirm…" : "Sending…";
+    // `#3471 provider-name-from-backend`: `service` names this entry's channel's own
+    // backend, so a Discord channel never hears that Slack is slow, or the reverse.
+    return entry.confirming ? `Sending… ${sentenceStart(service)} is slow to confirm…` : "Sending…";
   }
   if (entry.state === "sent") return "Sent.";
   const prefix = (entry.postedCount || 0) > 0

@@ -424,6 +424,12 @@ impl Diagnosis {
 pub struct ChannelProbe {
     /// The channel as configured, so the message can name the label the operator wrote.
     pub channel: ChannelInfo,
+    /// The chat service that serves this channel, as its backend names itself
+    /// (`ChatClient::provider_name_for`, `#3471 provider-name-from-backend`); the
+    /// generic words when no configured backend serves it. Carried per outcome,
+    /// because one report covers every service the server reads and no single
+    /// name describes them all.
+    pub provider: String,
     /// What was concluded.
     pub diagnosis: Diagnosis,
 }
@@ -475,12 +481,6 @@ impl ProbeReport {
     /// actually check" is the first question a refusal raises.
     #[must_use]
     pub fn render(&self) -> String {
-        self.render_for("the chat provider")
-    }
-
-    /// Render with the display name supplied by the checked chat backend.
-    #[must_use]
-    pub fn render_for(&self, provider: &str) -> String {
         let mut out = String::new();
         out.push_str("startup channel probe (a one-message read per configured channel):\n");
         for outcome in &self.outcomes {
@@ -495,12 +495,12 @@ impl ProbeReport {
                 "  [{mark}] channel {} ({}): {}\n",
                 outcome.channel.id,
                 outcome.channel.label,
-                outcome.diagnosis.headline_for(provider)
+                outcome.diagnosis.headline_for(&outcome.provider)
             ));
             if let Some(detail) = outcome.diagnosis.detail() {
                 out.push_str(&format!("           detail: {detail}\n"));
             }
-            let remedy = outcome.diagnosis.remedy_for(provider);
+            let remedy = outcome.diagnosis.remedy_for(&outcome.provider);
             if !remedy.is_empty() {
                 out.push_str(&format!("           fix: {remedy}\n"));
             }
@@ -703,6 +703,10 @@ async fn probe_round(
             probe_one(chat, channel, budget, crate::read_reason::ReadReason::Probe).await;
         let is_token_failure = diagnosis == Diagnosis::InvalidToken;
         outcomes.push(ChannelProbe {
+            provider: chat
+                .provider_name_for(&channel.id)
+                .unwrap_or("the chat provider")
+                .to_owned(),
             channel: channel.clone(),
             diagnosis,
         });
@@ -1073,7 +1077,6 @@ pub async fn startup_check_patiently(
     status.set(StartupPhase::Probing);
     let started = tokio::time::Instant::now();
     let deadline = started + patience.budget;
-    let provider = chat.provider_name();
     // With time to wait, the probe does the waiting: a client that can give up at a provider's
     // first rate limit does, so `/healthz` says the probe is rate-limited while it waits and the
     // wait counts against this budget. One that cannot (Discord's limiter waits inside the read,
@@ -1121,6 +1124,15 @@ pub async fn startup_check_patiently(
             }
             wait = left;
         }
+        // `#3471`: only the services whose channels were limited, each as its
+        // backend named itself — not every service the server reads.
+        let mut providers: Vec<&str> = limited
+            .iter()
+            .map(|&index| report.outcomes[index].provider.as_str())
+            .collect();
+        providers.sort_unstable();
+        providers.dedup();
+        let provider = providers.join(", ");
         tracing::warn!(
             provider,
             rate_limited = limited.len(),
@@ -1204,7 +1216,7 @@ mod tests {
         assert!(report.is_failure(), "{}", report.render());
         assert_eq!(report.failures().len(), 1);
         assert_eq!(report.outcomes[0].diagnosis, Diagnosis::UnknownChannel);
-        let rendered = report.render_for(fake.provider_name());
+        let rendered = report.render();
         assert!(rendered.contains("404404404"), "{rendered}");
         assert!(rendered.contains("typo'd"), "{rendered}");
         assert!(rendered.contains("Copy Channel ID"), "{rendered}");
@@ -1322,12 +1334,13 @@ mod tests {
         }
         let report = ProbeReport {
             outcomes: vec![ChannelProbe {
+                provider: "Google Chat".to_owned(),
                 channel: info("1", "team", true),
                 diagnosis: classify(&status(401, "").with_provider("Google Chat")),
             }],
             aborted: true,
         };
-        let rendered = report.render_for("Google Chat");
+        let rendered = report.render();
         assert!(
             rendered.contains("Google Chat rejected the bot token"),
             "{rendered}"
@@ -1405,6 +1418,9 @@ mod tests {
         struct BlankContent;
         #[async_trait::async_trait]
         impl ChatClient for BlankContent {
+            fn provider_name(&self) -> &str {
+                "Discord"
+            }
             async fn identity(&self) -> Result<crate::chat::ChatIdentity, ChatError> {
                 Ok(crate::chat::ChatIdentity {
                     id: "3000000000000000002".to_owned(),
@@ -1465,7 +1481,7 @@ mod tests {
             report.render()
         );
         assert_eq!(report.warnings().len(), 1);
-        let rendered = report.render_for("Discord");
+        let rendered = report.render();
         assert!(rendered.contains("EMPTY CONTENT"), "{rendered}");
         assert!(rendered.contains("MESSAGE CONTENT INTENT"), "{rendered}");
     }
@@ -1572,6 +1588,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ChatClient for Scripted {
+        fn provider_name(&self) -> &str {
+            "Discord and Slack"
+        }
+        fn provider_name_for(&self, channel: &ChannelId) -> Option<&str> {
+            match channel.0.as_str() {
+                "C1" => Some("Slack"),
+                "111" => Some("Discord"),
+                _ => None,
+            }
+        }
         async fn identity(&self) -> Result<crate::chat::ChatIdentity, ChatError> {
             Ok(crate::chat::ChatIdentity {
                 id: "U1".to_owned(),
@@ -1671,8 +1697,39 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(80));
         assert_eq!(chat.reads_of("C1"), 3);
         assert_eq!(report.outcomes[0].diagnosis, Diagnosis::RateLimited);
-        assert!(report.render_for("Slack").contains("rate-limited"));
+        assert!(report.render().contains("rate-limited"));
         assert_eq!(status.phase(), StartupPhase::Failed);
+    }
+
+    #[tokio::test]
+    async fn one_report_names_each_channel_by_the_backend_that_serves_it() {
+        // `#3471 provider-name-from-backend`: the startup report used to render every
+        // channel under the router's list of services, so a Discord failure lost its
+        // Discord advice and a Slack one was blamed on both.
+        let chat = Scripted::new(|_, _| Err(status(404, "{}")));
+        let report = probe_channels(
+            &chat,
+            &[
+                info("111", "discord room", true),
+                info("C1", "slack room", true),
+            ],
+        )
+        .await;
+        let rendered = report.render();
+        assert!(
+            rendered.contains("Discord does not know this channel id"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Slack does not know this channel id"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Discord and Slack"), "{rendered}");
+        assert_eq!(
+            rendered.matches("Copy Channel ID").count(),
+            1,
+            "only the Discord channel gets Discord's setup steps: {rendered}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

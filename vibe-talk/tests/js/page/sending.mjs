@@ -11,7 +11,7 @@ import { CHANNEL, CSS, RETRY_FIRST_MS, SEND_UNDO_MS, SLOW_SEND, THREADS_MAIN_STO
   newPage, openReplyOn, outgoingActions, outgoingDismiss, outgoingEdit, outgoingRetry, outgoingRows,
   outgoingSpinner, parityData, parityPage, passTime, pickThread, posted, postedWhere, pressHere,
   putBackOf, reReadChannel, reloadWith, reopenedChannel, replyButton, replyInStream, retryWait,
-  retryingFirst, rowOf, savedOutgoing, sendBehind, sendChannel, sentOk, settleSend, showDiscord,
+  retryingFirst, rowOf, savedOutgoing, sendBehind, sendChannel, sentOk, serviceOf, settleSend, showDiscord,
   shownIds, signIn, sourceConstant, sseMessage, sseUpdate, test, threadBadge, threadData, threadedService,
   unpackedRow } from "./fixture.mjs";
 
@@ -1178,13 +1178,46 @@ test("`#448 send-dedupe`: an ask that never answers ends, and the send is left u
   page.el("channel-compose-text").setValue("down a dead connection");
   const sent = page.el("channel-send").click();
   await page.settle();
-  assert.match(outgoingRows(page)[0].text(), /Slack is slow to confirm…/);
+  // `#3471 provider-name-from-backend`: this fixture's backend calls itself Other Chat, and
+  // the row used to say Slack anyway, because the words hard-coded that name.
+  assert.match(outgoingRows(page)[0].text(), /Other Chat is slow to confirm…/);
   page.expireTimers((OUTGOING_OUTCOME_WAIT_S + 10) * 1000);
   await sent;
   await page.settle();
   const row = outgoingRows(page)[0];
   assert.equal(row.getAttribute("data-send-state"), "unconfirmed", "the send stayed on an ask that never answered");
   assert.equal(page.repliesPosted.length, 1);
+});
+
+test("`#3471 provider-name-from-backend`: a slow confirmation names the channel's own service, on Discord and Slack alike", async () => {
+  // One server reading both, as the owner's does: the deployment-wide name is the list of
+  // them, so only the channel's described provider can name either row correctly.
+  const page = newPage();
+  const rooms = [
+    { id: "1110000000000000471", label: "discord room", writable: true, alias: null, added: false, provider: "discord" },
+    { id: "C0471AAAAA", label: "slack room", writable: true, alias: null, added: false, provider: "work" },
+  ];
+  page.channels = rooms;
+  page.providers = [serviceOf("discord", "Discord"), serviceOf("work", "Slack")];
+  page.chatProviderName = "Discord and Slack";
+  await signIn(page);
+  await showDiscord(page, []);
+  for (const [room, name, other] of [[rooms[0], "Discord", "Slack"], [rooms[1], "Slack", "Discord"]]) {
+    page.el("discord-channel").value = room.id;
+    await page.el("discord-channel").dispatch("change");
+    await page.settle();
+    page.replyResponse = gatewayLost;
+    page.outcomeResponse = () => new Promise(() => {});
+    page.el("channel-compose-text").setValue(`slow in ${room.label}`);
+    const sent = page.el("channel-send").click();
+    await page.settle();
+    const words = outgoingRows(page)[0].text();
+    assert.match(words, new RegExp(`${name} is slow to confirm…`), `${room.label}: ${words}`);
+    assert.ok(!words.includes(other), `${room.label} named ${other}: ${words}`);
+    page.expireTimers((OUTGOING_OUTCOME_WAIT_S + 10) * 1000);
+    await sent;
+    await page.settle();
+  }
 });
 
 test("`#468 send-dedupe`: the stream's copy of a post made under a send's key settles it, unconfirmed, without posting", async () => {

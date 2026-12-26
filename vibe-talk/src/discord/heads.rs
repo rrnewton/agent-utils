@@ -107,7 +107,9 @@ fn get(api_base: &str, path: &[&str]) -> Result<PreparedRequest, ChatError> {
 }
 
 /// Why a Discord channel object that leaves `last_message_id` out is no head.
-const UNSAID_LAST_MESSAGE: &str = "Discord did not say this channel's last message \
+// `#3471`: the detail stays neutral, because `ChatError::with_provider` already
+// names the backend that answered — which a Discord-protocol bridge may not be.
+const UNSAID_LAST_MESSAGE: &str = "the channel object did not say this channel's last message \
     (last_message_id), so its head proves nothing and the channel is read as it would be without \
     heads";
 
@@ -121,7 +123,7 @@ const UNSAID_LAST_MESSAGE: &str = "Discord did not say this channel's last messa
 /// that leaves `last_message_id` out, which says nothing about its newest message.
 fn native_head(value: &Value, expected: &str) -> Result<(ChannelHead, Home), ChatError> {
     if value.get("id").and_then(Value::as_str) != Some(expected) {
-        return Err(shape("Discord answered for a different channel"));
+        return Err(shape("the answer was for a different channel"));
     }
     let kind = value
         .get("type")

@@ -47,7 +47,10 @@ impl ReasonClass {
     pub fn headline(self) -> &'static str {
         match self {
             Self::Model => "model or gateway error",
-            Self::UpstreamStarvation => "Slack rate limit",
+            // `#3471 provider-name-from-backend`: this classifies a summariser failure
+            // from its error text alone, so no chat backend is known here — naming one
+            // blamed Slack for a model gateway's 429, on every deployment.
+            Self::UpstreamStarvation => "rate limit",
             Self::Timeout => "model timeout",
         }
     }
@@ -552,7 +555,7 @@ impl SummarizerHealth {
                 if headline.is_none() {
                     headline = Some(match state.reason {
                         Some(ReasonClass::UpstreamStarvation) => {
-                            "thread names delayed: Slack rate limit".to_owned()
+                            "thread names delayed: rate limit".to_owned()
                         }
                         _ if state.active != state.chain.first().cloned().unwrap_or_default() => {
                             format!(

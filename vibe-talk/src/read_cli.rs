@@ -53,7 +53,7 @@ excludes refused. With no terms and --mine
 this is `vibe-talk prompts`: the owner's own messages in the window.
 
 Each hit prints its ET time, channel, author, the whole message (or one line
-with --brief), and its thread as Slack long id + slug + :thread: short id
+with --brief), and its thread as long id + slug + :thread: short id
 when known. --json prints structured hits.
 
 TIME (ET, America/New_York; a date or \"date HH:MM\"):
@@ -92,7 +92,7 @@ USAGE:
                       [--short-refs PATH]...
 
 Lists every thread with a cached message in the window, newest activity
-first: channel, Slack long id, slug and :thread: short id when known, the
+first: channel, long id, slug and :thread: short id when known, the
 message count in the window, and last activity in ET. Cache-only: no
 server, no provider calls. Time flags as in `vibe-talk search --help`;
 the default window is the last 24 hours. --limit defaults to 200.
@@ -114,7 +114,7 @@ USAGE:
                      [--config PATH] [--config-overlay PATH]... [--cache PATH]
                      [--short-refs PATH]...
 
-Names one thread by its Slack long id (its root ts), its slug, or its
+Names one thread by its long id (the provider's own thread id), its slug, or its
 :thread: short id (a bare number reads as one). Prints the thread's
 messages oldest first, whole (or one line each with --brief); with terms,
 only the messages holding them (AND, or --any for OR; quoted phrases as in
@@ -612,7 +612,7 @@ pub struct Hit {
     pub author_id: String,
     /// Message text, whole.
     pub content: String,
-    /// Thread long id (Slack root ts), when in a thread.
+    /// Thread long id (the provider's own), when in a thread.
     pub thread_id: Option<String>,
     /// The thread's slug, when a name is filed for it.
     pub thread_slug: Option<String>,
@@ -644,7 +644,7 @@ pub struct ThreadRow {
     pub channel_id: String,
     /// Configured channel label, when configured.
     pub channel: Option<String>,
-    /// Thread long id (Slack root ts).
+    /// Thread long id (the provider's own).
     pub thread_id: String,
     /// The thread's slug, when filed.
     pub slug: Option<String>,

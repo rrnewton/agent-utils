@@ -831,6 +831,11 @@ impl ChatClient for ChatRouter {
         &self.display_name
     }
 
+    fn provider_name_for(&self, channel: &ChannelId) -> Option<&str> {
+        self.client_for(channel)
+            .map(|client| client.provider_name())
+    }
+
     fn claims_source(&self, source: &str) -> SourceClaim {
         match self.select_registrar(source) {
             Ok(_) if self.entries.len() == 1 => self.entries[0].client.claims_source(source),
@@ -1731,6 +1736,11 @@ mod tests {
 
         assert_eq!(router.key_for(&team).as_deref(), Some("slack"));
         assert_eq!(router.provider_name(), "Google Chat and Slack");
+        // `#3471`: a channel's name comes from the backend that serves it, and a
+        // channel none of them serves gets no name to guess with.
+        assert_eq!(router.provider_name_for(&team), Some("Slack"));
+        assert_eq!(router.provider_name_for(&space), Some("Google Chat"));
+        assert_eq!(router.provider_name_for(&ChannelId("777".to_owned())), None);
     }
 
     #[tokio::test]

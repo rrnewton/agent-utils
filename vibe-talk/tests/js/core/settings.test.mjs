@@ -1039,7 +1039,8 @@ test("`#2577 settings-reload-loses-change`: the record is written with the archi
 
 test("`#2720 vibe-talk-summaries-banner-dismiss`: a summariser warning's identity is its class and kind, not its volatile words", () => {
   const identity = SETTINGS.summarizerWarningIdentity;
-  assert.equal(identity("thread names delayed: Slack rate limit"), "rate-limit");
+  assert.equal(identity("thread names delayed: rate limit"), "rate-limit");
+  assert.equal(identity("thread names delayed: Slack rate limit"), "rate-limit", "an older server's wording still classifies");
   assert.equal(
     identity("thread names delayed: 3 threads unnamed, naming paused on 1 channels"),
     "thread-names-starved",

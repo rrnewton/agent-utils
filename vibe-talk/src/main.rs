@@ -84,7 +84,7 @@ COMMANDS:
                           (long id, slug, short id, count, last activity in ET).
                           See `vibe-talk threads --help`
     thread <ref>          list or search one thread's messages from the local cache
-                          only, by Slack long id, slug, or :thread: short id.
+                          only, by long id, slug, or :thread: short id.
                           See `vibe-talk thread --help`
     search-server \"<q>\"   search through the running server (READ token), as before;
                           kept beside the cache-only `search`. See
@@ -1852,9 +1852,9 @@ async fn run_startup_probe(
         }
         probe::StartupCheck::Passed(report) => {
             if report.warnings().is_empty() {
-                tracing::info!("{}", report.render_for(chat.provider_name()));
+                tracing::info!("{}", report.render());
             } else {
-                tracing::warn!("{}", report.render_for(chat.provider_name()));
+                tracing::warn!("{}", report.render());
             }
             Ok(true)
         }
@@ -1869,7 +1869,7 @@ async fn run_startup_probe(
                 configured = channels.len(),
                 "startup channel probe FAILED; the per-channel diagnosis is on stderr"
             );
-            eprintln!("{}", report.render_for(chat.provider_name()));
+            eprintln!("{}", report.render());
             anyhow::bail!(
                 "{failed} of {} configured channel(s) could not be read; refusing to start. Fix \
                  the configuration above, or re-run with {} if you know the check is wrong.",
@@ -1887,7 +1887,7 @@ async fn run_startup_probe(
                 "startup channel probe GAVE UP: the chat provider was still rate-limiting it when \
                  its wait budget ran out; the per-channel diagnosis is on stderr"
             );
-            eprintln!("{}", report.render_for(chat.provider_name()));
+            eprintln!("{}", report.render());
             anyhow::bail!(
                 "{limited} of {} configured channel(s) were still rate-limited after the startup \
                  probe waited {}s of its {}s budget; stopping. Readability was never established. \

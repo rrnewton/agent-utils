@@ -149,7 +149,7 @@ export interface DiscussViewDependencies {
    * it until the reader switches back. Absent means never in Documents.
    */
   inDocumentsView?(): boolean;
-  /** The chat service `channelId` is read through, for jump refs; "discord" unwired. */
+  /** The chat service `channelId` is read through, for jump refs; neutral unwired (`#3471`). */
   serviceName?(channelId: string): string;
   /** The reader's name for `channelId`, for the scope line; the id unwired. */
   channelLabel?(channelId: string): string;
@@ -549,7 +549,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
       busy = on;
       drawAvailability();
     },
-    serviceName: (channelId) => deps.serviceName?.(channelId) ?? "discord",
+    serviceName: (channelId) => deps.serviceName?.(channelId) ?? "chat",
     onJump: deps.onJump,
     onLinkTap: (ref, outOfScope) => routeLink(ref, outOfScope),
     dismissMessages: deps.dismissMessages,
