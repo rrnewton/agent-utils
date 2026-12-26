@@ -4962,6 +4962,21 @@ fn spawn_thread_list_refresh(
 /// cache holds blocked. With an upstream list it carries that list's way back and notice, and
 /// every thread on it, so "Older threads…" goes on from where it ended. `#614
 /// timeline-read-failures`.
+///
+/// A copy that can list nothing of its own still merges that upstream list
+/// (`#3470`). The cached list carries no thread counted at no replies with
+/// none held, because a Slack record in that state isn't a thread any more,
+/// while Discord's inventory lists an unanswered forum thread whole. Where
+/// every thread was unanswered the stale list was simply absent, the merge
+/// never ran, and a titled post made the miss behind it worse: its held name
+/// counted where a derived title's clock record hadn't, so the miss gained
+/// a shortfall nobody could date — a forum Main page carries a notice and
+/// lists with no proof, so it records no head — and the empty answer lost
+/// its `refresh_failed` altogether. The miss is what proves the cache's
+/// gates passed here, since a gated copy answers with its gate instead, and
+/// only a list carrying a thread this view may see stands in for one: a
+/// channel whose only thread is hidden keeps its miss, proven empty where
+/// the copy can prove it.
 async fn held_for(
     state: &AppState,
     channel: &ChannelId,
@@ -4976,18 +4991,49 @@ async fn held_for(
     };
     // Every gate of the cache's holds for the list as a whole: with none passed (serving off, the
     // channel unrouted or its account unchecked, Main blocked), not even the upstream list is used.
-    let mut held = state
+    let list = request.view == crate::threads::TimelineView::Threads;
+    let (mut held, copy_empty) = match state
         .message_cache
         .stale_timeline(channel, &ask, excluded)
-        .await?;
-    if request.view != crate::threads::TimelineView::Threads {
+        .await
+    {
+        Some(held) => (held, false),
+        // Nothing the copy can list. A miss, rather than a gate, is the
+        // proof its gates passed, and the upstream list below is then the
+        // only list there is.
+        None if list => {
+            let Some(crate::cache::sink::MissAnswer::Miss(miss)) = state
+                .message_cache
+                .miss_timeline(channel, &ask, excluded)
+                .await
+            else {
+                return None;
+            };
+            (
+                crate::cache::sink::StaleTimeline {
+                    messages: Vec::new(),
+                    has_threads: miss.has_threads,
+                    checked_ms: miss.checked_ms,
+                    threads: Vec::new(),
+                    has_more: false,
+                    next_before: None,
+                    notice: None,
+                    reaches_start: false,
+                    incomplete: miss.incomplete,
+                },
+                true,
+            )
+        }
+        None => return None,
+    };
+    if !list {
         return Some(held);
     }
     let Some(upstream) = state.message_cache.upstream_read_within(
         &RefreshKey::view(channel.clone(), request.view, None),
         UPSTREAM_LIST_KEPT,
     ) else {
-        return Some(held);
+        return (!copy_empty).then_some(held);
     };
     let since = upstream.began_ms - crate::cache::coverage::SETTLE_MS;
     let mut threads =
@@ -4998,12 +5044,16 @@ async fn held_for(
     // still proves the channel has one, where this view may see it. The
     // notice stays the upstream list's: it names how far that scan
     // reached, which is a stretch rather than a thread count.
-    held.has_threads |= threads.iter().any(|summary| {
+    let visible = threads.iter().any(|summary| {
         !excluded.covers(
             Some(&summary.id),
             summary.root.as_ref().map_or("", |root| root.id.as_str()),
         )
     });
+    if copy_empty && !visible {
+        return None;
+    }
+    held.has_threads |= visible;
     held.threads = threads;
     held.next_before = upstream.next_before;
     held.notice = upstream.notice;
@@ -5546,6 +5596,70 @@ fn behind_read_wanted(
     now_ms.saturating_sub(checked_ms) > i64::try_from(LISTED_FRESH.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// The order [`publish_behind_page`] puts a page's messages on the live
+/// stream: the page's own, oldest first, except that a root standing after
+/// a reply of its thread moves to just ahead of the first such reply
+/// (`#3470`).
+///
+/// A subscriber needs the root before its own replies, and nothing more.
+/// Egress classes a live frame by point lookup, from the store and from
+/// roots the copy or the hub holds, so a reply that drains before anything
+/// names its thread can go out unmarked; the page likewise counts a fresh
+/// reply on the root's row only where it holds that root. An oldest-first
+/// page already satisfies that wherever a root predates its replies, which
+/// is the ordinary shape.
+///
+/// Publishing every root in the page first was stronger than that need, and
+/// it cost the stream its order. The page does insert each arrival by time,
+/// so no row ended up drawn in the wrong place for good, but an arrival put
+/// in above the foot doesn't get the chance to join the row over it the way
+/// a foot arrival does, and a call is relayed messages in the order the
+/// stream carries them. A newer plain message therefore shouldn't precede
+/// older replies it has nothing to do with, and it doesn't here.
+fn behind_page_order(messages: &[Message]) -> Vec<&Message> {
+    let mut root_of_thread: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    let mut by_id: std::collections::HashMap<&MessageId, usize> = std::collections::HashMap::new();
+    for (at, message) in messages.iter().enumerate() {
+        by_id.entry(&message.id).or_insert(at);
+        if let Some(thread) = message.thread.as_ref().filter(|thread| thread.is_root) {
+            root_of_thread.entry(thread.id.as_str()).or_insert(at);
+        }
+    }
+    let mut sent = vec![false; messages.len()];
+    let mut order = Vec::with_capacity(messages.len());
+    for (at, message) in messages.iter().enumerate() {
+        if sent[at] {
+            continue;
+        }
+        // A reply whose root this page carries later: that root goes first.
+        // The thread names it where the root carries a record, and the root
+        // id where it doesn't — a bridge root can arrive threadless beside
+        // replies that name it.
+        if let Some(thread) = message.thread.as_ref().filter(|thread| !thread.is_root) {
+            let root = root_of_thread.get(thread.id.as_str()).copied().or_else(|| {
+                thread
+                    .root_message_id
+                    .as_ref()
+                    .and_then(|id| by_id.get(id).copied())
+                    .filter(|root| {
+                        messages[*root]
+                            .thread
+                            .as_ref()
+                            .is_none_or(|held| held.is_root)
+                    })
+            });
+            if let Some(root) = root.filter(|root| !sent[*root]) {
+                sent[root] = true;
+                order.push(&messages[root]);
+            }
+        }
+        sent[at] = true;
+        order.push(message);
+    }
+    order
+}
+
 /// Publish what a behind read found that its answer did not hold: its messages by live
 /// event, as the poller's read of them would put them there (`#1227 poll-storm-stale-thread`:
 /// the page no longer reads again in seconds to collect them), and for a thread list its
@@ -5567,6 +5681,10 @@ fn behind_read_wanted(
 /// would find rows observed at or after it asked and judge the whole
 /// evaluation late. The read's own listing already offered these rows, so
 /// the publish has nothing newer to say about when they were seen.
+///
+/// The messages go out in the page's own order, oldest first, with one
+/// exception: a root the page carries after a reply of its thread is pulled
+/// ahead of that reply ([`behind_page_order`]).
 async fn publish_behind_page(
     state: &AppState,
     channel: &ChannelId,
@@ -5617,9 +5735,9 @@ async fn publish_behind_page(
         }
     };
     let page = &stamped;
-    // Roots before replies (`#3470` cold review), summaries' included, so
-    // a subscriber can't drain a reply before the root that classes its
-    // thread reaches the hub.
+    // A summary's root before the list it stands in (`#3470` cold review),
+    // as a root stands before its own replies below, so a subscriber can't
+    // drain either before the root that classes its thread reaches the hub.
     if request.view == crate::threads::TimelineView::Threads {
         for summary in &page.threads {
             if let Some(root) = &summary.root {
@@ -5631,11 +5749,7 @@ async fn publish_behind_page(
             }
         }
     }
-    let (roots, replies): (Vec<_>, Vec<_>) = page
-        .messages
-        .iter()
-        .partition(|message| message.thread.as_ref().is_none_or(|thread| thread.is_root));
-    for message in roots.into_iter().chain(replies) {
+    for message in behind_page_order(&page.messages) {
         if served.iter().any(|was| was.id == message.id) {
             continue;
         }
@@ -6204,9 +6318,19 @@ async fn stood_in(
         )
         .filter_map(|message| message.observed_ms)
         .min();
+    // A shortfall nobody can date is still a shortfall (`#3470`).
+    // `incompleteness` answers only with an instant beside its sentence,
+    // and a forum channel may have none to give — its Main page carries a
+    // notice, so it lists with no proof and records no head — which left
+    // an empty miss with no `refresh_failed` at all, read as a list proven
+    // empty. The sentence stands here, dated by whatever else the answer
+    // can be dated by below.
     let (dated, why) = match &incomplete {
         Some(incomplete) => (true, Some(incomplete.why.clone())),
-        None => (dated, why.map(str::to_owned)),
+        None => match &held.incomplete {
+            Some(incomplete) => (true, Some(incomplete.why.clone())),
+            None => (dated, why.map(str::to_owned)),
+        },
     };
     let as_of = match &incomplete {
         Some(incomplete) => Some(incomplete.as_of_ms),
@@ -16698,6 +16822,103 @@ mod tests {
                 "the hub's root didn't class {want}: {thread:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_behind_page_publishes_in_its_own_order_with_a_late_root_ahead_of_its_reply() {
+        // `#3470`: a subscriber needs a root before its own replies, since
+        // egress classes a frame from the roots the store, the copy or the
+        // hub holds and the page counts a fresh reply on a root it holds.
+        // It doesn't need every root in the page first, which is what an
+        // earlier fold did — that put a newer plain message ahead of older
+        // replies it had nothing to do with. Here the page itself carries
+        // the weekly reply ahead of its root, the shape the exception
+        // exists for, with plain messages on both sides of it.
+        let (state, _fake, _store) = testing::state_with_store();
+        let channel = crate::model::ChannelId(WRITE_CHANNEL.to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        let plain = |id: &str, content: &str| {
+            let mut message =
+                crate::cache::fixtures::message(id, "someone", content, 1_790_812_800_000);
+            message.channel_id = channel.clone();
+            message
+        };
+        let page = crate::threads::TimelinePage {
+            messages: vec![
+                plain("101", "plain before"),
+                trace_classed(weekly("102", "the definition answer", false)),
+                plain("103", "plain after"),
+                weekly("100", &title, true),
+                weekly("104", "a second answer", false),
+            ],
+            ..crate::threads::TimelinePage::default()
+        };
+        publish_behind_page(
+            &state,
+            &channel,
+            &crate::threads::TimelineRequest {
+                view: crate::threads::TimelineView::Flat,
+                ..crate::threads::TimelineRequest::default()
+            },
+            &page,
+            &[],
+            1_000,
+            None,
+        )
+        .await;
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(
+            tail.iter()
+                .map(|live| live.message.content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "plain before",
+                title.as_str(),
+                "the definition answer",
+                "plain after",
+                "a second answer"
+            ],
+            "the root didn't move to its reply alone: {tail:?}"
+        );
+        let answer = &tail[2].message;
+        let thread = answer.thread.as_ref().expect("a thread");
+        assert!(
+            thread.system.is_some() && thread.class.is_none(),
+            "the answer went out unmarked: {thread:?}"
+        );
+
+        // A bridge root can arrive threadless beside replies that name it,
+        // and it takes the same place ahead of them.
+        let (state, _fake, _store) = testing::state_with_store();
+        let page = crate::threads::TimelinePage {
+            messages: vec![
+                weekly("102", "a bridge reply", false),
+                plain("103", "plain after"),
+                plain("100", "a bridge root"),
+            ],
+            ..crate::threads::TimelinePage::default()
+        };
+        publish_behind_page(
+            &state,
+            &channel,
+            &crate::threads::TimelineRequest {
+                view: crate::threads::TimelineView::Flat,
+                ..crate::threads::TimelineRequest::default()
+            },
+            &page,
+            &[],
+            1_000,
+            None,
+        )
+        .await;
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(
+            tail.iter()
+                .map(|live| live.message.content.as_str())
+                .collect::<Vec<_>>(),
+            ["a bridge root", "a bridge reply", "plain after"],
+            "{tail:?}"
+        );
     }
 
     #[tokio::test]

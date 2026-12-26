@@ -373,7 +373,11 @@ async fn a_newest_miss_answers_dated_empty_and_publishes_what_lands() {
             "c one",
             "plain ten"
         ],
-        "every seeded row published exactly once, in order"
+        // `#3470`: the page's own order, oldest first, roots standing
+        // among their replies rather than ahead of all of them. The one
+        // exception — a root a page carries after its own reply — has its
+        // own test beside `behind_page_order`.
+        "every seeded row published exactly once, in the page's order"
     );
     tokio::time::timeout(WAIT, &mut kept)
         .await

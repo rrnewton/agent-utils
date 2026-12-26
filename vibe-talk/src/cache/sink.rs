@@ -3677,7 +3677,9 @@ impl Sink {
                     }
                 };
                 // A miss only where the stale list itself would be empty: every record
-                // it could list is one whose root is a partial text.
+                // it could list is one whose root is a partial text, and the rest
+                // are records it can't carry at all — a root the file doesn't
+                // hold, or a thread counted at no replies with none held.
                 if list.threads.iter().any(|(_, root)| !root.content_partial) {
                     return None;
                 }
@@ -3686,15 +3688,16 @@ impl Sink {
                 // aren't shown yet. The list itself excludes before its
                 // limit now, so a channel whose only thread is hidden is a
                 // miss the total can prove empty, rather than a stale list
-                // the route retains down to nothing.
+                // the route retains down to nothing. The sentence doesn't
+                // blame a partial text, since a whole unanswered forum root
+                // whose held name counts is one of the records standing here.
                 let (total, _) = cache.thread_totals(&chan, &excluded).served()?;
                 Some(MissAnswer::Miss(MissTimeline {
                     has_threads: total > 0,
                     checked_ms: list.main_checked_ms,
                     threads_empty_proven: total == 0 && list.main_checked_ms.is_some(),
                     incomplete: (total > 0).then(|| CopyIncomplete {
-                        why: "Some threads here arrived without their full text and are not shown yet."
-                            .to_owned(),
+                        why: "Some threads here are not shown yet.".to_owned(),
                         as_of_ms: list.main_checked_ms,
                     }),
                 }))

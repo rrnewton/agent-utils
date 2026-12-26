@@ -969,3 +969,143 @@ async fn a_forum_thread_renamed_to_its_own_root_reads_ordinary_without_a_store()
         assert!(detail["notice"].is_null(), "{detail}");
     }
 }
+
+#[tokio::test]
+async fn a_forum_of_unanswered_threads_lists_them_on_every_read_and_says_why_when_it_cant() {
+    // `#3470`, the shape the browser walk met. The copy's own list carries
+    // no thread counted at no replies, so a forum where nobody has answered
+    // anything had no stale list at all and the upstream list it would have
+    // merged into never got asked. A titled post then counted where the
+    // derived titles beside it hadn't, because the copy keeps its held
+    // name, and the miss that followed the one landed answer claimed a
+    // shortfall nobody could date — a forum Main page carries a notice and
+    // records no head — so the empty answer carried no `refresh_failed`
+    // and read as a list proven empty. Every read answers the list here,
+    // and a restart, which loses the upstream list with the process, says
+    // its empty answer is still coming rather than settled.
+    let (state, fake, _counting) = counted();
+    let dir = TempDir::new("forum-unanswered-list");
+    let clock = ManualClock::at(1_787_054_400_000 + 3_600_000);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    for (thread, words) in [
+        ("9001", "Earlier thread root about caching."),
+        ("9002", "Second thread root about deploys."),
+    ] {
+        let (status, seeded) = post(
+            &state,
+            &format!("/api/v1/channels/{WRITE_CHANNEL}/fake-seed"),
+            json!({"author": "someone", "text": words, "thread_container": true,
+                   "thread_id": thread, "thread_root": true, "reply_count": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{seeded}");
+    }
+    let (status, opened) = post(
+        &state,
+        &reply(),
+        json!({"text": "The first words of the new thread, written under its title.",
+               "open_thread_title": "A new topic from the composer",
+               "idempotency_key": "open-unanswered"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    // The server's own read of the list, as a behind read brings it: the
+    // copy takes the records, and the list itself is remembered.
+    vibe_talk::ops::timeline(
+        &state,
+        vibe_talk::auth::Scope::Write,
+        WRITE_CHANNEL,
+        &vibe_talk::threads::TimelineRequest {
+            view: TimelineView::Threads,
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the internal list answered");
+    if let Some(cache) = state.message_cache.cache().filter(|cache| cache.is_open()) {
+        assert!(
+            cache.quiesce_blocking(Duration::from_secs(20)),
+            "the writer caught up"
+        );
+    }
+
+    let titles = |body: &Value| {
+        let mut titles: Vec<String> = body["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .map(|thread| thread["title"].as_str().expect("a title").to_owned())
+            .collect();
+        titles.sort();
+        titles
+    };
+    let want = [
+        "A new topic from the composer".to_owned(),
+        "Earlier thread root about caching.".to_owned(),
+        "Second thread root about deploys.".to_owned(),
+    ];
+    // Past the one landed answer a behind read keeps: the reads after it
+    // are the ones that used to come back empty.
+    for read in 0..4 {
+        let body = get(
+            &state,
+            &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
+        )
+        .await;
+        assert_eq!(titles(&body), want, "read {read}: {body}");
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while state.message_cache.any_refresh_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    drop(state);
+
+    // A restart on the same copy, with no upstream list in memory. The
+    // first answer can't list anything, and it says so.
+    let (mut state, _other) = testing::state();
+    state.replace_providers(Arc::new(
+        ChatRouter::single(fake.clone() as Arc<dyn ChatClient>, "discord", 0)
+            .with_fake(fake.clone()),
+    ));
+    let state = testing::with_message_cache(state, dir.path(), clock).await;
+    let body = get(
+        &state,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
+    )
+    .await;
+    assert_eq!(titles(&body), Vec::<String>::new(), "{body}");
+    assert_eq!(body["has_threads"], true, "{body}");
+    assert_eq!(
+        body["refresh_failed"], "Some threads here are not shown yet.",
+        "an empty list nobody could date read as proven empty: {body}"
+    );
+    // What the read behind it brings lands, and the reads after that keep it.
+    let landed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let body = get(
+                &state,
+                &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
+            )
+            .await;
+            if titles(&body) == want {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind read landed the list");
+    assert_eq!(titles(&landed), want);
+    for read in 0..3 {
+        let body = get(
+            &state,
+            &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=threads"),
+        )
+        .await;
+        assert_eq!(titles(&body), want, "read {read} after the restart: {body}");
+    }
+}
