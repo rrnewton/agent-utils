@@ -218,7 +218,24 @@ progress {
   margin: 6px 0 2px;
   accent-color: var(--bar);
 }
-progress.hot { accent-color: var(--amber); }
+progress.util-good { accent-color: var(--green); }
+progress.util-warn { accent-color: var(--amber); }
+progress.util-low { accent-color: var(--red); }
+.util-badge {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 600;
+  margin-left: 6px;
+}
+.util-badge.util-good { color: var(--green); }
+.util-badge.util-warn { color: var(--amber); }
+.util-badge.util-low { color: var(--red); }
+.util-badge.util-none { color: var(--muted); }
+.priority-summary {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
 .problems {
   margin: 0 0 14px;
   padding: 0;

@@ -45,6 +45,57 @@ pub(crate) struct Load {
     pub(crate) gpu_tflops_allocated: u64,
     pub(crate) jobs_queued: u64,
     pub(crate) jobs_running: u64,
+    #[serde(default)]
+    pub(crate) jobs_running_background: u64,
+    #[serde(default)]
+    pub(crate) jobs_running_foreground: u64,
+    #[serde(default)]
+    pub(crate) jobs_queued_background: u64,
+    #[serde(default)]
+    pub(crate) jobs_queued_foreground: u64,
+    #[serde(default)]
+    pub(crate) cpu_allocated_background_millicores: u64,
+    #[serde(default)]
+    pub(crate) cpu_allocated_foreground_millicores: u64,
+}
+
+/// Infer a stable workload category when a job was submitted without an explicit `--category`.
+///
+/// Maps known farm profiles (`selfplay-*`, `nn-train-*`/`lineage-*`, `validate-*`, `soak-*`/`*bench*`/`*ladder*`/`*probe*`)
+/// into canonical buckets so real production jobs do not pile up under `"uncategorized"`.
+pub(crate) fn effective_category<'a>(
+    category: Option<&'a str>,
+    profile: &str,
+    _class: &str,
+) -> &'a str {
+    if let Some(c) = category.map(str::trim).filter(|c| !c.is_empty()) {
+        return c;
+    }
+    let p = profile.to_ascii_lowercase();
+    if p.starts_with("selfplay") || p.contains("-selfplay") {
+        "self-play"
+    } else if p.contains("train") || p.contains("lineage") || p.starts_with("nn-") {
+        "training"
+    } else if p.starts_with("validate") || p.contains("ci-") {
+        "ci-validation"
+    } else if p.contains("soak")
+        || p.contains("bench")
+        || p.contains("ladder")
+        || p.contains("probe")
+    {
+        "benchmarks-soak"
+    } else {
+        UNCATEGORIZED
+    }
+}
+
+/// Separate low-priority background work (`backfill`, `soak`) from foreground/normal work.
+pub(crate) fn priority_bucket(class: &str, profile: &str) -> &'static str {
+    if class.eq_ignore_ascii_case("backfill") || profile.to_ascii_lowercase().contains("soak") {
+        "low-priority-background"
+    } else {
+        "foreground-normal"
+    }
 }
 
 /// One worker, with the profiles and labels its owner configured.
@@ -62,6 +113,10 @@ struct WorkerRow {
     memory_allocated_bytes: u64,
     gpu_memory_bytes: Option<u64>,
     gpu_tflops: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    net_zone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_reason: Option<String>,
     profiles: Vec<String>,
     labels: Vec<String>,
 }
@@ -101,6 +156,32 @@ fn survey(
         jobs_running: jobs.iter().filter(|j| j.state == "running").count() as u64,
         ..Load::default()
     };
+    for job in jobs {
+        let is_bg =
+            priority_bucket(&job.spec.class, &job.spec.profile) == "low-priority-background";
+        match job.state.as_str() {
+            "running" => {
+                let cpu = job.spec.resources.millicores();
+                if is_bg {
+                    load.jobs_running_background += 1;
+                    load.cpu_allocated_background_millicores =
+                        load.cpu_allocated_background_millicores.saturating_add(cpu);
+                } else {
+                    load.jobs_running_foreground += 1;
+                    load.cpu_allocated_foreground_millicores =
+                        load.cpu_allocated_foreground_millicores.saturating_add(cpu);
+                }
+            }
+            "queued" => {
+                if is_bg {
+                    load.jobs_queued_background += 1;
+                } else {
+                    load.jobs_queued_foreground += 1;
+                }
+            }
+            _ => {}
+        }
+    }
     let mut rows = Vec::with_capacity(workers.len());
     for w in workers {
         let online = online(w);
@@ -121,6 +202,8 @@ fn survey(
             memory_allocated_bytes: h.memory,
             gpu_memory_bytes: w.ad.gpu_memory_bytes.filter(|b| *b > 0),
             gpu_tflops: w.ad.gpu_tflops,
+            net_zone: w.ad.net_zone.clone(),
+            budget_reason: w.ad.budget_reason.clone(),
             profiles,
             labels: w.ad.labels.clone(),
         };
@@ -320,7 +403,11 @@ impl JobSummary {
     }
 
     fn category(&self) -> &str {
-        self.category.as_deref().unwrap_or(UNCATEGORIZED)
+        effective_category(self.category.as_deref(), &self.profile, &self.class)
+    }
+
+    fn priority_bucket(&self) -> &'static str {
+        priority_bucket(&self.class, &self.profile)
     }
 
     /// Core-hours reserved: the cores asked for, for as long as it ran.
@@ -437,15 +524,28 @@ pub(crate) fn jobs_view(
         running: u64,
     }
     let mut categories = BTreeMap::<String, Category>::new();
+    let mut priority_classes = BTreeMap::<String, Category>::new();
     for job in &finished {
         let c = categories.entry(job.category().to_string()).or_default();
         c.tally.add(job);
+        let p = priority_classes
+            .entry(job.priority_bucket().to_string())
+            .or_default();
+        p.tally.add(job);
     }
     for job in jobs.iter().filter(|j| !j.terminal()) {
-        let name = job.spec.category.as_deref().unwrap_or(UNCATEGORIZED);
+        let name = effective_category(
+            job.spec.category.as_deref(),
+            &job.spec.profile,
+            &job.spec.class,
+        );
         let c = categories.entry(name.to_string()).or_default();
         c.queued += u64::from(job.state == "queued");
         c.running += u64::from(job.state == "running");
+        let pname = priority_bucket(&job.spec.class, &job.spec.profile);
+        let p = priority_classes.entry(pname.to_string()).or_default();
+        p.queued += u64::from(job.state == "queued");
+        p.running += u64::from(job.state == "running");
     }
 
     let selected = |j: &&JobSummary| category.is_none_or(|c| c == j.category());
@@ -464,6 +564,17 @@ pub(crate) fn jobs_view(
             slot.3 += job.gpu_hours();
         }
     }
+    let recent: Vec<Value> = finished
+        .iter()
+        .filter(selected)
+        .take(RECENT_JOBS)
+        .map(|j| {
+            let mut v = serde_json::to_value(j).unwrap();
+            v["category"] = json!(j.category());
+            v["priority_bucket"] = json!(j.priority_bucket());
+            v
+        })
+        .collect();
     Ok(json!({
         "schema": FLEET_SCHEMA,
         "now_ms": now,
@@ -477,12 +588,19 @@ pub(crate) fn jobs_view(
             row["running"] = json!(c.running);
             row
         }).collect::<Vec<_>>(),
+        "priority_classes": priority_classes.into_iter().map(|(name, c)| {
+            let mut row = c.tally.finish();
+            row["priority_class"] = json!(name);
+            row["queued"] = json!(c.queued);
+            row["running"] = json!(c.running);
+            row
+        }).collect::<Vec<_>>(),
         "timeline": timeline.iter().enumerate().map(|(i, t)| json!({
             "t_ms": since + i as u64 * step, "finished": t.0, "succeeded": t.1,
             "cpu_hours": t.2, "gpu_hours": t.3,
         })).collect::<Vec<_>>(),
         "timeline_step_ms": step,
-        "recent": finished.iter().filter(selected).take(RECENT_JOBS).collect::<Vec<_>>(),
+        "recent": recent,
     }))
 }
 
@@ -711,6 +829,79 @@ mod tests {
         let after = jobs_view(&state, &jobs[2..], NOW, 24, None).unwrap();
         assert_eq!(after["overall"], before["overall"]);
         assert_eq!(after["recent"], before["recent"]);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn infers_workload_categories_and_separates_background_priority() {
+        assert_eq!(
+            effective_category(None, "selfplay-podman-v1", "backfill"),
+            "self-play"
+        );
+        assert_eq!(
+            effective_category(None, "nn-train-cuda", "batch"),
+            "training"
+        );
+        assert_eq!(
+            effective_category(None, "validate-shard-v1", "ci"),
+            "ci-validation"
+        );
+        assert_eq!(
+            effective_category(None, "primary-us-bg-bench", "backfill"),
+            "benchmarks-soak"
+        );
+        assert_eq!(
+            effective_category(None, "soak-v09", "backfill"),
+            "benchmarks-soak"
+        );
+        assert_eq!(
+            effective_category(Some("custom"), "selfplay-podman-v1", "backfill"),
+            "custom"
+        );
+
+        assert_eq!(
+            priority_bucket("backfill", "selfplay-podman-v1"),
+            "low-priority-background"
+        );
+        assert_eq!(
+            priority_bucket("batch", "soak-v09"),
+            "low-priority-background"
+        );
+        assert_eq!(
+            priority_bucket("batch", "nn-train-cuda"),
+            "foreground-normal"
+        );
+        assert_eq!(
+            priority_bucket("ci", "validate-normal-v1"),
+            "foreground-normal"
+        );
+
+        let state = state_dir("priority");
+        let mut bg = job("bg1", "running", "selfplay-podman-v1", None, 0);
+        bg.spec.class = "backfill".into();
+        let fg = job("fg1", "running", "nn-train-cuda", None, 0);
+        let workers = [worker("box", Some(40), NOW)];
+        let now_v = now_view(&[bg.clone(), fg.clone()], &workers, NOW, |_| true);
+        assert_eq!(now_v["load"]["jobs_running_background"], 1);
+        assert_eq!(now_v["load"]["jobs_running_foreground"], 1);
+        assert_eq!(now_v["load"]["cpu_allocated_background_millicores"], 2000);
+        assert_eq!(now_v["load"]["cpu_allocated_foreground_millicores"], 2000);
+
+        let jobs_v = jobs_view(&state, &[bg, fg], NOW, 24, None).unwrap();
+        let cats: Vec<&str> = jobs_v["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["category"].as_str().unwrap())
+            .collect();
+        assert_eq!(cats, ["self-play", "training"]);
+        let pcs: Vec<&str> = jobs_v["priority_classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["priority_class"].as_str().unwrap())
+            .collect();
+        assert_eq!(pcs, ["foreground-normal", "low-priority-background"]);
         std::fs::remove_dir_all(state).unwrap();
     }
 }
