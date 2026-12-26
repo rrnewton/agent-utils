@@ -3592,7 +3592,8 @@ impl MessageCache {
         })
     }
 
-    /// Thread records [`Self::thread_list`] cannot list: rootless, and rooted at no replies
+    /// Thread records [`Self::thread_list`] cannot list: rootless, and rooted ones counted at
+    /// no replies with none held for them either, under the list's own held-reply rescue
     /// ([`reader::thread_unlisted`]), with `excluded` threads in neither count. `#2845
     /// discord-all-cache-answer`.
     #[must_use]

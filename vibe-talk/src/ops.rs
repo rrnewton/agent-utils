@@ -13495,7 +13495,12 @@ pub async fn dismiss(
 /// System traffic takes the same explicit skip (`#3453`), because it isn't noise and nothing else
 /// here would leave it alone. A system boundary stays valid for free, which is why the internal
 /// window has to remain unfiltered: exclusion lives in the routes, and a window that left system
-/// out couldn't find a shown weekly root to stop at.
+/// out couldn't find a shown weekly root to stop at. A transcript the taught view can place takes
+/// that skip beside system (`#3470`): settling rightly writes nothing for a known trace, so
+/// without the question here the clearing would claim the hidden root and entries instead, put
+/// them in the exact undo set, and spend the reader's dismissal bound on work the list never
+/// showed — a bot named in `coding_agent_user_ids` included, since own-read not deciding it
+/// doesn't leave it out of an unfiltered window.
 ///
 /// # Errors
 ///
@@ -13574,7 +13579,12 @@ pub async fn declare_bankruptcy(
     // beside it is a second thing to get wrong.
     let clearing: Vec<&Message> = window.messages[..=boundary]
         .iter()
-        .filter(|m| !m.noise && !own.contains(&m.id) && !classification.is_system_message(m))
+        .filter(|m| {
+            !m.noise
+                && !own.contains(&m.id)
+                && !classification.is_system_message(m)
+                && !classification.is_transcript_message(m)
+        })
         .filter(|m| !already.contains(m.id.as_str()))
         .collect();
     let targets: Vec<(MessageId, Option<String>)> = clearing

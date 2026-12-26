@@ -1100,9 +1100,12 @@ async fn a_transcript_the_view_already_knows_takes_no_read_state() {
     // its store row standing, from reads that hid it everywhere — still
     // got its next entry decided Done, through a hub sighting and through
     // settling alike. The bot is configured as nobody here, which is the
-    // exposure: a bot named in `coding_agent_user_ids` takes no read state
-    // either way, and nothing leaks in any of it. What stands after this
-    // is the half a sighting can't answer for, and #3470 names it.
+    // deciding exposure, since own-read wouldn't decide a bot named in
+    // `coding_agent_user_ids` as the owner's in the first place; the
+    // bankruptcy test below asks that shape where it did bite, because an
+    // unfiltered clearing window doesn't care whose account posted a row.
+    // Nothing leaks in any of it. What stands after this is the half a
+    // sighting can't answer for, and #3470 names it.
     const TRACE: &str = "3000000000000000008";
     let text = testing::config_toml() + &format!("\n[owner]\nuser_ids = [\"{SYSTEM_OWNER}\"]\n");
     let (state, fake, store) = testing::state_with_store_from_toml(&text);
@@ -1215,4 +1218,170 @@ async fn a_transcript_the_view_already_knows_takes_no_read_state() {
         !marks.contains(&sighted.0) && !marks.contains(&settled.0),
         "a known transcript left Done marks nothing removes: {marks:?}"
     );
+}
+
+#[tokio::test]
+async fn bankruptcy_leaves_a_transcript_its_window_can_place_alone() {
+    // `#3470`, the fold review's one bulk-clear line. Bankruptcy teaches
+    // itself the window, settling then rightly writes nothing for the
+    // trace, and the clearing filter asked only about system traffic — so
+    // the next statement claimed the hidden root and entries, returned
+    // them in the exact undo set, and spent the reader's dismissal bound
+    // on work the list never showed. Own-read had hidden that while it
+    // still decided known traces, which is why the fix above exposed it
+    // rather than causing it. The cases are the review's three:
+    // bankruptcy first, where nothing has recorded the trace and the
+    // threadless root's join comes from the entry beside it in the same
+    // window; bankruptcy after reads left the store row standing, with a
+    // later entry beside the original; and that known shape with the bot
+    // named in `coding_agent_user_ids`, probably the production one.
+    // Bea's message is the control in every case, since Ada's own start
+    // Done and a clearing that took nothing at all would otherwise pass.
+    const TRACE: &str = "3000000000000000008";
+    for (when, know_first, coding_agent, threadless_root) in [
+        ("bankruptcy first", false, false, true),
+        ("after a known trace", true, false, false),
+        ("the bot named a coding agent", true, true, false),
+    ] {
+        let base = if coding_agent {
+            testing::config_toml().replace(
+                "[discord]\n",
+                &format!("[discord]\ncoding_agent_user_ids = [\"{SYSTEM_BOT}\"]\n"),
+            )
+        } else {
+            testing::config_toml()
+        };
+        let text = base + &format!("\n[owner]\nuser_ids = [\"{SYSTEM_OWNER}\"]\n");
+        let (state, fake, store) = testing::state_with_store_from_toml(&text);
+        let channel = ChannelId(WRITE_CHANNEL.to_owned());
+        let before = fake.seed_at(&channel, "Ada", "ordinary before", SYSTEM_T0);
+        let root = if threadless_root {
+            fake.seed_at(
+                &channel,
+                "agent-bot",
+                "coordx main session trace, 2026-12-21 ET",
+                SYSTEM_T0 + 10 * SYSTEM_MINUTE,
+            )
+        } else {
+            fake.seed_thread_at(
+                &channel,
+                "agent-bot",
+                "coordx main session trace, 2026-12-21 ET",
+                TRACE,
+                true,
+                None,
+                Some(SYSTEM_T0 + 10 * SYSTEM_MINUTE),
+            )
+        };
+        let entry = fake.seed_thread_at(
+            &channel,
+            "agent-bot",
+            "a trace entry",
+            TRACE,
+            false,
+            Some(&root),
+            Some(SYSTEM_T0 + 12 * SYSTEM_MINUTE),
+        );
+        let work = fake.seed_at(
+            &channel,
+            "Bea",
+            "ordinary work",
+            SYSTEM_T0 + 18 * SYSTEM_MINUTE,
+        );
+        fake.set_identity_id(SYSTEM_BOT);
+        fake.start_without_a_self_account();
+        fake.identity().await.expect("identity");
+
+        let mut trace = vec![root.clone(), entry];
+        if know_first {
+            let detail = get(
+                &state,
+                &format!(
+                    "/api/v1/channels/{WRITE_CHANNEL}/timeline?view=thread&thread_id={TRACE}&limit=50"
+                ),
+                WRITE_TOKEN,
+            )
+            .await;
+            assert!(
+                message_texts(&detail).is_empty(),
+                "{when}: detail: {detail}"
+            );
+            let main = get(
+                &state,
+                &format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=main&limit=50"),
+                WRITE_TOKEN,
+            )
+            .await;
+            assert_eq!(
+                message_texts(&main),
+                ["ordinary before", "ordinary work"],
+                "{when}: Main: {main}"
+            );
+            assert_eq!(
+                store
+                    .channel_transcript_threads(&channel)
+                    .await
+                    .expect("transcripts")
+                    .iter()
+                    .map(|row| row.thread_id.as_str())
+                    .collect::<Vec<_>>(),
+                [TRACE],
+                "{when}: the reads didn't leave the store row this case rests on"
+            );
+            trace.push(fake.seed_thread_at(
+                &channel,
+                "agent-bot",
+                "an entry after the trace was known",
+                TRACE,
+                false,
+                Some(&root),
+                Some(SYSTEM_T0 + 22 * SYSTEM_MINUTE),
+            ));
+        }
+        let boundary = fake.seed_at(
+            &channel,
+            "Ada",
+            "ordinary boundary",
+            SYSTEM_T0 + 30 * SYSTEM_MINUTE,
+        );
+
+        let change = vibe_talk::ops::declare_bankruptcy(
+            &state,
+            vibe_talk::auth::Scope::Write,
+            WRITE_CHANNEL,
+            &boundary,
+            Some(50),
+        )
+        .await
+        .expect("bankruptcy");
+        assert_eq!(
+            change.messages,
+            std::slice::from_ref(&work),
+            "{when}: the exact undo set isn't the ordinary work alone"
+        );
+        assert_eq!(
+            store
+                .channel_transcript_threads(&channel)
+                .await
+                .expect("transcripts")
+                .iter()
+                .map(|row| row.thread_id.as_str())
+                .collect::<Vec<_>>(),
+            [TRACE],
+            "{when}: the window couldn't place the trace it was meant to skip"
+        );
+        assert!(
+            store
+                .own_decided(&channel, &trace)
+                .await
+                .expect("decided")
+                .is_empty(),
+            "{when}: the transcript was decided"
+        );
+        assert_eq!(
+            held(&store, WRITE_CHANNEL).await,
+            set_of([&before, &work, &boundary]),
+            "{when}: a transcript mark stands beside the ordinary marks"
+        );
+    }
 }

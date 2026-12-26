@@ -568,11 +568,14 @@ impl Classification {
         self.transcripts.get(thread_id)
     }
 
-    /// This channel's transcript threads and their classes, by thread id.
-    /// What the Transcripts index lists (`#3470`), so it includes exactly
-    /// what every raw surface excludes, whether or not a store recorded
-    /// any of it. A trace root no thread has claimed yet isn't here, since
-    /// there's no thread to open.
+    /// This channel's transcript threads and their classes, by thread id:
+    /// exactly the transcript threads this resolved view classes. The
+    /// Transcripts index builds that view from the copy and the store
+    /// (`#3470`), store or no store, and that isn't the same set a raw
+    /// surface excludes. An unanswered threadless root is excluded
+    /// everywhere and isn't here, by design, since there's no thread to
+    /// open, and with no cache the index can't see a trace only the page
+    /// in hand or the hub holds, where a raw read teaches itself both.
     #[must_use]
     pub fn transcripts(&self) -> &BTreeMap<String, ThreadClass> {
         &self.transcripts
