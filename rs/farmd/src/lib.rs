@@ -530,7 +530,8 @@ pub struct SubmitBody {
     pub oci_image: Option<String>,
 }
 
-/// Cross-platform check whether a job spec requests GPU/CUDA execution.
+/// Check whether a job spec requests GPU/CUDA execution (used by Unix server & worker).
+#[cfg(not(windows))]
 pub(crate) fn is_gpu_spec(profile_name: &str, requirements: &[String]) -> bool {
     let lower_profile = profile_name.to_ascii_lowercase();
     if lower_profile.contains("gpu") || lower_profile.contains("cuda") {
