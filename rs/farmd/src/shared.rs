@@ -159,6 +159,10 @@ pub struct WorkerConfig {
     /// (default 100, range 1..=100).
     #[serde(default)]
     pub idle_budget_percent: Option<u64>,
+    /// Optional network locality zone for content-addressed DAG artifact
+    /// routing (e.g. `eu-hel1`, `home-lan-<hash8>`, `us-ash`).
+    #[serde(default)]
+    pub net_zone: Option<String>,
 }
 
 fn auto_update_default() -> bool {

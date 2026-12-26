@@ -1289,6 +1289,11 @@ pub struct Advertisement {
     /// Compute rate the worker's owner declared for its GPUs, in TFLOPS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_tflops: Option<u32>,
+    /// Network locality zone advertised for content-addressed DAG artifact
+    /// routing (e.g. `eu-hel1`, `home-lan-<hash8>`, `us-ash`). Absent on
+    /// legacy workers so wire serialization stays backward-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_zone: Option<String>,
 }
 
 impl Advertisement {
@@ -1863,6 +1868,7 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
             .data_tier
             .as_deref()
             .is_some_and(|t| !DATA_TIERS.contains(&t))
+        || ad.net_zone.as_deref().is_some_and(|z| !safe_id(z))
         || ad.free_cpus > ad.cpus
         || ad.free_memory_bytes > ad.memory_bytes
         || ad.free_disk_bytes > ad.disk_bytes

@@ -14,11 +14,12 @@
 //! digest BEFORE being atomically committed to local CAS; corrupt or tampered
 //! responses are refused and never written to the store.
 
-use crate::dag::{opaque_blob_key, ArtifactBlobHandle};
+use crate::dag::{opaque_blob_key, ArtifactBlobHandle, ArtifactInput, ArtifactOutput};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -280,6 +281,78 @@ impl LocalCasStore {
         let sha256 = sha256_hex_bytes(data);
         self.put_verified_bytes(&sha256, data)?;
         ArtifactBlobHandle::new(sha256, data.len() as u64)
+    }
+
+    /// Stream-hash a local file in 64 KiB chunks into a temp file and atomically
+    /// commit it under `blobs/sha256/<ab>/<64hex>` without buffering large blobs in RAM.
+    pub fn put_file(&self, src: &Path) -> Result<ArtifactBlobHandle, String> {
+        let meta = fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "cas-not-regular-file: {} must be a regular file",
+                src.display()
+            ));
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .root
+            .join("tmp")
+            .join(format!("stream-{}-{seq}.tmp", std::process::id()));
+        let mut reader = fs::File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?;
+        let mut writer =
+            fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        let copy_res = (|| -> Result<(), String> {
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("read {}: {e}", src.display()))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+                total += n as u64;
+            }
+            writer
+                .sync_all()
+                .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+            Ok(())
+        })();
+        drop(writer);
+        if let Err(e) = copy_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+
+        let sha256 = hex_encode(&hasher.finalize());
+        let dest = self.blob_path(&sha256)?;
+        if dest.is_file() {
+            let _ = fs::remove_file(&tmp);
+            return ArtifactBlobHandle::new(sha256, total);
+        }
+        if let Some(parent) = dest.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("create cas parent {}: {e}", parent.display()));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            if dest.is_file() {
+                return ArtifactBlobHandle::new(sha256, total);
+            }
+            return Err(format!(
+                "rename {} -> {}: {e}",
+                tmp.display(),
+                dest.display()
+            ));
+        }
+        ArtifactBlobHandle::new(sha256, total)
     }
 
     /// Verify `sha256(data) == expected_sha256` and atomically commit `data` to local CAS.
@@ -646,6 +719,192 @@ pub fn resolve_artifact(
             errors.join("; ")
         }
     ))
+}
+
+/// Record of a producer node output published into worker-local CAS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedArtifact {
+    /// Declared relative output name on the producer node.
+    pub output_name: String,
+    /// Verified content-addressed handle (`sha256` + exact byte length).
+    pub handle: ArtifactBlobHandle,
+    /// Zero-leak opaque CAS blob key (`blobs/sha256/<ab>/<64hex>`).
+    pub blob_key: String,
+    /// Local CAS file path (`<cas_root>/blobs/sha256/<ab>/<64hex>`).
+    pub cas_path: PathBuf,
+    /// Retention TTL in seconds declared by the producer node.
+    pub ttl_secs: u64,
+}
+
+/// Verified read-only CAS mount staged on a consumer worker prior to execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedArtifactMount {
+    /// Verified host CAS file path (`<cas_root>/blobs/sha256/<ab>/<64hex>`).
+    pub cas_path: PathBuf,
+    /// Destination path inside the consumer job/container (e.g. `/inputs/bins-web.tar.zst`).
+    pub mount_as: String,
+    /// Always `true`: DAG CAS artifacts are bind-mounted strictly read-only.
+    pub read_only: bool,
+    /// Verified 64-lowercase-hex SHA-256 digest.
+    pub sha256: String,
+    /// Zero-leak opaque CAS blob key (`blobs/sha256/<ab>/<64hex>`).
+    pub blob_key: String,
+    /// Exact verified byte size.
+    pub bytes: u64,
+    /// Locality tier that satisfied this input.
+    pub tier: ResolutionTier,
+    /// Peer worker ID when fetched from Tier 1 (`SameZonePeer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_worker_id: Option<String>,
+}
+
+impl StagedArtifactMount {
+    /// Format as a read-only Podman bind-mount specification (`<host>:<dest>:ro`).
+    pub fn podman_volume_arg(&self) -> String {
+        format!("{}:{}:ro", self.cas_path.display(), self.mount_as)
+    }
+}
+
+fn safe_relative_output_path(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 256
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!(
+            "bad-artifact-output-path: {name:?} must be a clean relative path"
+        ));
+    }
+    for seg in name.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "bad-artifact-output-path: {name:?} contains invalid segment {seg:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Post-exec lifecycle hook: stream-hash and publish every declared
+/// [`ArtifactOutput`] with `cas_publish == true` from `work_dir` into `store`.
+///
+/// Refuses missing outputs, path traversal, or non-regular files (including
+/// symlinks) so a job cannot exfiltrate host files into the CAS.
+pub fn publish_node_artifacts(
+    work_dir: &Path,
+    outputs: &[ArtifactOutput],
+    store: &LocalCasStore,
+) -> Result<Vec<PublishedArtifact>, String> {
+    let mut published = Vec::new();
+    for out in outputs {
+        if !out.cas_publish {
+            continue;
+        }
+        safe_relative_output_path(&out.name)?;
+        let src = work_dir.join(&out.name);
+        let handle = store
+            .put_file(&src)
+            .map_err(|e| format!("publish-artifact {:?}: {e}", out.name))?;
+        let blob_key = handle.blob_key()?;
+        let cas_path = store.blob_path(&handle.sha256)?;
+        published.push(PublishedArtifact {
+            output_name: out.name.clone(),
+            handle,
+            blob_key,
+            cas_path,
+            ttl_secs: out.ttl_secs,
+        });
+    }
+    Ok(published)
+}
+
+/// Pre-exec lifecycle hook: resolve and SHA-256-verify every [`ArtifactInput`]
+/// across Tier 0 (`LocalCas`) -> Tier 1 (`SameZonePeer`) -> Tier 2 (`PresignedRemote`)
+/// and return read-only [`StagedArtifactMount`] bindings ready for container execution.
+///
+/// Fails closed if any `required` input cannot be resolved, if an upstream digest
+/// disagrees with a pre-pinned `sha256`, or if fetched bytes fail SHA-256 verification.
+pub fn stage_node_artifacts(
+    inputs: &[ArtifactInput],
+    resolved_handles: &BTreeMap<(String, String), ArtifactBlobHandle>,
+    store: &LocalCasStore,
+    consumer_zone: &str,
+    peers_by_digest: &BTreeMap<String, Vec<PeerLease>>,
+    presigned_by_digest: &BTreeMap<String, PresignedFallback>,
+    now_unix_secs: u64,
+) -> Result<Vec<StagedArtifactMount>, String> {
+    let mut staged = Vec::new();
+    for inp in inputs {
+        let upstream = match (&inp.from_node, &inp.output) {
+            (Some(node), Some(out)) => resolved_handles.get(&(node.clone(), out.clone())),
+            _ => None,
+        };
+        let expected_sha256 = match (upstream, &inp.sha256) {
+            (Some(u), Some(pinned)) => {
+                if u.sha256 != *pinned {
+                    return Err(format!(
+                        "artifact-digest-mismatch: mount {:?} pinned {pinned} != upstream {}",
+                        inp.mount_as, u.sha256
+                    ));
+                }
+                u.sha256.clone()
+            }
+            (Some(u), None) => u.sha256.clone(),
+            (None, Some(pinned)) => pinned.clone(),
+            (None, None) => {
+                if inp.required {
+                    return Err(format!(
+                        "missing-artifact-digest: required input {:?} has no resolved upstream handle or pinned sha256",
+                        inp.mount_as
+                    ));
+                }
+                continue;
+            }
+        };
+
+        let peers = peers_by_digest
+            .get(&expected_sha256)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let presigned = presigned_by_digest.get(&expected_sha256);
+
+        match resolve_artifact(
+            store,
+            &expected_sha256,
+            consumer_zone,
+            peers,
+            presigned,
+            now_unix_secs,
+        ) {
+            Ok(res) => {
+                if let Some(u) = upstream {
+                    if res.bytes != u.bytes {
+                        return Err(format!(
+                            "artifact-size-mismatch: mount {:?} expected {} bytes, got {}",
+                            inp.mount_as, u.bytes, res.bytes
+                        ));
+                    }
+                }
+                staged.push(StagedArtifactMount {
+                    cas_path: res.path,
+                    mount_as: inp.mount_as.clone(),
+                    read_only: true,
+                    sha256: res.sha256,
+                    blob_key: res.blob_key,
+                    bytes: res.bytes,
+                    tier: res.tier,
+                    peer_worker_id: res.peer_worker_id,
+                });
+            }
+            Err(e) => {
+                if inp.required {
+                    return Err(format!("stage-artifact {:?}: {e}", inp.mount_as));
+                }
+            }
+        }
+    }
+    Ok(staged)
 }
 
 /// Lightweight Tier 1 same-LAN / same-DC HMAC-authenticated CAS peer HTTP server.
