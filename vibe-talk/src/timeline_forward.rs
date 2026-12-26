@@ -557,6 +557,8 @@ pub async fn generic_since<C: ChatClient + ?Sized>(
             held: newest.held,
             // What that page left out is still owed its re-read (`#2278`).
             owed_threads: newest.owed_threads,
+            // This delta deletes nothing, so no deleted id needs placing.
+            deleted_threads: Default::default(),
         },
         position,
     })

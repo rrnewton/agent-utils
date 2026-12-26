@@ -15,7 +15,7 @@ use async_trait::async_trait;
 
 use super::{
     Bookmark, BookmarkAnchor, BookmarkChange, CachedSummary, ChannelAlias, ConversationId,
-    ConversationSummary, PinChange, PinSnapshot, Pins, ReadMark, StateStore, StoreError,
+    ConversationSummary, Dismissal, PinChange, PinSnapshot, Pins, ReadMark, StateStore, StoreError,
     SummaryKey, ThreadPinChange, ThreadPins, ToolJournalEntry, TranscriptCursor, TranscriptPage,
     Turn, UpstreamClearAttempt, UpstreamClearMode, UpstreamClearSetting,
 };
@@ -178,7 +178,7 @@ impl StateStore for DisabledStore {
         refuse()
     }
 
-    async fn dismissals(&self, _: &ChannelId) -> Result<Vec<MessageId>, StoreError> {
+    async fn dismissal_marks(&self, _: &ChannelId) -> Result<Vec<Dismissal>, StoreError> {
         refuse()
     }
 
@@ -386,6 +386,13 @@ impl StateStore for DisabledStore {
     }
 
     async fn transcript_thread_ids(&self, _: &ChannelId) -> Result<Vec<String>, StoreError> {
+        refuse()
+    }
+
+    async fn channel_transcript_threads(
+        &self,
+        _: &ChannelId,
+    ) -> Result<Vec<super::TranscriptThreadRow>, StoreError> {
         refuse()
     }
 

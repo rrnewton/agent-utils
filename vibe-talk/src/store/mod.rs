@@ -822,6 +822,21 @@ pub struct ReadMark {
     pub epoch: i64,
 }
 
+/// One Done mark, with when it was written (`#3453
+/// vibe-talk-system-messages`).
+///
+/// The instant is what tells a mark written against infrastructure from
+/// one written after the owner joined the thread: a dismissal doesn't move
+/// on a second tap, so `at_ms` is when the mark first landed, by the same
+/// clock that stamps a surfacing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dismissal {
+    /// The message marked as dealt with.
+    pub message: MessageId,
+    /// When the mark was first written, in milliseconds since the Unix epoch.
+    pub at_ms: i64,
+}
+
 /// The outcome of one read-mark write. `#458 replication-c9-lattice-fixes`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadMarkChange {
@@ -2598,15 +2613,31 @@ pub trait StateStore: Send + Sync {
 
     /// Every message in this channel the owner has marked as dealt with here, newest first.
     ///
-    /// The ids alone. What a caller does with them is filter a window of messages it already
-    /// holds, and returning anything more would be a second copy of text this server is at pains
-    /// not to keep twice.
+    /// The ids alone, for a caller that only filters a window it holds. A caller deciding
+    /// whether a mark still counts wants [`StateStore::dismissal_marks`], since a system
+    /// thread's surfacing splits its marks by when they were written.
     ///
     /// # Errors
     ///
     /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on a read
     /// failure.
-    async fn dismissals(&self, channel: &ChannelId) -> Result<Vec<MessageId>, StoreError>;
+    async fn dismissals(&self, channel: &ChannelId) -> Result<Vec<MessageId>, StoreError> {
+        Ok(self
+            .dismissal_marks(channel)
+            .await?
+            .into_iter()
+            .map(|mark| mark.message)
+            .collect())
+    }
+
+    /// [`StateStore::dismissals`] with each mark's instant (`#3453`), in the same order:
+    /// newest message first, since the callers that cut a list by position rely on it. Both
+    /// backends have always recorded the instant; this is the read that stops throwing it away.
+    ///
+    /// # Errors
+    ///
+    /// As [`StateStore::dismissals`].
+    async fn dismissal_marks(&self, channel: &ChannelId) -> Result<Vec<Dismissal>, StoreError>;
 
     /// Mark messages as dealt with, returning how many were not already.
     ///
@@ -3059,6 +3090,14 @@ pub trait StateStore: Send + Sync {
     /// One channel's classed transcript thread ids (`#3401`): the noise filter asks on every
     /// read, so it doesn't scan the whole index to judge one channel.
     async fn transcript_thread_ids(&self, channel: &ChannelId) -> Result<Vec<String>, StoreError>;
+
+    /// One channel's classed transcript threads, classes and all, by thread
+    /// id (`#3453`). The classifier loads one channel per request, so it
+    /// shouldn't read every channel's index and throw most of it away.
+    async fn channel_transcript_threads(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<Vec<TranscriptThreadRow>, StoreError>;
 
     /// Record one system thread, and answer what stands (`#3453
     /// vibe-talk-system-messages`).

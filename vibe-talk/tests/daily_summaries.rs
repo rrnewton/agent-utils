@@ -339,12 +339,13 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
     // The job moves no read state that stood before it ran: the owner's
     // undecided message, the unread ops report, and the defining message all
     // keep their bits, which is the half a write-scope retrieval would break.
-    // Its own glossary question had no bit to move, so the owner's standing
-    // mark-own setting decides where that new post starts, as it does for
-    // every post this server makes (`#549 own-read-stored`) — read here,
-    // because nothing turned the setting off. The question is therefore the
-    // one dismissal the pass may add, and this names it from the provider's
-    // side rather than trusting the job's receipt to say what it posted.
+    // Its own glossary question takes no read state either (`#3453
+    // vibe-talk-system-messages`). A system post skips own-read settling
+    // entirely, since a weekly root isn't recorded as a system thread until
+    // after it returns and a Done written then would grey the thread the day
+    // the owner joins it; this question stopping with no bit is the price of
+    // one rule rather than two. The question is still named from the
+    // provider's side, so the pass can't pass here by posting nothing.
     let questions: Vec<Message> = backend
         .messages
         .lock()
@@ -359,9 +360,7 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
         .collect();
     assert_eq!(questions.len(), 1, "one batched question posted");
     assert_eq!(questions[0].author_id.as_str(), "bot");
-    let mut expected: std::collections::BTreeSet<MessageId> =
-        dismissals_before.into_iter().collect();
-    expected.insert(questions[0].id.clone());
+    let expected: std::collections::BTreeSet<MessageId> = dismissals_before.into_iter().collect();
     assert_eq!(
         state
             .store

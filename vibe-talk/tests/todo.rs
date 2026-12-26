@@ -60,6 +60,7 @@ impl Server {
             Scope::Read,
             &window.channel.id,
             &window.messages,
+            None,
         )
         .await
         .expect("reads");
@@ -457,18 +458,25 @@ async fn an_undo_still_works_for_a_message_that_has_scrolled_out_of_the_window()
 }
 
 #[tokio::test]
-async fn a_dismissed_read_with_no_store_refuses_rather_than_guessing() {
-    // With no overlay there is nothing to intersect, so the read refuses rather than reporting
-    // "nothing dismissed" for a channel it never checked.
+async fn a_dismissed_read_with_no_store_answers_none_because_there_is_no_overlay() {
+    // With no overlay there really are no marks (`#3470`), and a raw read
+    // has to serve store-less or hiding and showing can't work there at
+    // all. Writes and the inbox still refuse by name.
     let (state, discord) = testing::state_with(Arc::new(vibe_talk::store::disabled::DisabledStore));
     discord.seed(&ChannelId(READ_CHANNEL.to_owned()), "codex-eng", "hello");
     let window = ops::messages(&state, Scope::Read, READ_CHANNEL, None)
         .await
         .expect("reads");
-    let error = ops::dismissed_within(&state, Scope::Read, &window.channel.id, &window.messages)
-        .await
-        .expect_err("must refuse");
-    assert_eq!(error.code(), "storage_not_configured", "{error}");
+    assert!(ops::dismissed_within(
+        &state,
+        Scope::Read,
+        &window.channel.id,
+        &window.messages,
+        None
+    )
+    .await
+    .expect("no overlay, no marks")
+    .is_empty());
 
     // THE CONTROL: the same channel, a store that works — and it answers.
     let (state, discord) = testing::state_with(Arc::new(FakeStore::new()));
@@ -476,12 +484,16 @@ async fn a_dismissed_read_with_no_store_refuses_rather_than_guessing() {
     let window = ops::messages(&state, Scope::Read, READ_CHANNEL, None)
         .await
         .expect("reads");
-    assert!(
-        ops::dismissed_within(&state, Scope::Read, &window.channel.id, &window.messages)
-            .await
-            .expect("reads")
-            .is_empty()
-    );
+    assert!(ops::dismissed_within(
+        &state,
+        Scope::Read,
+        &window.channel.id,
+        &window.messages,
+        None
+    )
+    .await
+    .expect("reads")
+    .is_empty());
 }
 
 #[tokio::test]

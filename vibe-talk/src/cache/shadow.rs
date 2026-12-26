@@ -441,8 +441,10 @@ pub struct View {
     pub rows: Vec<CachedMessage>,
     /// The message's home scope, for a query of one message the cache holds.
     pub home: Option<Scope>,
-    /// Whether the file holds any thread of the channel: what a served newest page answers for
-    /// `has_threads`. `#384 cache-serve`.
+    /// Whether the file holds any thread of the channel outside the excluded set the read
+    /// was given: what a served newest page answers for `has_threads` (`#3470`). The rows
+    /// beside it stay raw, so a page of nothing but a hidden thread says the channel has
+    /// no threads the reader may see. `#384 cache-serve`.
     pub has_threads: bool,
     /// The latest local time an offer for the channel was dropped, as the file records it.
     pub dropped_ms: Option<i64>,

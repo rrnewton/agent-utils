@@ -1157,7 +1157,7 @@ async fn a_store_that_cannot_be_read_never_gives_a_thread_a_second_name() {
     let deps = ThreadDeps::from_state(&h.state);
     let (request, mut page) = thread_page(&h.threads).await;
     h.names
-        .annotate(&deps, &channel(), &request, &mut page, true)
+        .annotate(&deps, &channel(), &request, &mut page, true, None)
         .await;
     let names_before = page_names(&page);
 
@@ -1166,7 +1166,7 @@ async fn a_store_that_cannot_be_read_never_gives_a_thread_a_second_name() {
     h.store.fail_next("the disk is busy");
     let (request, mut page) = thread_page(&h.threads).await;
     names
-        .annotate(&deps, &channel(), &request, &mut page, true)
+        .annotate(&deps, &channel(), &request, &mut page, true, None)
         .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
@@ -1188,7 +1188,7 @@ async fn a_store_that_cannot_be_read_never_gives_a_thread_a_second_name() {
     // Once the store answers, the name it held is the name shown.
     let (request, mut page) = thread_page(&h.threads).await;
     names
-        .annotate(&deps, &channel(), &request, &mut page, true)
+        .annotate(&deps, &channel(), &request, &mut page, true, None)
         .await;
     assert_eq!(page_names(&page), names_before);
 }
@@ -1203,7 +1203,7 @@ async fn a_naming_queued_on_stale_knowledge_keeps_the_name_already_filed() {
     let stale = Arc::new(unpaced());
     let (request, mut page) = thread_page(&h.threads).await;
     stale
-        .annotate(&deps, &channel(), &request, &mut page, false)
+        .annotate(&deps, &channel(), &request, &mut page, false, None)
         .await;
     assert!(page_names(&page).iter().all(|(_, name)| name.is_none()));
 
@@ -1211,18 +1211,18 @@ async fn a_naming_queued_on_stale_knowledge_keeps_the_name_already_filed() {
     until_named(&h.names, 2).await;
     let (request, mut page) = thread_page(&h.threads).await;
     h.names
-        .annotate(&deps, &channel(), &request, &mut page, false)
+        .annotate(&deps, &channel(), &request, &mut page, false, None)
         .await;
     let filed = page_names(&page);
 
     let (request, mut page) = thread_page(&h.threads).await;
     stale
-        .annotate(&deps, &channel(), &request, &mut page, true)
+        .annotate(&deps, &channel(), &request, &mut page, true, None)
         .await;
     until_named(&stale, 2).await;
     let (request, mut page) = thread_page(&h.threads).await;
     stale
-        .annotate(&deps, &channel(), &request, &mut page, false)
+        .annotate(&deps, &channel(), &request, &mut page, false, None)
         .await;
     assert_eq!(page_names(&page), filed, "a filed name was replaced");
 }
@@ -1269,7 +1269,7 @@ async fn an_active_thread_keeps_its_name_row_fresh_without_asking_the_model() {
     }
     let (request, mut page) = thread_page(&h.threads).await;
     h.names
-        .annotate(&deps, &channel(), &request, &mut page, true)
+        .annotate(&deps, &channel(), &request, &mut page, true, None)
         .await;
     let touched = || async {
         let text = h
@@ -1361,7 +1361,7 @@ async fn an_active_thread_keeps_its_sentence_row_alive_with_its_name() {
 
     let (request, mut page) = thread_page(&h.threads).await;
     h.names
-        .annotate(&deps, &channel(), &request, &mut page, true)
+        .annotate(&deps, &channel(), &request, &mut page, true, None)
         .await;
     for _ in 0..100 {
         if sentence_made().await > old * 1_000 {

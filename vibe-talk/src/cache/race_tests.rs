@@ -614,7 +614,7 @@ fn the_age_pass_never_leaves_a_claim_over_rows_it_has_deleted_between_its_steps(
         let query = shadow::query(&ask, observe::Shape::DiscordNative, false).expect("a query");
         let view = fx
             .cache
-            .shadow_view(&fx.chan, &query)
+            .shadow_view(&fx.chan, &query, &Excluded::default())
             .served()
             .expect("served");
         (shadow::decide(&ask, &view, &facts), view.rows.len())

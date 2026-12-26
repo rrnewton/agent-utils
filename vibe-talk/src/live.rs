@@ -457,6 +457,12 @@ pub struct LiveHub {
     /// before a restart is told apart from one of this process's and answered with a reset.
     epoch: String,
     self_posted: Mutex<SelfPosted>,
+    /// System threads a landed owner or voice post surfaced in this
+    /// process, by channel (`#3470`). With a store the row carries it;
+    /// without one nothing else can, since the post went out as the bot
+    /// and the strict inbound test rightly rejects its copy. A restart
+    /// loses it for the same reason. Bounded, oldest out first.
+    surfaced: Mutex<VecDeque<(ChannelId, String, i64)>>,
     hinted: Mutex<BTreeMap<Option<String>, BTreeSet<ChannelId>>>,
     hint_generation: watch::Sender<u64>,
     /// The newest created message per channel the owner set to clear unread at its provider.
@@ -590,6 +596,7 @@ impl LiveHub {
             }),
             epoch: epoch.iter().map(|byte| format!("{byte:02x}")).collect(),
             self_posted: Mutex::new((VecDeque::new(), BTreeMap::new())),
+            surfaced: Mutex::new(VecDeque::new()),
             hinted: Mutex::new(BTreeMap::new()),
             hint_generation,
             upstream_clear: std::sync::Arc::new(crate::upstream_clear::Candidates::new()),
@@ -852,6 +859,29 @@ impl LiveHub {
         lock(&self.self_posted).1.contains_key(id)
     }
 
+    /// Remember that a landed post surfaced `thread` in `channel` (`#3470`).
+    pub fn note_surfaced(&self, channel: &ChannelId, thread: &str, at_ms: i64) {
+        let mut held = lock(&self.surfaced);
+        if held.iter().any(|(c, t, _)| c == channel && t == thread) {
+            return;
+        }
+        held.push_back((channel.clone(), thread.to_owned(), at_ms));
+        while held.len() > 1_024 {
+            held.pop_front();
+        }
+    }
+
+    /// The threads a landed post surfaced in `channel` this process, with
+    /// when (`#3470`).
+    #[must_use]
+    pub fn surfaced_in_process(&self, channel: &ChannelId) -> Vec<(String, i64)> {
+        lock(&self.surfaced)
+            .iter()
+            .filter(|(c, _, _)| c == channel)
+            .map(|(_, t, at)| (t.clone(), *at))
+            .collect()
+    }
+
     /// Whether `id` is one this server posted, and the key of the request it was posted for.
     fn self_posted_of(&self, id: &MessageId) -> (bool, Option<String>) {
         match lock(&self.self_posted).1.get(id) {
@@ -1050,7 +1080,7 @@ impl LiveHub {
     ///
     /// A message a provider's event stream already pushed is not published again (`#452
     /// slack-live-ingest`): this copy goes out as an update only when it says more.
-    fn publish_read(
+    pub(crate) fn publish_read(
         &self,
         channel: &ChannelId,
         message: Message,
@@ -1084,7 +1114,7 @@ impl LiveHub {
     /// [`LiveHub::publish_reply`] a reply a read found, the read having begun at `read`, as
     /// [`LiveHub::publish_read`] publishes a message of the channel's own: the cache is offered it
     /// as of then. `#208 persistent-cache`.
-    fn publish_reply_read(
+    pub(crate) fn publish_reply_read(
         &self,
         channel: &ChannelId,
         message: Message,
@@ -1818,8 +1848,20 @@ impl LiveHub {
         // a fresh daily root still reached Main on a reload. A deletion is
         // still published, so a copy a page saved before this rule is
         // taken out. The class is the one the timeline reads use: the
-        // thread record's, or the fixed root title's.
-        if live.kind != LiveKind::Delete && transcript_class(&live.message).is_some() {
+        // thread record's, or the fixed root title's. A copy this server
+        // stamped as system stands, whatever trace class or title it also
+        // carries (`#3453`): the system row vetoes the transcript class,
+        // the cache has to hold the exchange for the week someone unhides
+        // it, and egress still decides who sees it. Only this server stamps
+        // system, since ingest scrubs a carried stamp before it classes.
+        if live.kind != LiveKind::Delete
+            && live
+                .message
+                .thread
+                .as_ref()
+                .is_none_or(|thread| thread.system.is_none())
+            && transcript_class(&live.message).is_some()
+        {
             return Published::Known;
         }
         // This copy's version on this server's clock: when the read that found it began, or now
@@ -2138,11 +2180,17 @@ const LABELS_CAPACITY: usize = 256;
 /// it is served, and the tail can be minutes old — a rule added or a message rescued since then
 /// has to be reflected in what a page attaching now is told. `app` and `channel` are what that
 /// needs; the replay burst shares one reading of the rules, and each live event takes a fresh one.
+///
+/// `show_system` is this subscription's own (`#3453 vibe-talk-system-messages`). The hub keeps
+/// system traffic whole — cache, recent windows and replay tails included, because an answer
+/// nobody looks at for a week still has to be there when someone unhides it — and [`stream_egress`]
+/// decides per subscriber on the way out, which is also why toggling it means reconnecting.
 pub fn events(
     subscription: Subscription,
     app: AppState,
     channel: ChannelInfo,
     caller: crate::auth::Scope,
+    show_system: bool,
 ) -> impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>
 {
     struct State {
@@ -2169,6 +2217,9 @@ pub fn events(
         /// does. Polled and ingested arrivals are coloured before they are published, so this
         /// is the backstop, not the usual path.
         caller: crate::auth::Scope,
+        /// Whether this subscriber asked to see system messages (`#3453`), captured at attach:
+        /// the flag belongs to the connection, and the page reconnects when it toggles.
+        show_system: bool,
         /// The burst's colours, decided once for the whole tail, as `replay_noise` is.
         replay_hues: Option<std::collections::BTreeMap<String, u16>>,
         /// Synced-settings changes to carry between messages (`#457
@@ -2206,6 +2257,7 @@ pub fn events(
         profiles,
         replay_noise: None,
         caller,
+        show_system,
         replay_hues: None,
         settings_receiver,
         older_receiver,
@@ -2226,12 +2278,26 @@ pub fn events(
             return Some((Ok(summaries_health_event(&event)), state));
         }
         while let Some(mut held) = state.replay.pop_front() {
-            // `#1886` part A: a transcript message in the tail is not
-            // replayed to a page either (the hub never publishes one now;
-            // this covers a tail held from before, and a thread known only
-            // by its stored class).
-            if stream_transcript(&state.app, &state.channel.clone(), &held).await {
-                continue;
+            // `#1886` part A and `#3453`: a transcript in the tail isn't
+            // replayed to a page, and neither is system traffic this
+            // subscriber didn't ask for. Skipping one here sends no id, so
+            // a reconnect re-skips it — or delivers it, if the thread has
+            // since surfaced.
+            match stream_egress(
+                &state.app,
+                &state.channel.clone(),
+                &mut held,
+                state.show_system,
+                state.caller != crate::auth::Scope::TestRead,
+            )
+            .await
+            {
+                Egress::Emit => {}
+                Egress::Suppress => continue,
+                Egress::Reset => {
+                    state.done = true;
+                    return Some((Ok(reset_event(0)), state));
+                }
             }
             if state.replay_noise.is_none() {
                 state.replay_noise =
@@ -2270,8 +2336,9 @@ pub fn events(
         // Messages and settings changes, whichever comes first. A settings receiver
         // that fell behind loses only settings frames — the page re-reads the whole
         // document when it reconnects or refocuses — so lag there is skipped, never
-        // the reset a lagged message receiver earns. A transcript message
-        // (`#1886` part A) is skipped the same way: wait for the next event.
+        // the reset a lagged message receiver earns. A suppressed message
+        // (`#1886` part A, `#3453`) is skipped the same way: wait for the
+        // next event, and send no id for the one that went by.
         let live = loop {
             let next = loop {
                 tokio::select! {
@@ -2312,6 +2379,12 @@ pub fn events(
                     threads = state.threads_receiver.recv() => {
                         match threads {
                             Ok(event) if event.channel_id == state.channel => {
+                                // `#3453`: the broadcast is shared, so this
+                                // subscriber's flag is applied here, the only
+                                // place this receiver exists. The event has no
+                                // id, so dropping summaries can't disturb a
+                                // cursor, and its way back stays the raw one.
+                                let event = threads_for_subscriber(event, state.show_system);
                                 return Some((Ok(threads_event(&event)), state));
                             }
                             Ok(_) => {}
@@ -2324,7 +2397,14 @@ pub fn events(
                     labels = state.labels_receiver.recv() => {
                         match labels {
                             Ok(event) if event.channel_id == state.channel => {
-                                return Some((Ok(labels_event(&event)), state));
+                                match labels_egress(&state.app, &event, state.show_system).await {
+                                    Egress::Emit => return Some((Ok(labels_event(&event)), state)),
+                                    Egress::Suppress => {}
+                                    Egress::Reset => {
+                                        state.done = true;
+                                        return Some((Ok(reset_event(0)), state));
+                                    }
+                                }
                             }
                             Ok(_) => {}
                             Err(broadcast::error::RecvError::Lagged(_))
@@ -2348,8 +2428,23 @@ pub fn events(
                 }
             };
             match next {
-                Ok(held) if stream_transcript(&state.app, &state.channel.clone(), &held).await => {
-                    continue;
+                Ok(mut held) => {
+                    match stream_egress(
+                        &state.app,
+                        &state.channel.clone(),
+                        &mut held,
+                        state.show_system,
+                        state.caller != crate::auth::Scope::TestRead,
+                    )
+                    .await
+                    {
+                        Egress::Emit => break Ok(held),
+                        Egress::Suppress => continue,
+                        Egress::Reset => {
+                            state.done = true;
+                            return Some((Ok(reset_event(0)), state));
+                        }
+                    }
                 }
                 other => break other,
             }
@@ -2407,6 +2502,7 @@ pub fn all_events(
     subscription: AllSubscription,
     app: AppState,
     caller: crate::auth::Scope,
+    show_system: bool,
 ) -> impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>
 {
     struct State {
@@ -2417,6 +2513,8 @@ pub fn all_events(
         done: bool,
         app: AppState,
         caller: crate::auth::Scope,
+        /// Whether this subscriber asked to see system messages (`#3453`), as in [`events`].
+        show_system: bool,
         settings_receiver: broadcast::Receiver<Vec<crate::client_settings::SyncedSetting>>,
         /// Ends of older-history walks, for listed channels (`#2264`).
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
@@ -2439,6 +2537,7 @@ pub fn all_events(
         done: false,
         app,
         caller,
+        show_system,
         settings_receiver,
         older_receiver,
         documents_receiver,
@@ -2459,7 +2558,7 @@ pub fn all_events(
         if let Some(event) = state.summaries_initial.take() {
             return Some((Ok(summaries_health_event(&event)), state));
         }
-        let (arrival, from_tail) = if let Some(held) = state.replay.pop_front() {
+        let (mut arrival, from_tail) = if let Some(held) = state.replay.pop_front() {
             (held, true)
         } else if state.done {
             return None;
@@ -2506,7 +2605,14 @@ pub fn all_events(
                     labels = state.labels_receiver.recv() => {
                         match labels {
                             Ok(event) if state.app.channel(event.channel_id.as_str()).is_some() => {
-                                return Some((Ok(labels_event(&event)), state));
+                                match labels_egress(&state.app, &event, state.show_system).await {
+                                    Egress::Emit => return Some((Ok(labels_event(&event)), state)),
+                                    Egress::Suppress => {}
+                                    Egress::Reset => {
+                                        state.done = true;
+                                        return Some((Ok(reset_event(0)), state));
+                                    }
+                                }
                             }
                             Ok(_) => {}
                             Err(broadcast::error::RecvError::Lagged(_))
@@ -2542,11 +2648,28 @@ pub fn all_events(
         let Some(channel) = state.app.channel(arrival.channel.as_str()) else {
             return Some((Ok(axum::response::sse::Event::default().id(cursor)), state));
         };
-        // `#1886` part A: a transcript message goes out as a bare cursor,
-        // as a message for a channel off the list does — it is never
-        // relayed to a call or a page.
-        if stream_transcript(&state.app, &channel.id.clone(), &arrival.live).await {
-            return Some((Ok(axum::response::sse::Event::default().id(cursor)), state));
+        // `#1886` part A and `#3453`: a suppressed message goes out as a
+        // bare cursor, as a message for a channel off the list does. That
+        // cursor is why the gate surfaces the owner's reply inline rather
+        // than leaving it to a background task — it advances the resume
+        // point past whatever it covers, for good.
+        match stream_egress(
+            &state.app,
+            &channel.id.clone(),
+            &mut arrival.live,
+            state.show_system,
+            state.caller != crate::auth::Scope::TestRead,
+        )
+        .await
+        {
+            Egress::Emit => {}
+            Egress::Suppress => {
+                return Some((Ok(axum::response::sse::Event::default().id(cursor)), state));
+            }
+            Egress::Reset => {
+                state.done = true;
+                return Some((Ok(reset_event(0)), state));
+            }
         }
         let mut live = arrival.live;
         if live.kind != LiveKind::Delete {
@@ -2639,33 +2762,138 @@ fn transcript_class(message: &Message) -> Option<crate::transcripts::ThreadClass
     None
 }
 
-/// Whether `live` is a transcript message a stream must not emit
-/// (`#1886 vibe-talk-transcripts-view` part A): classed on its own record
-/// or by its root title ([`transcript_class`]), or in a thread the store
-/// has already classed — an entry a producer brought without a class of
-/// its own. A class learned here is recorded, so the Transcripts index
-/// and later reads know the thread even if no timeline read has carried
-/// it yet. Deletions are never skipped: a page saved before this rule
-/// must still hear that its copy is gone.
-async fn stream_transcript(app: &AppState, channel: &ChannelId, live: &LiveMessage) -> bool {
+/// What one stream does with one message on its way out (`#3453`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Egress {
+    /// Send it, stamped.
+    Emit,
+    /// A transcript, or system traffic this subscriber didn't ask for.
+    Suppress,
+    /// The store couldn't say. The stream ends with a reset rather than
+    /// guessing in either direction.
+    Reset,
+}
+
+/// Decide whether `live` goes out to a subscriber who asked for system
+/// messages or didn't, stamping the copy it sends (`#1886
+/// vibe-talk-transcripts-view` part A, `#3453
+/// vibe-talk-system-messages`).
+///
+/// The hub still knows nothing about system threads, on purpose. Its funnel still drops a
+/// message carrying a transcript class or a transcript title before the
+/// cache and the tails, exactly as it did, and it keeps system traffic
+/// whole, because a definition answer nobody looks at for a week still
+/// has to be in the cache when someone unhides it. It's synchronous
+/// besides, so it couldn't consult the store even if we wanted it to. The
+/// decision therefore lives here, per subscription, by point lookup: a
+/// snapshot taken at attach would go stale the moment this server creates
+/// a weekly thread or an owner reply surfaces one mid-connection.
+///
+/// The order inside matters as much as the answer. A delete goes out at
+/// once, since its frame carries only ids and a page that saved a copy
+/// still has to hear it's gone. Everything else is classed from the store
+/// and from what the message proves itself — a carried transcript class, a
+/// root title of either kind, a system root known by its own id — and a
+/// class learned here is recorded, so later reads know the thread even if
+/// no timeline read has carried it yet. A strict-owner reply then surfaces
+/// its thread before anything is suppressed, because the all-channels
+/// stream answers a suppressed message with a bare cursor and a race with
+/// the own-read task would lose the owner's own reply from a call for
+/// good. Stamping before [`judge`] is what lets the noise judge see the
+/// system stamp. Only then do transcripts go always, and system only
+/// while it's hidden.
+///
+/// A store that can't answer ends the stream. Emitting would show
+/// infrastructure exactly when something's already wrong, and suppressing
+/// would move a cursor past ordinary messages we merely couldn't class;
+/// a reset tells the page to re-read, which is the honest answer the
+/// routes give as a 500.
+async fn stream_egress(
+    app: &AppState,
+    channel: &ChannelId,
+    live: &mut LiveMessage,
+    show_system: bool,
+    record: bool,
+) -> Egress {
     if live.kind == LiveKind::Delete {
-        return false;
+        return Egress::Emit;
     }
-    if let Some(class) = transcript_class(&live.message) {
-        if let Some(thread) = &live.message.thread {
-            let _ = app
-                .store
-                .set_thread_class(channel, &thread.id, &class)
-                .await;
+    let classification = match crate::ops::classification_for_message(
+        app,
+        channel,
+        &live.message,
+        record,
+        !live.self_posted,
+    )
+    .await
+    {
+        Ok(classification) => classification,
+        Err(error) => {
+            tracing::warn!(%error, channel = %channel, "a live message could not be classed; ending the stream with a reset");
+            return Egress::Reset;
         }
-        return true;
+    };
+    classification.stamp_message(&mut live.message);
+    if classification.is_transcript_message(&live.message)
+        || (!show_system && classification.is_system_message(&live.message))
+    {
+        Egress::Suppress
+    } else {
+        Egress::Emit
     }
-    if let Some(thread) = &live.message.thread {
-        if let Ok(Some(_)) = app.store.thread_class(channel, &thread.id).await {
-            return true;
+}
+
+/// Whether a labels event goes out to this subscriber (`#3470`). The event
+/// carries no class on purpose, so egress looks its message id up in the
+/// channel's resolved classification itself, as the message-labels list
+/// does. A store that can't answer resets the stream, for
+/// [`stream_egress`]'s reason.
+async fn labels_egress(
+    app: &AppState,
+    event: &crate::contract::LiveLabelsEvent,
+    show_system: bool,
+) -> Egress {
+    let classification = match crate::ops::resolved_classification(app, &event.channel_id, false)
+        .await
+    {
+        Ok(classification) => classification,
+        Err(error) => {
+            tracing::warn!(%error, channel = %event.channel_id, "a labels event could not be classed; ending the stream with a reset");
+            return Egress::Reset;
         }
+    };
+    if crate::ops::id_excluded(
+        app,
+        &event.channel_id,
+        &classification,
+        &event.message_id,
+        show_system,
+    )
+    .await
+    {
+        Egress::Suppress
+    } else {
+        Egress::Emit
     }
-    false
+}
+
+/// One landed thread list as this subscriber may see it (`#3453`).
+///
+/// `publish_behind_page` classed and stamped the page before it attached
+/// thread facts, so the summaries here already carry their classes, and a
+/// page it couldn't class isn't broadcast at all. Transcripts drop out
+/// beside hidden system threads: nothing filtered this event before, and
+/// the page defended itself. The way back and `has_more` stay raw, as a
+/// timeline's cursors do, so an event whose summaries all dropped still
+/// carries where the list continues.
+fn threads_for_subscriber(
+    mut event: crate::contract::LiveThreadsEvent,
+    show_system: bool,
+) -> crate::contract::LiveThreadsEvent {
+    event
+        .threads
+        .retain(|summary| summary.class.is_none() && (show_system || summary.system.is_none()));
+    event
 }
 
 fn message_event(live: &LiveMessage, from_tail: bool) -> axum::response::sse::Event {
@@ -4134,6 +4362,253 @@ mod tests {
         let published =
             hub.publish_ingested("gone-1".to_owned(), LiveKind::Delete, false, &channel, gone);
         assert!(published, "a transcript deletion was not published");
+    }
+
+    /// One message in `thread`, as a producer hands it to the hub.
+    fn in_thread(id: &str, author_id: &str, content: &str, thread: &str, is_root: bool) -> Message {
+        let mut message = crate::cache::fixtures::message(id, "someone", content, 1_000);
+        message.author_id = crate::model::UserId(author_id.to_owned());
+        message.thread = Some(crate::threads::MessageThread {
+            class: None,
+            system: None,
+            hue: None,
+            display_name: None,
+            summary: None,
+            id: thread.to_owned(),
+            root_message_id: Some(crate::model::MessageId("100".to_owned())),
+            is_root,
+            broadcast: false,
+            reply_count: Some(2),
+            reply_count_exact: true,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        });
+        message
+    }
+
+    fn live_of(message: Message) -> LiveMessage {
+        LiveMessage {
+            event_id: message.id.0.clone(),
+            kind: LiveKind::Create,
+            historical: false,
+            message,
+            self_posted: false,
+            client_key: None,
+        }
+    }
+
+    #[test]
+    fn a_system_reply_does_reach_the_replay_tail() {
+        // `#3453`, and the inverse of the transcript funnel test above. A
+        // reader who copies that shape for system would lose a definition
+        // answer nobody looks at for a week, so the hub knowing nothing
+        // about system threads is worth asserting outright: root, request
+        // and answer all stand in the tail, and egress decides who sees
+        // them.
+        let hub = LiveHub::new();
+        let channel = ChannelId("1111".to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        hub.publish(&channel, in_thread("100", "bot", &title, "weekly", true));
+        hub.publish_reply(
+            &channel,
+            in_thread("101", "bot", "definition request", "weekly", false),
+        );
+        hub.publish_reply(
+            &channel,
+            in_thread("102", "agent", "definition answer", "weekly", false),
+        );
+        let contents: Vec<String> = hub
+            .subscribe(&channel, None)
+            .replay
+            .iter()
+            .map(|live| live.message.content.clone())
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                title,
+                "definition request".to_owned(),
+                "definition answer".to_owned()
+            ],
+            "the hub funnel learned about system threads"
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_hides_system_shows_it_marked_and_surfaces_the_owners_reply_inline() {
+        use crate::store::StateStore as _;
+
+        let text = crate::testing::config_toml() + "\n[owner]\nuser_ids = [\"U0OWNER\"]\n";
+        let (state, _fake, store) = crate::testing::state_with_store_from_toml(&text);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+
+        // The root derives and records its own class here, so a reply that
+        // follows is known by its thread alone.
+        let mut root = live_of(in_thread("100", "bot", &title, "weekly", true));
+        assert_eq!(
+            stream_egress(&state, &channel, &mut root, false, true).await,
+            Egress::Suppress
+        );
+        assert!(
+            store
+                .system_thread(&channel, "weekly")
+                .await
+                .expect("reads")
+                .is_some(),
+            "a title learned at egress wasn't recorded"
+        );
+        let mut answer = live_of(in_thread("102", "agent", "Working…", "weekly", false));
+        answer.message.noise = true;
+        assert_eq!(
+            stream_egress(&state, &channel, &mut answer, false, true).await,
+            Egress::Suppress
+        );
+        assert_eq!(
+            stream_egress(&state, &channel, &mut answer, true, true).await,
+            Egress::Emit,
+            "a subscriber who asked for system didn't get it"
+        );
+        assert!(
+            answer
+                .message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_some()),
+            "a shown envelope went out unmarked"
+        );
+        assert!(!answer.message.noise, "system traffic carried a noise mark");
+
+        // A delete always goes out, hidden or not.
+        let mut gone = live_of(in_thread("102", "agent", "", "weekly", false));
+        gone.kind = LiveKind::Delete;
+        assert_eq!(
+            stream_egress(&state, &channel, &mut gone, false, true).await,
+            Egress::Emit
+        );
+
+        // This server's own echo surfaces nothing, and the owner's reply
+        // surfaces before suppression. The all-channels stream would answer
+        // a suppressed reply with a bare cursor, so this ordering is the
+        // whole reason the gate doesn't leave it to a background task.
+        let mut echo = live_of(in_thread("103", "U0OWNER", "typed here", "weekly", false));
+        echo.self_posted = true;
+        assert_eq!(
+            stream_egress(&state, &channel, &mut echo, false, true).await,
+            Egress::Suppress,
+            "an echo of this server's own post read the owner into the bot account"
+        );
+        let mut joined = live_of(in_thread("104", "U0OWNER", "thanks", "weekly", false));
+        assert_eq!(
+            stream_egress(&state, &channel, &mut joined, false, true).await,
+            Egress::Emit,
+            "the owner's own reply was suppressed"
+        );
+        assert!(
+            joined
+                .message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_none()),
+            "a surfaced thread is ordinary, stamp included"
+        );
+        assert!(
+            store
+                .system_thread(&channel, "weekly")
+                .await
+                .expect("reads")
+                .is_some_and(|row| row.surfaced_ms.is_some()),
+            "the surfacing didn't reach the store"
+        );
+        // And the answer behind it is ordinary now, flag off.
+        assert_eq!(
+            stream_egress(&state, &channel, &mut answer, false, true).await,
+            Egress::Emit
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_ends_the_stream_rather_than_guessing_when_the_store_cant_say() {
+        let (state, _fake, store) = crate::testing::state_with_store();
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        store.fail_next("the store is gone");
+        let mut ordinary = live_of(in_thread("100", "ada", "hello", "t1", true));
+        assert_eq!(
+            stream_egress(&state, &channel, &mut ordinary, false, true).await,
+            Egress::Reset,
+            "an unclassable message was emitted or suppressed on a guess"
+        );
+    }
+
+    #[test]
+    fn a_landed_thread_list_drops_transcripts_and_hidden_system_but_keeps_its_way_back() {
+        let summary = |id: &str| crate::threads::ThreadSummary {
+            class: None,
+            system: None,
+            id: id.to_owned(),
+            root: None,
+            title: id.to_owned(),
+            reply_count: Some(1),
+            reply_count_exact: true,
+            updated_at: "2026-12-21T12:00:00Z".to_owned(),
+            display_name: None,
+            summary: None,
+            hue: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        };
+        let mut weekly = summary("weekly");
+        weekly.system = Some(crate::system_threads::SystemThread {
+            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+        });
+        let mut traced = summary("trace");
+        traced.class = Some(crate::transcripts::ThreadClass {
+            agent: "liaison".to_owned(),
+            team: None,
+            day: "2026-12-21".to_owned(),
+            source: crate::transcripts::ClassSource::Metadata,
+        });
+        let event = crate::contract::LiveThreadsEvent {
+            channel_id: ChannelId("1111".to_owned()),
+            threads: vec![summary("ordinary"), weekly, traced],
+            next_before: Some("cursor".to_owned()),
+            has_more: true,
+            observed_ms: 7,
+        };
+        let ids = |event: &crate::contract::LiveThreadsEvent| -> Vec<String> {
+            event.threads.iter().map(|t| t.id.clone()).collect()
+        };
+        let hidden = threads_for_subscriber(event.clone(), false);
+        assert_eq!(ids(&hidden), ["ordinary"]);
+        assert_eq!(hidden.next_before.as_deref(), Some("cursor"));
+        assert!(hidden.has_more);
+        let shown = threads_for_subscriber(event, true);
+        assert_eq!(
+            ids(&shown),
+            ["ordinary", "weekly"],
+            "a transcript rode along with shown system traffic"
+        );
     }
 
     fn fake_with(channel: &ChannelId) -> Arc<FakeDiscord> {

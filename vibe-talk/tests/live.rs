@@ -1390,3 +1390,307 @@ async fn a_fresh_stream_carries_the_ok_standing_first() {
     );
     assert!(frames.contains("\"overall\":\"ok\""), "{frames:?}");
 }
+
+// --- system messages on the streams: `#3453 vibe-talk-system-messages` -----------------------------
+
+/// `message` as a reply in the weekly system thread.
+fn weekly_reply(mut message: vibe_talk::model::Message) -> vibe_talk::model::Message {
+    message.thread = Some(vibe_talk::threads::MessageThread {
+        class: None,
+        system: None,
+        hue: None,
+        display_name: None,
+        summary: None,
+        id: "weekly".to_owned(),
+        root_message_id: None,
+        is_root: false,
+        broadcast: false,
+        reply_count: Some(1),
+        reply_count_exact: true,
+        unread_count: None,
+        unread_exact: false,
+        last_reply_at: None,
+        last_reply_author: None,
+        last_reply_author_id: None,
+        last_reply_excerpt: None,
+        participants: Vec::new(),
+        participants_more: 0,
+        pinned: None,
+        root_done: None,
+        replies_done: None,
+        binding: None,
+    });
+    message
+}
+
+async fn record_weekly(harness: &Harness, channel: &ChannelId) {
+    harness
+        .state
+        .store
+        .record_system_thread(
+            channel,
+            &vibe_talk::store::SystemThreadRecord {
+                thread_id: "weekly".to_owned(),
+                system: vibe_talk::system_threads::SystemThread {
+                    kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                    source: vibe_talk::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                },
+                week: Some("2026-12-21".to_owned()),
+                root_message_id: None,
+            },
+        )
+        .await
+        .expect("the store records the weekly thread");
+}
+
+#[tokio::test]
+async fn a_stream_hides_system_traffic_until_the_subscriber_asks_for_it() {
+    let harness = harness();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    record_weekly(&harness, &channel).await;
+    let answer = harness.discord.seed(&channel, "agent", "a definition");
+    let ordinary = harness.discord.seed(&channel, "ada", "ordinary work");
+
+    // The channel stream first, live: the answer is skipped with no id of
+    // its own, so the first event is the ordinary message behind it.
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    harness.live.publish_reply(
+        &channel,
+        weekly_reply(harness.discord.message(&answer).expect("held")),
+    );
+    harness
+        .live
+        .publish(&channel, harness.discord.message(&ordinary).expect("held"));
+    let text = read_events(&mut body, 1).await;
+    assert!(text.contains("ordinary work"), "{text:?}");
+    assert!(
+        !text.contains("a definition"),
+        "system traffic leaked: {text:?}"
+    );
+    drop(body);
+
+    // Reconnecting with the flag replays the tail whole, marked. Toggling
+    // means reconnecting, and this is the reconnect: the hub kept the
+    // answer precisely so there would be something to show.
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream?include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    let text = read_events(&mut body, 2).await;
+    let shown = payloads(&text);
+    assert_eq!(shown[0]["message"]["content"], "a definition", "{text:?}");
+    assert!(
+        shown[0]["message"]["thread"]["system"].is_object(),
+        "a shown envelope arrived unmarked: {text:?}"
+    );
+    assert_eq!(shown[1]["message"]["content"], "ordinary work", "{text:?}");
+    drop(body);
+
+    // `false` hides it, as an absent flag does.
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream?include_system=false"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut body = response.into_body();
+    let text = read_events(&mut body, 1).await;
+    assert!(!text.contains("a definition"), "{text:?}");
+}
+
+#[tokio::test]
+async fn the_stream_of_every_channel_answers_a_suppressed_envelope_with_a_bare_cursor() {
+    let harness = harness();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    record_weekly(&harness, &channel).await;
+    let response = open(&harness, "/api/v1/live/stream", Some(READ_TOKEN), None).await;
+    let mut body = response.into_body();
+    let _start = read_events(&mut body, 1).await;
+
+    let answer = harness.discord.seed(&channel, "agent", "a definition");
+    harness.live.publish_reply(
+        &channel,
+        weekly_reply(harness.discord.message(&answer).expect("held")),
+    );
+    let ordinary = harness.discord.seed(&channel, "ada", "ordinary work");
+    harness
+        .live
+        .publish(&channel, harness.discord.message(&ordinary).expect("held"));
+    // Two events: the cursor that covers the envelope, and the message.
+    let text = read_events(&mut body, 2).await;
+    assert_eq!(event_ids(&text).len(), 2, "{text:?}");
+    assert_eq!(payloads(&text).len(), 1, "{text:?}");
+    assert!(
+        text.contains("ordinary work") && !text.contains("a definition"),
+        "{text:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_threads_event_reaches_a_subscriber_with_its_own_flag_applied() {
+    let harness = harness();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let summary = |id: &str, system: bool| vibe_talk::threads::ThreadSummary {
+        class: None,
+        system: system.then(|| vibe_talk::system_threads::SystemThread {
+            kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: vibe_talk::system_threads::SOURCE_OWN_RECORD.to_owned(),
+        }),
+        id: id.to_owned(),
+        root: None,
+        title: id.to_owned(),
+        reply_count: Some(1),
+        reply_count_exact: true,
+        updated_at: "2026-12-21T12:00:00Z".to_owned(),
+        display_name: None,
+        summary: None,
+        hue: None,
+        unread_count: None,
+        unread_exact: false,
+        last_reply_at: None,
+        last_reply_author: None,
+        last_reply_author_id: None,
+        last_reply_excerpt: None,
+        participants: Vec::new(),
+        participants_more: 0,
+        pinned: None,
+        root_done: None,
+        replies_done: None,
+        binding: None,
+    };
+    let event = vibe_talk::contract::LiveThreadsEvent {
+        channel_id: channel.clone(),
+        threads: vec![summary("ordinary", false), summary("weekly", true)],
+        next_before: Some("back".to_owned()),
+        has_more: true,
+        observed_ms: 7,
+    };
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut hidden = response.into_body();
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream?include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut shown = response.into_body();
+    harness.live.publish_threads(event);
+
+    let text = read_events(&mut hidden, 1).await;
+    assert!(
+        text.contains("ordinary") && !text.contains("weekly"),
+        "{text:?}"
+    );
+    assert!(
+        text.contains("back"),
+        "the way back went with the summary: {text:?}"
+    );
+    let text = read_events(&mut shown, 1).await;
+    assert!(text.contains("weekly"), "{text:?}");
+}
+
+#[tokio::test]
+async fn a_labels_event_for_a_hidden_system_reply_reaches_only_the_subscriber_who_asked() {
+    // `#3470`. The event carries no class on purpose, so egress has to
+    // look its bare id up itself — here through the hub's known copy,
+    // since the reply was published a moment ago and no cache holds it.
+    let harness = harness();
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    record_weekly(&harness, &channel).await;
+    let answer = harness
+        .discord
+        .seed(&channel, "agent", "a definition #glossary");
+    let ordinary = harness.discord.seed(&channel, "ada", "ordinary work #kvm");
+    harness.live.publish_reply(
+        &channel,
+        weekly_reply(harness.discord.message(&answer).expect("held")),
+    );
+    harness
+        .live
+        .publish(&channel, harness.discord.message(&ordinary).expect("held"));
+    let labels =
+        |id: vibe_talk::model::MessageId, name: &str| vibe_talk::contract::LiveLabelsEvent {
+            channel_id: channel.clone(),
+            message_id: id,
+            labels: vec![name.to_owned()],
+            plain_labels: Vec::new(),
+            manual_labels: vec![name.to_owned()],
+            derived: true,
+            revision: 1,
+        };
+
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut hidden = response.into_body();
+    let response = open(
+        &harness,
+        &format!("/api/v1/channels/{READ_CHANNEL}/stream?include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut shown = response.into_body();
+    let response = open(&harness, "/api/v1/live/stream", Some(READ_TOKEN), None).await;
+    let mut all_hidden = response.into_body();
+    let response = open(
+        &harness,
+        "/api/v1/live/stream?include_system=true",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    let mut all_shown = response.into_body();
+    // Drain the replays and the all-stream cursors, so what follows is
+    // labels alone.
+    let _ = read_events(&mut hidden, 1).await;
+    let _ = read_events(&mut shown, 2).await;
+    let _ = read_events(&mut all_hidden, 1).await;
+    let _ = read_events(&mut all_shown, 1).await;
+
+    harness
+        .live
+        .publish_labels(labels(answer.clone(), "glossary"));
+    harness.live.publish_labels(labels(ordinary, "kvm"));
+    // The ordinary sentinel behind it rules out lateness: a hidden
+    // stream's first labels frame is the ordinary one.
+    for body in [&mut hidden, &mut all_hidden] {
+        let text = read_events(body, 1).await;
+        assert!(text.contains("kvm"), "{text:?}");
+        assert!(
+            !text.contains("glossary"),
+            "a hidden subscriber got the envelope's labels: {text:?}"
+        );
+    }
+    for body in [&mut shown, &mut all_shown] {
+        let text = read_events(body, 2).await;
+        assert!(
+            text.contains("glossary") && text.contains("kvm"),
+            "{text:?}"
+        );
+    }
+}

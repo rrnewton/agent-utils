@@ -126,6 +126,15 @@ pub(crate) fn source_rank(source: &str) -> u8 {
 /// The fixed start of a weekly definition thread's title, before its date.
 const DEFINITION_TITLE_PREFIX: &str = "vibe-talk glossary definitions, week of ";
 
+/// What the message copy's trigram index is asked for when it chooses
+/// weekly-title candidates (`#3470`): the start of the fixed title, and
+/// nothing more. The index holds folded drawn text rather than a root's
+/// raw content, so the punctuation and the date stay out of the question
+/// and a candidate is only ever a candidate. The parser stays private
+/// beside it, because knowing this phrase doesn't tell a caller what may
+/// reach it.
+pub(crate) const DEFINITION_TITLE_SEARCH_PHRASE: &str = "vibe-talk glossary definitions";
+
 /// The root text of the definition thread for `week`, a `YYYY-MM-DD` date.
 ///
 /// The poster and the parser share this one spelling, so the thread the
@@ -229,6 +238,10 @@ mod tests {
         // 2026-12-25 is a Friday. The poster owns where its week starts.
         let title = glossary_definition_title("2026-12-25");
         assert_eq!(title, "vibe-talk glossary definitions, week of 2026-12-25");
+        assert!(
+            title.starts_with(DEFINITION_TITLE_SEARCH_PHRASE),
+            "the copy's index isn't asked for the title the poster writes"
+        );
         assert_eq!(
             definition_week_of_title(&title).as_deref(),
             Some("2026-12-25")

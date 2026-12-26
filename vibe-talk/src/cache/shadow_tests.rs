@@ -46,7 +46,10 @@ fn decide_on(
     facts: shadow::Facts,
 ) -> (shadow::Decision, shadow::View) {
     let query = shadow::query(ask, shape, via_flat).expect("a query");
-    let view = cache.shadow_view(chan, &query).served().expect("served");
+    let view = cache
+        .shadow_view(chan, &query, &Excluded::default())
+        .served()
+        .expect("served");
     (shadow::decide(ask, &view, &facts), view)
 }
 

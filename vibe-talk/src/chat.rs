@@ -2250,6 +2250,8 @@ pub fn newer_than_trimmed(
         held: page.held,
         // What that page left out is still owed its re-read (`#2278`).
         owed_threads: page.owed_threads,
+        // This delta deletes nothing, so no deleted id needs placing.
+        deleted_threads: Default::default(),
     }
 }
 

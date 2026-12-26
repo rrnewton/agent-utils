@@ -35,11 +35,12 @@ use rusqlite::{Connection, OptionalExtension as _};
 
 use super::{
     now_ms, Bookmark, BookmarkAnchor, BookmarkChange, BookmarkPlace, CachedSummary, ChannelAlias,
-    ConversationId, ConversationSummary, HistoryMode, HistoryModeSetting, Pin, PinChange,
-    PinSnapshot, Pins, ReadMark, RecordedTurn, Retention, Speaker, StateStore, StoreError,
-    SummaryKey, ThreadPinChange, ThreadPinRecord, ThreadPins, ToolJournalEntry, TranscriptCursor,
-    TranscriptPage, Turn, UpstreamClearAttempt, UpstreamClearMode, UpstreamClearResult,
-    UpstreamClearSetting, MAX_PINS_PER_CHANNEL, MAX_TRANSCRIPT_PAGE, MAX_TURN_CHARS,
+    ConversationId, ConversationSummary, Dismissal, HistoryMode, HistoryModeSetting, Pin,
+    PinChange, PinSnapshot, Pins, ReadMark, RecordedTurn, Retention, Speaker, StateStore,
+    StoreError, SummaryKey, ThreadPinChange, ThreadPinRecord, ThreadPins, ToolJournalEntry,
+    TranscriptCursor, TranscriptPage, Turn, UpstreamClearAttempt, UpstreamClearMode,
+    UpstreamClearResult, UpstreamClearSetting, MAX_PINS_PER_CHANNEL, MAX_TRANSCRIPT_PAGE,
+    MAX_TURN_CHARS,
 };
 use crate::model::{ChannelId, MessageId, UserId};
 use crate::voice_agent::{EditedPrompt, OwnerPrompt};
@@ -2601,21 +2602,27 @@ impl StateStore for SqliteStore {
         .await
     }
 
-    async fn dismissals(&self, channel: &ChannelId) -> Result<Vec<MessageId>, StoreError> {
+    async fn dismissal_marks(&self, channel: &ChannelId) -> Result<Vec<Dismissal>, StoreError> {
         let channel = channel.clone();
         self.with_connection(move |connection| {
             let mut statement = connection
                 .prepare(
-                    "SELECT message_id FROM dismissals WHERE channel_id = ?1
+                    "SELECT message_id, at_ms FROM dismissals WHERE channel_id = ?1
                      ORDER BY numeric DESC",
                 )
                 .map_err(backend)?;
             let rows = statement
-                .query_map([channel.as_str()], |row| row.get::<_, String>(0))
+                .query_map([channel.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
                 .map_err(backend)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(MessageId(row.map_err(backend)?));
+                let (message, at_ms) = row.map_err(backend)?;
+                out.push(Dismissal {
+                    message: MessageId(message),
+                    at_ms,
+                });
             }
             Ok(out)
         })
@@ -3745,6 +3752,53 @@ impl StateStore for SqliteStore {
                 .query_map([channel], |row| row.get::<_, String>(0))
                 .map_err(backend)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+        })
+        .await
+    }
+
+    async fn channel_transcript_threads(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<Vec<super::TranscriptThreadRow>, StoreError> {
+        let channel = channel.clone();
+        self.with_connection(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT thread_id, agent, team, day, source, decided_ms \
+                     FROM thread_class WHERE channel_id = ?1 ORDER BY thread_id ASC",
+                )
+                .map_err(backend)?;
+            let rows = statement
+                .query_map([channel.as_str()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(backend)?;
+            let mut found = Vec::new();
+            for row in rows {
+                let (thread_id, agent, team, day, source, decided_ms) = row.map_err(backend)?;
+                let Some(source) = crate::transcripts::ClassSource::parse(&source) else {
+                    continue;
+                };
+                found.push(super::TranscriptThreadRow {
+                    channel: channel.clone(),
+                    thread_id,
+                    class: crate::transcripts::ThreadClass {
+                        agent,
+                        team,
+                        day,
+                        source,
+                    },
+                    decided_ms,
+                });
+            }
+            Ok(found)
         })
         .await
     }

@@ -160,6 +160,7 @@ pub use sink::{
     ServedAnswer, Shadowed, Sink,
 };
 
+use crate::classification::Excluded;
 use crate::model::{ChannelId, Message, MessageId};
 
 /// The most bytes of queued observations the writer's queue holds before offers are dropped.
@@ -2633,7 +2634,7 @@ impl MessageCache {
 
     /// One view's layout chunk (`#2426` R5a, [`crate::channel_layout`]): up to `limit` messages
     /// older than `before` (the newest when `None`), newest first, with the view's counts, in one
-    /// snapshot; `excluded` threads (transcripts) left out of rows and counts alike. Blocked while
+    /// snapshot; `excluded` left out of rows and counts alike, roots included (`#3453`). Blocked while
     /// the view's scope is (Main's, for [`layout::LayoutView::AllRows`]).
     #[must_use]
     pub fn layout(
@@ -2642,7 +2643,7 @@ impl MessageCache {
         view: &layout::LayoutView,
         before: Option<&str>,
         limit: usize,
-        excluded: &[String],
+        excluded: &Excluded,
     ) -> Read<layout::LayoutAnswer> {
         let scope_key = match view {
             layout::LayoutView::Scope(scope) => scope.key(),
@@ -2665,6 +2666,47 @@ impl MessageCache {
             }
         }
         read.map(|found| found.map(|(message, _)| message))
+    }
+
+    /// Which thread each of `ids` stands in, for the rows the cache holds
+    /// (`#3453`). A row whose home scope is blocked is left out rather than
+    /// blocking the whole answer, as [`Self::message`] refuses that one
+    /// message: the caller treats an absent id as one the cache can't
+    /// place, which is exactly what a blocked row is.
+    #[must_use]
+    pub fn threads_of(
+        &self,
+        chan: &ChanKey,
+        ids: &[String],
+    ) -> Read<HashMap<String, Option<String>>> {
+        let read = self.read(Some(chan), |connection| {
+            reader::threads_of(connection, chan, ids)
+        });
+        read.map(|rows| {
+            rows.into_iter()
+                .filter(|(_, _, home)| !self.scope_blocked(chan, home))
+                .map(|(id, thread, _)| (id, thread))
+                .collect()
+        })
+    }
+
+    /// Held rows that might carry the fixed weekly title
+    /// ([`reader::definition_title_candidates`], `#3470`). A row whose home
+    /// scope is blocked is left out, as [`Self::threads_of`] leaves one out:
+    /// the candidates aren't Main's alone, so blocking the whole read while
+    /// Main is in doubt would discard a thread's rows nobody doubted, and
+    /// a doubted thread's row would class its thread all the same.
+    #[must_use]
+    pub fn definition_title_candidates(&self, chan: &ChanKey) -> Read<Vec<CachedMessage>> {
+        let read = self.read(Some(chan), |connection| {
+            reader::definition_title_candidates(connection, chan)
+        });
+        read.map(|rows| {
+            rows.into_iter()
+                .filter(|(_, home)| !self.scope_blocked(chan, home))
+                .map(|(row, _)| row)
+                .collect()
+        })
     }
 
     /// Whether the cache holds a tombstone for a message.
@@ -3219,7 +3261,8 @@ impl MessageCache {
     /// One keyset page of `chan`'s effectively pinned threads, newest activity first:
     /// explicit pin records (`explicit`, as `(thread_id, pinned, updated_ms)`) plus
     /// bang-bound defaults resolved against held roots, minus recorded unpins and
-    /// `excluded` (transcript-classed threads, whose home is elsewhere). Every pin
+    /// `excluded` (the view's set, `#3453`); `no_bang` threads get no bang default
+    /// whatever the view shows. Every pin
     /// is listed at the best level the file supports — record and root, root only,
     /// record only, or bare by its pin time — and `complete` says when the set may
     /// be short. Blocked while Main is; a thread whose own scope is blocked is left
@@ -3229,7 +3272,8 @@ impl MessageCache {
         &self,
         chan: &ChanKey,
         explicit: &[(String, bool, i64)],
-        excluded: &std::collections::HashSet<String>,
+        excluded: &Excluded,
+        no_bang: &Excluded,
         limit: usize,
         before: Option<(i64, &str)>,
     ) -> Read<PinnedThreads> {
@@ -3241,7 +3285,7 @@ impl MessageCache {
             .collect();
         self.read_scope(chan, &Scope::Main.key(), |connection| {
             reader::pinned_threads(
-                connection, chan, explicit, excluded, &blocked, limit, before,
+                connection, chan, explicit, excluded, no_bang, &blocked, limit, before,
             )
         })
     }
@@ -3274,9 +3318,10 @@ impl MessageCache {
         chan: &ChanKey,
         after_ms: i64,
         agents: &std::collections::HashSet<String>,
+        excluded: &Excluded,
     ) -> Read<(Vec<BangPin>, usize)> {
         let read = self.read_scope(chan, &Scope::Main.key(), |connection| {
-            reader::bang_pins(connection, chan, after_ms, agents)
+            reader::bang_pins(connection, chan, after_ms, agents, excluded)
         });
         read.map(|(pins, examined)| {
             (
@@ -3291,20 +3336,22 @@ impl MessageCache {
     }
 
     /// How many threads this file holds for `chan`, and the latest activity among them: see
-    /// [`reader::thread_totals`]. Blocked while Main is, as the thread list is.
+    /// [`reader::thread_totals`], leaving `excluded` threads out. Blocked while Main is,
+    /// as the thread list is.
     #[must_use]
-    pub fn thread_totals(&self, chan: &ChanKey) -> Read<(u64, Option<i64>)> {
+    pub fn thread_totals(&self, chan: &ChanKey, excluded: &Excluded) -> Read<(u64, Option<i64>)> {
         self.read_scope(chan, &Scope::Main.key(), |connection| {
-            reader::thread_totals(connection, chan)
+            reader::thread_totals(connection, chan, excluded)
         })
     }
 
     /// Thread records [`Self::thread_list`] cannot list: rootless, and rooted at no replies
-    /// ([`reader::thread_unlisted`]). `#2845 discord-all-cache-answer`.
+    /// ([`reader::thread_unlisted`]), with `excluded` threads in neither count. `#2845
+    /// discord-all-cache-answer`.
     #[must_use]
-    pub fn thread_unlisted(&self, chan: &ChanKey) -> Read<(u64, u64)> {
+    pub fn thread_unlisted(&self, chan: &ChanKey, excluded: &Excluded) -> Read<(u64, u64)> {
         self.read_scope(chan, &Scope::Main.key(), |connection| {
-            reader::thread_unlisted(connection, chan)
+            reader::thread_unlisted(connection, chan, excluded)
         })
     }
 
@@ -3404,10 +3451,18 @@ impl MessageCache {
     /// What a shadow evaluation reads of `chan` ([`shadow::Query`]), all of it in one snapshot of
     /// the file, so that a batch committed while it runs is either wholly in it or not at all.
     /// Checked as every read is, and [`Read::Blocked`] while the scope it reads, or the scope the
-    /// message it found belongs to, is.
+    /// message it found belongs to, is. `excluded` decides `has_threads` alone
+    /// ([`reader::shadow_view`]); the rows stay raw.
     #[must_use]
-    pub fn shadow_view(&self, chan: &ChanKey, query: &shadow::Query) -> Read<shadow::View> {
-        let work = |connection: &rusqlite::Connection| reader::shadow_view(connection, chan, query);
+    pub fn shadow_view(
+        &self,
+        chan: &ChanKey,
+        query: &shadow::Query,
+        excluded: &Excluded,
+    ) -> Read<shadow::View> {
+        let work = |connection: &rusqlite::Connection| {
+            reader::shadow_view(connection, chan, query, excluded)
+        };
         let read = match query.scope() {
             Some(scope) => self.read_scope(chan, &scope.key(), work),
             None => self.read(Some(chan), work),

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.27.0 — 2026-12-25
+
+Hidden means one thing on the raw server surfaces now. One resolved classification per channel — the store's rows, the copy's indexed title candidates judged through the typed entry points, and surfacing re-derived from held replies — decides the feed, threads, thread detail, around, both layouts, pins, labels and live egress, so layout no longer counts an unanswered weekly root the timeline hides, a long conversation with the fixed title on its first line or under a quote classes nowhere, and a server with no store hides, shows and surfaces from the title alone. Counts and the copy's own sentences follow the rows a view carries, while unread never includes system traffic and noise returns no kind for it. Read-state guards stop dismissal, bankruptcy, own-read and the channel cursor from writing marks, with legacy marks timed out on the way out, and shown layout rows carry bit 9 with neither Done nor noise. Live keeps system traffic in the hub, the cache and the replay tails and decides at egress per subscription, labels events included, and the owner's reply — in Slack, on the page, or by voice, a partial post included — surfaces the thread for good. `system_messages_supported` stays false, because search and the agent tools don't honour the flag until #3468, and Discuss, Daily, documents and the page are unchanged here. (#3470 system-raw-surfaces, part of #3453 vibe-talk-system-messages)
+
 ## 0.26.4 — 2026-12-25
 
 Channel search and history keep vibe-talk's name on a timeout, because both answer from this server's own copy and cache state even though their paths carry a channel. Every official Discord host and API version also counts as Discord itself now, so an operator on discordapp.com or api/v9 still gets Discord's setup advice and its nonce. The provider-name guard counts its caller inventory exactly and reads joined chains, the build files and lowercase sentences. (#3471 provider-name-from-backend)

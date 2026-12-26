@@ -56,6 +56,7 @@ pub mod catchup;
 pub mod chain;
 pub mod channel_layout;
 pub mod chat;
+pub mod classification;
 pub mod client_debug;
 pub mod client_settings;
 pub mod clock;

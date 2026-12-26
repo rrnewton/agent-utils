@@ -4592,8 +4592,16 @@ impl vibe_talk::speech::SpeechProvider for QuickSpeech {
 }
 
 async fn post(state: &AppState, uri: &str, body: &Value) -> (StatusCode, Value) {
+    write(state, "POST", uri, body).await
+}
+
+async fn put(state: &AppState, uri: &str, body: &Value) -> (StatusCode, Value) {
+    write(state, "PUT", uri, body).await
+}
+
+async fn write(state: &AppState, method: &str, uri: &str, body: &Value) -> (StatusCode, Value) {
     let request = Request::builder()
-        .method("POST")
+        .method(method)
         .uri(uri)
         .header("authorization", format!("Bearer {WRITE_TOKEN}"))
         .header("content-type", "application/json")
@@ -5833,6 +5841,610 @@ async fn transcript_threads_are_hidden_from_every_timeline_view_but_listed_for_t
             "transcripts index missing liaison: {body}"
         );
     }
+}
+
+// --- `#3453 vibe-talk-system-messages`: the raw surfaces, both ways ---
+
+/// A Slack channel holding an answered weekly definition thread, an
+/// unanswered one (its root has no thread column in the copy, which is the
+/// layout hole), and an ordinary thread, filled through the server's own
+/// routes so every read below answers from a real copy.
+async fn slack_system_deployment(tag: &str) -> (AppState, slack_fake::Fake, TempDir) {
+    slack_system_deployment_with(tag, "").await
+}
+
+async fn slack_system_deployment_with(
+    tag: &str,
+    extra: &str,
+) -> (AppState, slack_fake::Fake, TempDir) {
+    let mut fixture = slack_fake::FakeState::default();
+    let mut history = vec![slack_fake::profiled(
+        &slack_fake::ts(0, 0),
+        "UADA00001",
+        "Ada",
+        "message before",
+    )];
+    let mut weekly = slack_fake::profiled(
+        &slack_fake::ts(600, 0),
+        "UVIBETALK",
+        "vibe-talk",
+        &vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
+    );
+    slack_fake::thread(
+        &mut fixture,
+        SLACK_CH,
+        &mut weekly,
+        &[
+            (slack_fake::ts(660, 0), "definition request".to_owned()),
+            (slack_fake::ts(720, 0), "definition answer".to_owned()),
+        ],
+    );
+    history.push(weekly);
+    history.push(slack_fake::profiled(
+        &slack_fake::ts(900, 0),
+        "UVIBETALK",
+        "vibe-talk",
+        &vibe_talk::system_threads::glossary_definition_title("2026-12-28"),
+    ));
+    history.push(slack_fake::profiled(
+        &slack_fake::ts(960, 0),
+        "UADA00001",
+        "Ada",
+        "message after",
+    ));
+    let mut ordinary = slack_fake::profiled(
+        &slack_fake::ts(1200, 0),
+        "UADA00001",
+        "Ada",
+        "ordinary root",
+    );
+    slack_fake::thread(
+        &mut fixture,
+        SLACK_CH,
+        &mut ordinary,
+        &[(slack_fake::ts(1260, 0), "ordinary reply".to_owned())],
+    );
+    history.push(ordinary);
+    fixture.history.insert(SLACK_CH.to_owned(), history);
+    let fake = slack_fake::Fake::start(fixture, 10).await;
+    let dir = TempDir::new(tag);
+    let clock = ManualClock::at(slack_ms(3_600));
+    let text = format!(
+        "[auth]\nread_token = \"{READ_TOKEN}\"\nwrite_token = \"{WRITE_TOKEN}\"\n\n[[providers]]\nkey = \"{SLACK}\"\nkind = \"slack\"\napi_base = \"{base}\"\ntoken = \"{token}\"\n\n[[channels]]\nid = \"{SLACK_CH}\"\nlabel = \"team\"\nwritable = true\n",
+        base = fake.base, token = slack_fake::TOKEN,
+    ) + extra;
+    let (mut state, _d, _s) = testing::state_with_store_from_toml(&text);
+    let router = ChatRouter::from_config(&state.config).expect("providers build");
+    state.replace_providers(Arc::new(router));
+    let state = testing::with_message_cache(state, dir.path(), clock).await;
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    filled(&state).await;
+    for root in [slack_fake::ts(600, 0), slack_fake::ts(1200, 0)] {
+        let uri = path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={root}&limit=50&include_system=true"),
+        );
+        ok(&state, &uri, WRITE_TOKEN).await;
+        landed(
+            &state,
+            &RefreshKey::timeline(
+                ChannelId(SLACK_CH.to_owned()),
+                TimelineView::Thread,
+                Some(&root),
+                50,
+            ),
+            None,
+        )
+        .await;
+        ok(&state, &uri, WRITE_TOKEN).await;
+    }
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=threads&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    filled(&state).await;
+    (state, fake, dir)
+}
+
+#[tokio::test]
+async fn system_threads_hide_from_every_raw_surface_and_show_marked_when_asked() {
+    let (state, _fake, _dir) = slack_system_deployment("system-raw").await;
+    let weekly = slack_fake::ts(600, 0);
+    // Message ids are Slack's numeric spelling, thread ids its timestamps.
+    let shown_main = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50&include_system=true"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let id_of = |week: &str| {
+        let title = vibe_talk::system_threads::glossary_definition_title(week);
+        shown_main["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["content"] == title.as_str())
+            .unwrap_or_else(|| panic!("no root for {week}: {shown_main}"))["id"]
+            .as_str()
+            .expect("an id")
+            .to_owned()
+    };
+    let weekly_root = id_of("2026-12-21");
+    let unanswered = id_of("2026-12-28");
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+
+    // The feed, both ways. Shown, the weekly thread stands where it stands,
+    // carries its stamp, and has no unread or Done fact.
+    for view in ["main", "flat"] {
+        let hidden = ok(
+            &state,
+            &path(SLACK_CH, &format!("/timeline?view={view}&limit=50")),
+            WRITE_TOKEN,
+        )
+        .await;
+        assert!(
+            !texts(&hidden)
+                .iter()
+                .any(|t| t.contains("glossary definitions")
+                    || t.contains("definition request")
+                    || t.contains("definition answer")),
+            "{view} leaked system traffic: {hidden}"
+        );
+        assert!(
+            hidden.get("settled_below_ms").is_none(),
+            "{view}: a hidden system row must not read as deleted: {hidden}"
+        );
+        let shown = ok(
+            &state,
+            &path(
+                SLACK_CH,
+                &format!("/timeline?view={view}&limit=50&include_system=true"),
+            ),
+            WRITE_TOKEN,
+        )
+        .await;
+        let root = shown["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["content"] == title.as_str())
+            .unwrap_or_else(|| panic!("{view} didn't show the weekly root: {shown}"))
+            .clone();
+        assert_eq!(
+            root["thread"]["system"]["kind"], "glossary_definitions",
+            "{root}"
+        );
+        assert!(root["thread"].get("unread_count").is_none(), "{root}");
+        assert!(root["thread"].get("root_done").is_none(), "{root}");
+        assert!(root["thread"].get("replies_done").is_none(), "{root}");
+        assert!(root.get("noise").is_none(), "system is never noise: {root}");
+    }
+    // Absent and false both hide them; the flag is a bool, never =1.
+    let other = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            "/timeline?view=main&limit=50&include_system=false",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        !texts(&other).iter().any(|t| t.contains("glossary")),
+        "{other}"
+    );
+
+    // The thread list and its totals follow the rows, while unread never does.
+    let hidden = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=threads&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let shown = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            "/timeline?view=threads&limit=50&include_system=true",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    let ids = |body: &Value| -> Vec<String> {
+        body["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .map(|thread| thread["id"].as_str().expect("an id").to_owned())
+            .collect()
+    };
+    assert!(!ids(&hidden).contains(&weekly), "{hidden}");
+    assert!(ids(&shown).contains(&weekly), "{shown}");
+    let card = shown["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .find(|thread| thread["id"] == weekly.as_str())
+        .expect("the weekly card")
+        .clone();
+    assert!(card["system"].is_object(), "{card}");
+    assert!(
+        card.get("unread_count").is_none() && card.get("root_done").is_none(),
+        "{card}"
+    );
+    assert!(
+        card.get("display_name").is_none() && card.get("summary").is_none(),
+        "{card}"
+    );
+    assert_eq!(
+        hidden["channel_summary"]["unread_reply_count"],
+        shown["channel_summary"]["unread_reply_count"],
+        "showing infrastructure changed the unread sum: {hidden} {shown}"
+    );
+    assert_eq!(
+        hidden["channel_summary"]["unread_exact"], shown["channel_summary"]["unread_exact"],
+        "a shown system thread made the summary inexact: {shown}"
+    );
+    if let (Some(hidden_count), Some(shown_count)) = (
+        hidden["channel_summary"]["thread_count"].as_u64(),
+        shown["channel_summary"]["thread_count"].as_u64(),
+    ) {
+        assert!(
+            shown_count > hidden_count,
+            "row counts follow the rows: {hidden_count} {shown_count}"
+        );
+    }
+
+    // A deep link isn't a way in, and the notice names the toggle.
+    let detail = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={weekly}&limit=50"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(texts(&detail).is_empty(), "{detail}");
+    assert!(
+        detail["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("Show system messages")),
+        "{detail}"
+    );
+    assert_eq!(detail["has_more"], false, "{detail}");
+    let detail = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={weekly}&limit=50&include_system=true"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        texts(&detail)
+            .iter()
+            .any(|t| t.contains("definition answer")),
+        "{detail}"
+    );
+
+    // Around a hidden target answers unheld in full.
+    let around = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=main&around={weekly_root}"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(around["around"]["held"], false, "{around}");
+    assert!(texts(&around).is_empty(), "{around}");
+    let around = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=main&around={weekly_root}&include_system=true"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(around["around"]["held"], true, "{around}");
+    assert!(texts(&around).iter().any(|t| t == &title), "{around}");
+
+    // `/messages` and `/page` classed nothing before this.
+    for route in ["/messages?limit=50", "/page?limit=50"] {
+        let hidden = ok(&state, &path(SLACK_CH, route), WRITE_TOKEN).await;
+        assert!(
+            !texts(&hidden).iter().any(|t| t.contains("glossary")),
+            "{route} leaked: {hidden}"
+        );
+        let shown = ok(
+            &state,
+            &path(SLACK_CH, &format!("{route}&include_system=true")),
+            WRITE_TOKEN,
+        )
+        .await;
+        assert!(
+            texts(&shown).iter().any(|t| t.contains("glossary")),
+            "{route} didn't show: {shown}"
+        );
+        if route.starts_with("/page") {
+            assert_eq!(
+                hidden["returned"].as_u64().expect("returned"),
+                texts(&hidden).len() as u64,
+                "returned is recomputed after the retain: {hidden}"
+            );
+        }
+    }
+
+    // A full window holding both weekly roots isn't the whole channel just
+    // because hiding them made it shorter than its limit.
+    let full = ok(&state, &path(SLACK_CH, "/messages?limit=5"), WRITE_TOKEN).await;
+    assert_eq!(full["complete"], false, "{full}");
+    assert!(texts(&full).len() < 5, "{full}");
+
+    // Layout: the unanswered root leaves the rows and the total together.
+    let hidden = ok(&state, &channel_layout_path("?view=main"), READ_TOKEN).await;
+    let shown = ok(
+        &state,
+        &channel_layout_path("?view=main&include_system=true"),
+        READ_TOKEN,
+    )
+    .await;
+    assert!(!layout_ids(&hidden).contains(&unanswered), "{hidden}");
+    assert!(!layout_ids(&hidden).contains(&weekly_root), "{hidden}");
+    assert!(layout_ids(&shown).contains(&unanswered), "{shown}");
+    assert_eq!(
+        shown["total"].as_u64().expect("total") - hidden["total"].as_u64().expect("total"),
+        2,
+        "both weekly roots, counted once each: {hidden} {shown}"
+    );
+    let (status, _) = call(
+        &state,
+        &channel_layout_path(&format!("?view=main&before={unanswered}")),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a hidden root isn't a position"
+    );
+    let layout = ok(&state, &layout_path(&weekly, ""), READ_TOKEN).await;
+    assert_eq!(layout["entries"], serde_json::json!([]), "{layout}");
+    assert!(layout["total"].is_null(), "{layout}");
+    let layout = ok(
+        &state,
+        &layout_path(&weekly, "?include_system=true"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        layout["entries"].as_array().expect("entries").len(),
+        2,
+        "{layout}"
+    );
+
+    // Pins. The owner pinned the weekly reply and the weekly thread; both
+    // records stand, and neither shows until system does.
+    let channel = ChannelId(SLACK_CH.to_owned());
+    state
+        .store
+        .pin(
+            &channel,
+            &vibe_talk::store::PinSnapshot {
+                message_id: MessageId(slack_fake::ts(720, 0)),
+                author: "vibe-talk".to_owned(),
+                author_id: vibe_talk::model::UserId("UVIBETALK".to_owned()),
+                author_is_bot: true,
+                content: "definition answer".to_owned(),
+                truncated: false,
+                timestamp: "2026-12-21T12:00:00Z".to_owned(),
+                thread_id: Some(weekly.clone()),
+                thread_root: false,
+            },
+        )
+        .await
+        .expect("the pin is stored");
+    state
+        .store
+        .set_thread_pin(&channel, &weekly, true)
+        .await
+        .expect("the thread pin is stored");
+    // A root pin whose snapshot is the exact title derives too, though no
+    // store row names its thread.
+    state
+        .store
+        .pin(
+            &channel,
+            &vibe_talk::store::PinSnapshot {
+                message_id: MessageId("ghost-root".to_owned()),
+                author: "vibe-talk".to_owned(),
+                author_id: vibe_talk::model::UserId("UVIBETALK".to_owned()),
+                author_is_bot: true,
+                content: vibe_talk::system_threads::glossary_definition_title("2027-01-04"),
+                truncated: false,
+                timestamp: "2027-01-04T12:00:00Z".to_owned(),
+                thread_id: Some("ghost-weekly".to_owned()),
+                thread_root: true,
+            },
+        )
+        .await
+        .expect("the pin is stored");
+    // An ordinary pin beside them, so a stamp below means the class and
+    // not merely the route.
+    state
+        .store
+        .pin(
+            &channel,
+            &vibe_talk::store::PinSnapshot {
+                message_id: system_id(1260),
+                author: "Ada".to_owned(),
+                author_id: vibe_talk::model::UserId("UADA00001".to_owned()),
+                author_is_bot: false,
+                content: "ordinary reply".to_owned(),
+                truncated: false,
+                timestamp: "2026-12-22T12:00:00Z".to_owned(),
+                thread_id: Some(slack_fake::ts(1200, 0)),
+                thread_root: false,
+            },
+        )
+        .await
+        .expect("the ordinary pin is stored");
+    let pins = ok(&state, &path(SLACK_CH, "/pins"), WRITE_TOKEN).await;
+    assert_eq!(pins["pins"].as_array().expect("pins").len(), 1, "{pins}");
+    assert!(
+        pins["pins"][0].get("system").is_none(),
+        "the ordinary pin took a stamp: {pins}"
+    );
+    let shown_pins = ok(
+        &state,
+        &path(SLACK_CH, "/pins?include_system=true"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        shown_pins["pins"].as_array().expect("pins").len(),
+        3,
+        "{shown_pins}"
+    );
+    // Shown pins carry the stamp, or the page would have to guess from
+    // whatever else it happens to hold. The reply resolves through its
+    // recorded thread; the ghost root has no row and derives from its
+    // exact title, so the pair covers both roads to the same stamp.
+    let pin_of = |body: &Value, id: &str| {
+        body["pins"]
+            .as_array()
+            .expect("pins")
+            .iter()
+            .find(|pin| pin["message_id"] == id)
+            .unwrap_or_else(|| panic!("no pin {id}: {body}"))
+            .clone()
+    };
+    let stamp = serde_json::json!({"kind": "glossary_definitions", "source": "title"});
+    assert_eq!(
+        pin_of(&shown_pins, &slack_fake::ts(720, 0))["system"],
+        stamp,
+        "{shown_pins}"
+    );
+    assert_eq!(
+        pin_of(&shown_pins, "ghost-root")["system"],
+        stamp,
+        "{shown_pins}"
+    );
+    assert!(
+        pin_of(&shown_pins, system_id(1260).0.as_str())
+            .get("system")
+            .is_none(),
+        "{shown_pins}"
+    );
+    assert_eq!(
+        pins["revision"], shown_pins["revision"],
+        "filtering moved the revision"
+    );
+    let pinned = ok(
+        &state,
+        &path(SLACK_CH, "/pinned-threads?limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(pinned["total"], 0, "total stays honest: {pinned}");
+    let shown_pinned = ok(
+        &state,
+        &path(SLACK_CH, "/pinned-threads?limit=50&include_system=true"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(shown_pinned["total"], 1, "{shown_pinned}");
+    // The records themselves take no flag.
+    let records = ok(&state, &path(SLACK_CH, "/thread-pins"), WRITE_TOKEN).await;
+    assert_eq!(
+        records["records"].as_array().expect("records").len(),
+        1,
+        "{records}"
+    );
+    // The write answers with the same stamp, last so the new pin can't
+    // disturb a count above. An explicit pin still stands — it's marked,
+    // not cleared.
+    let (status, answer) = put(
+        &state,
+        &path(SLACK_CH, &format!("/pins/{}", system_id(660).0)),
+        &serde_json::json!({
+            "author": "vibe-talk",
+            "author_id": "UVIBETALK",
+            "author_is_bot": true,
+            "content": "definition request",
+            "timestamp": "2026-12-21T11:00:00Z",
+            "thread_id": weekly,
+            "thread_root": false,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["pinned"], true, "{answer}");
+    assert_eq!(answer["changed"], true, "{answer}");
+    assert_eq!(answer["pin"]["system"], stamp, "{answer}");
+}
+
+#[tokio::test]
+async fn an_owner_reply_surfaces_the_weekly_thread_for_good() {
+    // `#3453`: the fake's replies stand from UREPLIER1, so naming that account
+    // the owner puts the owner's reply in the weekly thread. Surfaced means
+    // ordinary — no stamp, an unread count, a settled instant — while the
+    // unanswered week beside it stays hidden.
+    let (state, _fake, _dir) =
+        slack_system_deployment_with("system-surfaced", "\n[owner]\nuser_ids = [\"UREPLIER1\"]\n")
+            .await;
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let body = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let root = body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["content"] == title.as_str())
+        .unwrap_or_else(|| panic!("the surfaced thread didn't show with the flag off: {body}"))
+        .clone();
+    assert!(root["thread"].get("system").is_none(), "{root}");
+    assert!(
+        root["thread"]["unread_count"].is_u64(),
+        "ordinary again: {root}"
+    );
+    assert!(
+        !texts(&body).iter().any(|t| t.contains("2026-12-28")),
+        "the unanswered week is still infrastructure: {body}"
+    );
+    let detail = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!(
+                "/timeline?view=thread&thread_id={}&limit=50",
+                slack_fake::ts(600, 0)
+            ),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        texts(&detail)
+            .iter()
+            .any(|t| t.contains("definition answer")),
+        "{detail}"
+    );
 }
 
 /// Read one transcript window: a cold copy answers the root alone at
@@ -7937,4 +8549,2879 @@ async fn a_page_behind_read_with_a_copy_publishes_new_rows_and_corrects_served_o
     .expect("the warm behind page published and corrected");
     assert_eq!(created, [fresh], "served ids excluded");
     assert_eq!(corrected.as_deref(), Some("message 10, corrected"));
+}
+
+/// One fixture message's id, by its offset in the system deployment.
+fn system_id(offset: i64) -> MessageId {
+    vibe_talk::slack::message_id_from_ts(&slack_fake::ts(offset, 0)).expect("a Slack id")
+}
+
+#[tokio::test]
+async fn system_traffic_takes_no_read_state_and_legacy_marks_drop_on_the_way_out() {
+    // `#3453`, against a real copy, because a bare id is placed by the cache
+    // and nowhere else. The weekly thread is at 600 with replies at 660 and
+    // 720, an unanswered one stands at 900, and ordinary work stands at 0,
+    // 960 and 1200.
+
+    let (state, _fake, _dir) = slack_system_deployment("system-read-state").await;
+    let channel = ChannelId(SLACK_CH.to_owned());
+    let (before, weekly, answer, unanswered, after) = (
+        system_id(0),
+        system_id(600),
+        system_id(720),
+        system_id(900),
+        system_id(960),
+    );
+
+    // A fold-read batch: the answer is placed by the copy, the unanswered
+    // root by the store's own row, and an id nobody holds still marks.
+    let unknown = MessageId("9999999999999999".to_owned());
+    let kept = vibe_talk::ops::dismiss(
+        &state,
+        SLACK_CH,
+        &[
+            answer.clone(),
+            unanswered.clone(),
+            after.clone(),
+            unknown.clone(),
+        ],
+    )
+    .await
+    .expect("dismisses");
+    assert_eq!(
+        kept.messages,
+        [after.clone(), unknown],
+        "the undo must stay exact"
+    );
+    let held = state.store.dismissals(&channel).await.expect("reads");
+    assert!(
+        !held.contains(&answer) && !held.contains(&unanswered),
+        "{held:?}"
+    );
+
+    // The cursor won't move onto a shown envelope, and it says where it
+    // stands instead of clamping to a predecessor it would have to guess.
+    let (_, marked) = vibe_talk::ops::mark_read(&state, SLACK_CH, &before, None)
+        .await
+        .expect("marks");
+    assert!(marked.applied);
+    let (_, refused) = vibe_talk::ops::mark_read(&state, SLACK_CH, &weekly, None)
+        .await
+        .expect("answers");
+    assert!(!refused.applied, "the cursor moved onto infrastructure");
+    assert_eq!(
+        refused.mark.as_ref().map(|mark| mark.last_read.clone()),
+        Some(before.clone()),
+        "a refused mark must answer the standing one"
+    );
+    assert_eq!(refused.epoch, marked.epoch);
+
+    // Bankruptcy takes a system boundary, since its window stays unfiltered,
+    // and leaves the envelope itself alone.
+    let cleared = vibe_talk::ops::declare_bankruptcy(
+        &state,
+        vibe_talk::auth::Scope::Write,
+        SLACK_CH,
+        &weekly,
+        Some(50),
+    )
+    .await
+    .expect("clears");
+    assert_eq!(
+        cleared.messages,
+        std::slice::from_ref(&before),
+        "bankruptcy cleared infrastructure, or couldn't stop at it"
+    );
+
+    // Legacy marks, written before the thread was classed. The page's own
+    // rows place the root, and the copy places the answer, which isn't on a
+    // Main page in either flag.
+    state
+        .store
+        .dismiss(&channel, &[weekly.clone(), answer.clone(), system_id(1260)])
+        .await
+        .expect("legacy marks");
+    for flag in ["", "&include_system=true"] {
+        let page = ok(
+            &state,
+            &path(SLACK_CH, &format!("/timeline?view=main&limit=50{flag}")),
+            WRITE_TOKEN,
+        )
+        .await;
+        let dismissed: Vec<String> = page["dismissed"]
+            .as_array()
+            .expect("dismissed")
+            .iter()
+            .map(|id| id.as_str().expect("an id").to_owned())
+            .collect();
+        assert!(
+            !dismissed.contains(&weekly.0),
+            "{flag}: a legacy mark greyed a shown envelope: {page}"
+        );
+        let replies: Vec<String> = page["reply_dismissals"]["messages"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{flag}: no reply dismissals: {page}"))
+            .iter()
+            .map(|id| id.as_str().expect("an id").to_owned())
+            .collect();
+        assert!(
+            !replies.contains(&answer.0) && !replies.contains(&weekly.0),
+            "{flag}: a system reply mark rode the reply list: {replies:?}"
+        );
+        assert!(
+            replies.contains(&system_id(1260).0),
+            "{flag}: an ordinary reply mark went with it: {replies:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_post_that_landed_surfaces_the_system_thread_it_joined_and_a_system_post_doesnt() {
+    // `#3453`. What a person asked for joins a thread; what this server
+    // asks on its own account doesn't, and neither does an edge-only answer
+    // in Main. The partial post is the case worth the fixture: a long reply
+    // whose second part failed has already joined, and its exit skips
+    // own-read settling, so nothing else would ever surface it.
+    use vibe_talk::ops::{reply_scoped, PostOrigin};
+
+    let (state, fake, _dir) = slack_system_deployment("system-posts").await;
+    let channel = ChannelId(SLACK_CH.to_owned());
+    let weekly = slack_fake::ts(600, 0);
+    let unanswered = slack_fake::ts(900, 0);
+    let surfaced = |state: &AppState, thread: String| {
+        let state = state.clone();
+        let channel = channel.clone();
+        async move {
+            state
+                .store
+                .system_thread(&channel, &thread)
+                .await
+                .expect("reads")
+                .is_some_and(|row| row.surfaced_ms.is_some())
+        }
+    };
+
+    // This server's own question, in the weekly thread.
+    let (_, question, _) = reply_scoped(
+        &state,
+        SLACK_CH,
+        "another definition request",
+        None,
+        Some(&weekly),
+        false,
+        false,
+        None,
+        Some("system-question"),
+        PostOrigin::System,
+    )
+    .await
+    .expect("the question posts");
+    assert!(
+        !surfaced(&state, weekly.clone()).await,
+        "this server's own question counted as the owner joining"
+    );
+    assert!(
+        state
+            .store
+            .own_decided(&channel, std::slice::from_ref(&question.id))
+            .await
+            .expect("reads")
+            .is_empty(),
+        "a system post started read as his words"
+    );
+
+    // An edge-only answer in Main doesn't join anything.
+    reply_scoped(
+        &state,
+        SLACK_CH,
+        "said in main",
+        Some(&system_id(600).0),
+        None,
+        true,
+        false,
+        None,
+        None,
+        PostOrigin::Owner,
+    )
+    .await
+    .expect("posts to main");
+    assert!(
+        !surfaced(&state, weekly.clone()).await,
+        "post_to_main joined a thread"
+    );
+
+    // A voice send carries no thread, only what it answers. Slack puts it in
+    // that thread, and the first landed part is what names the destination.
+    reply_scoped(
+        &state,
+        SLACK_CH,
+        "spoken into the quiet week",
+        Some(&system_id(900).0),
+        None,
+        false,
+        false,
+        None,
+        None,
+        PostOrigin::Voice,
+    )
+    .await
+    .expect("the voice send posts");
+    assert!(
+        surfaced(&state, unanswered).await,
+        "a voice reply didn't surface the thread it joined"
+    );
+
+    // A remembered outcome still owes its surfacing. The post lands in an
+    // ordinary thread under a key, the thread is classed afterwards, and
+    // the retry posts nothing while still joining it.
+    let ordinary = slack_fake::ts(1200, 0);
+    reply_scoped(
+        &state,
+        SLACK_CH,
+        "under a key",
+        None,
+        Some(&ordinary),
+        false,
+        false,
+        None,
+        Some("remembered-join"),
+        PostOrigin::Owner,
+    )
+    .await
+    .expect("posts once");
+    state
+        .store
+        .record_system_thread(
+            &channel,
+            &vibe_talk::store::SystemThreadRecord {
+                thread_id: ordinary.clone(),
+                system: vibe_talk::system_threads::SystemThread {
+                    kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                    source: vibe_talk::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                },
+                week: None,
+                root_message_id: Some(system_id(1200)),
+            },
+        )
+        .await
+        .expect("classes it late");
+    let calls = fake.calls("chat.postMessage");
+    reply_scoped(
+        &state,
+        SLACK_CH,
+        "under a key",
+        None,
+        Some(&ordinary),
+        false,
+        false,
+        None,
+        Some("remembered-join"),
+        PostOrigin::Owner,
+    )
+    .await
+    .expect("the retry answers from the ledger");
+    assert_eq!(
+        fake.calls("chat.postMessage"),
+        calls,
+        "the retry posted again"
+    );
+    assert!(
+        surfaced(&state, ordinary).await,
+        "a remembered outcome never retried its surfacing"
+    );
+
+    // The partial post, last, because it ends the weekly thread's quiet.
+    let next = fake.calls("chat.postMessage");
+    fake.with(|fixture| fixture.fail_posts = vec![next + 2]);
+    let long = "The owner has a lot to say about this definition, and the second part of it is not going to land. ".repeat(120);
+    let answer = reply_scoped(
+        &state,
+        SLACK_CH,
+        &long,
+        None,
+        Some(&weekly),
+        false,
+        false,
+        None,
+        Some("partial-join"),
+        PostOrigin::Owner,
+    )
+    .await;
+    assert!(
+        matches!(
+            answer,
+            Err(vibe_talk::ops::OpError::PartiallyPosted { posted: 1, .. })
+        ),
+        "the fixture didn't split and fail where it should: {:?}",
+        answer.map(|(_, first, parts)| (first.id, parts.len()))
+    );
+    assert!(
+        surfaced(&state, weekly).await,
+        "a part that landed didn't join the thread"
+    );
+}
+
+#[tokio::test]
+async fn a_summary_never_shows_a_model_the_system_neighbours_of_its_target() {
+    // `#3453`. The target is an explicit ask and its neighbours aren't, and
+    // the speech memory has to stay whole, so this is the one consumer that
+    // filters. The prompt the fake captured is what a model would be shown.
+    let (mut state, _fake, _dir) = slack_system_deployment_with(
+        "system-summary",
+        "\n[summaries]\nthreshold_chars = 10\ntarget_chars = 5\ncontext_messages = 10\n",
+    )
+    .await;
+    let summarizer = Arc::new(vibe_talk::summarize::fake::FakeSummarizer::new());
+    state.summarizer = summarizer.clone();
+
+    vibe_talk::ops::summarize_message_scoped(
+        &state,
+        vibe_talk::auth::Scope::Write,
+        SLACK_CH,
+        &system_id(960).0,
+        &[],
+        Some(50),
+        None,
+    )
+    .await
+    .expect("summarises");
+    let asked = summarizer.requests();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].prompt.contains("message before"),
+        "{}",
+        asked[0].prompt
+    );
+    assert!(
+        !asked[0].prompt.contains("glossary definitions"),
+        "an envelope reached a model as context: {}",
+        asked[0].prompt
+    );
+
+    // Asked for by id, the envelope itself still summarises.
+    vibe_talk::ops::summarize_message_scoped(
+        &state,
+        vibe_talk::auth::Scope::Write,
+        SLACK_CH,
+        &system_id(600).0,
+        &[],
+        Some(50),
+        None,
+    )
+    .await
+    .expect("an explicit ask stands");
+    let asked = summarizer.requests();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[1].target.contains("glossary definitions"),
+        "{asked:?}"
+    );
+}
+
+// --- `#3453`: one weekly thread's whole life, in order ---
+
+const SYSTEM_OWNER: &str = "UOWNER777";
+const SYSTEM_APP: &str = "UAPP00001";
+
+/// A Slack channel with an owner and coding agents configured, holding
+/// ordinary work and a weekly definition root with no replies yet. The
+/// static system deployment above can't tell this story: it has no owner,
+/// its replies all stand from one replier, and `extra` lands after
+/// `[[channels]]`, where `coding_agent_user_ids` doesn't belong. Nothing
+/// is filled here, so each test's first stage is also the cold read. The
+/// ordinary thread carries a `Working…` placeholder as the control for
+/// the one inside the weekly thread, since only the pair proves that
+/// where a placeholder stands decides whether it's noise.
+async fn slack_system_sequence_deployment(
+    tag: &str,
+) -> (AppState, slack_fake::Fake, Arc<ManualClock>, TempDir) {
+    let mut fixture = slack_fake::FakeState::default();
+    fixture.history.insert(
+        SLACK_CH.to_owned(),
+        vec![
+            slack_fake::profiled(&slack_fake::ts(0, 0), "UADA00001", "Ada", "ordinary before"),
+            slack_fake::profiled(&slack_fake::ts(60, 0), "UADA00001", "Ada", "ordinary root"),
+            slack_fake::profiled(
+                &slack_fake::ts(600, 0),
+                slack_fake::SELF_USER,
+                "vibe-talk",
+                &vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
+            ),
+        ],
+    );
+    slack_fake::add_reply_message(
+        &mut fixture,
+        SLACK_CH,
+        &slack_fake::ts(60, 0),
+        slack_fake::profiled(&slack_fake::ts(120, 0), SYSTEM_APP, "agent", "_Working…_"),
+    );
+    slack_fake::add_reply_message(
+        &mut fixture,
+        SLACK_CH,
+        &slack_fake::ts(60, 0),
+        slack_fake::profiled(
+            &slack_fake::ts(180, 0),
+            "UADA00001",
+            "Ada",
+            "ordinary reply",
+        ),
+    );
+    let fake = slack_fake::Fake::start(fixture, 10).await;
+    let dir = TempDir::new(tag);
+    let clock = ManualClock::at(slack_ms(3_600));
+    let text = format!(
+        "[auth]\nread_token = \"{READ_TOKEN}\"\nwrite_token = \"{WRITE_TOKEN}\"\n\n[[providers]]\nkey = \"{SLACK}\"\nkind = \"slack\"\napi_base = \"{base}\"\ntoken = \"{token}\"\ncoding_agent_user_ids = [\"{SYSTEM_APP}\", \"{self_user}\"]\n\n[[channels]]\nid = \"{SLACK_CH}\"\nlabel = \"team\"\nwritable = true\n\n[owner]\nuser_ids = [\"{SYSTEM_OWNER}\"]\n",
+        base = fake.base,
+        token = slack_fake::TOKEN,
+        self_user = slack_fake::SELF_USER,
+    );
+    let (mut state, _d, _s) = testing::state_with_store_from_toml(&text);
+    let router = ChatRouter::from_config(&state.config).expect("providers build");
+    state.replace_providers(Arc::new(router));
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    (state, fake, clock, dir)
+}
+
+/// Bring one stage of the sequence into the copy. An HTTP read won't do
+/// it reliably — the handler answers from the cache and reads behind it
+/// on a real-time schedule — so the clock moves past the freshness
+/// window and `in_band` waits for the provider, which is the internal
+/// read. That read classes nothing on purpose; the HTTP read after it is
+/// what records a title or surfaces an owner's reply, and the tests say
+/// so where it matters.
+async fn fill_system_stage(state: &AppState, clock: &ManualClock, threads: &[String]) {
+    clock.advance(MINUTE);
+    in_band(state, SLACK_CH, ask(TimelineView::Main, 50)).await;
+    for thread in threads {
+        in_band(
+            state,
+            SLACK_CH,
+            vibe_talk::threads::TimelineRequest {
+                thread_id: Some(thread.clone()),
+                ..ask(TimelineView::Thread, 50)
+            },
+        )
+        .await;
+    }
+    in_band(state, SLACK_CH, ask(TimelineView::Threads, 50)).await;
+    filled(state).await;
+}
+
+/// The message at `offset` in a timeline answer, or a panic naming it.
+fn system_row(body: &Value, offset: i64) -> Value {
+    let id = system_id(offset).0;
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["id"] == id.as_str())
+        .unwrap_or_else(|| panic!("no message at {offset} ({id}): {body}"))
+        .clone()
+}
+
+/// The ids a dismissal or bankruptcy answer says it cleared.
+fn cleared_ids(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no cleared ids: {body}"))
+        .iter()
+        .map(|id| id.as_str().expect("an id").to_owned())
+        .collect()
+}
+
+/// Layout and Main agree, hidden and shown (`#3470`): the same ids in
+/// the same order, the total beside them, bit 9 on exactly the shown
+/// system rows and on nothing hidden. Returns the shown Main answer.
+async fn layout_agrees_with_main(state: &AppState, stage: &str) -> Value {
+    let mut shown = None;
+    for flag in ["", "&include_system=true"] {
+        let main = ok(
+            state,
+            &path(SLACK_CH, &format!("/timeline?view=main&limit=50{flag}")),
+            WRITE_TOKEN,
+        )
+        .await;
+        let query = if flag.is_empty() {
+            "?view=main".to_owned()
+        } else {
+            "?view=main&include_system=true".to_owned()
+        };
+        let layout = ok(state, &channel_layout_path(&query), READ_TOKEN).await;
+        let mut main_ids: Vec<String> = main["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|m| m["id"].as_str().expect("id").to_owned())
+            .collect();
+        main_ids.reverse();
+        assert_eq!(
+            layout_ids(&layout),
+            main_ids,
+            "{stage} flag={flag}: layout and timeline disagree: {layout} {main}"
+        );
+        assert_eq!(
+            layout["total"].as_u64().expect("total"),
+            u64::try_from(main_ids.len()).expect("count"),
+            "{stage} flag={flag}: the total doesn't follow the rows: {layout}"
+        );
+        let system_bit = u64::from(vibe_talk::channel_layout::FLAG_SYSTEM);
+        for (id, flags) in layout_ids(&layout).iter().zip(layout_flags(&layout)) {
+            let row = main["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .find(|m| m["id"] == id.as_str())
+                .expect("the row");
+            assert_eq!(
+                flags & system_bit != 0,
+                row["thread"]["system"].is_object(),
+                "{stage} flag={flag} {id}: bit 9 and the stamp disagree: {flags} {row}"
+            );
+            if flags & system_bit != 0 {
+                let reading = u64::from(
+                    vibe_talk::channel_layout::FLAG_DONE
+                        | vibe_talk::channel_layout::FLAG_NOISE
+                        | vibe_talk::channel_layout::FLAG_BLANK,
+                );
+                assert_eq!(
+                    flags & reading,
+                    0,
+                    "{stage} {id}: a system row priced as read"
+                );
+            }
+        }
+        if !flag.is_empty() {
+            shown = Some(main);
+        }
+    }
+    shown.expect("the shown answer")
+}
+
+#[tokio::test]
+async fn a_weekly_thread_stays_infrastructure_until_the_owner_joins_it() {
+    // `#3453`, the sequence rather than the end state, because the layout
+    // hole for an unanswered root and the surfacing transition only show
+    // up this way. The surface walk above keeps the full both-flags
+    // coverage of a settled channel; this fixture checks what changes at
+    // each stage. Search, Discuss, autoplay and fold-read belong to later
+    // slices and aren't asserted here, though the request plants a
+    // hashtag and a document link for slice 2 to find.
+    let (state, fake, clock, _dir) = slack_system_sequence_deployment("system-sequence").await;
+    let channel = ChannelId(SLACK_CH.to_owned());
+    let weekly = slack_fake::ts(600, 0);
+    let ordinary = slack_fake::ts(60, 0);
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let main = |flag: &str| path(SLACK_CH, &format!("/timeline?view=main&limit=50{flag}"));
+    let thread = |flag: &str| {
+        path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={weekly}&limit=50{flag}"),
+        )
+    };
+
+    // Two derived-title conversations stand beside the real thread for
+    // the whole sequence (`#3470`): a long root with the fixed title on
+    // its first line, and one under a leading quote. This server derives
+    // exactly the fixed title from both, so any surface reading a
+    // summary title directly would class the conversation whole.
+    let derived = [slack_fake::ts(240, 0), slack_fake::ts(360, 0)];
+    fake.with(|fixture| {
+        let history = fixture.history.get_mut(SLACK_CH).expect("the channel");
+        history.push(slack_fake::profiled(
+            &slack_fake::ts(240, 0),
+            "UADA00001",
+            "Ada",
+            &format!(
+                "{title}\n{}",
+                "please hide this whole conversation, it is about the feature itself. ".repeat(20)
+            ),
+        ));
+        history.push(slack_fake::profiled(
+            &slack_fake::ts(360, 0),
+            "UADA00001",
+            "Ada",
+            &format!("> quoted\n{title}\nand what it means for us"),
+        ));
+        for (root, at) in [(240, 270), (360, 390)] {
+            slack_fake::add_reply_message(
+                fixture,
+                SLACK_CH,
+                &slack_fake::ts(root, 0),
+                slack_fake::profiled(
+                    &slack_fake::ts(at, 0),
+                    "UADA00001",
+                    "Ada",
+                    "a reply in an ordinary conversation",
+                ),
+            );
+        }
+    });
+
+    // 1. The root alone. Its copy writes no thread column, which is how
+    // layout used to count it while the timeline hid it. Layout comes
+    // before any timeline read here, since the resolved classifier has
+    // to hide a title nobody has recorded yet.
+    fill_system_stage(
+        &state,
+        &clock,
+        &[ordinary.clone(), derived[0].clone(), derived[1].clone()],
+    )
+    .await;
+    let first_layout = ok(&state, &channel_layout_path("?view=main"), READ_TOKEN).await;
+    assert!(
+        !layout_ids(&first_layout).contains(&system_id(600).0),
+        "layout counted a title-only root no read had recorded: {first_layout}"
+    );
+    layout_agrees_with_main(&state, "root alone, before the store row").await;
+    let hidden = ok(&state, &main(""), WRITE_TOKEN).await;
+    assert!(
+        !texts(&hidden).iter().any(|t| t == &title),
+        "the lone root leaked: {hidden}"
+    );
+    assert!(texts(&hidden).iter().any(|t| t == "ordinary before"));
+    let row = state
+        .store
+        .system_thread(&channel, &weekly)
+        .await
+        .expect("reads")
+        .expect("the title was recorded");
+    assert_eq!(row.week.as_deref(), Some("2026-12-21"), "{row:?}");
+    assert_eq!(row.root_message_id, Some(system_id(600)), "{row:?}");
+    assert!(row.surfaced_ms.is_none(), "{row:?}");
+    let shown = ok(&state, &main("&include_system=true"), WRITE_TOKEN).await;
+    let root = system_row(&shown, 600);
+    assert_eq!(root["content"], title.as_str(), "{root}");
+    assert_eq!(root["thread"]["system"]["kind"], "glossary_definitions");
+    assert_eq!(root["thread"]["system"]["source"], "title", "{root}");
+    assert!(root["thread"].get("unread_count").is_none(), "{root}");
+    assert!(root["thread"].get("root_done").is_none(), "{root}");
+    for route in ["/messages?limit=50", "/page?limit=50"] {
+        let hidden = ok(&state, &path(SLACK_CH, route), WRITE_TOKEN).await;
+        assert!(
+            !texts(&hidden).iter().any(|t| t == &title),
+            "{route} leaked the lone root: {hidden}"
+        );
+    }
+    let hidden_layout = ok(&state, &channel_layout_path("?view=main"), READ_TOKEN).await;
+    let shown_layout = ok(
+        &state,
+        &channel_layout_path("?view=main&include_system=true"),
+        READ_TOKEN,
+    )
+    .await;
+    assert!(
+        !layout_ids(&hidden_layout).contains(&system_id(600).0),
+        "{hidden_layout}"
+    );
+    assert_eq!(
+        shown_layout["total"].as_u64().expect("total")
+            - hidden_layout["total"].as_u64().expect("total"),
+        1,
+        "the lone root leaves rows and total together: {hidden_layout} {shown_layout}"
+    );
+    let at = layout_ids(&shown_layout)
+        .iter()
+        .position(|id| id == &system_id(600).0)
+        .unwrap_or_else(|| panic!("the shown layout holds no root: {shown_layout}"));
+    let flags = layout_flags(&shown_layout)[at];
+    let reading = u64::from(
+        vibe_talk::channel_layout::FLAG_DONE
+            | vibe_talk::channel_layout::FLAG_NOISE
+            | vibe_talk::channel_layout::FLAG_BLANK,
+    );
+    assert_eq!(flags & reading, 0, "a shown root priced as read: {flags}");
+    // An unanswered root isn't a thread record yet, so neither the
+    // thread count nor the newest thread activity moves in either flag
+    // state. The counts get their check once there's a thread to count.
+    let hidden = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=threads&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let shown = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            "/timeline?view=threads&limit=50&include_system=true",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        hidden["channel_summary"], shown["channel_summary"],
+        "the lone root moved a thread count: {hidden} {shown}"
+    );
+
+    // 2. This server posts the request, as the account it posts as. That
+    // account is a named coding agent, so own-read can't take the
+    // envelope for the owner's words and surface the thread at once.
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(660, 0),
+                slack_fake::SELF_USER,
+                "vibe-talk",
+                "Definition request: what does gate mean here? #glossary https://example.com/docs/gate",
+            ),
+        );
+    });
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+    let detail = ok(&state, &thread(""), WRITE_TOKEN).await;
+    assert!(texts(&detail).is_empty(), "a deep link got in: {detail}");
+    assert!(
+        detail["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("Show system messages")),
+        "{detail}"
+    );
+    let detail = ok(&state, &thread("&include_system=true"), WRITE_TOKEN).await;
+    assert_eq!(
+        texts(&detail)[0],
+        title,
+        "the thread opens on its root: {detail}"
+    );
+    assert!(texts(&detail)[1].contains("Definition request"), "{detail}");
+    assert!(
+        system_row(&detail, 660)["thread"]["system"].is_object(),
+        "{detail}"
+    );
+    assert!(
+        state
+            .store
+            .system_thread(&channel, &weekly)
+            .await
+            .expect("reads")
+            .is_some_and(|row| row.surfaced_ms.is_none()),
+        "this server's own request surfaced its thread"
+    );
+    layout_agrees_with_main(&state, "the request").await;
+
+    // 3. A coordinator answers, with its placeholder still standing, and
+    // ordinary work lands after the exchange. The placeholder pair is
+    // the point: the ordinary thread's is noise, and the weekly
+    // thread's can't be, or bankruptcy and read state would treat
+    // infrastructure as a message with nothing in it.
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(&slack_fake::ts(690, 0), SYSTEM_APP, "agent", "_Working…_"),
+        );
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(720, 0),
+                SYSTEM_APP,
+                "agent",
+                "Definition answer: a gate is the validation run a change passes.",
+            ),
+        );
+        fixture
+            .history
+            .get_mut(SLACK_CH)
+            .expect("the channel")
+            .push(slack_fake::profiled(
+                &slack_fake::ts(960, 0),
+                "UADA00001",
+                "Ada",
+                "ordinary after",
+            ));
+    });
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+    let flat = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=flat&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        !texts(&flat).iter().any(|t| t == &title
+            || t.contains("Definition request")
+            || t.contains("Definition answer")),
+        "flat leaked the exchange: {flat}"
+    );
+    let detail = ok(&state, &thread("&include_system=true"), WRITE_TOKEN).await;
+    assert_eq!(
+        texts(&detail).len(),
+        4,
+        "root, request, placeholder, answer: {detail}"
+    );
+    let placeholder = system_row(&detail, 690);
+    assert!(
+        placeholder["content"]
+            .as_str()
+            .is_some_and(|t| t.contains("Working")),
+        "{placeholder}"
+    );
+    assert!(
+        placeholder.get("noise").is_none(),
+        "the stronger rule didn't hold end to end: {placeholder}"
+    );
+    assert!(placeholder["thread"]["system"].is_object(), "{placeholder}");
+    let control = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={ordinary}&limit=50"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        system_row(&control, 120)["noise"],
+        true,
+        "the same placeholder in an ordinary thread isn't noise, so the pair proves nothing: {control}"
+    );
+    // Now there's a thread to count. Row counts and the newest thread
+    // activity follow the rows when shown, while unread never does.
+    let hidden = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=threads&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let shown = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            "/timeline?view=threads&limit=50&include_system=true",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        hidden["channel_summary"]["unread_reply_count"],
+        shown["channel_summary"]["unread_reply_count"],
+        "{hidden} {shown}"
+    );
+    assert_eq!(
+        hidden["channel_summary"]["unread_exact"], shown["channel_summary"]["unread_exact"],
+        "a shown system thread made the summary inexact: {shown}"
+    );
+    let hidden_count = hidden["channel_summary"]["thread_count"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no thread count: {hidden}"));
+    let shown_count = shown["channel_summary"]["thread_count"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no thread count: {shown}"));
+    assert_eq!(shown_count - hidden_count, 1, "{hidden} {shown}");
+    let hidden_at = hidden["channel_summary"]["latest_activity_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no latest activity: {hidden}"));
+    let shown_at = shown["channel_summary"]["latest_activity_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no latest activity: {shown}"));
+    assert!(
+        shown_at > hidden_at,
+        "the answer is the newest thread activity: {hidden} {shown}"
+    );
+    layout_agrees_with_main(&state, "the answer").await;
+    // The derived conversations class nowhere: summary lists included,
+    // where their titles are exactly the fixed one.
+    for flag in ["", "&include_system=true"] {
+        let threads = ok(
+            &state,
+            &path(SLACK_CH, &format!("/timeline?view=threads&limit=50{flag}")),
+            WRITE_TOKEN,
+        )
+        .await;
+        for id in &derived {
+            let summary = threads["threads"]
+                .as_array()
+                .expect("threads")
+                .iter()
+                .find(|summary| summary["id"] == id.as_str())
+                .unwrap_or_else(|| panic!("derived {id} missing{flag}: {threads}"));
+            assert_eq!(
+                summary["title"],
+                title.as_str(),
+                "the fixture stopped deriving: {summary}"
+            );
+            assert!(
+                summary.get("system").is_none(),
+                "a derived title classed: {summary}"
+            );
+            assert!(
+                summary["root"]["thread"].get("system").is_none(),
+                "{summary}"
+            );
+            assert!(
+                summary["unread_count"].is_u64(),
+                "ordinary, so it can be unread: {summary}"
+            );
+            assert!(
+                state
+                    .store
+                    .system_thread(&channel, id)
+                    .await
+                    .expect("reads")
+                    .is_none(),
+                "a derived title was recorded"
+            );
+        }
+        let flat = ok(
+            &state,
+            &path(SLACK_CH, &format!("/timeline?view=flat&limit=50{flag}")),
+            WRITE_TOKEN,
+        )
+        .await;
+        for at in [240, 270, 360, 390] {
+            assert!(
+                system_row(&flat, at)["thread"].get("system").is_none(),
+                "derived {at} stamped in flat{flag}"
+            );
+        }
+    }
+
+    // 4. The reader tries to be done with it. A fold-read batch names
+    // every system id, the cursor is sent a shown envelope, and then
+    // bankruptcy runs both ways — the answer itself as the boundary
+    // first, so the second run through the ordinary message after the
+    // exchange still has something of its own to clear. The store is
+    // read directly, since a payload could drop a mark it had written.
+    let exchange: Vec<String> = [600, 660, 690, 720]
+        .iter()
+        .map(|at| system_id(*at).0)
+        .collect();
+    let (status, body) = post(
+        &state,
+        &path(SLACK_CH, "/dismiss"),
+        &serde_json::json!({ "messages": exchange }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 0, "a dismissal kept infrastructure: {body}");
+    assert!(
+        state
+            .store
+            .dismissals(&channel)
+            .await
+            .expect("reads")
+            .is_empty(),
+        "the store holds a system mark"
+    );
+    let (status, marked) = post(
+        &state,
+        &path(SLACK_CH, "/read"),
+        &serde_json::json!({ "message_id": system_id(0).0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{marked}");
+    assert_eq!(marked["applied"], true, "{marked}");
+    let (status, refused) = post(
+        &state,
+        &path(SLACK_CH, "/read"),
+        &serde_json::json!({ "message_id": system_id(720).0, "thread_id": weekly }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(
+        refused["applied"], false,
+        "the cursor moved onto an answer: {refused}"
+    );
+    assert_eq!(
+        refused["mark"]["last_read"],
+        system_id(0).0.as_str(),
+        "a refused mark answers the standing one: {refused}"
+    );
+    assert_eq!(refused["epoch"], marked["epoch"], "{refused}");
+
+    // The answer as the boundary stays valid — the bankruptcy window is
+    // unfiltered — while nothing beside it gets recorded. What clears is
+    // the ordinary work up to it, and the ordinary placeholder doesn't,
+    // because noise never did.
+    let (status, body) = post(
+        &state,
+        &path(SLACK_CH, "/dismiss"),
+        &serde_json::json!({ "through": system_id(720).0, "limit": 50 }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a system boundary wasn't valid: {body}"
+    );
+    assert_eq!(
+        cleared_ids(&body),
+        [
+            system_id(0).0,
+            system_id(60).0,
+            system_id(180).0,
+            system_id(240).0,
+            system_id(270).0,
+            system_id(360).0,
+            system_id(390).0
+        ],
+        "{body}"
+    );
+    // Then through the ordinary message past the exchange, which is how
+    // a reader actually reaches it: the exchange is inside the window
+    // this time, and it still comes out unrecorded.
+    let (status, body) = post(
+        &state,
+        &path(SLACK_CH, "/dismiss"),
+        &serde_json::json!({ "through": system_id(960).0, "limit": 50 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(cleared_ids(&body), [system_id(960).0], "{body}");
+    let held = state.store.dismissals(&channel).await.expect("reads");
+    for at in [600, 660, 690, 720, 120] {
+        assert!(
+            !held.contains(&system_id(at)),
+            "{at} took read state: {held:?}"
+        );
+    }
+    layout_agrees_with_main(&state, "after the dismissal attempts").await;
+    for at in [0, 60, 180, 960] {
+        assert!(
+            held.contains(&system_id(at)),
+            "{at} wasn't cleared: {held:?}"
+        );
+    }
+
+    // 5. A week later, with the thread still infrastructure. Hiding it
+    // never archived it and nothing above managed to dismiss it, so
+    // unhiding shows the whole exchange in order, still marked and
+    // still carrying no read state. This has to come before the owner's
+    // reply to mean anything: once the thread surfaces, the flag isn't
+    // what's showing it.
+    clock.advance(7 * 24 * HOUR);
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+    let hidden = ok(&state, &main(""), WRITE_TOKEN).await;
+    assert!(!texts(&hidden).iter().any(|t| t == &title), "{hidden}");
+    let shown = ok(&state, &main("&include_system=true"), WRITE_TOKEN).await;
+    assert!(
+        system_row(&shown, 600)["thread"]["system"].is_object(),
+        "{shown}"
+    );
+    let detail = ok(&state, &thread("&include_system=true"), WRITE_TOKEN).await;
+    let seen = texts(&detail);
+    assert_eq!(seen.len(), 4, "{detail}");
+    assert_eq!(seen[0], title, "{detail}");
+    assert!(seen[1].contains("Definition request"), "{detail}");
+    assert!(seen[2].contains("Working"), "{detail}");
+    assert!(seen[3].contains("Definition answer"), "{detail}");
+    assert!(
+        detail["dismissed"].as_array().is_some_and(Vec::is_empty),
+        "the exchange came back greyed: {detail}"
+    );
+    let flat = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=flat&limit=50&include_system=true"),
+        WRITE_TOKEN,
+    )
+    .await;
+    for at in [600, 660, 690, 720] {
+        let row = system_row(&flat, at);
+        assert!(row["thread"]["system"].is_object(), "{at}: {row}");
+    }
+    layout_agrees_with_main(&state, "a week later").await;
+    // Pins beside it: the weekly thread and a derived one, explicit pins
+    // both, so the list has to drop one before paging and keep the other
+    // ordinary in either flag state.
+    for id in [&weekly, &derived[0]] {
+        let (status, body) = put(
+            &state,
+            &path(SLACK_CH, &format!("/thread-pins/{id}")),
+            &serde_json::json!({ "pinned": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    for flag in ["", "&include_system=true"] {
+        let pinned = ok(
+            &state,
+            &path(SLACK_CH, &format!("/pinned-threads?limit=50{flag}")),
+            WRITE_TOKEN,
+        )
+        .await;
+        let ids: Vec<&str> = pinned["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .map(|summary| summary["id"].as_str().expect("id"))
+            .collect();
+        assert!(
+            ids.contains(&derived[0].as_str()),
+            "derived pin lost{flag}: {pinned}"
+        );
+        assert_eq!(
+            ids.contains(&weekly.as_str()),
+            !flag.is_empty(),
+            "the weekly pin{flag}: {pinned}"
+        );
+        let summary = pinned["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .find(|summary| summary["id"] == derived[0].as_str())
+            .expect("derived summary");
+        assert!(summary.get("system").is_none(), "{summary}");
+    }
+
+    // The message-labels list looks its bare ids up the same way: a
+    // label on the answer leaves with the thread, one on a derived
+    // conversation doesn't, and the revision doesn't move.
+    for at in [720, 270] {
+        let (status, body) = put(
+            &state,
+            &path(SLACK_CH, &format!("/message-labels/{}", system_id(at).0)),
+            &serde_json::json!({ "name": "#kept" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let hidden = ok(&state, &path(SLACK_CH, "/message-labels"), READ_TOKEN).await;
+    let shown = ok(
+        &state,
+        &path(SLACK_CH, "/message-labels?include_system=true"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(hidden["revision"], shown["revision"], "{hidden} {shown}");
+    let labelled = |body: &Value| -> Vec<String> {
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|m| m["message_id"].as_str().expect("id").to_owned())
+            .collect()
+    };
+    assert_eq!(labelled(&hidden), [system_id(270).0], "{hidden}");
+    assert!(labelled(&shown).contains(&system_id(720).0), "{shown}");
+
+    // 6. The owner replies in Slack, which is the inbound half: the
+    // strict test names the owner's own account, and the read that
+    // first meets the reply is the one that answers with it. Surfaced
+    // means ordinary, so the flag stops mattering and the row stays in
+    // the store for the week's thread to be found by.
+    let owner_at = 7 * 24 * 3_600 + 1_020;
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(owner_at, 0),
+                SYSTEM_OWNER,
+                "Ada Lovelace",
+                "Thanks, that definition works for me.",
+            ),
+        );
+    });
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+    // The thread read is the one that meets the reply — a Main page
+    // holds roots, so it can't — and it answers with the exchange
+    // rather than making the next read the first to show it.
+    let detail = ok(&state, &thread(""), WRITE_TOKEN).await;
+    let seen = texts(&detail);
+    assert_eq!(seen.len(), 5, "{detail}");
+    assert!(seen[3].contains("Definition answer"), "{detail}");
+    assert!(seen[4].contains("that definition works"), "{detail}");
+    let body = ok(&state, &main(""), WRITE_TOKEN).await;
+    let root = system_row(&body, 600);
+    assert!(
+        root["thread"].get("system").is_none(),
+        "the surfaced thread kept its stamp: {root}"
+    );
+    assert!(
+        root["thread"]["unread_count"].is_u64(),
+        "ordinary again, so it can be waiting on the owner: {root}"
+    );
+    assert!(
+        state
+            .store
+            .system_thread(&channel, &weekly)
+            .await
+            .expect("reads")
+            .is_some_and(
+                |row| row.surfaced_ms.is_some() && row.week.as_deref() == Some("2026-12-21")
+            ),
+        "the row went with the surfacing"
+    );
+    // Own-read starts the owner's own reply Done, which is ordinary
+    // behaviour for a thread the owner joined. What mustn't have moved
+    // is the exchange before it.
+    let held = state.store.dismissals(&channel).await.expect("reads");
+    for at in [600, 660, 690, 720] {
+        assert!(
+            !held.contains(&system_id(at)),
+            "surfacing greyed {at}: {held:?}"
+        );
+    }
+    // A title re-read can't re-hide it.
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+    let body = ok(&state, &main(""), WRITE_TOKEN).await;
+    assert!(
+        system_row(&body, 600)["thread"].get("system").is_none(),
+        "{body}"
+    );
+    let layout = ok(&state, &channel_layout_path("?view=main"), READ_TOKEN).await;
+    assert!(
+        layout_ids(&layout).contains(&system_id(600).0),
+        "layout still hid a surfaced root: {layout}"
+    );
+    layout_agrees_with_main(&state, "surfaced").await;
+}
+
+#[tokio::test]
+async fn a_page_reply_surfaces_the_weekly_thread_even_when_only_its_first_part_lands() {
+    // `#3453`, the post path through the route the page actually uses. A
+    // page reply goes out as the bot, so no inbound test can surface
+    // this — the origin on the post is the only thing that knows. The
+    // partial post is the case worth proving here rather than in ops
+    // alone, because the route answers 207 for it and a caller reading
+    // only the status could think nothing joined anything. The fake can
+    // fail a chosen `chat.postMessage`, which is what makes this real.
+    let (state, fake, clock, _dir) = slack_system_sequence_deployment("system-page-post").await;
+    let channel = ChannelId(SLACK_CH.to_owned());
+    let weekly = slack_fake::ts(600, 0);
+    let next_week = slack_fake::ts(900, 0);
+    fake.with(|fixture| {
+        fixture
+            .history
+            .get_mut(SLACK_CH)
+            .expect("the channel")
+            .push(slack_fake::profiled(
+                &next_week,
+                slack_fake::SELF_USER,
+                "vibe-talk",
+                &vibe_talk::system_threads::glossary_definition_title("2026-12-28"),
+            ));
+    });
+    fill_system_stage(&state, &clock, &[]).await;
+    let hidden = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        !texts(&hidden).iter().any(|t| t.contains("glossary")),
+        "both weeks should start hidden: {hidden}"
+    );
+    let surfaced = |state: &AppState, thread: String| {
+        let state = state.clone();
+        let channel = channel.clone();
+        async move {
+            state
+                .store
+                .system_thread(&channel, &thread)
+                .await
+                .expect("reads")
+                .is_some_and(|row| row.surfaced_ms.is_some())
+        }
+    };
+
+    let (status, body) = post(
+        &state,
+        &path(SLACK_CH, "/reply"),
+        &serde_json::json!({
+            "text": "I have a question about this definition.",
+            "thread_id": weekly,
+            "idempotency_key": "page-join",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        surfaced(&state, weekly.clone()).await,
+        "a page reply didn't surface the thread it joined"
+    );
+    let main = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        system_row(&main, 600)["thread"].get("system").is_none(),
+        "{main}"
+    );
+    assert!(
+        !texts(&main).iter().any(|t| t.contains("2026-12-28")),
+        "the other week is still infrastructure: {main}"
+    );
+
+    // A long reply whose second part never lands. Its exit skips
+    // own-read settling, so nothing else would ever surface this.
+    let calls = fake.calls("chat.postMessage");
+    fake.with(|fixture| fixture.fail_posts = vec![calls + 2]);
+    let long = "The owner has a lot to say about this definition, and the second part of it is not going to land. ".repeat(120);
+    let (status, body) = post(
+        &state,
+        &path(SLACK_CH, "/reply"),
+        &serde_json::json!({
+            "text": long,
+            "thread_id": next_week,
+            "idempotency_key": "page-partial-join",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::MULTI_STATUS,
+        "the fixture didn't split and fail where it should: {body}"
+    );
+    assert_eq!(body["posted"], 1, "{body}");
+    assert_eq!(body["error"], "partially_posted", "{body}");
+    assert!(
+        surfaced(&state, next_week).await,
+        "a part that landed didn't join the thread"
+    );
+    let main = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        system_row(&main, 900)["thread"].get("system").is_none(),
+        "the partially answered week stayed hidden: {main}"
+    );
+}
+
+/// Open a live stream through the router. Copied from `tests/live.rs`,
+/// whose readers are private to that module: an SSE body never ends, so
+/// frames are read incrementally inside a timeout.
+async fn open_stream(state: &AppState, uri: &str) -> Body {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("authorization", format!("Bearer {READ_TOKEN}"))
+        .body(Body::empty())
+        .expect("request");
+    let response = vibe_talk::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("the router answers");
+    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    response.into_body()
+}
+
+/// Read stream frames until `needle` arrives, or fail by timing out.
+/// Reading to a known ordinary message behind the system traffic is
+/// what lets an absent envelope mean suppressed rather than late.
+async fn read_stream_until(body: &mut Body, needle: &str) -> String {
+    let mut text = String::new();
+    while !text.contains(needle) {
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .unwrap_or_else(|_| panic!("no {needle:?} within five seconds; so far: {text:?}"))
+            .expect("the stream ended first")
+            .expect("the frame is readable");
+        if let Some(data) = frame.data_ref() {
+            text.push_str(&String::from_utf8_lossy(data));
+        }
+    }
+    text
+}
+
+#[tokio::test]
+async fn a_behind_read_publishes_the_answer_to_only_the_subscriber_who_asked_for_it() {
+    // `#3453`, live egress from a real Slack read rather than a message
+    // handed to the hub. `tests/live.rs` already proves the gate on both
+    // streams and the threads event; what it can't prove is that a
+    // behind read of this channel classes what it found before it
+    // publishes it, which is where a shown summary would pick up an
+    // unread count. Nothing here calls `publish` by hand.
+    let (state, fake, clock, _dir) = slack_system_sequence_deployment("system-live").await;
+    let weekly = slack_fake::ts(600, 0);
+    let ordinary = slack_fake::ts(60, 0);
+    fill_system_stage(&state, &clock, std::slice::from_ref(&ordinary)).await;
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    filled(&state).await;
+
+    let mut hidden = open_stream(&state, &path(SLACK_CH, "/stream")).await;
+    let mut shown = open_stream(&state, &path(SLACK_CH, "/stream?include_system=true")).await;
+
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(720, 0),
+                SYSTEM_APP,
+                "agent",
+                "Definition answer: a gate is the validation run a change passes.",
+            ),
+        );
+        fixture
+            .history
+            .get_mut(SLACK_CH)
+            .expect("the channel")
+            .push(slack_fake::profiled(
+                &slack_fake::ts(960, 0),
+                "UADA00001",
+                "Ada",
+                "ordinary after",
+            ));
+    });
+    // Ordinary page reads. Each answers from the copy and reads behind
+    // it, and the behind page is what publishes.
+    clock.advance(MINUTE);
+    ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={weekly}&limit=50&include_system=true"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    ok(
+        &state,
+        &path(
+            SLACK_CH,
+            "/timeline?view=threads&limit=50&include_system=true",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    filled(&state).await;
+
+    // Messages and threads travel on separate broadcast channels, so
+    // their order on one stream isn't promised: read until both have
+    // landed, or a summary arriving second proves nothing.
+    let mut text = read_stream_until(&mut hidden, "ordinary after").await;
+    if !text.contains("event: threads") {
+        text.push_str(&read_stream_until(&mut hidden, "event: threads").await);
+    }
+    assert!(
+        !text.contains("Definition answer") && !text.contains("glossary definitions"),
+        "system traffic reached a subscriber who didn't ask: {text:?}"
+    );
+    let mut text = read_stream_until(&mut shown, "ordinary after").await;
+    if !text.contains("event: threads") {
+        text.push_str(&read_stream_until(&mut shown, "event: threads").await);
+    }
+    assert!(
+        text.contains("Definition answer"),
+        "the shown subscriber never got the answer live: {text:?}"
+    );
+    // The answer arrived marked, and no summary of it carried an unread
+    // count — the stamp has to land ahead of the facts for that.
+    let payloads: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|json| serde_json::from_str(json.trim()).ok())
+        .collect();
+    let answer = payloads
+        .iter()
+        .find(|payload| payload["message"]["id"] == system_id(720).0.as_str())
+        .unwrap_or_else(|| panic!("no answer event: {text:?}"));
+    assert!(
+        answer["message"]["thread"]["system"].is_object(),
+        "a shown envelope arrived unmarked: {answer}"
+    );
+    assert!(answer["message"].get("noise").is_none(), "{answer}");
+    let mut summaries = 0;
+    for payload in &payloads {
+        for summary in payload["threads"].as_array().into_iter().flatten() {
+            if summary["id"] == weekly.as_str() {
+                summaries += 1;
+                assert!(summary["system"].is_object(), "{summary}");
+                assert!(
+                    summary.get("unread_count").is_none(),
+                    "a live summary counted infrastructure as unread: {summary}"
+                );
+            }
+        }
+    }
+    assert!(
+        summaries > 0,
+        "no threads event arrived, so the summary check proved nothing: {text:?}"
+    );
+}
+
+// --- `#3453`: the edges a review of slice 1 found, at route level ---
+
+#[tokio::test]
+async fn a_dismissal_from_before_classification_doesnt_grey_the_thread_the_owner_joins() {
+    // `#3453`. The mark lands before this server has filled a cache or
+    // recorded a title, so the route can't know 600 and 720 are
+    // infrastructure and quite rightly keeps them. Surfacing mustn't bring
+    // them back, while a dismissal made after the owner joins has to stand,
+    // including a second dismissal of an envelope that already carried one
+    // of the old marks.
+    //
+    // This fixture has only one system thread, which matters here: after
+    // the owner joins, a filter gated on unsurfaced system traffic would
+    // skip the case altogether.
+    let (state, fake, clock, _dir) = slack_system_sequence_deployment("system-legacy-marks").await;
+    let channel = ChannelId(SLACK_CH.to_owned());
+    let weekly = slack_fake::ts(600, 0);
+    let ordinary = slack_fake::ts(60, 0);
+    let owner_at = 1_020;
+    let main_path = path(SLACK_CH, "/timeline?view=main&limit=50");
+    let thread_path = path(
+        SLACK_CH,
+        &format!("/timeline?view=thread&thread_id={weekly}&limit=50"),
+    );
+
+    fn string_ids(value: &Value) -> Vec<String> {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("no id list: {value}"))
+            .iter()
+            .map(|id| id.as_str().expect("an id").to_owned())
+            .collect()
+    }
+    let card = |body: &Value| {
+        body["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .find(|thread| thread["id"] == weekly.as_str())
+            .unwrap_or_else(|| panic!("no weekly card: {body}"))
+            .clone()
+    };
+    let assert_facts = |facts: &Value, unread: u64, done: u64, root_done: bool| {
+        assert_eq!(facts["unread_count"], unread, "{facts}");
+        assert_eq!(facts["replies_done"], done, "{facts}");
+        assert_eq!(facts["root_done"], root_done, "{facts}");
+    };
+    let done_bit = |layout: &Value, offset: i64| {
+        let at = layout_ids(layout)
+            .iter()
+            .position(|id| id == &system_id(offset).0)
+            .unwrap_or_else(|| panic!("layout holds no {offset}: {layout}"));
+        layout_flags(layout)[at] & u64::from(vibe_talk::channel_layout::FLAG_DONE) != 0
+    };
+
+    // Slack already holds the exchange. This server hasn't met it.
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(660, 0),
+                slack_fake::SELF_USER,
+                "vibe-talk",
+                "Definition request: what does gate mean here? #glossary https://example.com/docs/gate",
+            ),
+        );
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(720, 0),
+                SYSTEM_APP,
+                "agent",
+                "Definition answer: a gate is the validation run a change passes.",
+            ),
+        );
+    });
+    assert!(
+        state
+            .store
+            .system_threads(&channel)
+            .await
+            .expect("reads")
+            .is_empty(),
+        "something classed the thread before the legacy marks"
+    );
+
+    // An ordinary main row, an ordinary reply, the weekly root and its
+    // answer go in one batch, so all four marks share an instant and the
+    // ordinary pair proves the timed filter isn't dropping every old mark.
+    let legacy: Vec<String> = [0, 180, 600, 720]
+        .iter()
+        .map(|at| system_id(*at).0)
+        .collect();
+    let (status, body) = post(
+        &state,
+        &path(SLACK_CH, "/dismiss"),
+        &serde_json::json!({ "messages": legacy }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(cleared_ids(&body), legacy, "{body}");
+    let marks = state.store.dismissal_marks(&channel).await.expect("reads");
+    let legacy_at = marks[0].at_ms;
+    assert!(
+        marks.iter().all(|mark| mark.at_ms == legacy_at),
+        "{marks:?}"
+    );
+
+    // The store stamps marks and surfacings with real time, while
+    // `fill_system_stage` moves only the cache's manual clock. Wait for the
+    // real clock to pass the mark rather than guessing at a sleep.
+    while vibe_talk::store::now_ms() <= legacy_at {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // Now the server meets the thread. The internal fill classes nothing;
+    // the HTTP read records the title, as in the sequence test.
+    fill_system_stage(&state, &clock, &[ordinary, weekly.clone()]).await;
+    let hidden = ok(&state, &main_path, WRITE_TOKEN).await;
+    assert!(
+        !texts(&hidden).iter().any(|t| t.contains("glossary")),
+        "{hidden}"
+    );
+    let row = state
+        .store
+        .system_thread(&channel, &weekly)
+        .await
+        .expect("reads")
+        .expect("the title was recorded");
+    assert!(row.surfaced_ms.is_none(), "{row:?}");
+
+    // The owner joins in Slack, and the unflagged thread read is the read
+    // that surfaces the thread and answers with it.
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(owner_at, 0),
+                SYSTEM_OWNER,
+                "Ada Lovelace",
+                "Thanks, that definition works for me.",
+            ),
+        );
+    });
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+    let detail = ok(&state, &thread_path, WRITE_TOKEN).await;
+    assert_eq!(texts(&detail).len(), 4, "{detail}");
+    // Own-read starts the owner's reply Done. Nothing else is greyed,
+    // though both legacy marks are still in the store.
+    assert_eq!(
+        string_ids(&detail["dismissed"]),
+        [system_id(owner_at).0],
+        "{detail}"
+    );
+
+    let rows = state.store.system_threads(&channel).await.expect("reads");
+    assert_eq!(
+        rows.len(),
+        1,
+        "surfaced-only, or a gate could hide this: {rows:?}"
+    );
+    let surfaced_ms = rows[0].surfaced_ms.expect("the owner joined");
+    assert!(surfaced_ms > legacy_at, "{rows:?}");
+
+    // Fresh reads for the counts, because the surfacing response counts
+    // thread facts before it settles own-read. Replies are 660, 720 and
+    // the owner's: two unread, one done, and the root isn't done.
+    let main = ok(&state, &main_path, WRITE_TOKEN).await;
+    assert_eq!(string_ids(&main["dismissed"]), [system_id(0).0], "{main}");
+    // 720 isn't a main row, so only the cache can place it for this list.
+    assert_eq!(
+        string_ids(&main["reply_dismissals"]["messages"]),
+        [system_id(owner_at).0, system_id(180).0, system_id(0).0],
+        "{main}"
+    );
+    let root = system_row(&main, 600);
+    assert!(root["thread"].get("system").is_none(), "{root}");
+    assert_facts(&root["thread"], 2, 1, false);
+
+    let threads = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=threads&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let weekly_card = card(&threads);
+    assert!(weekly_card.get("system").is_none(), "{weekly_card}");
+    assert_facts(&weekly_card, 2, 1, false);
+
+    // `/messages` goes through `dismissed_within`, not the timeline's
+    // read state, so it wants its own check.
+    let messages = ok(&state, &path(SLACK_CH, "/messages?limit=50"), WRITE_TOKEN).await;
+    let dismissed = string_ids(&messages["dismissed"]);
+    for at in [600, 720] {
+        assert!(!dismissed.contains(&system_id(at).0), "{at}: {messages}");
+    }
+    assert!(dismissed.contains(&system_id(0).0), "{messages}");
+
+    let layout = ok(&state, &channel_layout_path("?view=main"), READ_TOKEN).await;
+    assert!(!done_bit(&layout, 600), "{layout}");
+    // The positive control in the same answer: the bit does work.
+    assert!(done_bit(&layout, 0), "{layout}");
+
+    // A different envelope, dismissed now that the thread is ordinary.
+    let (status, body) = post(
+        &state,
+        &path(SLACK_CH, "/dismiss"),
+        &serde_json::json!({ "messages": [system_id(660).0] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 1, "{body}");
+    let main = ok(&state, &main_path, WRITE_TOKEN).await;
+    assert_eq!(
+        string_ids(&main["reply_dismissals"]["messages"]),
+        [
+            system_id(owner_at).0,
+            system_id(660).0,
+            system_id(180).0,
+            system_id(0).0
+        ],
+        "a post-surfacing mark didn't stand, or a legacy one joined it: {main}"
+    );
+    assert_facts(&system_row(&main, 600)["thread"], 1, 2, false);
+
+    // The trap. A repeated dismissal doesn't move `at_ms` in either
+    // backend, so without renewal this route would report success and
+    // every later read would show the root and answer unread again. The
+    // count in the response can't catch that; the reads below can.
+    let (status, body) = post(
+        &state,
+        &path(SLACK_CH, "/dismiss"),
+        &serde_json::json!({ "messages": [system_id(600).0, system_id(720).0] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 2, "{body}");
+    let marks = state.store.dismissal_marks(&channel).await.expect("reads");
+    for at in [600, 720] {
+        let mark = marks
+            .iter()
+            .find(|mark| mark.message == system_id(at))
+            .unwrap_or_else(|| panic!("no mark for {at}: {marks:?}"));
+        assert!(
+            mark.at_ms > surfaced_ms,
+            "{at} kept its legacy instant: {mark:?}"
+        );
+    }
+
+    let detail = ok(&state, &thread_path, WRITE_TOKEN).await;
+    assert_eq!(
+        string_ids(&detail["dismissed"]),
+        [
+            system_id(owner_at).0,
+            system_id(720).0,
+            system_id(660).0,
+            system_id(600).0
+        ],
+        "{detail}"
+    );
+    let main = ok(&state, &main_path, WRITE_TOKEN).await;
+    assert_eq!(
+        string_ids(&main["dismissed"]),
+        [system_id(600).0, system_id(0).0],
+        "{main}"
+    );
+    assert_eq!(
+        string_ids(&main["reply_dismissals"]["messages"]),
+        [
+            system_id(owner_at).0,
+            system_id(720).0,
+            system_id(660).0,
+            system_id(600).0,
+            system_id(180).0,
+            system_id(0).0
+        ],
+        "{main}"
+    );
+    assert_facts(&system_row(&main, 600)["thread"], 0, 3, true);
+    let threads = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=threads&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_facts(&card(&threads), 0, 3, true);
+    let layout = ok(&state, &channel_layout_path("?view=main"), READ_TOKEN).await;
+    assert!(done_bit(&layout, 600), "{layout}");
+}
+
+#[tokio::test]
+async fn a_transcript_day_hides_a_sent_system_message_until_asked() {
+    // `#3453`. The transcript fixture fills nothing before it returns, so
+    // this test can give its trace a weekly neighbour first and leave every
+    // shared count alone. The coordinator's v2 entry names the definition
+    // answer it sent, at 690 between the two entries, which is what makes
+    // the shown answer prove time ordering rather than appending. The
+    // ordinary "message 1" reference stays as the control.
+    let (state, fake, clock, _dir) = slack_transcript_deployment("transcript-system-sent").await;
+    let weekly = slack_fake::ts(300, 0);
+    fake.with(|fixture| {
+        fixture
+            .history
+            .get_mut(SLACK_CH)
+            .expect("the channel")
+            .push(slack_fake::profiled(
+                &weekly,
+                "UVIBETALK",
+                "vibe-talk",
+                &vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
+            ));
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(690, 0),
+                "ULIAISON1",
+                "liaison-bot",
+                "definition answer",
+            ),
+        );
+        // Replies stand in insertion order here: 660, then the v2 entry at 720.
+        let entry = &mut fixture
+            .replies
+            .get_mut(&(SLACK_CH.to_owned(), slack_fake::ts(600, 0)))
+            .expect("the trace replies")[1];
+        entry["metadata"]["event_payload"]["sent"]
+            .as_array_mut()
+            .expect("v2 sent references")
+            .push(serde_json::json!({
+                "thread": weekly,
+                "msg": slack_fake::ts(690, 0),
+                "ts": slack_fake::ts(690, 0),
+                "chars": 17,
+            }));
+    });
+
+    // Internal reads fill the copy without classifying it, and the HTTP
+    // Main read records the weekly title. The day route classes its own
+    // page only, so an unrecorded title wouldn't test the filter at all.
+    clock.advance(MINUTE);
+    in_band(&state, SLACK_CH, ask(TimelineView::Main, 50)).await;
+    in_band(
+        &state,
+        SLACK_CH,
+        vibe_talk::threads::TimelineRequest {
+            thread_id: Some(weekly.clone()),
+            ..ask(TimelineView::Thread, 50)
+        },
+    )
+    .await;
+    filled(&state).await;
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    filled(&state).await;
+
+    // Guards, so a missing answer below means filtering rather than setup.
+    let channel = ChannelId(SLACK_CH.to_owned());
+    assert!(
+        state
+            .store
+            .system_thread(&channel, &weekly)
+            .await
+            .expect("reads")
+            .is_some(),
+        "the Main read didn't record the weekly title"
+    );
+    assert!(
+        state
+            .message_cache
+            .held_message(&channel, &system_id(690))
+            .await
+            .is_some(),
+        "the copy doesn't hold the definition answer"
+    );
+
+    let root_a = slack_fake::ts(600, 0);
+    let day = |query: &str| format!("/api/v1/transcripts/{SLACK_CH}/{root_a}?limit=50{query}");
+    let hidden = day_window(&state, &day(""), &root_a, 50).await;
+    settled(&state).await;
+    for body in [
+        hidden,
+        ok(&state, &day("&include_system=false"), WRITE_TOKEN).await,
+    ] {
+        assert_eq!(
+            texts(&body),
+            [
+                "message 1",
+                "liaison main session trace, 2026-11-18 ET",
+                "thinking about the cache",
+                "still thinking",
+            ],
+            "{body}"
+        );
+        assert_eq!(body["returned"], 4, "{body}");
+    }
+
+    let shown = ok(&state, &day("&include_system=true"), WRITE_TOKEN).await;
+    assert_eq!(
+        texts(&shown),
+        [
+            "message 1",
+            "liaison main session trace, 2026-11-18 ET",
+            "thinking about the cache",
+            "definition answer",
+            "still thinking",
+        ],
+        "shown, the answer stands where it happened: {shown}"
+    );
+    assert_eq!(shown["returned"], 5, "{shown}");
+    let answer = &shown["messages"][3];
+    assert_eq!(answer["id"], system_id(690).0.as_str(), "{shown}");
+    assert_eq!(answer["sent_vestigial"], true, "{shown}");
+    assert_eq!(answer["thread"]["id"], weekly.as_str(), "{shown}");
+    assert_eq!(
+        answer["thread"]["system"],
+        serde_json::json!({"kind": "glossary_definitions", "source": "title"}),
+        "{shown}"
+    );
+    assert!(answer["thread"].get("class").is_none(), "{shown}");
+    assert_eq!(shown["messages"][0]["sent_vestigial"], true, "{shown}");
+    assert!(
+        shown["messages"][0]["thread"].get("system").is_none(),
+        "the ordinary sent message took a stamp: {shown}"
+    );
+}
+
+/// One transcript day, taken past classification pending when the copy
+/// answered dated. Only the landed read can give a real 404, and the
+/// pending answer must carry nothing while it waits.
+async fn transcript_day_settled(state: &AppState, uri: &str, thread: &str) -> (StatusCode, Value) {
+    let (status, body) = call(state, uri, WRITE_TOKEN).await;
+    if status != StatusCode::OK || body["classification_pending"] != true {
+        return (status, body);
+    }
+    assert_eq!(body["messages"], serde_json::json!([]), "{body}");
+    assert_eq!(body["threads"], serde_json::json!([]), "{body}");
+    landed(
+        state,
+        &RefreshKey::timeline(
+            ChannelId(SLACK_CH.to_owned()),
+            TimelineView::Thread,
+            Some(thread),
+            50,
+        ),
+        None,
+    )
+    .await;
+    call(state, uri, WRITE_TOKEN).await
+}
+
+#[tokio::test]
+async fn a_thread_with_both_rows_is_system_until_the_owner_joins_it() {
+    // `#3453`. A root edited between the two fixed titles, or a
+    // trace-classed reply in the weekly thread, leaves both rows standing.
+    // Transcripts leave every view, so without the veto nothing would show
+    // this thread and the owner joining couldn't bring it back. Threads
+    // with `include_system=true` is the decisive check for that reason.
+    let (state, fake, clock, _dir) =
+        slack_system_sequence_deployment("system-transcript-veto").await;
+    let channel = ChannelId(SLACK_CH.to_owned());
+    let weekly = slack_fake::ts(600, 0);
+    let ordinary = slack_fake::ts(60, 0);
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(660, 0),
+                slack_fake::SELF_USER,
+                "vibe-talk",
+                "Definition request: what does gate mean here?",
+            ),
+        );
+        // Real trace metadata, so Slack classes the answer at ingest and the
+        // copy carries that class. The day route then has to clear a carried
+        // class rather than merely finding nothing there.
+        let mut answer = slack_fake::profiled(
+            &slack_fake::ts(720, 0),
+            SYSTEM_APP,
+            "agent",
+            "Definition answer: a gate is the validation run a change passes.",
+        );
+        answer["metadata"] = trace_meta("entry", "2026-12-21");
+        slack_fake::add_reply_message(fixture, SLACK_CH, &weekly, answer);
+    });
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        state
+            .store
+            .system_thread(&channel, &weekly)
+            .await
+            .expect("reads")
+            .is_some(),
+        "the title wasn't recorded"
+    );
+
+    // Classification won't record this beside a known system row, which is
+    // why the both-rows state has to be seeded in the store. The ghost trace
+    // is the index control: the index reads only the store.
+    for (thread, agent) in [(weekly.as_str(), "liaison"), ("ghost-trace", "tracebot")] {
+        state
+            .store
+            .set_thread_class(
+                &channel,
+                thread,
+                &vibe_talk::transcripts::ThreadClass {
+                    agent: agent.to_owned(),
+                    team: None,
+                    day: "2026-12-21".to_owned(),
+                    source: vibe_talk::transcripts::ClassSource::Metadata,
+                },
+            )
+            .await
+            .expect("the transcript row is stored");
+    }
+    assert!(state
+        .store
+        .thread_class(&channel, &weekly)
+        .await
+        .expect("reads")
+        .is_some());
+
+    let index_ids = |body: &Value| -> Vec<String> {
+        body["transcripts"]
+            .as_array()
+            .expect("transcripts")
+            .iter()
+            .map(|row| row["thread_id"].as_str().expect("an id").to_owned())
+            .collect()
+    };
+    let card = |body: &Value| {
+        body["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .find(|thread| thread["id"] == weekly.as_str())
+            .unwrap_or_else(|| panic!("no weekly card: {body}"))
+            .clone()
+    };
+    let day = format!("/api/v1/transcripts/{SLACK_CH}/{weekly}?limit=50");
+
+    let index = ok(&state, "/api/v1/transcripts", WRITE_TOKEN).await;
+    assert_eq!(index_ids(&index), ["ghost-trace"], "{index}");
+    let (status, body) = transcript_day_settled(&state, &day, &weekly).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let hidden = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=threads&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(!thread_ids(&hidden).contains(&weekly), "{hidden}");
+    assert!(thread_ids(&hidden).contains(&ordinary), "{hidden}");
+    let shown = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            "/timeline?view=threads&limit=50&include_system=true",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    let weekly_card = card(&shown);
+    assert_eq!(
+        weekly_card["system"],
+        serde_json::json!({"kind": "glossary_definitions", "source": "title"}),
+        "{weekly_card}"
+    );
+    assert!(weekly_card.get("class").is_none(), "{weekly_card}");
+    assert!(weekly_card["root"].is_object(), "{weekly_card}");
+    assert!(
+        weekly_card["root"]["thread"].get("class").is_none(),
+        "{weekly_card}"
+    );
+
+    // A deep link gets the system notice, never the transcript one.
+    let thread = |flag: &str| {
+        path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={weekly}&limit=50{flag}"),
+        )
+    };
+    let detail = ok(&state, &thread(""), WRITE_TOKEN).await;
+    assert!(texts(&detail).is_empty(), "{detail}");
+    assert!(
+        detail["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("Show system messages")),
+        "{detail}"
+    );
+
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(1020, 0),
+                SYSTEM_OWNER,
+                "Ada Lovelace",
+                "Thanks, that definition works for me.",
+            ),
+        );
+    });
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+
+    // The thread read meets the owner reply and surfaces it in that answer,
+    // so the whole exchange comes back ordinary.
+    let detail = ok(&state, &thread(""), WRITE_TOKEN).await;
+    assert_eq!(
+        texts(&detail),
+        [
+            title.as_str(),
+            "Definition request: what does gate mean here?",
+            "Definition answer: a gate is the validation run a change passes.",
+            "Thanks, that definition works for me.",
+        ],
+        "{detail}"
+    );
+    assert!(
+        detail["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .all(|message| {
+                message["thread"].get("class").is_none()
+                    && message["thread"].get("system").is_none()
+            }),
+        "a class survived surfacing: {detail}"
+    );
+    let threads = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=threads&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let weekly_card = card(&threads);
+    assert!(weekly_card.get("class").is_none(), "{weekly_card}");
+    assert!(weekly_card.get("system").is_none(), "{weekly_card}");
+    let main = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        system_row(&main, 600)["thread"]["unread_count"].is_u64(),
+        "{main}"
+    );
+
+    // Surfacing doesn't resurrect the transcript, and the stored row stays.
+    let index = ok(&state, "/api/v1/transcripts", WRITE_TOKEN).await;
+    assert_eq!(index_ids(&index), ["ghost-trace"], "{index}");
+    let (status, body) = transcript_day_settled(&state, &day, &weekly).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        state
+            .store
+            .thread_class(&channel, &weekly)
+            .await
+            .expect("reads")
+            .is_some(),
+        "the stored transcript row should stay"
+    );
+    assert!(state
+        .store
+        .system_thread(&channel, &weekly)
+        .await
+        .expect("reads")
+        .is_some_and(|row| row.surfaced_ms.is_some()));
+}
+
+/// The sequence fixture with `replies` already in its weekly thread, filled
+/// through internal reads alone. The root's title stands in the copy and
+/// nothing has classed it, which is the precondition the held-root tests
+/// want, so it's asserted here rather than assumed.
+async fn held_system_deployment(
+    tag: &str,
+    replies: &[(i64, &str, String)],
+) -> (AppState, slack_fake::Fake, Arc<ManualClock>, TempDir) {
+    let (state, fake, clock, dir) = slack_system_sequence_deployment(tag).await;
+    let weekly = slack_fake::ts(600, 0);
+    fake.with(|fixture| {
+        for (at, author, text) in replies {
+            let display = if *author == SYSTEM_OWNER {
+                "Ada Lovelace"
+            } else if *author == slack_fake::SELF_USER {
+                "vibe-talk"
+            } else {
+                "agent"
+            };
+            slack_fake::add_reply_message(
+                fixture,
+                SLACK_CH,
+                &weekly,
+                slack_fake::profiled(&slack_fake::ts(*at, 0), author, display, text),
+            );
+        }
+    });
+    fill_system_stage(&state, &clock, &[slack_fake::ts(60, 0), weekly.clone()]).await;
+    assert!(
+        stored_system(&state, &weekly).await.is_none(),
+        "the internal fill classed the weekly thread"
+    );
+    (state, fake, clock, dir)
+}
+
+async fn stored_system(
+    state: &AppState,
+    thread: &str,
+) -> Option<vibe_talk::store::SystemThreadRow> {
+    state
+        .store
+        .system_thread(&ChannelId(SLACK_CH.to_owned()), thread)
+        .await
+        .expect("reads")
+}
+
+/// Twenty-five agent answers, from 660 to 2100. That's past the layout's
+/// `limit + 2` rows and past the twenty replies Slack's All carries of a
+/// thread, so both windows leave the root out.
+fn many_definition_answers() -> Vec<(i64, &'static str, String)> {
+    (0..25)
+        .map(|n| (660 + n * 60, SYSTEM_APP, format!("definition answer {n}")))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_layout_below_its_root_classes_a_title_only_thread_and_records_nothing() {
+    // `#3453`. The newest stretch a layout reads doesn't reach a root
+    // twenty-five replies below it, and no store row names the thread, so
+    // only looking the held root up can class these entries. Slack replies
+    // carry a root id and the thread record names the root too, so this
+    // doesn't isolate which of the two the lookup used.
+    let replies = many_definition_answers();
+    let (state, fake, _clock, _dir) = held_system_deployment("system-held-layout", &replies).await;
+    let weekly = slack_fake::ts(600, 0);
+    let before = slack_calls(&fake);
+
+    let hidden = ok(&state, &layout_path(&weekly, "?limit=1"), READ_TOKEN).await;
+    assert_eq!(hidden["entries"], serde_json::json!([]), "{hidden}");
+    assert!(hidden["total"].is_null(), "{hidden}");
+    assert!(stored_system(&state, &weekly).await.is_none());
+
+    // Hidden and shown can share one deployment honestly, because layout
+    // records nothing whichever token asks.
+    let shown = ok(
+        &state,
+        &layout_path(&weekly, "?limit=1&include_system=true"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        shown["entries"].as_array().expect("entries").len(),
+        1,
+        "{shown}"
+    );
+    assert_eq!(
+        shown["entries"][0]["id"],
+        system_id(2100).0.as_str(),
+        "{shown}"
+    );
+    assert_eq!(shown["total"], 25, "{shown}");
+    assert_eq!(shown["more_before"], true, "{shown}");
+    assert!(
+        stored_system(&state, &weekly).await.is_none(),
+        "a layout read of the copy wrote a sticky row"
+    );
+    assert_eq!(slack_calls(&fake), before, "the layout read Slack");
+}
+
+#[tokio::test]
+async fn around_a_reply_older_than_all_carries_classes_it_from_its_held_root() {
+    // `#3453`. Flat anchors a reply on its root and rides the thread's
+    // newest twenty replies along, so the oldest of twenty-five is the one
+    // target that comes back alone. Main wouldn't prove anything here,
+    // since it holds no ordinary replies either. Around does record, which
+    // is why the two flags get a deployment each: a shown call beside the
+    // hidden one could pass through the row that call wrote.
+    async fn around_oldest(
+        tag: &str,
+        flag: &str,
+    ) -> (Value, Option<vibe_talk::store::SystemThreadRow>) {
+        let replies = many_definition_answers();
+        let (state, fake, _clock, _dir) = held_system_deployment(tag, &replies).await;
+        // Slack refuses from here, so a read behind the answer can't record
+        // the title mid-request and let the route pass through the store.
+        rate_limit(&fake, "conversations.history");
+        rate_limit(&fake, "conversations.replies");
+        let body = ok(
+            &state,
+            &path(
+                SLACK_CH,
+                &format!(
+                    "/timeline?view=flat&around={}&below=1&above=1{flag}",
+                    system_id(660).0
+                ),
+            ),
+            WRITE_TOKEN,
+        )
+        .await;
+        let row = stored_system(&state, &slack_fake::ts(600, 0)).await;
+        (body, row)
+    }
+
+    let (hidden, row) = around_oldest("system-held-around-hidden", "").await;
+    assert_eq!(hidden["around"]["held"], false, "{hidden}");
+    assert_eq!(hidden["around"]["more_below"], true, "{hidden}");
+    assert_eq!(hidden["around"]["more_above"], true, "{hidden}");
+    assert!(
+        hidden["around"].get("replies_left_out").is_none(),
+        "{hidden}"
+    );
+    assert!(texts(&hidden).is_empty(), "unheld in full: {hidden}");
+    assert_eq!(hidden["has_threads"], false, "{hidden}");
+    // The recorded row is what keeps this from passing vacuously. A target
+    // the copy didn't hold would have classed nothing, and a bare reply
+    // can't have produced that week.
+    let row = row.expect("the held root was recorded");
+    assert_eq!(row.week.as_deref(), Some("2026-12-21"), "{row:?}");
+    assert_eq!(row.root_message_id, Some(system_id(600)), "{row:?}");
+    assert_eq!(row.system.source, "title", "{row:?}");
+    assert!(row.surfaced_ms.is_none(), "{row:?}");
+
+    let (shown, row) = around_oldest("system-held-around-shown", "&include_system=true").await;
+    assert_eq!(
+        texts(&shown),
+        ["definition answer 0"],
+        "the reply alone, its root nowhere in the window: {shown}"
+    );
+    assert_eq!(shown["around"]["held"], true, "{shown}");
+    assert_eq!(
+        shown["around"]["target"],
+        system_id(660).0.as_str(),
+        "{shown}"
+    );
+    let answer = system_row(&shown, 660);
+    assert_eq!(
+        answer["thread"]["system"]["kind"], "glossary_definitions",
+        "{answer}"
+    );
+    assert_eq!(answer["thread"]["system"]["source"], "title", "{answer}");
+    assert!(row.is_some_and(|row| row.surfaced_ms.is_none()));
+}
+
+#[tokio::test]
+async fn a_main_page_surfaces_an_owner_reply_it_doesnt_hold_and_detail_agrees() {
+    // `#3470`. The server was down while the owner joined and agent
+    // traffic followed, so a detail page of two holds neither the root
+    // nor the owner's words, and a Main page holds roots alone. The
+    // resolved classifier re-derives surfacing from the held replies, so
+    // Main itself surfaces the thread on its way through rather than
+    // hiding it until somebody opens the detail.
+    let replies = vec![
+        (660, SYSTEM_OWNER, "the owner joined early".to_owned()),
+        (720, SYSTEM_APP, "agent traffic 0".to_owned()),
+        (780, SYSTEM_APP, "agent traffic 1".to_owned()),
+        (840, SYSTEM_APP, "agent traffic 2".to_owned()),
+        (900, SYSTEM_APP, "agent traffic 3".to_owned()),
+    ];
+    let (state, _fake, _clock, _dir) = held_system_deployment("system-held-detail", &replies).await;
+    let weekly = slack_fake::ts(600, 0);
+
+    let main = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let root = system_row(&main, 600);
+    assert!(
+        root["thread"].get("system").is_none(),
+        "Main didn't surface a held owner reply: {main}"
+    );
+    assert!(root["thread"]["unread_count"].is_u64(), "{root}");
+    let row = stored_system(&state, &weekly)
+        .await
+        .expect("the title landed");
+    assert!(
+        row.surfaced_ms.is_some(),
+        "the held reply didn't surface it: {row:?}"
+    );
+    layout_agrees_with_main(&state, "held surfacing").await;
+
+    let detail = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={weekly}&limit=2"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    // Without the held check this clears the rows, the cursor and the
+    // summary together and leaves the toggle notice instead.
+    assert_eq!(
+        texts(&detail),
+        ["agent traffic 2", "agent traffic 3"],
+        "the owner's words aren't on this page: {detail}"
+    );
+    assert!(detail["notice"].is_null(), "{detail}");
+    assert_eq!(detail["has_more"], true, "{detail}");
+    assert!(
+        detail["next_before"].is_string(),
+        "the way back stands: {detail}"
+    );
+    assert!(
+        system_row(&detail, 900)["thread"].get("system").is_none(),
+        "the page wasn't restamped after surfacing: {detail}"
+    );
+    let row = stored_system(&state, &weekly)
+        .await
+        .expect("the row stands");
+    assert!(
+        row.surfaced_ms.is_some(),
+        "the held reply didn't surface it: {row:?}"
+    );
+}
+
+#[tokio::test]
+async fn cache_counts_and_sentences_follow_the_view_while_cursors_stay_raw() {
+    // `#3470`. The weekly thread is the channel's only thread and All
+    // would cut it at twenty replies, so every count the copy makes has
+    // something hidden to describe: Main and its older step, All's notice,
+    // the thread list and around. Slack refuses after the fill, which
+    // keeps each answer the copy's, and the flags get a deployment each
+    // because these reads record.
+    async fn only_weekly(tag: &str, flag: &str) -> (Value, Value, Value, Value, Value) {
+        let (state, fake, clock, _dir) = slack_system_sequence_deployment(tag).await;
+        let weekly = slack_fake::ts(600, 0);
+        fake.with(|fixture| {
+            fixture
+                .replies
+                .remove(&(SLACK_CH.to_owned(), slack_fake::ts(60, 0)));
+            for message in fixture.history.get_mut(SLACK_CH).expect("history") {
+                if message["ts"] == slack_fake::ts(60, 0) {
+                    let message = message.as_object_mut().expect("a message");
+                    message.remove("thread_ts");
+                    message.remove("reply_count");
+                    message.remove("latest_reply");
+                }
+            }
+            for (at, author, text) in many_definition_answers() {
+                slack_fake::add_reply_message(
+                    fixture,
+                    SLACK_CH,
+                    &weekly,
+                    slack_fake::profiled(&slack_fake::ts(at, 0), author, "agent", &text),
+                );
+            }
+        });
+        fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+        assert!(
+            stored_system(&state, &weekly).await.is_none(),
+            "the internal fill classed the weekly thread"
+        );
+        rate_limit(&fake, "conversations.history");
+        rate_limit(&fake, "conversations.replies");
+        let get = |query: String| {
+            let state = &state;
+            async move { ok(state, &path(SLACK_CH, &query), WRITE_TOKEN).await }
+        };
+        let main = get(format!("/timeline?view=main&limit=1{flag}")).await;
+        let cursor = main["next_before"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a way back from a page this view emptied: {main}"))
+            .to_owned();
+        let older = get(format!(
+            "/timeline?view=main&limit=1&reason=older&before={}{flag}",
+            url_encode(&cursor)
+        ))
+        .await;
+        let flat = get(format!("/timeline?view=flat&limit=50{flag}")).await;
+        let threads = get(format!("/timeline?view=threads&limit=50{flag}")).await;
+        let around = get(format!(
+            "/timeline?view=main&around={}&below=1&above=1{flag}",
+            system_id(0).0
+        ))
+        .await;
+        (main, older, flat, threads, around)
+    }
+
+    let (main, older, flat, threads, around) = only_weekly("system-counts-hidden", "").await;
+    assert!(texts(&main).is_empty(), "the weekly root alone: {main}");
+    assert_eq!(main["has_threads"], false, "{main}");
+    assert_eq!(
+        texts(&older),
+        ["ordinary root"],
+        "the raw cursor still walked back: {older}"
+    );
+    assert_eq!(older["has_threads"], false, "{older}");
+    assert_eq!(texts(&flat), ["ordinary before", "ordinary root"], "{flat}");
+    assert!(
+        flat["notice"].is_null(),
+        "All counted a thread it didn't show: {flat}"
+    );
+    assert!(
+        !flat["refresh_failed"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("thread"),
+        "{flat}"
+    );
+    assert_eq!(flat["has_threads"], false, "{flat}");
+    assert_eq!(threads["threads"], serde_json::json!([]), "{threads}");
+    assert_eq!(threads["has_threads"], false, "{threads}");
+    assert_eq!(around["around"]["held"], true, "{around}");
+    assert_eq!(around["has_threads"], false, "{around}");
+
+    let flag = "&include_system=true";
+    let (main, older, flat, threads, around) = only_weekly("system-counts-shown", flag).await;
+    assert_eq!(
+        texts(&main),
+        [vibe_talk::system_threads::glossary_definition_title(
+            "2026-12-21"
+        )],
+        "{main}"
+    );
+    for body in [&main, &older, &flat, &threads, &around] {
+        assert_eq!(body["has_threads"], true, "{body}");
+    }
+    assert_eq!(texts(&older), ["ordinary root"], "{older}");
+    assert_eq!(
+        flat["notice"],
+        "Some threads' replies are not in All: 1 thread here has more than 20 \
+         replies, and All brings the newest 20 of each; open a thread to \
+         read all of it.",
+        "{flat}"
+    );
+    assert_eq!(
+        threads["threads"].as_array().expect("threads").len(),
+        1,
+        "{threads}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_looked_up_by_id_classes_from_its_held_root_without_a_flag() {
+    // `#3453`. The lookup takes no system flag at all, and Slack's pinned
+    // read returns that one reply without its root, so whatever classes the
+    // answer came from the copy. An explicit ask stays readable; it just
+    // doesn't read as ordinary.
+    async fn lookup(state: &AppState, at: i64, thread: &str) -> Value {
+        ok(
+            state,
+            &path(
+                SLACK_CH,
+                &format!("/messages/{}?thread_id={thread}", system_id(at).0),
+            ),
+            WRITE_TOKEN,
+        )
+        .await
+    }
+    let weekly = slack_fake::ts(600, 0);
+
+    let replies = vec![
+        (660, slack_fake::SELF_USER, "definition request".to_owned()),
+        (720, SYSTEM_APP, "definition answer".to_owned()),
+    ];
+    let (state, _fake, _clock, _dir) = held_system_deployment("system-lookup", &replies).await;
+    let answer = lookup(&state, 720, &weekly).await;
+    assert_eq!(
+        answer["message"]["content"], "definition answer",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["message"]["thread"]["id"],
+        weekly.as_str(),
+        "{answer}"
+    );
+    assert_eq!(answer["message"]["thread"]["is_root"], false, "{answer}");
+    assert_eq!(
+        answer["message"]["thread"]["system"]["kind"], "glossary_definitions",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["message"]["thread"]["system"]["source"], "title",
+        "{answer}"
+    );
+    let row = stored_system(&state, &weekly).await.expect("recorded");
+    assert_eq!(row.root_message_id, Some(system_id(600)), "{row:?}");
+    assert!(row.surfaced_ms.is_none(), "{row:?}");
+
+    // The ordinary reply beside it, so the stamp means the class and not
+    // the route.
+    let ordinary = lookup(&state, 180, &slack_fake::ts(60, 0)).await;
+    assert_eq!(
+        ordinary["message"]["content"], "ordinary reply",
+        "{ordinary}"
+    );
+    assert!(
+        ordinary["message"]["thread"].get("system").is_none(),
+        "{ordinary}"
+    );
+    assert!(stored_system(&state, &slack_fake::ts(60, 0))
+        .await
+        .is_none());
+
+    // A fresh copy, where the lookup is the first HTTP read to meet the
+    // owner's reply. The same call records the thread and surfaces it, in
+    // that order, and the answer comes back ordinary rather than stamped.
+    let replies = vec![
+        (660, slack_fake::SELF_USER, "definition request".to_owned()),
+        (720, SYSTEM_OWNER, "the owner answered this one".to_owned()),
+    ];
+    let (state, _fake, _clock, _dir) =
+        held_system_deployment("system-lookup-owner", &replies).await;
+    let answer = lookup(&state, 720, &weekly).await;
+    assert_eq!(
+        answer["message"]["content"], "the owner answered this one",
+        "{answer}"
+    );
+    assert!(
+        answer["message"]["thread"].get("system").is_none(),
+        "the owner joined it, so it's ordinary: {answer}"
+    );
+    let row = stored_system(&state, &weekly)
+        .await
+        .expect("the row stands");
+    assert_eq!(row.week.as_deref(), Some("2026-12-21"), "{row:?}");
+    assert!(row.surfaced_ms.is_some(), "{row:?}");
+}
+
+#[tokio::test]
+async fn a_title_only_thread_detail_below_its_root_still_classes_from_the_copy() {
+    // `#3453`. The detail test above had Main record the title first, and
+    // this is the same page without that favour: no store row, and a page
+    // of two that holds neither the root nor a summary. Around and layout
+    // look the held root up for exactly this shape, so detail has to as
+    // well, or a deep link at a small limit reads infrastructure as
+    // ordinary traffic.
+    async fn detail(
+        tag: &str,
+        owner_joined: bool,
+    ) -> (Value, Option<vibe_talk::store::SystemThreadRow>) {
+        let first = if owner_joined {
+            (660, SYSTEM_OWNER, "the owner joined early".to_owned())
+        } else {
+            (660, SYSTEM_APP, "agent traffic before".to_owned())
+        };
+        let mut replies = vec![first];
+        replies.extend((0..4).map(|n| (720 + n * 60, SYSTEM_APP, format!("agent traffic {n}"))));
+        let (state, fake, _clock, _dir) = held_system_deployment(tag, &replies).await;
+        // Slack refuses from here. Without this the read behind the answer
+        // races the route's own classification and sometimes records the
+        // title first, which would hide the case in a busy suite.
+        rate_limit(&fake, "conversations.history");
+        rate_limit(&fake, "conversations.replies");
+        let weekly = slack_fake::ts(600, 0);
+        let body = ok(
+            &state,
+            &path(
+                SLACK_CH,
+                &format!("/timeline?view=thread&thread_id={weekly}&limit=2"),
+            ),
+            WRITE_TOKEN,
+        )
+        .await;
+        let row = stored_system(&state, &weekly).await;
+        (body, row)
+    }
+
+    let (quiet, row) = detail("system-held-detail-quiet", false).await;
+    assert!(
+        texts(&quiet).is_empty(),
+        "a title-only thread leaked below its root: {quiet}"
+    );
+    assert!(
+        quiet["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("Show system messages")),
+        "{quiet}"
+    );
+    assert_eq!(quiet["has_more"], false, "{quiet}");
+    let row = row.expect("the held root was recorded");
+    assert_eq!(row.week.as_deref(), Some("2026-12-21"), "{row:?}");
+    assert!(row.surfaced_ms.is_none(), "{row:?}");
+
+    // With the owner's reply on the same held stretch, the check that
+    // surfaces a known system thread has a thread to ask about.
+    let (joined, row) = detail("system-held-detail-joined", true).await;
+    assert_eq!(
+        texts(&joined),
+        ["agent traffic 2", "agent traffic 3"],
+        "{joined}"
+    );
+    assert!(joined["notice"].is_null(), "{joined}");
+    assert!(
+        row.is_some_and(|row| row.surfaced_ms.is_some()),
+        "the held owner reply didn't surface it"
+    );
+}
+
+#[tokio::test]
+async fn no_store_still_hides_shows_and_surfaces_the_weekly_thread() {
+    // `#3470`. An unavailable store isn't an error here: the classifier is
+    // title-only, it can't remember surfacing, and it re-derives it from
+    // the held replies on every read. The capability stays false either
+    // way, since #3468 owns flipping it.
+    let (mut state, fake, clock, _dir) = slack_system_sequence_deployment("system-no-store").await;
+    state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
+    let weekly = slack_fake::ts(600, 0);
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    fake.with(|fixture| {
+        for (at, author, text) in [
+            (660, slack_fake::SELF_USER, "Definition request: gate?"),
+            (720, SYSTEM_APP, "Definition answer: the validation run."),
+        ] {
+            slack_fake::add_reply_message(
+                fixture,
+                SLACK_CH,
+                &weekly,
+                slack_fake::profiled(&slack_fake::ts(at, 0), author, "someone", text),
+            );
+        }
+    });
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+
+    let config = ok(&state, "/api/v1/client-config", READ_TOKEN).await;
+    assert!(
+        config.get("system_messages_supported").is_none(),
+        "absent is false, and this slice mustn't flip it: {config}"
+    );
+    // Layout first, before any read could have recorded anything — there
+    // is nowhere to record it, which is the point.
+    layout_agrees_with_main(&state, "no store, quiet").await;
+    let hidden = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(!texts(&hidden).iter().any(|t| t == &title), "{hidden}");
+    assert!(hidden["dismissed"].as_array().is_some_and(Vec::is_empty));
+    let shown = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50&include_system=true"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let root = system_row(&shown, 600);
+    assert_eq!(root["thread"]["system"]["source"], "title", "{root}");
+    assert!(root["thread"].get("unread_count").is_none(), "{root}");
+    let detail = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={weekly}&limit=50"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(texts(&detail).is_empty(), "{detail}");
+    assert!(
+        detail["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("Show system messages")),
+        "{detail}"
+    );
+    assert!(detail["refresh_failed"].is_null(), "{detail}");
+    for route in [
+        "/messages?limit=50",
+        "/page?limit=50",
+        "/timeline?view=flat&limit=50",
+        "/timeline?view=threads&limit=50",
+    ] {
+        let hidden = ok(&state, &path(SLACK_CH, route), WRITE_TOKEN).await;
+        assert!(
+            !hidden.to_string().contains("Definition answer"),
+            "{route} leaked store-less: {hidden}"
+        );
+    }
+
+    // The owner joins in Slack. Nothing remembers it, so each read below
+    // re-derives the surfacing from the held reply — and they all agree.
+    fake.with(|fixture| {
+        slack_fake::add_reply_message(
+            fixture,
+            SLACK_CH,
+            &weekly,
+            slack_fake::profiled(
+                &slack_fake::ts(780, 0),
+                SYSTEM_OWNER,
+                "Ada Lovelace",
+                "Thanks, that works.",
+            ),
+        );
+    });
+    fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
+    for _ in 0..2 {
+        let main = ok(
+            &state,
+            &path(SLACK_CH, "/timeline?view=main&limit=50"),
+            WRITE_TOKEN,
+        )
+        .await;
+        let root = system_row(&main, 600);
+        assert!(
+            root["thread"].get("system").is_none(),
+            "store-less surfacing didn't re-derive: {main}"
+        );
+        assert!(root["thread"]["unread_count"].is_u64(), "{root}");
+    }
+    layout_agrees_with_main(&state, "no store, surfaced").await;
+    let detail = ok(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=thread&thread_id={weekly}&limit=50"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(texts(&detail).len(), 4, "{detail}");
+}
+
+#[tokio::test]
+async fn a_page_reply_surfaces_the_weekly_thread_without_a_store() {
+    // `#3470`. The reply goes out as the bot, so no held copy can
+    // re-derive the surfacing and there's no store to hold it: this
+    // process's registry is the only memory, and every classifier has to
+    // consult it.
+    let (mut state, _fake, clock, _dir) =
+        slack_system_sequence_deployment("system-no-store-post").await;
+    state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
+    let weekly = slack_fake::ts(600, 0);
+    fill_system_stage(&state, &clock, &[]).await;
+    let (status, body) = post(
+        &state,
+        &path(SLACK_CH, "/reply"),
+        &serde_json::json!({
+            "text": "I have a question about this definition.",
+            "thread_id": weekly,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let main = ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let root = system_row(&main, 600);
+    assert!(
+        root["thread"].get("system").is_none(),
+        "a landed page reply didn't surface it store-less: {main}"
+    );
+    layout_agrees_with_main(&state, "no store, page reply").await;
 }

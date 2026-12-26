@@ -57,6 +57,11 @@
 //!
 //! A message is decided the first time it is seen as HIS: one from an account he later calls "me"
 //! is decided at the next sight after that.
+//!
+//! System traffic is the exception (`#3453 vibe-talk-system-messages`). A reply of his in a system
+//! thread surfaces that thread first, by the strict inbound test, and whatever still stands as
+//! system afterwards isn't decided at all — dropped rather than decided read, so a message that was
+//! never recorded here gets decided normally at its first sight after the owner joins the thread.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -124,6 +129,36 @@ impl Choice {
             return true;
         }
         (posted_here || accounts.selves.contains(author_id)) && !accounts.agents.contains(author_id)
+    }
+
+    /// Whether an inbound message from `author_id` is the owner themselves
+    /// joining a thread (`#3453 vibe-talk-system-messages`).
+    ///
+    /// Stricter than [`Choice::owns`] in the one way that matters here.
+    /// `owns` counts anything this server posted and the account it posts
+    /// as, so vibe-talk's own weekly root would surface its thread the
+    /// moment it was posted. Agents and selves are therefore excluded
+    /// first, before the synced choice gets a say: an owner who called a
+    /// shared bot account "me" shouldn't have every agent answer surface
+    /// the thread. What's left follows the usual order, the synced "me"
+    /// and then the configured owners.
+    ///
+    /// The cost lands on a user-token deployment, where the owner's inbound
+    /// reply comes from the self account and won't surface anything. A
+    /// reply typed on the page still will, because the post path knows who
+    /// asked for it and doesn't have to guess from an account.
+    #[must_use]
+    pub fn is_owner_inbound(&self, accounts: &Accounts, author_id: &str) -> bool {
+        if author_id.is_empty()
+            || accounts.agents.contains(author_id)
+            || accounts.selves.contains(author_id)
+        {
+            return false;
+        }
+        match self.identities.get(author_id) {
+            Some(bucket) => bucket == ME,
+            None => accounts.owners.contains(author_id),
+        }
     }
 
     /// Whether `message` is one of his whose read state this rule decides: his, not read as noise
@@ -276,21 +311,37 @@ impl OwnRead {
 }
 
 /// One message as first seen: what deciding its read state asks of it.
+///
+/// The thread travels with the sighting (`#3453`) because the hub notes one under its feed lock,
+/// where nothing may wait for a lookup. So does the week a root's title proved, and only that: a
+/// polled weekly root can reach the background decision before any read or stream has recorded its
+/// title, and a sighting that knew only a thread id would decide the root read before anybody knew
+/// it was infrastructure.
 #[derive(Clone, Debug)]
 struct Sighting {
     id: MessageId,
     author_id: String,
     noise: bool,
     posted_here: bool,
+    thread: Option<String>,
+    is_root: bool,
+    definition_week: Option<String>,
 }
 
 impl Sighting {
     fn of(message: &Message, posted_here: bool) -> Self {
+        let thread = message.thread.as_ref();
         Self {
             id: message.id.clone(),
             author_id: message.author_id.as_str().to_owned(),
             noise: message.noise,
             posted_here,
+            thread: thread.map(|thread| thread.id.clone()),
+            is_root: thread.is_some_and(|thread| thread.is_root),
+            definition_week: thread
+                .is_some_and(|thread| thread.is_root)
+                .then(|| crate::system_threads::definition_week_of_root(message))
+                .flatten(),
         }
     }
 }
@@ -434,8 +485,8 @@ pub async fn settle_posted(state: &AppState, channel: &ChannelId, posted: &[Mess
 
 /// Decide the first read state of each of `sightings` that is his and not decided yet, recording it
 /// when `write`, and answer those that are Done because of it. `None` when no decision could be
-/// made — the settings did not answer, or the store refused — so the caller can keep the
-/// sightings for the next sight instead of losing them (`#1881`). A store that is absent
+/// made — the settings did not answer, the channel couldn't be classed, or the store refused —
+/// so the caller can keep the sightings for the next sight instead of losing them (`#1881`). A store that is absent
 /// (Unavailable) still decides: it answers an empty record, and has no Done at all.
 async fn decide(
     state: &AppState,
@@ -451,8 +502,79 @@ async fn decide(
         return None;
     };
     let accounts = accounts_of(state);
+    // `#3453`: classification before ownership, and surfacing before either
+    // is acted on. A read that fails here answers `None` for the settings'
+    // reason, so `decide_waiting` puts the sightings back rather than
+    // losing them; a disabled store is title-only, and a read-scope call
+    // surfaces in memory rather than recording anything.
+    let mut classification = match crate::ops::resolved_classification(state, channel, write).await
+    {
+        Ok(classification) => classification,
+        Err(error) => {
+            tracing::warn!(channel = %channel, %error, "could not read the channel's classification");
+            return None;
+        }
+    };
+    for sighting in sightings {
+        let (Some(thread), Some(week)) = (&sighting.thread, &sighting.definition_week) else {
+            continue;
+        };
+        if let Err(error) = classification
+            .observe_definition_root(
+                &*state.store,
+                thread,
+                week,
+                Some(sighting.id.clone()),
+                write,
+            )
+            .await
+        {
+            note_failure(channel, &error, "record a system thread a sighting proved");
+            return None;
+        }
+    }
+    if classification.has_system() {
+        // A reply counts and a root doesn't, as everywhere: an owner-authored
+        // root shouldn't hide and unhide itself in one decision. What this
+        // server posted is out too, since the post path knows who asked for
+        // it and an echo of it doesn't.
+        let mut wanted: Vec<String> = Vec::new();
+        for sighting in sightings {
+            let Some(thread) = &sighting.thread else {
+                continue;
+            };
+            let Some(row) = classification.system_row(thread) else {
+                continue;
+            };
+            if sighting.is_root
+                || sighting.posted_here
+                || row.root_message_id.as_ref() == Some(&sighting.id)
+                || !choice.is_owner_inbound(&accounts, &sighting.author_id)
+            {
+                continue;
+            }
+            if !wanted.contains(thread) {
+                wanted.push(thread.clone());
+            }
+        }
+        for thread in wanted {
+            if let Err(error) = classification
+                .surface_thread(&*state.store, &thread, write)
+                .await
+            {
+                note_failure(channel, &error, "surface a system thread the owner joined");
+                return None;
+            }
+        }
+    }
     let mut his: Vec<MessageId> = sightings
         .iter()
+        // Still system, so no read state at all. Dropped rather than
+        // decided, which is what leaves the first sight after surfacing
+        // free to decide it normally.
+        .filter(|sighting| {
+            !classification.is_system_row(sighting.thread.as_deref(), sighting.id.as_str())
+        })
         .filter(|sighting| choice.decides(&accounts, sighting))
         .map(|sighting| sighting.id.clone())
         .collect();
@@ -488,6 +610,34 @@ async fn decide(
         });
     }
     let _deciding = state.own_read.hold_decisions().await;
+    if choice.on {
+        // `#3453`: a legacy mark on a message first decided after its thread
+        // surfaced would keep its old instant through `decide_own`, so this
+        // read would answer it read and every later one wouldn't. The same
+        // renewal a dismissal gets also holds an automatic mark past the
+        // millisecond the thread surfaced in.
+        let targets: Vec<(MessageId, Option<String>)> = undecided
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    sightings
+                        .iter()
+                        .find(|sighting| &sighting.id == id)
+                        .and_then(|sighting| sighting.thread.clone()),
+                )
+            })
+            .collect();
+        if let Err(error) =
+            crate::ops::renew_stale_dismissals(state, channel, &classification, &targets).await
+        {
+            note_failure(channel, &error, "renew a stale mark before deciding");
+            return match error {
+                StoreError::Unavailable(_) => Some(HashSet::new()),
+                _ => None,
+            };
+        }
+    }
     match state.store.decide_own(channel, &undecided, choice.on).await {
         Ok(fresh) if choice.on => Some(fresh.into_iter().collect()),
         Ok(_) => Some(HashSet::new()),
@@ -513,7 +663,7 @@ fn note_failure(channel: &ChannelId, error: &StoreError, what: &str) {
 }
 
 /// The configured accounts, and the accounts this server posts as.
-fn accounts_of(state: &AppState) -> Accounts {
+pub(crate) fn accounts_of(state: &AppState) -> Accounts {
     let selves = state
         .providers
         .entries()
@@ -575,6 +725,51 @@ mod tests {
         assert!(!choice.owns(&accounts, "U0X", false));
     }
 
+    #[test]
+    fn an_inbound_owner_is_never_this_server_or_a_named_agent() {
+        // `#3453`: the shared bot account is synced as "me" here, which is
+        // exactly the deployment where `owns` would surface a system thread
+        // on an agent's answer.
+        let choice = Choice::from_settings(&[setting(
+            IDENTITY_KEY,
+            Some(r#"{"U0PERSON":"me","U0BRIDGE":"me","U0APP":"me","U0OWNER":"human"}"#),
+        )]);
+        let accounts = accounts();
+        assert!(
+            choice.is_owner_inbound(&accounts, "U0PERSON"),
+            "the synced me"
+        );
+        assert!(
+            !choice.is_owner_inbound(&accounts, "U0BRIDGE"),
+            "a self account called me is still this server posting"
+        );
+        assert!(
+            !choice.is_owner_inbound(&accounts, "U0APP"),
+            "a named coding agent called me is still an agent"
+        );
+        assert!(
+            !choice.is_owner_inbound(&accounts, "U0OWNER"),
+            "the synced choice beats the configuration, either way"
+        );
+        let plain = Choice::default();
+        assert!(
+            plain.is_owner_inbound(&accounts, "U0OWNER"),
+            "a configured owner"
+        );
+        assert!(!plain.is_owner_inbound(&accounts, "U0BRIDGE"));
+        assert!(!plain.is_owner_inbound(&accounts, "U0APP"));
+        assert!(!plain.is_owner_inbound(&accounts, "U0ELSE"));
+        assert!(!plain.is_owner_inbound(&accounts, ""));
+        // A configured owner who is also the account this server posts as
+        // doesn't surface inbound: that's the user-token cost, and the page
+        // post path is what covers it.
+        let user_token = Accounts {
+            owners: ["U0BRIDGE".to_owned()].into(),
+            ..accounts
+        };
+        assert!(!plain.is_owner_inbound(&user_token, "U0BRIDGE"));
+    }
+
     #[tokio::test]
     async fn a_change_of_the_settings_is_read_afresh() {
         let store = crate::store::fake::FakeStore::default();
@@ -591,5 +786,124 @@ mod tests {
             .expect("stored");
         own.forget();
         assert!(own.choice(&store).await.on);
+    }
+    #[tokio::test]
+    async fn system_traffic_is_dropped_rather_than_decided_and_his_reply_surfaces_it() {
+        // `#3453`. The request this server posts through the shared bot
+        // account would otherwise start Done as his words, and a decision
+        // recorded then couldn't be taken back when he joined the thread.
+        let text = crate::testing::config_toml() + "\n[owner]\nuser_ids = [\"U0OWNER\"]\n";
+        let (state, _fake, store) = crate::testing::state_with_store_from_toml(&text);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let in_weekly = |id: &str, content: &str, is_root: bool| {
+            let mut message = crate::cache::fixtures::message(id, "someone", content, 1_000);
+            message.author_id = crate::model::UserId("U0OWNER".to_owned());
+            message.thread = Some(crate::threads::MessageThread {
+                class: None,
+                system: None,
+                hue: None,
+                display_name: None,
+                summary: None,
+                id: "weekly".to_owned(),
+                root_message_id: Some(MessageId("100".to_owned())),
+                is_root,
+                broadcast: false,
+                reply_count: Some(2),
+                reply_count_exact: true,
+                unread_count: None,
+                unread_exact: false,
+                last_reply_at: None,
+                last_reply_author: None,
+                last_reply_author_id: None,
+                last_reply_excerpt: None,
+                participants: Vec::new(),
+                participants_more: 0,
+                pinned: None,
+                root_done: None,
+                replies_done: None,
+                binding: None,
+            });
+            message
+        };
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        let root = in_weekly("100", &title, true);
+        let request = in_weekly("101", "definition request", false);
+        // A polled title root nobody has recorded yet. The week travels with
+        // the sighting, so the background decision records the thread
+        // instead of deciding its root read first.
+        state.live.publish(&channel, root.clone());
+        decide_waiting(&state).await;
+        assert!(
+            store
+                .system_thread(&channel, "weekly")
+                .await
+                .expect("reads")
+                .is_some(),
+            "a polled title root wasn't recorded"
+        );
+        // This server's own request, his by the account it posts through and
+        // by having been posted here, surfaces nothing and starts nowhere.
+        settle_posted(&state, &channel, std::slice::from_ref(&request)).await;
+        let ids = [MessageId("100".to_owned()), MessageId("101".to_owned())];
+        assert!(
+            store
+                .own_decided(&channel, &ids)
+                .await
+                .expect("reads")
+                .is_empty(),
+            "system traffic was decided"
+        );
+        assert!(store.dismissals(&channel).await.expect("reads").is_empty());
+
+        // His reply surfaces the thread first, and because nothing was
+        // decided while it was system, the same sight decides all of it
+        // normally.
+        let joined = in_weekly("102", "thanks", false);
+        let done = settle(
+            &state,
+            crate::auth::Scope::Write,
+            &channel,
+            &[root, request, joined],
+        )
+        .await;
+        assert!(
+            store
+                .system_thread(&channel, "weekly")
+                .await
+                .expect("reads")
+                .is_some_and(|row| row.surfaced_ms.is_some()),
+            "his reply didn't surface the thread"
+        );
+        assert_eq!(
+            done.len(),
+            3,
+            "the surfaced thread wasn't decided normally: {done:?}"
+        );
+
+        // A store failure keeps a hub sighting, as a settings failure does.
+        // The choice is held by now, so the armed failure lands on the
+        // classification read.
+        let mut ordinary = crate::cache::fixtures::message("200", "someone", "hello", 1_000);
+        ordinary.author_id = crate::model::UserId("U0OWNER".to_owned());
+        state.live.publish(&channel, ordinary);
+        store.fail_next("the store is busy");
+        decide_waiting(&state).await;
+        assert!(
+            !store
+                .dismissals(&channel)
+                .await
+                .expect("reads")
+                .contains(&MessageId("200".to_owned())),
+            "a decision came out of a failed classification"
+        );
+        decide_waiting(&state).await;
+        assert!(
+            store
+                .dismissals(&channel)
+                .await
+                .expect("reads")
+                .contains(&MessageId("200".to_owned())),
+            "a sighting a failed decision held wasn't decided at the next sight"
+        );
     }
 }

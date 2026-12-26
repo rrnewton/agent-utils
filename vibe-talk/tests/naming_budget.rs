@@ -511,6 +511,7 @@ impl Harness {
                 &list_request(),
                 page,
                 may_write,
+                None,
             )
             .await;
     }
@@ -533,6 +534,7 @@ impl Harness {
                 &request,
                 &mut page,
                 false,
+                None,
             )
             .await;
         page.threads
@@ -1131,7 +1133,9 @@ async fn the_queues_together_hold_at_most_the_global_cap() {
             .fetch_timeline(&id, &request)
             .await
             .expect("a list");
-        names.annotate(&deps, &id, &request, &mut page, true).await;
+        names
+            .annotate(&deps, &id, &request, &mut page, true, None)
+            .await;
     }
     // A millisecond: every worker runs, and no read times out.
     tokio::time::sleep(Duration::from_millis(1)).await;

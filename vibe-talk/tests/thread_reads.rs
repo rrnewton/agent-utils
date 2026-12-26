@@ -328,7 +328,7 @@ async fn list(
     };
     let mut page = plain.list(channel);
     names
-        .annotate(deps, channel, &request, &mut page, may_write)
+        .annotate(deps, channel, &request, &mut page, may_write, None)
         .await;
     page
 }

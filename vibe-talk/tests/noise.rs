@@ -131,6 +131,7 @@ impl Harness {
             Scope::Read,
             &window.channel.id,
             &window.messages,
+            None,
         )
         .await
         .expect("reads");

@@ -110,6 +110,7 @@ use tokio::time::Instant;
 
 use super::{Summarizer, SummaryError};
 use crate::chat::ChatClient;
+use crate::classification::Classification;
 use crate::model::{ChannelId, Message, MessageId};
 use crate::store::{StateStore, StoreError, SummaryKey};
 use crate::threads::{
@@ -879,6 +880,41 @@ struct Recent {
     thread: ThreadSummary,
 }
 
+/// Whether nobody names `thread_id`: a transcript, whose home is another view,
+/// or this server's own infrastructure (`#1608`, `#3453`).
+fn unnamed(classification: &Classification, thread_id: &str) -> bool {
+    classification.is_transcript(thread_id) || classification.is_system(thread_id)
+}
+
+/// Take the name and sentence off every summary, root and message of a thread
+/// nobody names, including one a bridge or an earlier naming pass gave it.
+/// Done before anything else `annotate` does, so the early return for a
+/// summariser that can't name threads still clears them.
+fn clear_unnamed(page: &mut TimelinePage, classification: &Classification) {
+    for summary in page.threads.iter_mut().chain(page.thread.iter_mut()) {
+        if unnamed(classification, &summary.id) {
+            summary.display_name = None;
+            summary.summary = None;
+            if let Some(thread) = summary.root.as_mut().and_then(|root| root.thread.as_mut()) {
+                thread.display_name = None;
+                thread.summary = None;
+            }
+        }
+    }
+    for message in &mut page.messages {
+        let classed = message
+            .thread
+            .as_ref()
+            .is_some_and(|thread| unnamed(classification, &thread.id));
+        if classed {
+            if let Some(thread) = &mut message.thread {
+                thread.display_name = None;
+                thread.summary = None;
+            }
+        }
+    }
+}
+
 impl ThreadNames {
     /// An empty set, with nothing queued, reading each channel at most once per
     /// [`DEFAULT_NAMING_INTERVAL_SECONDS`].
@@ -1132,10 +1168,18 @@ impl ThreadNames {
 
     /// Attach known names and sentences to a timeline answer, and queue the threads that are due.
     ///
-    /// Does nothing at all when the summariser cannot name threads. Queues nothing for a caller
-    /// without write scope (`may_write` false): a read token may be served what the cache holds and
-    /// never spends the model or fills the cache, the rule [`crate::ops::summarize_message`] keeps.
-    /// Queues nothing, either, for a thread whose record could not be read.
+    /// Does nothing at all when the summariser cannot name threads, beyond clearing the names
+    /// below. Queues nothing for a caller without write scope (`may_write` false): a read token
+    /// may be served what the cache holds and never spends the model or fills the cache, the rule
+    /// [`crate::ops::summarize_message`] keeps. Queues nothing, either, for a thread whose record
+    /// could not be read.
+    ///
+    /// A route passes the classification it served the page by (`#3470`),
+    /// so naming can't disagree with the rows about a surfacing only memory
+    /// holds. The sweep has none — it annotates a raw provider page no route
+    /// ever touched — so it loads the store's and derives the page's titles
+    /// without recording them; surfacing isn't re-derived there, and a store
+    /// that can't answer names nothing, rather than naming infrastructure.
     pub async fn annotate(
         self: &Arc<Self>,
         deps: &ThreadDeps,
@@ -1143,7 +1187,26 @@ impl ThreadNames {
         request: &TimelineRequest,
         page: &mut TimelinePage,
         may_write: bool,
+        classed: Option<&Classification>,
     ) {
+        let mut classification = match classed {
+            Some(classification) => classification.clone(),
+            None => {
+                let mut classification = match Classification::load(&*deps.store, channel).await {
+                    Ok(classification) => classification,
+                    Err(error) => {
+                        tracing::warn!(%error, "a channel could not be classed; nothing on the page was named");
+                        return;
+                    }
+                };
+                if let Err(error) = classification.observe_page(&*deps.store, page, false).await {
+                    tracing::warn!(%error, "a page could not be classed; nothing on it was named");
+                    return;
+                }
+                classification
+            }
+        };
+        clear_unnamed(page, &classification);
         let max_lines = self
             .card_max_lines_for(
                 deps,
@@ -1172,11 +1235,10 @@ impl ThreadNames {
         let read_at = Instant::now();
         let mut answered = HashSet::new();
         for summary in page.threads.iter_mut().chain(page.thread.iter_mut()) {
-            // Transcripts are never named (`#1608`, design section 3): no
-            // model call, no stored name, no `slug: description` fallback.
-            if summary.class.is_some() {
-                summary.display_name = None;
-                summary.summary = None;
+            // Transcripts and system threads are never named (`#1608` design
+            // section 3, `#3453`): no model call, no stored name, no
+            // `slug: description` fallback. Their names went above.
+            if unnamed(&classification, &summary.id) {
                 continue;
             }
             answered.insert(summary.id.clone());
@@ -1221,12 +1283,27 @@ impl ThreadNames {
             may_write,
             &answered,
             read_at,
+            &classification,
         )
         .await;
         if request.view == TimelineView::Threads && request.after.is_some() {
             // A thread renamed since the page was read may have shrunk under the threshold
             // while it was being named: its delta copy is served by the same rule (`#484`).
             let mut renamed = self.recently_renamed(channel, &answered);
+            // This door extends the page after the route excluded everything, so
+            // a thread named before anyone classed it would come back through it,
+            // names and all (`#3453`). The renamed summaries derive their own
+            // titles first, since one may be title-only and in no store yet.
+            match classification
+                .observe_summaries(&*deps.store, &renamed, false)
+                .await
+            {
+                Ok(()) => renamed.retain(|summary| !unnamed(&classification, &summary.id)),
+                Err(error) => {
+                    tracing::warn!(%error, "renamed threads could not be classed; none joined the delta");
+                    renamed.clear();
+                }
+            }
             // K for THESE roots: the one worked out above saw only the page's own.
             let max_lines = self
                 .card_max_lines_for(deps, renamed.iter().map(|summary| summary.root.as_ref()))
@@ -1300,7 +1377,7 @@ impl ThreadNames {
                             queue.consecutive_pauses = 0;
                         }
                     }
-                    self.annotate(deps, channel, &request, &mut page, true)
+                    self.annotate(deps, channel, &request, &mut page, true, None)
                         .await;
                     swept += 1;
                 }
@@ -1341,13 +1418,15 @@ impl ThreadNames {
         may_write: bool,
         answered: &HashSet<String>,
         read_at: Instant,
+        classification: &Classification,
     ) {
         for message in messages.iter_mut() {
             let Some(thread) = message.thread.as_ref().filter(|thread| thread.is_root) else {
                 continue;
             };
-            // Transcripts are never named (`#1608`, design section 3).
-            if thread.class.is_some() {
+            // Transcripts and system threads are never named (`#1608`, `#3453`);
+            // a name the copy already carried went in `clear_unnamed`.
+            if unnamed(classification, &thread.id) {
                 continue;
             }
             let long_root = root_overflows_card(Some(message), max_lines);
@@ -1920,6 +1999,40 @@ impl ThreadNames {
     ) -> Result<Option<ThreadRecord>, TurnFailure> {
         let deps = &waiting.deps;
         let snapshot = &waiting.snapshot;
+        // `#3453`: classed again at the turn, from the read itself, because the
+        // queue only proves what was known when the thread was queued. A record
+        // this server wrote since, or a root the queueing page didn't carry,
+        // shouldn't reach the model just because it waited.
+        let mut classification =
+            Classification::load(&*deps.store, channel)
+                .await
+                .map_err(|error| {
+                    TurnFailure::Other(SummaryError::Transport(format!(
+                        "the channel could not be classed, so nothing was named: {error}"
+                    )))
+                })?;
+        classification
+            .observe_summaries(&*deps.store, std::slice::from_ref(snapshot), false)
+            .await
+            .map_err(|error| {
+                TurnFailure::Other(SummaryError::Transport(format!(
+                    "the thread could not be classed, so nothing was named: {error}"
+                )))
+            })?;
+        classification
+            .observe_messages(&*deps.store, &messages, false)
+            .await
+            .map_err(|error| {
+                TurnFailure::Other(SummaryError::Transport(format!(
+                    "the thread could not be classed, so nothing was named: {error}"
+                )))
+            })?;
+        if unnamed(&classification, &snapshot.id) {
+            tracing::info!(
+                "a thread classed since it was queued was not named; no model call was spent"
+            );
+            return Ok(None);
+        }
         messages.retain(|message| !message.content.trim().is_empty());
         if messages.is_empty() {
             return Err(TurnFailure::Other(SummaryError::Shape(
@@ -2824,7 +2937,7 @@ mod tests {
         let names = Arc::new(ThreadNames::with_interval(Duration::ZERO));
         let deps = ThreadDeps::from_state(&state);
         names
-            .annotate(&deps, &channel, &request, &mut page, true)
+            .annotate(&deps, &channel, &request, &mut page, true, None)
             .await;
         for _ in 0..50 {
             if names.known_name(&channel, "thread-1").is_some() {
@@ -2879,7 +2992,7 @@ mod tests {
         let names = Arc::new(ThreadNames::with_interval(interval));
         let deps = ThreadDeps::from_state(&state);
         names
-            .annotate(&deps, &channel, &request, &mut page, true)
+            .annotate(&deps, &channel, &request, &mut page, true, None)
             .await;
 
         // First turn runs immediately on the virtual clock.
@@ -2978,5 +3091,86 @@ mod tests {
             names.known_name(&ch2, "unopened-2").is_some(),
             "sweep must summarize unopened thread in channel 2"
         );
+    }
+
+    #[tokio::test]
+    async fn the_sweep_never_names_the_apps_own_weekly_thread() {
+        // `#3453`: the sweep annotates a raw provider page no route ever
+        // classed, which is why the classification loads inside `annotate`.
+        // The ordinary thread beside it proves the sweep really ran.
+        let summarizer = Arc::new(crate::summarize::fake::FakeSummarizer::naming_threads());
+        let (state, discord, _store) =
+            crate::testing::state_with_backend(&crate::testing::config_toml(), summarizer);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        for (tid, root_text) in [
+            (
+                "weekly",
+                crate::system_threads::glossary_definition_title("2026-12-21"),
+            ),
+            ("ordinary", "let us investigate the cache bug".to_owned()),
+        ] {
+            let root_id =
+                discord.seed_thread_at(&channel, "alice", &root_text, tid, true, None, None);
+            for idx in 1..=3 {
+                discord.seed_thread_at(
+                    &channel,
+                    "bob",
+                    &format!("reply {idx} in {tid}"),
+                    tid,
+                    false,
+                    Some(&root_id),
+                    None,
+                );
+            }
+        }
+        let names = Arc::new(ThreadNames::with_interval(Duration::ZERO));
+        let deps = ThreadDeps::from_state(&state);
+        assert_eq!(
+            names
+                .sweep_channels(&deps, std::slice::from_ref(&channel))
+                .await,
+            1
+        );
+        for _ in 0..100 {
+            if names.known_name(&channel, "ordinary").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            names.known_name(&channel, "ordinary").is_some(),
+            "the sweep named the ordinary thread, so it really ran"
+        );
+        assert_eq!(
+            names.known_name(&channel, "weekly"),
+            None,
+            "nobody names the app's own weekly thread"
+        );
+        // And a name a copy already carried doesn't survive an annotate,
+        // even on the root of a flat page.
+        let request = TimelineRequest {
+            view: TimelineView::Flat,
+            ..TimelineRequest::default()
+        };
+        let mut page = state
+            .chat
+            .fetch_timeline(&channel, &request)
+            .await
+            .expect("flat timeline");
+        for message in &mut page.messages {
+            if let Some(thread) = &mut message.thread {
+                thread.display_name = Some("weekly-words".to_owned());
+                thread.summary = Some("A sentence.".to_owned());
+            }
+        }
+        names
+            .annotate(&deps, &channel, &request, &mut page, true, None)
+            .await;
+        for message in &page.messages {
+            let thread = message.thread.as_ref().expect("a thread");
+            if thread.id == "weekly" {
+                assert_eq!((&thread.display_name, &thread.summary), (&None, &None));
+            }
+        }
     }
 }

@@ -25,6 +25,43 @@ pub(super) fn m(i: i64) -> Message {
     )
 }
 
+/// A root of `thread`, counting `replies` replies exactly.
+pub(super) fn threaded_root(
+    id: &str,
+    thread: &str,
+    content: &str,
+    at: i64,
+    replies: u64,
+) -> Message {
+    let mut root = message(id, "ada", content, at);
+    root.thread = Some(MessageThread {
+        class: None,
+        system: None,
+        hue: None,
+        display_name: None,
+        summary: None,
+        id: thread.to_owned(),
+        root_message_id: Some(mid(id)),
+        is_root: true,
+        broadcast: false,
+        reply_count: Some(replies),
+        reply_count_exact: true,
+        unread_count: None,
+        unread_exact: false,
+        last_reply_at: None,
+        last_reply_author: None,
+        last_reply_author_id: None,
+        last_reply_excerpt: None,
+        participants: Vec::new(),
+        participants_more: 0,
+        pinned: None,
+        root_done: None,
+        replies_done: None,
+        binding: None,
+    });
+    root
+}
+
 pub(super) fn ids(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -478,7 +515,7 @@ fn a_head_of_schema_two_vouches_for_no_band_until_the_next_read_of_the_newest_en
         let query = shadow::query(&window, observe::Shape::DiscordNative, false).expect("query");
         let view = fx
             .cache
-            .shadow_view(&fx.chan, &query)
+            .shadow_view(&fx.chan, &query, &Excluded::default())
             .served()
             .expect("served");
         let facts = shadow::Facts {
@@ -699,7 +736,7 @@ fn a_shadow_view_reads_the_head_the_coverage_and_the_rows_and_honours_blocks() {
     let proof = newest_proof(ListStart::At(T0 + STEP));
     fx.list(vec![m(1), m(2), m(3), m(4)], T0 + 1_000, Some(proof));
     let applied = fx.cache.applied_seq();
-    let view = |query: &shadow::Query| fx.cache.shadow_view(&fx.chan, query);
+    let view = |query: &shadow::Query| fx.cache.shadow_view(&fx.chan, query, &Excluded::default());
     let ids_of = |rows: &[CachedMessage]| -> Vec<String> {
         rows.iter().map(|row| row.message.id.0.clone()).collect()
     };
@@ -1021,9 +1058,197 @@ fn thread_facts_holds_every_reply_of_a_thread_longer_than_a_page() {
         facts[0].replies[2].author_is_bot && !facts[0].replies[3].author_is_bot,
         "a held reply lost whether its author is a bot"
     );
-    let (count, latest) = fx.cache.thread_totals(&fx.chan).served().expect("served");
+    let (count, latest) = fx
+        .cache
+        .thread_totals(&fx.chan, &Excluded::default())
+        .served()
+        .expect("served");
     assert_eq!(count, 1);
     assert_eq!(latest, Some(T0 + STEP + 120));
+    // `#3453`: an excluded thread leaves both halves, so a total beside hidden rows
+    // doesn't claim their thread or their activity.
+    let (count, latest) = fx
+        .cache
+        .thread_totals(
+            &fx.chan,
+            &Excluded {
+                thread_ids: ["m1".to_owned()].into(),
+                root_message_ids: Default::default(),
+            },
+        )
+        .served()
+        .expect("served");
+    assert_eq!((count, latest), (0, None));
+}
+
+#[test]
+fn thread_counts_leave_excluded_records_out_by_thread_or_root() {
+    // `#3470`: every count a cache answer makes, beside an ordinary
+    // control of the same shape. The hidden rootless record is excluded
+    // by its root alone, because a classification can know a root whose
+    // record names a thread it never saw.
+    let fx = Fixture::new("cache-thread-counts-excluded");
+    fx.list(
+        vec![
+            threaded_root("ord-zero-root", "ord-zero", "ordinary", T0, 1),
+            threaded_root("sys-zero-root", "sys-zero", "weekly", T0 + STEP, 1),
+        ],
+        T0 + 2 * STEP,
+        None,
+    );
+    let record = |thread: &str, root: &str, activity: i64| ThreadRecord {
+        thread_id: thread.to_owned(),
+        root_id: Some(mid(root)),
+        reply_count: Some(1),
+        reply_count_exact: true,
+        last_activity_ms: activity,
+    };
+    fx.offer(
+        &fx.chan,
+        Observation::Threads {
+            threads: vec![
+                record("ord-ghost", "ord-missing", T0 + 5 * STEP),
+                record("sys-ghost", "sys-missing", T0 + 9 * STEP),
+                record("ord-zero", "ord-zero-root", T0 + 4 * STEP),
+                record("sys-zero", "sys-zero-root", T0 + 8 * STEP),
+            ],
+            observed_ms: T0 + 3 * STEP,
+        },
+    );
+    // The writer keeps no record a provider counts at no replies, so the
+    // inventory state Discord's list can leave behind is written directly.
+    rusqlite::Connection::open(fx.path())
+        .expect("open")
+        .execute(
+            "UPDATE thread SET reply_count = 0 WHERE thread_id IN ('ord-zero', 'sys-zero')",
+            [],
+        )
+        .expect("zero the counts");
+    let excluded = Excluded {
+        thread_ids: ["sys-zero".to_owned()].into(),
+        root_message_ids: ["sys-missing".to_owned()].into(),
+    };
+    assert_eq!(
+        fx.cache
+            .thread_unlisted(&fx.chan, &Excluded::default())
+            .served()
+            .expect("served"),
+        (2, 2),
+        "the controls aren't there to be left out of"
+    );
+    assert_eq!(
+        fx.cache
+            .thread_unlisted(&fx.chan, &excluded)
+            .served()
+            .expect("served"),
+        (1, 1),
+        "a hidden record still made the list say it was missing threads"
+    );
+    assert_eq!(
+        fx.cache
+            .thread_totals(&fx.chan, &excluded)
+            .served()
+            .expect("served"),
+        (2, Some(T0 + 5 * STEP)),
+        "a hidden record counted, or its activity dated the channel"
+    );
+
+    // A channel whose only thread is hidden: the snapshot's rows stay raw
+    // for the cursors, and `has_threads` describes the view.
+    let other = ChanKey::new("p", "C2");
+    fx.offer(
+        &other,
+        Observation::Listing(Listing {
+            scope: Scope::Main,
+            rows: vec![Incoming::new(
+                threaded_root("sys-only-root", "sys-only", "weekly", T0, 1),
+                Scope::Main,
+            )],
+            observed_ms: T0 + STEP,
+            proof: None,
+        }),
+    );
+    fx.offer(
+        &other,
+        Observation::Threads {
+            threads: vec![record("sys-only", "sys-only-root", T0 + STEP)],
+            observed_ms: T0 + STEP,
+        },
+    );
+    let query = shadow::Query::Newest {
+        scope: Scope::Main,
+        limit: 10,
+    };
+    let hidden = Excluded {
+        thread_ids: ["sys-only".to_owned()].into(),
+        root_message_ids: ["sys-only-root".to_owned()].into(),
+    };
+    for (set, has_threads) in [(&Excluded::default(), true), (&hidden, false)] {
+        let view = fx
+            .cache
+            .shadow_view(&other, &query, set)
+            .served()
+            .expect("served");
+        assert_eq!(view.has_threads, has_threads);
+        assert_eq!(
+            view.rows
+                .iter()
+                .map(|row| row.message.id.0.clone())
+                .collect::<Vec<_>>(),
+            ["sys-only-root"],
+            "the rows weren't raw"
+        );
+    }
+}
+
+#[test]
+fn a_blocked_scopes_title_candidate_goes_and_the_rest_stand() {
+    // `#3470`: candidates aren't Main's alone. Blocking Main used to
+    // refuse the whole read, and a doubted thread's row classed its
+    // thread all the same, so each row now answers for its own home.
+    let fx = Fixture::new("cache-title-candidates-blocked");
+    let title = crate::system_threads::glossary_definition_title("2026-12-21");
+    fx.list(
+        vec![threaded_root("weekly-root", "weekly", &title, T0, 1)],
+        T0 + STEP,
+        None,
+    );
+    fx.list_scope(
+        Scope::Thread("weekly".to_owned()),
+        vec![reply(
+            "weekly-answer",
+            "weekly",
+            &format!("about {title}, at some length"),
+            T0 + STEP,
+        )],
+        T0 + STEP,
+        None,
+    );
+    let candidates = || {
+        fx.cache
+            .definition_title_candidates(&fx.chan)
+            .served()
+            .expect("served")
+            .into_iter()
+            .map(|row| row.message.id.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(candidates(), ["weekly-root", "weekly-answer"]);
+    fx.cache
+        .block_scope(&fx.chan, &Scope::Thread("weekly".to_owned()));
+    assert_eq!(
+        candidates(),
+        ["weekly-root"],
+        "a doubted thread's row stood"
+    );
+    fx.cache
+        .unblock(&fx.chan, Some(&Scope::Thread("weekly".to_owned())));
+    fx.cache.block_scope(&fx.chan, &Scope::Main);
+    assert_eq!(
+        candidates(),
+        ["weekly-answer"],
+        "Main in doubt discarded a row nobody doubted"
+    );
 }
 
 #[test]
@@ -1534,10 +1759,10 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
         ("m3".to_owned(), true, T0 + 8 * STEP),
         ("ghost".to_owned(), true, T0 + 7 * STEP),
     ];
-    let excluded = std::collections::HashSet::new();
+    let excluded = crate::classification::Excluded::default();
     let first = fx
         .cache
-        .pinned_threads(&fx.chan, &explicit, &excluded, 2, None)
+        .pinned_threads(&fx.chan, &explicit, &excluded, &excluded, 2, None)
         .served()
         .expect("served");
     assert!(first.complete, "the copy answered whole");
@@ -1564,6 +1789,7 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
             &fx.chan,
             &explicit,
             &excluded,
+            &excluded,
             2,
             Some((ms.parse().expect("ms"), id)),
         )
@@ -1585,10 +1811,13 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
     // A recorded unpin takes the bang-bound default away; an excluded thread is left out.
     let mut unpinned = explicit.clone();
     unpinned.push(("m1".to_owned(), false, T0 + 10 * STEP));
-    let excluded: std::collections::HashSet<String> = ["m2".to_owned()].into_iter().collect();
+    let excluded = crate::classification::Excluded {
+        thread_ids: ["m2".to_owned()].into(),
+        root_message_ids: Default::default(),
+    };
     let rest = fx
         .cache
-        .pinned_threads(&fx.chan, &unpinned, &excluded, 10, None)
+        .pinned_threads(&fx.chan, &unpinned, &excluded, &excluded, 10, None)
         .served()
         .expect("served");
     assert_eq!(rest.total, 2);
@@ -1599,6 +1828,49 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
             .collect::<Vec<_>>(),
         vec!["ghost", "m3"]
     );
+
+    // `#3453`: shown, a system thread is in no excluded set, and it still gets no
+    // bang default — while a pin the owner recorded for it stands, and `total`
+    // counts what's listed either way because exclusion happens before paging.
+    let no_bang = crate::classification::Excluded {
+        thread_ids: ["m1".to_owned()].into(),
+        root_message_ids: ["m1".to_owned()].into(),
+    };
+    let shown = fx
+        .cache
+        .pinned_threads(
+            &fx.chan,
+            &explicit,
+            &crate::classification::Excluded::default(),
+            &no_bang,
+            10,
+            None,
+        )
+        .served()
+        .expect("served");
+    assert_eq!(
+        shown.total, 3,
+        "the bang default went, the explicit pins stayed"
+    );
+    assert!(
+        shown.rows.iter().all(|row| row.thread_id != "m1"),
+        "a shown system root bound an agent"
+    );
+    let mut pinned_anyway = explicit.clone();
+    pinned_anyway.push(("m1".to_owned(), true, T0 + 11 * STEP));
+    let shown = fx
+        .cache
+        .pinned_threads(
+            &fx.chan,
+            &pinned_anyway,
+            &crate::classification::Excluded::default(),
+            &no_bang,
+            10,
+            None,
+        )
+        .served()
+        .expect("served");
+    assert_eq!(shown.total, 4, "the owner's own pin record still stands");
 }
 
 #[test]
@@ -3220,7 +3492,7 @@ fn revalidation_never_leaves_a_claim_or_a_head_over_rows_it_deleted() {
     let query = shadow::query(&ask, observe::Shape::DiscordNative, false).expect("a query");
     let view = fx
         .cache
-        .shadow_view(&fx.chan, &query)
+        .shadow_view(&fx.chan, &query, &Excluded::default())
         .served()
         .expect("served");
     let facts = shadow::Facts {
@@ -3306,7 +3578,7 @@ fn a_short_newest_read_never_makes_an_older_claim_fresh() {
         let query = shadow::query(&ask, observe::Shape::DiscordNative, false).expect("a query");
         let view = fx
             .cache
-            .shadow_view(&fx.chan, &query)
+            .shadow_view(&fx.chan, &query, &Excluded::default())
             .served()
             .expect("served");
         let facts = shadow::Facts {
@@ -3390,7 +3662,7 @@ fn only_the_latest_read_of_the_newest_end_vouches_for_the_band() {
     let query = shadow::query(&ask, observe::Shape::DiscordNative, false).expect("a query");
     let view = fx
         .cache
-        .shadow_view(&fx.chan, &query)
+        .shadow_view(&fx.chan, &query, &Excluded::default())
         .served()
         .expect("served");
     assert_eq!(view.head_checked_ms, Some(second));
@@ -4102,6 +4374,7 @@ fn around_ids(
                 below,
                 above,
             },
+            &Excluded::default(),
         )
         .served()
         .expect("served")
@@ -4200,7 +4473,10 @@ fn an_around_read_places_its_neighbours_by_the_scope_it_names() {
         below: 5,
         above: 5,
     };
-    assert_eq!(fx.cache.shadow_view(&fx.chan, &query), Read::Blocked);
+    assert_eq!(
+        fx.cache.shadow_view(&fx.chan, &query, &Excluded::default()),
+        Read::Blocked
+    );
     fx.cache.unblock(&fx.chan, Some(&Scope::Main));
 }
 
@@ -4237,6 +4513,7 @@ fn a_coverage_hole_on_either_side_of_an_around_read_truncates_that_side() {
                     below: below + 1,
                     above: above + 1,
                 },
+                &Excluded::default(),
             )
             .served()
             .expect("served");

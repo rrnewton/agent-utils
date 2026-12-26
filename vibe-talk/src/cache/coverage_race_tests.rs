@@ -97,7 +97,7 @@ fn decide_shape(
     let query = shadow::query(ask, shape, false).expect("a query");
     let view = fx
         .cache
-        .shadow_view(&fx.chan, &query)
+        .shadow_view(&fx.chan, &query, &Excluded::default())
         .served()
         .expect("served");
     let ids = view.rows.iter().map(|r| r.message.id.0.clone()).collect();
@@ -473,7 +473,10 @@ fn decide_m3(
         id: MessageId("m3".to_owned()),
     };
     let query = shadow::query(&ask, observe::Shape::Bridge, true).expect("a query");
-    let view = cache.shadow_view(chan, &query).served().expect("served");
+    let view = cache
+        .shadow_view(chan, &query, &Excluded::default())
+        .served()
+        .expect("served");
     let facts = shadow::Facts {
         asked_ms,
         live_fed: true,
@@ -705,7 +708,7 @@ fn held_by_id(fx: &Fixture, id: &str, shape: observe::Shape) -> Option<String> {
     let query = shadow::query(&ask, shape, false).expect("a query");
     let view = fx
         .cache
-        .shadow_view(&fx.chan, &query)
+        .shadow_view(&fx.chan, &query, &Excluded::default())
         .served()
         .expect("served");
     view.rows.first().map(|r| r.message.content.clone())
@@ -1213,7 +1216,10 @@ fn a_read_begun_after_a_whole_channel_erase_is_vouched_for_again() {
         id: m(1).id,
     };
     let query = shadow::query(&ask, observe::Shape::Bridge, true).expect("a query");
-    let view = cache.shadow_view(&chan, &query).served().expect("served");
+    let view = cache
+        .shadow_view(&chan, &query, &Excluded::default())
+        .served()
+        .expect("served");
     let facts = shadow::Facts {
         asked_ms: asked,
         live_fed: true,
@@ -1705,7 +1711,10 @@ fn decide_id(
         id: MessageId(id.to_owned()),
     };
     let query = shadow::query(&ask, observe::Shape::Bridge, true).expect("a query");
-    let view = cache.shadow_view(chan, &query).served().expect("served");
+    let view = cache
+        .shadow_view(chan, &query, &Excluded::default())
+        .served()
+        .expect("served");
     let facts = shadow::Facts {
         asked_ms,
         live_fed: true,
@@ -1794,7 +1803,10 @@ fn a_window_never_hands_back_text_a_pushed_edit_the_file_did_not_take_took_away(
     clock.set(asked);
     let ask = window(8);
     let query = shadow::query(&ask, observe::Shape::Bridge, true).expect("a query");
-    let view = cache.shadow_view(&chan, &query).served().expect("served");
+    let view = cache
+        .shadow_view(&chan, &query, &Excluded::default())
+        .served()
+        .expect("served");
     let facts = shadow::Facts {
         asked_ms: asked,
         live_fed: true,
@@ -2155,7 +2167,10 @@ fn decide_window_m3(
 ) -> (shadow::Decision, Option<String>) {
     let ask = window(limit);
     let query = shadow::query(&ask, observe::Shape::Bridge, true).expect("a query");
-    let view = cache.shadow_view(chan, &query).served().expect("served");
+    let view = cache
+        .shadow_view(chan, &query, &Excluded::default())
+        .served()
+        .expect("served");
     let facts = shadow::Facts {
         asked_ms,
         live_fed: true,

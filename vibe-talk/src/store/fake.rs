@@ -28,8 +28,8 @@ use async_trait::async_trait;
 
 use super::{
     now_ms, Bookmark, BookmarkAnchor, BookmarkChange, CachedSummary, ChannelAlias, ConversationId,
-    ConversationSummary, Pin, PinChange, PinSnapshot, Pins, ReadMark, RecordedTurn, Retention,
-    StateStore, StoreError, SummaryKey, ThreadPinChange, ThreadPinRecord, ThreadPins,
+    ConversationSummary, Dismissal, Pin, PinChange, PinSnapshot, Pins, ReadMark, RecordedTurn,
+    Retention, StateStore, StoreError, SummaryKey, ThreadPinChange, ThreadPinRecord, ThreadPins,
     ToolJournalEntry, TranscriptCursor, TranscriptPage, Turn, UpstreamClearAttempt,
     UpstreamClearMode, UpstreamClearSetting, MAX_PINS_PER_CHANNEL, MAX_TRANSCRIPT_PAGE,
     MAX_TURN_CHARS,
@@ -899,17 +899,25 @@ impl StateStore for FakeStore {
             .ok_or(StoreError::NotFound)
     }
 
-    async fn dismissals(&self, channel: &ChannelId) -> Result<Vec<MessageId>, StoreError> {
+    async fn dismissal_marks(&self, channel: &ChannelId) -> Result<Vec<Dismissal>, StoreError> {
         let mut state = self.lock();
         armed(&mut state)?;
-        let mut held: Vec<(u64, MessageId)> = state
+        let mut held: Vec<(u64, Dismissal)> = state
             .dismissals
             .iter()
             .filter(|((held, _), _)| held == channel.as_str())
-            .map(|((_, message), (numeric, _))| (*numeric, MessageId(message.clone())))
+            .map(|((_, message), (numeric, at_ms))| {
+                (
+                    *numeric,
+                    Dismissal {
+                        message: MessageId(message.clone()),
+                        at_ms: *at_ms,
+                    },
+                )
+            })
             .collect();
         held.sort_by_key(|(numeric, _)| std::cmp::Reverse(*numeric));
-        Ok(held.into_iter().map(|(_, message)| message).collect())
+        Ok(held.into_iter().map(|(_, mark)| mark).collect())
     }
 
     async fn dismiss(
@@ -1590,6 +1598,25 @@ impl StateStore for FakeStore {
             .keys()
             .filter(|(held, _)| held == channel.as_str())
             .map(|(_, thread)| thread.clone())
+            .collect())
+    }
+
+    async fn channel_transcript_threads(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<Vec<super::TranscriptThreadRow>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        Ok(state
+            .thread_classes
+            .iter()
+            .filter(|((held, _), _)| held == channel.as_str())
+            .map(|((_, thread_id), class)| super::TranscriptThreadRow {
+                channel: channel.clone(),
+                thread_id: thread_id.clone(),
+                class: class.clone(),
+                decided_ms: 0,
+            })
             .collect())
     }
 

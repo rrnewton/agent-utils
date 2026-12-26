@@ -483,6 +483,10 @@ pub struct Parts<'a> {
     pub thread_id: Option<&'a str>,
     /// Whether its own copy already carries a transcript class.
     pub transcript: bool,
+    /// Whether its own copy already carries a system stamp (`#3453`). The
+    /// filter's sets cover a copy that wasn't stamped; this covers a thread
+    /// the classifier decided in memory, which no store row names yet.
+    pub system: bool,
     /// Whether the copy holds only a snippet of the text. A snippet is never judged whole.
     pub partial: bool,
     /// Its text, as it reads now.
@@ -511,6 +515,20 @@ pub struct NoiseFilter {
     /// agent's own transcript text with no label on purpose, posted through the bridge's
     /// account, so the label argument the patterns rest on doesn't hold inside one.
     transcripts: HashSet<String>,
+    /// This channel's unsurfaced system threads (`#3453`). A placeholder or
+    /// a bridge warning inside one is infrastructure by where it stands, so
+    /// it gets no noise kind at all: noise means read already, and system
+    /// traffic carries no read state.
+    system_threads: HashSet<String>,
+    /// Their roots, by message id. A held root with no thread record is
+    /// recognisable only by its own id, and the callers counting held
+    /// copies never see a stamped message.
+    system_roots: HashSet<String>,
+    /// Every thread with a system row, surfaced included (`#3453`). The row
+    /// vetoes a transcript class, so a bridge warning in a thread the owner
+    /// joined isn't suppressed as trace text just because a held copy still
+    /// carries the class.
+    classed_system: HashSet<String>,
     /// Accounts the owner explicitly classified as something else; the bot fallback never
     /// readmits one.
     excluded: HashSet<String>,
@@ -534,6 +552,9 @@ impl NoiseFilter {
             bridge_accounts: Some(HashSet::new()),
             bot_fallback: true,
             transcripts: HashSet::new(),
+            system_threads: HashSet::new(),
+            system_roots: HashSet::new(),
+            classed_system: HashSet::new(),
             excluded: HashSet::new(),
         }
     }
@@ -564,6 +585,28 @@ impl NoiseFilter {
         self
     }
 
+    /// The same filter, knowing this channel's unsurfaced system threads
+    /// and their roots, plus every thread with a system row (`#3453`).
+    #[must_use]
+    pub fn with_system(
+        mut self,
+        threads: HashSet<String>,
+        roots: HashSet<String>,
+        classed: HashSet<String>,
+    ) -> Self {
+        self.system_threads = threads;
+        self.system_roots = roots;
+        self.classed_system = classed;
+        self
+    }
+
+    /// Whether this filter knows `thread_id` as system. What a caller that
+    /// counts held copies asks when the row itself carries no stamp.
+    #[must_use]
+    pub fn is_system_thread(&self, thread_id: &str) -> bool {
+        self.system_threads.contains(thread_id)
+    }
+
     /// The same filter, knowing the accounts the owner classified as something else.
     #[must_use]
     pub fn with_excluded(mut self, excluded: HashSet<String>) -> Self {
@@ -583,6 +626,10 @@ impl NoiseFilter {
                 .thread
                 .as_ref()
                 .is_some_and(|thread| thread.class.is_some()),
+            system: message
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.system.is_some()),
             partial: false,
             content: &message.content,
         })
@@ -598,16 +645,33 @@ impl NoiseFilter {
     /// thread drew it unread.
     #[must_use]
     pub fn kind_parts(&self, parts: &Parts<'_>) -> Option<NoiseKind> {
+        // System first, before the snippet and placeholder checks (`#3453`).
+        // Transcript membership only suppresses the bridge-warning shape,
+        // because a trace placeholder is still a placeholder; a system
+        // envelope and a "Working…" inside the weekly thread are both
+        // infrastructure, and calling either one noise would give it the
+        // read state the feature says it doesn't have.
+        if parts.system
+            || parts
+                .thread_id
+                .is_some_and(|thread| self.system_threads.contains(thread))
+            || self.system_roots.contains(parts.id.as_str())
+        {
+            return None;
+        }
         if parts.partial || self.exempt.contains(parts.id.as_str()) {
             return None;
         }
         if self.matcher.matches(parts.content) {
             return Some(NoiseKind::Placeholder);
         }
-        let transcript = parts.transcript
+        let transcript = (parts.transcript
             || parts
                 .thread_id
-                .is_some_and(|thread| self.transcripts.contains(thread));
+                .is_some_and(|thread| self.transcripts.contains(thread)))
+            && !parts
+                .thread_id
+                .is_some_and(|thread| self.classed_system.contains(thread));
         (!transcript
             && self.bridge_author(parts.author_id, parts.author_is_bot)
             && is_bridge_warning(parts.content))
@@ -723,9 +787,31 @@ pub async fn filter_for(state: &AppState, channel: &ChannelId) -> NoiseFilter {
             return NoiseFilter::nothing();
         }
     };
+    // Failing to `nothing()` is safe here in a way it isn't for exclusion
+    // (`#3453`): a filter that calls nothing noise can't hide infrastructure
+    // as read, where an empty classification would show it as work.
+    let system = match state.store.system_threads(channel).await {
+        Ok(rows) => rows,
+        Err(StoreError::Unavailable(_)) => Vec::new(),
+        Err(error) => {
+            tracing::warn!(%error, "could not read the system threads; treating nothing as noise");
+            return NoiseFilter::nothing();
+        }
+    };
+    let (mut system_threads, mut system_roots) = (HashSet::new(), HashSet::new());
+    for row in system.iter().filter(|row| row.surfaced_ms.is_none()) {
+        system_threads.insert(row.thread_id.clone());
+        if let Some(root) = &row.root_message_id {
+            system_roots.insert(root.as_str().to_owned());
+        }
+    }
+    let classed_system: HashSet<String> = system.iter().map(|row| row.thread_id.clone()).collect();
+    let mut transcripts = transcripts;
+    transcripts.retain(|thread| !classed_system.contains(thread));
     NoiseFilter::new(&rules, &exempt)
         .with_bridge_authors(&accounts.into_iter().collect::<Vec<_>>(), bot_fallback)
         .with_transcripts(transcripts)
+        .with_system(system_threads, system_roots, classed_system)
         .with_excluded(excluded)
 }
 
@@ -1280,6 +1366,7 @@ mod tests {
                 author_is_bot: true,
                 thread_id: None,
                 transcript: false,
+                system: false,
                 partial: true,
                 content: BRIDGE_FIXTURES[17],
             }),
@@ -1293,6 +1380,154 @@ mod tests {
         // An unnamed Slack bot isn't guessed to be the bridge.
         let slack = NoiseFilter::new::<&str>(&[], &[]).with_bridge_authors::<&str>(&[], false);
         assert_eq!(slack.kind(&message("3", BRIDGE_FIXTURES[0])), None);
+    }
+
+    #[test]
+    fn nothing_inside_a_system_thread_is_noise() {
+        // `#3453`: the stronger rule the issue asks for. Transcript
+        // membership suppresses only the bridge-warning shape, and
+        // placeholders are judged before it; an envelope and a "Working…"
+        // in the weekly thread are both infrastructure by where they stand,
+        // so neither gets a kind that would make it read already.
+        let filter = NoiseFilter::new(&["Working…"], &[])
+            .with_transcripts(["joined".to_owned()].into_iter().collect())
+            .with_system(
+                ["weekly".to_owned()].into_iter().collect(),
+                ["root-1".to_owned()].into_iter().collect(),
+                ["weekly".to_owned(), "joined".to_owned()]
+                    .into_iter()
+                    .collect(),
+            );
+        let in_thread = |id: &str, content: &str, thread: &str| {
+            let mut held = message(id, content);
+            held.thread = Some(crate::threads::MessageThread {
+                class: None,
+                system: None,
+                id: thread.to_owned(),
+                root_message_id: Some(MessageId("root-1".to_owned())),
+                is_root: false,
+                broadcast: false,
+                reply_count: None,
+                reply_count_exact: false,
+                hue: None,
+                display_name: None,
+                summary: None,
+                unread_count: None,
+                unread_exact: false,
+                last_reply_at: None,
+                last_reply_author: None,
+                last_reply_author_id: None,
+                last_reply_excerpt: None,
+                participants: Vec::new(),
+                participants_more: 0,
+                pinned: None,
+                root_done: None,
+                replies_done: None,
+                binding: None,
+            });
+            held
+        };
+        // Both shapes would be caught anywhere else, which is what makes
+        // the system answers mean something.
+        assert_eq!(
+            filter.kind(&in_thread("1", "_Working…_", "ordinary")),
+            Some(NoiseKind::Placeholder)
+        );
+        assert_eq!(
+            filter.kind(&in_thread("2", BRIDGE_FIXTURES[0], "ordinary")),
+            Some(NoiseKind::BridgeWarning)
+        );
+        assert_eq!(filter.kind(&in_thread("1", "_Working…_", "weekly")), None);
+        assert_eq!(
+            filter.kind(&in_thread("2", BRIDGE_FIXTURES[0], "weekly")),
+            None
+        );
+        // A held root with no thread record, recognisable only by its id.
+        assert_eq!(filter.kind(&message("root-1", "_Working…_")), None);
+        assert!(filter.is_system_thread("weekly"));
+        // A thread the owner joined is ordinary, and its system row still
+        // vetoes the transcript class the store holds for it, so a bridge
+        // warning there isn't suppressed as trace text.
+        assert_eq!(
+            filter.kind(&in_thread("4", BRIDGE_FIXTURES[0], "joined")),
+            Some(NoiseKind::BridgeWarning)
+        );
+        // And a copy the classifier already stamped, which is how a thread
+        // it decided in memory reaches a filter whose sets came from the
+        // store a moment earlier.
+        let mut stamped = in_thread("3", "_Working…_", "decided-in-memory");
+        stamped.thread.as_mut().expect("thread").system =
+            Some(crate::system_threads::SystemThread {
+                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                source: crate::system_threads::SOURCE_TITLE.to_owned(),
+            });
+        assert_eq!(filter.kind(&stamped), None);
+        let mut marked = vec![in_thread("1", "_Working…_", "weekly")];
+        filter.mark(&mut marked);
+        assert!(!marked[0].noise && !marked[0].bridge_warning);
+    }
+
+    #[tokio::test]
+    async fn the_channel_filter_loads_unsurfaced_system_threads_and_no_others() {
+        use crate::store::StateStore as _;
+
+        let (state, _fake, store) = crate::testing::state_with_store();
+        let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        for (thread, root) in [("weekly", "root-1"), ("joined", "root-2")] {
+            store
+                .record_system_thread(
+                    &channel,
+                    &crate::store::SystemThreadRecord {
+                        thread_id: thread.to_owned(),
+                        system: crate::system_threads::SystemThread {
+                            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                            source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                        },
+                        week: Some("2026-12-21".to_owned()),
+                        root_message_id: Some(MessageId(root.to_owned())),
+                    },
+                )
+                .await
+                .expect("record");
+        }
+        store
+            .surface_system_thread(&channel, "joined")
+            .await
+            .expect("surface");
+        let filter = filter_for(&state, &channel).await;
+        let placeholder = |thread: Option<&str>, id: &str| {
+            let id = MessageId(id.to_owned());
+            let author = UserId("9".to_owned());
+            filter.kind_parts(&Parts {
+                id: &id,
+                author_id: &author,
+                author_is_bot: true,
+                thread_id: thread,
+                transcript: false,
+                system: false,
+                partial: false,
+                content: "_Working…_",
+            })
+        };
+        assert_eq!(placeholder(Some("weekly"), "1"), None);
+        assert_eq!(placeholder(None, "root-1"), None, "the root by its own id");
+        assert_eq!(
+            placeholder(Some("joined"), "2"),
+            Some(NoiseKind::Placeholder),
+            "a surfaced thread is ordinary, placeholders included"
+        );
+        assert_eq!(placeholder(None, "root-2"), Some(NoiseKind::Placeholder));
+
+        // No store at all: the default rules still work, with no system set
+        // behind them.
+        let (bare, _fake) =
+            crate::testing::state_with(std::sync::Arc::new(crate::store::disabled::DisabledStore));
+        assert_eq!(
+            filter_for(&bare, &channel)
+                .await
+                .kind(&message("1", "_Working…_")),
+            Some(NoiseKind::Placeholder)
+        );
     }
 
     #[test]

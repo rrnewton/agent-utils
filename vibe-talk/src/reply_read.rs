@@ -284,6 +284,29 @@ pub async fn after_voice_send(
     reply_to: &str,
 ) -> VoiceMark {
     let message = MessageId(reply_to.to_owned());
+    // `#3453`: the surfacing hook runs before this, so a weekly envelope is
+    // ordinarily in an ordinary thread by now — but a legacy mark on it
+    // would keep its old instant through this write, and an automatic mark
+    // in the surfacing's own millisecond doesn't count either. Renewing
+    // first is what makes the Done stick. Where the surfacing failed, the
+    // mark still lands and the timed read drops it, surfacing included.
+    if let Ok(classification) = crate::ops::resolved_classification(state, &channel.id, true).await
+    {
+        if let Err(error) = crate::ops::renew_stale_ids(
+            state,
+            &channel.id,
+            &classification,
+            std::slice::from_ref(&message),
+        )
+        .await
+        {
+            tracing::warn!(
+                channel = %channel.id,
+                %error,
+                "a voice reply was sent, and a stale mark could not be renewed"
+            );
+        }
+    }
     let done = match state
         .store
         .dismiss(&channel.id, std::slice::from_ref(&message))

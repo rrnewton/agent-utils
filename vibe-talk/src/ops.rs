@@ -16,6 +16,7 @@ use std::sync::Arc;
 use crate::cache::shadow::{Ask, Consumer, Upstream, View, Wants};
 use crate::cache::{PendingServe, RefreshClaim, RefreshKey, ServeOutcome, ServedAnswer};
 use crate::chat::ChatError;
+use crate::classification::Excluded;
 use crate::model::{ChannelId, ChannelInfo, Message, MessageId};
 use crate::retrieval::{self, Resolution};
 use crate::state::AppState;
@@ -479,6 +480,38 @@ pub(crate) async fn prepare_arrival(
     if let Some(thread) = &mut message.thread {
         thread.system = None;
     }
+    // `#3453`: the server records what the arrival proves, and stamps the
+    // copy only when its thread has a system row. An adapter-pushed root
+    // title that's never recorded leaves layout blind, since layout can't
+    // derive one, while a store-known transcript class added to an ordinary
+    // reply would change what the hub funnel drops. A system row vetoes a
+    // carried trace class, though, and the stamp is what says so before the
+    // funnel can drop a definition answer ahead of the cache — or go on
+    // dropping an ordinary thread's messages after the owner joined it. A
+    // root whose own text is the trace title still meets the funnel's title
+    // check, since no stamp can rewrite its words; a later read restores the
+    // thread, and that one message just doesn't arrive as an event.
+    // A message this server posted itself surfaces nothing inbound — the
+    // post path knows who asked for it, and this echo doesn't. A store that
+    // can't answer doesn't lose the message: the hub and the cache still
+    // take it, and egress fails closed on its own.
+    match classification_for_message(
+        state,
+        channel,
+        message,
+        true,
+        !state.live.is_self_posted(&message.id),
+    )
+    .await
+    {
+        Ok(classification) if classification.has_system_row_for(message) => {
+            classification.stamp_message(message);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "a live arrival could not be classed; it is published unclassed");
+        }
+    }
     // `#934 voice-page-reply-parent-arrow`. A reply this server posted, arriving as one.
     state.reply_pointers.fill(std::slice::from_mut(message));
     message.spoken_time = crate::clock::spoken(&message.timestamp, &state.config.timezone);
@@ -489,6 +522,724 @@ pub(crate) async fn prepare_arrival(
         jiff::Timestamp::now().as_millisecond(),
     );
     attach_message_hues(state, scope, channel, std::slice::from_mut(message)).await;
+}
+
+/// One channel's classification, resolved whole (`#3470`): the store's rows,
+/// the copy's weekly-title candidates judged through the typed entry
+/// point, and surfacing re-derived from the held replies of every system
+/// thread that leaves standing.
+///
+/// This is the one resolver every raw surface asks, including the ones
+/// holding no rows at all. Without it channel layout counted a title-only
+/// root the timeline hid, a Main page couldn't surface a thread whose
+/// owner reply it doesn't carry, and without a store neither ever
+/// happened, since nothing remembered a decision between reads. An
+/// unavailable store isn't an error here: the view starts empty, the
+/// candidates class what the copy proves, and an owner's held reply
+/// surfaces its thread for that read, every read. A configured store that
+/// can't answer still propagates, because failing open would show
+/// infrastructure as ordinary work exactly when something's wrong.
+///
+/// The candidates come from the copy's trigram index, so this costs an
+/// indexed read rather than a content scan. A forum name the copy doesn't
+/// keep can't be found this way; a provider read carrying the summary
+/// classes that thread, and without a store its layout can still lag.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+pub(crate) async fn resolved_classification(
+    state: &AppState,
+    channel: &ChannelId,
+    record: bool,
+) -> Result<crate::classification::Classification, OpError> {
+    let mut classification = classification_base(state, channel, record).await?;
+    surface_all_held(state, channel, &mut classification, record).await?;
+    Ok(classification)
+}
+
+/// [`resolved_classification`] before surfacing, for a caller that has rows
+/// of its own to teach the view first.
+async fn classification_base(
+    state: &AppState,
+    channel: &ChannelId,
+    record: bool,
+) -> Result<crate::classification::Classification, OpError> {
+    let mut classification =
+        crate::classification::Classification::load(&*state.store, channel).await?;
+    let candidates = state
+        .message_cache
+        .definition_title_candidates(channel)
+        .await;
+    if !candidates.is_empty() {
+        classification
+            .observe_messages(&*state.store, &candidates, record)
+            .await?;
+    }
+    Ok(classification)
+}
+
+/// Surface every system thread in `classification` whose held replies show
+/// the owner joining. One indexed facts read, and nothing at all for a
+/// channel with no infrastructure.
+async fn surface_all_held(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    record: bool,
+) -> Result<(), OpError> {
+    let threads: Vec<String> = classification.system_thread_ids().into_iter().collect();
+    surface_held_owner_replies(state, channel, classification, &threads, record).await?;
+    Ok(())
+}
+
+/// One channel's classification for a page this server is about to serve
+/// (`#3453 vibe-talk-system-messages`): load it once, teach it what the page
+/// proves, and surface a system thread the page shows the owner replying
+/// in. The caller stamps and excludes afterwards, so the read that first
+/// meets the owner's reply answers with it rather than the read after.
+/// The held replies get their say too ([`resolved_classification`]), since
+/// a Main page holds roots and can't meet the owner's reply itself; one
+/// this server's copy doesn't hold at all still can't surface anything
+/// until some read reaches that stretch.
+///
+/// `record: false` is the test credential, whose reads write nothing; the
+/// decision still stands in memory, which is why the classification travels
+/// back to the caller for its counts instead of being reloaded. A store error
+/// propagates, because failing open would show infrastructure as ordinary
+/// unread work exactly when something's already wrong.
+///
+/// The internal reads don't come through here. [`timeline`], [`messages`] and
+/// [`page`] stay unfiltered on purpose, since catchup and recap call them and
+/// a later slice owns that gate, with a flag of its own or none at all; the raw
+/// timeline route reads through [`timeline_classed`], which resolves this
+/// same view before the copy counts anything and teaches it the page after.
+/// A behind read's live events are this function's caller, and they stamp
+/// with [`crate::classification::Classification::stamp_page_for_hub`],
+/// since adding a transcript class to a reply would change what the hub
+/// funnel drops.
+pub(crate) async fn classification_for_page(
+    state: &AppState,
+    channel: &ChannelId,
+    page: &crate::threads::TimelinePage,
+    record: bool,
+) -> Result<crate::classification::Classification, OpError> {
+    let mut classification = classification_base(state, channel, record).await?;
+    teach_page(state, channel, &mut classification, page, record).await?;
+    Ok(classification)
+}
+
+/// Teach a classification what `page` proves, then surface what the page
+/// and the held replies show the owner joining: the second half of
+/// [`classification_for_page`], for a caller that resolved the view before
+/// it read (`#3470`). The held replies are asked again even where the
+/// resolved view already asked them, because the page may class a thread
+/// the copy's candidates couldn't — a provider summary's held name, say —
+/// and an owner's reply may have landed while the read ran.
+async fn teach_page(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    page: &crate::threads::TimelinePage,
+    record: bool,
+) -> Result<(), OpError> {
+    classification
+        .observe_page(&*state.store, page, record)
+        .await?;
+    surface_owner_replies(state, classification, &page.messages, record).await?;
+    surface_all_held(state, channel, classification, record).await?;
+    Ok(())
+}
+
+/// [`classification_for_page`] for a bare list of messages: the same load, observation,
+/// surfacing and stamp, for the routes that serve no summaries.
+pub(crate) async fn classify_messages(
+    state: &AppState,
+    channel: &ChannelId,
+    messages: &mut [Message],
+    record: bool,
+) -> Result<crate::classification::Classification, OpError> {
+    let classification = classification_for_messages(state, channel, messages, record).await?;
+    classification.stamp_messages(messages);
+    Ok(classification)
+}
+
+/// [`classify_messages`] without the stamp, for a caller holding messages it
+/// mustn't rewrite: read state, which only asks where they stand.
+pub(crate) async fn classification_for_messages(
+    state: &AppState,
+    channel: &ChannelId,
+    messages: &[Message],
+    record: bool,
+) -> Result<crate::classification::Classification, OpError> {
+    let mut classification = classification_base(state, channel, record).await?;
+    classification
+        .observe_messages(&*state.store, messages, record)
+        .await?;
+    surface_owner_replies(state, &mut classification, messages, record).await?;
+    surface_all_held(state, channel, &mut classification, record).await?;
+    Ok(classification)
+}
+
+/// [`classify_messages`] for a surface whose window may not reach the root
+/// (`#3453`): around a reply, a thread's layout below its root, one message
+/// looked up by id. The copy is asked for the roots the messages name but
+/// don't carry, and for the held replies of anything that classes as
+/// system, so a title-only reply doesn't leak and a thread the owner joined
+/// below the window isn't hidden by the surface that couldn't see them.
+///
+/// `extra` is a root the caller knows from somewhere else — a thread
+/// record's, where bridge replies may carry no root id of their own.
+///
+/// This isn't what every read does, on purpose. A page's replies name
+/// dozens of ordinary threads, and looking each root up would cost a cache
+/// read per page for threads whose roots the page's own summaries already
+/// carry or nobody needs classed.
+///
+/// # Errors
+///
+/// As [`classify_messages`].
+pub(crate) async fn classify_messages_with_held_roots(
+    state: &AppState,
+    channel: &ChannelId,
+    messages: &mut [Message],
+    extra: Option<(&str, &MessageId)>,
+    record: bool,
+) -> Result<crate::classification::Classification, OpError> {
+    let mut classification = classification_base(state, channel, record).await?;
+    teach_messages_with_held_roots(state, channel, &mut classification, messages, extra, record)
+        .await?;
+    classification.stamp_messages(messages);
+    Ok(classification)
+}
+
+/// The second half of [`classify_messages_with_held_roots`], without the
+/// stamp, for a caller that resolved the view before it read (`#3470`):
+/// the held roots first, then the messages, then surfacing from both.
+async fn teach_messages_with_held_roots(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    messages: &[Message],
+    extra: Option<(&str, &MessageId)>,
+    record: bool,
+) -> Result<(), OpError> {
+    observe_held_roots(state, channel, classification, messages, extra, record).await?;
+    classification
+        .observe_messages(&*state.store, messages, record)
+        .await?;
+    surface_owner_replies(state, classification, messages, record).await?;
+    let mut threads: Vec<String> = messages
+        .iter()
+        .filter_map(|message| message.thread.as_ref().map(|thread| thread.id.clone()))
+        .collect();
+    if let Some((thread, _)) = extra {
+        threads.push(thread.to_owned());
+    }
+    threads.sort();
+    threads.dedup();
+    surface_held_owner_replies(state, channel, classification, &threads, record).await?;
+    Ok(())
+}
+
+/// [`classification_for_page`] for one thread's detail (`#3453`), where the page may
+/// reach neither the root nor the owner's reply.
+///
+/// A small limit over a long thread holds bare replies and no summary, and
+/// bare replies prove nothing: without the held root a title-only thread
+/// nobody has recorded yet serves its traffic as ordinary, cursor and all.
+/// The thread record names the root where bridge replies don't. Held
+/// replies are then checked for the owner, since hiding the thread whole
+/// leaves no cursor to walk back to a reply outside the page; one downtime
+/// kept out of the copy entirely still can't surface it, which
+/// [`surface_held_owner_replies`] says plainly.
+///
+/// # Errors
+///
+/// As [`classification_for_page`].
+pub(crate) async fn classify_thread_page(
+    state: &AppState,
+    channel: &ChannelId,
+    page: &mut crate::threads::TimelinePage,
+    thread_id: &str,
+    record: bool,
+) -> Result<crate::classification::Classification, OpError> {
+    let mut classification = classification_base(state, channel, record).await?;
+    teach_thread_page(state, channel, &mut classification, page, thread_id, record).await?;
+    classification.stamp_page(page);
+    Ok(classification)
+}
+
+/// The second half of [`classify_thread_page`], without the stamp, for a
+/// caller that resolved the view before it read (`#3470`).
+async fn teach_thread_page(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    page: &crate::threads::TimelinePage,
+    thread_id: &str,
+    record: bool,
+) -> Result<(), OpError> {
+    let held_record = state.message_cache.thread_record(channel, thread_id).await;
+    let extra = held_record
+        .as_ref()
+        .and_then(|held| held.root_id.as_ref())
+        .map(|root| (thread_id, root));
+    observe_held_roots(
+        state,
+        channel,
+        classification,
+        &page.messages,
+        extra,
+        record,
+    )
+    .await?;
+    classification
+        .observe_page(&*state.store, page, record)
+        .await?;
+    surface_owner_replies(state, classification, &page.messages, record).await?;
+    surface_held_owner_replies(
+        state,
+        channel,
+        classification,
+        &[thread_id.to_owned()],
+        record,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Teach `classification` what the held roots of `messages` prove.
+///
+/// One indexed lookup per distinct thread whose root isn't in hand and
+/// which has no system row yet, under the cache's serving gates: a push
+/// snippet shouldn't class a thread from text nobody proved whole, and a
+/// blocked scope's root stays unread. A root only counts when its own
+/// membership names the requesting thread and says it's the root, since a
+/// reply's `root_message_id` is a provider's or a bridge's claim. Absence
+/// proves nothing — there's no coverage claim on a point lookup — so a
+/// root the copy doesn't hold leaves the thread as the store knows it.
+async fn observe_held_roots(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    messages: &[Message],
+    extra: Option<(&str, &MessageId)>,
+    record: bool,
+) -> Result<(), OpError> {
+    let in_hand: std::collections::HashSet<&str> =
+        messages.iter().map(|message| message.id.as_str()).collect();
+    let mut wanted: Vec<(String, MessageId)> = Vec::new();
+    let mut ask = |thread: &str, root: &MessageId| {
+        if !in_hand.contains(root.as_str())
+            && !classification.has_system_row(thread)
+            && !wanted.iter().any(|(held, _)| held == thread)
+        {
+            wanted.push((thread.to_owned(), root.clone()));
+        }
+    };
+    for message in messages {
+        if let Some(thread) = &message.thread {
+            if !thread.is_root {
+                if let Some(root) = &thread.root_message_id {
+                    ask(&thread.id, root);
+                }
+            }
+        }
+    }
+    if let Some((thread, root)) = extra {
+        ask(thread, root);
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = wanted
+        .iter()
+        .map(|(_, root)| root.as_str().to_owned())
+        .collect();
+    let mut held = state.message_cache.held_messages(channel, None, &ids).await;
+    // A root published a moment ago may not have reached the copy yet, and
+    // the hub still knows the copy it published (`#3470`, live egress).
+    for (_, root) in &wanted {
+        if !held.contains_key(root.as_str()) {
+            if let Some(message) = state.live.known_copy(channel, root) {
+                held.insert(root.as_str().to_owned(), message);
+            }
+        }
+    }
+    let roots: Vec<Message> = wanted
+        .iter()
+        .filter_map(|(thread, root)| {
+            let root = held.get(root.as_str())?;
+            root.thread
+                .as_ref()
+                .is_some_and(|membership| membership.id == *thread && membership.is_root)
+                .then(|| root.clone())
+        })
+        .collect();
+    classification
+        .observe_messages(&*state.store, &roots, record)
+        .await?;
+    Ok(())
+}
+
+/// Surface the system threads among `threads` whose held replies show the
+/// owner joining, and answer the ones surfaced (`#3453`).
+///
+/// One indexed `thread_facts` read, and only threads that stand as system
+/// are asked about, which is what keeps a thread detail from paying for a
+/// whole thread on every open. The strict inbound test decides, as
+/// everywhere, and the recorded root doesn't count even where the copy
+/// holds it as a reply.
+///
+/// What it can't do is the downtime case in full. If the server was down
+/// while the owner replied and a page of agent traffic followed, the copy
+/// may never have read that stretch, and no held reply exists to find;
+/// closing that means reading the thread upstream until the reply turns up
+/// or the thread ends, which is real plumbing with a budget question
+/// attached. A held reply since deleted upstream can also surface a thread
+/// before a relist catches up, though a cached reply standing in the page
+/// already carries that risk.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store refuses the surfacing.
+pub(crate) async fn surface_held_owner_replies(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    threads: &[String],
+    record: bool,
+) -> Result<Vec<String>, OpError> {
+    // A landed page or voice post surfaced its thread in this process
+    // (`#3470`), and no held reply can re-derive that, since the copy went
+    // out as the bot. Applying it here covers every classifier, including
+    // the ones that only ask about their own window's threads.
+    for (thread, at_ms) in state.live.surfaced_in_process(channel) {
+        classification.surface_in_memory(&thread, at_ms);
+    }
+    let system: Vec<String> = threads
+        .iter()
+        .filter(|thread| classification.is_system(thread))
+        .cloned()
+        .collect();
+    if system.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(facts) = state.message_cache.thread_facts(channel, &system).await else {
+        return Ok(Vec::new());
+    };
+    let choice = state.own_read.choice(&*state.store).await;
+    let accounts = crate::own_read::accounts_of(state);
+    let mut surfaced = Vec::new();
+    for fact in facts {
+        let root = classification
+            .system_row(&fact.thread_id)
+            .and_then(|row| row.root_message_id.clone());
+        let joined = fact.replies.iter().any(|reply| {
+            root.as_ref() != Some(&reply.id)
+                && !state.live.is_self_posted(&reply.id)
+                && choice.is_owner_inbound(&accounts, reply.author_id.as_str())
+        });
+        if joined
+            && classification
+                .surface_thread(&*state.store, &fact.thread_id, record)
+                .await?
+        {
+            surfaced.push(fact.thread_id);
+        }
+    }
+    Ok(surfaced)
+}
+
+/// The classification one live message needs (`#3453`): that thread's rows
+/// by point lookup, what the message itself proves, and — when `surface` —
+/// the owner's reply in it surfaced before anybody can suppress it.
+///
+/// No stamp, because the two callers want opposite things. Ingest publishes
+/// the copy as it arrived, and egress stamps its own clone before the noise
+/// judge sees it. `surface: false` is a message this server posted: its
+/// author is the bot account, so no inbound test should read the owner into
+/// it even where that account isn't known as a self.
+pub(crate) async fn classification_for_message(
+    state: &AppState,
+    channel: &ChannelId,
+    message: &Message,
+    record: bool,
+    surface: bool,
+) -> Result<crate::classification::Classification, OpError> {
+    let mut classification =
+        crate::classification::Classification::load_for_message(&*state.store, channel, message)
+            .await?;
+    // A reply whose root nobody has recorded still classes from that root,
+    // whether the copy holds it or the hub published it a moment ago. This
+    // is the whole no-store live case: the root's own decision died with
+    // its message's view, so the reply has to derive it again.
+    let held_record = match &message.thread {
+        Some(thread) if !classification.has_system_row(&thread.id) => {
+            state.message_cache.thread_record(channel, &thread.id).await
+        }
+        _ => None,
+    };
+    let extra = message.thread.as_ref().and_then(|thread| {
+        held_record
+            .as_ref()
+            .and_then(|held| held.root_id.as_ref())
+            .map(|root| (thread.id.as_str(), root))
+    });
+    observe_held_roots(
+        state,
+        channel,
+        &mut classification,
+        std::slice::from_ref(message),
+        extra,
+        record,
+    )
+    .await?;
+    classification
+        .observe_messages(&*state.store, std::slice::from_ref(message), record)
+        .await?;
+    if surface {
+        surface_owner_replies(
+            state,
+            &mut classification,
+            std::slice::from_ref(message),
+            record,
+        )
+        .await?;
+    }
+    // Held replies and this process's landed posts get their say either
+    // way: `surface: false` only says this message isn't inbound evidence,
+    // and the owner's own landed reply mustn't go out suppressed.
+    surface_all_held(state, channel, &mut classification, record).await?;
+    Ok(classification)
+}
+
+/// `ids` with the system ones left out, by the store's root ids and the
+/// cache's mapping from a bare id to its thread (`#3453`).
+///
+/// What a caller holding only ids asks — a dismissal, a channel cursor, a
+/// legacy mark for a reply the page doesn't hold. An id the cache can't
+/// place stands, because refusing unknown ids would break the local-Done
+/// promise a dismissal is built on; that does mean a system reply nobody's
+/// copy holds can still be marked, and the mark then drops on its way out
+/// of a timeline read once the copy can place it.
+pub(crate) async fn without_system_ids(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &crate::classification::Classification,
+    ids: Vec<MessageId>,
+) -> Vec<MessageId> {
+    if !classification.has_system() || ids.is_empty() {
+        return ids;
+    }
+    let roots: std::collections::HashSet<String> = ids
+        .iter()
+        .map(MessageId::as_str)
+        .filter(|id| classification.is_system_row(None, id))
+        .map(str::to_owned)
+        .collect();
+    let unplaced: Vec<String> = ids
+        .iter()
+        .filter(|id| !roots.contains(id.as_str()))
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    let unplaced: Vec<MessageId> = unplaced.into_iter().map(MessageId).collect();
+    let threads = placed_threads(state, channel, &unplaced).await;
+    ids.into_iter()
+        .filter(|id| {
+            !roots.contains(id.as_str())
+                && !classification.is_system_row(
+                    threads.get(id.as_str()).and_then(Option::as_deref),
+                    id.as_str(),
+                )
+        })
+        .collect()
+}
+
+/// Whether a bare message id stands in a thread this view leaves out
+/// (`#3470`). What a labels event and the message-labels list ask: the
+/// event carries no class on purpose, so the filter looks its id up in
+/// the channel's resolved classification itself, placing it through the
+/// copy and then the hub. An id neither can place isn't excluded, as a
+/// dismissal's unknown id isn't refused.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+pub(crate) async fn id_excluded(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &crate::classification::Classification,
+    id: &MessageId,
+    show_system: bool,
+) -> bool {
+    let excluded = classification.excluded(show_system);
+    if excluded.is_empty() {
+        return false;
+    }
+    let placed = placed_threads(state, channel, std::slice::from_ref(id)).await;
+    excluded.covers(
+        placed.get(id.as_str()).and_then(Option::as_deref),
+        id.as_str(),
+    )
+}
+
+/// The threads the cache places `ids` in, by message id. An id the copy
+/// doesn't hold is absent, and one it holds without a thread answers
+/// `None`, which is the distinction a mark filter needs: neither is placed,
+/// and a root id the store knows still covers the second.
+pub(crate) async fn placed_threads(
+    state: &AppState,
+    channel: &ChannelId,
+    ids: &[MessageId],
+) -> std::collections::HashMap<String, Option<String>> {
+    let wanted: Vec<String> = ids.iter().map(|id| id.as_str().to_owned()).collect();
+    let mut placed = state.message_cache.threads_of(channel, &wanted).await;
+    // A reply published a moment ago may not have reached the copy yet,
+    // and the hub still knows it. Without this a channel cursor naming a
+    // fresh system reply counts it unknown and moves past ordinary work.
+    for id in ids {
+        if !placed.contains_key(id.as_str()) {
+            if let Some(message) = state.live.known_copy(channel, id) {
+                placed.insert(
+                    id.as_str().to_owned(),
+                    message.thread.map(|thread| thread.id),
+                );
+            }
+        }
+    }
+    placed
+}
+
+/// Clear the way for a fresh dismissal of `targets`, each with the thread
+/// its caller placed it in (`#3453`).
+///
+/// A timed read on its own would leave the owner unable to dismiss an
+/// envelope that already carried a legacy mark, because a repeated
+/// dismissal deliberately doesn't move `at_ms` — the envelope would show
+/// unread, the tap would report it kept, and the next read would show it
+/// unread again for good. So a mark the timed filter calls stale is removed
+/// here first, narrowly, and the caller's own write then lands as a new one
+/// in whichever class it belongs to. A general refresh would break the
+/// idempotency an undo's count depends on.
+///
+/// The wait covers the equal instant. An automatic mark often lands in the
+/// same millisecond as the surfacing that made its thread ordinary — an own
+/// reply decided by the read that surfaced it, a voice hook marking what a
+/// landed post answered — and a mark at that instant doesn't count, so this
+/// holds for the clock to move past it. Only a millisecond or two: a
+/// `surfaced_ms` further ahead than that means the clock went backwards, and
+/// no write should hang on it.
+///
+/// # Errors
+///
+/// The store's own error, when reading the marks or removing a stale one
+/// fails.
+pub(crate) async fn renew_stale_dismissals(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &crate::classification::Classification,
+    targets: &[(MessageId, Option<String>)],
+) -> Result<(), crate::store::StoreError> {
+    let surfaced: Vec<(&MessageId, i64)> = targets
+        .iter()
+        .filter(|(id, thread)| !classification.is_system_row(thread.as_deref(), id.as_str()))
+        .filter_map(|(id, thread)| {
+            classification
+                .surfaced_ms_row(thread.as_deref(), id.as_str())
+                .map(|surfaced_ms| (id, surfaced_ms))
+        })
+        .collect();
+    let Some(latest) = surfaced.iter().map(|(_, at)| *at).max() else {
+        return Ok(());
+    };
+    loop {
+        let now = crate::store::now_ms();
+        if now > latest || latest - now > 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let held: std::collections::HashMap<String, i64> = state
+        .store
+        .dismissal_marks(channel)
+        .await?
+        .into_iter()
+        .map(|mark| (mark.message.as_str().to_owned(), mark.at_ms))
+        .collect();
+    let stale: Vec<MessageId> = surfaced
+        .into_iter()
+        .filter(|(id, surfaced_ms)| {
+            held.get(id.as_str())
+                .is_some_and(|at_ms| at_ms <= surfaced_ms)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !stale.is_empty() {
+        state.store.restore(channel, &stale).await?;
+    }
+    Ok(())
+}
+
+/// [`renew_stale_dismissals`] for a caller holding bare ids, placing them
+/// through the cache first and skipping that lookup where nothing has
+/// surfaced.
+///
+/// # Errors
+///
+/// As [`renew_stale_dismissals`].
+pub(crate) async fn renew_stale_ids(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &crate::classification::Classification,
+    ids: &[MessageId],
+) -> Result<(), crate::store::StoreError> {
+    if !classification.has_surfaced() || ids.is_empty() {
+        return Ok(());
+    }
+    let threads = placed_threads(state, channel, ids).await;
+    let targets: Vec<(MessageId, Option<String>)> = ids
+        .iter()
+        .map(|id| {
+            (
+                id.clone(),
+                threads.get(id.as_str()).cloned().unwrap_or_default(),
+            )
+        })
+        .collect();
+    renew_stale_dismissals(state, channel, classification, &targets).await
+}
+
+/// Surface the system threads `messages` show the owner replying in, by the
+/// strict inbound test: the read-state one counts this server's own posts, so
+/// vibe-talk's own weekly root would surface its thread the moment it posted.
+async fn surface_owner_replies(
+    state: &AppState,
+    classification: &mut crate::classification::Classification,
+    messages: &[Message],
+    record: bool,
+) -> Result<(), OpError> {
+    if !classification.has_system() {
+        return Ok(());
+    }
+    let choice = state.own_read.choice(&*state.store).await;
+    let accounts = crate::own_read::accounts_of(state);
+    // What this server posted itself doesn't join anything inbound, as
+    // own-read has it: the post path knows who asked for it, and an echo
+    // read back before the self account is learned shouldn't surface a
+    // thread on the strength of the owner's configured id. The memory is
+    // in-process, so a cache-first read after a restart still rests on the
+    // account having been learned.
+    let inbound: Vec<Message> = messages
+        .iter()
+        .filter(|message| !state.live.is_self_posted(&message.id))
+        .cloned()
+        .collect();
+    classification
+        .surface_owner_replies(&*state.store, &inbound, &choice, &accounts, record)
+        .await?;
+    Ok(())
 }
 
 /// One fetched window of a channel, and what it took to fetch it.
@@ -530,6 +1281,9 @@ impl Window {
 }
 
 /// Recent messages of one channel, oldest first. Read scope.
+///
+/// Unfiltered by class (`#3453`): see [`classification_for_page`] for why the route,
+/// rather than this read, leaves system traffic out.
 ///
 /// `caller` is the scope of whoever asked, which decides whether what this read sees may be
 /// written to the message cache: never at read scope ([`crate::cache::grant`]). Every operation
@@ -896,9 +1650,13 @@ async fn read_window(
     // Anything else falls through with the ask's shadow in hand, exactly as before.
     let (shadow, served) = match state
         .message_cache
-        .try_serve(&channel.id, wants.ask(usize::from(limit)), || {
-            crate::recent::live_fed(state, &channel.id)
-        })
+        .try_serve(
+            &channel.id,
+            wants.ask(usize::from(limit)),
+            // A window carries no thread count, and this read is unfiltered.
+            &Excluded::default(),
+            || crate::recent::live_fed(state, &channel.id),
+        )
         .await
     {
         ServeOutcome::Served(answer) => (None, Some(answer)),
@@ -1153,6 +1911,7 @@ async fn message_by_id_for(
                     consumer,
                     id: wanted.clone(),
                 },
+                &Excluded::default(),
                 || crate::recent::live_fed(state, &channel.id),
             );
             let looked = lookup_messages(
@@ -1333,9 +2092,11 @@ async fn message_in_thread(
             consumer,
             id: wanted.clone(),
         };
-        state.message_cache.shadow(&channel.id, ask, || {
-            crate::recent::live_fed(state, &channel.id)
-        })
+        state
+            .message_cache
+            .shadow(&channel.id, ask, &Excluded::default(), || {
+                crate::recent::live_fed(state, &channel.id)
+            })
     });
     if looks_up_by_ids(state, &channel.id) {
         let looked = lookup_messages(
@@ -1578,6 +2339,9 @@ fn shadow_for(
 
 /// Browse a channel or its threads through the provider's own pagination contract.
 ///
+/// Unfiltered by class (`#3453`): catchup and recap call this, and a later slice
+/// owns what they may see. The raw route reads through [`timeline_classed`].
+///
 /// `request.after` is the PAGE-VISIBLE forward cursor, vibe-talk's envelope around either the
 /// backend's own cursor or a generic position; see [`crate::timeline_forward`]. It is unwrapped
 /// here, so a backend only ever sees a cursor it issued, and every newest page and delta leaves
@@ -1597,7 +2361,100 @@ pub async fn timeline(
     channel_id: &str,
     request: &crate::threads::TimelineRequest,
 ) -> Result<(ChannelInfo, crate::threads::TimelinePage), OpError> {
-    use crate::timeline_forward::{self as forward, Forward};
+    let checked = check_timeline(state, channel_id, request).await?;
+    // An empty set, explicitly: catchup, recap and the tools read the
+    // whole file, counts and sentences included, until their own slice
+    // gives them a gate.
+    timeline_counted(state, caller, request, checked, &Excluded::default()).await
+}
+
+/// [`timeline`] for the raw route, with one classification carried through
+/// the whole request (`#3470`).
+///
+/// The view is resolved before the copy is asked anything, because by the
+/// time a cache answer comes back its counts are already numbers and its
+/// shortfalls are already sentences: `has_threads`, a proven-empty thread
+/// list, the unlisted count and All's bounded, short, unproven and
+/// outside-root threads all have to describe what this reader may see.
+/// That set holds transcripts always, and system threads with their
+/// roots unless `show_system`, which is exactly
+/// [`crate::classification::Classification::excluded`].
+///
+/// The rows stay raw. Cursors and `has_more` describe the unfiltered
+/// stretch on purpose, so the route drops hidden rows once this read
+/// has minted them, and a page the provider answered keeps the provider's
+/// own `has_threads` and notice for the same reason a formatted sentence
+/// can't be uncounted afterwards. What the page itself proves is taught
+/// to the same classification afterwards — a thread detail from its held
+/// root as well — and the page is stamped from it, so the route loads
+/// nothing twice and the read that first meets an owner's reply still
+/// answers with it. A thread the page classes that the copy's candidates
+/// couldn't, a summary's held name say, was therefore counted by a cache
+/// answer this once; its rows don't leak, since the stamp and the drop
+/// read the taught view.
+///
+/// Cursors are checked before the classification is resolved, so a
+/// refused request records nothing. The test credential records nothing
+/// either, before or after.
+///
+/// # Errors
+///
+/// As [`timeline`], plus the store's own error where a configured store
+/// can't answer the classification.
+pub(crate) async fn timeline_classed(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel_id: &str,
+    request: &crate::threads::TimelineRequest,
+    show_system: bool,
+) -> Result<
+    (
+        ChannelInfo,
+        crate::threads::TimelinePage,
+        crate::classification::Classification,
+    ),
+    OpError,
+> {
+    let checked = check_timeline(state, channel_id, request).await?;
+    let record = caller != crate::auth::Scope::TestRead;
+    let mut classification = resolved_classification(state, &checked.channel.id, record).await?;
+    let excluded = classification.excluded(show_system);
+    let (channel, mut page) = timeline_counted(state, caller, request, checked, &excluded).await?;
+    // A thread detail may reach neither its root nor the owner's reply,
+    // so it classes from the copy's held rows beside the page.
+    match (&request.thread_id, request.view) {
+        (Some(thread_id), crate::threads::TimelineView::Thread) => {
+            teach_thread_page(
+                state,
+                &channel.id,
+                &mut classification,
+                &page,
+                thread_id,
+                record,
+            )
+            .await?;
+        }
+        _ => teach_page(state, &channel.id, &mut classification, &page, record).await?,
+    }
+    classification.stamp_page(&mut page);
+    Ok((channel, page, classification))
+}
+
+/// A timeline request whose channel and cursors have been checked, so
+/// nothing that records a classification runs for a request this server
+/// is about to refuse.
+struct CheckedTimeline {
+    channel: ChannelInfo,
+    resumed: Option<crate::timeline_forward::Forward>,
+    served_below: Option<crate::timeline_served::Below>,
+}
+
+async fn check_timeline(
+    state: &AppState,
+    channel_id: &str,
+    request: &crate::threads::TimelineRequest,
+) -> Result<CheckedTimeline, OpError> {
+    use crate::timeline_forward as forward;
     let channel = allowed(state, channel_id).await?;
     request.one_direction()?;
     let thread = request.thread_id.as_deref();
@@ -1616,6 +2473,31 @@ pub async fn timeline(
         .transpose()
         .map_err(|_| OpError::CursorMismatch)?
         .flatten();
+    Ok(CheckedTimeline {
+        channel,
+        resumed,
+        served_below,
+    })
+}
+
+/// The timeline read itself, with `excluded` deciding what the copy may
+/// count and say and nothing about which rows it hands back. See
+/// [`timeline_classed`] for why the rows and cursors stay raw, and
+/// [`timeline`] for who passes an empty set.
+async fn timeline_counted(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    request: &crate::threads::TimelineRequest,
+    checked: CheckedTimeline,
+    excluded: &Excluded,
+) -> Result<(ChannelInfo, crate::threads::TimelinePage), OpError> {
+    use crate::timeline_forward::{self as forward, Forward};
+    let CheckedTimeline {
+        channel,
+        resumed,
+        served_below,
+    } = checked;
+    let thread = request.thread_id.as_deref();
     // Before the fetch, not after: see `ReadAhead::remember`.
     let mut fetch_began = std::time::Instant::now();
     let timeline_read = if request.before.is_some() {
@@ -1668,7 +2550,7 @@ pub async fn timeline(
         {
             match state
                 .message_cache
-                .try_serve(&channel.id, ask, || {
+                .try_serve(&channel.id, ask, excluded, || {
                     crate::recent::live_fed(state, &channel.id)
                 })
                 .await
@@ -1752,9 +2634,9 @@ pub async fn timeline(
     }
     // `#614 timeline-read-failures`: the thread list and All's counts read of a live-fed channel,
     // from the cache, while an upstream read of the view answered lately or is running.
-    if let Some(held) = live_fed_answer(state, caller, &channel.id, request).await {
+    if let Some(held) = live_fed_answer(state, caller, &channel.id, request, excluded).await {
         crate::cache_first::note(crate::cache_first::Source::LiveFed);
-        return stood_in(state, channel, request, held).await;
+        return stood_in(state, channel, request, held, excluded).await;
     }
     // A step back from a served page offers each provider page it reads as it reads it.
     let fill = served_below
@@ -1776,7 +2658,9 @@ pub async fn timeline(
     let stand_in = request.before.is_none();
     let (mut page, position) = match (served_below.as_ref(), stand_in) {
         (Some(below), _) => {
-            if let Some(page) = older_from_cache(state, caller, &channel, request, below).await? {
+            if let Some(page) =
+                older_from_cache(state, caller, &channel, request, below, excluded).await?
+            {
                 // Noted inside, proven or partial (`#2066 vibe-talk-page-freeze`).
                 return Ok((channel, page));
             }
@@ -1800,7 +2684,7 @@ pub async fn timeline(
                 }
                 OlderAnswer::Relisted => {
                     if let Some(page) =
-                        older_from_cache(state, caller, &channel, request, below).await?
+                        older_from_cache(state, caller, &channel, request, below, excluded).await?
                     {
                         return Ok((channel, page));
                     }
@@ -1826,7 +2710,7 @@ pub async fn timeline(
             };
             // Off the request's task, so that it runs on, and still fills the cache, after the
             // request has been answered from the cache.
-            match read_or_stand_in(state, &channel.id, request, read).await? {
+            match read_or_stand_in(state, &channel.id, request, read, excluded).await? {
                 Answered::Upstream(answer) => {
                     crate::cache_first::note(crate::cache_first::Source::Upstream);
                     let answer = *answer;
@@ -1847,7 +2731,7 @@ pub async fn timeline(
                     (page, position)
                 }
                 Answered::StandIn(page) => {
-                    return stood_in(state, channel, request, page).await;
+                    return stood_in(state, channel, request, page, excluded).await;
                 }
             }
         }
@@ -2057,7 +2941,19 @@ struct WalkTally {
 /// answered `held: false` with no messages. (A later slice schedules a fill of it behind that
 /// answer and tells the page by live event; nothing here begins one.) Every caller the route
 /// admits is answered from the copy while serving is on, the read token and the test credential
-/// included: the read writes nothing and begins nothing, as a search of the copy does not.
+/// included: the read begins no upstream work, and the test credential's read records no
+/// classification either.
+///
+/// Classification happens here rather than in the copy (`#3453`): a set pushed down to decide
+/// the rows could miss what the neighbours themselves prove, and the route would then remove
+/// that target while `held` stayed true. The resolved view does go down first for
+/// `has_threads` alone (`#3470`), since that count is made inside the copy's snapshot. The
+/// returned messages are then taught to that same classification, along with the held roots a
+/// reply in the window names but doesn't carry — a lone reply proves nothing on its own, and
+/// its root may lie well below the stretch — so a hidden target answers unheld in full, which
+/// is what the contract asks of a page with `held: false`. A recording read files what that
+/// root proved, stale text and all, exactly as a root standing in the window already did. The
+/// classification travels back, so the route still loads one per request.
 ///
 /// The page's `next_before`, when more may be older, is this server's served cursor below the
 /// oldest message returned ([`crate::timeline_served`]), so the page's own walk back continues
@@ -2070,28 +2966,68 @@ struct WalkTally {
 /// backward cursor cannot be encoded.
 pub async fn timeline_around(
     state: &AppState,
+    caller: crate::auth::Scope,
     channel_id: &str,
     view: crate::threads::TimelineView,
     target: &MessageId,
     (below, above): (u16, u16),
+    show_system: bool,
 ) -> Result<
     (
         ChannelInfo,
         crate::threads::TimelinePage,
         crate::contract::TimelineAround,
+        crate::classification::Classification,
     ),
     OpError,
 > {
     let channel = allowed(state, channel_id).await?;
-    let held = state
+    let record = caller != crate::auth::Scope::TestRead;
+    let mut classification = resolved_classification(state, &channel.id, record).await?;
+    let mut held = state
         .message_cache
         .held_around(
             &channel.id,
             view,
             target.as_str(),
             (usize::from(below), usize::from(above)),
+            &classification.excluded(show_system),
         )
         .await;
+    let noise = crate::noise::filter_for(state, &channel.id).await;
+    stamp(state, &mut held.messages);
+    noise.mark(&mut held.messages);
+    teach_messages_with_held_roots(
+        state,
+        &channel.id,
+        &mut classification,
+        &held.messages,
+        None,
+        record,
+    )
+    .await?;
+    classification.stamp_messages(&mut held.messages);
+    let excluded = classification.excluded(show_system);
+    if held
+        .messages
+        .iter()
+        .any(|message| message.id == *target && excluded.excludes_message(message))
+    {
+        // In full, not `held: false` beside neighbours: a page that doesn't hold
+        // its target carries no messages, and it shouldn't confirm the hidden
+        // thread exists either.
+        held = crate::cache::sink::HeldAround::unheld();
+    } else {
+        held.messages
+            .retain(|message| !excluded.excludes_message(message));
+        held.replies_left_out
+            .retain(|thread| !excluded.contains_thread(thread));
+        // `more_below` and `more_above` keep their proof: removing hidden rows
+        // doesn't put a hole in either claim, and "may be more" stays
+        // conservative. `next_before` is encoded below from what's left, which
+        // is safe because stepping under a newer oldest row covers more rather
+        // than skipping anything ordinary.
+    }
     // As for a step back from the copy (`older_from_cache`): a cursor needs a dated message to step
     // on from, or it would keep everything and the next step would hand back the newest page.
     let dated = held
@@ -2110,7 +3046,7 @@ pub async fn timeline_around(
         more_above: held.more_above,
         replies_left_out: held.replies_left_out,
     };
-    let mut page = crate::threads::TimelinePage {
+    let page = crate::threads::TimelinePage {
         messages: held.messages,
         has_threads: held.has_threads,
         observed_ms: held.observed_ms,
@@ -2118,11 +3054,8 @@ pub async fn timeline_around(
         next_before,
         ..crate::threads::TimelinePage::default()
     };
-    let noise = crate::noise::filter_for(state, &channel.id).await;
-    stamp(state, &mut page.messages);
-    noise.mark(&mut page.messages);
     crate::cache_first::note(crate::cache_first::Source::Around);
-    Ok((channel, page, around))
+    Ok((channel, page, around, classification))
 }
 
 /// What a step back the copy could not answer at once ([`older_from_cache`]) is answered with.
@@ -2636,9 +3569,10 @@ async fn relist_below(
     };
     let reach =
         crate::timeline_served::WALK_PAGES.saturating_mul(usize::from(request.limit.max(1)));
+    // Whether the raw step is provable at all; nobody is told a count.
     Ok(state
         .message_cache
-        .held_below(channel, &ask, (at_ms, id), reach)
+        .held_below(channel, &ask, (at_ms, id), reach, &Excluded::default())
         .await
         .is_some())
 }
@@ -2747,6 +3681,18 @@ impl UpstreamTimeline {
         if let Some(shadow) = shadow {
             shadow.compare(Upstream::of(&page.messages, page.has_more));
         }
+        let mut page = page;
+        // `#3470`: place the delta's deleted ids while the copy still
+        // holds them. The offer below applies those deletions
+        // asynchronously, so a route lookup afterwards would be a race.
+        if let Some(deleted) = page
+            .delta
+            .as_ref()
+            .map(|delta| delta.deleted.clone())
+            .filter(|deleted| !deleted.is_empty())
+        {
+            page.deleted_threads = placed_threads(&state, &channel, &deleted).await;
+        }
         if let Some(fill) = fill {
             fill.offer_timeline(&request, timeline_read, &page);
         }
@@ -2854,6 +3800,7 @@ async fn live_fed_answer(
     caller: crate::auth::Scope,
     channel: &ChannelId,
     request: &crate::threads::TimelineRequest,
+    excluded: &Excluded,
 ) -> Option<StoodIn> {
     use crate::read_reason::ReadReason;
     if request.view != crate::threads::TimelineView::Threads
@@ -2867,7 +3814,7 @@ async fn live_fed_answer(
     state
         .message_cache
         .upstream_read_within(&key, UPSTREAM_LIST_KEPT)?;
-    let held = held_for(state, channel, request).await?;
+    let held = held_for(state, channel, request, excluded).await?;
     if state
         .message_cache
         .upstream_read_within(&key, LIVE_FED_UPSTREAM_EVERY)
@@ -2942,6 +3889,7 @@ async fn held_for(
     state: &AppState,
     channel: &ChannelId,
     request: &crate::threads::TimelineRequest,
+    excluded: &Excluded,
 ) -> Option<crate::cache::sink::StaleTimeline> {
     let limit = usize::from(request.limit.max(1));
     let ask = Ask::Timeline {
@@ -2951,7 +3899,10 @@ async fn held_for(
     };
     // Every gate of the cache's holds for the list as a whole: with none passed (serving off, the
     // channel unrouted or its account unchecked, Main blocked), not even the upstream list is used.
-    let mut held = state.message_cache.stale_timeline(channel, &ask).await?;
+    let mut held = state
+        .message_cache
+        .stale_timeline(channel, &ask, excluded)
+        .await?;
     if request.view != crate::threads::TimelineView::Threads {
         return Some(held);
     }
@@ -2965,6 +3916,17 @@ async fn held_for(
     let mut threads =
         merge_thread_lists(upstream.threads, std::mem::take(&mut held.threads), since);
     threads.retain(|summary| !state.message_cache.thread_blocked(channel, &summary.id));
+    // The copy counted its own records for this view. A thread only the
+    // upstream list carries — older than anything the file holds, say —
+    // still proves the channel has one, where this view may see it. The
+    // notice stays the upstream list's: it names how far that scan
+    // reached, which is a stretch rather than a thread count.
+    held.has_threads |= threads.iter().any(|summary| {
+        !excluded.covers(
+            Some(&summary.id),
+            summary.root.as_ref().map_or("", |root| root.id.as_str()),
+        )
+    });
     held.threads = threads;
     held.next_before = upstream.next_before;
     held.notice = upstream.notice;
@@ -3053,6 +4015,7 @@ async fn read_or_stand_in(
     channel: &ChannelId,
     request: &crate::threads::TimelineRequest,
     read: UpstreamTimeline,
+    excluded: &Excluded,
 ) -> Result<Answered, OpError> {
     let key = flight_key(channel, request);
     // `#622 cache-first-reads`: a page's read of a view the cache holds anything of is answered
@@ -3084,9 +4047,17 @@ async fn read_or_stand_in(
                 crate::read_reason::ReadReason::current(),
                 crate::read_reason::ReadReason::Place | crate::read_reason::ReadReason::ReplyPlace
             );
-            if let Some(mut held) = held_for(state, channel, request).await.filter(|held| {
-                crate::cache_first::answers(request, held.next_before.as_deref(), being_read)
-            }) {
+            if let Some(mut held) =
+                held_for(state, channel, request, excluded)
+                    .await
+                    .filter(|held| {
+                        crate::cache_first::answers(
+                            request,
+                            held.next_before.as_deref(),
+                            being_read,
+                        )
+                    })
+            {
                 if being_read && held.next_before.is_none() && held.notice.is_none() {
                     held.notice = Some(THREADS_BEING_READ.to_owned());
                 }
@@ -3197,7 +4168,11 @@ async fn read_or_stand_in(
                     thread: request.thread_id.clone(),
                     limit: usize::from(request.limit.max(1)),
                 };
-                if let Some(answer) = state.message_cache.miss_timeline(channel, &ask).await {
+                if let Some(answer) = state
+                    .message_cache
+                    .miss_timeline(channel, &ask, excluded)
+                    .await
+                {
                     let (miss, why, incomplete, gate) = match answer {
                         // With an incompleteness to name, its words carry the
                         // page (through `incompleteness`); without one, the
@@ -3312,7 +4287,7 @@ async fn read_or_stand_in(
             break Some(claim);
         }
         if tokio::time::Instant::now() >= deadline {
-            if let Some(held) = held_for(state, channel, request).await {
+            if let Some(held) = held_for(state, channel, request, excluded).await {
                 log_stand_in(request, "busy", None);
                 crate::cache_first::note(crate::cache_first::Source::StandIn);
                 return Ok(Answered::StandIn(StoodIn {
@@ -3352,7 +4327,7 @@ async fn read_or_stand_in(
     let joined = match tokio::time::timeout_at(deadline, &mut running).await {
         Ok(joined) => joined,
         Err(_) => {
-            if let Some(held) = held_for(state, channel, request).await {
+            if let Some(held) = held_for(state, channel, request, excluded).await {
                 let (upstream, why) = if hurried && !fails_fast() {
                     (
                         "limited",
@@ -3392,7 +4367,7 @@ async fn read_or_stand_in(
             let Some(why) = stand_in_for(&error) else {
                 return Err(error);
             };
-            match held_for(state, channel, request).await {
+            match held_for(state, channel, request, excluded).await {
                 Some(held) => {
                     log_stand_in(request, "failed", Some(&error));
                     crate::cache_first::note(crate::cache_first::Source::StandIn);
@@ -3413,7 +4388,11 @@ async fn read_or_stand_in(
                         thread: request.thread_id.clone(),
                         limit: usize::from(request.limit.max(1)),
                     };
-                    match state.message_cache.miss_timeline(channel, &ask).await {
+                    match state
+                        .message_cache
+                        .miss_timeline(channel, &ask, excluded)
+                        .await
+                    {
                         Some(crate::cache::sink::MissAnswer::Gated(reason)) => {
                             log_stand_in(request, "failed", Some(&error));
                             crate::cache_first::note(crate::cache_first::Source::StandIn);
@@ -3500,6 +4479,15 @@ fn behind_read_wanted(
 /// The page is stamped with the serve-time thread facts first (`#2919`: binding,
 /// pinned, root_done), as a served list read stamps its summaries, so the event's
 /// summaries order and mark exactly as the read that brought them would have.
+///
+/// `read` dates every message for the copy, as the poller's publishes are
+/// dated. Classification and the facts run between the read landing and
+/// the publish, so offering the rows as of now would move them to whenever
+/// that work finished: an edit or deletion learned meanwhile could be
+/// undone, and a request whose snapshot was pinned after the publish
+/// would find rows observed at or after it asked and judge the whole
+/// evaluation late. The read's own listing already offered these rows, so
+/// the publish has nothing newer to say about when they were seen.
 async fn publish_behind_page(
     state: &AppState,
     channel: &ChannelId,
@@ -3507,9 +4495,35 @@ async fn publish_behind_page(
     page: &crate::threads::TimelinePage,
     served: &[Message],
     observed_ms: i64,
+    read: Option<crate::cache::ReadStart>,
 ) {
     let mut stamped = page.clone();
-    attach_thread_facts(state, channel, &mut stamped).await;
+    // `#3453`: classification first, then the stamp, then the facts. The
+    // broadcast is shared, so the flag can't be applied here — each stream
+    // filters for its own subscriber — but a shown system summary must
+    // never have picked up an unread count or a `root_done` on its way
+    // through, and only stamping ahead of the facts prevents that. The
+    // stamp is the hub's own, which adds no transcript class to a message:
+    // see `stamp_page_for_hub`. A behind read is this server's own read,
+    // since the test credential spawns none, so what it proves gets
+    // recorded; a reply published ahead of its weekly root would otherwise
+    // reach egress with nothing in the store naming its thread.
+    //
+    // A store that can't answer leaves the page without facts and without
+    // a threads broadcast, rather than counting infrastructure as unread
+    // or listing it unmarked. Its messages still go to the hub, where the
+    // cache wants them and egress fails closed on its own.
+    let classed = match classification_for_page(state, channel, &stamped, true).await {
+        Ok(classification) => {
+            classification.stamp_page_for_hub(&mut stamped);
+            attach_thread_facts(state, channel, &mut stamped, &classification, false).await;
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "a behind page could not be classed; its messages carry no thread facts and its list is not broadcast");
+            false
+        }
+    };
     let page = &stamped;
     for message in &page.messages {
         if served.iter().any(|was| was.id == message.id) {
@@ -3517,28 +4531,36 @@ async fn publish_behind_page(
         }
         match &message.thread {
             Some(thread) if !thread.is_root => {
-                state.live.publish_reply(channel, message.clone());
+                state
+                    .live
+                    .publish_reply_read(channel, message.clone(), read.clone());
             }
-            _ => state.live.publish(channel, message.clone()),
+            _ => {
+                state
+                    .live
+                    .publish_read(channel, message.clone(), read.clone());
+            }
         }
     }
     if request.view == crate::threads::TimelineView::Threads {
         for summary in &page.threads {
             if let Some(root) = &summary.root {
                 if !served.iter().any(|was| was.id == root.id) {
-                    state.live.publish(channel, root.clone());
+                    state.live.publish_read(channel, root.clone(), read.clone());
                 }
             }
         }
-        state
-            .live
-            .publish_threads(crate::contract::LiveThreadsEvent {
-                channel_id: channel.clone(),
-                threads: page.threads.clone(),
-                next_before: page.next_before.clone(),
-                has_more: page.has_more,
-                observed_ms,
-            });
+        if classed {
+            state
+                .live
+                .publish_threads(crate::contract::LiveThreadsEvent {
+                    channel_id: channel.clone(),
+                    threads: page.threads.clone(),
+                    next_before: page.next_before.clone(),
+                    has_more: page.has_more,
+                    observed_ms,
+                });
+        }
     }
 }
 
@@ -3606,6 +4628,9 @@ fn spawn_behind_cache_first(
                 request.view,
                 request.thread_id.as_deref(),
             );
+            // Before the read consumes its fill: when it began is when
+            // what it found was seen, however long publishing takes.
+            let read_start = read.fill.as_ref().map(crate::cache::Fill::read_start);
             match read.run().await {
                 Ok((page, position)) => {
                     state.refresh_schedule.note_outcome(&view_key, true);
@@ -3645,6 +4670,7 @@ fn spawn_behind_cache_first(
                         &publish_page,
                         &served,
                         noted_ms,
+                        read_start,
                     )
                     .await;
                     publish_serve_corrections(&state, &channel, served).await;
@@ -4023,6 +5049,7 @@ async fn stood_in(
     channel: ChannelInfo,
     request: &crate::threads::TimelineRequest,
     stood: StoodIn,
+    excluded: &Excluded,
 ) -> Result<(ChannelInfo, crate::threads::TimelinePage), OpError> {
     use crate::timeline_forward as forward;
     let StoodIn {
@@ -4032,7 +5059,7 @@ async fn stood_in(
         miss,
         miss_has_more,
     } = stood;
-    let incomplete = incompleteness(state, &channel.id, request, &held).await;
+    let incomplete = incompleteness(state, &channel.id, request, &held, excluded).await;
     // `#622 cache-first-reads`: the copy is as new as the latest upstream read of the view that
     // answered, when that is later than the cache's latest listing of the view's newest end (a
     // catch-up read lists nothing, but brings everything that changed).
@@ -4183,6 +5210,7 @@ async fn incompleteness(
     channel: &ChannelId,
     request: &crate::threads::TimelineRequest,
     held: &crate::cache::sink::StaleTimeline,
+    excluded: &Excluded,
 ) -> Option<Incomplete> {
     // What nothing newer than is proven, when no listing dates the copy: its oldest message.
     let oldest_created = held
@@ -4200,8 +5228,19 @@ async fn incompleteness(
             _ => found = Some(Incomplete { why, as_of_ms }),
         }
     };
+    // A thread this view leaves out earns no shortfall sentence (`#3470`):
+    // the route clears a hidden detail's dated fields anyway, but the
+    // sentence shouldn't be counted, or dated from, in the first place.
+    // The channel's own doubt below stays, since an unreconciled live read
+    // may have lost ordinary messages too.
     if request.view == crate::threads::TimelineView::Thread {
-        if let Some(thread) = request.thread_id.as_deref() {
+        if let Some(thread) = request.thread_id.as_deref().filter(|thread| {
+            !excluded.contains_thread(thread)
+                && !held
+                    .messages
+                    .iter()
+                    .any(|message| excluded.excludes_message(message))
+        }) {
             if let Some(short) = state.message_cache.thread_shortfall(channel, thread).await {
                 add(
                     format!(
@@ -4266,6 +5305,7 @@ async fn older_from_cache(
     channel: &ChannelInfo,
     request: &crate::threads::TimelineRequest,
     below: &crate::timeline_served::Below,
+    excluded: &Excluded,
 ) -> Result<Option<crate::threads::TimelinePage>, OpError> {
     let _ = caller;
     let Some(oldest) = below.oldest() else {
@@ -4280,7 +5320,7 @@ async fn older_from_cache(
     let reach = crate::timeline_served::WALK_PAGES.saturating_mul(limit);
     let Some(held) = state
         .message_cache
-        .held_below(&channel.id, &ask, oldest, reach)
+        .held_below(&channel.id, &ask, oldest, reach, excluded)
         .await
     else {
         return Ok(None);
@@ -5024,9 +6064,10 @@ async fn cached_view(
         thread: None,
         limit,
     };
+    // The tools' copy, whole: their gate is a later slice's.
     state
         .message_cache
-        .stale_timeline(channel, &ask)
+        .stale_timeline(channel, &ask, &Excluded::default())
         .await
         .filter(|copy| copy.checked_ms.is_some())
 }
@@ -5194,7 +6235,7 @@ async fn channel_activity(
     // `#649 voice-agent-tools` item 7: which are read here, as the page shows them. A store that
     // cannot say leaves every message unread, as the page would.
     let read_ids: std::collections::HashSet<MessageId> =
-        dismissed_within(state, caller, &channel.id, &messages)
+        dismissed_within(state, caller, &channel.id, &messages, None)
             .await
             .unwrap_or_default()
             .into_iter()
@@ -5495,6 +6536,10 @@ fn instant(value: Option<&str>) -> Result<Option<i64>, OpError> {
 
 /// One step of a walk: a page that knows it is a page. Read scope.
 ///
+/// Unfiltered by class (`#3453`), as [`timeline`] is; the `/page` route filters
+/// what it serves, and the MCP read that calls this directly waits for its own
+/// slice.
+///
 /// `caller` is the scope of whoever asked, as for [`messages`].
 ///
 /// # Errors
@@ -5606,9 +6651,11 @@ pub async fn page(
             until_ms: until,
             limit: usize::from(limit),
         };
-        state.message_cache.shadow(&channel.id, ask, || {
-            crate::recent::live_fed(state, &channel.id)
-        })
+        state
+            .message_cache
+            .shadow(&channel.id, ask, &Excluded::default(), || {
+                crate::recent::live_fed(state, &channel.id)
+            })
     });
     let fill = state.message_cache.begin_foreground(caller, &channel.id);
     let (mut messages, forward, unproven, beyond) = match start {
@@ -5911,7 +6958,13 @@ async fn page_newest_from_copy(
         thread: None,
         limit: usize::from(limit),
     };
-    if let Some(stale) = state.message_cache.stale_timeline(&channel.id, &ask).await {
+    // Unfiltered, as this page read always was: it isn't the raw timeline
+    // route, and its own classification happens after it answers.
+    if let Some(stale) = state
+        .message_cache
+        .stale_timeline(&channel.id, &ask, &Excluded::default())
+        .await
+    {
         let behind_wanted = behind_read_wanted(state, &channel.id, &request, &stale);
         if behind_wanted {
             spawn_behind_page(
@@ -5965,7 +7018,11 @@ async fn page_newest_from_copy(
             older_pending: false,
         });
     }
-    match state.message_cache.miss_timeline(&channel.id, &ask).await {
+    match state
+        .message_cache
+        .miss_timeline(&channel.id, &ask, &Excluded::default())
+        .await
+    {
         Some(crate::cache::sink::MissAnswer::Miss(miss)) => {
             spawn_behind_page(state, caller, &channel.id, limit, false, Vec::new());
             crate::cache_first::note(crate::cache_first::Source::CacheFirst);
@@ -6093,6 +7150,7 @@ fn spawn_behind_page(
         async move {
             let _claim = claim;
             let fill = state.message_cache.begin_foreground(caller, &channel);
+            let read_start = fill.as_ref().map(crate::cache::Fill::read_start);
             let probe = u16::try_from(limit.saturating_add(1)).unwrap_or(u16::MAX);
             match state.chat.fetch_page(&channel, probe, None, None).await {
                 Ok(mut fetched) => {
@@ -6154,6 +7212,7 @@ fn spawn_behind_page(
                             &publish_page,
                             &served,
                             crate::store::now_ms(),
+                            read_start,
                         )
                         .await;
                         if !served.is_empty() {
@@ -6278,7 +7337,16 @@ async fn page_step_back(
         }
     };
     if let Some(below) = &below {
-        if let Some(page) = older_from_cache(state, caller, channel, &request, below).await? {
+        if let Some(page) = older_from_cache(
+            state,
+            caller,
+            channel,
+            &request,
+            below,
+            &Excluded::default(),
+        )
+        .await?
+        {
             return Ok(Some(to_page(page)));
         }
     }
@@ -6312,8 +7380,15 @@ async fn page_step_back(
         }
         OlderAnswer::Relisted => {
             if let Some(below) = &below {
-                if let Some(page) =
-                    older_from_cache(state, caller, channel, &request, below).await?
+                if let Some(page) = older_from_cache(
+                    state,
+                    caller,
+                    channel,
+                    &request,
+                    below,
+                    &Excluded::default(),
+                )
+                .await?
                 {
                     return Ok(Some(to_page(page)));
                 }
@@ -6470,6 +7545,7 @@ pub async fn count_within(
             since_ms: since,
             cap: usize::try_from(cap).unwrap_or(usize::MAX),
         },
+        &Excluded::default(),
         || crate::recent::live_fed(state, &channel.id),
     );
     let fill = state.message_cache.begin_foreground(caller, &channel.id);
@@ -7251,6 +8327,23 @@ fn log_gate_step(
     );
 }
 
+/// Who a post is for (`#3453 vibe-talk-system-messages`).
+///
+/// A page reply goes out as the bot account, so no inbound test can recognise the owner in it and
+/// the post itself has to know. Every call site says which it is rather than taking a default,
+/// because the one that would get a default wrong is glossary calibration's question, which this
+/// server asks on its own account and which would otherwise count as the owner joining a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostOrigin {
+    /// The owner, through the reply route.
+    Owner,
+    /// A voice send a person asked for, a confirmed proposal included: the owner tapped Send on
+    /// it, and what matters here is that a person asked.
+    Voice,
+    /// This server's own infrastructure. It surfaces nothing and starts with no read state.
+    System,
+}
+
 /// Post a message as the bot. **Write scope**, and the only operation that speaks in the owner's
 /// name.
 ///
@@ -7268,7 +8361,16 @@ pub async fn reply(
     reply_to: Option<&str>,
 ) -> Result<(ChannelInfo, Message, Vec<Message>), OpError> {
     reply_scoped(
-        state, channel_id, text, reply_to, None, false, false, None, None,
+        state,
+        channel_id,
+        text,
+        reply_to,
+        None,
+        false,
+        false,
+        None,
+        None,
+        PostOrigin::Owner,
     )
     .await
 }
@@ -7317,6 +8419,7 @@ pub async fn reply_scoped(
     raw: bool,
     open_thread_title: Option<&str>,
     idempotency_key: Option<&str>,
+    origin: PostOrigin,
 ) -> Result<(ChannelInfo, Message, Vec<Message>), OpError> {
     let post = Post {
         channel_id,
@@ -7327,6 +8430,7 @@ pub async fn reply_scoped(
         raw,
         open_thread_title,
         idempotency_key,
+        origin,
     };
     post_settled(state, post, None).await.0
 }
@@ -7345,6 +8449,7 @@ pub async fn reply_accepted(
     raw: bool,
     open_thread_title: Option<&str>,
     idempotency_key: &str,
+    origin: PostOrigin,
 ) -> Result<(u64, usize), OpError> {
     let started = std::time::Instant::now();
     let post = Post {
@@ -7356,10 +8461,13 @@ pub async fn reply_accepted(
         raw,
         open_thread_title,
         idempotency_key: Some(idempotency_key),
+        origin,
     };
+    let (destination, origin) = (post.destination(), post.origin);
     let (posting, turn) = match ready_to_post(state, post).await {
         Ok(Ready::Post(posting, turn)) => (*posting, turn),
-        Ok(Ready::Known(outcome)) => {
+        Ok(Ready::Known(info, outcome)) => {
+            surface_remembered(state, &info.id, origin, &destination, &outcome).await;
             let server_ms = started.elapsed().as_millis() as u64;
             state.post_keys.note_accepted(idempotency_key, server_ms);
             let parts = match outcome.as_ref() {
@@ -7447,6 +8555,9 @@ fn binding_post(binding: &crate::post_gate::Binding) -> Post<'_> {
         raw: false,
         open_thread_title: None,
         idempotency_key: None,
+        // Both sends this serves — a confirmed proposal and a direct voice
+        // send — are a person asking for words to go out (`#3453`).
+        origin: PostOrigin::Voice,
     }
 }
 
@@ -7491,6 +8602,29 @@ struct Post<'a> {
     /// refused in [`ready_to_post`].
     open_thread_title: Option<&'a str>,
     idempotency_key: Option<&'a str>,
+    /// Who it's for (`#3453`); see [`PostOrigin`].
+    origin: PostOrigin,
+}
+
+impl Post<'_> {
+    /// Where it's going, owned, for the surfacing a remembered outcome still
+    /// owes after `ready_to_post` has taken the post itself.
+    fn destination(&self) -> PostDestination {
+        PostDestination {
+            thread_id: self.thread_id.map(str::to_owned),
+            reply_to: self.reply_to.map(|id| MessageId(id.to_owned())),
+            post_to_main: self.post_to_main,
+            opens_thread: self.open_thread_title.is_some(),
+        }
+    }
+}
+
+/// Where a post was going, as the surfacing hook needs it (`#3453`).
+struct PostDestination {
+    thread_id: Option<String>,
+    reply_to: Option<MessageId>,
+    post_to_main: bool,
+    opens_thread: bool,
 }
 
 /// An open-thread title as it will be used (`#2858`): trimmed once, here, so the send
@@ -7560,11 +8694,16 @@ async fn post_settled(
     Option<u64>,
 ) {
     let mut unposted = Unposted(settle);
+    let (destination, origin) = (post.destination(), post.origin);
     let (posting, turn) = match ready_to_post(state, post).await {
         Ok(Ready::Post(posting, turn)) => (*posting, turn),
         // `#448 send-dedupe`. This very post landed, or landed in part, under its key: its own
-        // answer, and nothing posted again.
-        Ok(Ready::Known(outcome)) => return (remembered_answer(&outcome), None),
+        // answer, and nothing posted again. `#3453`: the surfacing still runs, since a surface
+        // write that failed the first time would otherwise never be retried under that key.
+        Ok(Ready::Known(info, outcome)) => {
+            surface_remembered(state, &info.id, origin, &destination, &outcome).await;
+            return (remembered_answer(&outcome), None);
+        }
         Err(refused) => return (Err(refused), None),
     };
     // Posting is not this request's own. axum drops a handler the moment its caller closes the
@@ -7586,7 +8725,10 @@ async fn post_settled(
 /// the same post made already under its key (`#448 send-dedupe`).
 enum Ready {
     Post(Box<Posting>, crate::post_lanes::Turn),
-    Known(std::sync::Arc<crate::post_keys::Outcome>),
+    /// The channel as the allowlist named it, and what the key already did.
+    /// The channel travels because a partial outcome doesn't name one, and
+    /// the surfacing a retry owes needs it (`#3453`).
+    Known(ChannelInfo, std::sync::Arc<crate::post_keys::Outcome>),
 }
 
 /// Everything [`post_settled`] checks before anything is sent — the allowlist, the write policy,
@@ -7601,6 +8743,7 @@ async fn ready_to_post(state: &AppState, post: Post<'_>) -> Result<Ready, OpErro
         raw,
         open_thread_title,
         idempotency_key,
+        origin,
     } = post;
     let info = allowed(state, channel_id).await?;
     if !info.writable {
@@ -7696,7 +8839,7 @@ async fn ready_to_post(state: &AppState, post: Post<'_>) -> Result<Ready, OpErro
             let fingerprint = fingerprint.open_thread_title(open_thread_title.as_deref());
             match claim_post(state, fingerprint).await? {
                 Ok(pending) => Some(pending),
-                Err(outcome) => return Ok(Ready::Known(outcome)),
+                Err(outcome) => return Ok(Ready::Known(info, outcome)),
             }
         }
         None => None,
@@ -7730,6 +8873,7 @@ async fn ready_to_post(state: &AppState, post: Post<'_>) -> Result<Ready, OpErro
         defuse,
         claim,
         key: idempotency_key.map(str::to_owned),
+        origin,
     };
     Ok(Ready::Post(Box::new(posting), turn))
 }
@@ -8046,6 +9190,9 @@ struct Posting {
     /// The caller's idempotency key, which the live stream names on each part it posted. `#468
     /// send-dedupe`.
     key: Option<String>,
+    /// Who it's for (`#3453`). It has to travel this far rather than stopping
+    /// at the hook, because a system post also skips own-read settling.
+    origin: PostOrigin,
 }
 
 /// Post every part of `posting` in order, holding the destination's `turn` until the provider has
@@ -8104,6 +9251,121 @@ async fn post_parts(
     (result, send_seq)
 }
 
+/// Surface the system thread a post that landed joined, when a person asked
+/// for the post (`#3453 vibe-talk-system-messages`).
+///
+/// The caller has already established that at least one part landed, which
+/// is the condition rather than whole success: a long reply whose second
+/// part failed is exactly the case that would stay hidden, since the partial
+/// exit skips own-read settling too. A failure here is logged and never the
+/// post's, as `file_reply_pointer` has it — the words are in the channel
+/// either way, and a retry under the same key runs this again.
+///
+/// Naming the destination takes three tries. An explicit thread is
+/// authoritative. The first landed part's own thread comes next, and only
+/// where that part didn't root it, which is what covers a Slack voice reply:
+/// a binding carries no thread, and a long top-level post's continuation
+/// thread is one this post started rather than joined. Resolving `reply_to`
+/// through the store's root ids and then the cache covers a provider whose
+/// answer doesn't name the thread at all.
+///
+/// Three shapes surface nothing. `post_to_main` answers by edge only and
+/// doesn't join the thread, an opening creates a new one, and a first part
+/// whose answer was lost proves no message landed — `find_uncertain_part`
+/// couldn't find it, and the caller never reaches here with an empty
+/// `posted`. That last one is a genuine hole rather than a decision: if the
+/// part did land, its inbound copy arrives from the bot account and the
+/// the strict inbound test rightly rejects it, so the thread stays hidden with
+/// the owner's words inside it until they post again. A title-only thread
+/// isn't a hole any more: the resolved classification derives it from the
+/// copy's candidates, store or no store.
+///
+/// `reply_read::after_voice_send` writes Done straight to the store, past
+/// `dismiss`, and it leans on the ordering here: it runs only after a whole
+/// post, by which point this has made the thread ordinary, so marking the
+/// answered envelope Done is ordinary behaviour rather than a leak.
+async fn surface_joined_thread(
+    state: &AppState,
+    channel: &ChannelId,
+    origin: PostOrigin,
+    destination: &PostDestination,
+    first: Option<&Message>,
+) {
+    if origin == PostOrigin::System || destination.post_to_main || destination.opens_thread {
+        return;
+    }
+    // Resolved whole (`#3470`), so a title-only thread and a store-less
+    // server both have a thread here to surface.
+    let mut classification = match resolved_classification(state, channel, true).await {
+        Ok(classification) => classification,
+        Err(error) => {
+            tracing::warn!(%error, "a landed post could not be classed; its thread was not surfaced");
+            return;
+        }
+    };
+    if !classification.has_system() {
+        return;
+    }
+    let mut thread = destination.thread_id.clone().or_else(|| {
+        first
+            .and_then(|message| message.thread.as_ref())
+            .filter(|thread| !thread.is_root)
+            .map(|thread| thread.id.clone())
+    });
+    if thread.is_none() {
+        if let Some(reply_to) = &destination.reply_to {
+            thread = classification.thread_of_root(reply_to.as_str());
+            if thread.is_none() {
+                thread = state
+                    .message_cache
+                    .threads_of(channel, std::slice::from_ref(&reply_to.0))
+                    .await
+                    .remove(reply_to.as_str())
+                    .flatten();
+            }
+        }
+    }
+    let Some(thread) = thread.filter(|thread| classification.is_system(thread)) else {
+        return;
+    };
+    match classification
+        .surface_thread(&*state.store, &thread, true)
+        .await
+    {
+        Ok(_) => {
+            // With a store the row carries it; without one nothing else
+            // can, since the copy went out as the bot (`#3470`).
+            let at_ms = classification
+                .surfaced_row(&thread)
+                .and_then(|row| row.surfaced_ms)
+                .unwrap_or_else(crate::store::now_ms);
+            state.live.note_surfaced(channel, &thread, at_ms);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "a landed post did not surface the system thread it joined");
+        }
+    }
+}
+
+/// The surfacing a remembered outcome still owes (`#3453`). A retry under a
+/// key posts nothing, so without this a surface write that failed the first
+/// time is never tried again. `posted: 0` owes nothing: no part is known to
+/// have landed, whatever the error shape says.
+async fn surface_remembered(
+    state: &AppState,
+    channel: &ChannelId,
+    origin: PostOrigin,
+    destination: &PostDestination,
+    outcome: &crate::post_keys::Outcome,
+) {
+    let first = match outcome {
+        crate::post_keys::Outcome::Posted { first, parts, .. } if !parts.is_empty() => Some(first),
+        crate::post_keys::Outcome::Partial(partial) if partial.posted > 0 => partial.first.as_ref(),
+        _ => return,
+    };
+    surface_joined_thread(state, channel, origin, destination, first).await;
+}
+
 /// Post every part of `posting` in order: the parts posted, or how far it got.
 async fn post_each(
     state: &AppState,
@@ -8124,7 +9386,14 @@ async fn post_each(
         defuse,
         claim: _,
         key: key_of_post,
+        origin,
     } = posting;
+    let destination = PostDestination {
+        thread_id: thread_id.clone(),
+        reply_to: reply_to.clone(),
+        post_to_main,
+        opens_thread: open_thread_title.is_some(),
+    };
     if let Some(progress) = progress {
         progress.begin(parts.len());
     }
@@ -8300,6 +9569,14 @@ async fn post_each(
                     &cause,
                     refusal.as_ref(),
                 );
+                // `#3453`: a part that landed joined the thread, whatever
+                // became of the rest. An empty `posted` is a failed or lost
+                // first part, which proves nothing; see
+                // `surface_joined_thread`.
+                if !posted.is_empty() {
+                    surface_joined_thread(state, &info.id, origin, &destination, posted.first())
+                        .await;
+                }
                 return Err(OpError::PartiallyPosted {
                     posted: posted.len(),
                     unsent,
@@ -8314,8 +9591,20 @@ async fn post_each(
             }
         }
     }
-    // `#549 own-read-stored`: what this server posted is first seen here, and starts read when his.
-    crate::own_read::settle_posted(state, &info.id, &posted).await;
+    // `#3453`: surfacing before settling, so the thread is ordinary by the
+    // time own-read decides the post and the owner's words start read as
+    // they normally would.
+    surface_joined_thread(state, &info.id, origin, &destination, posted.first()).await;
+    if origin != PostOrigin::System {
+        // `#549 own-read-stored`: what this server posted is first seen here,
+        // and starts read when his. A system post skips settling entirely,
+        // because a weekly root isn't recorded as a system thread until
+        // after the post returns, so classification can't protect it yet and
+        // the root would start Done and grey itself the day the owner joins.
+        // The existing glossary question therefore stops starting read in an
+        // ordinary thread, which is the price of one rule rather than two.
+        crate::own_read::settle_posted(state, &info.id, &posted).await;
+    }
     let first = posted.first().cloned().expect("at least one part posted");
     Ok((info, first, posted))
 }
@@ -8640,6 +9929,13 @@ pub async fn inbox(state: &AppState) -> Result<Vec<InboxEntry>, OpError> {
 /// the epoch of the mark the caller last saw: a forget made since moves the channel past it, and
 /// the mark is then not applied (`#458 replication-c9-lattice-fixes`).
 ///
+/// A system `upto` is a no-op that answers the standing mark (`#3453`), rather than a clamp to a
+/// predecessor: the cursor shouldn't move past ordinary messages because a page sent a shown
+/// envelope's id, and finding the last ordinary one would need a cache scan that guesses at what
+/// the reader meant. The page can send that id instead. An id the cache can't place still marks,
+/// as [`without_system_ids`] says. Upstream clearing is deliberately not this: the provider's
+/// cursor is channel-wide, so suppressing that offer would only leave a badge for infrastructure.
+///
 /// # Errors
 ///
 /// [`OpError::UnknownChannel`] outside the allowlist; [`OpError::Store`] when no store is
@@ -8651,6 +9947,37 @@ pub async fn mark_read(
     if_epoch: Option<i64>,
 ) -> Result<(ChannelInfo, crate::store::ReadMarkChange), OpError> {
     let channel = allowed(state, channel_id).await?;
+    // An id that can't be ordered keeps the store's own refusal, whatever
+    // thread it might stand in.
+    if upto.numeric().is_some() {
+        let classification = resolved_classification(state, &channel.id, true).await?;
+        if without_system_ids(state, &channel.id, &classification, vec![upto.clone()])
+            .await
+            .is_empty()
+        {
+            let mark = state.store.read_mark(&channel.id).await?;
+            let epoch = match &mark {
+                Some(mark) => mark.epoch,
+                // A forgotten mark still has an epoch, and the caller needs
+                // it for the next mark it sends.
+                None => state
+                    .store
+                    .read_mark_epochs()
+                    .await?
+                    .into_iter()
+                    .find(|(id, _)| *id == channel.id)
+                    .map_or(0, |(_, epoch)| epoch),
+            };
+            return Ok((
+                channel,
+                crate::store::ReadMarkChange {
+                    applied: false,
+                    mark,
+                    epoch,
+                },
+            ));
+        }
+    }
     let change = state
         .store
         .mark_read_at(&channel.id, upto, if_epoch)
@@ -8685,6 +10012,27 @@ pub async fn forget_read_mark(
 // still share. "Dealt with" is DECLARED and never derived — which is also why the question of
 // which wins when the two disagree does not arise.
 
+/// The channel's Done marks, or none where no store is configured
+/// (`#3470`). An unavailable store isn't an error on a raw read: the
+/// classifier is title-only there, and a server with no overlay really
+/// does hold no marks, so answering none isn't a guess. A configured
+/// store that can't answer still propagates. Writes and the inbox keep
+/// refusing by name, since those are the overlay itself.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+async fn dismissal_marks_or_none(
+    state: &AppState,
+    channel: &ChannelId,
+) -> Result<Vec<crate::store::Dismissal>, OpError> {
+    match state.store.dismissal_marks(channel).await {
+        Ok(marks) => Ok(marks),
+        Err(crate::store::StoreError::Unavailable(_)) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Which of `messages` the reader has archived.
 ///
 /// Intersected with the window rather than returned whole: the store holds every dismissal the
@@ -8700,15 +10048,101 @@ pub async fn forget_read_mark(
 ///
 /// `#549 own-read-stored`: the owner's own messages this read is the first to meet, `caller`'s,
 /// start read ([`crate::own_read::settle`]).
+///
+/// A system message has no mark here whatever the store holds (`#3453`), and neither does a
+/// surfaced thread's message whose mark predates the surfacing, so a legacy one written before
+/// its thread was classed drops on its way out rather than greying a shown envelope or coming
+/// back when the owner joins. The
+/// caller passes the classification it served the messages by where it has one, which keeps one
+/// answer consistent across a request; a caller without one — the catchup fetch, an agent tool —
+/// gets the messages classed here, so neither has to revisit this in its own slice.
 pub async fn dismissed_within(
     state: &AppState,
     caller: crate::auth::Scope,
     channel: &ChannelId,
     messages: &[Message],
+    classification: Option<&crate::classification::Classification>,
 ) -> Result<Vec<MessageId>, OpError> {
-    let own = crate::own_read::settle(state, caller, channel, messages).await;
-    let dismissed = with_own(state.store.dismissals(channel).await?, own);
+    let marks = dismissal_marks_or_none(state, channel).await?;
+    let owned;
+    let classification = match classification {
+        Some(classification) => classification,
+        None => {
+            owned = classification_for_messages(
+                state,
+                channel,
+                messages,
+                caller != crate::auth::Scope::TestRead,
+            )
+            .await?;
+            &owned
+        }
+    };
+    // Classified before settling, and the fresh decisions are filtered
+    // by the same view below, so a system id can't re-enter by id.
+    let mut own = crate::own_read::settle(state, caller, channel, messages).await;
+    own.retain(|id| {
+        messages
+            .iter()
+            .find(|message| &message.id == id)
+            .is_none_or(|message| !classification.is_system_message(message))
+    });
+    // The store's marks are timed first and this read's fresh own-read
+    // decisions join afterwards. A fresh decision isn't a legacy mark
+    // however the store's row is dated, and a read-scope caller writes no
+    // row at all, so the exemption has to be by id rather than by instant.
+    let dismissed = with_own(
+        counting_mark_ids(marks_that_count(marks, messages, classification)),
+        own,
+    );
     Ok(dismissed_among(dismissed, messages))
+}
+
+/// `marks` without one that doesn't count for a message in `messages`
+/// (`#3453`, [`crate::classification::Classification::mark_counts`]): any
+/// mark on unsurfaced system traffic, and one written at or before its
+/// thread surfaced. Marks naming nothing here stand untouched, instants and
+/// all: placing those needs the cache, which only the timeline's reply list
+/// pays for.
+fn marks_that_count(
+    marks: Vec<crate::store::Dismissal>,
+    messages: &[Message],
+    classification: &crate::classification::Classification,
+) -> Vec<crate::store::Dismissal> {
+    let placed: std::collections::HashMap<&str, Option<&str>> = messages
+        .iter()
+        .map(|message| {
+            (
+                message.id.as_str(),
+                message.thread.as_ref().map(|thread| thread.id.as_str()),
+            )
+        })
+        .collect();
+    marks_that_count_placed(marks, &placed, classification)
+}
+
+/// [`marks_that_count`] for a caller holding bare rows rather than whole
+/// messages, so layout doesn't clone a chunk's bodies to filter its marks.
+fn marks_that_count_placed(
+    marks: Vec<crate::store::Dismissal>,
+    placed: &std::collections::HashMap<&str, Option<&str>>,
+    classification: &crate::classification::Classification,
+) -> Vec<crate::store::Dismissal> {
+    if !classification.has_system_rows() {
+        return marks;
+    }
+    marks
+        .into_iter()
+        .filter(|mark| match placed.get(mark.message.as_str()) {
+            Some(thread) => classification.mark_counts(*thread, mark.message.as_str(), mark.at_ms),
+            None => true,
+        })
+        .collect()
+}
+
+/// The ids of `marks`, in their order.
+fn counting_mark_ids(marks: Vec<crate::store::Dismissal>) -> Vec<MessageId> {
+    marks.into_iter().map(|mark| mark.message).collect()
 }
 
 /// The store's marks, newest first, with `own` among them: the messages a read's own first sight
@@ -8741,6 +10175,14 @@ fn dismissed_among(dismissed: Vec<MessageId>, messages: &[Message]) -> Vec<Messa
 /// `limit` in thread order. Nothing here reads the chat service, inline or behind: a copy that
 /// holds none of the thread, or may not answer for it, answers no entries.
 ///
+/// A hidden thread answers that same empty layout (`#3453`), so knowing an id doesn't hand
+/// anyone its reply ids, authors and sizes, or even confirm it exists. A root below the newest
+/// stretch is looked up by id — the record names it even where bridge replies don't — so a long
+/// title-only thread hides here too, while a root in a blocked scope or one the copy doesn't
+/// hold leaves the thread as the store knows it. Held replies are checked for the owner as
+/// well, in memory: nothing here records what it derived, so a stale root costs one layout
+/// answer rather than a sticky row.
+///
 /// # Errors
 ///
 /// [`OpError::UnknownChannel`] for a channel off the allowlist.
@@ -8749,20 +10191,41 @@ pub async fn thread_layout(
     channel_id: &str,
     thread_id: &str,
     limit: usize,
+    show_system: bool,
 ) -> Result<crate::contract::ThreadLayoutResponse, OpError> {
     let channel = allowed(state, channel_id).await?;
     let limit = limit.clamp(1, crate::thread_layout::MAX_LIMIT);
-    let answer = match state
+    let Some((record, rows)) = state
         .message_cache
         .thread_layout_rows(&channel.id, thread_id, limit)
         .await
-    {
-        Some((record, rows)) => {
-            crate::thread_layout::answer(channel.id, thread_id, record.as_ref(), rows, limit)
-        }
-        None => crate::thread_layout::empty(channel.id, thread_id),
+    else {
+        return Ok(crate::thread_layout::empty(channel.id, thread_id));
     };
-    Ok(answer)
+    // The rows are observed before the store's answer is acted on, so a reply
+    // of the owner's standing in them surfaces the thread here as it does on
+    // the thread read beside this one. Nothing is recorded: a layout read of
+    // the copy writes nothing.
+    let mut messages: Vec<Message> = rows.iter().map(|row| row.message.clone()).collect();
+    let extra = record
+        .as_ref()
+        .and_then(|record| record.root_id.as_ref())
+        .map(|root| (thread_id, root));
+    let classification =
+        classify_messages_with_held_roots(state, &channel.id, &mut messages, extra, false).await?;
+    if classification
+        .excluded(show_system)
+        .contains_thread(thread_id)
+    {
+        return Ok(crate::thread_layout::empty(channel.id, thread_id));
+    }
+    Ok(crate::thread_layout::answer(
+        channel.id,
+        thread_id,
+        record.as_ref(),
+        rows,
+        limit,
+    ))
 }
 
 /// One channel view's layout chunk from this server's own copy (`#2426` R5a,
@@ -8770,32 +10233,32 @@ pub async fn thread_layout(
 /// when `None`), newest first, each with its size and flags, and the view's counts. Nothing here
 /// reads the chat service, inline or behind, and nothing is written: the Done marks are read as
 /// the store holds them (a timeline read's own-read settling is the timeline's), and the noise
-/// rules decide as every read does. Transcript threads are left out of rows and counts, as a raw
-/// view leaves them out (`#1608`). A copy that may not answer for the view answers no entries and
-/// a null total.
+/// rules decide as every read does. Transcripts are left out of rows and counts, and system
+/// threads with their roots are too unless `show_system` (`#1608`, `#3453`). A copy that may not
+/// answer for the view answers no entries and a null total.
+///
+/// The classification is the resolved one (`#3470`): the store's rows,
+/// the copy's indexed title candidates, and surfacing re-derived from held
+/// replies, in memory alone. That's what makes layout and the timeline
+/// agree about a title nobody has recorded, and about a store-less server.
 ///
 /// # Errors
 ///
 /// [`OpError::UnknownChannel`] for a channel off the allowlist; [`OpError::UnknownMessage`] when
 /// `before` names no message of the view (another channel's, a reply Main does not list, a
-/// transcript thread's, or one the copy does not hold).
+/// hidden thread's, or one the copy does not hold).
 pub async fn channel_layout(
     state: &AppState,
     channel_id: &str,
     view: crate::threads::TimelineView,
     before: Option<String>,
     limit: usize,
+    show_system: bool,
 ) -> Result<crate::contract::ChannelLayoutResponse, OpError> {
     let channel = allowed(state, channel_id).await?;
     let limit = limit.clamp(1, crate::channel_layout::MAX_LIMIT);
-    let excluded: Vec<String> = match state.store.transcript_threads().await {
-        Ok(rows) => rows
-            .into_iter()
-            .filter(|row| row.channel == channel.id)
-            .map(|row| row.thread_id)
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    let classification = resolved_classification(state, &channel.id, false).await?;
+    let excluded = classification.excluded(show_system);
     let read = match state
         .message_cache
         .channel_layout(&channel.id, view, before, limit, excluded)
@@ -8805,13 +10268,27 @@ pub async fn channel_layout(
         Some(crate::cache::LayoutAnswer::NotInView) => return Err(OpError::UnknownMessage),
         Some(crate::cache::LayoutAnswer::Read(read)) => read,
     };
-    let done: std::collections::HashSet<String> = state
-        .store
-        .dismissals(&channel.id)
-        .await?
-        .into_iter()
-        .map(|id| id.0)
+    // Timed against the rows in hand (`#3453`), so a legacy mark doesn't
+    // reach the Done bit once its thread surfaces. The flags already
+    // suppress Done while a thread is system; this is the surfaced half.
+    let placed: std::collections::HashMap<&str, Option<&str>> = read
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.message.id.as_str(),
+                row.message.thread.as_ref().map(|thread| thread.id.as_str()),
+            )
+        })
         .collect();
+    let done: std::collections::HashSet<String> = marks_that_count_placed(
+        dismissal_marks_or_none(state, &channel.id).await?,
+        &placed,
+        &classification,
+    )
+    .into_iter()
+    .map(|mark| mark.message.0)
+    .collect();
     let noise = crate::noise::filter_for(state, &channel.id).await;
     Ok(crate::channel_layout::answer(
         channel.id,
@@ -8820,6 +10297,7 @@ pub async fn channel_layout(
         &crate::channel_layout::Marks {
             done: &done,
             noise: &noise,
+            classification: &classification,
         },
     ))
 }
@@ -8837,6 +10315,14 @@ pub const MAX_REPLY_DISMISSALS: usize = 1_000;
 /// for, every mark from the page's oldest row up. ONE read of the store for both: it is the same
 /// list, cut two ways. `#222 unread-replies`.
 ///
+/// Legacy system marks drop out of both halves (`#3453`), a surfaced thread's pre-surfacing marks
+/// included. The rows in hand place their own, and the reply list needs the cache for the rest,
+/// since it's every mark from the oldest row up cut by position alone and a system reply that
+/// isn't on the page — hidden rows aren't there to match against either — can't be recognised
+/// from the page. Only marks that could appear get placed, and filtering happens before the cap,
+/// so infrastructure never spends a place in the thousand or moves where the list says it starts.
+/// An id the copy can't place stands, as a dismissal's does.
+///
 /// # Errors
 ///
 /// [`OpError`] when the store cannot be read.
@@ -8846,10 +10332,48 @@ pub async fn timeline_read_state(
     channel: &ChannelId,
     messages: &[Message],
     replies: bool,
+    classification: &crate::classification::Classification,
 ) -> Result<(Vec<MessageId>, Option<crate::contract::ReplyDismissals>), OpError> {
     // `#549 own-read-stored`: the owner's own messages this read is the first to meet start read.
     let own = crate::own_read::settle(state, caller, channel, messages).await;
-    let dismissed = with_own(state.store.dismissals(channel).await?, own);
+    let mut marks = marks_that_count(
+        dismissal_marks_or_none(state, channel).await?,
+        messages,
+        classification,
+    );
+    if replies && classification.has_system_rows() {
+        if let Some(oldest) = messages.iter().filter_map(|m| m.id.numeric()).min() {
+            let present: std::collections::HashSet<&str> =
+                messages.iter().map(|message| message.id.as_str()).collect();
+            let (candidates, rest): (Vec<crate::store::Dismissal>, Vec<crate::store::Dismissal>) =
+                marks.into_iter().partition(|mark| {
+                    !present.contains(mark.message.as_str())
+                        && mark.message.numeric().is_some_and(|at| at >= oldest)
+                });
+            let ids: Vec<MessageId> = candidates.iter().map(|mark| mark.message.clone()).collect();
+            let threads = placed_threads(state, channel, &ids).await;
+            let mut kept: Vec<crate::store::Dismissal> = candidates
+                .into_iter()
+                .filter(|mark| {
+                    classification.mark_counts(
+                        threads
+                            .get(mark.message.as_str())
+                            .and_then(Option::as_deref),
+                        mark.message.as_str(),
+                        mark.at_ms,
+                    )
+                })
+                .collect();
+            kept.extend(rest);
+            // `reply_dismissals` orders by position itself, and
+            // `dismissed_among` keeps whatever order it's given for rows
+            // that are all in `rest`, so rejoining can't reorder a page.
+            marks = kept;
+        }
+    }
+    // Fresh own-read decisions join after the timed filter, as in
+    // [`dismissed_within`].
+    let dismissed = with_own(counting_mark_ids(marks), own);
     let from_up = if replies {
         reply_dismissals(&dismissed, messages)
     } else {
@@ -9408,7 +10932,7 @@ pub async fn catchup_fetch(
     // Daily's truncation rule reads this count, not what survived.
     let fetched_count = messages.len();
     let mut read: std::collections::HashSet<MessageId> =
-        dismissed_within(state, caller, &channel.id, &messages)
+        dismissed_within(state, caller, &channel.id, &messages, None)
             .await?
             .into_iter()
             .collect();
@@ -9529,7 +11053,13 @@ async fn catchup_walk_scope(
         thread: thread_id.map(str::to_owned),
         limit: usize::from(MAX_PAGE),
     };
-    let Some(stale) = state.message_cache.stale_timeline(channel_id, &ask).await else {
+    // Catchup's window, whole: an empty set keeps its rows, its proof and
+    // its truncation exactly as they were.
+    let Some(stale) = state
+        .message_cache
+        .stale_timeline(channel_id, &ask, &Excluded::default())
+        .await
+    else {
         return (Vec::new(), false);
     };
     // A first page the file proves reaches the scope's start is the whole scope:
@@ -9561,6 +11091,7 @@ async fn catchup_walk_scope(
                 &ask,
                 (at_ms, oldest_id.as_str()),
                 MAX_RECAP_MESSAGES,
+                &Excluded::default(),
             )
             .await
         else {
@@ -10015,7 +11546,12 @@ async fn held_scope_window(
         };
     }
     *pages_left -= 1;
-    let Some(stale) = state.message_cache.stale_timeline(channel, &ask).await else {
+    // Recap's scope, whole, on catchup's terms above.
+    let Some(stale) = state
+        .message_cache
+        .stale_timeline(channel, &ask, &Excluded::default())
+        .await
+    else {
         return HeldScope {
             messages: Vec::new(),
             checked_ms: None,
@@ -10073,6 +11609,7 @@ async fn held_scope_window(
                 &ask,
                 (at_ms, oldest_id.as_str()),
                 MAX_RECAP_MESSAGES,
+                &Excluded::default(),
             )
             .await
         else {
@@ -10186,7 +11723,11 @@ async fn recap_from_cache(
             thread: None,
             limit: MAX_RECAP_MESSAGES,
         };
-        if let Some(list) = state.message_cache.stale_timeline(&channel.id, &ask).await {
+        if let Some(list) = state
+            .message_cache
+            .stale_timeline(&channel.id, &ask, &Excluded::default())
+            .await
+        {
             checked_ms = checked_min(checked_ms, list.checked_ms);
             for summary in &list.threads {
                 if crate::clock::instant_ms(&summary.updated_at)
@@ -10748,6 +12289,15 @@ pub const MAX_DISMISS_BATCH: usize = 1_000;
 /// an authenticated page's loaded snapshot and are bounded to [`MAX_DISMISS_BATCH`] per request.
 /// This keeps a local archive action local even when the source provider is slow or unavailable.
 ///
+/// A system id isn't marked (`#3453`), since a fold-read batch is exactly how a shown envelope
+/// would arrive and a mark written now would grey the thread when it's surfaced later. The cache
+/// places a reply and the store's own row places an unanswered root, both of them local; an id
+/// neither can place still marks, or local Done would break on a copy that's merely behind; the
+/// timed read drops that mark once the copy can place it, surfacing included. A surfaced
+/// thread's stale mark is renewed first, since a repeated dismissal wouldn't move its instant
+/// and the reader could never dismiss the old envelope at all. What comes back is the ids this
+/// kept, so the undo stays exact.
+///
 /// # Errors
 ///
 /// [`OpError::UnknownChannel`] outside the allowlist, [`OpError::InvalidRange`] for an oversized
@@ -10766,10 +12316,13 @@ pub async fn dismiss(
     if wanted.len() > MAX_DISMISS_BATCH {
         return Err(OpError::InvalidRange);
     }
-    state.store.dismiss(&channel.id, wanted).await?;
+    let classification = resolved_classification(state, &channel.id, true).await?;
+    let kept = without_system_ids(state, &channel.id, &classification, wanted.to_vec()).await;
+    renew_stale_ids(state, &channel.id, &classification, &kept).await?;
+    state.store.dismiss(&channel.id, &kept).await?;
     Ok(InboxChange {
         channel,
-        messages: wanted.to_vec(),
+        messages: kept,
     })
 }
 
@@ -10803,6 +12356,11 @@ pub async fn dismiss(
 /// being written down. A `through` that names a placeholder is still a valid boundary; only the
 /// placeholder itself is left alone.
 ///
+/// System traffic takes the same explicit skip (`#3453`), because it isn't noise and nothing else
+/// here would leave it alone. A system boundary stays valid for free, which is why the internal
+/// window has to remain unfiltered: exclusion lives in the routes, and a window that left system
+/// out couldn't find a shown weekly root to stop at.
+///
 /// # Errors
 ///
 /// As [`dismiss`]. `through` must itself be in the window `limit` describes.
@@ -10826,20 +12384,47 @@ pub async fn declare_bankruptcy(
         .iter()
         .position(|m| &m.id == through)
         .ok_or(OpError::UnknownMessage)?;
+    // `#3453`: classed from the window itself, so a title-only weekly root
+    // nobody has recorded still leaves its thread alone, and an owner reply
+    // standing in the window surfaces its thread before anything clears.
+    let classification = classification_for_messages(
+        state,
+        &window.channel.id,
+        &window.messages,
+        caller != crate::auth::Scope::TestRead,
+    )
+    .await?;
     // `#549 own-read-stored`: the owner's own messages this read is the first to meet start read,
     // and are already dealt with; any other of his is cleared like anyone's.
     let own = crate::own_read::settle(state, caller, &window.channel.id, &window.messages).await;
-    let already = state.store.dismissals(&window.channel.id).await?;
-    let already: std::collections::HashSet<&str> = already.iter().map(MessageId::as_str).collect();
+    // Timed, so a surfaced thread's legacy mark doesn't read as already
+    // dealt with and leave the exchange unread past a bankruptcy (`#3453`).
+    let already = marks_that_count(
+        state.store.dismissal_marks(&window.channel.id).await?,
+        &window.messages,
+        &classification,
+    );
+    let already: std::collections::HashSet<&str> =
+        already.iter().map(|mark| mark.message.as_str()).collect();
     // By POSITION in the window, which is already sorted oldest-first, rather than by comparing
     // snowflakes here: the window is the ordering this server has, and a second ordering rule
     // beside it is a second thing to get wrong.
-    let clearing: Vec<MessageId> = window.messages[..=boundary]
+    let clearing: Vec<&Message> = window.messages[..=boundary]
         .iter()
-        .filter(|m| !m.noise && !own.contains(&m.id))
-        .map(|m| m.id.clone())
-        .filter(|id| !already.contains(id.as_str()))
+        .filter(|m| !m.noise && !own.contains(&m.id) && !classification.is_system_message(m))
+        .filter(|m| !already.contains(m.id.as_str()))
         .collect();
+    let targets: Vec<(MessageId, Option<String>)> = clearing
+        .iter()
+        .map(|m| {
+            (
+                m.id.clone(),
+                m.thread.as_ref().map(|thread| thread.id.clone()),
+            )
+        })
+        .collect();
+    renew_stale_dismissals(state, &window.channel.id, &classification, &targets).await?;
+    let clearing: Vec<MessageId> = clearing.iter().map(|m| m.id.clone()).collect();
     state.store.dismiss(&window.channel.id, &clearing).await?;
     Ok(InboxChange {
         channel: window.channel,
@@ -10901,6 +12486,12 @@ pub async fn apply_own_read(state: &AppState) -> Result<Vec<InboxChange>, OpErro
         let Some(info) = listed.iter().find(|info| info.id == channel) else {
             continue;
         };
+        // `#3453`: a system message never enters `own_not_done` now that
+        // `decide` skips it, and this covers the ones decided before their
+        // thread was classed.
+        let classification = resolved_classification(state, &channel, true).await?;
+        let messages = without_system_ids(state, &channel, &classification, messages).await;
+        renew_stale_ids(state, &channel, &classification, &messages).await?;
         let marked = state.store.dismiss_own(&channel, &messages).await?;
         if !marked.is_empty() {
             changes.push(InboxChange {
@@ -10976,6 +12567,16 @@ pub async fn exempt_from_noise(
 /// Every pin in one channel, with the revision the list is at. Read scope: the pins
 /// are copies of messages in a channel the caller may already read.
 ///
+/// A pin standing in a thread this view leaves out stays out with it (`#3453`), by
+/// the snapshot's thread id or by being an excluded root, and a root pin whose
+/// snapshot is the exact weekly title derives as well. The records themselves
+/// stay where they are and the revision doesn't move, since filtering a view
+/// isn't a change to the pins. A shown system pin carries the stamp, decided
+/// here and never stored, so a page can mark it and keep it out of read
+/// actions without holding its thread elsewhere. A reply pinned with no
+/// thread id is placed through the copy and then the hub; one neither can
+/// place stands rather than guessing.
+///
 /// # Errors
 ///
 /// [`OpError::UnknownChannel`] outside the allowlist; [`OpError::Store`] when no store is
@@ -10983,10 +12584,130 @@ pub async fn exempt_from_noise(
 pub async fn pins(
     state: &AppState,
     channel_id: &str,
+    show_system: bool,
 ) -> Result<(ChannelInfo, crate::store::Pins), OpError> {
     let channel = allowed(state, channel_id).await?;
-    let pins = state.store.pins(&channel.id).await?;
+    let mut pins = state.store.pins(&channel.id).await?;
+    let classification = resolved_classification(state, &channel.id, false).await?;
+    let excluded = classification.excluded(show_system);
+    let unplaced: Vec<MessageId> = pins
+        .pins
+        .iter()
+        .filter(|pin| pin.snapshot.thread_id.is_none())
+        .map(|pin| pin.snapshot.message_id.clone())
+        .collect();
+    let placed = placed_threads(state, &channel.id, &unplaced).await;
+    pins.pins.retain_mut(|pin| {
+        let thread = pin.snapshot.thread_id.as_deref().or_else(|| {
+            placed
+                .get(pin.snapshot.message_id.as_str())
+                .and_then(Option::as_deref)
+        });
+        pin.system = classification
+            .system_stamp_row(thread, pin.snapshot.message_id.as_str())
+            .or_else(|| pin_system_stamp(&classification, &channel.id, &pin.snapshot));
+        if pin.system.is_some() {
+            // The stamp wins over a transcript row here too, including the
+            // title-only root no system row stands for yet.
+            return show_system;
+        }
+        !excluded.covers(thread, pin.snapshot.message_id.as_str())
+    });
     Ok((channel, pins))
+}
+
+/// The system stamp a pin snapshot earns (`#3453`), or `None`.
+///
+/// One predicate for hiding and marking alike, so the two can't drift: the
+/// store's row by thread or root id, or the exact weekly title, whole and
+/// uncut, on a root nobody has recorded yet. A surfaced thread is ordinary,
+/// so its title must not hide or mark the pin again.
+fn pin_system_stamp(
+    classification: &crate::classification::Classification,
+    channel: &ChannelId,
+    snapshot: &crate::store::PinSnapshot,
+) -> Option<crate::system_threads::SystemThread> {
+    classification
+        .system_stamp_row(snapshot.thread_id.as_deref(), snapshot.message_id.as_str())
+        .or_else(|| {
+            (snapshot.thread_root
+                && !snapshot.truncated
+                && crate::system_threads::definition_week_of_root(&pin_snapshot_message(
+                    channel, snapshot,
+                ))
+                .is_some()
+                && !classification
+                    .is_surfaced_row(snapshot.thread_id.as_deref(), snapshot.message_id.as_str()))
+            .then(|| crate::system_threads::SystemThread {
+                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                source: crate::system_threads::SOURCE_TITLE.to_owned(),
+            })
+        })
+}
+
+/// A pin snapshot as the message it was taken from, as far as the snapshot
+/// kept it (`#3470`). Classification reaches a title only through the typed
+/// entry points, whose parser is private for a reason, so a snapshot gets
+/// judged as a root or a reply by what it recorded rather than by a caller
+/// handing its text to a parser. Fields the snapshot didn't keep stand
+/// empty; nothing here reads them.
+fn pin_snapshot_message(channel: &ChannelId, snapshot: &crate::store::PinSnapshot) -> Message {
+    Message {
+        thread: snapshot
+            .thread_id
+            .as_ref()
+            .map(|thread| crate::threads::MessageThread {
+                class: None,
+                system: None,
+                hue: None,
+                display_name: None,
+                summary: None,
+                id: thread.clone(),
+                root_message_id: snapshot.thread_root.then(|| snapshot.message_id.clone()),
+                is_root: snapshot.thread_root,
+                broadcast: false,
+                reply_count: None,
+                reply_count_exact: false,
+                unread_count: None,
+                unread_exact: false,
+                last_reply_at: None,
+                last_reply_author: None,
+                last_reply_author_id: None,
+                last_reply_excerpt: None,
+                participants: Vec::new(),
+                participants_more: 0,
+                pinned: None,
+                root_done: None,
+                replies_done: None,
+                binding: None,
+            }),
+        id: snapshot.message_id.clone(),
+        channel_id: channel.clone(),
+        author: snapshot.author.clone(),
+        author_id: snapshot.author_id.clone(),
+        author_is_bot: snapshot.author_is_bot,
+        timestamp: snapshot.timestamp.clone(),
+        spoken_time: String::new(),
+        edited_timestamp: None,
+        reply_to: None,
+        content: snapshot.content.clone(),
+        spoken_content: String::new(),
+        content_html: String::new(),
+        noise: false,
+        bridge_warning: false,
+        labels: Vec::new(),
+        plain_labels: Vec::new(),
+        manual_labels: Vec::new(),
+        reactions: None,
+        heading: None,
+        mentions: Vec::new(),
+        upstream_url: None,
+        upstream_app_url: None,
+        op_key: None,
+        observed_ms: None,
+        sent_refs: Vec::new(),
+        sent_vestigial: false,
+    }
 }
 
 /// Pin one message, keeping `snapshot` of it. Write scope.
@@ -11007,7 +12728,15 @@ pub async fn pin(
     snapshot: &crate::store::PinSnapshot,
 ) -> Result<(ChannelInfo, crate::store::PinChange), OpError> {
     let channel = allowed(state, channel_id).await?;
-    let change = state.store.pin(&channel.id, snapshot).await?;
+    // Classed before the write (`#3453`), so a store failure can't turn a pin
+    // that landed into a 500. The answer carries the same serve-time stamp
+    // the list does, or the page would fold an unmarked system pin in until
+    // its next reload.
+    let classification = resolved_classification(state, &channel.id, false).await?;
+    let mut change = state.store.pin(&channel.id, snapshot).await?;
+    if let Some(pin) = &mut change.pin {
+        pin.system = pin_system_stamp(&classification, &channel.id, &pin.snapshot);
+    }
     Ok((channel, change))
 }
 
@@ -11068,7 +12797,9 @@ pub fn labels_revision(state: &AppState) -> Option<i64> {
 
 /// Every message of one channel with a menu label, as served now (`#2279`). Read scope at the
 /// route. Complete for the channel; each entry derived from this server's copy of the text when
-/// it holds one.
+/// it holds one. A message in a thread this view leaves out leaves with it (`#3470`), looked up
+/// by id in the resolved classification before any text is derived, and the revision doesn't
+/// move: filtering a view isn't a change to the labels.
 ///
 /// # Errors
 ///
@@ -11076,6 +12807,7 @@ pub fn labels_revision(state: &AppState) -> Option<i64> {
 pub async fn channel_message_labels(
     state: &AppState,
     channel_id: &str,
+    show_system: bool,
 ) -> Result<(ChannelInfo, Vec<crate::contract::LiveLabelsEvent>, i64), OpError> {
     let channel = allowed(state, channel_id).await?;
     let (held, revision) = {
@@ -11085,7 +12817,24 @@ pub async fn channel_message_labels(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (index.channel(channel.id.as_str()), index.revision())
     };
-    let ids: Vec<MessageId> = held.keys().map(|id| MessageId(id.clone())).collect();
+    let classification = resolved_classification(state, &channel.id, false).await?;
+    let excluded = classification.excluded(show_system);
+    let mut ids: Vec<MessageId> = held.keys().map(|id| MessageId(id.clone())).collect();
+    if !excluded.is_empty() {
+        let placed = placed_threads(state, &channel.id, &ids).await;
+        ids.retain(|id| {
+            !excluded.covers(
+                placed.get(id.as_str()).and_then(Option::as_deref),
+                id.as_str(),
+            )
+        });
+    }
+    let keep: std::collections::HashSet<String> =
+        ids.iter().map(|id| id.as_str().to_owned()).collect();
+    let held: std::collections::BTreeMap<String, Vec<String>> = held
+        .into_iter()
+        .filter(|(id, _)| keep.contains(id))
+        .collect();
     let texts = held_texts(state, &channel.id, &ids).await;
     let groups = state
         .label_groups
@@ -11263,6 +13012,10 @@ pub struct PinnedThreadsPage {
     pub total: u64,
     /// Present when the list may be incomplete: one short sentence for the reader.
     pub notice: Option<String>,
+    /// The classification the page was excluded by (`#3453`), carried back so the
+    /// route's facts use the same view of the world rather than loading a second
+    /// one that could disagree with the paging.
+    pub classification: crate::classification::Classification,
 }
 
 /// The pinned threads of one channel, answered from this server's own records and
@@ -11271,15 +13024,23 @@ pub struct PinnedThreadsPage {
 /// Cache-only: this reads the store's pin records and the message cache, and it
 /// never calls the chat service — not on the answer's path and not behind it, and
 /// no refresh is scheduled by it. Effective pins are the explicit records plus
-/// bang-bound defaults resolved against held roots, minus recorded unpins;
-/// transcript-classed threads are excluded (their home is Transcripts). When the
-/// copy cannot be read (no verified route, no cache), the explicit pins answer
-/// bare by their pin times and the notice says the list may be short.
+/// bang-bound defaults resolved against held roots, minus recorded unpins.
+/// Transcripts are excluded (their home is Transcripts), and system threads are
+/// too unless `show_system` (`#3453`) — before paging in both cases, which is
+/// what keeps `total` honest here where a timeline page can only be short. A
+/// shown system thread still gets no bang default, though a pin the owner
+/// recorded for it stands. When the copy cannot be read (no verified route, no
+/// cache), the explicit pins answer bare by their pin times and the notice says
+/// the list may be short.
+///
+/// The classification is the resolved one (`#3470`), as layout's is, so
+/// a title-only thread doesn't stand here while the timeline hides it.
 pub async fn pinned_threads(
     state: &AppState,
     channel_id: &str,
     limit: usize,
     before: Option<(i64, String)>,
+    show_system: bool,
 ) -> Result<(ChannelInfo, PinnedThreadsPage), OpError> {
     let channel = allowed(state, channel_id).await?;
     let pins = state.store.thread_pins(&channel.id).await?;
@@ -11288,20 +13049,15 @@ pub async fn pinned_threads(
         .iter()
         .map(|record| (record.thread_id.clone(), record.pinned, record.updated_ms))
         .collect();
-    let excluded: std::collections::HashSet<String> = match state.store.transcript_threads().await {
-        Ok(rows) => rows
-            .into_iter()
-            .filter(|row| row.channel == channel.id)
-            .map(|row| row.thread_id)
-            .collect(),
-        Err(_) => std::collections::HashSet::new(),
-    };
+    let classification = resolved_classification(state, &channel.id, false).await?;
+    let excluded = classification.excluded(show_system);
     let from_copy = state
         .message_cache
         .pinned_threads(
             &channel.id,
             explicit.clone(),
             excluded.clone(),
+            classification.excluded(false),
             limit,
             before.clone(),
         )
@@ -11322,7 +13078,7 @@ pub async fn pinned_threads(
             // The store half stands alone: explicit pins bare by their pin times.
             let mut bare: Vec<crate::cache::PinnedThreadRow> = explicit
                 .iter()
-                .filter(|(id, pinned, _)| *pinned && !excluded.contains(id))
+                .filter(|(id, pinned, _)| *pinned && !excluded.contains_thread(id))
                 .map(|(id, _, updated_ms)| crate::cache::PinnedThreadRow {
                     thread_id: id.clone(),
                     record: None,
@@ -11440,6 +13196,7 @@ pub async fn pinned_threads(
             revision: pins.revision,
             total,
             notice,
+            classification,
         },
     ))
 }
@@ -11968,9 +13725,17 @@ impl PagePin {
 }
 
 /// The pin a held root carries (`#2812`): human-authored (`author_is_bot` false), `!@NAME`
-/// first word. `None` for a bot root, a non-root, or no pin word.
-fn pin_of_root(message: &crate::model::Message) -> Option<PagePin> {
+/// first word. `None` for a bot root, a non-root, no pin word, or a root in `excluded` — the
+/// always-excluded set (`#3453`), since an exact weekly title can't start `!@` but a Discord
+/// root under one can, and so can a root edited after this server recorded it.
+fn pin_of_root(
+    message: &crate::model::Message,
+    excluded: &crate::classification::Excluded,
+) -> Option<PagePin> {
     let thread = message.thread.as_ref().filter(|thread| thread.is_root)?;
+    if excluded.covers(Some(&thread.id), message.id.as_str()) {
+        return None;
+    }
     if message.author_is_bot {
         return None;
     }
@@ -12025,11 +13790,21 @@ fn binding_of_pin(
 /// O(channel), and no provider read. Everything it cannot say stays absent: no cache, a thread
 /// it holds no replies for, a store that fails. Absent is UNKNOWN, never zero, and a failure
 /// here never fails the page. Slice 1 counts from held copies; maintained counters are slice 2.
+///
+/// The caller passes the classification it served the page by rather than this reloading one
+/// (`#3453`): a test read records nothing, so a reload would miss a title-only thread the route
+/// had just derived and the totals would count it. A system thread keeps its row facts — reply
+/// count, latest reply, participants — and loses everything about reading, whichever way
+/// `show_system` stands; the flag only decides whether the channel's row counts include it.
 pub async fn attach_thread_facts(
     state: &AppState,
     channel: &ChannelId,
     page: &mut crate::threads::TimelinePage,
+    classification: &crate::classification::Classification,
+    show_system: bool,
 ) -> ThreadPageFacts {
+    // Bindings never act on infrastructure, shown or not.
+    let no_bang = classification.excluded(false);
     let mut ids: Vec<String> = page
         .threads
         .iter()
@@ -12059,12 +13834,38 @@ pub async fn attach_thread_facts(
         .into_iter()
         .map(|fact| (fact.thread_id.clone(), fact))
         .collect();
-    let dismissed: Option<std::collections::HashSet<String>> = state
-        .store
-        .dismissals(channel)
-        .await
-        .ok()
-        .map(|marks| marks.iter().map(|id| id.as_str().to_owned()).collect());
+    // Timed against everything this pass counts (`#3453`): the held replies
+    // name their thread, a summary's root takes the summary's id, and the
+    // page's own messages carry theirs. Without this a timeline-only fix
+    // would look done while the card still counted a surfaced thread's
+    // exchange as read.
+    let mut placed: std::collections::HashMap<&str, Option<&str>> =
+        std::collections::HashMap::new();
+    for fact in by_id.values() {
+        for reply in &fact.replies {
+            placed.insert(reply.id.as_str(), Some(fact.thread_id.as_str()));
+        }
+    }
+    for summary in page.threads.iter().chain(page.thread.iter()) {
+        if let Some(root) = &summary.root {
+            placed.insert(root.id.as_str(), Some(summary.id.as_str()));
+        }
+    }
+    for message in &page.messages {
+        placed
+            .entry(message.id.as_str())
+            .or_insert_with(|| message.thread.as_ref().map(|thread| thread.id.as_str()));
+    }
+    let dismissed: Option<std::collections::HashSet<String>> =
+        dismissal_marks_or_none(state, channel)
+            .await
+            .ok()
+            .map(|marks| {
+                marks_that_count_placed(marks, &placed, classification)
+                    .into_iter()
+                    .map(|mark| mark.message.0)
+                    .collect()
+            });
     let pins = state.store.thread_pins(channel).await.ok();
     let noise = crate::noise::filter_for(state, channel).await;
     // `#2812`: the binding join. Pins from roots in this answer; when the page carries any,
@@ -12074,12 +13875,16 @@ pub async fn attach_thread_facts(
     let mut pin_by_thread: std::collections::HashMap<String, PagePin> =
         std::collections::HashMap::new();
     for summary in page.threads.iter().chain(page.thread.iter()) {
-        if let Some(pin) = summary.root.as_ref().and_then(pin_of_root) {
+        if let Some(pin) = summary
+            .root
+            .as_ref()
+            .and_then(|root| pin_of_root(root, &no_bang))
+        {
             pin_by_thread.insert(pin.thread_id.clone(), pin);
         }
     }
     for message in &page.messages {
-        if let Some(pin) = pin_of_root(message) {
+        if let Some(pin) = pin_of_root(message, &no_bang) {
             pin_by_thread.entry(pin.thread_id.clone()).or_insert(pin);
         }
     }
@@ -12096,7 +13901,7 @@ pub async fn attach_thread_facts(
             .unwrap_or(i64::MIN);
         if let Some(held) = state
             .message_cache
-            .bang_pins(channel, oldest_ms, agents)
+            .bang_pins(channel, oldest_ms, agents, no_bang.clone())
             .await
         {
             for pin in held {
@@ -12154,27 +13959,42 @@ pub async fn attach_thread_facts(
         }
     }
     for summary in page.threads.iter_mut().chain(page.thread.iter_mut()) {
+        let system = classification.is_system(&summary.id);
         if let Some(marks) = &dismissed {
-            summary.root_done = summary
-                .root
-                .as_ref()
-                .map(|root| marks.contains(root.id.as_str()));
+            // No Done state at all, including a legacy mark written before the
+            // thread was classed.
+            summary.root_done = (!system)
+                .then(|| {
+                    summary
+                        .root
+                        .as_ref()
+                        .map(|root| marks.contains(root.id.as_str()))
+                })
+                .flatten();
+        } else if system {
+            summary.root_done = None;
         }
         if let Some(records) = &pins {
             summary.pinned = Some(effective_pin(
                 summary.root.as_ref().map(|root| root.content.as_str()),
                 &summary.id,
                 records,
+                &no_bang,
             ));
         }
         match by_id.get(&summary.id) {
             Some(fact) if !fact.replies.is_empty() => {
-                apply_thread_fact(summary, fact, dismissed.as_ref(), &noise);
+                apply_thread_fact(summary, fact, dismissed.as_ref(), &noise, system);
             }
-            _ if summary.reply_count == Some(0) => {
+            _ if summary.reply_count == Some(0) && !system => {
                 summary.unread_count = Some(0);
                 summary.unread_exact = summary.reply_count_exact;
                 summary.replies_done = Some(0);
+            }
+            _ if system => {
+                summary.unread_count = None;
+                summary.unread_exact = false;
+                summary.replies_done = None;
             }
             _ => {}
         }
@@ -12196,34 +14016,56 @@ pub async fn attach_thread_facts(
         else {
             continue;
         };
-        let root_done = dismissed
-            .as_ref()
-            .map(|marks| marks.contains(message.id.as_str()));
+        let system = classification.is_system(&id);
+        let root_done = (!system)
+            .then(|| {
+                dismissed
+                    .as_ref()
+                    .map(|marks| marks.contains(message.id.as_str()))
+            })
+            .flatten();
         let pinned = pins
             .as_ref()
-            .map(|records| effective_pin(Some(message.content.as_str()), &id, records));
+            .map(|records| effective_pin(Some(message.content.as_str()), &id, records, &no_bang));
         let fact = by_id.get(&id).filter(|fact| !fact.replies.is_empty());
         let thread = message.thread.as_mut().expect("root thread just read");
         thread.root_done = root_done;
         thread.pinned = pinned;
         thread.binding = Some(binding_of_pin(pin_by_thread.get(&id), &newest));
         match fact {
-            Some(fact) => stamp_root_facts(thread, fact, dismissed.as_ref(), &noise),
-            None if reply_count == Some(0) => {
+            Some(fact) => stamp_root_facts(thread, fact, dismissed.as_ref(), &noise, system),
+            None if reply_count == Some(0) && !system => {
                 thread.unread_count = Some(0);
                 thread.unread_exact = reply_count_exact;
                 thread.replies_done = Some(0);
             }
+            None if system => {
+                thread.unread_count = None;
+                thread.unread_exact = false;
+                thread.replies_done = None;
+            }
             None => {}
         }
     }
-    let totals = state.message_cache.thread_totals(channel).await;
+    let totals = state
+        .message_cache
+        .thread_totals(channel, classification.excluded(show_system))
+        .await;
     ThreadPageFacts {
         newest_pins,
         thread_pins_revision: pins.map(|records| records.revision),
         channel_summary: totals.map(|(thread_count, latest_ms)| {
-            let carried: Vec<&crate::threads::ThreadSummary> =
-                page.threads.iter().chain(page.thread.iter()).collect();
+            // System stays out of the sum AND out of the exactness test: leaving
+            // its `unread_count: None` in would make every channel summary
+            // inexact the moment somebody showed system messages. The emptiness
+            // test reads this filtered list too, so a page of nothing but system
+            // threads doesn't claim an exact zero.
+            let carried: Vec<&crate::threads::ThreadSummary> = page
+                .threads
+                .iter()
+                .chain(page.thread.iter())
+                .filter(|summary| !classification.is_system(&summary.id))
+                .collect();
             crate::contract::ChannelSummary {
                 thread_count,
                 unread_reply_count: carried
@@ -12242,16 +14084,23 @@ pub async fn attach_thread_facts(
 
 /// A thread's effective pin: its explicit record where one stands, else its bang-bound
 /// default from its root's text (`#1550 thread-list-pins`), resolved server-side (`#1986`).
+/// A thread in `no_bang` gets no default (`#3453`), while a pin the owner recorded for it
+/// is still honoured.
 fn effective_pin(
     root_content: Option<&str>,
     thread_id: &str,
     pins: &crate::store::ThreadPins,
+    no_bang: &crate::classification::Excluded,
 ) -> bool {
     pins.records
         .iter()
         .find(|record| record.thread_id == thread_id)
         .map_or_else(
-            || root_content.is_some_and(|content| crate::threads::bang_agent_of(content).is_some()),
+            || {
+                !no_bang.contains_thread(thread_id)
+                    && root_content
+                        .is_some_and(|content| crate::threads::bang_agent_of(content).is_some())
+            },
             |record| record.pinned,
         )
 }
@@ -12264,11 +14113,12 @@ fn stamp_root_facts(
     fact: &crate::cache::ThreadFact,
     dismissed: Option<&std::collections::HashSet<String>>,
     noise: &crate::noise::NoiseFilter,
+    system: bool,
 ) {
     let mut probe = crate::threads::ThreadSummary {
         class: thread.class.clone(),
-        // `#3453`: the probe carries the root's system stamp, absent in
-        // this build, rather than dropping it on the way through.
+        // The probe carries the root's system stamp too (`#3453`), or its
+        // facts would count under different rules than its summary's.
         system: thread.system.clone(),
         id: thread.id.clone(),
         root: None,
@@ -12292,7 +14142,7 @@ fn stamp_root_facts(
         replies_done: None,
         binding: None,
     };
-    apply_thread_fact(&mut probe, fact, dismissed, noise);
+    apply_thread_fact(&mut probe, fact, dismissed, noise, system);
     thread.unread_count = probe.unread_count;
     thread.unread_exact = probe.unread_exact;
     thread.last_reply_at = probe.last_reply_at;
@@ -12312,9 +14162,15 @@ fn apply_thread_fact(
     fact: &crate::cache::ThreadFact,
     dismissed: Option<&std::collections::HashSet<String>>,
     noise: &crate::noise::NoiseFilter,
+    system: bool,
 ) {
     let held = u64::try_from(fact.replies.len()).unwrap_or(u64::MAX);
-    if let Some(marks) = dismissed {
+    if system {
+        // Row facts below still count; reading doesn't, legacy marks included.
+        summary.unread_count = None;
+        summary.unread_exact = false;
+        summary.replies_done = None;
+    } else if let Some(marks) = dismissed {
         summary.replies_done = Some(
             fact.replies
                 .iter()
@@ -12333,6 +14189,7 @@ fn apply_thread_fact(
                             author_is_bot: reply.author_is_bot,
                             thread_id: Some(&fact.thread_id),
                             transcript: summary.class.is_some(),
+                            system: summary.system.is_some(),
                             partial: reply.content_partial,
                             content: &reply.content,
                         })
@@ -12581,6 +14438,7 @@ pub async fn summarize_message_scoped(
                     consumer: Consumer::Summary,
                     id: wanted.clone(),
                 },
+                &Excluded::default(),
                 || crate::recent::live_fed(state, &channel.id),
             );
             lookup_messages(
@@ -12677,14 +14535,34 @@ pub async fn summarize_message_scoped(
         Stored::Miss { below_cap } => below_cap,
     };
 
+    // `#3453`: the target is an explicit ask and its neighbours aren't, so
+    // system traffic leaves the context a model is shown while the target
+    // itself stands — including where the target is the envelope. Filtering
+    // after the position is found in the raw window is what keeps the speech
+    // memory whole; `ReadAhead::remember` says why it has to stay that way.
+    // The whole window is classed, not just the slice, since a weekly root
+    // can stand above the context while its answer stands inside it. A store
+    // that can't answer refuses the summary rather than sending an envelope
+    // to a model, where a broken summary cache above merely regenerates.
+    let classification = classification_for_messages(
+        state,
+        &window.channel.id,
+        &window.messages,
+        caller != crate::auth::Scope::TestRead,
+    )
+    .await?;
     let start = position.saturating_sub(state.config.summaries.context_messages);
-    let context = &window.messages[start..position];
+    let context: Vec<Message> = window.messages[start..position]
+        .iter()
+        .filter(|message| !classification.is_system_message(message))
+        .cloned()
+        .collect();
     generate_summary(
         state,
         caller,
         window.channel.clone(),
         &target,
-        context,
+        &context,
         key,
         below_cap,
     )
@@ -12981,7 +14859,7 @@ mod tests {
         let dismissed: std::collections::HashSet<String> =
             (1..=10).map(|i| format!("r{i}")).collect();
         let noise = crate::noise::NoiseFilter::new(&["reply 50"], &[]);
-        apply_thread_fact(&mut summary, &fact, Some(&dismissed), &noise);
+        apply_thread_fact(&mut summary, &fact, Some(&dismissed), &noise, false);
         assert_eq!(summary.replies_done, Some(10));
         assert_eq!(
             summary.unread_count,
@@ -13056,6 +14934,7 @@ mod tests {
             &fact,
             Some(&dismissed),
             &crate::noise::NoiseFilter::nothing(),
+            false,
         );
         assert_eq!(thread.unread_count, Some(1));
         assert!(thread.unread_exact);
@@ -13110,6 +14989,7 @@ mod tests {
             &fact,
             Some(&std::collections::HashSet::new()),
             &noise,
+            false,
         );
         assert_eq!(
             summary.unread_count,
@@ -13200,9 +15080,71 @@ mod tests {
             &fact,
             Some(&std::collections::HashSet::new()),
             &crate::noise::NoiseFilter::nothing(),
+            false,
         );
         assert_eq!(summary.unread_count, Some(1));
         assert!(!summary.unread_exact);
+    }
+
+    #[test]
+    fn a_system_thread_keeps_its_row_facts_and_loses_its_reading() {
+        // `#3453`: shown or not, infrastructure carries no unread count and no
+        // Done count — a legacy mark included — while its latest reply and its
+        // participants still describe the row.
+        let mut summary = summary("weekly", "2026-10-01T00:00:00Z", 2);
+        summary.unread_count = Some(2);
+        summary.unread_exact = true;
+        summary.replies_done = Some(1);
+        let reply = |id: &str, author: &str, at: i64| crate::cache::ThreadFactReply {
+            id: crate::model::MessageId(id.to_owned()),
+            author: author.to_owned(),
+            author_id: crate::model::UserId(format!("U-{author}")),
+            author_is_bot: false,
+            content_partial: false,
+            created_ms: at,
+            content: format!("words from {author}"),
+        };
+        let fact = crate::cache::ThreadFact {
+            thread_id: "weekly".to_owned(),
+            replies: vec![
+                reply("r1", "ada", 1_790_812_800_000),
+                reply("r2", "grace", 1_790_812_900_000),
+            ],
+        };
+        let dismissed: std::collections::HashSet<String> = ["r1".to_owned()].into();
+        apply_thread_fact(
+            &mut summary,
+            &fact,
+            Some(&dismissed),
+            &crate::noise::NoiseFilter::nothing(),
+            true,
+        );
+        assert_eq!(summary.unread_count, None);
+        assert!(!summary.unread_exact);
+        assert_eq!(summary.replies_done, None);
+        assert_eq!(summary.last_reply_author.as_deref(), Some("grace"));
+        assert_eq!(summary.participants.len(), 2);
+        // No bang default either, while the owner's own pin record stands.
+        let no_bang = crate::classification::Excluded {
+            thread_ids: ["weekly".to_owned()].into(),
+            root_message_ids: Default::default(),
+        };
+        let none = crate::store::ThreadPins {
+            records: Vec::new(),
+            revision: 0,
+        };
+        assert!(!effective_pin(
+            Some("!@agent look"),
+            "weekly",
+            &none,
+            &no_bang
+        ));
+        assert!(effective_pin(
+            Some("!@agent look"),
+            "ordinary",
+            &none,
+            &no_bang
+        ));
     }
 
     #[test]

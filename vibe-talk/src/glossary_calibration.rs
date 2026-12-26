@@ -1574,6 +1574,10 @@ async fn post_question(
         false,
         None,
         Some(&pending.key),
+        // `#3453`: this server asks on its own account. Without saying so
+        // the question would count as the owner joining whatever thread it
+        // lands in, and it would start read as his words.
+        crate::ops::PostOrigin::System,
     )
     .await
     {

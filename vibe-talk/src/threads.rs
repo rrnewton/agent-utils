@@ -770,6 +770,13 @@ pub struct TimelinePage {
     /// this is the server's own list of what it still owes (`#2278`, `#2280` S2).
     #[serde(skip)]
     pub owed_threads: Vec<crate::model::MessageId>,
+    /// Which thread each id in `delta.deleted` stood in, captured from
+    /// this server's copy before the read was offered to it (`#3470`).
+    /// Never sent: the route needs it to drop a hidden thread's deleted
+    /// replies, and looking the ids up afterwards is a race with the
+    /// writer applying those very deletions.
+    #[serde(skip)]
+    pub deleted_threads: std::collections::HashMap<String, Option<String>>,
 }
 
 impl TimelinePage {

@@ -181,6 +181,7 @@ use super::{
     Read, RouteSnapshot, Scope, Stamp, ThreadRecord,
 };
 use crate::chat::{ChatClient, ChatError, RecentRead};
+use crate::classification::Excluded;
 use crate::config::{Config, ProviderKind, RecentView};
 use crate::live::LiveMessage;
 use crate::model::{ChannelId, ChannelInfo, Message, MessageId};
@@ -1198,20 +1199,36 @@ struct FlatSynthesis {
 /// always refused it. `#2845 discord-all-cache-answer`: Discord's All joins Slack's here; its
 /// proof is piecewise (Main's claims, each thread's listing or shortfall), never a Flat listing
 /// (Discord's Flat page proves nothing, `observe::listed`).
+///
+/// The rows stay raw and the sentences follow `excluded` (`#3470`). The
+/// caller drops hidden rows after its cursors are minted, so dropping
+/// them here would break paging; but a hidden thread the cap cut, the
+/// file holds short, or nobody has listed isn't a thread this answer may
+/// be missing replies from, and neither is one rooted before the page.
+/// `gap` keeps its raw meaning on purpose: a hole in Main's coverage may
+/// hold ordinary messages whatever the rows around it turned out to be.
+/// An internal caller passes an empty set and counts everything, as it
+/// always did.
 fn synthesise_flat(
     cache: &MessageCache,
     chan: &ChanKey,
     rows: &mut Vec<super::CachedMessage>,
     below: Option<(i64, &str)>,
     gap: bool,
+    excluded: &Excluded,
 ) -> Option<FlatSynthesis> {
-    let roots: Vec<(String, i64)> = rows
+    let roots: Vec<(String, String, i64)> = rows
         .iter()
         .filter_map(|row| {
-            row.message
-                .thread
-                .as_ref()
-                .and_then(|thread| thread.is_root.then(|| (thread.id.clone(), row.created_ms)))
+            row.message.thread.as_ref().and_then(|thread| {
+                thread.is_root.then(|| {
+                    (
+                        thread.id.clone(),
+                        row.message.id.as_str().to_owned(),
+                        row.created_ms,
+                    )
+                })
+            })
         })
         .collect();
     let bottom_ms = rows.first().map(|row| row.created_ms);
@@ -1221,7 +1238,9 @@ fn synthesise_flat(
     let mut short_held = 0u64;
     let mut unproven_threads = 0usize;
     let mut oldest_short_root: Option<i64> = None;
-    for (thread, root_ms) in &roots {
+    for (thread, root_id, root_ms) in &roots {
+        // Counted in the sentences, or merely carried in the rows.
+        let counted = !excluded.covers(Some(thread), root_id);
         let mut replies = match cache.newest(
             chan,
             &Scope::Thread(thread.clone()),
@@ -1238,8 +1257,14 @@ fn synthesise_flat(
             });
         }
         if replies.len() > STALE_FLAT_REPLIES {
-            long += 1;
+            if counted {
+                long += 1;
+            }
             replies.drain(..replies.len() - STALE_FLAT_REPLIES);
+        }
+        if !counted {
+            rows.extend(replies);
+            continue;
         }
         match cache.thread_shortfall(chan, thread).served().flatten() {
             Some((held, counted, short_root_ms)) => {
@@ -1268,8 +1293,11 @@ fn synthesise_flat(
     // here would hide exactly the old threads this check exists for.
     let mut outside_roots = 0usize;
     if let Some(bottom_ms) = bottom_ms {
+        // An empty exclusion on purpose (`#3453`): this total is a scan bound for
+        // `thread_list`, and a filtered count would make the All synthesis under-scan
+        // and miss old threads.
         let scan = cache
-            .thread_totals(chan)
+            .thread_totals(chan, &Excluded::default())
             .served()
             .map_or(512, |(total, _)| {
                 usize::try_from(total).unwrap_or(usize::MAX)
@@ -1277,8 +1305,9 @@ fn synthesise_flat(
         if let Read::Served(list) = cache.thread_list(chan, scan) {
             for (record, root) in &list.threads {
                 if root.created_ms >= bottom_ms
-                    || roots.iter().any(|(id, _)| id == &record.thread_id)
+                    || roots.iter().any(|(id, _, _)| id == &record.thread_id)
                     || record.last_activity_ms < bottom_ms
+                    || excluded.covers(Some(&record.thread_id), root.message.id.as_str())
                 {
                     continue;
                 }
@@ -1354,7 +1383,8 @@ fn thread_listing_proves(cache: &MessageCache, chan: &ChanKey, thread: &str, roo
         scope: Scope::Thread(thread.to_owned()),
         limit: 1,
     };
-    let Read::Served(view) = cache.shadow_view(chan, &query) else {
+    // Coverage alone: this read counts no threads, so it excludes none.
+    let Read::Served(view) = cache.shadow_view(chan, &query, &Excluded::default()) else {
         return false;
     };
     let Some(head) = view.head else {
@@ -1386,7 +1416,8 @@ pub struct StaleTimeline {
     /// The messages, oldest first, each carrying the observation that set it (`observed_ms`),
     /// unstamped and unmarked as the cache holds them.
     pub messages: Vec<Message>,
-    /// Whether the file holds any thread of the channel.
+    /// Whether the file holds any thread of the channel outside the
+    /// excluded set the caller gave, whatever the raw rows carry.
     pub has_threads: bool,
     /// When the latest read of the scope's newest end the file records began, local time: what
     /// the answer is as of. `None` when no read of the newest end has landed.
@@ -1503,12 +1534,14 @@ pub enum MissAnswer {
 /// The facts a dated empty page needs. `#2848 cache-miss-at-once`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissTimeline {
-    /// Whether the file holds any thread of the channel.
+    /// Whether the file holds any thread of the channel outside the
+    /// excluded set the caller gave.
     pub has_threads: bool,
     /// When the scope's newest end was last listed, local time; `None` when no read of
     /// it has landed.
     pub checked_ms: Option<i64>,
-    /// Threads view only: the list is proven empty (no thread records, Main listed), so
+    /// Threads view only: the list is proven empty for this view (no thread
+    /// records outside the excluded set, Main listed), so
     /// the answer says there is nothing older rather than more coming.
     pub threads_empty_proven: bool,
     /// Why rows the copy holds are not on this page, when it holds some it may
@@ -1545,7 +1578,8 @@ pub struct HeldBelow {
     /// The messages, oldest first, each carrying the observation that set it (`observed_ms`),
     /// unstamped and unmarked as the cache holds them.
     pub messages: Vec<Message>,
-    /// Whether the file holds any thread of the channel.
+    /// Whether the file holds any thread of the channel outside the
+    /// excluded set the caller gave, whatever the raw rows carry.
     pub has_threads: bool,
     /// Whether anything of the view is older than the oldest message.
     pub has_more: bool,
@@ -1580,7 +1614,8 @@ pub struct HeldAround {
     pub messages: Vec<Message>,
     /// Whether the file holds the target, whole, as a message of the view.
     pub held: bool,
-    /// Whether the file holds any thread of the channel.
+    /// Whether the file holds any thread of the channel outside the
+    /// excluded set the caller gave, whatever the raw rows carry.
     pub has_threads: bool,
     /// Whether anything of the view may be older than the oldest message.
     pub more_below: bool,
@@ -1634,6 +1669,7 @@ fn proven_around(
     scope: Option<Scope>,
     id: &str,
     (below, above): (usize, usize),
+    excluded: &Excluded,
 ) -> Option<(Vec<CachedMessage>, super::around::Around, bool)> {
     let scoped = scope.is_some();
     // One more each way than asked: the rows that say whether the file holds more.
@@ -1643,7 +1679,9 @@ fn proven_around(
         below: below.saturating_add(1),
         above: above.saturating_add(1),
     };
-    let Read::Served(view) = cache.shadow_view(chan, &query) else {
+    // Raw rows and proof; `excluded` decides `has_threads` alone, since
+    // the caller classes what came back before it decides `held`.
+    let Read::Served(view) = cache.shadow_view(chan, &query, excluded) else {
         return None;
     };
     let at = view
@@ -1739,6 +1777,7 @@ fn slack_all_around(
     chan: &ChanKey,
     id: &str,
     counts: (usize, usize),
+    excluded: &Excluded,
 ) -> Option<HeldAround> {
     let target = match cache.message(chan, &MessageId(id.to_owned())) {
         Read::Served(Some(row)) if !row.content_partial => row,
@@ -1752,12 +1791,12 @@ fn slack_all_around(
         .and_then(|thread| thread.root_message_id.clone());
     // The message alone, as a view the file keeps no order of answers it.
     let lone = || {
-        proven_around(cache, chan, None, id, (0, 0))
+        proven_around(cache, chan, None, id, (0, 0), excluded)
             .map(|(rows, proof, has_threads)| held_answer(rows, &proof, has_threads, Vec::new()))
     };
     let anchor = reply_root.as_ref().map_or(id, MessageId::as_str);
     let Some((main, proof, has_threads)) =
-        proven_around(cache, chan, Some(Scope::Main), anchor, counts)
+        proven_around(cache, chan, Some(Scope::Main), anchor, counts, excluded)
     else {
         // Main does not hold the root (or the message): nothing places it in All.
         return lone();
@@ -2775,11 +2814,17 @@ impl Sink {
     /// cache would not read (the sink not armed, or the channel not on its list) is counted as
     /// `blocked` and not read either; and an ask the cache would never answer is not counted at
     /// all. `live_fed` is asked only when the cache is to be read.
+    ///
+    /// `excluded` reaches the snapshot's `has_threads` and nothing else
+    /// (`#3470`): the rule and the comparison judge raw rows against
+    /// upstream, so a hidden thread can't change what the shadow counts.
+    /// A comparison that serves nobody passes an empty set.
     #[must_use]
     pub fn shadow(
         &self,
         channel: &ChannelId,
         ask: Ask,
+        excluded: &Excluded,
         live_fed: impl FnOnce() -> bool,
     ) -> Option<Shadowed> {
         let consumer = ask.consumer();
@@ -2833,7 +2878,7 @@ impl Sink {
         let (evaluated_now, evaluated_task) = if cache.barrier_to_blocking(target, Duration::ZERO) {
             let dropped_ms = cache.last_drop_ms(&chan);
             let applied_after = cache.applied_seq();
-            let read = cache.shadow_view(&chan, &query);
+            let read = cache.shadow_view(&chan, &query, excluded);
             progress.read.fetch_add(1, Ordering::SeqCst);
             progress.changed.notify_waiters();
             (
@@ -2849,12 +2894,13 @@ impl Sink {
         } else {
             let reading = Arc::clone(progress);
             let reads = weak.clone();
+            let excluded = excluded.clone();
             let task = runtime.spawn_blocking(move || {
                 let barrier = barrier(&reads, target, shadow::BARRIER);
                 let evaluated = reads.upgrade().map_or_else(Evaluated::off, |cache| {
                     let dropped_ms = cache.last_drop_ms(&chan);
                     let applied_after = cache.applied_seq();
-                    let read = cache.shadow_view(&chan, &query);
+                    let read = cache.shadow_view(&chan, &query, &excluded);
                     Evaluated {
                         read,
                         barrier,
@@ -2910,11 +2956,13 @@ impl Sink {
     /// the read's refresh upstream and hands its answer to the returned [`PendingServe`], so
     /// the comparison runs as for any shadow. Anything else is [`ServeOutcome::NotServed`]
     /// with the ask's shadow to carry on with, and the request goes upstream exactly as it did
-    /// before serving existed.
+    /// before serving existed. `excluded` is the view's set, for the
+    /// snapshot's `has_threads` alone ([`Sink::shadow`]).
     pub async fn try_serve(
         &self,
         channel: &ChannelId,
         ask: Ask,
+        excluded: &Excluded,
         live_fed: impl FnOnce() -> bool,
     ) -> ServeOutcome {
         // The gates that do not need the snapshot, checked again after it is read: what may
@@ -2926,9 +2974,9 @@ impl Sink {
             })
         };
         if !gated(self) {
-            return ServeOutcome::NotServed(self.shadow(channel, ask, live_fed));
+            return ServeOutcome::NotServed(self.shadow(channel, ask, excluded, live_fed));
         }
-        let Some(mut shadowed) = self.shadow(channel, ask.clone(), live_fed) else {
+        let Some(mut shadowed) = self.shadow(channel, ask.clone(), excluded, live_fed) else {
             return ServeOutcome::NotServed(None);
         };
         let Some(task) = shadowed.task.as_mut() else {
@@ -3237,7 +3285,19 @@ impl Sink {
     /// the root is Main's, and only a read of the thread lists it in the thread's scope) is
     /// answered with the root as Main holds it, alone or ahead of every reply its record counts,
     /// so a thread whose replies Slack will not give out yet still has something to answer with.
-    pub async fn stale_timeline(&self, channel: &ChannelId, ask: &Ask) -> Option<StaleTimeline> {
+    ///
+    /// `excluded` is the view's set (`#3470`): it decides `has_threads`,
+    /// the thread list's unlisted count, All's counts and which withheld
+    /// partial texts the doubt may name, and it never touches a row. The
+    /// route drops hidden rows once its raw cursors are minted, while
+    /// catchup, recap and the tools pass an empty set and keep the whole
+    /// file's answer.
+    pub async fn stale_timeline(
+        &self,
+        channel: &ChannelId,
+        ask: &Ask,
+        excluded: &Excluded,
+    ) -> Option<StaleTimeline> {
         let Ask::Timeline {
             view, limit: asked, ..
         } = ask
@@ -3260,7 +3320,9 @@ impl Sink {
             let Ask::Timeline { limit, .. } = ask else {
                 return None;
             };
-            let list = self.stale_thread_list(&key, channel, *limit, shape).await?;
+            let list = self
+                .stale_thread_list(&key, channel, *limit, shape, excluded)
+                .await?;
             return (route_of(self).is_some_and(|(again, ..)| again == key)).then_some(list);
         }
         // A channel narrowed to one thread answers from its Main scope,
@@ -3289,8 +3351,9 @@ impl Sink {
         };
         let cache = self.cache()?;
         let chan = ChanKey::new(key.clone(), channel.as_str());
+        let excluded = excluded.clone();
         let view = tokio::task::spawn_blocking(move || {
-            let Read::Served(mut view) = cache.shadow_view(&chan, &query) else {
+            let Read::Served(mut view) = cache.shadow_view(&chan, &query, &excluded) else {
                 return None;
             };
             let more_held = view.rows.len() > asked;
@@ -3354,10 +3417,17 @@ impl Sink {
                             })
                     }
                 };
-                synthesis = synthesise_flat(&cache, &chan, &mut view.rows, None, gap);
+                synthesis = synthesise_flat(&cache, &chan, &mut view.rows, None, gap, &excluded);
                 synthesis.as_ref()?;
             }
-            let partial_withheld = view.rows.iter().any(|row| row.content_partial);
+            // Only a text this view could have shown: naming a hidden
+            // thread's snippet would describe a row the page never had.
+            // The coverage doubt beside it stays raw, since a gap may hold
+            // ordinary messages whatever stands around it.
+            let partial_withheld = view
+                .rows
+                .iter()
+                .any(|row| row.content_partial && !excluded.excludes_message(&row.message));
             view.rows.retain(|row| !row.content_partial);
             let doubt = if flat_synthesis {
                 None
@@ -3420,7 +3490,19 @@ impl Sink {
     /// back, an unsupported query shape (a thread with no id), or a
     /// route that changed under the read.
     /// `#2848 cache-miss-at-once`, `#2847 held-gates-dated-answer`.
-    pub async fn miss_timeline(&self, channel: &ChannelId, ask: &Ask) -> Option<MissAnswer> {
+    ///
+    /// `excluded` is the view's set (`#3470`), on the same terms as
+    /// [`Self::stale_timeline`]'s: what a stale answer would hand back is
+    /// still judged raw, while `has_threads`, a proven-empty thread list
+    /// and the partial-text sentence describe the view. A channel whose
+    /// only thread is a hidden weekly one, with Main listed, has nothing
+    /// older to read for that view rather than more coming.
+    pub async fn miss_timeline(
+        &self,
+        channel: &ChannelId,
+        ask: &Ask,
+        excluded: &Excluded,
+    ) -> Option<MissAnswer> {
         let Ask::Timeline {
             view, limit: asked, ..
         } = ask
@@ -3474,6 +3556,7 @@ impl Sink {
         };
         let miss = if *view == TimelineView::Threads {
             let chan = chan.clone();
+            let excluded = excluded.clone();
             let erasing = {
                 let cache = cache.clone();
                 let chan = chan.clone();
@@ -3493,7 +3576,12 @@ impl Sink {
                 if list.threads.iter().any(|(_, root)| !root.content_partial) {
                     return None;
                 }
-                let (total, _) = cache.thread_totals(&chan).served()?;
+                // The view's total (`#3470`), so a hidden weekly record
+                // can't make this answer say threads exist or that some
+                // aren't shown yet. What counts as a miss above stays raw:
+                // a whole hidden list is a stale answer, which the route
+                // then retains down to nothing.
+                let (total, _) = cache.thread_totals(&chan, &excluded).served()?;
                 Some(MissAnswer::Miss(MissTimeline {
                     has_threads: total > 0,
                     checked_ms: list.main_checked_ms,
@@ -3522,13 +3610,14 @@ impl Sink {
                 },
                 _ => return None,
             };
+            let excluded = excluded.clone();
             let erasing = {
                 let cache = cache.clone();
                 let chan = chan.clone();
                 move || blocked_reason(&cache, &chan)
             };
             tokio::task::spawn_blocking(move || {
-                let view = match cache.shadow_view(&chan, &query) {
+                let view = match cache.shadow_view(&chan, &query, &excluded) {
                     Read::Served(view) => view,
                     Read::Blocked => return Some(MissAnswer::Gated(erasing())),
                     Read::Moved => return Some(MissAnswer::Gated(GateReason::ErasePending)),
@@ -3549,7 +3638,13 @@ impl Sink {
                     has_threads: view.has_threads,
                     checked_ms,
                     threads_empty_proven: false,
-                    incomplete: (!view.rows.is_empty()).then(|| CopyIncomplete {
+                    // Every row here is partial; only one this view could
+                    // have shown earns the sentence.
+                    incomplete: view
+                        .rows
+                        .iter()
+                        .any(|row| !excluded.excludes_message(&row.message))
+                        .then(|| CopyIncomplete {
                         why: "Some messages here arrived without their full text and are not shown yet."
                             .to_owned(),
                         as_of_ms: checked_ms,
@@ -3685,7 +3780,7 @@ impl Sink {
         view: TimelineView,
         before: Option<String>,
         limit: usize,
-        excluded: Vec<String>,
+        excluded: Excluded,
     ) -> Option<super::LayoutAnswer> {
         let route_of = |sink: &Self| {
             let routes = sink.state.routes();
@@ -3731,29 +3826,42 @@ impl Sink {
     /// provider's own scan is not. Records the list cannot carry — a root the file does not
     /// hold, and on Discord a thread counted at no replies, which its inventory lists — make
     /// the answer incomplete ([`CopyIncomplete`]), never an upstream wait.
+    ///
+    /// The summaries stay raw, limit and all, because the route's paging
+    /// describes the unfiltered list. `has_threads` and every part of the
+    /// unlisted count follow `excluded` instead (`#3470`): the totals and
+    /// the aggregate leave hidden records out in SQL, and a partial root
+    /// joins the count only where this view could have listed it.
     async fn stale_thread_list(
         &self,
         key: &str,
         channel: &ChannelId,
         limit: usize,
         shape: Shape,
+        excluded: &Excluded,
     ) -> Option<StaleTimeline> {
         let cache = self.cache()?;
         let chan = ChanKey::new(key.to_owned(), channel.as_str());
-        let (list, unlisted) = tokio::task::spawn_blocking(move || {
+        let held_excluded = excluded.clone();
+        let (list, unlisted, total) = tokio::task::spawn_blocking(move || {
             let list = cache.thread_list(&chan, limit).served()?;
-            let unlisted = cache.thread_unlisted(&chan).served()?;
-            Some((list, unlisted))
+            let unlisted = cache.thread_unlisted(&chan, &held_excluded).served()?;
+            let (total, _) = cache.thread_totals(&chan, &held_excluded).served()?;
+            Some((list, unlisted, total))
         })
         .await
         .ok()
         .flatten()?;
         let (rootless, zero_reply) = unlisted;
-        // A root held only as a push brought it is left out below, and is unlisted too.
+        // A root held only as a push brought it is left out below, and is
+        // unlisted too, where this view could have listed its thread.
         let partial_roots = u64::try_from(
             list.threads
                 .iter()
-                .filter(|(_, root)| root.content_partial)
+                .filter(|(record, root)| {
+                    root.content_partial
+                        && !excluded.covers(Some(&record.thread_id), root.message.id.as_str())
+                })
                 .count(),
         )
         .unwrap_or(u64::MAX);
@@ -3821,7 +3929,10 @@ impl Sink {
         });
         Some(StaleTimeline {
             messages: Vec::new(),
-            has_threads: true,
+            // Not `true` for a list that stands: every summary on it may
+            // be one this view leaves out, and threads beyond the limit
+            // are the totals' to count either way.
+            has_threads: total > 0,
             checked_ms: list.main_checked_ms,
             threads,
             next_before: None,
@@ -3852,6 +3963,35 @@ impl Sink {
             .flatten()
     }
 
+    /// The copy's weekly-title candidates for `channel` (`#3470`), under the
+    /// serve-time fact reads' gates and rechecked after the read, as theirs
+    /// are. Empty where the copy may not answer, which leaves the classifier
+    /// with the store and the rows in hand.
+    pub async fn definition_title_candidates(&self, channel: &ChannelId) -> Vec<Message> {
+        let Some((cache, chan)) = self.facts_cache(channel) else {
+            return Vec::new();
+        };
+        let key = chan.provider_key.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            cache
+                .definition_title_candidates(&chan)
+                .served()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| row.message)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        if self
+            .facts_cache(channel)
+            .is_none_or(|(_, again)| again.provider_key != key)
+        {
+            return Vec::new();
+        }
+        found
+    }
+
     /// Held root pins for `agents` newer than `after_ms` (`#2812`): `None` on the same
     /// terms as [`Sink::thread_facts`] — the caller then knows only its in-answer pins.
     pub async fn bang_pins(
@@ -3859,12 +3999,13 @@ impl Sink {
         channel: &ChannelId,
         after_ms: i64,
         agents: std::collections::HashSet<String>,
+        excluded: Excluded,
     ) -> Option<Vec<super::BangPin>> {
         let (cache, chan) = self.facts_cache(channel)?;
         self.state.bang_pin_scans.fetch_add(1, Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
             cache
-                .bang_pins(&chan, after_ms, &agents)
+                .bang_pins(&chan, after_ms, &agents, &excluded)
                 .served()
                 .map(|(pins, _examined)| pins)
         })
@@ -3878,12 +4019,16 @@ impl Sink {
         self.state.bang_pin_scans.load(Ordering::Relaxed)
     }
 
-    /// How many threads this file holds for `channel`, and the latest activity among them
-    /// (`#1986 vibe-talk-one-page-complete-rows`): `None` on the same terms as
-    /// [`Sink::thread_facts`].
-    pub async fn thread_totals(&self, channel: &ChannelId) -> Option<(u64, Option<i64>)> {
+    /// How many threads this file holds for `channel` outside `excluded`, and the latest
+    /// activity among them (`#1986 vibe-talk-one-page-complete-rows`, `#3453`): `None` on
+    /// the same terms as [`Sink::thread_facts`].
+    pub async fn thread_totals(
+        &self,
+        channel: &ChannelId,
+        excluded: Excluded,
+    ) -> Option<(u64, Option<i64>)> {
         let (cache, chan) = self.facts_cache(channel)?;
-        tokio::task::spawn_blocking(move || cache.thread_totals(&chan).served())
+        tokio::task::spawn_blocking(move || cache.thread_totals(&chan, &excluded).served())
             .await
             .ok()
             .flatten()
@@ -3901,7 +4046,8 @@ impl Sink {
         &self,
         channel: &ChannelId,
         explicit: Vec<(String, bool, i64)>,
-        excluded: std::collections::HashSet<String>,
+        excluded: Excluded,
+        no_bang: Excluded,
         limit: usize,
         before: Option<(i64, String)>,
     ) -> Option<super::PinnedThreads> {
@@ -3927,6 +4073,7 @@ impl Sink {
                     &chan,
                     &explicit,
                     &excluded,
+                    &no_bang,
                     limit,
                     before.as_ref().map(|(ms, id)| (*ms, id.as_str())),
                 )
@@ -3992,12 +4139,16 @@ impl Sink {
     /// alone (`whole` false), with any shortfall said ([`CopyIncomplete`]). `#2845
     /// discord-all-cache-answer`.
     /// `newer_cap`: count the scope's messages at or above `at_ms` up to this many.
+    /// `excluded` follows [`Self::stale_timeline`]'s terms (`#3470`):
+    /// `has_threads` and All's sentences, never the rows, the proof or
+    /// how far below the newest end the raw cursor lies.
     pub async fn held_below(
         &self,
         channel: &ChannelId,
         ask: &Ask,
         (at_ms, id): (i64, &str),
         newer_cap: usize,
+        excluded: &Excluded,
     ) -> Option<HeldBelow> {
         let Ask::Timeline { view, limit, .. } = ask else {
             return None;
@@ -4040,8 +4191,9 @@ impl Sink {
         let below_id = id.to_owned();
         let cache = self.cache()?;
         let chan = ChanKey::new(key.clone(), channel.as_str());
+        let excluded = excluded.clone();
         let held = tokio::task::spawn_blocking(move || {
-            let Read::Served(mut view) = cache.shadow_view(&chan, &query) else {
+            let Read::Served(mut view) = cache.shadow_view(&chan, &query, &excluded) else {
                 return None;
             };
             let more_held = view.rows.len() > limit;
@@ -4097,6 +4249,8 @@ impl Sink {
             if is_proven && dropped_ms.is_some_and(|dropped| listed_ms <= dropped) {
                 return None;
             }
+            // Raw on purpose: this says whether a provider walk of raw
+            // pages can reach the step, not anything the reader is told.
             let newer = match cache.newest(&chan, &scope, newer_cap) {
                 Read::Served(rows) => rows.iter().filter(|row| row.created_ms >= at_ms).count(),
                 _ => newer_cap,
@@ -4109,6 +4263,7 @@ impl Sink {
                     &mut view.rows,
                     Some((at_ms, &below_id)),
                     false,
+                    &excluded,
                 );
                 synthesis.as_ref()?;
             }
@@ -4183,12 +4338,16 @@ impl Sink {
     /// whole. [`HeldAround::unheld`] when any fails, or when the file does not hold the message in
     /// the view. Main and Flat only: a thread's page carries its root and summary, which rows
     /// alone do not rebuild, and the caller refuses the Thread view before asking.
+    /// `excluded` decides `has_threads` alone (`#3470`): the caller still
+    /// classes the raw neighbours before it decides `held`, since a
+    /// title-only target has to be recognised from what came back.
     pub async fn held_around(
         &self,
         channel: &ChannelId,
         view: TimelineView,
         id: &str,
         counts: (usize, usize),
+        excluded: &Excluded,
     ) -> HeldAround {
         if matches!(view, TimelineView::Thread | TimelineView::Threads) {
             return HeldAround::unheld();
@@ -4211,11 +4370,13 @@ impl Sink {
         let slack_all = shape == Shape::Slack && view == TimelineView::Flat;
         let scope = around_scope(shape, view);
         let target = id.to_owned();
+        let excluded = excluded.clone();
         let held = tokio::task::spawn_blocking(move || {
             if slack_all {
-                return slack_all_around(&cache, &chan, &target, counts);
+                return slack_all_around(&cache, &chan, &target, counts, &excluded);
             }
-            let (rows, proof, has_threads) = proven_around(&cache, &chan, scope, &target, counts)?;
+            let (rows, proof, has_threads) =
+                proven_around(&cache, &chan, scope, &target, counts, &excluded)?;
             Some(held_answer(rows, &proof, has_threads, Vec::new()))
         })
         .await
@@ -4289,6 +4450,39 @@ impl Sink {
             return HashMap::new();
         }
         found
+    }
+
+    /// Which thread each of `ids` stands in, for the rows the cache holds
+    /// (`#3453 vibe-talk-system-messages`).
+    ///
+    /// Deliberately without [`Self::held_messages`]' gates. Nothing here is
+    /// served — an id and a thread id, no text — so the account check that
+    /// guards serving rows has nothing to guard, and the snippet refusal
+    /// would lose exactly the fresh pushed envelope a dismissal most needs
+    /// placed. The cache's own blocks still stand, since an erase in flight
+    /// isn't a serving rule. An id the cache doesn't hold is absent, and
+    /// the caller fails open on it: refusing unknown ids would break the
+    /// local-Done promise a dismissal is built on.
+    pub async fn threads_of(
+        &self,
+        channel: &ChannelId,
+        ids: &[String],
+    ) -> HashMap<String, Option<String>> {
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        let (Some(cache), Some(chan)) = (
+            self.cache().filter(|cache| cache.is_open()),
+            self.chan_key(channel),
+        ) else {
+            return HashMap::new();
+        };
+        let ids = ids.to_vec();
+        tokio::task::spawn_blocking(move || cache.threads_of(&chan, &ids).served())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
     }
 
     /// `channel` as the cache names it, under the provider the latest routes give it: for a
@@ -5332,6 +5526,348 @@ mod tests {
     }
 
     #[test]
+    fn all_counts_no_hidden_thread_and_still_carries_its_rows() {
+        // `#3470`: a hidden thread of every shape All's sentences name —
+        // short, unproven, cut by the cap, rooted before the page — beside
+        // an ordinary control of the same shape. The long threads are
+        // unproven too, which the counts say.
+        use super::super::fixtures::{reply, Fixture, T0 as BASE};
+        use super::super::tests::{threaded_root, STEP};
+        use super::super::{CachedMessage, Observation};
+
+        let fx = Fixture::new("sink-flat-excluded");
+        // (thread, root at, replies held, replies counted)
+        let shapes = [
+            ("ord-short", BASE, 1, 5),
+            ("sys-short", BASE + STEP, 1, 5),
+            ("ord-unproven", BASE + 2 * STEP, 1, 1),
+            ("sys-unproven", BASE + 3 * STEP, 1, 1),
+            ("ord-long", BASE + 4 * STEP, 21, 21),
+            ("sys-long", BASE + 5 * STEP, 21, 21),
+        ];
+        let outside = [
+            ("ord-outside", BASE - 10 * STEP),
+            ("sys-outside", BASE - 9 * STEP),
+        ];
+        let mut main: Vec<Message> = outside
+            .iter()
+            .map(|(thread, at)| threaded_root(&format!("{thread}-root"), thread, thread, *at, 1))
+            .collect();
+        let mut page = Vec::new();
+        for (thread, at, _, counted) in &shapes {
+            let root = threaded_root(&format!("{thread}-root"), thread, thread, *at, *counted);
+            main.push(root.clone());
+            page.push(CachedMessage {
+                message: root,
+                created_ms: *at,
+                observed_ms: BASE + 100 * STEP,
+                content_partial: false,
+                vouched_ms: None,
+            });
+        }
+        fx.list(main, BASE + 100 * STEP, None);
+        for (thread, at, held, _) in &shapes {
+            fx.list_scope(
+                Scope::Thread((*thread).to_owned()),
+                (0..*held)
+                    .map(|i| {
+                        reply(
+                            &format!("{thread}-r{i}"),
+                            thread,
+                            "an answer",
+                            at + (i64::from(i) + 1) * 1000,
+                        )
+                    })
+                    .collect(),
+                BASE + 100 * STEP,
+                None,
+            );
+        }
+        let record = |thread: &str, counted: u64, activity: i64| ThreadRecord {
+            thread_id: thread.to_owned(),
+            root_id: Some(MessageId(format!("{thread}-root"))),
+            reply_count: Some(counted),
+            reply_count_exact: true,
+            last_activity_ms: activity,
+        };
+        let mut records: Vec<ThreadRecord> = shapes
+            .iter()
+            .map(|(thread, at, _, counted)| record(thread, *counted, at + STEP))
+            .collect();
+        records.extend(
+            outside
+                .iter()
+                .map(|(thread, _)| record(thread, 1, BASE + STEP)),
+        );
+        fx.offer(
+            &fx.chan,
+            Observation::Threads {
+                threads: records,
+                observed_ms: BASE + 101 * STEP,
+            },
+        );
+        let hidden = Excluded {
+            thread_ids: ["sys-short", "sys-unproven", "sys-long", "sys-outside"]
+                .iter()
+                .map(|thread| (*thread).to_owned())
+                .collect(),
+            root_message_ids: Default::default(),
+        };
+
+        let mut rows = page.clone();
+        let synthesis = synthesise_flat(&fx.cache, &fx.chan, &mut rows, None, false, &hidden)
+            .expect("a synthesis");
+        assert_eq!(synthesis.long, 1, "the cap counted a hidden thread");
+        assert_eq!(
+            synthesis
+                .incomplete
+                .as_ref()
+                .map(|doubt| doubt.why.as_str()),
+            Some(
+                "This server's copy may be missing replies: 1 thread here counts more \
+                 replies than this server holds (1 of 5 read); 2 threads here have \
+                 replies this server has not read in full; 1 thread rooted before \
+                 this page have replies in it that this server has not read."
+            )
+        );
+        assert!(
+            rows.iter().any(|row| row.message.id.0 == "sys-long-root")
+                && rows
+                    .iter()
+                    .filter(|row| {
+                        row.message.id.0.starts_with("sys-long-r")
+                            && row.message.id.0 != "sys-long-root"
+                    })
+                    .count()
+                    == 20,
+            "the rows weren't raw, cap and all"
+        );
+        assert_eq!(
+            bounded_all_notice(synthesis.long),
+            Some(
+                "Some threads' replies are not in All: 1 thread here has more than 20 \
+                 replies, and All brings the newest 20 of each; open a thread to \
+                 read all of it."
+                    .to_owned()
+            )
+        );
+
+        // Catchup's empty set counts the whole file, as it always did.
+        let mut rows = page;
+        let whole = synthesise_flat(
+            &fx.cache,
+            &fx.chan,
+            &mut rows,
+            None,
+            false,
+            &Excluded::default(),
+        )
+        .expect("a synthesis");
+        assert_eq!(whole.long, 2);
+        assert_eq!(
+            whole.incomplete.as_ref().map(|doubt| doubt.why.as_str()),
+            Some(
+                "This server's copy may be missing replies: 2 threads here count more \
+                 replies than this server holds (2 of 10 read); 4 threads here have \
+                 replies this server has not read in full; 2 threads rooted before \
+                 this page have replies in it that this server has not read."
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_thread_list_and_a_miss_describe_the_view_not_the_file() {
+        // `#3470`: the list's unlisted sentence (a rootless record and a
+        // partial root, each beside an ordinary control), then a channel
+        // whose only thread is hidden, as a miss and then as a list.
+        use super::super::fixtures::{newest_proof, T0 as BASE};
+        use super::super::tests::{threaded_root, STEP};
+        use super::super::{Incoming, ListStart, Listing, Observation, Push};
+
+        let dir = crate::testing::TempDir::new("sink-thread-list-excluded");
+        let (state, _fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(BASE + 1000 * STEP);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let read = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let write = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
+        let root = |channel: &ChannelId, thread: &str, at: i64| {
+            let mut root = threaded_root(&format!("{thread}-root"), thread, thread, at, 1);
+            root.channel_id = channel.clone();
+            root
+        };
+        let offer = |channel: &ChannelId, observation: Observation| {
+            let chan = ChanKey::new(key, channel.as_str());
+            let stamp = cache.stamp(&chan);
+            cache.offer(chan, stamp, observation);
+            assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        };
+        let listing = |rows: Vec<Message>, observed_ms: i64| {
+            Observation::Listing(Listing {
+                scope: Scope::Main,
+                rows: rows
+                    .into_iter()
+                    .map(|row| Incoming::new(row, Scope::Main))
+                    .collect(),
+                observed_ms,
+                proof: Some(newest_proof(ListStart::ScopeStart)),
+            })
+        };
+        let record = |thread: &str, root: &str, activity: i64| ThreadRecord {
+            thread_id: thread.to_owned(),
+            root_id: Some(MessageId(root.to_owned())),
+            reply_count: Some(1),
+            reply_count_exact: true,
+            last_activity_ms: activity,
+        };
+        let ask = Ask::Timeline {
+            view: TimelineView::Threads,
+            thread: None,
+            limit: 50,
+        };
+        let hidden = |threads: &[&str]| Excluded {
+            thread_ids: threads.iter().map(|thread| (*thread).to_owned()).collect(),
+            root_message_ids: Default::default(),
+        };
+
+        offer(
+            &read,
+            listing(
+                vec![
+                    root(&read, "ord-whole", BASE),
+                    root(&read, "sys-whole", BASE + STEP),
+                ],
+                BASE + 100 * STEP,
+            ),
+        );
+        // Partial roots arrive as pushes, after the listing that would
+        // have dropped what it didn't name.
+        for thread in ["ord-partial", "sys-partial"] {
+            offer(
+                &read,
+                Observation::Push {
+                    push: Push::Upsert {
+                        message: Box::new(Incoming::new(
+                            root(&read, thread, BASE + 2 * STEP),
+                            Scope::Main,
+                        )),
+                        update: false,
+                        partial: true,
+                    },
+                    observed_ms: BASE + 101 * STEP,
+                },
+            );
+        }
+        offer(
+            &read,
+            Observation::Threads {
+                threads: ["ord-whole", "sys-whole", "ord-partial", "sys-partial"]
+                    .iter()
+                    .map(|thread| record(thread, &format!("{thread}-root"), BASE + 3 * STEP))
+                    .chain([
+                        record("ord-ghost", "ord-missing", BASE + 3 * STEP),
+                        record("sys-ghost", "sys-missing", BASE + 3 * STEP),
+                    ])
+                    .collect(),
+                observed_ms: BASE + 102 * STEP,
+            },
+        );
+        let set = hidden(&["sys-whole", "sys-partial", "sys-ghost"]);
+        let list = state
+            .message_cache
+            .stale_timeline(&read, &ask, &set)
+            .await
+            .expect("a list");
+        assert!(list.has_threads);
+        assert_eq!(
+            list.threads
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ord-whole", "sys-whole"],
+            "the summaries weren't raw"
+        );
+        assert_eq!(
+            list.incomplete.as_ref().map(|doubt| doubt.why.as_str()),
+            Some("This server's copy may be missing threads: 2 threads it cannot list yet."),
+            "a hidden rootless record or partial root joined the count"
+        );
+        let whole = state
+            .message_cache
+            .stale_timeline(&read, &ask, &Excluded::default())
+            .await
+            .expect("a list");
+        assert_eq!(
+            whole.incomplete.as_ref().map(|doubt| doubt.why.as_str()),
+            Some("This server's copy may be missing threads: 4 threads it cannot list yet.")
+        );
+
+        // Main listed, one hidden record and nothing listable: this view's
+        // thread list is proven empty rather than still coming.
+        let mut plain = root(&write, "plain", BASE);
+        plain.thread = None;
+        offer(&write, listing(vec![plain], BASE + 100 * STEP));
+        offer(
+            &write,
+            Observation::Threads {
+                threads: vec![record("sys-ghost", "sys-missing", BASE + STEP)],
+                observed_ms: BASE + 101 * STEP,
+            },
+        );
+        let Some(MissAnswer::Miss(miss)) = state
+            .message_cache
+            .miss_timeline(&write, &ask, &hidden(&["sys-ghost"]))
+            .await
+        else {
+            panic!("a miss");
+        };
+        assert!(!miss.has_threads);
+        assert!(miss.threads_empty_proven, "more was said to be coming");
+        assert_eq!(miss.incomplete, None);
+        let Some(MissAnswer::Miss(whole)) = state
+            .message_cache
+            .miss_timeline(&write, &ask, &Excluded::default())
+            .await
+        else {
+            panic!("a miss");
+        };
+        assert!(whole.has_threads && !whole.threads_empty_proven);
+        assert!(whole.incomplete.is_some());
+
+        // The same hidden thread, whole: a list that stands doesn't by
+        // itself say the channel has threads this view may see.
+        offer(
+            &write,
+            listing(
+                vec![root(&write, "sys-only", BASE + STEP)],
+                BASE + 102 * STEP,
+            ),
+        );
+        offer(
+            &write,
+            Observation::Threads {
+                threads: vec![record("sys-only", "sys-only-root", BASE + 2 * STEP)],
+                observed_ms: BASE + 102 * STEP,
+            },
+        );
+        let list = state
+            .message_cache
+            .stale_timeline(&write, &ask, &hidden(&["sys-ghost", "sys-only"]))
+            .await
+            .expect("a list");
+        assert!(!list.has_threads, "a hidden list said threads exist");
+        assert_eq!(
+            list.threads
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["sys-only"]
+        );
+        assert_eq!(list.incomplete, None);
+    }
+
+    #[test]
     fn a_sink_that_is_off_begins_no_fill_under_any_grant() {
         let sink = Sink::off();
         let channel = ChannelId("1000000000000000001".to_owned());
@@ -5708,7 +6244,7 @@ mod tests {
             limit: 50,
         };
         let stale = sink
-            .stale_timeline(&channel, &ask)
+            .stale_timeline(&channel, &ask, &Excluded::default())
             .await
             .expect("dated rows during re-proving");
         assert_eq!(stale.messages.len(), 3, "the held rows were not served");
@@ -5750,7 +6286,7 @@ mod tests {
         });
         assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         let stale = sink
-            .stale_timeline(&channel, &ask)
+            .stale_timeline(&channel, &ask, &Excluded::default())
             .await
             .expect("still serving");
         assert_eq!(
@@ -5834,7 +6370,10 @@ mod tests {
             thread: None,
             limit: 50,
         };
-        assert!(sink.stale_timeline(&channel, &ask).await.is_none());
+        assert!(sink
+            .stale_timeline(&channel, &ask, &Excluded::default())
+            .await
+            .is_none());
 
         // Each fresh round spends one queued failure at once; loop rounds until
         // identity answers through.
@@ -5891,7 +6430,10 @@ mod tests {
             thread: None,
             limit: 50,
         };
-        assert!(sink.stale_timeline(&channel, &ask).await.is_none());
+        assert!(sink
+            .stale_timeline(&channel, &ask, &Excluded::default())
+            .await
+            .is_none());
         assert_eq!(
             cache.counts().served().expect("counts").messages,
             1,
@@ -6044,14 +6586,20 @@ mod tests {
             thread: None,
             limit: 50,
         };
-        assert!(sink.stale_timeline(&channel, &ask).await.is_some());
+        assert!(sink
+            .stale_timeline(&channel, &ask, &Excluded::default())
+            .await
+            .is_some());
 
         cache.erase_provider(key);
         assert!(
             !sink.may_serve_stale(key),
             "the provider erase left the stale serve open"
         );
-        assert!(sink.stale_timeline(&channel, &ask).await.is_none());
+        assert!(sink
+            .stale_timeline(&channel, &ask, &Excluded::default())
+            .await
+            .is_none());
         assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
 
         // The whole file: generation moves, and the fresh file records nothing
@@ -6156,7 +6704,7 @@ mod tests {
             limit: 50,
         };
         let stale = sink
-            .stale_timeline(&channel, &ask)
+            .stale_timeline(&channel, &ask, &Excluded::default())
             .await
             .expect("dated rows");
         assert_eq!(stale.messages.len(), 3);
@@ -6187,7 +6735,10 @@ mod tests {
         cache.erase_channels(std::slice::from_ref(&chan));
         assert!(cache.erasing(&chan), "the erase is pending");
         assert_eq!(
-            state.message_cache.miss_timeline(&channel, &ask).await,
+            state
+                .message_cache
+                .miss_timeline(&channel, &ask, &Excluded::default())
+                .await,
             Some(MissAnswer::Gated(GateReason::ErasePending)),
             "a pending erase gates the miss"
         );
@@ -6197,7 +6748,10 @@ mod tests {
         assert!(!cache.erasing(&chan), "the erase landed");
         assert!(
             matches!(
-                state.message_cache.miss_timeline(&channel, &ask).await,
+                state
+                    .message_cache
+                    .miss_timeline(&channel, &ask, &Excluded::default())
+                    .await,
                 Some(MissAnswer::Miss(_))
             ),
             "after the erase the miss answers as today"
