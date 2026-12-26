@@ -4695,7 +4695,7 @@ pub async fn catchup_preview(
             through_id: fetched.messages.last().map(|message| message.id.clone()),
             truncated: fetched.truncation.is_truncated(),
             noise_hidden: fetched.noise_hidden,
-            system_hidden: 0,
+            system_hidden: fetched.system_hidden,
             fetch_blocked: fetched.fetch_blocked,
         },
         unread,
@@ -4771,7 +4771,13 @@ pub async fn catchup(
     let model_began = std::time::Instant::now();
     let raw =
         if held_nothing {
-            if thread_id.is_some() {
+            if fetched.system_hidden > 0 {
+                // Not "holds nothing": the cache held the exchange, and
+                // the window's coverage count names it (`#3467`).
+                "Everything this window held was vibe-talk's own system traffic, which \
+             Discuss leaves out."
+                    .to_owned()
+            } else if thread_id.is_some() {
                 "This server's cache holds nothing of this thread yet. Open it once so the \
              server holds it, then Discuss."
                     .to_owned()
@@ -4838,14 +4844,11 @@ pub async fn catchup(
     // are dropped. The lookup is the cache alone, with no thread named — no
     // provider call is made or begun.
     let outside_ids = crate::catchup::outside_cited_ids(&raw, &fetched.messages);
-    let cached: std::collections::HashMap<String, Message> = if outside_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        state
-            .message_cache
-            .held_messages(&fetched.channel.id, None, &outside_ids)
-            .await
-    };
+    // `#3467`: an id the model named from outside the window resolves
+    // through the fetch's own classification, so an envelope can't
+    // re-enter the packet through the cache lookup.
+    let cached =
+        ops::catchup_outside_messages(&state, Scope::Write, &fetched, &outside_ids).await?;
     // The bounded fetch is citable whole — read, owner and bridge warnings
     // included — and the view echoes the request, so Main links `v=main`
     // even though the fetch was flat.
@@ -4953,7 +4956,7 @@ pub async fn catchup(
         through_id: fetched.messages.last().map(|message| message.id.clone()),
         truncated: fetched.truncated(),
         noise_hidden: fetched.noise_hidden,
-        system_hidden: 0,
+        system_hidden: fetched.system_hidden,
         fetch_blocked: fetched.fetch_blocked,
     };
     let model = state
@@ -5273,14 +5276,11 @@ pub async fn catchup_update(
     // cited sets without reaching the footer. The owner can only arrive
     // that way too, since a delta holds none of his messages.
     let outside_ids = crate::catchup::outside_cited_ids(&raw, &delta_messages);
-    let cached: std::collections::HashMap<String, Message> = if outside_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        state
-            .message_cache
-            .held_messages(&fetched.channel.id, None, &outside_ids)
-            .await
-    };
+    // `#3467`: an id the model named from outside the window resolves
+    // through the fetch's own classification, so an envelope can't
+    // re-enter the packet through the cache lookup.
+    let cached =
+        ops::catchup_outside_messages(&state, Scope::Write, &fetched, &outside_ids).await?;
     let provider = state.link_provider_key(&fetched.channel);
     let crate::catchup::AnswerPacket {
         text: delta_text,
@@ -5383,7 +5383,7 @@ pub async fn catchup_update(
         through_id: fetched.messages.last().map(|held| held.id.clone()),
         truncated: fetched.truncated(),
         noise_hidden: fetched.noise_hidden,
-        system_hidden: 0,
+        system_hidden: fetched.system_hidden,
         fetch_blocked: fetched.fetch_blocked,
     };
     let stamp = crate::contract::CatchupStamp {
@@ -5556,14 +5556,11 @@ pub async fn catchup_new_summary(
     // summary maps to flat in `catchup_view` rather than being refused, and
     // the trusted set and footer cover this answer alone.
     let outside_ids = crate::catchup::outside_cited_ids(&raw, &delta_messages);
-    let cached: std::collections::HashMap<String, Message> = if outside_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        state
-            .message_cache
-            .held_messages(&fetched.channel.id, None, &outside_ids)
-            .await
-    };
+    // `#3467`: an id the model named from outside the window resolves
+    // through the fetch's own classification, so an envelope can't
+    // re-enter the packet through the cache lookup.
+    let cached =
+        ops::catchup_outside_messages(&state, Scope::Write, &fetched, &outside_ids).await?;
     let provider = state.link_provider_key(&fetched.channel);
     let crate::catchup::AnswerPacket {
         text,
@@ -5629,6 +5626,9 @@ pub async fn catchup_new_summary(
         from_id: delta_messages.first().map(|held| held.id.clone()),
         through_id: delta_messages.last().map(|held| held.id.clone()),
         truncated: fetched.truncated(),
+        // The delta is the window here, and neither hidden count
+        // describes it: the fetch counted its whole window, whose older
+        // infrastructure this summary didn't leave out of anything.
         noise_hidden: 0,
         system_hidden: 0,
         fetch_blocked: fetched.fetch_blocked,
@@ -9272,15 +9272,12 @@ pub const LABELS_NOTICE: &str = "Labels are vibe-talk's own, derived from messag
                                  Counts cover the loaded history only.";
 
 /// `GET /api/v1/labels` — every label in the loaded history, counted, with the groups.
-pub async fn labels(
-    State(state): State<AppState>,
-    _scope: ReadScope,
-) -> Result<Response, ApiError> {
+pub async fn labels(State(state): State<AppState>, scope: ReadScope) -> Result<Response, ApiError> {
     let ops::Labels {
         labels,
         plain,
         groups,
-    } = ops::labels(&state).await?;
+    } = ops::labels(&state, scope.0).await?;
     Ok(no_store(Json(crate::contract::LabelsResponse {
         labels,
         plain,
@@ -11853,8 +11850,14 @@ pub struct DocumentsQuery {
     pub before_ms: Option<i64>,
     /// Only documents mentioned in this channel.
     pub channel: Option<String>,
-    /// Sync cursor: return only what changed since this fold revision.
+    /// Sync cursor: return what changed since this fold revision.
     pub since_revision: Option<u64>,
+    /// The other half of that cursor (`#3467` cold review): the
+    /// `classification_digest` the answer at `since_revision` carried.
+    /// A digest that doesn't match this snapshot's — or none at all —
+    /// resyncs whole, because classification moves without the fold
+    /// moving and a revision can't say which keys it moved.
+    pub classification_digest: Option<String>,
 }
 
 /// `GET /api/v1/documents` — the fold, in mention order (newest last).
@@ -11863,22 +11866,40 @@ pub struct DocumentsQuery {
 /// versions it, and `since_revision` syncs newer state onto the local copy.
 /// More state only enriches the local view; HTTP answers stay `no-store`
 /// like every `/api/` answer (`#223`), so the local copy is the page's.
+///
+/// System mentions never list (`#3467`), and no flag asks for them: a
+/// document only a definition answer linked isn't reading the owner
+/// did, while one ordinary conversation linked stands with the
+/// infrastructure stripped. Both answers describe one snapshot of the
+/// fold, captured before classification's awaited reads, and carry its
+/// `classification_digest` beside the revision. A sync whose digest
+/// matches sends the fold's own changes; one whose digest doesn't —
+/// a title arrived, the owner joined, a thread was renamed away, or the
+/// cursor predates the field — resyncs whole, since sending only today's
+/// classed keys would always miss yesterday's.
 pub async fn list_documents(
     State(state): State<AppState>,
-    _scope: ReadScope,
+    scope: ReadScope,
     Query(query): Query<DocumentsQuery>,
 ) -> Result<Response, ApiError> {
-    let revision = state.documents.index.revision();
     let body = if let Some(since) = query.since_revision {
-        let (changed, deleted, truncated, current) = state.documents.index.changes_since(since);
+        let sync = ops::document_sync(
+            &state,
+            scope.0,
+            since,
+            query.classification_digest.as_deref(),
+        )
+        .await?;
         serde_json::json!({
-            "revision": current,
-            "changed": changed.iter().map(|e| document_row(&state, e)).collect::<Vec<_>>(),
-            "deleted": deleted,
-            "truncated": truncated,
-            "total": state.documents.index.len(),
+            "revision": sync.revision,
+            "classification_digest": sync.classification_digest,
+            "changed": sync.changed.iter().map(|e| document_row(&state, e)).collect::<Vec<_>>(),
+            "deleted": sync.deleted,
+            "truncated": sync.truncated,
+            "total": sync.total,
         })
     } else {
+        let view = ops::document_view(&state, scope.0).await?;
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
         let channel = query.channel.as_deref();
         // When this scope last linked an entry (`#3417`): the channel's own
@@ -11892,7 +11913,7 @@ pub async fn list_documents(
                 .filter_map(|mention| mention.posted_ms)
                 .max()
         };
-        let mut entries = state.documents.index.list();
+        let mut entries = view.entries;
         if let Some(channel) = channel {
             entries.retain(|e| e.mentions.iter().any(|m| m.channel_id == channel));
             entries.sort_by(|a, b| {
@@ -11914,7 +11935,8 @@ pub async fn list_documents(
         serde_json::json!({
             "documents": documents,
             "total": total,
-            "revision": revision,
+            "revision": view.revision,
+            "classification_digest": view.classification_digest,
         })
     };
     Ok(Json(body).into_response())
@@ -11961,7 +11983,7 @@ pub struct DocumentSearchQuery {
 /// examined, so the bounded cache's reach is stated, never silent.
 pub async fn search_documents(
     State(state): State<AppState>,
-    _scope: ReadScope,
+    scope: ReadScope,
     Query(query): Query<DocumentSearchQuery>,
 ) -> Result<Response, ApiError> {
     let text = query.q.unwrap_or_default();
@@ -11972,11 +11994,16 @@ pub async fn search_documents(
     if parsed.is_empty() {
         return Err(ApiError::bad_request("give a search query"));
     }
-    let found = state.documents.search_documents(
+    // `#3467`: only copies a reader may see are examined, so a
+    // definition answer's source can't surface here either.
+    let found = ops::search_documents_visible(
+        &state,
+        scope.0,
         &parsed,
         query.limit.unwrap_or(20),
         query.channel.as_deref(),
-    );
+    )
+    .await?;
     Ok(Json(serde_json::json!({
         "hits": found.hits.iter().map(|hit| serde_json::json!({
             "key": hit.key,
@@ -12115,12 +12142,18 @@ pub async fn fetch_recent_documents(
     // `#2852`: the batch answers at once with its attempt list; the
     // flights run sequentially behind it. `wait: true` and
     // tool-scope callers keep the synchronous batch.
+    // `#3467`: the batch chooses from what a reader may see, so it
+    // neither spends credentials on a document only infrastructure
+    // linked nor names one in its attempts. An explicit fetch by key
+    // stays exactly as it was.
+    let entries = ops::document_view(&state, Scope::Write).await?.entries;
     if !body.wait.unwrap_or(false)
         && crate::read_reason::ReadReason::current() != crate::read_reason::ReadReason::Tool
     {
-        let attempts = state
-            .documents
-            .start_fetch_recent(body.limit.unwrap_or(crate::documents::MAX_FETCH_RECENT));
+        let attempts = state.documents.start_fetch_recent(
+            body.limit.unwrap_or(crate::documents::MAX_FETCH_RECENT),
+            entries,
+        );
         let rows: Vec<_> = attempts
             .iter()
             .map(|attempt| serde_json::json!({ "key": attempt.key, "state": attempt.state }))
@@ -12129,7 +12162,10 @@ pub async fn fetch_recent_documents(
     }
     let fetched = state
         .documents
-        .fetch_recent(body.limit.unwrap_or(crate::documents::MAX_FETCH_RECENT))
+        .fetch_recent(
+            body.limit.unwrap_or(crate::documents::MAX_FETCH_RECENT),
+            entries,
+        )
         .await;
     let rows: Vec<_> = fetched
         .iter()

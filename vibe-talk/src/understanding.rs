@@ -36,7 +36,7 @@ use crate::glossary_resolver::{occurrences, Status};
 pub use crate::glossary_resolver::{Definition, Origin};
 
 /// Shape version.
-pub const RECORD_VERSION: u32 = 2;
+pub const RECORD_VERSION: u32 = 3;
 /// The series a record belongs to: candidate extractor plus the
 /// grounding rules its snapshot was taken under.
 ///
@@ -71,7 +71,18 @@ pub const RECORD_VERSION: u32 = 2;
 ///   spelling in the parent, found nothing, and grounded the parent
 ///   on a term the model had just reported unknown. Flagging by key
 ///   closes that.
-pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v3";
+///
+/// `v4` (`#3467`) measures a window infrastructure never entered. The
+/// catchup gate drops system traffic before its cap and the walk keeps
+/// stepping back until the clean window fills, so shown bodies,
+/// candidates and the period denominators describe ordinary work alone
+/// — not the old denominators minus what the app said to itself, since
+/// a capped window admits older ordinary work in infrastructure's
+/// place. A rate pooled across that line would still credit the summary
+/// with understanding its own envelopes. The record shape moved with it ([`RECORD_VERSION`] 3): denominators carry
+/// `system_hidden`, absent as zero from a record an older server wrote,
+/// which is honest there because no older fetch excluded anything.
+pub const EXTRACTOR: &str = "shown-glossary-terms-plus-reported-unknowns/v4";
 /// State subdirectory.
 pub const RECORD_SUBDIR: &str = "understanding";
 /// Record file.
@@ -151,10 +162,14 @@ pub struct RunFacts {
     pub unknowns_listed: usize,
     /// Parser cap cut list.
     pub unknowns_capped: bool,
-    /// Period rows cache fetch held, after placeholders and fetch bound.
+    /// Period rows cache fetch held, after placeholders, system traffic
+    /// and the fetch bound.
     pub period_messages_held: usize,
     /// Noise/placeholders builder hid from period rows.
     pub noise_hidden: usize,
+    /// System messages inside the period, excluded before the message
+    /// limit (`#3467`).
+    pub system_hidden: usize,
     /// Plain words in period rows held, comparable with shown words.
     pub period_words_held: usize,
     /// Bodies exactly shown.
@@ -182,10 +197,16 @@ pub struct RunFacts {
 /// Denominators with exact meanings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Denominators {
-    /// Period rows fetch held after placeholders/bounds.
+    /// Period rows fetch held after placeholders, system traffic and
+    /// bounds.
     pub period_messages_held: usize,
     /// Noise hidden by builder.
     pub noise_hidden: usize,
+    /// System messages inside the period, excluded before the message
+    /// limit (`#3467`). Beside the denominators rather than inside one,
+    /// so an empty day still names what it left out.
+    #[serde(default)]
+    pub system_hidden: usize,
     /// Bodies shown.
     pub shown_messages: usize,
     /// Shown, not configured owner, not settled.
@@ -579,6 +600,7 @@ pub fn record(facts: &RunFacts) -> UnderstandingRecord {
     let denominators = Denominators {
         period_messages_held: facts.period_messages_held,
         noise_hidden: facts.noise_hidden,
+        system_hidden: facts.system_hidden,
         shown_messages: facts.shown.len(),
         shown_unread: unread,
         shown_settled: settled_count,
@@ -675,6 +697,7 @@ pub struct Aggregate {
 fn add_denominators(into: &mut Denominators, d: &Denominators) {
     into.period_messages_held += d.period_messages_held;
     into.noise_hidden += d.noise_hidden;
+    into.system_hidden += d.system_hidden;
     into.shown_messages += d.shown_messages;
     into.shown_unread += d.shown_unread;
     into.shown_settled += d.shown_settled;
@@ -930,7 +953,9 @@ pub fn run_report_counted(
         return serde_json::to_string_pretty(&serde_json::json!({"days":days,"torn_lines":torn,"by_extractor":aggregate_by_extractor(&kept)})).unwrap_or_else(|_|"{}".into());
     }
     if kept.is_empty() {
-        return format!("No understanding records in last {days} days; that's no data, not a good week. Torn lines: {torn}.\n");
+        return format!(
+            "No understanding records in last {days} days; that's no data, not a good week. Torn lines: {torn}.\n"
+        );
     }
     let line = |name: &str, a: &Aggregate| {
         let (d, v) = (&a.denominators, &a.views);
@@ -940,8 +965,39 @@ pub fn run_report_counted(
             .map(|(k, n)| format!("{k} {n}"))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{name} [{}]: {} records ({} reported, {} unreported, {} capped, {} truncated, {} empty, {} quiet-unproven), {} shown messages, {} shown words; {} unknown terms on reported days; grounded {}/{} reported candidates, reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{}, sourced summary terms {}/{} (panel links unmeasured), {} cited; not measured: {}\n",
-        a.extractor,a.records,a.reported_records,a.unreported_records,a.capped_records,a.truncated_records,a.empty_records, a.quiet_unproven_records,d.shown_messages,d.shown_words,a.reported_views.unknown_terms,a.reported_views.grounded,a.reported_denominators.candidates,v.reported_unknown_defined,v.dangling_total(),if dangling.is_empty(){"none".into()}else{dangling},v.capped,v.ineligible,v.unmeasured_candidates,a.reported_views.recurring.terms,a.reported_denominators.defined_candidates_seen,a.reported_views.summary_terms_with_sourced_definition,a.reported_denominators.summary_terms,v.cited_messages,a.not_measured.join(", "))
+        format!(
+            "{name} [{}]: {} records ({} reported, {} unreported, {} capped, {} truncated, {} empty, {} quiet-unproven), {} shown messages, {} shown words, {} system messages excluded; {} unknown terms on reported days; grounded {}/{} reported candidates, reported-unknown-defined {}, dangling {} ({}), capped {}, ineligible {}, unmeasured {}, recurring {}/{}, sourced summary terms {}/{} (panel links unmeasured), {} cited; not measured: {}\n",
+            a.extractor,
+            a.records,
+            a.reported_records,
+            a.unreported_records,
+            a.capped_records,
+            a.truncated_records,
+            a.empty_records,
+            a.quiet_unproven_records,
+            d.shown_messages,
+            d.shown_words,
+            d.system_hidden,
+            a.reported_views.unknown_terms,
+            a.reported_views.grounded,
+            a.reported_denominators.candidates,
+            v.reported_unknown_defined,
+            v.dangling_total(),
+            if dangling.is_empty() {
+                "none".into()
+            } else {
+                dangling
+            },
+            v.capped,
+            v.ineligible,
+            v.unmeasured_candidates,
+            a.reported_views.recurring.terms,
+            a.reported_denominators.defined_candidates_seen,
+            a.reported_views.summary_terms_with_sourced_definition,
+            a.reported_denominators.summary_terms,
+            v.cited_messages,
+            a.not_measured.join(", ")
+        )
     };
     let mut out = format!("Understanding, last {days} days (torn lines {torn})\n");
     let mut channels: BTreeMap<String, Vec<UnderstandingRecord>> = BTreeMap::new();

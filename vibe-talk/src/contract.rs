@@ -2396,9 +2396,9 @@ pub struct CatchupWindow {
     /// is showing it, so the window says how much it left out rather than
     /// looking like a quieter channel than it was. Bounds-aware and counted
     /// before any message limit, unlike `noise_hidden`, which counts the
-    /// whole walk. This build only defines the count — catchup doesn't
-    /// exclude anything yet, so every window it builds carries zero.
-    /// Absent when none, and from a saved record an older server wrote.
+    /// whole walk (`#3467` fills it; a delta-only window carries none,
+    /// as it carries no noise count). Absent when none, and from a saved
+    /// record an older server wrote.
     #[serde(default, skip_serializing_if = "usize_is_zero")]
     pub system_hidden: usize,
     /// Whether filling a thread's missing older pages stopped on a refused or

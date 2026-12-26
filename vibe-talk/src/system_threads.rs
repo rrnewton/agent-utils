@@ -18,8 +18,8 @@
 //!
 //! # Asking for system traffic
 //!
-//! This build defines the shape and honours nothing, so the flag's spelling
-//! is settled here rather than by whichever later slice meets it first. One
+//! The flag's spelling was settled here before any slice honoured it,
+//! rather than by whichever later slice met it first. One
 //! flag, `include_system`, and absent means hidden everywhere it exists:
 //!
 //! - **REST reads** take `include_system=true` or `include_system=false` as

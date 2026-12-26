@@ -3028,6 +3028,7 @@ impl MessageCache {
                     request.view.scope_sql(),
                     (request.from_ms, request.below_ms),
                     request.budget,
+                    &Excluded::default(),
                 )?
             };
             let intervals = reader::coverage(&snapshot, chan, &scope_key)?;
@@ -3087,7 +3088,10 @@ impl MessageCache {
     /// carry it (`#1825 vibe-talk-hashtag-labels`). Derived from the held texts in one
     /// scan, like a search with no term; bounded by `budget` rows so a huge cache
     /// cannot make the Settings browse unbounded. Counts cover the held copy only —
-    /// the page says "in loaded history", never all-time.
+    /// the page says "in loaded history", never all-time. `excluded`
+    /// stands in the scan's SQL before its budget (`#3467`), typed and
+    /// menu labels alike, since a menu label only ever counts through
+    /// the row it was added to.
     #[must_use]
     pub fn label_counts(
         &self,
@@ -3095,6 +3099,7 @@ impl MessageCache {
         view: search::SearchView,
         budget: usize,
         manual: &std::collections::HashMap<String, Vec<String>>,
+        excluded: &Excluded,
     ) -> Read<LabelTally> {
         let scope_key = view.horizon_scope().key();
         self.read_scope(chan, &scope_key, |connection| {
@@ -3105,6 +3110,7 @@ impl MessageCache {
                 view.scope_sql(),
                 (i64::MIN, i64::MAX),
                 budget,
+                excluded,
             )?;
             snapshot.finish()?;
             // `#2279`: the menu-added labels merged in as serving merges them, so a message
@@ -3153,6 +3159,7 @@ impl MessageCache {
                 view.scope_sql(),
                 (i64::MIN, i64::MAX),
                 budget,
+                &Excluded::default(),
             )?;
             snapshot.finish()?;
             Ok(rows)

@@ -1232,34 +1232,55 @@ pub(crate) struct SearchRow {
 /// every other row sharing the last one's millisecond, so a batch always ends on a whole
 /// millisecond and a continuation below it skips nothing. Also whether older rows remain in the
 /// window. `#2425`: the lower bound is in the SQL, so a row older than the window is never read.
+/// `excluded` stands in the SQL too, before `LIMIT` (`#3467`): the label
+/// scan's budget is rows it may count, and infrastructure filtered after
+/// the scan would spend that budget on traffic nobody sees. Search and
+/// mention people pass an empty set until their own slice decides.
 pub(crate) fn search_rows(
     connection: &Connection,
     chan: &ChanKey,
     scope_sql: &str,
     window: (i64, i64),
     budget: usize,
+    excluded: &Excluded,
 ) -> rusqlite::Result<(Vec<SearchRow>, bool)> {
     let (from_ms, below_ms) = window;
     let Some(chan_id) = chan_id(connection, chan)? else {
         return Ok((Vec::new(), false));
     };
+    let (threads, roots) = super::layout::excluded_lists(excluded);
+    let excluded = super::layout::ExcludedSql {
+        threads: threads.as_deref(),
+        roots: roots.as_deref(),
+    };
+    let kept = excluded.kept(5, 6);
     let select = |condition: &str, limit: i64, upper_ms: i64| -> rusqlite::Result<Vec<SearchRow>> {
         let mut statement = connection.prepare(&format!(
             "SELECT {MESSAGE_COLUMNS}, m.search_text, m.thread_id IS NOT NULL AND m.is_root = 0
              FROM message m
-             WHERE m.chan = ?1 AND {condition} AND m.created_ms >= ?4
+             WHERE m.chan = ?1 AND {condition} AND m.created_ms >= ?4 AND {kept}
                AND EXISTS (SELECT 1 FROM message_scope s
                            WHERE s.row_id = m.row_id AND s.chan = ?1 AND ({scope_sql}))
              ORDER BY m.created_ms DESC, m.numeric_id DESC, m.message_id DESC LIMIT ?3"
         ))?;
         let rows = statement
-            .query_map(params![chan_id, upper_ms, limit, from_ms], |row| {
-                Ok(SearchRow {
-                    message: cached(&chan.channel_id, row)?,
-                    search_text: row.get(10)?,
-                    in_thread: row.get(11)?,
-                })
-            })?
+            .query_map(
+                params![
+                    chan_id,
+                    upper_ms,
+                    limit,
+                    from_ms,
+                    excluded.threads_json(),
+                    excluded.roots_json()
+                ],
+                |row| {
+                    Ok(SearchRow {
+                        message: cached(&chan.channel_id, row)?,
+                        search_text: row.get(10)?,
+                        in_thread: row.get(11)?,
+                    })
+                },
+            )?
             .collect();
         rows
     };
