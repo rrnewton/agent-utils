@@ -133,6 +133,69 @@ struct HostProbes {
     /// Latest CUDA smoke-test capability probe status (`passed | failed | pending`),
     /// present only when `cfg.cuda_probe` is configured and enabled.
     cuda_status: Option<&'static str>,
+    /// Locally warm OCI image SHA-256 digests (`64` lowercase hex, sorted, capped at 256)
+    /// queried from Podman when `cfg.oci_runner` is configured.
+    cached_oci_digests: Vec<String>,
+}
+
+/// Parse `podman images --no-trunc --format {{.Digest}}` output into unique,
+/// sorted 64-lowercase-hex SHA-256 digests (capped at 256).
+pub(crate) fn parse_podman_image_digests(stdout: &str) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+        if sha256_id(hex) {
+            set.insert(hex.to_string());
+        }
+    }
+    set.into_iter().take(256).collect()
+}
+
+/// Query locally cached OCI image digests from the worker's Podman store with a
+/// strict 10-second wall timeout. Fails open to empty vec on error so a transient
+/// Podman hiccup never blocks job claiming.
+fn probe_cached_oci_digests(oci: &shared::OciRunnerConfig) -> Vec<String> {
+    let bin = oci.binary.as_deref().unwrap_or("podman");
+    let mut cmd = std::process::Command::new(bin);
+    if let Some(root) = &oci.storage_root {
+        cmd.arg("--root")
+            .arg(root.join("root"))
+            .arg("--runroot")
+            .arg(root.join("run"));
+    }
+    cmd.args(["images", "--no-trunc", "--format", "{{.Digest}}"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return vec![];
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return vec![];
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return vec![];
+            }
+        }
+    }
+    match child.wait_with_output() {
+        Ok(out) if out.status.success() => {
+            parse_podman_image_digests(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => vec![],
+    }
 }
 
 /// Convert worker `OciRunnerConfig` to its advertised wire form (`OciRunnerAd`).
@@ -1270,6 +1333,9 @@ struct Ctx {
     manifests: Arc<Mutex<BTreeMap<String, ManifestAd>>>,
     /// Bounded CUDA smoke-test capability probe state (idle-only refreshes).
     cuda_probe: Arc<Mutex<CudaProbeState>>,
+    /// Cached locally warm OCI image SHA-256 digests (`podman images --no-trunc`),
+    /// refreshed at startup and every 60s when `cfg.oci_runner` is configured.
+    cached_oci_digests: Arc<Mutex<(Option<Instant>, Vec<String>)>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1518,6 +1584,19 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
     // while the device and identity shape checks keep refusing the
     // profiles a service can't honour.
     let images = lock_recover(&ctx.images).results.clone();
+    let cached_oci_digests = if let Some(oci) = ctx.cfg.oci_runner.as_ref() {
+        let mut cache = lock_recover(&ctx.cached_oci_digests);
+        if cache
+            .0
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            cache.1 = probe_cached_oci_digests(oci);
+            cache.0 = Some(Instant::now());
+        }
+        cache.1.clone()
+    } else {
+        vec![]
+    };
     if container_host {
         return HostProbes {
             devices: probe_configured_devices(&ctx.cfg, true),
@@ -1525,6 +1604,7 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
             images,
             container_host,
             cuda_status,
+            cached_oci_digests,
         };
     }
     let devices = {
@@ -1555,6 +1635,7 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
         images,
         container_host,
         cuda_status,
+        cached_oci_digests,
     }
 }
 
@@ -2176,6 +2257,7 @@ pub fn run_with_token_file(
         image_gates: Arc::new(Mutex::new(BTreeMap::new())),
         manifests: Arc::new(Mutex::new(BTreeMap::new())),
         cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
+        cached_oci_digests: Arc::new(Mutex::new((None, vec![]))),
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
@@ -2353,7 +2435,7 @@ pub fn run_with_token_file(
             maybe_refresh_cuda_probe(&ctx, &snap);
         }
         let mut probes = host_snapshot(&ctx);
-        let ad = advertise_probed(
+        let mut ad = advertise_probed(
             &ctx.cfg,
             &running.lock().unwrap(),
             ctx.governor.as_ref(),
@@ -2362,6 +2444,7 @@ pub fn run_with_token_file(
             &probes.images,
             probes.cuda_status,
         );
+        ad.cached_oci_digests = probes.cached_oci_digests.clone();
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
                 claim_errors = 0; // a claimed job proved the path too
@@ -2972,6 +3055,7 @@ fn advertise_probed(
             None
         },
         oci_runner: cfg.oci_runner.as_ref().map(oci_runner_ad),
+        cached_oci_digests: vec![],
     }
 }
 
@@ -8665,6 +8749,7 @@ mod tests {
             image_gates: Arc::new(Mutex::new(BTreeMap::new())),
             manifests: Arc::new(Mutex::new(BTreeMap::new())),
             cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
+            cached_oci_digests: Arc::new(Mutex::new((None, vec![]))),
         };
         let attempt1 = dir.join("attempt1");
         std::fs::create_dir_all(&attempt1).unwrap();
@@ -8939,6 +9024,7 @@ mod tests {
                 image_gates: Arc::new(Mutex::new(BTreeMap::new())),
                 manifests: Arc::new(Mutex::new(BTreeMap::new())),
                 cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
+                cached_oci_digests: Arc::new(Mutex::new((None, vec![]))),
             }
         };
 
@@ -9272,6 +9358,7 @@ mod tests {
             image_gates: Arc::new(Mutex::new(BTreeMap::new())),
             manifests: Arc::new(Mutex::new(BTreeMap::new())),
             cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
+            cached_oci_digests: Arc::new(Mutex::new((None, vec![]))),
         };
         maybe_refresh_cuda_probe(&ctx, &running);
         assert!(
@@ -9523,6 +9610,12 @@ mod tests {
             ),
             Admission::Admitted(_, _)
         ));
+
+        // Verify Podman digest parser deduplicates, sorts, strips sha256:, skips <none>, and caps at 256.
+        let d1 = "1".repeat(64);
+        let d2 = "2".repeat(64);
+        let raw = format!("<none>\nsha256:{d2}\nnot-a-digest\nsha256:{d1}\n{d2}\n");
+        assert_eq!(parse_podman_image_digests(&raw), vec![d1, d2]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

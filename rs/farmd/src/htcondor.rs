@@ -1766,6 +1766,7 @@ impl HtCondorScheduler {
                     cas_peer_url: None,
                     cuda_probe_status: None,
                     oci_runner: None,
+                    cached_oci_digests: vec![],
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.
@@ -2014,6 +2015,15 @@ impl HtCondorScheduler {
             _ => -10,
         };
         let priority = placement_priority(s.background(), priority.unwrap_or(default));
+        // Soft OCI image-cache locality preference: prefer execute nodes whose
+        // FarmCachedOciDigests already carries this job's digest-pinned image.
+        // Strictly in `rank` (never `requirements`), so cold boxes still match.
+        let rank_line = match s.oci_image.as_deref().and_then(oci_image_digest) {
+            Some(digest) => format!(
+                "rank = ifThenElse(member(\"{digest}\", split(FarmCachedOciDigests ?: \"\", \",\")), 1000, 0)\n"
+            ),
+            None => String::new(),
+        };
         format!(
             "universe = vanilla\n\
              executable = farmd-placeholder\n\
@@ -2026,6 +2036,7 @@ impl HtCondorScheduler {
              request_cpus = {}\nrequest_memory = {}\nrequest_disk = {disk_kb}\n\
              priority = {priority}\n\
              requirements = {}\n\
+             {rank_line}\
              leave_in_queue = true\n\
              max_retries = {}\n\
              success_exit_code = 0\n\
@@ -2536,7 +2547,7 @@ pub(crate) fn node_attrs(cfg: &worker::WorkerConfig, node: &str, tier: &str) -> 
     // Governed identity is static, never a cron attribute that can
     // vanish: a governed node whose fact doesn't resolve must read
     // not-ready, not as an ordinary ungoverned box.
-    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
+    format!("FarmNode = \"{node}\"\nFarmDataTier = \"{tier}\"\nFarmProfiles = \"{}\"\nFarmLabels = \"{}\"\nFarmGoverned = {}\nSTARTD_ATTRS = FarmNode FarmDataTier FarmProfiles FarmLabels FarmGoverned FarmPlacement FarmCachedOciDigests FarmManifests FarmManifestsObserved FarmManifestsConfigDigest FarmManifestsProfiles FarmManifestsLabels FarmManifestsDataTier FarmManifestsGoverned\n",
         profile_tokens(cfg), cfg.labels.join(","), if cfg.governor.is_some() { "True" } else { "False" })
 }
 
@@ -6942,5 +6953,62 @@ mod tests {
         assert_eq!(wrapper_exit(&result), 0, "Condor mustn't restart it hot");
         result.outcome = "failed".into();
         assert_eq!(wrapper_exit(&result), 0);
+    }
+
+    #[test]
+    fn oci_image_emits_soft_htcondor_rank_preference_never_requirement() {
+        let dir =
+            std::env::temp_dir().join(format!("farmd-condor-oci-rank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = HtCondorScheduler::new(CondorConfig {
+            backend: "htcondor".into(),
+            state_dir: dir.clone(),
+            submitter: "alice".into(),
+            condor_config: dir.join("condor_config"),
+            condor_bin_dir: None,
+            schedd: None,
+            inventory: vec!["ep1".into()],
+            upload_quota_bytes: 1 << 20,
+            upload_quota_files: 64,
+            log_cap_bytes: 1 << 20,
+            command_timeout_secs: 15,
+            capacity_staleness_secs: Some(120),
+        });
+        let digest = "f".repeat(64);
+        let mut job: Job = serde_json::from_value(json!({
+            "schema":"farmd/job/v1","id":"job-000010","sequence":10,"submitter":"alice","body_sha256":"0".repeat(64),
+            "state":"queued","submitted_ms":0,"updated_ms":0,"attempts":[],"cancel_requested":false,
+            "log_bytes":0,"log_truncated":false,"artifacts":[],"missing_outputs":[],"stale_rejections":[],
+            "result_reason":null,"exit_code":null,"progress":null,
+            "spec":{
+                "idempotency_key":"oci-rank","label":"oci-rank","class":"ci","profile":"podman-oci",
+                "oci_image": format!("ghcr.io/deepscryai/minimal-runtime@sha256:{digest}"),
+                "input":{"kind":"none"},
+                "resources":{"cpus":1,"memory_bytes":268435456,"disk_bytes":268435456,"exclusive":false},
+                "requirements":[],"timeout_secs":300,"max_attempts":1,"outputs":[],
+                "classification":"internal-only"
+            }
+        }))
+        .unwrap();
+        let sub = backend.submit_text(&job, 0, 1, 1, None, &[]);
+        let expected_rank = format!(
+            "rank = ifThenElse(member(\"{digest}\", split(FarmCachedOciDigests ?: \"\", \",\")), 1000, 0)\n"
+        );
+        assert!(sub.contains(&expected_rank), "{sub}");
+        let req_line = sub
+            .lines()
+            .find(|l| l.starts_with("requirements = "))
+            .unwrap();
+        assert!(
+            !req_line.contains("FarmCachedOciDigests"),
+            "cache locality must be a soft rank preference, never a hard requirement: {req_line}"
+        );
+        // Legacy job without oci_image emits no rank line at all.
+        job.spec.oci_image = None;
+        job.spec.profile = "p".into();
+        let plain = backend.submit_text(&job, 0, 1, 1, None, &[]);
+        assert!(!plain.contains("FarmCachedOciDigests"), "{plain}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

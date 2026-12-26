@@ -1217,6 +1217,7 @@ mod tests {
                 cas_peer_url: None,
                 cuda_probe_status: None,
                 oci_runner: None,
+                cached_oci_digests: vec![],
             },
         }
     }

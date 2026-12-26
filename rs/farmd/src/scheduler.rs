@@ -327,6 +327,10 @@ pub struct WorkerLocality {
     /// Verified SHA-256 digests already warm in this worker's local CAS (Tier 0).
     #[serde(default)]
     pub local_digests: BTreeSet<String>,
+    /// Locally cached OCI image SHA-256 digests (`64` lowercase hex each) warm
+    /// in this worker's Podman image store for soft cache-hit preference.
+    #[serde(default)]
+    pub cached_oci_digests: BTreeSet<String>,
     /// Currently busy slots on this worker (secondary tie-breaker after transfer weight).
     pub busy_slots: u64,
     /// Currently claimable free slots on this worker.
@@ -345,6 +349,7 @@ impl WorkerLocality {
             worker_id: rec.id.clone(),
             net_zone: rec.ad.net_zone.clone(),
             local_digests,
+            cached_oci_digests: rec.ad.cached_oci_digests.iter().cloned().collect(),
             busy_slots: rec.ad.running,
             free_slots,
         }
@@ -422,6 +427,16 @@ pub fn score_worker_locality(
     worker: &WorkerLocality,
     requirements: &[ArtifactRequirement],
 ) -> WorkerLocalityScore {
+    score_worker_job_locality(worker, requirements, None)
+}
+
+/// Estimate combined CAS artifact + OCI image-cache locality weight for running
+/// a job with `requirements` and optional digest-pinned `oci_image` on `worker`.
+pub fn score_worker_job_locality(
+    worker: &WorkerLocality,
+    requirements: &[ArtifactRequirement],
+    oci_image: Option<&str>,
+) -> WorkerLocalityScore {
     let mut weight: u64 = 0;
     let mut local_hits = 0usize;
     let mut same_zone_hits = 0usize;
@@ -447,6 +462,15 @@ pub fn score_worker_locality(
         best_tiers.push((req.sha256.clone(), tier));
     }
 
+    if let Some(digest) = oci_image.and_then(crate::oci_image_digest) {
+        if worker.cached_oci_digests.contains(digest) {
+            local_hits += 1;
+        } else {
+            remote_fetches += 1;
+            weight = weight.saturating_add(crate::OCI_COLD_IMAGE_WEIGHT);
+        }
+    }
+
     WorkerLocalityScore {
         worker_id: worker.worker_id.clone(),
         estimated_transfer_weight: weight,
@@ -457,15 +481,21 @@ pub fn score_worker_locality(
     }
 }
 
-/// Rank candidate workers by lowest artifact transfer weight, breaking ties by
-/// fewest busy slots and then deterministically by `worker_id`.
-pub fn rank_workers_by_locality(
+/// Rank candidate workers by lowest combined CAS + OCI cache weight, breaking ties
+/// by fewest busy slots and then deterministically by `worker_id`.
+pub fn rank_workers_for_job_locality(
     workers: &[WorkerLocality],
     requirements: &[ArtifactRequirement],
+    oci_image: Option<&str>,
 ) -> Vec<WorkerLocalityScore> {
     let mut scored: Vec<(WorkerLocalityScore, u64)> = workers
         .iter()
-        .map(|w| (score_worker_locality(w, requirements), w.busy_slots))
+        .map(|w| {
+            (
+                score_worker_job_locality(w, requirements, oci_image),
+                w.busy_slots,
+            )
+        })
         .collect();
     scored.sort_by(|(sa, busy_a), (sb, busy_b)| {
         sa.estimated_transfer_weight
@@ -474,6 +504,15 @@ pub fn rank_workers_by_locality(
             .then_with(|| sa.worker_id.cmp(&sb.worker_id))
     });
     scored.into_iter().map(|(s, _)| s).collect()
+}
+
+/// Rank candidate workers by lowest artifact transfer weight, breaking ties by
+/// fewest busy slots and then deterministically by `worker_id`.
+pub fn rank_workers_by_locality(
+    workers: &[WorkerLocality],
+    requirements: &[ArtifactRequirement],
+) -> Vec<WorkerLocalityScore> {
+    rank_workers_for_job_locality(workers, requirements, None)
 }
 
 /// Select the best claimable (`free_slots > 0`) worker for a DAG node's artifacts.
@@ -497,10 +536,23 @@ pub fn rank_jobs_for_worker_locality(
     worker: &WorkerLocality,
     jobs: &[(String, Vec<ArtifactRequirement>)],
 ) -> Vec<JobLocalityScore> {
+    let adapted: Vec<(String, Vec<ArtifactRequirement>, Option<String>)> = jobs
+        .iter()
+        .map(|(id, reqs)| (id.clone(), reqs.clone(), None))
+        .collect();
+    rank_jobs_for_worker_with_oci(worker, &adapted)
+}
+
+/// Pull-worker locality ranking combining CAS artifact transfer weight with
+/// locally cached OCI base-image hits (`cached_oci_digests`).
+pub fn rank_jobs_for_worker_with_oci(
+    worker: &WorkerLocality,
+    jobs: &[(String, Vec<ArtifactRequirement>, Option<String>)],
+) -> Vec<JobLocalityScore> {
     let mut scored: Vec<JobLocalityScore> = jobs
         .iter()
-        .map(|(job_id, reqs)| {
-            let s = score_worker_locality(worker, reqs);
+        .map(|(job_id, reqs, oci_img)| {
+            let s = score_worker_job_locality(worker, reqs, oci_img.as_deref());
             JobLocalityScore {
                 job_id: job_id.clone(),
                 estimated_transfer_weight: s.estimated_transfer_weight,
@@ -1211,6 +1263,7 @@ mod tests {
             worker_id: "wgpc-us".into(),
             net_zone: Some("us-ash".into()),
             local_digests: BTreeSet::new(),
+            cached_oci_digests: BTreeSet::new(),
             busy_slots: 0,
             free_slots: 4,
         };
@@ -1218,6 +1271,7 @@ mod tests {
             worker_id: "farm-s-eu".into(),
             net_zone: Some("eu-hel1".into()),
             local_digests: BTreeSet::new(),
+            cached_oci_digests: BTreeSet::new(),
             busy_slots: 2,
             free_slots: 1,
         };
@@ -1227,6 +1281,7 @@ mod tests {
             worker_id: "farm-warm-eu".into(),
             net_zone: Some("eu-hel1".into()),
             local_digests: warm_set,
+            cached_oci_digests: BTreeSet::new(),
             busy_slots: 3,
             free_slots: 1,
         };
@@ -1234,6 +1289,7 @@ mod tests {
             worker_id: "farm-full-eu".into(),
             net_zone: Some("eu-hel1".into()),
             local_digests: [nextest_sha.clone()].into_iter().collect(),
+            cached_oci_digests: BTreeSet::new(),
             busy_slots: 4,
             free_slots: 0,
         };
@@ -1275,5 +1331,37 @@ mod tests {
         assert_eq!(pull_order[0].job_id, "job-bins");
         assert_eq!(pull_order[1].job_id, "job-nextest");
         assert!(pull_order[0].estimated_transfer_weight < pull_order[1].estimated_transfer_weight);
+
+        // 4. OCI image cache locality prefers workers/jobs with warm cached_oci_digests.
+        let img_sha = "d".repeat(64);
+        let other_sha = "e".repeat(64);
+        let warm_img = format!("ghcr.io/deepscryai/minimal-runtime@sha256:{img_sha}");
+        let cold_img = format!("ghcr.io/deepscryai/ci-toolchain@sha256:{other_sha}");
+        let mut us_oci_warm = us_idle.clone();
+        us_oci_warm.worker_id = "wgpc-oci-warm".into();
+        us_oci_warm.cached_oci_digests.insert(img_sha);
+
+        let ranked_workers = super::rank_workers_for_job_locality(
+            &[us_idle.clone(), us_oci_warm.clone()],
+            &[],
+            Some(&warm_img),
+        );
+        assert_eq!(ranked_workers[0].worker_id, "wgpc-oci-warm");
+        assert_eq!(ranked_workers[0].estimated_transfer_weight, 0);
+        assert_eq!(
+            ranked_workers[1].estimated_transfer_weight,
+            crate::OCI_COLD_IMAGE_WEIGHT
+        );
+
+        let ranked_jobs = super::rank_jobs_for_worker_with_oci(
+            &us_oci_warm,
+            &[
+                ("job-cold".into(), vec![], Some(cold_img)),
+                ("job-warm".into(), vec![], Some(warm_img)),
+            ],
+        );
+        assert_eq!(ranked_jobs[0].job_id, "job-warm");
+        assert_eq!(ranked_jobs[0].estimated_transfer_weight, 0);
+        assert_eq!(ranked_jobs[1].job_id, "job-cold");
     }
 }
