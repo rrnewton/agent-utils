@@ -198,7 +198,7 @@ export function createServerAccess(deps: ServerAccessDependencies): ServerAccess
    * channel is that channel's read, so its own service — read from the path as the request
    * goes out, never from the channel the reader has since moved to — and everything else is
    * vibe-talk, the only thing the request certainly asked. Callers whose channel path is
-   * this server's own record (Discuss preview and record) pass nothing and keep vibe-talk.
+   * this server's own record (search, history, Discuss preview and record) pass nothing and keep vibe-talk.
    */
   function actorFor(path: string): string {
     const found = /^\/api\/v1\/channels\/([^/]+)\//.exec(path);
