@@ -15,7 +15,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-fn dirs(state: &Path) -> Result<(), String> {
+pub(crate) fn dirs(state: &Path) -> Result<(), String> {
     secure_state_root(state)?;
     for d in [
         "jobs",
@@ -504,6 +504,25 @@ fn job_priority(state: &Path, job: &Job) -> Result<i32, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(format!("read-priority: {}: {e}", job.id)),
     }
+}
+
+/// Compute effective CAS transfer weight for a calling worker claiming `j`.
+/// Non-DAG jobs (no `resolved_artifact_inputs`) return `0`.
+fn claim_locality_weight(j: &Job, worker_id: &str, worker_zone: Option<&str>) -> u64 {
+    use crate::cas_resolver::{estimate_transfer_weight, ResolutionTier};
+    if j.resolved_artifact_inputs.is_empty() {
+        return 0;
+    }
+    j.resolved_artifact_inputs.iter().fold(0u64, |acc, art| {
+        let tier = if art.peer_worker_id.as_deref() == Some(worker_id) {
+            ResolutionTier::LocalCas
+        } else if worker_zone.is_some() && worker_zone == art.peer_net_zone.as_deref() {
+            ResolutionTier::SameZonePeer
+        } else {
+            ResolutionTier::PresignedRemote
+        };
+        acc.saturating_add(estimate_transfer_weight(art.bytes.unwrap_or(1), tier))
+    })
 }
 
 fn save_job(state: &Path, j: &Job) -> Result<(), String> {
@@ -2874,6 +2893,7 @@ fn handle(
                         !protected(cfg, j, now),
                         j.spec.background(),
                         priority,
+                        claim_locality_weight(j, &who.id, ad.net_zone.as_deref()),
                         if protected(cfg, j, now) {
                             j.submitted_ms as i128
                         } else {
@@ -3539,7 +3559,12 @@ fn handle_read(
                         .ok_or("get-blob needs generation for a worker")?,
                     "get-blob",
                 )?;
-                if j.spec.input.blob_sha256.as_deref() != Some(&b.sha256) {
+                if j.spec.input.blob_sha256.as_deref() != Some(&b.sha256)
+                    && !j
+                        .resolved_artifact_inputs
+                        .iter()
+                        .any(|a| a.sha256 == b.sha256)
+                {
                     return Err("blob-not-yours: not this attempt's input".into());
                 }
             } else {
@@ -5674,6 +5699,233 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("missing-parent-artifact"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_prefers_locality_and_worker_get_blob_serves_resolved_cas_inputs() {
+        use crate::dag::{ArtifactInput, ArtifactOutput, GraphManifest, GraphNode, GRAPH_SCHEMA};
+        use crate::scheduler::{ReferenceScheduler, Scheduler};
+
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-claim-locality-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        dirs(&state).unwrap();
+        let server_key = identity(&state).unwrap();
+        let sub_tok = mint(&state, "alice", "submitter").unwrap();
+        let eu_tok = mint(&state, "worker-eu", "worker").unwrap();
+        let us_tok = mint(&state, "worker-us", "worker").unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let srv_cfg = ServerConfig::new(state.clone());
+        let addr_bg = addr.clone();
+        std::thread::spawn(move || {
+            let _ = serve(srv_cfg, &addr_bg);
+        });
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(&addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let sched = ReferenceScheduler::new(addr.clone(), sub_tok, server_key.clone());
+        let mk_spec = |key: &str, outputs: Vec<&str>| SubmitBody {
+            idempotency_key: key.into(),
+            label: key.into(),
+            class: "ci".into(),
+            profile: "ci".into(),
+            input: Input {
+                kind: "none".into(),
+                blob_sha256: None,
+                commit: None,
+                tree: None,
+            },
+            resources: Resources {
+                cpus: 1,
+                cpu_millicores: None,
+                memory_bytes: 128 << 20,
+                disk_bytes: 0,
+                exclusive: false,
+            },
+            requirements: vec![],
+            timeout_secs: 60,
+            max_attempts: 1,
+            outputs: outputs.into_iter().map(String::from).collect(),
+            network: "none".into(),
+            classification: "undecided".into(),
+            approval_ref: None,
+            validate: None,
+            placement: "foreground".into(),
+            category: None,
+        };
+        let mk_ad = |zone: &str| {
+            json!({
+                "labels": [],
+                "profiles": [{"name": "ci", "classes": ["ci"]}],
+                "allowed_submitters": [],
+                "slots": 2,
+                "cpus": 2,
+                "memory_bytes": 2u64 << 30,
+                "disk_bytes": 10u64 << 30,
+                "free_cpus": 2,
+                "free_memory_bytes": 2u64 << 30,
+                "free_disk_bytes": 10u64 << 30,
+                "running": 0,
+                "vetoed": false,
+                "can_claim": true,
+                "net_zone": zone
+            })
+        };
+
+        // Two DAGs: DAG A runs parent on worker-us (submitted FIRST), DAG B runs parent on worker-eu.
+        let mk_dag = |key: &str, p_key: &str, c_key: &str| GraphManifest {
+            schema: GRAPH_SCHEMA.into(),
+            idempotency_key: key.into(),
+            nodes: vec![
+                GraphNode {
+                    node: "p".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![ArtifactOutput {
+                        name: "art.bin".into(),
+                        cas_publish: true,
+                        ttl_secs: 86_400,
+                        media_type: None,
+                    }],
+                    artifact_inputs: vec![],
+                    retries: 0,
+                    spec: mk_spec(p_key, vec!["art.bin"]),
+                },
+                GraphNode {
+                    node: "c".into(),
+                    after: vec![],
+                    input_refs: vec![],
+                    artifact_outputs: vec![],
+                    artifact_inputs: vec![ArtifactInput {
+                        from_node: Some("p".into()),
+                        output: Some("art.bin".into()),
+                        sha256: None,
+                        mount_as: "/inputs/art.bin".into(),
+                        required: true,
+                    }],
+                    retries: 0,
+                    spec: mk_spec(c_key, vec![]),
+                },
+            ],
+        };
+        let r_a = sched.submit_graph(&mk_dag("dag-a", "a-p", "a-c")).unwrap();
+        let r_b = sched.submit_graph(&mk_dag("dag-b", "b-p", "b-c")).unwrap();
+        let a_child_id = r_a["graph"]["nodes"][1]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let b_child_id = r_b["graph"]["nodes"][1]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // worker-us claims & completes DAG A's parent with a 10 KiB blob.
+        let (cu, _) = request(
+            &addr,
+            &server_key,
+            Some(&us_tok),
+            "claim",
+            json!({"ad": mk_ad("us-ash")}),
+            &[],
+        )
+        .unwrap();
+        let blob_a = vec![b'A'; 10_000];
+        let sha_a = sha256_hex(&blob_a);
+        request(
+            &addr,
+            &server_key,
+            Some(&us_tok),
+            "upload",
+            json!({"job_id": cu["job"]["id"], "generation": cu["generation"], "path": "art.bin"}),
+            &blob_a,
+        )
+        .unwrap();
+        request(&addr, &server_key, Some(&us_tok), "report", json!({"job_id": cu["job"]["id"], "generation": cu["generation"], "outcome": "succeeded", "reason": "ok", "exit_code": 0, "missing_outputs": []}), &[]).unwrap();
+
+        // worker-eu claims & completes DAG B's parent with a 10 KiB blob.
+        let (ce, _) = request(
+            &addr,
+            &server_key,
+            Some(&eu_tok),
+            "claim",
+            json!({"ad": mk_ad("eu-hel1")}),
+            &[],
+        )
+        .unwrap();
+        let blob_b = vec![b'B'; 10_000];
+        let sha_b = sha256_hex(&blob_b);
+        request(
+            &addr,
+            &server_key,
+            Some(&eu_tok),
+            "upload",
+            json!({"job_id": ce["job"]["id"], "generation": ce["generation"], "path": "art.bin"}),
+            &blob_b,
+        )
+        .unwrap();
+        request(&addr, &server_key, Some(&eu_tok), "report", json!({"job_id": ce["job"]["id"], "generation": ce["generation"], "outcome": "succeeded", "reason": "ok", "exit_code": 0, "missing_outputs": []}), &[]).unwrap();
+
+        // Both a_child (older sequence, us-ash) and b_child (newer sequence, eu-hel1) are now queued.
+        // When worker-eu calls claim, locality MUST pick b_child BEFORE older a_child!
+        let (c_eu_child, _) = request(
+            &addr,
+            &server_key,
+            Some(&eu_tok),
+            "claim",
+            json!({"ad": mk_ad("eu-hel1")}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c_eu_child["job"]["id"], b_child_id);
+        let gen_b = c_eu_child["generation"].as_u64().unwrap();
+
+        // Authenticated worker `get-blob` serves `sha_b` (resolved_artifact_inputs) and refuses `sha_a`!
+        let (_, got_bytes) = request(
+            &addr,
+            &server_key,
+            Some(&eu_tok),
+            "get-blob",
+            json!({"job_id": b_child_id, "generation": gen_b, "sha256": sha_b}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(got_bytes, blob_b);
+
+        let err = request(
+            &addr,
+            &server_key,
+            Some(&eu_tok),
+            "get-blob",
+            json!({"job_id": b_child_id, "generation": gen_b, "sha256": sha_a}),
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("blob-not-yours"), "{err}");
+
+        // And worker-us claims a_child cleanly.
+        let (c_us_child, _) = request(
+            &addr,
+            &server_key,
+            Some(&us_tok),
+            "claim",
+            json!({"ad": mk_ad("us-ash")}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c_us_child["job"]["id"], a_child_id);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
