@@ -11,14 +11,18 @@
 //! defaulting its service, and a deployment-name caller under its known names.
 //!
 //! It's a lexical guard, not a parser, and its residuals are accepted rather than
-//! hidden. An allowlisted needle still covers the same name claimed later in its
-//! own sentence; a lowercase possessive slips through; an aliased router or a
-//! caller swapped for another under the same marker doesn't move the count; and
-//! a name assembled by concatenation, an exotic default shape, or a regex the
-//! division heuristic rejects won't be seen, the top-level stylesheet lacks the styles directory's url protection, and the short-ref allowlist counts defaults rather than pinning its line. A `#[cfg(all(test, …))]` item is
-//! scanned as production, which fails safe, and generated validators stay out
-//! beside the contract they restate. None of those is a current surface, which
-//! the reviews checked — but this header shouldn't promise more than that.
+//! hidden. An allowlisted needle still covers the same name claimed later in its own
+//! sentence; a lowercase possessive, or a lowercase "google chat" before a comma,
+//! slips through; an aliased router, a bare `display_name.clone()`, or a caller
+//! swapped for another under the same marker doesn't move the count; and a name
+//! assembled by concatenation, an exotic default shape, or a regex the division
+//! heuristic rejects won't be seen, the top-level stylesheet lacks the styles
+//! directory's url protection and the top-level `.mjs` files don't go through the
+//! service-default check, and the short-ref allowlist counts defaults rather than
+//! pinning its line. A `#[cfg(all(test, …))]` item is scanned as production, which
+//! fails safe, and generated validators stay out beside the contract they restate.
+//! None of those is a current surface, which the reviews checked — but this header
+//! shouldn't promise more than that.
 //!
 //! The allowlist covers trait and backend-specific surfaces only, and every rule
 //! says why. Backend code may name its own service; Discord-protocol code gets no
