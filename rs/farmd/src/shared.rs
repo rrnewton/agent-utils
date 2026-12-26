@@ -192,6 +192,48 @@ impl WorkerConfig {
     }
 }
 
+/// How jobs submitted without an explicit category and with an unrecognized profile are shown.
+pub(crate) const UNCATEGORIZED: &str = "uncategorized";
+
+/// Infer a stable workload category when a job was submitted without an explicit `--category`.
+///
+/// Maps known farm profiles (`selfplay-*`, `nn-train-*`/`lineage-*`, `validate-*`, `soak-*`/`*bench*`/`*ladder*`/`*probe*`)
+/// into canonical buckets so real production jobs do not pile up under `"uncategorized"`.
+pub(crate) fn effective_category<'a>(
+    category: Option<&'a str>,
+    profile: &str,
+    _class: &str,
+) -> &'a str {
+    if let Some(c) = category.map(str::trim).filter(|c| !c.is_empty()) {
+        return c;
+    }
+    let p = profile.to_ascii_lowercase();
+    if p.starts_with("selfplay") || p.contains("-selfplay") {
+        "self-play"
+    } else if p.contains("train") || p.contains("lineage") || p.starts_with("nn-") {
+        "training"
+    } else if p.starts_with("validate") || p.contains("ci-") {
+        "ci-validation"
+    } else if p.contains("soak")
+        || p.contains("bench")
+        || p.contains("ladder")
+        || p.contains("probe")
+    {
+        "benchmarks-soak"
+    } else {
+        UNCATEGORIZED
+    }
+}
+
+/// Separate low-priority background work (`backfill`, `soak`) from foreground/normal work.
+pub(crate) fn priority_bucket(class: &str, profile: &str) -> &'static str {
+    if class.eq_ignore_ascii_case("backfill") || profile.to_ascii_lowercase().contains("soak") {
+        "low-priority-background"
+    } else {
+        "foreground-normal"
+    }
+}
+
 /// One worst-case finding as a closed code and numbers, shared by
 /// doctor's lines and the dashboard (#3105 farmd-tray-dashboard):
 /// the dashboard must not show the bounded sum without the finding

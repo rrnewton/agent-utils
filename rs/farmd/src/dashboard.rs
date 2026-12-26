@@ -1242,12 +1242,12 @@ fn job_filter(name: &str, label: &str, values: impl Iterator<Item = String>) -> 
 /// `data-` attributes, so the choices survive the refresh that replaces them.
 fn jobs_table(rows: &[&JobRow], with_log: bool) -> String {
     let category = |r: &JobRow| {
-        crate::fleet::effective_category(r.category.as_deref(), &r.profile, &r.class).to_string()
+        crate::shared::effective_category(r.category.as_deref(), &r.profile, &r.class).to_string()
     };
     let bg_count = rows
         .iter()
         .filter(|r| {
-            crate::fleet::priority_bucket(&r.class, &r.profile) == "low-priority-background"
+            crate::shared::priority_bucket(&r.class, &r.profile) == "low-priority-background"
         })
         .count();
     let fg_count = rows.len().saturating_sub(bg_count);
