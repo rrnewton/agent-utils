@@ -12,7 +12,7 @@
 # or stops the script.
 #
 # Usage:
-#   scripts/verify-deployment.sh --url URL --channel SNOWFLAKE \
+#   scripts/verify-deployment.sh --url URL --channel CHANNEL-ID \
 #       [--read-token T] [--write-token T] [--skip-post]
 #
 # Tokens default to $VIBE_TALK_READ_TOKEN / $VIBE_TALK_WRITE_TOKEN, so the same environment that
@@ -30,7 +30,7 @@ READ_TOKEN="${VIBE_TALK_READ_TOKEN:-}"
 WRITE_TOKEN="${VIBE_TALK_WRITE_TOKEN:-}"
 SKIP_POST=0
 # A snowflake that is syntactically valid and certainly not in anyone's allowlist. Used to prove
-# the allowlist refuses an unconfigured channel rather than falling through to Discord.
+# the allowlist refuses an unconfigured channel rather than falling through to a chat service.
 UNCONFIGURED_CHANNEL="999999999999999999"
 
 usage() {
@@ -57,7 +57,7 @@ fail() {
 }
 
 [ -n "$URL" ] || fail "no --url. Pass http://127.0.0.1:8080 for the local check, or https://<your-tunnel-hostname> for the public one."
-[ -n "$CHANNEL" ] || fail "no --channel. Pass one of the channel snowflake ids you put in VIBE_TALK_CHANNELS."
+[ -n "$CHANNEL" ] || fail "no --channel. Pass one of the channel ids you put in VIBE_TALK_CHANNELS."
 [ -n "$READ_TOKEN" ] || fail "no read token. Pass --read-token or export VIBE_TALK_READ_TOKEN."
 if [ "$SKIP_POST" -eq 0 ] && [ -z "$WRITE_TOKEN" ]; then
     fail "no write token. Pass --write-token, export VIBE_TALK_WRITE_TOKEN, or pass --skip-post to leave the posting half untested."
@@ -265,7 +265,7 @@ checking "a channel outside the allowlist is refused"
 tool_call "$READ_TOKEN" digest_channel "{\"channel_id\":\"$UNCONFIGURED_CHANNEL\"}"
 [ "$STATUS" = "200" ] || fail "check 4 (allowlist): expected HTTP 200 carrying a tool-level error, got $STATUS. Body was: $BODY"
 is_error="$(jget result.isError)"
-[ "$is_error" = "true" ] || fail "check 4 (allowlist): channel $UNCONFIGURED_CHANNEL was NOT refused — the allowlist is not holding. If that snowflake really is one of yours, re-run with --unconfigured-channel set to one that is not. Body began: $(body_excerpt)"
+[ "$is_error" = "true" ] || fail "check 4 (allowlist): channel $UNCONFIGURED_CHANNEL was NOT refused — the allowlist is not holding. If that id really is one of yours, re-run with --unconfigured-channel set to one that is not. Body began: $(body_excerpt)"
 refusal="$(tool_text)"
 case "$refusal" in
     *unknown_channel*) ;;
@@ -283,14 +283,14 @@ is_error="$(jget result.isError)"
 digest="$(tool_text)"
 if [ "$is_error" = "true" ]; then
     fail "check 5 (digest): the server refused to read channel $CHANNEL. It said: $digest
-If this says unknown_channel, that snowflake is not in VIBE_TALK_CHANNELS. If it mentions Discord, the bot is probably not in that channel or lacks View Channel / Read Message History. If the digest is EMPTY rather than refused, check that Message Content Intent is enabled in the Discord Developer Portal — without it the bot receives every message with blank content."
+If this says unknown_channel, that id is not in VIBE_TALK_CHANNELS. Otherwise the account probably can't read that channel in its chat service. On Discord, an EMPTY digest also means checking Message Content Intent in the Discord Developer Portal — without it the bot receives every message with blank content."
 fi
-[ -n "$(tr -d '[:space:]' <<<"$digest")" ] || fail "check 5 (digest): the digest came back EMPTY. The most common cause by far is that Message Content Intent is NOT enabled for this bot in the Discord Developer Portal (Bot → Privileged Gateway Intents). Without it Discord delivers messages with blank content and everything downstream looks broken. Second most likely: the channel genuinely has no messages."
+[ -n "$(tr -d '[:space:]' <<<"$digest")" ] || fail "check 5 (digest): the digest came back EMPTY. On Discord the most common cause by far is that Message Content Intent is NOT enabled for this bot in the Discord Developer Portal (Bot → Privileged Gateway Intents), so messages arrive with blank content. On any service, the channel may also genuinely have no messages."
 ok "digest_channel returned $(grep -c . <<<"$digest") non-empty lines of real channel content"
 echo "        first line: $(head -n1 <<<"$digest" | cut -c1-100)"
 
 # ---------------------------------------------------------------------------
-# 6. the write token can post, and the post really lands in Discord
+# 6. the write token can post, and the post really lands in the channel
 # ---------------------------------------------------------------------------
 if [ "$SKIP_POST" -eq 1 ]; then
     echo ""
@@ -355,18 +355,18 @@ If this mentions channel_not_writable, that channel is configured 'ro' — chang
         ok "confirmed proposal $(jget serial) posted as message $(jget posted.id)"
     fi
 
-    # Reading it back is what proves it reached Discord rather than being accepted and dropped.
-    checking "the posted message is readable back out of Discord"
+    # Reading it back is what proves it reached the channel rather than being accepted and dropped.
+    checking "the posted message is readable back out of the channel"
     tool_call "$READ_TOKEN" find_message "{\"channel_id\":\"$CHANNEL\",\"query\":\"$nonce\"}"
     [ "$STATUS" = "200" ] || fail "check 7 (read-back): find_message returned $STATUS. Body was: $BODY"
     found="$(tool_text)"
     case "$found" in
         *"$nonce"*) ;;
-        *) fail "check 7 (read-back): the message this script just posted could not be read back out of channel $CHANNEL. the confirmed commit reported success, so it was accepted — but it is not in the window this server fetches. Look at the channel in Discord yourself before trusting the write path. find_message said: $found" ;;
+        *) fail "check 7 (read-back): the message this script just posted could not be read back out of channel $CHANNEL. the confirmed commit reported success, so it was accepted — but it is not in the window this server fetches. Look at the channel in its chat service yourself before trusting the write path. find_message said: $found" ;;
     esac
-    ok "the posted message came back out of Discord (nonce $nonce)"
+    ok "the posted message came back out of the channel (nonce $nonce)"
     echo ""
-    echo "Look at the channel in Discord now: you should see a message containing $nonce."
+    echo "Look at the channel in its chat service now: you should see a message containing $nonce."
 fi
 
 # ---------------------------------------------------------------------------

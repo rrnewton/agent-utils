@@ -309,7 +309,6 @@ function apiOnPorts(answers = []) {
     token: () => "tok",
     readRefused: () => { record.refused += 1; },
     asking: (type) => { record.asked.push({ type, sentBefore: record.sent.length }); },
-    answerer: () => "Discord",
   });
   return { server, record };
 }
@@ -370,7 +369,13 @@ test("`#624 voice-page-modularity`: a request given up on by `within` times out 
   assert.equal(signal, record.cancellations[0].signal, "the request was not handed the cancellation's signal");
   record.timers[0].run();
   const error = await waited;
-  assert.deepStrictEqual([error.message, error.timedOut], ["Discord did not answer within 20 seconds.", true]);
+  // `#3471`: no actor given, so the timeout names vibe-talk, the only thing asked.
+  assert.deepStrictEqual([error.message, error.timedOut], ["vibe-talk did not answer within 20 seconds.", true]);
+  const named = apiOnPorts();
+  const namedWait = named.server.within(20_000, () => new Promise(() => {}), null, null, null, "Discord").catch((e) => e);
+  named.record.timers[0].run();
+  assert.equal((await namedWait).message, "Discord did not answer within 20 seconds.",
+    "a channel read's own actor wasn't the one named");
   assert.equal(signal.aborted, true, "the request given up on was not aborted");
   assert.deepStrictEqual(record.cleared, [1], "the timer was not cleared");
   // Kept: no cancellation at all, and the request still on the wire handed back.

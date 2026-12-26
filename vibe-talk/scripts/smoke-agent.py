@@ -1460,10 +1460,9 @@ class Runner:
                 "relay and nothing for the check to match. Refusing to run rather than reporting a "
                 "pass or a fail that would mean nothing. No conversation was opened and nothing "
                 "was billed.\n"
-                "If the channel really does have messages, the usual cause is that Message Content "
-                "Intent is not enabled for this bot in the Discord Developer Portal (Bot → "
-                "Privileged Gateway Intents) — without it Discord delivers every message with "
-                "blank content.",
+                "If the channel really does have messages, the account probably can't read its "
+                "content. On Discord the usual cause is Message Content Intent not being "
+                "enabled in its Developer Portal (Bot → Privileged Gateway Intents)."
             )
         latest = messages[-1]
         return Latest(
@@ -1491,7 +1490,7 @@ class Runner:
                 f"posting the token returned {status}: {body}. The channel is probably configured "
                 "read-only ('ro'); the nonce round needs 'rw'.",
             )
-        time.sleep(2)  # let Discord settle before reading it back
+        time.sleep(2)  # let the chat service settle before reading it back
         latest = self.read_latest()
         if nonce not in latest.content:
             raise SmokeFailure(

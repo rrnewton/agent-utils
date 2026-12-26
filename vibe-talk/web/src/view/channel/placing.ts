@@ -60,7 +60,9 @@ export interface PlacingDependencies {
   syncUnreadReplies(): void;
   timelineRows(): { messages: Message[] };
   viewKey(view: string, threadId?: unknown): string;
-  within<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>, late: (answer: unknown) => unknown): Promise<T>;
+  within<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>, late: (answer: unknown) => unknown, actor?: string): Promise<T>;
+  /** Who a timeout on `path` names (`#3471`); absent in doubles. */
+  actorFor?(path: string): string;
   channelReadPosition(area: HTMLElement): Record<string, unknown>;
   catchUpFromAll(): void;
 }
@@ -249,7 +251,7 @@ export function createPlacing(deps: PlacingDependencies): Placing {
             (answer) => deps.abandonedReads().abandon(answer, read, (late) => landPlacingRead(late as PlacingPayload, read), (landed, unused) => {
               if (unused) placeFromAnswer(unused as PlacingPayload, read);
               if (landed) queuePlaceUnplaced();
-            }));
+            }), deps.actorFor?.(path));
           read.number = deps.readOrder().asked();
           payload = (await asked) as PlacingPayload;
         } catch (error) {

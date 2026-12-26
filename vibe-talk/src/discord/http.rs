@@ -1387,6 +1387,10 @@ impl ChatClient for HttpDiscordClient {
         &self.provider_name
     }
 
+    fn is_discord_itself(&self) -> bool {
+        HttpDiscordClient::is_discord_itself(self)
+    }
+
     fn claims_source(&self, source: &str) -> crate::chat::SourceClaim {
         // A registration bridge resolves references upstream, so only it can say what it accepts.
         // Direct Discord accepts nothing but its own decimal snowflakes.

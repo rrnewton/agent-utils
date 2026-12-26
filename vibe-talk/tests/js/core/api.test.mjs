@@ -79,7 +79,7 @@ test("`#2730 vibe-talk-navigator-online-not-trusted`: observed connectivity star
     clock: { setTimeout: () => ({}), clearTimeout: () => {} },
     cancellation: { create: () => null },
   }, {
-    token: () => "tok", readRefused: () => {}, asking: () => {}, answerer: () => "vibe-talk",
+    token: () => "tok", readRefused: () => {}, asking: () => {},
     noteReachable: () => events.push("reachable"), noteUnreachable: () => events.push("unreachable"),
   });
   await assert.rejects(api.request("/api/v1/ping"), /Could not reach/);

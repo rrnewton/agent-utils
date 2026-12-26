@@ -374,6 +374,9 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       : { id, label, writable: el("new-channel-writable").checked };
     // `#355 provider-grouped-channels`. With several services, the one Settings is showing.
     if (settingsServiceDescription()) body.provider = settingsService;
+    // `#3471`: its name with the body, so switching service during a slow add can't
+    // rename the failure the add comes back with.
+    const service = settingsServiceName();
     // `#2797`. Whether the picker had the channel before Add, so a lost answer read again is not
     // taken for this add's success.
     const listedBefore = !byLink && deps.directory.known(id) !== null;
@@ -412,7 +415,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
           return;
         }
       }
-      said.textContent = addFailureWords(failure, label, settingsServiceName());
+      said.textContent = addFailureWords(failure, label, service);
       return;
     }
     // Redrawn from the answer rather than from a re-read: the server hands back the whole list

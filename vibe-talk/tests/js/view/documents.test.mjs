@@ -2109,7 +2109,7 @@ function realApi(answer) {
     },
     clock: { setTimeout: () => 0, clearTimeout: () => {} },
     cancellation: { create: () => ({ signal: { aborted: false }, abort() {} }) },
-  }, { token: () => "tok", readRefused: () => {}, asking: () => {}, answerer: () => "Discord" });
+  }, { token: () => "tok", readRefused: () => {}, asking: () => {} });
   return { api: (path, options) => server.request(path, options), sent };
 }
 
@@ -2221,7 +2221,7 @@ test("documents reader: Retry runs the load again, and a load that then lands sh
       },
       clock: { setTimeout: () => 0, clearTimeout: () => {} },
       cancellation: { create: () => ({ signal: { aborted: false }, abort() {} }) },
-    }, { token: () => "tok", readRefused: () => {}, asking: () => {}, answerer: () => "Discord" });
+    }, { token: () => "tok", readRefused: () => {}, asking: () => {} });
     const { els, statuses, reader } = await openFailing((path, options) => server.request(path, options));
     const box = failureBox(els);
     const retry = box.children.find((kid) => kid.tagName === "BUTTON");

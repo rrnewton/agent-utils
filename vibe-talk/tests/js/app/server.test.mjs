@@ -28,8 +28,7 @@ function makeAccess() {
   const access = APP.createServerAccess({
     readRefused: () => asked.push("refused"),
     noteAsked: () => asked.push("noteAsked"),
-    chatServiceOf: () => "Slack",
-    selectedChannelId: () => "c1",
+    chatServiceOf: (channel) => channel === "C1" ? "Slack" : channel === "111" ? "Discord" : "the chat service",
   });
   return { access, device, windowStore, asked };
 }
@@ -65,6 +64,16 @@ test("a request carries the token and hands back the answer", async () => {
   access.clockOnUse().setTimeout(() => { ran = true; }, 0);
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(ran, true, "the clock on use runs on the browser's timers");
+});
+
+test("`#3471 provider-name-from-backend`: a timeout names its path's channel's service, and vibe-talk otherwise", () => {
+  const { access } = makeAccess();
+  assert.equal(access.actorFor("/api/v1/channels/C1/timeline?view=main"), "Slack");
+  assert.equal(access.actorFor("/api/v1/channels/111/page"), "Discord");
+  assert.equal(access.actorFor("/api/v1/channels/999/timeline"), "The chat service");
+  // Nothing here asked a chat service, so nothing here may blame one.
+  assert.equal(access.actorFor("/api/v1/client-config"), "vibe-talk");
+  assert.equal(access.actorFor("/api/v1/search?q=x"), "vibe-talk");
 });
 
 test("the token is the device's, and a token under the old name is a sign-out by the rename", () => {

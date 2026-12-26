@@ -393,11 +393,10 @@ const serverAccess = createServerAccess({
   readRefused: () => messageCache.dropMessageCache(),
   noteAsked: () => readOrder.noteAsked(),
   chatServiceOf: (channel) => chatServiceOf(channel),
-  selectedChannelId: () => selectedChannelId(),
   noteReachable: () => connectivity.noteOnline(),
   noteUnreachable: () => connectivity.noteOffline(),
 });
-const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within } = serverAccess;
+const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within, actorFor } = serverAccess;
 
 // `#2577 settings-reload-loses-change`. The synced settings as this load found them, and this device's record of
 // what it last agreed with the server, taken here, before the sign-in reads any stored value as this page reads it:
@@ -5972,7 +5971,7 @@ const threadList = createThreadList({
   // `#3207`: side list and older threads timed once, here.
   // `#3216`: through the timeline reader, so the read records when it was sent; a payload
   // no read noted speaks for read state as of now, whenever it was actually sent.
-  fetchTimeline: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal })),
+  fetchTimeline: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }), null, null, null, actorFor(path)),
   clock: clockOnUse(), streamAttached: () => liveFollow.attached(),
   foldTimelineDelta: (p, sent, view, thread) => foldTimelineDelta(/** @type {any} */ (p), sent, view, /** @type {any} */ (thread)),
   foldTimelinePage: (p, o, view, thread) => foldTimelinePage(/** @type {any} */ (p), o, view, /** @type {any} */ (thread)),
@@ -6417,7 +6416,8 @@ const placing = createPlacing({
   onRemovalsChanged: (ids) => refreshDiscussStrikes(ids),
   syncUnreadReplies: () => syncUnreadReplies(), timelineRows: () => timelineRows(),
   viewKey: (view, threadId) => viewKey(view, /** @type {any} */ (threadId)),
-  within: (ms, fn, late) => within(ms, fn, late),
+  within: (ms, fn, late, actor) => within(ms, fn, late, null, null, actor),
+  actorFor: (path) => actorFor(path),
   channelReadPosition: (area) => channelReadPosition(area), catchUpFromAll: () => catchUpFromAll(),
 });
 const { removalRecord, noteRemoved, removedAfterRead, believeCarried, removedUpstream, placeUnplacedWaits, queuePlaceUnplaced, placeUnplaced, landPlacingRead, placeFromAnswer, placeFromPage, followPlacement } = placing;
@@ -7184,14 +7184,18 @@ const serverSearchCopy = createServerSearchCopy({
   query: () => searchField.query(),
   // `#2251`: the ask's floor — a thread view asks from the newest (`serverAskBelowMs`).
   oldestLoadedMs: () => serverAskBelowMs(),
-  fetchAnswer: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("SearchResponse", path, { signal })),
+  // `#3471`: a channel search names its channel's service; the all-channels path has no
+  // channel in it, so it names vibe-talk, as `actorFor` answers.
+  fetchAnswer: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("SearchResponse", path, { signal }), null, null, null, actorFor(path)),
   renderServerSearch: () => renderServerSearch(),
   guardQuietly,
   cacheOpen: () => serverCacheBox.open(),
   tokenScope: () => serverFacts.tokenScope(),
   prioritize: (channel) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("ChannelHistoryState",
-    `/api/v1/channels/${encodeURIComponent(channel)}/history/prioritize`, { method: "POST", signal })),
-  fetchHistoryState: (channel) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("ChannelHistoryState", `/api/v1/channels/${encodeURIComponent(channel)}/history`, { signal })),
+    `/api/v1/channels/${encodeURIComponent(channel)}/history/prioritize`, { method: "POST", signal }), null, null, null,
+    actorFor(`/api/v1/channels/${encodeURIComponent(channel)}/history`)),
+  fetchHistoryState: (channel) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("ChannelHistoryState", `/api/v1/channels/${encodeURIComponent(channel)}/history`, { signal }), null, null, null,
+    actorFor(`/api/v1/channels/${encodeURIComponent(channel)}/history`)),
   scheduleServerSearch: () => scheduleServerSearch(),
   cardsOnScreen: () => cardsOnScreen(),
   inColumn,
@@ -7219,7 +7223,7 @@ const serverSearchCopy = createServerSearchCopy({
   heldNow: (canon) => heldNow(/** @type {any} */ (canon)),
   // `#3207`: only the replies walk reads through this; Stop combined, not replaced.
   readTimeline: (path, options) => within(CHANNEL_READ_TIMEOUT_MS,
-    (signal) => timelineReader.readTimeline(path, { signal }), null, null, /** @type {any} */ (options)?.signal ?? null),
+    (signal) => timelineReader.readTimeline(path, { signal }), null, null, /** @type {any} */ (options)?.signal ?? null, actorFor(path)),
   pageLimit: DISCORD_PAGE_LIMIT,
   newerPage,
   foldLateTimelinePage: (p, r) => foldLateTimelinePage(/** @type {any} */ (p), /** @type {any} */ (r)),
@@ -8912,7 +8916,7 @@ const timelineView = createTimelineView({
   queuePlaceUnplaced, heldMessage: (id) => liveStream.heldMessage(id), removedUpstream: (id) => removedUpstream(id), prepareSpeech: () => readAloudOwner().prepareSpeech(), guardQuietly: (fn) => guardQuietly(fn),
   settleReplays: (read, answer) => settleReplays(read, answer), setStatus,
   liveSeen: (channel) => liveEvents.seen(channel), liveNews: (channel) => liveEvents.news(channel),
-  readsAsked: () => readOrder.asked(), readOrderNow: () => readOrder.now(), sentNumberOf, refreshFailed, within, readTimeoutMs: CHANNEL_READ_TIMEOUT_MS,
+  readsAsked: () => readOrder.asked(), readOrderNow: () => readOrder.now(), sentNumberOf, refreshFailed, within, actorFor, readTimeoutMs: CHANNEL_READ_TIMEOUT_MS,
   cancellation: { create: () => browserPorts().cancellation.create() },
   clock: clockOnUse(), streamAttached: () => liveFollow.attached(), discordNode,
   // `#2276`: a landing's thread-card rebuild and row grouping, as the client debug mode's spans.

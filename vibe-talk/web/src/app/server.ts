@@ -19,7 +19,6 @@ export interface ServerAccessDependencies {
   readRefused(): void;
   noteAsked(): void;
   chatServiceOf(channel: unknown): string;
-  selectedChannelId(): unknown;
   /** A request reached the server (`#2730` observed connectivity). */
   noteReachable?(): void;
   /** A request never reached the server (`#2730` observed connectivity). */
@@ -40,7 +39,9 @@ export interface ServerAccess {
   theServer(): ServerApi;
   api(path: string, options?: ApiRequestOptions): Promise<unknown>;
   apiDecoded<K extends keyof Contract>(type: K, path: string, options?: ApiRequestOptions): Promise<Contract[K]>;
-  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null, caller?: CancelSignal | null): Promise<T>;
+  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null, caller?: CancelSignal | null, actor?: string): Promise<T>;
+  /** Who a timeout on `path` names: its channel's service, or vibe-talk (`#3471`). */
+  actorFor(path: string): string;
 }
 
 /** The server access over `deps`; everything in it is made on first use. */
@@ -151,7 +152,6 @@ export function createServerAccess(deps: ServerAccessDependencies): ServerAccess
         asking: (type: keyof Contract) => {
           if (type === "TimelineResponse") deps.noteAsked();
         },
-        answerer: () => sentenceStart(deps.chatServiceOf(deps.selectedChannelId())),
         noteReachable: () => deps.noteReachable?.(),
         noteUnreachable: () => deps.noteUnreachable?.(),
       });
@@ -189,12 +189,27 @@ export function createServerAccess(deps: ServerAccessDependencies): ServerAccess
    * (`abandonRead`). Without it the request is aborted, as it always was.
    *
    */
-  function within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null, caller?: CancelSignal | null): Promise<T> {
-    return theServer().within(ms, request, abandoned, cancellation, caller);
+  function within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null, caller?: CancelSignal | null, actor?: string): Promise<T> {
+    return theServer().within(ms, request, abandoned, cancellation, caller, actor);
+  }
+
+  /**
+   * `#3471 provider-name-from-backend`: who a timeout on `path` may name. A path under one
+   * channel is that channel's read, so its own service — read from the path as the request
+   * goes out, never from the channel the reader has since moved to — and everything else is
+   * vibe-talk, the only thing the request certainly asked. Callers whose channel path is
+   * this server's own record (Discuss preview and record) pass nothing and keep vibe-talk.
+   */
+  function actorFor(path: string): string {
+    const found = /^\/api\/v1\/channels\/([^/]+)\//.exec(path);
+    if (!found) return "vibe-talk";
+    let channel = found[1] as string;
+    try { channel = decodeURIComponent(channel); } catch (_error) { /* as written */ }
+    return sentenceStart(deps.chatServiceOf(channel));
   }
 
   return {
     browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage,
-    deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within,
+    deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within, actorFor,
   };
 }

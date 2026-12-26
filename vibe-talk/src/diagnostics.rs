@@ -326,6 +326,8 @@ struct Check {
     subject: Option<String>,
     /// The display name of the chat provider a chat check is about.
     provider: Option<String>,
+    /// Whether that provider talks to Discord's own API (`#3471`).
+    discord_itself: bool,
     diagnosis: Diagnosis,
 }
 
@@ -336,6 +338,7 @@ impl Check {
             title: title.into(),
             subject: None,
             provider: None,
+            discord_itself: false,
             diagnosis,
         }
     }
@@ -345,8 +348,9 @@ impl Check {
         self
     }
 
-    fn for_provider(mut self, provider: &str) -> Self {
+    fn for_provider(mut self, provider: &str, discord_itself: bool) -> Self {
         self.provider = Some(provider.to_owned());
+        self.discord_itself = discord_itself;
         self
     }
 
@@ -362,7 +366,7 @@ impl Check {
         } else {
             "the provider"
         };
-        let remedy = self.diagnosis.remedy_for(provider);
+        let remedy = self.diagnosis.remedy_for(provider, self.discord_itself);
         CheckReport {
             id: self.id,
             title: self.title,
@@ -641,20 +645,22 @@ async fn chat_token(state: &AppState, deadline: &Deadline) -> Vec<Check> {
                 identity.id,
                 // `#2723`: posting as the owner, as the expected bot, with no
                 // owner configured to compare against, or naming the account.
-                match crate::posting::standing(state) {
-                    Some(standing) if standing.relation == crate::posting::Relation::Owner => {
-                        "posting as you".to_owned()
-                    }
-                    Some(standing) if standing.relation == crate::posting::Relation::Expected => {
+                // `#3471`: this provider's own identity, never the default
+                // provider's standing applied to every row.
+                match crate::posting::relation_of(state, &identity) {
+                    crate::posting::Relation::Owner => "posting as you".to_owned(),
+                    crate::posting::Relation::Expected => {
                         format!("posting as {} (the expected account)", identity.username)
                     }
-                    Some(standing) if standing.relation == crate::posting::Relation::Unknown => {
+                    crate::posting::Relation::Unknown => {
                         format!(
                             "posting as {}; no owner account is configured",
                             identity.username
                         )
                     }
-                    _ => format!("posting as {}, not you", identity.username),
+                    crate::posting::Relation::Other => {
+                        format!("posting as {}, not you", identity.username)
+                    }
                 }
             )),
             Ok(Err(error)) => probe::classify(&error),
@@ -664,7 +670,7 @@ async fn chat_token(state: &AppState, deadline: &Deadline) -> Vec<Check> {
             format!("{provider} token"),
             diagnosis,
         )
-        .for_provider(provider);
+        .for_provider(provider, entry.client.is_discord_itself());
         checks.push(if multi {
             check.about(entry.key.as_str())
         } else {
@@ -694,7 +700,7 @@ async fn chat_channels(state: &AppState, deadline: &Deadline) -> Vec<Check> {
                 format!("{provider} channel: {}", outcome.channel.label),
                 outcome.diagnosis,
             )
-            .for_provider(&provider)
+            .for_provider(&provider, outcome.discord_itself)
             .about(outcome.channel.id.as_str())
         })
         .collect()
@@ -719,7 +725,7 @@ async fn chat_heads(state: &AppState, deadline: &Deadline) -> Vec<Check> {
             format!("{} channel heads", check.provider),
             check.diagnosis,
         )
-        .for_provider(&check.provider);
+        .for_provider(&check.provider, check.discord_itself);
         if multi {
             row.about(check.key)
         } else {

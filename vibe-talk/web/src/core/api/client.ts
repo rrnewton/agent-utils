@@ -68,8 +68,6 @@ export interface ApiDependencies {
   readRefused(): void;
   /** A decoded request of `type` is about to be sent. */
   asking(type: keyof Contract): void;
-  /** Who did not answer, at the start of a sentence: the chat service the reader is looking at. */
-  answerer(): string;
   /** A request reached the server and got an answer of any kind (`#2730`). */
   noteReachable?(): void;
   /** A request never reached the server (`#2730`). */
@@ -86,6 +84,7 @@ export interface ServerApi {
     abandoned?: ((answer: Promise<T>) => void) | null,
     cancellation?: Cancellation | null,
     caller?: CancelSignal | null,
+    actor?: string,
   ): Promise<T>;
 }
 
@@ -232,6 +231,13 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
    * `abandoned`, when given, is handed the request still on the wire when the wait is given up, and
    * the request is then not aborted: its answer, if it comes, is the caller's to use or drop.
    * Without it the request is aborted, as it always was.
+   *
+   * `#3471 provider-name-from-backend`: `actor` is who the timeout names, and it defaults to
+   * vibe-talk, because vibe-talk is the only thing every request here actually asked. A caller
+   * whose request really is one channel's read passes that channel's service, captured as the
+   * request goes out; client-config, an all-channels search and this server's own records never
+   * blame a chat service they didn't ask, and a reader switching channel mid-read can't rename
+   * the read they left.
    */
   async function within<T>(
     ms: number,
@@ -239,6 +245,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     abandoned: ((answer: Promise<T>) => void) | null = null,
     cancellation: Cancellation | null = null,
     caller: CancelSignal | null = null,
+    actor = "vibe-talk",
   ): Promise<T> {
     // `#3205`: the holder's own cancellation where one is given, so a preempting read can
     // abort a chain the timeout alone would have left on the wire for its late answer.
@@ -259,7 +266,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
         gaveUp = true;
         if (controller && !abandoned) controller.abort();
         const error: ApiRequestError = new Error(
-          `${deps.answerer()} did not answer within ` +
+          `${actor} did not answer within ` +
             `${Math.round(ms / 1000)} seconds.`
         );
         error.timedOut = true;

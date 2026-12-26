@@ -150,13 +150,7 @@ const RULES: &[Rule] = &[
         "an example of an account id as its provider writes it",
     ),
     // The startup probe's Discord advice, reached only when the channel's backend
-    // calls itself Discord; every other service gets the generic advice.
-    exact(
-        "Discord",
-        "src/probe.rs",
-        "Discord",
-        "the gate on Discord's own setup steps",
-    ),
+    // talks to Discord's own API; every other service gets the generic advice.
     rule(
         "Discord",
         "src/probe.rs",
@@ -229,12 +223,6 @@ const RULES: &[Rule] = &[
     rule(
         "Slack",
         "web/voice.html",
-        "Slack's channels carry",
-        "help stating a Slack-only exception",
-    ),
-    rule(
-        "Slack",
-        "web/voice.html",
         "In a Slack channel",
         "help conditioned on Slack",
     ),
@@ -247,7 +235,7 @@ const RULES: &[Rule] = &[
     rule(
         "Slack",
         "web/voice.html",
-        "All Slack channels</strong> for example",
+        "All Slack channels",
         "an example of a per-service control",
     ),
     rule(
@@ -262,31 +250,130 @@ const RULES: &[Rule] = &[
         "Slack included",
         "help stating that Slack follows the general timing",
     ),
+    // Operator scripts: conditional Discord advice, the Slack emoji table, and
+    // fakes that say which protocol they speak.
+    rule(
+        "Discord",
+        "scripts/verify-deployment.sh",
+        "On Discord",
+        "conditional Discord advice",
+    ),
+    rule(
+        "Discord",
+        "scripts/smoke-agent.py",
+        "On Discord",
+        "conditional Discord advice",
+    ),
+    rule(
+        "Slack",
+        "scripts/slack_emoji_names.py",
+        "Slack",
+        "the Slack emoji table's own generator",
+    ),
+    rule(
+        "Slack",
+        "scripts/local_clone.py",
+        "Slack's `auth.test`",
+        "a Slack call the cache doesn't serve",
+    ),
+    rule(
+        "Discord",
+        "scripts/energy_profile.py",
+        "Discord-compatible bridge",
+        "the profile fake's protocol",
+    ),
+    exact(
+        "Google Chat",
+        "scripts/energy_profile.py",
+        "provider_name = \"Google Chat\"",
+        "the profile fake's configured provider",
+    ),
+    rule(
+        "Discord",
+        "scripts/live-relay-check.py",
+        "Discord REST protocol",
+        "the relay fake's protocol",
+    ),
 ];
 
-/// The chat services a literal may not name on its own authority.
-fn names_in(text: &str) -> Vec<&'static str> {
-    let mut found = Vec::new();
-    for name in ["Slack", "Discord"] {
-        let word = |c: char| c.is_alphanumeric() || c == '_';
-        let mut rest = text;
-        while let Some(at) = rest.find(name) {
-            let before = rest[..at].chars().next_back();
-            let after = rest[at + name.len()..].chars().next();
-            if !before.is_some_and(word) && !after.is_some_and(word) {
-                found.push(name);
-                break;
+/// A literal with its escapes read, so `\\u0053lack` and `\\x53lack` can't hide a name.
+fn decoded(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let hex = |from: usize, n: usize| -> Option<char> {
+                let digits: String = chars.get(from..from + n)?.iter().collect();
+                char::from_u32(u32::from_str_radix(&digits, 16).ok()?)
+            };
+            match chars[i + 1] {
+                'u' if chars.get(i + 2) == Some(&'{') => {
+                    if let Some(end) = chars[i..].iter().position(|c| *c == '}') {
+                        let digits: String = chars[i + 3..i + end].iter().collect();
+                        if let Some(c) = u32::from_str_radix(&digits, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                        {
+                            out.push(c);
+                            i += end + 1;
+                            continue;
+                        }
+                    }
+                }
+                'u' => {
+                    if let Some(c) = hex(i + 2, 4) {
+                        out.push(c);
+                        i += 6;
+                        continue;
+                    }
+                }
+                'x' => {
+                    if let Some(c) = hex(i + 2, 2) {
+                        out.push(c);
+                        i += 4;
+                        continue;
+                    }
+                }
+                _ => {}
             }
-            rest = &rest[at + name.len()..];
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The chat services a literal may not name on its own authority. A shouted name
+/// counts too; a lowercase kind (`"slack"`) is an identifier, checked separately
+/// where it can reach a reader as a link's service.
+fn names_in(text: &str) -> Vec<&'static str> {
+    let text = &decoded(text);
+    let mut found = Vec::new();
+    for (canonical, shouted) in [("Slack", "SLACK"), ("Discord", "DISCORD")] {
+        for name in [canonical, shouted] {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(name) {
+                let before = rest[..at].chars().next_back();
+                let after = rest[at + name.len()..].chars().next();
+                if !before.is_some_and(word) && !after.is_some_and(word) {
+                    found.push(canonical);
+                    break;
+                }
+                rest = &rest[at + name.len()..];
+            }
         }
     }
-    if text.contains("Google Chat") {
+    found.dedup();
+    if text.contains("Google Chat") || text.contains("GOOGLE CHAT") {
         found.push("Google Chat");
     }
     found
 }
 
 fn covering(path: &str, name: &str, literal: &str) -> Option<usize> {
+    let literal = &decoded(literal);
     RULES.iter().position(|rule| {
         rule.name == name
             && (path == rule.path || (rule.path.ends_with('/') && path.starts_with(rule.path)))
@@ -306,6 +393,13 @@ fn covering(path: &str, name: &str, literal: &str) -> Option<usize> {
 /// the page side template literals and regexes, whose bodies it treats as
 /// literals too rather than letting a name hide in a pattern.
 fn literals(text: &str, rust: bool) -> Vec<(usize, String)> {
+    scanned_text(text, rust).0
+}
+
+/// The literals, and the text with comments and literals blanked out — what
+/// brace matching and caller inventories read, so neither can be fooled by a
+/// brace or a call written inside a string.
+fn scanned_text(text: &str, rust: bool) -> (Vec<(usize, String)>, String) {
     let chars: Vec<char> = text.chars().collect();
     let at = |i: usize| chars.get(i).copied();
     let starts = |i: usize, word: &str| word.chars().enumerate().all(|(n, c)| at(i + n) == Some(c));
@@ -316,18 +410,30 @@ fn literals(text: &str, rust: bool) -> Vec<(usize, String)> {
         .collect();
     let line_of = |i: usize| newlines.partition_point(|n| *n < i) + 1;
     let mut out = Vec::new();
+    let mut masked = chars.clone();
+    let blank = |masked: &mut Vec<char>, from: usize, to: usize| {
+        let end = to.min(masked.len());
+        for c in &mut masked[from..end] {
+            if *c != '\n' {
+                *c = ' ';
+            }
+        }
+    };
     let mut i = 0;
     // The last significant token, for telling a regex from a division.
     let mut previous = String::new();
     while i < chars.len() {
         let c = chars[i];
         if starts(i, "//") {
+            let start = i;
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
+            blank(&mut masked, start, i);
             continue;
         }
         if starts(i, "/*") {
+            let start = i;
             let mut depth = 1;
             i += 2;
             while i < chars.len() && depth > 0 {
@@ -341,6 +447,7 @@ fn literals(text: &str, rust: bool) -> Vec<(usize, String)> {
                     i += 1;
                 }
             }
+            blank(&mut masked, start, i);
             continue;
         }
         if rust
@@ -369,6 +476,7 @@ fn literals(text: &str, rust: bool) -> Vec<(usize, String)> {
                         line_of(i),
                         chars[start..end.min(chars.len())].iter().collect(),
                     ));
+                    blank(&mut masked, i, end + 1 + hashes);
                     i = end + 1 + hashes;
                     previous = "\"".to_owned();
                     continue;
@@ -379,16 +487,51 @@ fn literals(text: &str, rust: bool) -> Vec<(usize, String)> {
             let start = i;
             i += 1;
             let mut body = String::new();
-            while i < chars.len() && chars[i] != c {
+            // A template's substitutions may hold strings and templates of their
+            // own; the whole span is one literal here, so a name in a nested
+            // template can't end the outer one early and slip past.
+            let mut depth = 0_usize;
+            while i < chars.len() && !(depth == 0 && chars[i] == c) {
                 if chars[i] == '\\' {
                     body.extend(&chars[i..(i + 2).min(chars.len())]);
                     i += 2;
+                } else if c == '`' && starts(i, "${") {
+                    depth += 1;
+                    body.extend(&chars[i..i + 2]);
+                    i += 2;
+                } else if c == '`' && depth > 0 && matches!(chars[i], '"' | '\'' | '`') {
+                    let quote = chars[i];
+                    body.push(quote);
+                    i += 1;
+                    let mut nested = 0_usize;
+                    while i < chars.len() && !(nested == 0 && chars[i] == quote) {
+                        if chars[i] == '\\' {
+                            body.extend(&chars[i..(i + 2).min(chars.len())]);
+                            i += 2;
+                            continue;
+                        }
+                        if quote == '`' && starts(i, "${") {
+                            nested += 1;
+                        } else if quote == '`' && nested > 0 && chars[i] == '}' {
+                            nested -= 1;
+                        }
+                        body.push(chars[i]);
+                        i += 1;
+                    }
+                    if i < chars.len() {
+                        body.push(chars[i]);
+                        i += 1;
+                    }
                 } else {
+                    if c == '`' && depth > 0 && chars[i] == '}' {
+                        depth -= 1;
+                    }
                     body.push(chars[i]);
                     i += 1;
                 }
             }
             i += 1;
+            blank(&mut masked, start, i);
             out.push((line_of(start), body));
             previous = "\"".to_owned();
             continue;
@@ -412,6 +555,7 @@ fn literals(text: &str, rust: bool) -> Vec<(usize, String)> {
                 j += 1;
             }
             if at(j) == Some('\'') && j > i + 1 {
+                blank(&mut masked, i, j + 1);
                 i = j + 1;
                 previous = "\"".to_owned();
                 continue;
@@ -445,7 +589,7 @@ fn literals(text: &str, rust: bool) -> Vec<(usize, String)> {
                     | "in"
                     | "of"
             );
-            if expression {
+            if expression || matches!(previous.as_str(), ")" | "}") {
                 let mut j = i + 1;
                 let mut class = false;
                 let mut closed = false;
@@ -462,8 +606,13 @@ fn literals(text: &str, rust: bool) -> Vec<(usize, String)> {
                     }
                     j += 1;
                 }
-                if closed {
+                // After `)` or `}` a slash is usually division; a body with no
+                // statement or string in it is read as a pattern anyway, since
+                // treating `a / b / c` as one loses no literal.
+                let body: String = chars[i + 1..j.min(chars.len())].iter().collect();
+                if closed && (expression || !body.contains([';', '"', '\'', '`'])) {
                     out.push((line_of(i), chars[i + 1..j].iter().collect()));
+                    blank(&mut masked, i, j + 1);
                     i = j + 1;
                     while i < chars.len() && chars[i].is_alphabetic() {
                         i += 1;
@@ -494,23 +643,63 @@ fn literals(text: &str, rust: bool) -> Vec<(usize, String)> {
         }
         i += 1;
     }
-    out
+    (out, masked.into_iter().collect())
 }
 
-/// The production part of a Rust file: everything before its test module, which
-/// this tree puts last. A test may name the service its fixture serves.
-fn production(text: &str) -> &str {
-    let mut rest = text;
-    while let Some(at) = rest.find("\n#[cfg(test)]\n") {
-        let after = &rest[at + 1..];
-        let line = after.lines().nth(1).unwrap_or_default();
-        if (line.starts_with("mod ") || line.starts_with("pub(crate) mod ")) && line.ends_with(" {")
-        {
-            return &text[..text.len() - rest.len() + at];
+/// A Rust file with its test items blanked out, wherever they stand.
+///
+/// `#3471`, the cold review's high finding: this used to cut each file at its
+/// first test module, and `http/api.rs` resumes production after one, so the
+/// directory and the whole channel-add flow went unscanned. Each `#[cfg(test)]`
+/// item is now brace-matched on the masked text — a module, a helper function,
+/// an impl — or taken to its semicolon where it has no body, and everything
+/// around it stays. A test may name the service its fixture serves; a
+/// `#[cfg(any(test, …))]` item is production too and stays.
+fn production(text: &str) -> String {
+    let masked: Vec<char> = scanned_text(text, true).1.chars().collect();
+    let mut kept: Vec<char> = text.chars().collect();
+    let marker: Vec<char> = "#[cfg(test)]".chars().collect();
+    let mut i = 0;
+    while i + marker.len() <= masked.len() {
+        if masked[i..i + marker.len()] != marker[..] {
+            i += 1;
+            continue;
         }
-        rest = &rest[at + 1..];
+        // The item: any further attributes, then a body or a semicolon.
+        let mut j = i + marker.len();
+        let mut depth = 0_usize;
+        let mut parens = 0_usize;
+        let mut end = None;
+        while j < masked.len() {
+            match masked[j] {
+                '(' | '[' | '<' if depth == 0 => parens += 1,
+                ')' | ']' | '>' if depth == 0 => parens = parens.saturating_sub(1),
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(j + 1);
+                        break;
+                    }
+                }
+                // A field or a variant ends at its comma, a declaration at its semicolon.
+                ';' | ',' if depth == 0 && parens == 0 => {
+                    end = Some(j + 1);
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let end = end.unwrap_or(masked.len());
+        for c in &mut kept[i..end] {
+            if *c != '\n' {
+                *c = ' ';
+            }
+        }
+        i = end;
     }
-    text
+    kept.into_iter().collect()
 }
 
 fn files_under(root: &Path, dir: &str, extensions: &[&str]) -> Vec<PathBuf> {
@@ -541,20 +730,41 @@ fn files_under(root: &Path, dir: &str, extensions: &[&str]) -> Vec<PathBuf> {
 /// Configuration kinds and the `"discord"` view don't take these shapes.
 fn service_defaults(text: &str) -> Vec<(usize, String)> {
     let mut found = Vec::new();
-    for (n, line) in text.lines().enumerate() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (n, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("//") || trimmed.starts_with('*') {
             continue;
         }
-        for quoted in ["\"discord\"", "\"slack\"", "'discord'", "'slack'"] {
-            let Some(at) = line.find(quoted) else {
+        let line = &if trimmed.ends_with([':', '=', '?']) {
+            format!("{line} {}", lines.get(n + 1).unwrap_or(&""))
+        } else {
+            line.to_string()
+        };
+        // Spacing isn't the shape: `service:"discord"`, a line break after the
+        // colon and `??'slack'` are the same default.
+        let squashed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        for quoted in [
+            "\"discord\"",
+            "\"slack\"",
+            "'discord'",
+            "'slack'",
+            "`discord`",
+            "`slack`",
+        ] {
+            let Some(at) = squashed.find(quoted) else {
                 continue;
             };
-            let before = &line[..at];
-            if before.ends_with("service: ")
-                || before.ends_with("provider: ")
-                || before.ends_with("?? ")
-                || before.contains("unwrap_or")
+            let before = &squashed[..at];
+            if before.ends_with("service:")
+                || before.ends_with("provider:")
+                || before.ends_with("service=")
+                || before.ends_with("provider=")
+                || before.ends_with("??")
+                || before
+                    .rsplit("unwrap_or")
+                    .next()
+                    .is_some_and(|tail| before.contains("unwrap_or") && !tail.contains('{'))
             {
                 found.push((n + 1, trimmed.to_owned()));
             }
@@ -569,12 +779,105 @@ fn service_defaults(text: &str) -> Vec<(usize, String)> {
 /// their channel's provider instead.
 const SERVICE_DEFAULT_ALLOWLIST: &[(&str, &str)] = &[("src/ops.rs", "service: \"slack\"")];
 
-#[test]
-fn no_hardcoded_service_name_reaches_a_reader() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+/// Every caller that takes the deployment-wide name — the router's list of
+/// services, or the page's copy of it — as path and trimmed line.
+///
+/// `#3471`, the cold review's runtime finding: a literal scan can't see
+/// `state.chat.provider_name()` standing where one channel belongs, and that's
+/// the shape every server surface in this fix had. The inventory is exact, so a
+/// new caller fails here until someone says why the deployment is what it
+/// describes, and a caller that goes away fails until its line does.
+/// Per-entry calls (`entry.client.provider_name()`) and per-channel ones
+/// (`provider_name_for`) aren't in it, because those are the fix.
+const DEPLOYMENT_NAME_CALLERS: &[(&str, &str, &str)] = &[
+    (
+        "src/http/api.rs",
+        "chat_provider_name: state.chat.provider_name().to_owned(),",
+        "client-config describes the deployment",
+    ),
+    (
+        "src/http/api.rs",
+        "state.chat.provider_name(),",
+        "the voice profile's deployment, channels described per service",
+    ),
+    (
+        "src/http/api.rs",
+        "format!(\"{} cannot list channels\", state.chat.provider_name()),",
+        "the unscoped directory refusal, single service only",
+    ),
+    (
+        "src/http/api.rs",
+        "state.chat.provider_name().to_owned(),",
+        "an addition's service, single service only",
+    ),
+    (
+        "src/http/api.rs",
+        "state.chat.provider_name()",
+        "\"this server reads …\", a list on purpose",
+    ),
+    (
+        "src/main.rs",
+        "provider = chat.provider_name(),",
+        "the startup log's deployment",
+    ),
+    (
+        "web/src/view/shell/channeldirectory.ts",
+        "return deps.directory().providerName() || \"the chat service\";",
+        "chatServiceName, generic with several services",
+    ),
+    (
+        "web/src/view/shell/navigation.ts",
+        "const name = described ? described : deps.providerName();",
+        "a link's fallback, wired to chatServiceName",
+    ),
+    (
+        "web/src/view/settings/clientconfig.ts",
+        "const service = many ? \"\" : `${(config.chat_provider_name || \"Chat\").replace(/^./, (c) => c.toUpperCase())} `;",
+        "the push banner, unnamed with several services",
+    ),
+    (
+        "web/src/view/settings/clientconfig.ts",
+        "typeof config.chat_provider_name === \"string\" ? config.chat_provider_name.trim() : \"\");",
+        "learning the deployment name itself",
+    ),
+    (
+        "web/src/view/settings/clientconfig.ts",
+        "deps.el(id).textContent = deps.channelDirectory.providerName() || \"Chat\";",
+        "Settings and help headings for the deployment",
+    ),
+];
+
+/// Lines taking the deployment-wide name. Comments don't count; a call inside
+/// a template substitution does, so this reads the text as written. The markers
+/// are the router and the page's
+/// copies of it; `chatServiceName()` is the sanctioned singular fallback and
+/// isn't one.
+fn deployment_callers(original: &str) -> Vec<(usize, String)> {
+    original
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let trimmed = line.trim();
+            !trimmed.starts_with("//")
+                && !trimmed.starts_with('*')
+                && (line.contains(".chat.provider_name()")
+                    || line.contains("= chat.provider_name()")
+                    || line.contains(".providerName()")
+                    || (line.contains("config.chat_provider_name") && !line.contains("?:")))
+        })
+        .map(|(n, line)| (n + 1, line.trim().to_owned()))
+        .collect()
+}
+
+/// Everything one tree says wrong, with the rule counts and the file count. A
+/// planted tree runs through this too, so the regression test exercises the
+/// walker rather than the pieces under it.
+fn scan(root: &Path) -> (Vec<String>, Vec<usize>, usize) {
     let mut problems = Vec::new();
     let mut used = vec![0_usize; RULES.len()];
     let mut scanned = 0;
+    let mut callers: Vec<(String, String)> = Vec::new();
+    let mut defaults_allowed = 0;
     let check = |path: &str,
                  line: usize,
                  literal: &str,
@@ -593,6 +896,7 @@ fn no_hardcoded_service_name_reaches_a_reader() {
     for (dir, extensions, rust) in [
         ("src", &["rs"][..], true),
         ("web/src", &["ts", "js"][..], false),
+        ("web/styles", &["css"][..], false),
     ] {
         for file in files_under(root, dir, extensions) {
             let path = file
@@ -604,24 +908,32 @@ fn no_hardcoded_service_name_reaches_a_reader() {
                 continue;
             }
             let text = std::fs::read_to_string(&file).expect("source");
-            let text = if rust { production(&text) } else { &text };
+            let text = if rust { production(&text) } else { text };
             scanned += 1;
-            for (line, literal) in literals(text, rust) {
+            let (found, _masked) = scanned_text(&text, rust);
+            for (line, literal) in found {
                 check(&path, line, &literal, &mut problems, &mut used);
             }
-            for (line, default) in service_defaults(text) {
+            for (_, caller) in deployment_callers(&text) {
+                callers.push((path.clone(), caller));
+            }
+            for (line, default) in service_defaults(&text) {
                 let allowed = SERVICE_DEFAULT_ALLOWLIST
                     .iter()
                     .any(|(where_, needle)| path == *where_ && default.contains(needle));
                 // The Slack backend's own rate-limit key isn't a default.
-                if !allowed && !path.starts_with("src/slack/") {
+                if allowed {
+                    defaults_allowed += 1;
+                } else if !path.starts_with("src/slack/") {
                     problems.push(format!("{path}:{line} defaults a service: {default}"));
                 }
             }
         }
     }
-    // The page's HTML and the prompts, line by line, comments out.
-    let html = std::fs::read_to_string(root.join("web/voice.html")).expect("page");
+    // The page's HTML, comments out, in the chunks a reader reads: a name
+    // wrapped across lines is still one sentence, and an allowlisted needle
+    // can't cover a neighbouring line's name.
+    let html = std::fs::read_to_string(root.join("web/voice.html")).unwrap_or_default();
     let mut text = String::with_capacity(html.len());
     let mut rest = html.as_str();
     while let Some(at) = rest.find("<!--") {
@@ -631,11 +943,47 @@ fn no_hardcoded_service_name_reaches_a_reader() {
         rest = &rest[end..];
     }
     text.push_str(rest);
-    for (n, line) in text.lines().enumerate() {
-        check("web/voice.html", n + 1, line, &mut problems, &mut used);
+    let mut line = 1;
+    for chunk in text.split(['<', '>', '"']) {
+        let joined = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !joined.is_empty() {
+            check("web/voice.html", line, &joined, &mut problems, &mut used);
+        }
+        line += chunk.matches('\n').count();
+    }
+    // The page build and the operator scripts. `screenshots.py` is a fixture
+    // harness, allowed to name the services its fakes serve, as a test is.
+    for file in files_under(root, "web", &["mjs", "css"])
+        .into_iter()
+        .filter(|file| file.parent() == Some(&root.join("web")))
+        .chain(
+            files_under(root, "scripts", &["sh", "py"])
+                .into_iter()
+                .filter(|file| !file.ends_with("screenshots.py")),
+        )
+    {
+        let path = file
+            .strip_prefix(root)
+            .expect("under the crate")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(&file).expect("script");
+        scanned += 1;
+        if path.ends_with(".mjs") || path.ends_with(".css") {
+            for (line, literal) in literals(&text, false) {
+                check(&path, line, &literal, &mut problems, &mut used);
+            }
+        } else {
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if !line.starts_with('#') {
+                    check(&path, n + 1, line, &mut problems, &mut used);
+                }
+            }
+        }
     }
     for line in std::fs::read_to_string(root.join("web/manifest.webmanifest"))
-        .expect("manifest")
+        .unwrap_or_default()
         .lines()
     {
         check(
@@ -660,6 +1008,37 @@ fn no_hardcoded_service_name_reaches_a_reader() {
             check(&path, n + 1, line, &mut problems, &mut used);
         }
     }
+    if defaults_allowed > SERVICE_DEFAULT_ALLOWLIST.len() {
+        problems.push(format!(
+            "{defaults_allowed} service defaults took the one allowlisted shape; the short-ref numbers are the only ones that may"
+        ));
+    }
+    for (path, caller) in &callers {
+        if !DEPLOYMENT_NAME_CALLERS
+            .iter()
+            .any(|(where_, line, _)| path == where_ && caller == line)
+        {
+            problems.push(format!(
+                "{path} takes the deployment-wide name somewhere new: {caller} — ask the channel's backend instead, or inventory it with its reason"
+            ));
+        }
+    }
+    for (where_, line, why) in DEPLOYMENT_NAME_CALLERS {
+        if !callers
+            .iter()
+            .any(|(path, caller)| path == where_ && caller == line)
+        {
+            problems.push(format!(
+                "the inventoried caller at {where_} ({why}) is gone: {line} — take it out"
+            ));
+        }
+    }
+    (problems, used, scanned)
+}
+
+#[test]
+fn no_hardcoded_service_name_reaches_a_reader() {
+    let (mut problems, used, scanned) = scan(Path::new(env!("CARGO_MANIFEST_DIR")));
     assert!(scanned > 200, "the guard scanned only {scanned} files");
     for (rule, count) in RULES.iter().zip(&used) {
         if *count == 0 {
@@ -717,13 +1096,61 @@ fn the_guard_catches_a_planted_name_and_leaves_comments_alone() {
         ["Discord ${x}", "Google Chat"]
     );
     assert_eq!(names_in("slacklike and Discordia"), Vec::<&str>::new());
+    assert_eq!(names_in("SLACK refused"), ["Slack"]);
+    assert_eq!(names_in(r"\u0053lack and \x44iscord"), ["Slack", "Discord"]);
+    // A nested template, and a regex after a closing paren.
+    let page = "const a = `x ${y ? `Slack` : \"\"} z`; if (ok) /Discord/.test(s);";
     assert_eq!(
-        service_defaults("service: \"discord\",\nconst s = x ?? \"slack\";\n// service: \"slack\"")
+        literals(page, false)
+            .iter()
+            .flat_map(|(_, l)| names_in(l))
+            .collect::<Vec<_>>(),
+        ["Slack", "Discord"]
+    );
+    assert_eq!(
+        service_defaults("service:\"discord\",\nconst s = x??'slack';\nservice:\n\"discord\"\n// service: \"slack\"")
             .len(),
-        2
+        3
     );
-    assert_eq!(
-        production("fn a() {}\n#[cfg(test)]\nmod tests {\n\"Slack\"\n}"),
-        "fn a() {}"
+    // Production after a test module stays, braces in strings and all.
+    let kept = production(
+        "fn a() {}\n#[cfg(test)]\nmod tests { fn t() { \"Slack }\"; } }\npub fn b() { \"Discord\"; }\n#[cfg(test)]\nfn helper() { \"Slack\"; }\nfn c() {}",
     );
+    assert!(kept.contains("Discord"), "{kept}");
+    assert!(!kept.contains("Slack"), "{kept}");
+
+    // The walker itself, on a planted tree: a name after a test module, a
+    // runtime deployment-name caller, a CSS content string and a name wrapped
+    // across HTML lines beside an allowlisted needle.
+    let root = std::env::temp_dir().join(format!("provider-names-planted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for dir in ["src", "web/src", "web/styles", "scripts", "prompts"] {
+        std::fs::create_dir_all(root.join(dir)).expect("planted dirs");
+    }
+    std::fs::write(
+        root.join("src/http.rs"),
+        "#[cfg(test)]\nmod tests { fn t() { \"Slack\"; } }\npub fn b(state: &S) { let _ = \"Discord is slow\"; let _ = state.chat.provider_name(); }\n",
+    )
+    .expect("planted rust");
+    std::fs::write(
+        root.join("web/styles/x.css"),
+        ".a::after { content: \"Slack\"; }",
+    )
+    .expect("planted css");
+    std::fs::write(
+        root.join("web/voice.html"),
+        "<p>In a Slack channel the bot reads it. Discord\nis slow to confirm here.</p>",
+    )
+    .expect("planted html");
+    let (problems, _, _) = scan(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let joined = problems.join("\n");
+    for wanted in [
+        "src/http.rs:3 names Discord",
+        "takes the deployment-wide name somewhere new",
+        "web/styles/x.css",
+        "web/voice.html:1 names Discord",
+    ] {
+        assert!(joined.contains(wanted), "{wanted} not in:\n{joined}");
+    }
 }

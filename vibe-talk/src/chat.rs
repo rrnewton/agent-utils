@@ -906,6 +906,19 @@ pub trait ChatClient: Send + Sync {
         Some(self.provider_name())
     }
 
+    /// Whether this backend talks to Discord's own API, so Discord's setup steps
+    /// are its steps. `#3471`: the display name must not be the branch — an
+    /// operator who names a Discord provider "Discord (work)" still needs
+    /// Discord's advice, and a bridge named Discord must not get it.
+    fn is_discord_itself(&self) -> bool {
+        false
+    }
+
+    /// Whether the backend serving `channel` talks to Discord's own API.
+    fn discord_itself_for(&self, _channel: &ChannelId) -> bool {
+        self.is_discord_itself()
+    }
+
     /// Whether `source`, an operator-supplied channel link or reference, belongs to this provider.
     ///
     /// Consulted only when several providers are configured. `Possible` by default, so a bridge

@@ -996,6 +996,10 @@ impl ChatClient for FakeDiscord {
         "Discord"
     }
 
+    fn is_discord_itself(&self) -> bool {
+        true
+    }
+
     fn supports_threading(&self) -> bool {
         self.lock().threading_enabled
     }

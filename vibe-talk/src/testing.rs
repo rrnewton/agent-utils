@@ -566,6 +566,14 @@ impl crate::chat::ChatClient for SlowChat {
         self.inner.provider_name_for(channel)
     }
 
+    fn is_discord_itself(&self) -> bool {
+        self.inner.is_discord_itself()
+    }
+
+    fn discord_itself_for(&self, channel: &crate::model::ChannelId) -> bool {
+        self.inner.discord_itself_for(channel)
+    }
+
     async fn identity(&self) -> Result<crate::chat::ChatIdentity, crate::chat::ChatError> {
         self.inner.identity().await
     }
@@ -756,6 +764,14 @@ impl crate::chat::ChatClient for TimelineChat {
 
     fn provider_name_for(&self, channel: &crate::model::ChannelId) -> Option<&str> {
         self.inner.provider_name_for(channel)
+    }
+
+    fn is_discord_itself(&self) -> bool {
+        self.inner.is_discord_itself()
+    }
+
+    fn discord_itself_for(&self, channel: &crate::model::ChannelId) -> bool {
+        self.inner.discord_itself_for(channel)
     }
 
     fn supports_threading(&self) -> bool {
@@ -1229,6 +1245,14 @@ impl crate::chat::ChatClient for CountingChat {
 
     fn provider_name_for(&self, channel: &crate::model::ChannelId) -> Option<&str> {
         self.inner.provider_name_for(channel)
+    }
+
+    fn is_discord_itself(&self) -> bool {
+        self.inner.is_discord_itself()
+    }
+
+    fn discord_itself_for(&self, channel: &crate::model::ChannelId) -> bool {
+        self.inner.discord_itself_for(channel)
     }
 
     fn claims_source(&self, source: &str) -> crate::chat::SourceClaim {

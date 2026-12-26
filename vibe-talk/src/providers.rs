@@ -836,6 +836,18 @@ impl ChatClient for ChatRouter {
             .map(|client| client.provider_name())
     }
 
+    fn is_discord_itself(&self) -> bool {
+        match self.entries.as_slice() {
+            [only] => only.client.is_discord_itself(),
+            _ => false,
+        }
+    }
+
+    fn discord_itself_for(&self, channel: &ChannelId) -> bool {
+        self.client_for(channel)
+            .is_some_and(|client| client.is_discord_itself())
+    }
+
     fn claims_source(&self, source: &str) -> SourceClaim {
         match self.select_registrar(source) {
             Ok(_) if self.entries.len() == 1 => self.entries[0].client.claims_source(source),

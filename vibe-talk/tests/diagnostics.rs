@@ -387,6 +387,10 @@ async fn a_channel_whose_messages_come_back_blank_warns_about_the_message_conten
             "Discord"
         }
 
+        fn is_discord_itself(&self) -> bool {
+            true
+        }
+
         async fn identity(&self) -> Result<ChatIdentity, ChatError> {
             Ok(ChatIdentity {
                 id: "3000000000000000009".to_owned(),

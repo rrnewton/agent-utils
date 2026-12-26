@@ -135,14 +135,14 @@ impl PostingWatch {
 /// The one watcher this process keeps.
 static WATCH: PostingWatch = PostingWatch::new();
 
-/// This server's posting standing, when the provider has reported its account.
-/// Observing it logs a flip, once, in either direction.
+/// How `identity` stands to the owner, with no watcher: diagnostics asks it of
+/// each provider's own token, since the default provider's relation says nothing
+/// about another service's account (`#3471 provider-name-from-backend`).
 #[must_use]
-pub fn standing(state: &AppState) -> Option<PostingStanding> {
-    let identity = state.providers.posting_identity()?;
+pub fn relation_of(state: &AppState, identity: &crate::chat::ChatIdentity) -> Relation {
     let owner = crate::owner::Owner::of(state);
     let expected = state.config.owner.expected_posting_account.as_deref();
-    let relation = if owner.is_owner(&identity.id) {
+    if owner.is_owner(&identity.id) {
         Relation::Owner
     } else if expected == Some(identity.id.as_str()) {
         Relation::Expected
@@ -150,7 +150,16 @@ pub fn standing(state: &AppState) -> Option<PostingStanding> {
         Relation::Unknown
     } else {
         Relation::Other
-    };
+    }
+}
+
+/// This server's posting standing, when the provider has reported its account.
+/// Observing it logs a flip, once, in either direction.
+#[must_use]
+pub fn standing(state: &AppState) -> Option<PostingStanding> {
+    let identity = state.providers.posting_identity()?;
+    let expected = state.config.owner.expected_posting_account.as_deref();
+    let relation = relation_of(state, &identity);
     // A configured expected account that names the username instead of the id
     // can never match; say so once rather than warn on every page forever.
     if let Some(expected) = expected {

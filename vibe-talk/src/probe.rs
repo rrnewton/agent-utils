@@ -246,15 +246,16 @@ impl Diagnosis {
     /// passed.
     #[must_use]
     pub fn remedy(&self) -> Cow<'static, str> {
-        self.remedy_for("the chat provider")
+        self.remedy_for("the chat provider", false)
     }
 
     /// Advice for the configured provider, without giving another provider's setup steps.
     #[must_use]
-    pub fn remedy_for(&self, provider: &str) -> Cow<'static, str> {
+    pub fn remedy_for(&self, provider: &str, discord_itself: bool) -> Cow<'static, str> {
         // The detailed portal and permission instructions below apply only to Discord.
         // Other adapters may share its wire protocol, but they do not share its setup flow.
-        if provider != "Discord" {
+        // `#3471`: the backend's kind decides, never its display name.
+        if !discord_itself {
             let advice = match self {
                 Self::Readable {
                     suspect_message_content_intent: true,
@@ -430,6 +431,8 @@ pub struct ChannelProbe {
     /// because one report covers every service the server reads and no single
     /// name describes them all.
     pub provider: String,
+    /// Whether that backend talks to Discord's own API (`#3471`).
+    pub discord_itself: bool,
     /// What was concluded.
     pub diagnosis: Diagnosis,
 }
@@ -500,7 +503,9 @@ impl ProbeReport {
             if let Some(detail) = outcome.diagnosis.detail() {
                 out.push_str(&format!("           detail: {detail}\n"));
             }
-            let remedy = outcome.diagnosis.remedy_for(&outcome.provider);
+            let remedy = outcome
+                .diagnosis
+                .remedy_for(&outcome.provider, outcome.discord_itself);
             if !remedy.is_empty() {
                 out.push_str(&format!("           fix: {remedy}\n"));
             }
@@ -572,6 +577,8 @@ pub struct HeadsCheck {
     pub key: String,
     /// The provider's display name.
     pub provider: String,
+    /// Whether it talks to Discord's own API (`#3471`).
+    pub discord_itself: bool,
     /// [`Diagnosis::Confirmed`], saying how many channels were answered and how, when any was;
     /// otherwise the first failure, classified.
     pub diagnosis: Diagnosis,
@@ -611,6 +618,7 @@ pub async fn check_heads(
             None => heads_diagnosis(&provider, &read.await),
         };
         checks.push(HeadsCheck {
+            discord_itself: entry.client.is_discord_itself(),
             key: entry.key.clone(),
             provider,
             diagnosis,
@@ -707,6 +715,7 @@ async fn probe_round(
                 .provider_name_for(&channel.id)
                 .unwrap_or("the chat provider")
                 .to_owned(),
+            discord_itself: chat.discord_itself_for(&channel.id),
             channel: channel.clone(),
             diagnosis,
         });
@@ -1327,13 +1336,14 @@ mod tests {
                 diagnosis.headline().to_owned(),
                 diagnosis.remedy().into_owned(),
                 diagnosis.headline_for("Google Chat"),
-                diagnosis.remedy_for("Google Chat").into_owned(),
+                diagnosis.remedy_for("Google Chat", false).into_owned(),
             ] {
                 assert!(!text.to_lowercase().contains("discord"), "{text}");
             }
         }
         let report = ProbeReport {
             outcomes: vec![ChannelProbe {
+                discord_itself: false,
                 provider: "Google Chat".to_owned(),
                 channel: info("1", "team", true),
                 diagnosis: classify(&status(401, "").with_provider("Google Chat")),
@@ -1356,12 +1366,20 @@ mod tests {
         let no_access = Diagnosis::NoAccess;
         let no_history = Diagnosis::MissingReadHistory;
         assert_ne!(no_access.remedy(), no_history.remedy());
-        assert!(no_access.remedy_for("Discord").contains("OAuth2"));
+        assert!(no_access
+            .remedy_for("Discord (work)", true)
+            .contains("OAuth2"));
+        assert!(
+            !no_access.remedy_for("Discord", false).contains("OAuth2"),
+            "a bridge named Discord got Discord's setup steps"
+        );
         assert!(no_history
-            .remedy_for("Discord")
+            .remedy_for("Discord (work)", true)
             .contains("Read Message History"));
         assert!(
-            !no_history.remedy_for("Discord").contains("OAuth2"),
+            !no_history
+                .remedy_for("Discord (work)", true)
+                .contains("OAuth2"),
             "a permission-override problem must not send the operator back to the invite flow"
         );
     }
@@ -1371,7 +1389,7 @@ mod tests {
         // Not a per-channel fault, so it must not be reported once per channel.
         assert!(Diagnosis::InvalidToken.is_failure());
         assert!(Diagnosis::InvalidToken
-            .remedy_for("Discord")
+            .remedy_for("Discord (work)", true)
             .contains("Reset Token"));
     }
 
@@ -1419,7 +1437,10 @@ mod tests {
         #[async_trait::async_trait]
         impl ChatClient for BlankContent {
             fn provider_name(&self) -> &str {
-                "Discord"
+                "Discord (work)"
+            }
+            fn is_discord_itself(&self) -> bool {
+                true
             }
             async fn identity(&self) -> Result<crate::chat::ChatIdentity, ChatError> {
                 Ok(crate::chat::ChatIdentity {
@@ -1594,9 +1615,12 @@ mod tests {
         fn provider_name_for(&self, channel: &ChannelId) -> Option<&str> {
             match channel.0.as_str() {
                 "C1" => Some("Slack"),
-                "111" => Some("Discord"),
+                "111" => Some("Discord (work)"),
                 _ => None,
             }
+        }
+        fn discord_itself_for(&self, channel: &ChannelId) -> bool {
+            channel.0 == "111"
         }
         async fn identity(&self) -> Result<crate::chat::ChatIdentity, ChatError> {
             Ok(crate::chat::ChatIdentity {
@@ -1717,7 +1741,7 @@ mod tests {
         .await;
         let rendered = report.render();
         assert!(
-            rendered.contains("Discord does not know this channel id"),
+            rendered.contains("Discord (work) does not know this channel id"),
             "{rendered}"
         );
         assert!(

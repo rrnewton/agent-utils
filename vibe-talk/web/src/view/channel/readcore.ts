@@ -226,7 +226,9 @@ export interface TimelineViewDependencies {
   readOrderNow(): number;
   sentNumberOf(payload: TimelineResponse): number;
   refreshFailed(payload: TimelineResponse): boolean;
-  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null, caller?: CancelSignal | null): Promise<T>;
+  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null, caller?: CancelSignal | null, actor?: string): Promise<T>;
+  /** Who a timeout on `path` names (`#3471`); absent in doubles, where vibe-talk stands. */
+  actorFor?(path: string): string;
   /** `#3207`: core/api's one read timeout, handed in (this package may not name it). */
   readTimeoutMs: number;
   /** `#3205`: cancellations for a read holder's whole chain. Absent in doubles: no preemption. */
@@ -545,6 +547,13 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
   const refreshFailed = deps.refreshFailed;
   const within = deps.within;
   const CHANNEL_READ_TIMEOUT_MS = deps.readTimeoutMs;
+  // `#3471 provider-name-from-backend`: every read here is one channel's, so its timeout
+  // names that channel's service, taken from the path as the request goes out. A reader
+  // who switches channel while it's on the wire can't rename the read they left.
+  const readWithin = <T>(path: string, request: (signal: CancelSignal | undefined) => Promise<T>,
+    abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null,
+    caller?: CancelSignal | null): Promise<T> =>
+    within(CHANNEL_READ_TIMEOUT_MS, request, abandoned, cancellation, caller, deps.actorFor?.(path));
   const copyLedger = deps.copyLedger;
   const removalRecord = deps.removalRecord;
   const removedAfterRead = deps.removedAfterRead;
@@ -687,7 +696,7 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
     readAround: async (id, below, above) => {
       const path = `${timelineReader.timelinePath(null, null, "older")}&around=${encodeURIComponent(id)}&below=${below}&above=${above}`;
       try {
-        return await within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }));
+        return await readWithin(path, (signal) => timelineReader.readTimeline(path, { signal }));
       } catch (_error) {
         return null;
       }
@@ -1585,7 +1594,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         // `remote-ops-audit` W7. Given up on, the read is kept, and its view held (`abandonRead`).
         const abandoned = { key: holdKey, context, channel, view, thread, canon, column: steps.column, sent, held,
           sentAt: Date.now(), live: liveEvents.seen(channel), news: liveEvents.news(channel), number: 0 };
-        const asked = within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }),
+        const asked = readWithin(path, (signal) => timelineReader.readTimeline(path, { signal }),
           // Once it settles, the placing read that waited for it goes (`placeUnplacedWaits`). `#308`.
           (answer) => abandonedReads.abandon(answer, abandoned, (late) => landAbandonedTimelineRead(late, abandoned),
             queuePlaceUnplaced), hold.cancellation);
@@ -1860,7 +1869,7 @@ async function pagesBackTo(payload: TimelineResponse, placeAt: number, current: 
       const path = timelineReader.timelinePath(sent, null, "older");
       try {
         steps.pause();
-        last = await within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }), null, hold.cancellation);
+        last = await readWithin(path, (signal) => timelineReader.readTimeline(path, { signal }), null, hold.cancellation);
         steps.resume();
       } catch (_error) {
         steps.resume();
@@ -1932,7 +1941,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     try {
       // `#3207`: timed, Stop combined into the wire signal. A hung socket is the tap
       // path (failedAt below), never an auto-recheck loop; pending is the auto path.
-      payload = await within(CHANNEL_READ_TIMEOUT_MS,
+      payload = await readWithin(path,
         (wire) => timelineReader.readTimeline(path, { signal: wire }), null, null, signal ?? null);
     } finally {
       steps.resume();
@@ -2205,12 +2214,10 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     // sent before a Done cannot speak for that message when it lands after it.
     const sentEpoch = readLedger.epoch();
     try {
-      payload = await within(CHANNEL_READ_TIMEOUT_MS, (wire) => api(
-        `/api/v1/channels/${encodeURIComponent(channel)}/page` +
+      const path = `/api/v1/channels/${encodeURIComponent(channel)}/page` +
           `?limit=${DISCORD_PAGE_LIMIT}&before=${encodeURIComponent(sent as string)}&render=html` +
-          `&reason=${timelineReader.olderReadReason()}`,
-        { signal: wire }
-      ), null, null, signal ?? null);
+          `&reason=${timelineReader.olderReadReason()}`;
+      payload = await readWithin(path, (wire) => api(path, { signal: wire }), null, null, signal ?? null);
     } catch (error) {
       // Stopped by the walk that asked for it: no failure, and nothing to draw. `#262`.
       if (signal && signal.aborted) return;
@@ -2484,7 +2491,7 @@ async function jumpAroundFrom(target: string, view: string, context: string, bef
   const path = `${timelineReader.timelinePath(null, null, "older")}&around=${encodeURIComponent(target)}&below=${LINK_AROUND_EACH_WAY}&above=${LINK_AROUND_EACH_WAY}`;
   let payload: TimelineResponse;
   try {
-    payload = await within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }));
+    payload = await readWithin(path, (signal) => timelineReader.readTimeline(path, { signal }));
   } catch (_error) {
     return false;
   }
@@ -3115,7 +3122,7 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
     const abandoned = { key: holdKey, channel: String(channel), sentAt: Date.now(),
       live: liveEvents.seen(String(channel)), news: liveEvents.news(String(channel)), canon: null,
       generation };
-    const payload = await within(CHANNEL_READ_TIMEOUT_MS, (signal) => api(path, { signal }),
+    const payload = await readWithin(path, (signal) => api(path, { signal }),
       (answer) => abandonedReads.abandon(answer, abandoned, (late) => {
         if (late && typeof late === "object") readLedger.noteSent(late, sent);
         drawChannelPage(late, area, landedReadPosition(area, true, false));

@@ -10357,29 +10357,27 @@ pub async fn channel_directory(
                     .ok_or_else(|| unknown_provider(&state))?,
             ),
         };
-    let (can_list, service) = match scope {
+    let (can_list, refusal) = match scope {
         Some(entry) => (
             entry.client.supports_channel_discovery(),
-            entry.client.provider_name().to_owned(),
+            format!("{} cannot list channels", entry.client.provider_name()),
         ),
         // `#3471`: unscoped among several, the refusal is about all of them, so it
         // names none as the one that cannot list.
         None if state.providers.is_multi() => (
             state.chat.supports_channel_discovery(),
-            "No configured chat service".to_owned(),
+            "None of the configured chat services can list channels".to_owned(),
         ),
         None => (
             state.chat.supports_channel_discovery(),
-            state.chat.provider_name().to_owned(),
+            format!("{} cannot list channels", state.chat.provider_name()),
         ),
     };
     if !can_list {
         return Err(ApiError::new(
             StatusCode::NOT_IMPLEMENTED,
             "channel_directory_unsupported",
-            format!(
-                "{service} cannot list channels through this chat connector; add one by link or reference instead"
-            ),
+            format!("{refusal} through this chat connector; add one by link or reference instead"),
         ));
     }
     let search = query
@@ -10756,17 +10754,34 @@ async fn add_channel_once(
     // registration below replaces it with the registrar the router chooses, and the
     // channel's owner replaces it again once that is known. The router's list of
     // services never stands here, because no channel is on all of them.
-    let mut service = named
-        .map(|entry| entry.client.provider_name().to_owned())
-        .or_else(|| (!multi).then(|| state.chat.provider_name().to_owned()))
+    let (mut service, mut discord_itself) = named
+        .map(|entry| {
+            (
+                entry.client.provider_name().to_owned(),
+                entry.client.is_discord_itself(),
+            )
+        })
+        .or_else(|| {
+            (!multi).then(|| {
+                (
+                    state.chat.provider_name().to_owned(),
+                    state.chat.is_discord_itself(),
+                )
+            })
+        })
         .or_else(|| {
             state
                 .config
                 .default_provider_key()
                 .and_then(|key| state.providers.entry(key))
-                .map(|entry| entry.client.provider_name().to_owned())
+                .map(|entry| {
+                    (
+                        entry.client.provider_name().to_owned(),
+                        entry.client.is_discord_itself(),
+                    )
+                })
         })
-        .unwrap_or_else(|| "The chat service".to_owned());
+        .unwrap_or_else(|| ("The chat service".to_owned(), false));
     // One transaction spans an upstream registration plus the local probe/store update. The two
     // systems cannot commit atomically, so serialize the whole managed lifecycle and make rollback
     // compensation unable to race another add or removal. Among several providers a direct
@@ -10857,6 +10872,7 @@ async fn add_channel_once(
                 refuse_shared_namespace(state, key)?;
                 if let Some(entry) = state.providers.entry(key) {
                     service = entry.client.provider_name().to_owned();
+                    discord_itself = entry.client.is_discord_itself();
                 }
             }
         }
@@ -10921,6 +10937,7 @@ async fn add_channel_once(
         .and_then(|key| state.providers.entry(key))
     {
         service = entry.client.provider_name().to_owned();
+        discord_itself = entry.client.is_discord_itself();
     }
     // Among several providers every addition records its provider's namespace: it is what says
     // which provider owns the channel when the routes are next derived, which this route does
@@ -11103,7 +11120,7 @@ async fn add_channel_once(
             "channel_unreadable",
             // The PROBE'S own remedy, not a sentence written here. One explanation of "the bot
             // cannot see this channel", used by the startup check and by this route alike.
-            diagnosis.remedy_for(&service),
+            diagnosis.remedy_for(&service, discord_itself),
         ));
     }
 
