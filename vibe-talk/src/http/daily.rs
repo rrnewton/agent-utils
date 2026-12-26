@@ -529,7 +529,12 @@ async fn run_channel(
     let coverage = period_facts.coverage;
     let period_noise_hidden = period_facts.noise_hidden;
     let messages = fetched.messages;
-    if messages.is_empty() {
+    // A period whose only traffic was a definition exchange isn't this
+    // state (`#3467`): the cache demonstrably held the period, and
+    // calling it quiet-unproven would blame ingest for a gate working
+    // as intended. It falls to the empty path below, as an owner-only
+    // day does, with the record naming what the gate left out.
+    if messages.is_empty() && fetched.system_hidden == 0 {
         // Visible third state (#3458 owns proof): neither success nor silence.
         let held = daily
             .channels
@@ -552,6 +557,7 @@ async fn run_channel(
                 // this is the walk's own answer, as this path always read.
                 truncated: fetched.truncation.is_truncated(),
                 noise_hidden: period_noise_hidden,
+                system_hidden: fetched.system_hidden,
                 glossary_cap: state.config.summaries.daily_glossary_terms,
                 glossary_budget_remaining: state
                     .config
@@ -595,6 +601,7 @@ async fn run_channel(
                 truncated,
                 period_messages_held: messages.len(),
                 noise_hidden: period_noise_hidden,
+                system_hidden: fetched.system_hidden,
                 period_words_held: messages
                     .iter()
                     .map(|m| crate::glossary::word_count(&crate::catchup::plain_body(m)))
@@ -772,7 +779,7 @@ async fn run_channel(
             through_id: messages.last().map(|message| message.id.clone()),
             truncated,
             noise_hidden: fetched.noise_hidden,
-            system_hidden: 0,
+            system_hidden: fetched.system_hidden,
             fetch_blocked: fetched.fetch_blocked,
         },
         covered_ids,
@@ -958,6 +965,7 @@ async fn run_channel(
             unknowns_capped: parsed_unknowns.capped,
             period_messages_held: messages.len(),
             noise_hidden: period_noise_hidden,
+            system_hidden: fetched.system_hidden,
             period_words_held: messages
                 .iter()
                 .map(|m| crate::glossary::word_count(&crate::catchup::plain_body(m)))

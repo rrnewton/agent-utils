@@ -102,11 +102,24 @@ fn message(seq: i64, thread: Option<(&str, bool)>, noise: bool) -> Message {
 struct Backend {
     messages: Mutex<Vec<Message>>,
     timeline_reads: Mutex<usize>,
+    /// Names this provider holds apart from a thread's root, by thread id
+    /// (`#3467`): a Discord forum thread carries its name on the thread
+    /// object itself, so a thread detail's summary names the thread
+    /// whatever its first message says.
+    thread_names: Mutex<Vec<(String, String)>>,
 }
 
 impl Backend {
     fn reads(&self) -> usize {
         *self.timeline_reads.lock().expect("reads")
+    }
+
+    /// Hold `name` for `thread`, as a forum channel would.
+    fn name_thread(&self, thread: &str, name: &str) {
+        self.thread_names
+            .lock()
+            .expect("names")
+            .push((thread.to_owned(), name.to_owned()));
     }
 }
 
@@ -168,8 +181,60 @@ impl ChatClient for Backend {
         };
         let start = end.saturating_sub(limit);
         let page = source[start..end].to_vec();
+        // A thread detail for a thread this provider names carries the
+        // summary Discord's own read carries (`#3467`): the held name as
+        // its title, the root it read beside it, and the same summary in
+        // `counted_threads`, since that thread is all the read counted.
+        // No stamp rides along, because classing is this server's work.
+        let summary = (request.view == TimelineView::Thread)
+            .then(|| {
+                let thread = request.thread_id.as_deref()?;
+                let name = self
+                    .thread_names
+                    .lock()
+                    .expect("names")
+                    .iter()
+                    .find(|(held, _)| held == thread)
+                    .map(|(_, name)| name.clone())?;
+                let root = source
+                    .iter()
+                    .find(|held| held.thread.as_ref().is_some_and(|held| held.is_root))
+                    .cloned();
+                let updated_at = source
+                    .last()
+                    .map(|held| held.timestamp.clone())
+                    .unwrap_or_default();
+                Some(vibe_talk::threads::ThreadSummary {
+                    class: None,
+                    system: None,
+                    id: thread.to_owned(),
+                    root,
+                    title: name,
+                    reply_count: Some(u64::try_from(source.len().saturating_sub(1)).unwrap_or(0)),
+                    reply_count_exact: false,
+                    updated_at,
+                    display_name: None,
+                    summary: None,
+                    hue: None,
+                    unread_count: None,
+                    unread_exact: false,
+                    last_reply_at: None,
+                    last_reply_author: None,
+                    last_reply_author_id: None,
+                    last_reply_excerpt: None,
+                    participants: Vec::new(),
+                    participants_more: 0,
+                    pinned: None,
+                    root_done: None,
+                    replies_done: None,
+                    binding: None,
+                })
+            })
+            .flatten();
         Ok(TimelinePage {
             messages: page.clone(),
+            thread: summary.clone(),
+            counted_threads: summary.map(|summary| vec![summary]),
             has_threads: true,
             has_more: start > 0,
             next_before: (start > 0)
@@ -2135,4 +2200,964 @@ async fn a_discuss_tool_calls_a_bridge_warning_read() {
             "{name}: {text}"
         );
     }
+}
+
+// --- `#3467`: Discuss never ingests infrastructure ---------------------------
+//
+// Every classification below comes from a real path. The cache fills through
+// `ops::timeline`, which records nothing, and the store is asserted empty
+// wherever a title alone has to carry the proof, so no fixture hand-builds
+// an exclusion for the fetch to agree with. The one store record here is the
+// poster's own, written through `record_system_thread` exactly as the
+// request loop will write it. Accounts stay distinct throughout: vibe-talk's
+// bot (the backend's identity) opens the weekly thread and asks, a configured
+// coding agent answers, Ada does the ordinary work, and the owner is the
+// owner.
+
+const SYSTEM_BOT: &str = "7";
+const SYSTEM_AGENT: &str = "8";
+const SYSTEM_ADA: &str = "9";
+const SYSTEM_OWNER: &str = "1000000000000000001";
+const WEEKLY: &str = "weekly-definitions";
+const ORDINARY_THREAD: &str = "ordinary-thread";
+const TRACE_THREAD: &str = "liaison-trace";
+
+/// The test configuration with the coding agent named where the legacy
+/// Discord provider reads it and an owner beside it. Appending either one
+/// wouldn't do: `coding_agent_user_ids` after `[[channels]]` belongs to no
+/// provider at all.
+fn system_config() -> String {
+    testing::config_toml().replacen(
+        "[discord]\n",
+        &format!("[discord]\ncoding_agent_user_ids = [\"{SYSTEM_AGENT}\"]\n"),
+        1,
+    ) + &format!("\n[owner]\nuser_ids = [\"{SYSTEM_OWNER}\"]\n")
+}
+
+/// One fixture message from `author_id`, saying `content`.
+fn said(seq: i64, author_id: &str, content: &str) -> Message {
+    let mut held = message(seq, None, false);
+    held.author = match author_id {
+        SYSTEM_BOT => "vibe-talk".to_owned(),
+        SYSTEM_AGENT => "coding agent".to_owned(),
+        SYSTEM_OWNER => "Reader".to_owned(),
+        _ => "Ada".to_owned(),
+    };
+    held.author_id = UserId(author_id.to_owned());
+    held.author_is_bot = matches!(author_id, SYSTEM_BOT | SYSTEM_AGENT);
+    held.content = content.to_owned();
+    held
+}
+
+/// `held` standing in `thread`, naming `root` as its root the way both
+/// providers' replies do. The root carries its own id there too.
+fn in_thread(mut held: Message, thread: &str, is_root: bool, root: &MessageId) -> Message {
+    held.thread = message(0, Some((thread, is_root)), false).thread;
+    if let Some(record) = held.thread.as_mut() {
+        record.root_message_id = Some(root.clone());
+    }
+    held
+}
+
+/// The weekly thread at `root_seq`, `envelope_seq` and `answer_seq`: the bot
+/// opens it under the fixed title and asks, the coding agent answers.
+fn weekly_thread(root_seq: i64, envelope_seq: i64, answer_seq: i64) -> Vec<Message> {
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let root = said(root_seq, SYSTEM_BOT, &title);
+    let root_id = root.id.clone();
+    vec![
+        in_thread(root, WEEKLY, true, &root_id),
+        in_thread(
+            said(
+                envelope_seq,
+                SYSTEM_BOT,
+                "Definition request ENVELOPE-MARKER: what does moonbase mean here?",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+        in_thread(
+            said(
+                answer_seq,
+                SYSTEM_AGENT,
+                "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+    ]
+}
+
+/// Fill Main and each named thread, as page reads would. The internal read
+/// classes nothing, so whatever the fetch leaves out afterwards it derived
+/// itself.
+async fn fill_system(state: &vibe_talk::state::AppState, threads: &[&str]) {
+    fill(state, TimelineView::Main, None).await;
+    for thread in threads {
+        fill(state, TimelineView::Thread, Some(thread)).await;
+    }
+}
+
+/// The store holds no system row at all: the fill recorded nothing, which is
+/// what makes a title-only case a proof rather than a memory.
+async fn assert_no_system_rows(store: &vibe_talk::store::fake::FakeStore) {
+    let rows = store
+        .system_threads(&ChannelId(WRITE_CHANNEL.to_owned()))
+        .await
+        .expect("system rows");
+    assert!(rows.is_empty(), "the fill classed something: {rows:?}");
+}
+
+/// Every one of `messages` really reached the copy, words and all. Without
+/// this control an empty window could mean a fill that never landed.
+async fn assert_held(state: &vibe_talk::state::AppState, messages: &[Message]) {
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    for wanted in messages {
+        let held = state
+            .message_cache
+            .held_message(&channel, &wanted.id)
+            .await
+            .unwrap_or_else(|| panic!("the copy doesn't hold {:?}: {}", wanted.id, wanted.content));
+        assert_eq!(held.content, wanted.content);
+    }
+}
+
+/// One cache-only fetch, with the provider's read count frozen around it.
+async fn system_fetch(
+    state: &vibe_talk::state::AppState,
+    backend: &Backend,
+    request: CatchupWindowRequest<'_>,
+) -> CatchupFetch {
+    let reads = backend.reads();
+    let fetched = vibe_talk::ops::catchup_fetch(state, Scope::Write, request)
+        .await
+        .expect("fetch");
+    assert_eq!(backend.reads(), reads, "a catch-up read upstream");
+    fetched
+}
+
+#[tokio::test]
+async fn flat_main_a_thread_scope_and_named_ids_all_leave_the_weekly_thread_out() {
+    // `#3467`. Transcripts were never excluded here — Main brings a trace
+    // root and Flat its whole day — so system needed its own gate, and the
+    // trace standing beside the weekly thread is what says the gate knows
+    // which class it's for. The trace earns its class from its root's whole
+    // text through the same fill, never from a stamp this fixture wrote.
+    let before = said(0, SYSTEM_ADA, "ordinary before the weekly thread");
+    let ordinary_root = said(10, SYSTEM_ADA, "ordinary root about the cache");
+    let ordinary_root_id = ordinary_root.id.clone();
+    let ordinary_root = in_thread(ordinary_root, ORDINARY_THREAD, true, &ordinary_root_id);
+    let ordinary_reply = in_thread(
+        said(12, SYSTEM_AGENT, "ordinary reply: the cache proof is done"),
+        ORDINARY_THREAD,
+        false,
+        &ordinary_root_id,
+    );
+    let trace_root = said(
+        20,
+        SYSTEM_AGENT,
+        "liaison main session trace, 2026-09-20 ET",
+    );
+    let trace_root_id = trace_root.id.clone();
+    let trace_root = in_thread(trace_root, TRACE_THREAD, true, &trace_root_id);
+    let trace_entry = in_thread(
+        said(22, SYSTEM_AGENT, "thinking about the cache sweep"),
+        TRACE_THREAD,
+        false,
+        &trace_root_id,
+    );
+    let weekly = weekly_thread(30, 32, 34);
+    let after = said(40, SYSTEM_ADA, "ordinary after the weekly thread");
+    let owners = said(45, SYSTEM_OWNER, "Thanks, the cache work is what I wanted.");
+    let mut messages = vec![
+        before.clone(),
+        ordinary_root.clone(),
+        ordinary_reply.clone(),
+        trace_root.clone(),
+        trace_entry.clone(),
+    ];
+    messages.extend(weekly.clone());
+    messages.push(after.clone());
+    messages.push(owners.clone());
+    let backend = backend_with(messages);
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    fill_system(&state, &[ORDINARY_THREAD, TRACE_THREAD, WEEKLY]).await;
+    assert_held(&state, &weekly).await;
+    assert_no_system_rows(&store).await;
+
+    let flat = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 50),
+    )
+    .await;
+    assert_eq!(
+        fetched_ids(&flat),
+        vec![
+            before.id.as_str(),
+            ordinary_root.id.as_str(),
+            ordinary_reply.id.as_str(),
+            trace_root.id.as_str(),
+            trace_entry.id.as_str(),
+            after.id.as_str(),
+            owners.id.as_str(),
+        ],
+        "Flat kept the conversation and the trace, and left the exchange out"
+    );
+    assert_eq!(flat.system_hidden, 3, "root, envelope and answer");
+    assert_eq!(flat.noise_hidden, 0);
+    // The trace really is one. A carried class this fixture wrote itself
+    // wouldn't say that, so the stamp has to come from the fetch's own
+    // classification of the title the copy holds.
+    let stamped = flat
+        .messages
+        .iter()
+        .find(|held| held.id == trace_root.id)
+        .expect("the trace root stands");
+    assert_eq!(
+        stamped
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.class.as_ref())
+            .map(|class| (class.agent.as_str(), class.day.as_str())),
+        Some(("liaison", "2026-09-20")),
+        "the trace wasn't classed, so its standing proves nothing: {stamped:?}"
+    );
+
+    let main = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Main, 50),
+    )
+    .await;
+    assert_eq!(
+        fetched_ids(&main),
+        vec![
+            before.id.as_str(),
+            ordinary_root.id.as_str(),
+            trace_root.id.as_str(),
+            after.id.as_str(),
+            owners.id.as_str(),
+        ],
+        "Main left the weekly root out and nothing else"
+    );
+    // One, not three: a Main walk holds roots, and coverage never claims
+    // traffic the walk didn't reach.
+    assert_eq!(main.system_hidden, 1);
+
+    // Naming the thread isn't an exception, and neither is naming its
+    // envelope by id. No request field can ask for system traffic, so
+    // both asks arrive at the same gate and both leave.
+    let thread = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, WEEKLY, 50),
+    )
+    .await;
+    assert!(
+        thread.messages.is_empty(),
+        "a thread scope read the exchange: {:?}",
+        fetched_ids(&thread)
+    );
+    assert_eq!(thread.system_hidden, 3);
+
+    let named_ids = vec![weekly[1].id.clone(), ordinary_reply.id.clone()];
+    let named = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 50)
+            .bounded(None, Some(&named_ids)),
+    )
+    .await;
+    assert_eq!(
+        fetched_ids(&named),
+        vec![ordinary_reply.id.as_str()],
+        "a named envelope came back"
+    );
+    assert_eq!(
+        named.system_hidden, 1,
+        "only the named envelope counts, not the week around it"
+    );
+}
+
+#[tokio::test]
+async fn system_coverage_follows_the_period_and_the_since_bound() {
+    // `#3467`. Copying `noise_hidden` would let Daily claim an exchange
+    // from outside its day, so system coverage counts inside the request's
+    // bounds while noise still counts the whole walk. Both kinds stand
+    // before, inside and after the period here, which is the only shape
+    // that tells the two rules apart.
+    let weekly = weekly_thread(5, 12, 25);
+    let mut messages = vec![
+        said(0, SYSTEM_ADA, "ordinary before the period"),
+        message(2, None, true),
+        weekly[0].clone(),
+        said(10, SYSTEM_ADA, "ordinary on the period's first boundary"),
+        weekly[1].clone(),
+        message(13, None, true),
+        said(15, SYSTEM_AGENT, "ordinary work inside the period"),
+        said(19, SYSTEM_ADA, "ordinary before the period ends"),
+        said(
+            20,
+            SYSTEM_ADA,
+            "ordinary on the boundary the period excludes",
+        ),
+        weekly[2].clone(),
+        message(27, None, true),
+        said(28, SYSTEM_ADA, "ordinary after the period"),
+    ];
+    // The placeholders come from `message`, whose author is the bot, and
+    // they stand in the channel rather than in infrastructure: a
+    // "Working…" inside the weekly thread takes no noise kind at all.
+    messages.sort_by_key(|held| held.created_ms().unwrap_or(0));
+    let inside = [
+        messages[3].id.clone(),
+        messages[6].id.clone(),
+        messages[7].id.clone(),
+    ];
+    let backend = backend_with(messages.clone());
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    fill_system(&state, &[WEEKLY]).await;
+    assert_held(&state, &messages).await;
+    assert_no_system_rows(&store).await;
+
+    let fetched = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 50).in_period(
+            CatchupPeriod {
+                from_ms: base_ms() + 10_000,
+                until_ms: base_ms() + 20_000,
+            },
+        ),
+    )
+    .await;
+    assert_eq!(
+        fetched_ids(&fetched),
+        inside.iter().map(MessageId::as_str).collect::<Vec<_>>(),
+        "the period holds its ordinary work alone"
+    );
+    assert_eq!(
+        fetched.system_hidden, 1,
+        "only the envelope fell inside the period"
+    );
+    assert_eq!(fetched.noise_hidden, 3, "noise still counts the whole walk");
+    assert_eq!(
+        fetched.period.expect("period facts").noise_hidden,
+        1,
+        "the period's own noise is the placeholder at 13"
+    );
+
+    // `since_ms` narrows the count the same way, boundary included: from
+    // the envelope on, the answer is the only other system message.
+    let since = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 50)
+            .bounded(Some(base_ms() + 12_000), None),
+    )
+    .await;
+    assert_eq!(since.system_hidden, 2, "envelope and answer, not the root");
+    assert!(
+        !fetched_ids(&since).contains(&weekly[1].id.as_str())
+            && !fetched_ids(&since).contains(&weekly[2].id.as_str()),
+        "system traffic stood in a since window: {:?}",
+        fetched_ids(&since)
+    );
+    assert!(
+        fetched_ids(&since).contains(&messages[11].id.as_str()),
+        "the ordinary traffic after the bound didn't stand either"
+    );
+}
+
+#[tokio::test]
+async fn the_newest_system_traffic_doesnt_eat_the_message_limit() {
+    // `#3467`. The gate stands before the cap, so a week that just answered
+    // can't spend the window the reader asked for. Everything system is
+    // newest here and the limit is smaller than the week, which is the
+    // shape a filter after the cap would answer with nothing at all.
+    let ordinary: Vec<Message> = [0, 10, 20, 30]
+        .into_iter()
+        .map(|seq| said(seq, SYSTEM_ADA, &format!("ordinary work at {seq}")))
+        .collect();
+    let weekly = weekly_thread(40, 41, 42);
+    let mut messages = ordinary.clone();
+    messages.extend(weekly.clone());
+    let backend = backend_with(messages.clone());
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    fill_system(&state, &[WEEKLY]).await;
+    assert_held(&state, &messages).await;
+    assert_no_system_rows(&store).await;
+
+    let capped = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 2),
+    )
+    .await;
+    assert_eq!(
+        fetched_ids(&capped),
+        vec![ordinary[2].id.as_str(), ordinary[3].id.as_str()],
+        "older ordinary work still fills the window"
+    );
+    assert_eq!(
+        capped.system_hidden, 3,
+        "coverage counted before the cap, past what the limit left room for"
+    );
+
+    let whole = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 4),
+    )
+    .await;
+    assert_eq!(
+        fetched_ids(&whole),
+        ordinary
+            .iter()
+            .map(|held| held.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(whole.system_hidden, 3);
+}
+
+#[tokio::test]
+async fn a_threadless_discord_root_and_its_replies_leave_until_the_owner_joins() {
+    // `#3467`, in the shape `#3470` proved on the raw surfaces. Discord
+    // gives a top-level message no thread record until a thread exists, and
+    // the copy can still hold it that way beside replies naming both their
+    // thread and their root. The shape is proven from the copy rather than
+    // assumed, because a root that quietly gained a record in the fill
+    // would make this the ordinary case above wearing another name.
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let before = said(0, SYSTEM_ADA, "ordinary before the weekly thread");
+    let ordinary_root = said(10, SYSTEM_ADA, "ordinary root about the cache");
+    let ordinary_root_id = ordinary_root.id.clone();
+    let ordinary_root = in_thread(ordinary_root, ORDINARY_THREAD, true, &ordinary_root_id);
+    let ordinary_reply = in_thread(
+        said(12, SYSTEM_AGENT, "ordinary reply: the cache proof is done"),
+        ORDINARY_THREAD,
+        false,
+        &ordinary_root_id,
+    );
+    let root = said(30, SYSTEM_BOT, &title);
+    let root_id = root.id.clone();
+    let envelope = in_thread(
+        said(
+            32,
+            SYSTEM_BOT,
+            "Definition request ENVELOPE-MARKER: what does moonbase mean here?",
+        ),
+        WEEKLY,
+        false,
+        &root_id,
+    );
+    let answer = in_thread(
+        said(
+            34,
+            SYSTEM_AGENT,
+            "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+        ),
+        WEEKLY,
+        false,
+        &root_id,
+    );
+    let after = said(40, SYSTEM_ADA, "ordinary after the weekly thread");
+    let messages = vec![
+        before.clone(),
+        ordinary_root.clone(),
+        ordinary_reply.clone(),
+        root.clone(),
+        envelope.clone(),
+        answer.clone(),
+        after.clone(),
+    ];
+    let backend = backend_with(messages);
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    fill_system(&state, &[ORDINARY_THREAD, WEEKLY]).await;
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let held_root = state
+        .message_cache
+        .held_message(&channel, &root.id)
+        .await
+        .expect("the copy holds the root");
+    assert!(
+        held_root.thread.is_none(),
+        "the fixture's root gained a thread: {held_root:?}"
+    );
+    assert_eq!(held_root.content, title);
+    let held_answer = state
+        .message_cache
+        .held_message(&channel, &answer.id)
+        .await
+        .expect("the copy holds the answer");
+    assert_eq!(
+        held_answer.thread.as_ref().map(|thread| (
+            thread.id.as_str(),
+            thread.root_message_id.clone(),
+            thread.is_root
+        )),
+        Some((WEEKLY, Some(root.id.clone()), false)),
+        "{held_answer:?}"
+    );
+    assert_no_system_rows(&store).await;
+
+    // Flat composes the replies of threads rooted in its Main walk, and a
+    // threadless root roots nothing there, so the channel walk meets the
+    // root alone. The thread scope is where the replies have to leave.
+    for view in [TimelineView::Flat, TimelineView::Main] {
+        let fetched = system_fetch(
+            &state,
+            &backend,
+            CatchupWindowRequest::channel(WRITE_CHANNEL, view, 50),
+        )
+        .await;
+        assert!(
+            !fetched_ids(&fetched).contains(&root.id.as_str()),
+            "{view:?} kept the threadless root: {:?}",
+            fetched_ids(&fetched)
+        );
+        assert!(
+            fetched_ids(&fetched).contains(&before.id.as_str())
+                && fetched_ids(&fetched).contains(&ordinary_root.id.as_str())
+                && fetched_ids(&fetched).contains(&after.id.as_str()),
+            "{view:?} lost ordinary work too: {:?}",
+            fetched_ids(&fetched)
+        );
+        assert_eq!(fetched.system_hidden, 1, "{view:?}");
+    }
+    let thread = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, WEEKLY, 50),
+    )
+    .await;
+    assert!(
+        thread.messages.is_empty(),
+        "the replies read as ordinary work: {:?}",
+        fetched_ids(&thread)
+    );
+    assert_eq!(thread.system_hidden, 2, "envelope and answer");
+
+    // The owner joins it. A thread with no system row couldn't surface at
+    // all before the join, so this half is the one that says the row the
+    // fetch derived is a real thread rather than a label on a root.
+    let thanks = in_thread(
+        said(50, SYSTEM_OWNER, "Thanks, that definition works for me."),
+        WEEKLY,
+        false,
+        &root_id,
+    );
+    backend
+        .messages
+        .lock()
+        .expect("messages")
+        .push(thanks.clone());
+    fill(&state, TimelineView::Thread, Some(WEEKLY)).await;
+    assert_held(&state, std::slice::from_ref(&thanks)).await;
+
+    let thread = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, WEEKLY, 50),
+    )
+    .await;
+    assert_eq!(
+        fetched_ids(&thread),
+        vec![envelope.id.as_str(), answer.id.as_str(), thanks.id.as_str()],
+        "the joined thread stands whole in its own scope"
+    );
+    assert_eq!(thread.system_hidden, 0);
+    let flat = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 50),
+    )
+    .await;
+    assert!(
+        fetched_ids(&flat).contains(&root.id.as_str()),
+        "the root stayed hidden beside its surfaced thread: {:?}",
+        fetched_ids(&flat)
+    );
+    assert_eq!(flat.system_hidden, 0);
+}
+
+/// One explicit whole-thread fill, the Summarize press that may read past
+/// the copy.
+async fn filled_thread(state: &vibe_talk::state::AppState, thread: &str) -> CatchupFetch {
+    vibe_talk::ops::catchup_fetch(
+        state,
+        Scope::Write,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, thread, 50).with_fill(CatchupFill::All),
+    )
+    .await
+    .expect("filled fetch")
+}
+
+/// Wait for the cache writer, as [`fill`] does after its reads.
+fn quiesce(state: &vibe_talk::state::AppState) {
+    let cache = state.message_cache.cache().expect("installed");
+    assert!(cache.quiesce_blocking(std::time::Duration::from_secs(20)));
+}
+
+#[tokio::test]
+async fn a_cold_thread_fill_classes_the_page_it_had_to_fetch() {
+    // `#3467`. Nothing is filled first, so the provider page is the only
+    // evidence there is: the copy holds no candidate, the store no row, and
+    // a gate that asked only what the cache knew would read the whole
+    // exchange as conversation. An ordinary thread filled the same way
+    // beside it proves the fill itself still works.
+    let weekly = weekly_thread(30, 32, 34);
+    let ordinary_root = said(10, SYSTEM_ADA, "ordinary root about the cache");
+    let ordinary_root_id = ordinary_root.id.clone();
+    let ordinary = vec![
+        in_thread(ordinary_root, ORDINARY_THREAD, true, &ordinary_root_id),
+        in_thread(
+            said(12, SYSTEM_AGENT, "ordinary reply: the cache proof is done"),
+            ORDINARY_THREAD,
+            false,
+            &ordinary_root_id,
+        ),
+    ];
+    let mut messages = ordinary.clone();
+    messages.extend(weekly.clone());
+    let backend = backend_with(messages);
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    assert_no_system_rows(&store).await;
+    assert_eq!(backend.reads(), 0, "the copy wasn't cold");
+
+    let fetched = filled_thread(&state, WEEKLY).await;
+    assert!(backend.reads() > 0, "the fill never asked the provider");
+    assert!(
+        fetched.messages.is_empty(),
+        "a cold fill read the exchange: {:?}",
+        fetched_ids(&fetched)
+    );
+    assert_eq!(fetched.system_hidden, 3);
+    // The page really landed, so the empty window is the gate's doing.
+    quiesce(&state);
+    assert_held(&state, &weekly).await;
+
+    let ordinary_fetched = filled_thread(&state, ORDINARY_THREAD).await;
+    assert_eq!(
+        fetched_ids(&ordinary_fetched),
+        ordinary
+            .iter()
+            .map(|held| held.id.as_str())
+            .collect::<Vec<_>>(),
+        "a cold ordinary thread still fills whole"
+    );
+    assert_eq!(ordinary_fetched.system_hidden, 0);
+}
+
+#[tokio::test]
+async fn a_cold_forum_fill_classes_the_name_only_its_summary_holds() {
+    // `#3467`. A forum thread's name stands on the thread object, and its
+    // first message says something else entirely, so the fill page's
+    // summary is the one place the weekly title exists. Dropping summaries
+    // from the fill was how such a thread could arrive whole and still read
+    // as conversation. The ordinary forum thread beside it carries a held
+    // name of its own, because a gate that hid every named thread would
+    // pass the first half alone.
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let root = said(30, SYSTEM_BOT, "Definitions the daily summary needs.");
+    let root_id = root.id.clone();
+    let weekly = vec![
+        in_thread(root, WEEKLY, true, &root_id),
+        in_thread(
+            said(
+                32,
+                SYSTEM_BOT,
+                "Definition request ENVELOPE-MARKER: what does moonbase mean here?",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+        in_thread(
+            said(
+                34,
+                SYSTEM_AGENT,
+                "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+    ];
+    assert_ne!(weekly[0].content, title, "the root mustn't class itself");
+    let ordinary_root = said(10, SYSTEM_ADA, "What shipped this week, and what didn't.");
+    let ordinary_root_id = ordinary_root.id.clone();
+    let ordinary = vec![
+        in_thread(ordinary_root, ORDINARY_THREAD, true, &ordinary_root_id),
+        in_thread(
+            said(12, SYSTEM_AGENT, "ordinary reply: the cache proof shipped"),
+            ORDINARY_THREAD,
+            false,
+            &ordinary_root_id,
+        ),
+    ];
+    let mut messages = ordinary.clone();
+    messages.extend(weekly.clone());
+    let backend = backend_with(messages);
+    backend.name_thread(WEEKLY, &title);
+    backend.name_thread(ORDINARY_THREAD, "Release notes");
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    assert_no_system_rows(&store).await;
+    assert_eq!(backend.reads(), 0, "the copy wasn't cold");
+
+    let fetched = filled_thread(&state, WEEKLY).await;
+    assert!(backend.reads() > 0, "the fill never asked the provider");
+    assert!(
+        fetched.messages.is_empty(),
+        "the held name didn't reach classification: {:?}",
+        fetched_ids(&fetched)
+    );
+    assert_eq!(fetched.system_hidden, 3);
+    quiesce(&state);
+    assert_held(&state, &weekly).await;
+
+    let ordinary_fetched = filled_thread(&state, ORDINARY_THREAD).await;
+    assert_eq!(
+        fetched_ids(&ordinary_fetched),
+        ordinary
+            .iter()
+            .map(|held| held.id.as_str())
+            .collect::<Vec<_>>(),
+        "a named ordinary forum thread stands"
+    );
+    assert_eq!(ordinary_fetched.system_hidden, 0);
+}
+
+#[tokio::test]
+async fn the_posters_own_record_classes_a_thread_renamed_past_recognition() {
+    // `#3467`. Somebody renamed the root by hand, so no title evidence
+    // stands anywhere in the copy and the store's record is the whole
+    // proof. That record is the legitimate producer shape — the poster
+    // writes it when it opens the thread — rather than a classification
+    // this fixture assembled for the fetch to find.
+    let root = said(30, SYSTEM_BOT, "Weekly definitions, renamed by hand");
+    let root_id = root.id.clone();
+    let weekly = vec![
+        in_thread(root, WEEKLY, true, &root_id),
+        in_thread(
+            said(
+                32,
+                SYSTEM_BOT,
+                "Definition request ENVELOPE-MARKER: what does moonbase mean here?",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+        in_thread(
+            said(
+                34,
+                SYSTEM_AGENT,
+                "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+            ),
+            WEEKLY,
+            false,
+            &root_id,
+        ),
+    ];
+    let before = said(0, SYSTEM_ADA, "ordinary before the weekly thread");
+    let after = said(40, SYSTEM_ADA, "ordinary after the weekly thread");
+    let mut messages = vec![before.clone()];
+    messages.extend(weekly.clone());
+    messages.push(after.clone());
+    let backend = backend_with(messages.clone());
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    fill_system(&state, &[WEEKLY]).await;
+    assert_held(&state, &messages).await;
+    assert_no_system_rows(&store).await;
+    // Nothing in the copy classes it on its own, which the window says
+    // plainly before any record stands.
+    let unrecorded = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 50),
+    )
+    .await;
+    assert_eq!(unrecorded.system_hidden, 0);
+    assert!(
+        fetched_ids(&unrecorded).contains(&weekly[1].id.as_str()),
+        "the renamed thread wasn't ordinary to begin with"
+    );
+
+    store
+        .record_system_thread(
+            &ChannelId(WRITE_CHANNEL.to_owned()),
+            &vibe_talk::store::SystemThreadRecord {
+                thread_id: WEEKLY.to_owned(),
+                system: vibe_talk::system_threads::SystemThread {
+                    kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                    source: vibe_talk::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                },
+                week: Some("2026-09-20".to_owned()),
+                root_message_id: Some(root_id),
+            },
+        )
+        .await
+        .expect("the poster records its thread");
+
+    let flat = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::channel(WRITE_CHANNEL, TimelineView::Flat, 50),
+    )
+    .await;
+    assert_eq!(
+        fetched_ids(&flat),
+        vec![before.id.as_str(), after.id.as_str()],
+        "the own record didn't reach the fetch"
+    );
+    assert_eq!(flat.system_hidden, 3);
+    let thread = system_fetch(
+        &state,
+        &backend,
+        CatchupWindowRequest::thread(WRITE_CHANNEL, WEEKLY, 50),
+    )
+    .await;
+    assert!(thread.messages.is_empty(), "{:?}", fetched_ids(&thread));
+    assert_eq!(thread.system_hidden, 3);
+}
+
+#[tokio::test]
+async fn a_cited_envelope_outside_the_window_doesnt_resolve_and_preview_counts_it() {
+    // `#3467`. The fetch's gate cleans the window, but a model can still
+    // name an id the window never carried — from a summary an Update keeps
+    // as background, say — and the cache lookup behind an outside citation
+    // passes no thread and asks no class of its own. An ordinary message
+    // outside the window resolves in the same answer, so this can't pass
+    // by the lookup simply being broken.
+    let text = system_config() + "\n[summaries]\ncatchup_window_messages = 2\n";
+    let older = said(0, SYSTEM_ADA, "ordinary work outside the window");
+    let weekly = weekly_thread(10, 12, 14);
+    let newest = vec![
+        said(20, SYSTEM_AGENT, "the cache proof landed"),
+        said(30, SYSTEM_AGENT, "search now finds bookmarked passages"),
+    ];
+    let mut messages = vec![older.clone()];
+    messages.extend(weekly.clone());
+    messages.extend(newest.clone());
+    let backend = backend_with(messages.clone());
+    let (state, store, summarizer, _dir) = cached_state(&text, backend.clone()).await;
+    fill_system(&state, &[WEEKLY]).await;
+    assert_held(&state, &messages).await;
+    assert_no_system_rows(&store).await;
+    let mut state = state;
+    state.catchup_summarizer = Some(summarizer.clone());
+    state.catchup_model = Some(Arc::from("fake-model"));
+    // The cache really can resolve the envelope by id, which is exactly
+    // why the packet needs the fetch's classification rather than luck.
+    assert!(
+        state
+            .message_cache
+            .held_messages(
+                &ChannelId(WRITE_CHANNEL.to_owned()),
+                None,
+                &[weekly[1].id.as_str().to_owned()],
+            )
+            .await
+            .contains_key(weekly[1].id.as_str()),
+        "the envelope wasn't resolvable to begin with"
+    );
+    summarizer.answer_with(&format!(
+        "- newest [m:{}]\n- older ordinary [m:{}]\n- the definition request [m:{}]",
+        newest[1].id, older.id, weekly[1].id
+    ));
+    let app = vibe_talk::http::router(state);
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/catchup");
+    let reads = backend.reads();
+
+    let (status, preview) = get(&app, &format!("{path}/preview?view=flat"), WRITE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["window"]["count"], json!(2), "{preview}");
+    assert_eq!(
+        preview["window"]["system_hidden"],
+        json!(3),
+        "the preview doesn't name what it left out: {preview}"
+    );
+    assert!(
+        summarizer.prompt_calls().is_empty(),
+        "the preview asked the model"
+    );
+
+    let (status, body) = post(&app, &path, Some(WRITE_TOKEN), &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(backend.reads(), reads, "resolving cites read upstream");
+    assert_eq!(body["window"]["count"], json!(2), "{body}");
+    assert_eq!(body["window"]["system_hidden"], json!(3), "{body}");
+    assert_eq!(
+        body["cited_ids"],
+        json!([newest[1].id.as_str(), older.id.as_str()]),
+        "the envelope reached the citations: {body}"
+    );
+    let shaped = body["text"].as_str().unwrap_or_default();
+    assert!(
+        shaped.contains("↗"),
+        "the ordinary outside cite lost its mark: {shaped}"
+    );
+    assert!(!shaped.contains("[m:"), "a raw citation survived: {shaped}");
+    assert!(
+        !body.to_string().contains(weekly[1].id.as_str()),
+        "the envelope's id stands somewhere in the packet: {body}"
+    );
+    // The model never saw the exchange either. Its citation came from this
+    // fixture's script, which is the only way one can arrive now.
+    let calls = summarizer.prompt_calls();
+    assert_eq!(calls.len(), 1);
+    let prompt = &calls[0].1;
+    for marker in [
+        "ENVELOPE-MARKER",
+        "ANSWER-MARKER",
+        "glossary definitions, week of",
+    ] {
+        assert!(!prompt.contains(marker), "{marker} reached the prompt");
+    }
+    assert!(prompt.contains("the cache proof landed"), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_discuss_read_of_only_system_traffic_says_so_without_a_model_call() {
+    // `#3467`. "The cache holds nothing" would be a lie here, and it's the
+    // lie that sends somebody to debug ingest. The coverage count names
+    // the exchange instead.
+    let weekly = weekly_thread(10, 12, 14);
+    let backend = backend_with(weekly.clone());
+    let (state, store, summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    fill_system(&state, &[WEEKLY]).await;
+    assert_held(&state, &weekly).await;
+    assert_no_system_rows(&store).await;
+    let mut state = state;
+    state.catchup_summarizer = Some(summarizer.clone());
+    state.catchup_model = Some(Arc::from("fake-model"));
+    let app = vibe_talk::http::router(state);
+
+    let (status, body) = post(
+        &app,
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/catchup"),
+        Some(WRITE_TOKEN),
+        &json!({ "thread_id": WEEKLY }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        summarizer.prompt_calls().is_empty(),
+        "an empty window spent a model call"
+    );
+    assert_eq!(body["window"]["count"], json!(0), "{body}");
+    assert_eq!(body["window"]["system_hidden"], json!(3), "{body}");
+    let text = body["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("system traffic"),
+        "the answer doesn't say what stood there: {text}"
+    );
+    assert!(
+        !text.contains("holds nothing"),
+        "the answer blames an empty cache: {text}"
+    );
 }

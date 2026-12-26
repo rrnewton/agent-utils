@@ -2791,3 +2791,765 @@ async fn a_channel_scope_orders_counts_and_searches_by_its_own_mentions() {
     .await;
     assert_eq!(body["searched"], 3, "{body}");
 }
+
+// --- `#3467`: system mentions never make a document ----------------------
+//
+// Every fixture below classes its thread the way production does: a real
+// copy filled through `ops::timeline`, which records nothing, or an own
+// record the store holds for a root this server posted. Nothing hands a
+// surface an exclusion set somebody built by hand, because that would
+// prove the filter agrees with the fixture rather than with the copy.
+
+/// 2026-08-18T12:00:00Z, where the system fixtures write, minutes apart.
+const SYSTEM_T0: i64 = 1_787_054_400_000;
+const SYSTEM_MINUTE: i64 = 60_000;
+
+fn system_doc_url(name: &str) -> String {
+    format!("https://github.com/octo/widgets/blob/main/docs/{name}.md")
+}
+
+/// The file names one answer's `field` rows carry, in the order it gave them.
+fn document_files(body: &Value, field: &str) -> Vec<String> {
+    body[field]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {field}: {body}"))
+        .iter()
+        .map(|row| {
+            row["key"]
+                .as_str()
+                .expect("a key")
+                .rsplit('/')
+                .next()
+                .expect("a file")
+                .to_owned()
+        })
+        .collect()
+}
+
+async fn get_ok(app: &axum::Router, uri: &str) -> Value {
+    let (status, body) = call(app, "GET", uri, Some(READ_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    body
+}
+
+async fn post_ok(app: &axum::Router, uri: &str, body: Value) -> Value {
+    let (status, answer) = call(app, "POST", uri, Some(WRITE_TOKEN), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {answer}");
+    answer
+}
+
+/// Bring `views` into the copy through the internal reader. That read
+/// classes nothing on purpose, which is what keeps a title-only proof
+/// honest: whatever hides a mention afterwards derived the thread from
+/// the copy. Main alone won't do it either, since Main caches no replies,
+/// so a fixture about a reply names its thread here.
+async fn fill_document_views(
+    state: &vibe_talk::state::AppState,
+    clock: &testing::ManualClock,
+    views: &[(&str, vibe_talk::threads::TimelineView, Option<&str>)],
+) {
+    clock.advance(SYSTEM_MINUTE);
+    for (channel, view, thread) in views {
+        let request = vibe_talk::threads::TimelineRequest {
+            view: *view,
+            thread_id: thread.map(str::to_owned),
+            limit: 50,
+            ..Default::default()
+        };
+        vibe_talk::ops::timeline(state, vibe_talk::auth::Scope::Write, channel, &request)
+            .await
+            .expect("the internal read answered");
+    }
+    filled(state).await;
+}
+
+/// The store holds no system row for any of `channels`, so classification
+/// has to come from the copy rather than from a row an earlier read wrote.
+async fn assert_no_system_rows(state: &vibe_talk::state::AppState, channels: &[&str]) {
+    for channel in channels {
+        let rows = state
+            .store
+            .system_threads(&ChannelId((*channel).to_owned()))
+            .await
+            .expect("reads");
+        assert!(rows.is_empty(), "{channel} was classed already: {rows:?}");
+    }
+}
+
+/// The fake GitHub behind the index the cache sink already folds into.
+/// Replacing the service around a fresh index wouldn't rewire that sink,
+/// and the fills would fold somewhere nobody reads.
+fn documents_behind(state: &mut vibe_talk::state::AppState, github: &Arc<FakeGithub>) {
+    let index = Arc::clone(&state.documents.index);
+    state.documents = Arc::new(Service::new(index, github.clone(), 100, 1 << 20));
+}
+
+/// A configuration naming Ada as the owner. The fake numbers authors as
+/// it meets them, so Ada has to speak first in any fixture using this.
+fn owner_config() -> String {
+    testing::config_toml() + "\n[owner]\nuser_ids = [\"2000000000000000001\"]\n"
+}
+
+/// What the poster records when it opens the weekly thread itself.
+async fn record_own_weekly(
+    state: &vibe_talk::state::AppState,
+    channel: &ChannelId,
+    thread: &str,
+    root: &MessageId,
+) {
+    state
+        .store
+        .record_system_thread(
+            channel,
+            &vibe_talk::store::SystemThreadRecord {
+                thread_id: thread.to_owned(),
+                system: vibe_talk::system_threads::SystemThread {
+                    kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                    source: vibe_talk::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                },
+                week: Some("2026-12-21".to_owned()),
+                root_message_id: Some(root.clone()),
+            },
+        )
+        .await
+        .expect("the poster records its own root");
+}
+
+#[tokio::test]
+async fn a_definition_answers_sources_arent_documents_until_the_owner_joins() {
+    // `#3467`, whole. The unit is the mention, so one fixture has to
+    // carry all three shapes at once: a document only the answer linked,
+    // one the answer linked newest after ordinary conversation linked it
+    // first, and one nobody but a person touched. The weekly thread
+    // shares a channel with the ordinary document and not with the shared
+    // one's real mention, because a scope whose only mention was
+    // infrastructure claiming it anyway is a leak the global list can't
+    // show. The root's fixed title is the only signal anywhere.
+    use vibe_talk::threads::TimelineView::{Main, Thread};
+    let write = testing::WRITE_CHANNEL;
+    let (mut state, fake, _store) = testing::state_with_store_from_toml(&owner_config());
+    let github = Arc::new(FakeGithub::default());
+    for (name, unique) in [
+        ("shared", "sharedword"),
+        ("ordinary", "ordinaryword"),
+        ("system", "envelopeword"),
+    ] {
+        github.put(
+            &doc_key(name),
+            &format!("# {name}\n\nquokkaword and {unique} in {name}\n"),
+            "v1",
+        );
+    }
+    documents_behind(&mut state, &github);
+    let weekly = "3000000000000000001";
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    // Ada first, or she isn't the owner the configuration named.
+    fake.seed_at(
+        &ChannelId(READ_CHANNEL.to_owned()),
+        "Ada",
+        &system_doc_url("shared"),
+        SYSTEM_T0,
+    );
+    let channel = ChannelId(write.to_owned());
+    fake.seed_at(
+        &channel,
+        "Ada",
+        &system_doc_url("ordinary"),
+        SYSTEM_T0 + 10 * SYSTEM_MINUTE,
+    );
+    let root = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        &title,
+        weekly,
+        true,
+        None,
+        Some(SYSTEM_T0 + 20 * SYSTEM_MINUTE),
+    );
+    fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        &format!("Definition answer, from {}", system_doc_url("system")),
+        weekly,
+        false,
+        Some(&root),
+        Some(SYSTEM_T0 + 30 * SYSTEM_MINUTE),
+    );
+    // Newest of everything, and the only label the shared document has:
+    // an order, a time or a name taken from this mention is each a way
+    // of crediting the owner with reading he never did.
+    fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        &format!("[the envelope's label]({})", system_doc_url("shared")),
+        weekly,
+        false,
+        Some(&root),
+        Some(SYSTEM_T0 + 40 * SYSTEM_MINUTE),
+    );
+    let dir = testing::TempDir::new("documents-system");
+    let clock = testing::ManualClock::at(SYSTEM_T0 + 60 * SYSTEM_MINUTE);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    fill_document_views(
+        &state,
+        &clock,
+        &[
+            (READ_CHANNEL, Main, None),
+            (write, Main, None),
+            (write, Thread, Some(weekly)),
+        ],
+    )
+    .await;
+    assert_no_system_rows(&state, &[READ_CHANNEL, write]).await;
+    // The fold itself kept every link. Filtering there is the shortcut
+    // this fixture's last stage exists to catch, so the guard says the
+    // links really arrived before any surface is asked to hide them.
+    assert_eq!(state.documents.index.len(), 3, "a fill lost a link");
+    assert_eq!(
+        state
+            .documents
+            .index
+            .get(&doc_key("shared"))
+            .expect("folded")
+            .mentions
+            .len(),
+        2
+    );
+    let app = router(state.clone());
+
+    let body = get_ok(&app, "/api/v1/documents?limit=100").await;
+    assert_eq!(
+        document_files(&body, "documents"),
+        ["shared.md", "ordinary.md"],
+        "the answer's source listed, or its newest mention ordered the list: {body}"
+    );
+    assert_eq!(body["total"], 2, "{body}");
+    let shared = &body["documents"][0];
+    assert_eq!(shared["mention_count"], 1, "{body}");
+    assert_eq!(shared["first_mentioned_ms"], SYSTEM_T0, "{body}");
+    assert_eq!(shared["last_mentioned_ms"], SYSTEM_T0, "{body}");
+    assert_eq!(shared["mentions"][0]["channel_id"], READ_CHANNEL, "{body}");
+    assert_eq!(
+        shared["title"], "shared.md",
+        "a label only the envelope wrote named the row: {body}"
+    );
+    let body = get_ok(
+        &app,
+        &format!("/api/v1/documents?limit=100&channel={write}"),
+    )
+    .await;
+    assert_eq!(
+        document_files(&body, "documents"),
+        ["ordinary.md"],
+        "the channel whose only shared mention was infrastructure claimed it: {body}"
+    );
+    assert_eq!(body["total"], 1, "{body}");
+    assert_no_system_rows(&state, &[READ_CHANNEL, write]).await;
+
+    // The recent batch chooses from what a reader may see, in both its
+    // shapes. One place goes to the ordinary document, because the
+    // newest mention anybody may see is its; the batch after it names
+    // the shared one and nothing else, so no credentials went to a
+    // document only infrastructure linked.
+    let body = post_ok(
+        &app,
+        "/api/v1/documents/fetch-recent",
+        serde_json::json!({ "wait": true, "limit": 1 }),
+    )
+    .await;
+    assert_eq!(
+        document_files(&body, "fetched"),
+        ["ordinary.md"],
+        "the batch spent its one place inside the weekly thread: {body}"
+    );
+    let body = post_ok(
+        &app,
+        "/api/v1/documents/fetch-recent",
+        serde_json::json!({ "limit": 20 }),
+    )
+    .await;
+    assert_eq!(
+        document_files(&body, "attempts"),
+        ["shared.md"],
+        "the attempt list named infrastructure: {body}"
+    );
+    // Join the flight the batch queued, so the search below isn't racing it.
+    let body = post_ok(
+        &app,
+        "/api/v1/documents/fetch",
+        serde_json::json!({ "wait": true, "key": doc_key("shared") }),
+    )
+    .await;
+    assert_eq!(document_files(&body, "fetched"), ["shared.md"], "{body}");
+    assert_eq!(
+        *github.fetches.lock().expect("lock"),
+        2,
+        "a batch fetched the answer's source behind its answer"
+    );
+
+    // An explicit fetch by key stands exactly as it was. Holding the copy
+    // is what makes the search worth asking, since a copy nobody fetched
+    // can't surface however the filter is written.
+    let body = post_ok(
+        &app,
+        "/api/v1/documents/fetch",
+        serde_json::json!({ "wait": true, "key": doc_key("system") }),
+    )
+    .await;
+    assert_eq!(document_files(&body, "fetched"), ["system.md"], "{body}");
+    let detail = get_ok(
+        &app,
+        &format!("/api/v1/documents/{}", encoded(&doc_key("system"))),
+    )
+    .await;
+    assert!(
+        detail["content"]
+            .as_str()
+            .expect("content")
+            .contains("envelopeword"),
+        "{detail}"
+    );
+    let body = get_ok(&app, "/api/v1/documents/search?q=quokkaword").await;
+    assert_eq!(
+        body["searched"], 2,
+        "search examined a copy only the fold still holds: {body}"
+    );
+    let mut hits = document_files(&body, "hits");
+    hits.sort();
+    assert_eq!(hits, ["ordinary.md", "shared.md"], "{body}");
+    let body = get_ok(&app, "/api/v1/documents/search?q=envelopeword").await;
+    assert_eq!(body["searched"], 2, "{body}");
+    assert!(
+        document_files(&body, "hits").is_empty(),
+        "the answer's source taught search its own words: {body}"
+    );
+    // Scoped, the shared copy neither hits nor counts: its mention in
+    // this channel didn't survive, whatever the folded entry still says.
+    let body = get_ok(
+        &app,
+        &format!("/api/v1/documents/search?q=quokkaword&channel={write}"),
+    )
+    .await;
+    assert_eq!(body["searched"], 1, "{body}");
+    assert_eq!(document_files(&body, "hits"), ["ordinary.md"], "{body}");
+
+    // A sync from the current revision still reconciles the classed keys.
+    // Classification moves without the fold changing — this thread was
+    // classed from the copy, after the fold last moved — so a cursor
+    // that trusted fold revisions alone would keep a hidden document on
+    // the page for good, and keep the stripped row's old mentions beside it.
+    let revision = state.documents.index.revision();
+    let body = get_ok(
+        &app,
+        &format!("/api/v1/documents?since_revision={revision}"),
+    )
+    .await;
+    assert_eq!(body["revision"], revision, "{body}");
+    assert_eq!(
+        body["deleted"],
+        serde_json::json!([doc_key("system")]),
+        "{body}"
+    );
+    assert_eq!(
+        document_files(&body, "changed"),
+        ["shared.md"],
+        "the sync left the stripped row as the page held it: {body}"
+    );
+    assert_eq!(body["changed"][0]["mention_count"], 1, "{body}");
+    assert_eq!(body["changed"][0]["last_mentioned_ms"], SYSTEM_T0, "{body}");
+    assert_eq!(body["total"], 2, "{body}");
+
+    // The owner joins the thread, and everything comes back. This stage
+    // is the one that catches filtering in the fold: a link refused there
+    // could never return, however ordinary the thread later became.
+    fake.seed_thread_at(
+        &channel,
+        "Ada",
+        "Thanks, that definition works for me.",
+        weekly,
+        false,
+        Some(&root),
+        Some(SYSTEM_T0 + 50 * SYSTEM_MINUTE),
+    );
+    fill_document_views(&state, &clock, &[(write, Thread, Some(weekly))]).await;
+    let body = get_ok(&app, "/api/v1/documents?limit=100").await;
+    assert_eq!(
+        document_files(&body, "documents"),
+        ["ordinary.md", "system.md", "shared.md"],
+        "the owner's reply didn't bring the thread's documents back: {body}"
+    );
+    assert_eq!(body["total"], 3, "{body}");
+    let shared = &body["documents"][2];
+    assert_eq!(shared["mention_count"], 2, "{body}");
+    assert_eq!(
+        shared["last_mentioned_ms"],
+        SYSTEM_T0 + 40 * SYSTEM_MINUTE,
+        "{body}"
+    );
+    assert_eq!(body["documents"][1]["mention_count"], 1, "{body}");
+    // The copy search couldn't see is ordinary evidence now, and a sync
+    // from the current revision carries both classed keys back as changes.
+    let body = get_ok(&app, "/api/v1/documents/search?q=envelopeword").await;
+    assert_eq!(body["searched"], 3, "{body}");
+    assert_eq!(document_files(&body, "hits"), ["system.md"], "{body}");
+    let revision = state.documents.index.revision();
+    let body = get_ok(
+        &app,
+        &format!("/api/v1/documents?since_revision={revision}"),
+    )
+    .await;
+    let mut changed = document_files(&body, "changed");
+    changed.sort();
+    assert_eq!(changed, ["shared.md", "system.md"], "{body}");
+    assert!(
+        body["deleted"].as_array().expect("deleted").is_empty(),
+        "{body}"
+    );
+    assert_eq!(body["total"], 3, "{body}");
+}
+
+#[tokio::test]
+async fn a_threadless_root_still_takes_its_answers_documents_with_it() {
+    // `#3467` over `#3470`'s central Discord shape. Discord gives a
+    // top-level message no thread record until a thread exists, and the
+    // copy can still hold it that way beside replies naming both their
+    // thread and their root. The fold knows the reply's thread and
+    // nothing about the root, so the copy's join is the only thing that
+    // can class the mention.
+    use vibe_talk::threads::TimelineView::{Main, Thread};
+    let write = testing::WRITE_CHANNEL;
+    let (mut state, fake, _store) = testing::state_with_store();
+    let github = Arc::new(FakeGithub::default());
+    documents_behind(&mut state, &github);
+    let channel = ChannelId(write.to_owned());
+    let weekly = "3000000000000000001";
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    fake.seed_at(&channel, "Ada", &system_doc_url("ordinary"), SYSTEM_T0);
+    let root = fake.seed_at(
+        &channel,
+        "agent-bot",
+        &title,
+        SYSTEM_T0 + 10 * SYSTEM_MINUTE,
+    );
+    let answer = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        &format!("Definition answer, from {}", system_doc_url("system")),
+        weekly,
+        false,
+        Some(&root),
+        Some(SYSTEM_T0 + 20 * SYSTEM_MINUTE),
+    );
+    let dir = testing::TempDir::new("documents-threadless");
+    let clock = testing::ManualClock::at(SYSTEM_T0 + 60 * SYSTEM_MINUTE);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    fill_document_views(
+        &state,
+        &clock,
+        &[(write, Main, None), (write, Thread, Some(weekly))],
+    )
+    .await;
+    assert_no_system_rows(&state, &[write]).await;
+    // The shape, proved from the copy rather than assumed from the seeds.
+    let held_root = state
+        .message_cache
+        .held_message(&channel, &root)
+        .await
+        .expect("the copy holds the root");
+    assert!(
+        held_root.thread.is_none(),
+        "the fixture's root gained a thread: {held_root:?}"
+    );
+    let held_answer = state
+        .message_cache
+        .held_message(&channel, &answer)
+        .await
+        .expect("the copy holds the answer");
+    assert_eq!(
+        held_answer.thread.as_ref().map(|thread| (
+            thread.id.as_str(),
+            thread.root_message_id.clone(),
+            thread.is_root
+        )),
+        Some((weekly, Some(root.clone()), false)),
+        "{held_answer:?}"
+    );
+    assert_eq!(state.documents.index.len(), 2, "a fill lost a link");
+
+    let app = router(state.clone());
+    let body = get_ok(&app, "/api/v1/documents?limit=100").await;
+    assert_eq!(
+        document_files(&body, "documents"),
+        ["ordinary.md"],
+        "the joined thread's answer still made a document: {body}"
+    );
+    assert_eq!(body["total"], 1, "{body}");
+    assert_no_system_rows(&state, &[write]).await;
+}
+
+#[tokio::test]
+async fn a_forum_name_takes_the_roots_own_link_and_hashtag_with_it() {
+    // `#3467`. Discord names a forum thread apart from its first message,
+    // and that first message is where a root mention lives: the fold
+    // records no thread for any root, so nothing in the entry itself
+    // places this link. The name the copy kept, and the root id beside
+    // it, have to do the whole job. A hashtag rides in the same root,
+    // since the label scan excludes by the same classification and an
+    // unanswered-looking root is exactly where its SQL could part ways
+    // with layout.
+    use vibe_talk::chat::ChatClient as _;
+    use vibe_talk::threads::TimelineView::{Main, Thread, Threads};
+    let write = testing::WRITE_CHANNEL;
+    let (mut state, fake, _store) = testing::state_with_store();
+    let github = Arc::new(FakeGithub::default());
+    documents_behind(&mut state, &github);
+    let channel = ChannelId(write.to_owned());
+    let dir = testing::TempDir::new("documents-forum");
+    let clock = testing::ManualClock::at(SYSTEM_T0 + 60 * SYSTEM_MINUTE);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    fake.mark_thread_container(&channel);
+    let ordinary_root = fake.seed_thread_at(
+        &channel,
+        "Ada",
+        &format!("ordinary work #kvm {}", system_doc_url("ordinary")),
+        "9001",
+        true,
+        None,
+        Some(SYSTEM_T0),
+    );
+    let weekly_title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let rooted = fake
+        .open_thread(
+            &channel,
+            &weekly_title,
+            &format!(
+                "what does a widget mean? #forumenvelope {}",
+                system_doc_url("system")
+            ),
+            None,
+        )
+        .await
+        .expect("the forum opens it");
+    let root = rooted.id.clone();
+    let weekly = root.0.clone();
+    fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "Definition answer: a gate is the validation run.",
+        &weekly,
+        false,
+        Some(&root),
+        None,
+    );
+    fake.seed_thread_at(
+        &channel,
+        "Ada",
+        "an ordinary reply",
+        "9001",
+        false,
+        Some(&ordinary_root),
+        None,
+    );
+    fill_document_views(
+        &state,
+        &clock,
+        &[
+            (write, Threads, None),
+            (write, Main, None),
+            (write, Thread, Some(&weekly)),
+            (write, Thread, Some("9001")),
+        ],
+    )
+    .await;
+    assert_no_system_rows(&state, &[write]).await;
+    // Guards: the copy holds a root whose own words class nothing, and
+    // the fold placed its link in no thread at all.
+    let held = state
+        .message_cache
+        .held_message(&channel, &root)
+        .await
+        .expect("the copy holds the forum root");
+    assert!(
+        held.content.contains("what does a widget mean?"),
+        "{held:?}"
+    );
+    let folded = state
+        .documents
+        .index
+        .get(&doc_key("system"))
+        .expect("the fill folded the root's link");
+    assert_eq!(folded.mentions.len(), 1, "{folded:?}");
+    assert_eq!(folded.mentions[0].message_id, root.0, "{folded:?}");
+    assert_eq!(
+        folded.mentions[0].thread_id, None,
+        "the fold placed a root in a thread: {folded:?}"
+    );
+
+    let app = router(state.clone());
+    let body = get_ok(&app, "/api/v1/documents?limit=100").await;
+    assert_eq!(
+        document_files(&body, "documents"),
+        ["ordinary.md"],
+        "the forum name didn't take the root's link: {body}"
+    );
+    assert_eq!(body["total"], 1, "{body}");
+    let body = get_ok(&app, "/api/v1/labels").await;
+    let labels: Vec<(&str, u64)> = body["labels"]
+        .as_array()
+        .expect("labels")
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().expect("a name"),
+                row["count"].as_u64().expect("a count"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [("kvm", 1)],
+        "the root's hashtag counted, or the ordinary one didn't: {body}"
+    );
+    assert_no_system_rows(&state, &[write]).await;
+}
+
+#[tokio::test]
+async fn a_cold_cache_answers_from_the_own_record_and_the_fold_alone() {
+    // `#3467` with no message cache at all: a restart that kept its fold
+    // and its store, and lost or never had a copy. Nothing can place a
+    // message here, so the row the poster recorded and the ids the fold
+    // itself holds are the whole classification — the root by its own
+    // id, since a root mention names no thread, and the reply by the
+    // thread the fold recorded. A document nothing mentions stands
+    // beside them, because an entry the fetch route admitted isn't
+    // infrastructure either.
+    let write = testing::WRITE_CHANNEL;
+    let dir = testing::TempDir::new("documents-cold");
+    let path = dir.path().join("documents.json");
+    {
+        let index = Index::load(Vec::new(), path.clone()).expect("a fresh fold");
+        index.apply_message(
+            write,
+            "ordinary-message",
+            Some(SYSTEM_T0),
+            "Ada",
+            None,
+            &system_doc_url("ordinary"),
+        );
+        index.apply_message(
+            write,
+            "weekly-root",
+            Some(SYSTEM_T0 + 10 * SYSTEM_MINUTE),
+            "vibe-talk",
+            None,
+            &format!(
+                "this week's definitions, from {}",
+                system_doc_url("rootdoc")
+            ),
+        );
+        index.apply_message(
+            write,
+            "weekly-answer",
+            Some(SYSTEM_T0 + 20 * SYSTEM_MINUTE),
+            "agent-bot",
+            Some("weekly-thread"),
+            &format!("Definition answer, from {}", system_doc_url("system")),
+        );
+        assert!(
+            index.register_key(&doc_key("unmentioned")).is_some(),
+            "the key didn't register"
+        );
+    }
+    let (mut state, _fake, _store) = testing::state_with_store();
+    assert!(state.message_cache.cache().is_none(), "a cache stood open");
+    let github = Arc::new(FakeGithub::default());
+    for (name, unique) in [
+        ("ordinary", "ordinaryword"),
+        ("unmentioned", "unmentionedword"),
+        ("rootdoc", "rootword"),
+        ("system", "envelopeword"),
+    ] {
+        github.put(
+            &doc_key(name),
+            &format!("# {name}\n\nquokkaword and {unique} in {name}\n"),
+            "v1",
+        );
+    }
+    let index = Arc::new(Index::load(Vec::new(), path).expect("the fold reloads"));
+    assert_eq!(index.len(), 4, "the reloaded fold lost an entry");
+    state.documents = Arc::new(Service::new(index, github.clone(), 100, 1 << 20));
+    record_own_weekly(
+        &state,
+        &ChannelId(write.to_owned()),
+        "weekly-thread",
+        &MessageId("weekly-root".to_owned()),
+    )
+    .await;
+    let app = router(state.clone());
+
+    let body = get_ok(&app, "/api/v1/documents?limit=100").await;
+    assert_eq!(
+        document_files(&body, "documents"),
+        ["unmentioned.md", "ordinary.md"],
+        "the own record didn't take the root and the reply, or it took more: {body}"
+    );
+    assert_eq!(body["total"], 2, "{body}");
+    assert_eq!(body["documents"][0]["mention_count"], 0, "{body}");
+    // A sync from the current revision deletes both hidden keys, the
+    // root's included, where a fold-only cursor would leave them standing.
+    let revision = state.documents.index.revision();
+    let body = get_ok(
+        &app,
+        &format!("/api/v1/documents?since_revision={revision}"),
+    )
+    .await;
+    let mut deleted: Vec<String> = body["deleted"]
+        .as_array()
+        .expect("deleted")
+        .iter()
+        .map(|key| key.as_str().expect("a key").to_owned())
+        .collect();
+    deleted.sort();
+    assert_eq!(deleted, [doc_key("rootdoc"), doc_key("system")], "{body}");
+    assert_eq!(body["total"], 2, "{body}");
+
+    // The batch takes what stands, mention-less entry included, and
+    // spends nothing on either hidden document.
+    let body = post_ok(
+        &app,
+        "/api/v1/documents/fetch-recent",
+        serde_json::json!({ "wait": true, "limit": 20 }),
+    )
+    .await;
+    assert_eq!(
+        document_files(&body, "fetched"),
+        ["ordinary.md", "unmentioned.md"],
+        "{body}"
+    );
+    assert_eq!(*github.fetches.lock().expect("lock"), 2);
+    // Explicit fetches still hold both copies, and search still won't
+    // examine them: the row alone decides it, with no copy to ask.
+    for name in ["rootdoc", "system"] {
+        let body = post_ok(
+            &app,
+            "/api/v1/documents/fetch",
+            serde_json::json!({ "wait": true, "key": doc_key(name) }),
+        )
+        .await;
+        assert_eq!(
+            document_files(&body, "fetched"),
+            [format!("{name}.md")],
+            "{body}"
+        );
+    }
+    let body = get_ok(&app, "/api/v1/documents/search?q=quokkaword").await;
+    assert_eq!(body["searched"], 2, "{body}");
+    let mut hits = document_files(&body, "hits");
+    hits.sort();
+    assert_eq!(hits, ["ordinary.md", "unmentioned.md"], "{body}");
+    for word in ["rootword", "envelopeword"] {
+        let body = get_ok(&app, &format!("/api/v1/documents/search?q={word}")).await;
+        assert_eq!(body["searched"], 2, "{body}");
+        assert!(document_files(&body, "hits").is_empty(), "{word}: {body}");
+    }
+}

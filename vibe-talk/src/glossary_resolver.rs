@@ -2852,14 +2852,30 @@ async fn resolve_seed(
     let doc_query = crate::search_query::parse(&selected);
     // The glossary's evidence is every channel's (`#3417` scopes only
     // the Documents view). Cross-channel scope is a candidate class of
-    // its own, so this move doesn't quietly narrow it.
-    let mut doc_search = state.documents.search_documents(&doc_query, 5, None);
+    // its own, so this move doesn't quietly narrow it. `#3467`: the
+    // copies examined are the ones a reader may see, because a
+    // definition answer's source mustn't teach the next definition
+    // through the copy it caused to be fetched. A store that can't
+    // answer leaves this bucket empty and says so in the log, rather
+    // than failing a lookup the other evidence can still settle.
+    let visible = match ops::document_view(state, policy.caller).await {
+        Ok(view) => view.entries,
+        Err(error) => {
+            tracing::warn!(error = %error, "document evidence unavailable");
+            Vec::new()
+        }
+    };
+    let mut doc_search = state
+        .documents
+        .search_documents(&doc_query, 5, None, &visible);
     let space_form = selected.replace('-', " ").trim().to_owned();
     if space_form != selected {
-        let extra =
-            state
-                .documents
-                .search_documents(&crate::search_query::parse(&space_form), 5, None);
+        let extra = state.documents.search_documents(
+            &crate::search_query::parse(&space_form),
+            5,
+            None,
+            &visible,
+        );
         for hit in extra.hits {
             if doc_search.hits.len() < 5 && !doc_search.hits.iter().any(|held| held.key == hit.key)
             {
@@ -2939,7 +2955,7 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
             return seed_error(
                 bare_node(&selected, Status::Unattempted(Unattempted::NoModel), true),
                 ResolveError::NotAvailable,
-            )
+            );
         }
         Err(other) => {
             let mut node = bare_node(&selected, Status::Dangling(Dangling::LookupError), true);
@@ -3360,6 +3376,17 @@ pub struct ExtractedDefinition {
 /// yet. A model failure is an error rather than a miss, because the daily
 /// job has to record it visibly instead of quietly asking again.
 ///
+/// A question standing in a recorded definition thread is read from that
+/// thread explicitly (`#3467`), cache only and whole. That's the
+/// load-bearing counter-case to every other exclusion in the slice: a
+/// term search with system included would also return the envelope that
+/// asked, and one without it — which is what #3468 makes search — would
+/// never find the answer at all. Reading the thread needs no flag,
+/// because the question itself names where the answer belongs. A
+/// question nothing can place in such a thread keeps the term search,
+/// with system hits dropped from what it found, so infrastructure only
+/// ever teaches the glossary through the thread recorded for it.
+///
 /// # Errors
 ///
 /// A sentence naming the search or model failure, with no upstream text the
@@ -3378,32 +3405,67 @@ pub async fn extract_reply(
     let channel = ops::allowed_channel(state, channel_id)
         .await
         .map_err(|error| error.to_string())?;
-    let (hits, reached) = search_reply_pages(budget, asked_ms, spend, |below_ms| {
-        let channel = channel.clone();
-        async move {
-            crate::server_search::search(
-                state,
-                caller,
-                vec![channel],
-                &crate::server_search::Ask {
-                    q: term.to_owned(),
-                    tz: None,
-                    below_ms,
-                    limit: Some(50),
-                },
-            )
-            .await
-            .map(|answer| ReplyPage {
-                hits: answer.hits,
-                resume_below_ms: answer.resume_below_ms,
-            })
-            .map_err(|error| format!("searching for the agent reply failed: {error}"))
+    let recorded = match question_id {
+        Some(question_id) => {
+            ops::definition_thread_for_question(state, caller, &channel.id, question_id)
+                .await
+                .map_err(|error| format!("placing the glossary question failed: {error}"))?
         }
-    })
-    .await?;
-    if !reached {
-        return Err("reply search didn't reach the question within its page bound".to_owned());
-    }
+        None => None,
+    };
+    let hits = if let Some(thread) = recorded {
+        // The thread whole, then the term: a weekly thread carries
+        // every term the week asked about, and showing the model the
+        // earliest answers whatever they define would spend its three
+        // calls before this term's turn. The scan counts its time and
+        // no search, as a lookup's thread scan does.
+        let started = std::time::Instant::now();
+        let needle = crate::glossary_query::match_fold(term);
+        let hits: Vec<Message> = ops::held_thread_messages(state, &channel.id, &thread)
+            .await
+            .into_iter()
+            .filter(|message| {
+                crate::glossary_query::bounded_contains(
+                    &crate::glossary_query::match_fold(&message.content),
+                    &needle,
+                )
+            })
+            .collect();
+        spend.retrieval_ms = spend
+            .retrieval_ms
+            .saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        hits
+    } else {
+        let (hits, reached) = search_reply_pages(budget, asked_ms, spend, |below_ms| {
+            let channel = channel.clone();
+            async move {
+                crate::server_search::search(
+                    state,
+                    caller,
+                    vec![channel],
+                    &crate::server_search::Ask {
+                        q: term.to_owned(),
+                        tz: None,
+                        below_ms,
+                        limit: Some(50),
+                    },
+                )
+                .await
+                .map(|answer| ReplyPage {
+                    hits: answer.hits,
+                    resume_below_ms: answer.resume_below_ms,
+                })
+                .map_err(|error| format!("searching for the agent reply failed: {error}"))
+            }
+        })
+        .await?;
+        if !reached {
+            return Err("reply search didn't reach the question within its page bound".to_owned());
+        }
+        ops::without_system_messages(state, caller, &channel.id, hits)
+            .await
+            .map_err(|error| format!("classifying the reply search failed: {error}"))?
+    };
     // Where the provider names its coding agents, only they can answer.
     // Replies to the question come first, then the earliest mentions: a
     // later usage mustn't hide the definition that answered it.

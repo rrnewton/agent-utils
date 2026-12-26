@@ -11972,8 +11972,9 @@ pub struct CatchupPeriodFacts {
 pub struct CatchupFetch {
     /// The channel read, as configured here.
     pub channel: ChannelInfo,
-    /// The window's messages, oldest first, placeholders excluded, bridge
-    /// warnings kept, and the request's period and bounds already applied.
+    /// The window's messages, oldest first, placeholders and unsurfaced
+    /// system traffic excluded, bridge warnings kept, and the request's
+    /// period and bounds already applied.
     pub messages: Vec<Message>,
     /// Which of `messages` count as read (dismissed, his own settled read, or a bridge warning).
     pub read: std::collections::HashSet<MessageId>,
@@ -11983,6 +11984,22 @@ pub struct CatchupFetch {
     /// counted here over the whole walk, before the limit and any period cut
     /// it. A saved daily window carries this number, not its period's.
     pub noise_hidden: usize,
+    /// System messages inside the request's bounds, excluded from
+    /// `messages` and counted here (`#3467`). Bounds-aware — the period,
+    /// `since_ms` and any named ids all narrow it, under the same rules
+    /// that cut the window — and counted before the message limit, unlike
+    /// `noise_hidden` above, which counts the whole walk. Daily therefore
+    /// never claims a definition exchange from outside its day, and a
+    /// capped window still names the infrastructure its limit didn't
+    /// leave room to show. The walk's own bound still applies, as it does
+    /// to placeholders: traffic the cache walk never reached isn't
+    /// counted, because nothing here saw it.
+    pub system_hidden: usize,
+    /// The classification the window was cleaned by (`#3467`), carried so
+    /// a citation the cache resolves outside the window answers to the
+    /// same view — fill evidence included — rather than a second
+    /// resolution that could disagree with the gate.
+    pub classification: crate::classification::Classification,
     /// The period's coverage and noise, where the request named a period.
     pub period: Option<CatchupPeriodFacts>,
     /// Whether filling a thread's missing older pages stopped on a refused or
@@ -12035,6 +12052,22 @@ pub enum CatchupFill {
 /// what it covers. Noise is counted and left out, as in [`recap`]; the read
 /// set is [`dismissed_within`]'s, the same source of truth as the page.
 ///
+/// System traffic never enters the window (`#3467`), whatever the request
+/// names: no field here can ask for it, a thread scope naming a weekly
+/// thread and message ids naming its envelope included. One gate beside
+/// the placeholder drop, before the message cap, is the whole of it, so
+/// the summary, its citations, the answer packet, the warm-up and the
+/// metric's denominators all read a window that's already clean rather
+/// than each remembering a filter. The classification is the resolved
+/// one the raw surfaces ask, taught what this walk holds — a thread
+/// detail from its held root, the hub's copies and any fill page's
+/// summaries, a channel window from the roots the hub alone holds — with
+/// partial push texts teaching nothing, as everywhere. A thread the
+/// owner has joined is ordinary and stands whole. Transcripts aren't
+/// touched: they were never excluded here, which is exactly why system
+/// needed its own gate rather than a copied retain, and deciding what a
+/// summary owes a trace is its own question.
+///
 /// A thread fill (`#1761 vibe-talk-discuss-99-message-cap`) applies to a
 /// whole thread and nothing else. When the held walk stops short of the
 /// thread's start (or holds nothing of it), the missing older pages come
@@ -12078,7 +12111,6 @@ pub async fn catchup_fetch(
     // cache, a verified route) decide what stands. Flat is composed as the cache holds it: Main's walk, plus the
     // held replies of every thread rooted in it (the cache has no Flat scope of its own
     // on most shapes).
-    let _ = caller;
     let (mut held, walk_unproven) = if whole_thread {
         catchup_walk_scope(state, &channel.id, TimelineView::Thread, thread_id, target).await
     } else if view == TimelineView::Main {
@@ -12119,6 +12151,12 @@ pub async fn catchup_fetch(
     // ordinary timeline read in band to the start.
     let mut fetch_blocked = false;
     let mut fetch_pending = false;
+    // What a fill page proved beyond its messages (`#3467`): the summaries
+    // a forum thread's held name stands in, what the provider counted
+    // from, and which rows nobody proved whole. Dropping them here was
+    // how a cold-cache forum thread could fill whole and still read as
+    // conversation, since its root's own text isn't the title.
+    let mut fill_pages: Vec<crate::threads::TimelinePage> = Vec::new();
     if whole_thread
         && request.fill == CatchupFill::Step
         && (truncation.is_truncated() || held.is_empty())
@@ -12154,10 +12192,17 @@ pub async fn catchup_fetch(
                 limit: MAX_PAGE,
             };
             match timeline(state, caller, channel_id, &page_request).await {
-                Ok((_, page)) => {
+                Ok((_, mut page)) => {
                     let more = page.has_more;
                     let empty_page = page.messages.is_empty();
-                    held.extend(page.messages);
+                    // A row the copy already held whole isn't partial
+                    // because a served copy of it was: the dedup below
+                    // keeps the held one, and teaching skips by id.
+                    let held_ids: std::collections::HashSet<&str> =
+                        held.iter().map(|message| message.id.as_str()).collect();
+                    page.partial.retain(|id| !held_ids.contains(id.as_str()));
+                    held.extend(page.messages.iter().cloned());
+                    fill_pages.push(page);
                     held.sort_by_key(|message| {
                         (message.created_ms().unwrap_or(i64::MAX), message.id.clone())
                     });
@@ -12183,24 +12228,109 @@ pub async fn catchup_fetch(
             }
         }
     }
-    // Held messages arrive unstamped and unmarked, as the cache holds them: stamp and mark
-    // them as every served answer's are, before anything downstream prints their fields.
-    let noise = crate::noise::filter_for(state, &channel.id).await;
-    stamp(state, &mut held);
-    noise.mark(&mut held);
     // Pages arrive newest first, each oldest-first within itself; one sort puts the whole
     // window oldest-first however the walk was paged, as in `recap`.
     held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     held.dedup_by(|next, kept| next.id == kept.id);
+    // `#3467`: one resolved classification for the whole walk, taught
+    // everything the walk and any fill actually hold. The base is the
+    // store plus the copy's snapshot — title candidates, forum names,
+    // carried classes and joins — and the teaching is the raw surfaces'
+    // own: a thread detail may reach neither its root nor the owner's
+    // reply, so its held root, thread record and the hub's copies count,
+    // while a channel window asks the hub for the roots only it holds.
+    // Fill summaries ride in the evidence page beside the messages,
+    // counted threads and partial ids included, because a cold cache's
+    // forum name stands nowhere else. Surfacing runs over all of it, so
+    // a thread the owner joined below this window still stands ordinary.
+    let writes = Writes::for_caller(caller);
+    let mut classification = classification_base(state, &channel.id, writes).await?;
+    let evidence = crate::threads::TimelinePage {
+        messages: held.clone(),
+        threads: fill_pages
+            .iter()
+            .flat_map(|page| page.threads.iter().chain(page.thread.iter()))
+            .cloned()
+            .collect(),
+        counted_threads: fill_pages
+            .iter()
+            .any(|page| page.counted_threads.is_some())
+            .then(|| {
+                fill_pages
+                    .iter()
+                    .flat_map(|page| page.counted_threads.iter().flatten())
+                    .cloned()
+                    .collect()
+            }),
+        partial: fill_pages
+            .iter()
+            .flat_map(|page| page.partial.iter())
+            .cloned()
+            .collect(),
+        ..crate::threads::TimelinePage::default()
+    };
+    match thread_id {
+        Some(thread_id) => {
+            teach_thread_page(
+                state,
+                &channel.id,
+                &mut classification,
+                &evidence,
+                thread_id,
+                writes,
+            )
+            .await?;
+        }
+        None => {
+            teach_page(state, &channel.id, &mut classification, &evidence, writes).await?;
+        }
+    }
+    // Held messages arrive unstamped and unmarked, as the cache holds them: stamp and mark
+    // them as every served answer's are, before anything downstream prints their fields.
+    // The classification stamps first and noise reads the taught view, so
+    // a placeholder in a thread this walk surfaced counts as one and a
+    // "Working…" inside infrastructure takes no noise kind at all.
+    stamp(state, &mut held);
+    classification.stamp_messages(&mut held);
+    noise_for(state, &channel.id, &classification)
+        .await
+        .mark(&mut held);
     let noise_ms: Vec<i64> = held
         .iter()
         .filter(|m| m.placeholder())
         .filter_map(|m| m.created_ms())
         .collect();
     let noise_hidden = held.iter().filter(|message| message.placeholder()).count();
+    // `#3467`: the system gate itself, beside the placeholder drop and
+    // before the cap below. Coverage counts first, over the whole walk
+    // but inside the request's bounds — the period drops a timeless
+    // message, `since_ms` keeps one, and named ids name exactly their
+    // set, each as the cuts further down have it — so infrastructure
+    // past the limit still gets named and traffic outside the bounds
+    // never does. Nothing about the scope is an exception: a thread
+    // scope naming the weekly thread and ids naming its envelope both
+    // arrive here and both leave.
+    let named: Option<std::collections::HashSet<&str>> = request
+        .message_ids
+        .map(|ids| ids.iter().map(|id| id.0.as_str()).collect());
+    let inside_bounds = |message: &Message| {
+        request
+            .period
+            .is_none_or(|wanted| message.created_ms().is_some_and(|at| wanted.contains(at)))
+            && request
+                .since_ms
+                .is_none_or(|since| message.created_ms().is_none_or(|at| at >= since))
+            && named
+                .as_ref()
+                .is_none_or(|named| named.contains(message.id.0.as_str()))
+    };
+    let system_hidden = held
+        .iter()
+        .filter(|message| classification.is_system_message(message) && inside_bounds(message))
+        .count();
     let mut messages: Vec<Message> = held
         .into_iter()
-        .filter(|message| !message.placeholder())
+        .filter(|message| !message.placeholder() && !classification.is_system_message(message))
         .collect();
     if messages.len() > target {
         messages = messages.split_off(messages.len() - target);
@@ -12209,7 +12339,7 @@ pub async fn catchup_fetch(
     // Daily's truncation rule reads this count, not what survived.
     let fetched_count = messages.len();
     let mut read: std::collections::HashSet<MessageId> =
-        dismissed_within(state, caller, &channel.id, &messages, None)
+        dismissed_within(state, caller, &channel.id, &messages, Some(&classification))
             .await?
             .into_iter()
             .collect();
@@ -12267,6 +12397,8 @@ pub async fn catchup_fetch(
         read,
         truncation,
         noise_hidden,
+        system_hidden,
+        classification,
         period,
         fetch_blocked,
         fetch_pending,
@@ -12330,8 +12462,10 @@ async fn catchup_walk_scope(
         thread: thread_id.map(str::to_owned),
         limit: usize::from(MAX_PAGE),
     };
-    // Catchup's window, whole: an empty set keeps its rows, its proof and
-    // its truncation exactly as they were.
+    // Catchup's walk, raw: an empty set keeps its rows, its proof and
+    // its truncation exactly as they were, because the system gate
+    // stands in `catchup_fetch` where coverage can count what it drops
+    // (`#3467`), and extraction reads a recorded thread through here.
     let Some(stale) = state
         .message_cache
         .stale_timeline(channel_id, &ask, &Excluded::default())
@@ -12387,6 +12521,166 @@ async fn catchup_walk_scope(
         }
     }
     (held, truncated)
+}
+
+/// The cache-resolved messages behind citations outside a catchup window,
+/// without system traffic (`#3467`).
+///
+/// The fetch's gate cleans the window, but an answer can still name an id
+/// the window never carried — from the summary an Update keeps as
+/// background, say — and the cache lookup behind
+/// `OutsideCites::CacheResolved` passes no thread and asks no class.
+/// Resolving such an envelope would put infrastructure back into the
+/// packet through the one door the gate doesn't stand in. The lookup
+/// therefore answers to the fetch's own classification, taught the
+/// messages it found and the roots the copy or hub holds for them, since
+/// an outside reply may name a root this walk never met. Transcripts
+/// stand, as they do in the window.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer the
+/// teaching's surfacing half.
+pub(crate) async fn catchup_outside_messages(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    fetched: &CatchupFetch,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, Message>, OpError> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let mut found = state
+        .message_cache
+        .held_messages(&fetched.channel.id, None, ids)
+        .await;
+    if found.is_empty() {
+        return Ok(found);
+    }
+    let mut classification = fetched.classification.clone();
+    let messages: Vec<Message> = found.values().cloned().collect();
+    teach_messages_with_held_roots(
+        state,
+        &fetched.channel.id,
+        &mut classification,
+        &messages,
+        None,
+        Writes::for_caller(caller),
+    )
+    .await?;
+    found.retain(|_, message| !classification.is_system_message(message));
+    Ok(found)
+}
+
+/// `messages` without the system traffic among them, classed whole
+/// (`#3467`): what reply extraction's term search answers to where no
+/// recorded thread stands. The resolved base alone isn't enough here,
+/// since a hit may be a reply whose root only the copy or the hub holds,
+/// so the hits teach the view with their held roots before any of them
+/// is judged.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+pub(crate) async fn without_system_messages(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel: &ChannelId,
+    messages: Vec<Message>,
+) -> Result<Vec<Message>, OpError> {
+    if messages.is_empty() {
+        return Ok(messages);
+    }
+    let writes = Writes::for_caller(caller);
+    let mut classification = classification_base(state, channel, writes).await?;
+    teach_messages_with_held_roots(state, channel, &mut classification, &messages, None, writes)
+        .await?;
+    Ok(messages
+        .into_iter()
+        .filter(|message| !classification.is_system_message(message))
+        .collect())
+}
+
+/// The recorded definition thread a glossary question stands in, where it
+/// stands in one (`#3467`).
+///
+/// Recorded means the resolved classification holds a glossary row for
+/// the thread — the store's own record, a validated envelope's, or the
+/// title the copy proves — on either side of surfacing, since the
+/// request loop still needs the week's thread after the owner joins it.
+/// The question is placed from every half that can name it: the held
+/// copy's own thread, the copy's and hub's placement for its id, and the
+/// root a row or join names, because a Discord root can stand threadless
+/// beside replies that name both halves and an envelope the cache
+/// doesn't hold whole may still sit in the hub. A question nothing can
+/// place answers `None`, and extraction keeps its term search: guessing
+/// a week from the clock would read a thread nobody recorded this
+/// question in, and #3455 owns the week arithmetic when the loop posts.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+pub(crate) async fn definition_thread_for_question(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel: &ChannelId,
+    question_id: &str,
+) -> Result<Option<String>, OpError> {
+    let writes = Writes::for_caller(caller);
+    let mut classification = classification_base(state, channel, writes).await?;
+    let id = MessageId(question_id.to_owned());
+    let held = state.message_cache.held_message(channel, &id).await;
+    match &held {
+        Some(message) => {
+            teach_messages_with_held_roots(
+                state,
+                channel,
+                &mut classification,
+                std::slice::from_ref(message),
+                None,
+                writes,
+            )
+            .await?;
+        }
+        None => surface_all_held(state, channel, &mut classification, writes).await?,
+    }
+    let placed = placed_threads(state, channel, std::slice::from_ref(&id)).await;
+    let candidates = [
+        held.as_ref()
+            .and_then(|message| message.thread.as_ref().map(|thread| thread.id.clone())),
+        placed.get(question_id).cloned().flatten(),
+        classification.thread_of_root(question_id),
+    ];
+    Ok(candidates.into_iter().flatten().find(|thread| {
+        classification
+            .system_row(thread)
+            .or_else(|| classification.surfaced_row(thread))
+            .is_some_and(|row| row.system.kind == crate::system_threads::GLOSSARY_DEFINITIONS)
+    }))
+}
+
+/// One thread as the copy holds it, whole and unfiltered (`#3467`): what
+/// reply extraction reads where a question stands in a recorded
+/// definition thread. Cache only, under the catchup walk's own bounds
+/// and gates, because the term search it replaces never called a
+/// provider either; a cold copy answers empty rather than fetching.
+pub(crate) async fn held_thread_messages(
+    state: &AppState,
+    channel: &ChannelId,
+    thread_id: &str,
+) -> Vec<Message> {
+    let (mut held, _) = catchup_walk_scope(
+        state,
+        channel,
+        crate::threads::TimelineView::Thread,
+        Some(thread_id),
+        MAX_RECAP_MESSAGES,
+    )
+    .await;
+    held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
+    held.dedup_by(|next, kept| next.id == kept.id);
+    stamp(state, &mut held);
+    held
 }
 
 // --- the recap: a window labelled with what the owner has read --------------------------------
@@ -14660,6 +14954,21 @@ pub async fn resolve_short_ref(
 /// Every hashtag label in the loaded history, counted, with the groups
 /// (`#1825`). Read scope. Counts aggregate the server's held copy across every
 /// channel it answers for; grouped spellings fold into their display.
+///
+/// System traffic counts toward nothing here (`#3467`), and no flag
+/// reaches the counts: the menu-label list follows the page's toggle
+/// because it's a view of one channel, while a tally that changed with
+/// a display setting would describe no history in particular. Each
+/// channel resolves the same classification its raw surfaces ask —
+/// store rows, the copy's title candidates and forum names, surfacing
+/// from held replies — and the scan excludes in SQL before its budget,
+/// so a definition thread can't spend the rows an ordinary label
+/// needed. Transcripts keep counting, as their menu labels keep
+/// standing: a label is the owner's choice about a message, and only
+/// infrastructure leaves. A store that can't answer refuses the whole
+/// tally rather than counting infrastructure exactly when something's
+/// wrong; a channel whose copy can't be scanned still just contributes
+/// nothing, as it always has.
 pub async fn labels(state: &AppState) -> Result<Labels, OpError> {
     let groups = state.store.label_groups().await?;
     let index = crate::labels::GroupIndex::new(
@@ -14675,22 +14984,34 @@ pub async fn labels(state: &AppState) -> Result<Labels, OpError> {
         .map(|group| (group.display.clone(), group.id))
         .collect();
     let channels = channels(state).await;
+    // One resolved classification per channel, before any scan spends
+    // its budget. Memory, as the other copy reads write: a tally
+    // records nothing, though a surfacing it derives is still noted in
+    // this process.
+    let mut excluded_by_channel = Vec::with_capacity(channels.len());
+    for channel in &channels {
+        let classification = resolved_classification(state, &channel.id, Writes::Memory).await?;
+        excluded_by_channel.push(excluded_system(&classification, false));
+    }
     let sink = Arc::clone(&state.message_cache);
-    let scans = channels.iter().map(|channel| {
-        let sink = Arc::clone(&sink);
-        let id = channel.id.clone();
-        // `#2279`: the channel's menu labels count with the typed ones.
-        let manual = state
-            .manual_labels
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .channel(id.as_str());
-        async move {
-            tokio::task::spawn_blocking(move || sink.label_counts(&id, &manual))
-                .await
-                .unwrap_or(Err(crate::cache::search::SearchRefusal::NoCache))
-        }
-    });
+    let scans = channels
+        .iter()
+        .zip(excluded_by_channel)
+        .map(|(channel, excluded)| {
+            let sink = Arc::clone(&sink);
+            let id = channel.id.clone();
+            // `#2279`: the channel's menu labels count with the typed ones.
+            let manual = state
+                .manual_labels
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .channel(id.as_str());
+            async move {
+                tokio::task::spawn_blocking(move || sink.label_counts(&id, &manual, &excluded))
+                    .await
+                    .unwrap_or(Err(crate::cache::search::SearchRefusal::NoCache))
+            }
+        });
     let mut totals: std::collections::BTreeMap<String, usize> = Default::default();
     let mut plain_totals: std::collections::BTreeMap<String, usize> = Default::default();
     for scanned in futures_util::future::join_all(scans).await {
@@ -14734,6 +15055,151 @@ pub async fn labels(state: &AppState) -> Result<Labels, OpError> {
         plain,
         groups,
     })
+}
+
+/// The document fold as a reader may see it (`#3467`): entries with their
+/// system mentions left out, and the keys classification can move.
+pub(crate) struct DocumentView {
+    /// Entries that stand, in the fold's order by their last surviving
+    /// mention, newest last. A document nothing mentions stands as it
+    /// did; one only infrastructure linked doesn't.
+    pub entries: Vec<crate::documents::Entry>,
+    /// Keys holding a mention in a thread with a system row, on either
+    /// side of surfacing. A revision sync reconciles these every time:
+    /// classification moves without the fold changing — a title arrives,
+    /// the owner joins the thread — so a cursor that trusted only fold
+    /// revisions would keep a hidden document forever or never bring a
+    /// surfaced one back.
+    pub classed: std::collections::HashSet<String>,
+}
+
+/// The document fold without system mentions (`#3467`), for the list, the
+/// search and the recent-fetch batch alike.
+///
+/// The filter stands at read time, never in the fold. The fold hears
+/// every message the cache sees, title and record included or not, and
+/// a link refused there could never come back when the owner joins the
+/// thread; an explicit fetch by key also still needs the entry. Reading
+/// is where the classification is known whole, so reading is where a
+/// mention answers to it.
+///
+/// The unit is the mention, not the document. A definition answer's
+/// sources are exactly the links that mustn't surface as reading the
+/// owner never did, while the same document linked in ordinary
+/// conversation is ordinary — it stands with the system mentions
+/// stripped from its count, times, order and label, and a channel scope
+/// whose only mention was infrastructure doesn't claim it. Transcripts
+/// keep their mentions, as they keep everything else a derived surface
+/// hasn't decided about a trace.
+///
+/// Each mentioned channel resolves the classification its raw surfaces
+/// ask, and a mention's placement comes from the copy and hub beside
+/// what the fold recorded: the fold's thread is absent for every root
+/// and stale for a row whose halves arrived apart, while a cold cache
+/// answers from the store's rows and the fold's own ids. Nothing here
+/// records a row — a document list is a copy read — and a store that
+/// can't answer refuses the view rather than listing infrastructure.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+pub(crate) async fn document_view(
+    state: &AppState,
+    caller: crate::auth::Scope,
+) -> Result<DocumentView, OpError> {
+    let entries = state.documents.index.list();
+    let mut by_channel: std::collections::BTreeMap<String, Vec<MessageId>> =
+        std::collections::BTreeMap::new();
+    for entry in &entries {
+        for mention in &entry.mentions {
+            by_channel
+                .entry(mention.channel_id.clone())
+                .or_default()
+                .push(MessageId(mention.message_id.clone()));
+        }
+    }
+    let mut views = std::collections::HashMap::new();
+    for (channel, mut ids) in by_channel {
+        ids.sort();
+        ids.dedup();
+        let channel_id = ChannelId(channel.clone());
+        let classification =
+            resolved_classification(state, &channel_id, Writes::in_memory_for(caller)).await?;
+        let placed = placed_threads(state, &channel_id, &ids).await;
+        views.insert(channel, (classification, placed));
+    }
+    let mut classed = std::collections::HashSet::new();
+    let mut visible = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        let mentioned = !entry.mentions.is_empty();
+        entry.mentions.retain(|mention| {
+            let Some((classification, placed)) = views.get(&mention.channel_id) else {
+                return true;
+            };
+            // The fold's thread and the copy's placement both get a say,
+            // because each can know a half the other doesn't; a mention
+            // either one puts in unsurfaced infrastructure leaves.
+            let threads = [
+                mention.thread_id.as_deref(),
+                placed
+                    .get(&mention.message_id)
+                    .and_then(|thread| thread.as_deref()),
+            ];
+            if threads.iter().any(|thread| {
+                classification.is_system_row(*thread, &mention.message_id)
+                    || classification.is_surfaced_row(*thread, &mention.message_id)
+            }) {
+                classed.insert(entry.key.clone());
+            }
+            !threads
+                .iter()
+                .any(|thread| classification.is_system_row(*thread, &mention.message_id))
+        });
+        if mentioned && entry.mentions.is_empty() {
+            continue;
+        }
+        // The label is the first surviving mention's: a label only an
+        // envelope wrote mustn't name the row an ordinary link earned.
+        entry.label = entry
+            .mentions
+            .iter()
+            .find_map(|mention| mention.label.clone());
+        visible.push(entry);
+    }
+    // The fold sorted by every mention; a stripped entry sorts by what
+    // survived, under the list's own tie-break.
+    visible.sort_by(|a, b| {
+        a.last_mentioned_ms()
+            .unwrap_or(i64::MIN)
+            .cmp(&b.last_mentioned_ms().unwrap_or(i64::MIN))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    Ok(DocumentView {
+        entries: visible,
+        classed,
+    })
+}
+
+/// Search the fetched documents a reader may see (`#3467`). The
+/// glossary's evidence search resolves the same view itself, since it
+/// may search two spellings of one term, so a definition answer's
+/// source can't teach the next definition through the copy it caused to
+/// be fetched.
+///
+/// # Errors
+///
+/// The store's own error, when a configured store can't answer.
+pub(crate) async fn search_documents_visible(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    query: &crate::search_query::Query,
+    limit: usize,
+    channel: Option<&str>,
+) -> Result<crate::documents::DocSearch, OpError> {
+    let view = document_view(state, caller).await?;
+    Ok(state
+        .documents
+        .search_documents(query, limit, channel, &view.entries))
 }
 
 /// Every label in the loaded history, counted, with the groups ([`labels`]).

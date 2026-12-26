@@ -532,3 +532,273 @@ async fn a_thread_reply_is_labelled_by_its_own_id_and_names_are_checked() {
         "the read token must not label: {status}"
     );
 }
+
+// --- `#3467`: infrastructure counts toward no label ----------------------
+//
+// These fixtures are Discord, where the Slack deployment above can't
+// easily put a fixed title beside an owner. The copy fills through
+// `ops::timeline`, which records nothing, and the menu labels go on
+// through the page's real `PUT` route. Every absence stands beside an
+// ordinary count of the same kind, because `ops::labels` swallows a
+// scan refusal: a browse that scanned nothing at all would otherwise
+// read exactly like a browse that excluded everything it should.
+
+const SYSTEM_T0: i64 = 1_787_054_400_000;
+const SYSTEM_MINUTE: i64 = 60_000;
+const WEEKLY: &str = "3000000000000000001";
+
+struct SystemLabels {
+    state: AppState,
+    fake: Arc<vibe_talk::discord::fake::FakeDiscord>,
+    clock: Arc<ManualClock>,
+    root: vibe_talk::model::MessageId,
+    answer: vibe_talk::model::MessageId,
+    control: vibe_talk::model::MessageId,
+    _dir: TempDir,
+}
+
+impl SystemLabels {
+    fn channel(&self) -> vibe_talk::model::ChannelId {
+        vibe_talk::model::ChannelId(testing::WRITE_CHANNEL.to_owned())
+    }
+
+    /// Bring Main and the weekly thread into the copy. Main alone caches
+    /// no replies, and an internal read classes nothing, so the tally
+    /// derives the thread from the copy or from a store row a test
+    /// recorded on purpose.
+    async fn fill(&self) {
+        use vibe_talk::threads::TimelineView::{Main, Thread};
+        self.clock.advance(SYSTEM_MINUTE);
+        for (view, thread) in [(Main, None), (Thread, Some(WEEKLY))] {
+            let request = vibe_talk::threads::TimelineRequest {
+                view,
+                thread_id: thread.map(str::to_owned),
+                limit: 50,
+                ..Default::default()
+            };
+            vibe_talk::ops::timeline(
+                &self.state,
+                vibe_talk::auth::Scope::Write,
+                testing::WRITE_CHANNEL,
+                &request,
+            )
+            .await
+            .expect("the internal read answered");
+        }
+        filled(&self.state).await;
+    }
+
+    async fn assert_no_system_rows(&self) {
+        let rows = self
+            .state
+            .store
+            .system_threads(&self.channel())
+            .await
+            .expect("reads");
+        assert!(rows.is_empty(), "the thread was classed already: {rows:?}");
+    }
+
+    /// The page's own label write, by message id.
+    async fn label(&self, message: &vibe_talk::model::MessageId, name: &str) {
+        let uri = format!(
+            "/api/v1/channels/{}/message-labels/{}",
+            testing::WRITE_CHANNEL,
+            message.0
+        );
+        let added = ok(&self.state, "PUT", &uri, Some(json!({ "name": name }))).await;
+        assert_eq!(added["changed"], true, "{name}: {added}");
+    }
+
+    /// A menu hashtag and a plain name on the answer, and the same pair of
+    /// kinds on an ordinary message.
+    async fn menu_labels(&self) {
+        self.label(&self.answer, "#envelope").await;
+        self.label(&self.answer, "envelope plain").await;
+        self.label(&self.control, "#followup").await;
+        self.label(&self.control, "merge queue").await;
+    }
+
+    async fn browse(&self) -> Value {
+        ok(&self.state, "GET", "/api/v1/labels", None).await
+    }
+}
+
+/// One counted list of a browse answer, as name and count pairs.
+fn counted(body: &Value, field: &str) -> Vec<(String, u64)> {
+    body[field]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {field}: {body}"))
+        .iter()
+        .map(|row| {
+            (
+                row["name"].as_str().expect("a name").to_owned(),
+                row["count"].as_u64().expect("a count"),
+            )
+        })
+        .collect()
+}
+
+fn pairs(rows: &[(&str, u64)]) -> Vec<(String, u64)> {
+    rows.iter()
+        .map(|(name, count)| ((*name).to_owned(), *count))
+        .collect()
+}
+
+/// A channel where a person and the weekly answer typed the same `#kvm`,
+/// with an unlabelled ordinary message beside them for the menu. Ada
+/// speaks first, because the fake numbers authors as it meets them and
+/// the configuration names the owner before the server starts.
+async fn system_labels(tag: &str, root_text: &str) -> SystemLabels {
+    let text = testing::config_toml() + "\n[owner]\nuser_ids = [\"2000000000000000001\"]\n";
+    let (state, fake, _store) = testing::state_with_store_from_toml(&text);
+    let channel = vibe_talk::model::ChannelId(testing::WRITE_CHANNEL.to_owned());
+    fake.seed_at(&channel, "Ada", "fixed it #kvm", SYSTEM_T0);
+    let control = fake.seed_at(
+        &channel,
+        "Ada",
+        "ordinary control",
+        SYSTEM_T0 + 10 * SYSTEM_MINUTE,
+    );
+    let root = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        root_text,
+        WEEKLY,
+        true,
+        None,
+        Some(SYSTEM_T0 + 20 * SYSTEM_MINUTE),
+    );
+    let answer = fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "Definition answer: a gate is the validation run #kvm",
+        WEEKLY,
+        false,
+        Some(&root),
+        Some(SYSTEM_T0 + 30 * SYSTEM_MINUTE),
+    );
+    let dir = TempDir::new(tag);
+    let clock = ManualClock::at(SYSTEM_T0 + 60 * SYSTEM_MINUTE);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    let labels = SystemLabels {
+        state,
+        fake,
+        clock,
+        root,
+        answer,
+        control,
+        _dir: dir,
+    };
+    labels.fill().await;
+    labels.assert_no_system_rows().await;
+    // The guard that makes every absence below mean something: the copy
+    // really holds the answer, so a scan that never reached it can't pass.
+    let held = labels
+        .state
+        .message_cache
+        .held_message(&labels.channel(), &labels.answer)
+        .await
+        .expect("the copy holds the answer");
+    assert!(held.content.contains("#kvm"), "{held:?}");
+    labels
+}
+
+#[tokio::test]
+async fn a_weekly_thread_counts_toward_no_label_until_the_owner_joins_it() {
+    // `#3467`. The same typed `#kvm` stands on both sides, which is the
+    // shape a filter by label name would get wrong in one direction or
+    // the other. The menu pair matters for a different reason: a menu
+    // label only ever counts through the row it was added to, so the
+    // scan's exclusion has to take the row rather than the text.
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let labels = system_labels("labels-system", &title).await;
+    labels.menu_labels().await;
+
+    let body = labels.browse().await;
+    assert_eq!(
+        counted(&body, "labels"),
+        pairs(&[("followup", 1), ("kvm", 1)]),
+        "the answer's typed or menu hashtag counted, or an ordinary one didn't: {body}"
+    );
+    assert_eq!(
+        counted(&body, "plain"),
+        pairs(&[("merge queue", 1)]),
+        "the answer's plain name counted, or the ordinary one didn't: {body}"
+    );
+    // A tally records nothing, however much it derived to answer.
+    labels.assert_no_system_rows().await;
+
+    // The owner joins, and the thread's labels are ordinary history.
+    labels.fake.seed_thread_at(
+        &labels.channel(),
+        "Ada",
+        "Thanks, that definition works for me.",
+        WEEKLY,
+        false,
+        Some(&labels.root),
+        Some(SYSTEM_T0 + 50 * SYSTEM_MINUTE),
+    );
+    labels.fill().await;
+    let body = labels.browse().await;
+    assert_eq!(
+        counted(&body, "labels"),
+        pairs(&[("envelope", 1), ("followup", 1), ("kvm", 2)]),
+        "the owner's reply didn't bring the counts back: {body}"
+    );
+    assert_eq!(
+        counted(&body, "plain"),
+        pairs(&[("envelope plain", 1), ("merge queue", 1)]),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn an_own_record_alone_takes_a_renamed_threads_labels_out() {
+    // `#3467`, the other signal. Somebody renamed this root, so the copy
+    // holds no title a candidate could match and the first browse counts
+    // the thread whole — which is also the proof that the scan really
+    // reaches these rows. The poster's own record lands after the fill,
+    // and the same tally has to lose exactly the infrastructure.
+    let labels = system_labels("labels-own-record", "weekly notes, renamed").await;
+    labels.menu_labels().await;
+    let body = labels.browse().await;
+    assert_eq!(
+        counted(&body, "labels"),
+        pairs(&[("envelope", 1), ("followup", 1), ("kvm", 2)]),
+        "a renamed root classed anyway, or the scan never reached it: {body}"
+    );
+    assert_eq!(
+        counted(&body, "plain"),
+        pairs(&[("envelope plain", 1), ("merge queue", 1)]),
+        "{body}"
+    );
+
+    labels
+        .state
+        .store
+        .record_system_thread(
+            &labels.channel(),
+            &vibe_talk::store::SystemThreadRecord {
+                thread_id: WEEKLY.to_owned(),
+                system: vibe_talk::system_threads::SystemThread {
+                    kind: vibe_talk::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                    source: vibe_talk::system_threads::SOURCE_OWN_RECORD.to_owned(),
+                },
+                week: Some("2026-12-21".to_owned()),
+                root_message_id: Some(labels.root.clone()),
+            },
+        )
+        .await
+        .expect("the poster records its own root");
+    let body = labels.browse().await;
+    assert_eq!(
+        counted(&body, "labels"),
+        pairs(&[("followup", 1), ("kvm", 1)]),
+        "the own record didn't reach the scan, or it took ordinary work with it: {body}"
+    );
+    assert_eq!(
+        counted(&body, "plain"),
+        pairs(&[("merge queue", 1)]),
+        "{body}"
+    );
+}
