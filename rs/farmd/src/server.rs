@@ -201,11 +201,16 @@ fn jobs(state: &Path) -> Result<Vec<Job>, String> {
 }
 
 fn worker_records(state: &Path) -> Result<Vec<WorkerRecord>, String> {
-    checked(
+    let mut v = checked(
         load_dir(&state.join("workers"))?,
         |w: &WorkerRecord| &w.id,
         validate_worker,
-    )
+    )?;
+    // Sort by worker ID rather than filename: `a-b.json` sorts before `a.json`
+    // because ASCII '-' (45) < '.' (46), whereas paginated queue cursors
+    // require strictly ascending worker IDs (`"a" < "a-b"`).
+    v.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(v)
 }
 
 fn token_records(state: &Path) -> Result<Vec<TokenRecord>, String> {
@@ -4625,6 +4630,51 @@ mod tests {
             assert_eq!(line.matches("ep1@pool.example.com").count(), 1, "{line}");
         }
         assert!(revoke_htcondor_node(&dropin, "bad domain!", "ep1", None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_records_sort_by_worker_id_not_json_filename() {
+        let dir = std::env::temp_dir().join(format!("farmd-worker-sort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workers_dir = dir.join("workers");
+        std::fs::create_dir_all(&workers_dir).unwrap();
+        let make_rec = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "last_seen_ms": 1_700_000_000_000u64,
+                "ad": {
+                    "labels": [],
+                    "profiles": [{"name": "p", "classes": ["ci"]}],
+                    "allowed_submitters": [],
+                    "slots": 1,
+                    "cpus": 1,
+                    "memory_bytes": 1u64 << 30,
+                    "disk_bytes": 1u64 << 30,
+                    "free_cpus": 1,
+                    "free_memory_bytes": 1u64 << 30,
+                    "free_disk_bytes": 1u64 << 30,
+                    "running": 0,
+                    "vetoed": false,
+                    "can_claim": true
+                }
+            })
+        };
+        // `wgpc-podman.json` sorts before `wgpc.json` by filename ('-' < '.'),
+        // but `"wgpc"` must sort before `"wgpc-podman"` by worker ID so
+        // `scheduler.rs` queue pagination never fails with repeated-rows.
+        for id in ["wgpc-podman", "wgpc", "alpha-2", "alpha"] {
+            let rec = make_rec(id);
+            std::fs::write(
+                workers_dir.join(format!("{id}.json")),
+                serde_json::to_vec_pretty(&rec).unwrap(),
+            )
+            .unwrap();
+        }
+        let loaded = worker_records(&dir).unwrap();
+        let ids: Vec<&str> = loaded.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "alpha-2", "wgpc", "wgpc-podman"]);
+        assert!(ids.windows(2).all(|w| w[1] > w[0]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
