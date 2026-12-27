@@ -467,6 +467,14 @@ async fn discord_all_answers_from_the_copy_while_upstream_is_held() {
         "{refresh_failed}"
     );
     assert!(body["as_of"].is_string(), "dated: {body}");
+    // Nothing failed: Main was read to its newest end, and only replies may be missing. The page is
+    // told when that was, so it need not call seconds-old messages a failed refresh.
+    assert!(
+        body["newest_read_ms"]
+            .as_i64()
+            .is_some_and(|read| read > at(0)),
+        "when the newest end was read: {body}"
+    );
     assert_eq!(
         body["settled_below_ms"],
         Value::Null,
@@ -792,6 +800,54 @@ async fn a_fresh_main_listing_suppresses_the_behind_read_unless_a_thread_is_shor
         .expect("the short thread started the behind read");
     assert_eq!(short.flat_reads(), 1);
     held.release.send(()).expect("the behind read is waiting");
+}
+
+/// After a restart a catch-up answers from this copy. One that is known to lack a thread's replies
+/// is never the ground for "no unread messages", however recently the channel was listed: the news
+/// may be in the thread.
+#[tokio::test]
+async fn a_copy_that_lacks_replies_is_not_nothing_unread() {
+    for short in [false, true] {
+        let d = deployment(
+            if short {
+                "discord-unread-short"
+            } else {
+                "discord-unread-whole"
+            },
+            Fixture {
+                live_poll: true,
+                short,
+                ..Fixture::default()
+            },
+        )
+        .await;
+        let _held = d.chat.hold_next_timeline();
+        let ask = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "recent_activity",
+                "arguments": { "channel_id": READ_CHANNEL, "unread_only": true } },
+        });
+        let answer =
+            vibe_talk::mcp::protocol::dispatch(&d.state, vibe_talk::auth::Scope::Read, &ask);
+        let Ok(vibe_talk::mcp::protocol::Outcome::Reply(reply)) =
+            tokio::time::timeout(WAIT, answer).await
+        else {
+            panic!("a catch-up answers from the copy");
+        };
+        let text = reply.result.expect("a result")["content"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_owned();
+        assert!(text.contains("message cache"), "not from the copy: {text}");
+        assert_eq!(
+            text.contains("COULD NOT CHECK for unread messages"),
+            short,
+            "{text}"
+        );
+        assert_eq!(text.contains("no unread messages in"), !short, "{text}");
+    }
 }
 
 #[tokio::test]

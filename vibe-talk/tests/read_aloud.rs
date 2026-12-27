@@ -1194,6 +1194,62 @@ impl SpeechProvider for DeniedAfterAudio {
 
 /// `#548 cloud-read-failures`: a read whose stream fails after its first audio is cut off, and why is
 /// kept under its ticket for the page to ask, with no bearer header; a read that did not fail has none.
+/// A voice that refuses every read before any audio.
+struct RefusedAtOnce;
+
+#[async_trait::async_trait]
+impl SpeechProvider for RefusedAtOnce {
+    fn describe(&self) -> Description {
+        DeniedAfterAudio::default().describe()
+    }
+
+    async fn speak(&self, _text: &str, _speed: Option<f64>) -> Result<Speech, SpeechError> {
+        Err(SpeechError::Backend {
+            code: "elevenlabs_error",
+            detail: "elevenlabs returned HTTP 400: invalid speed".to_owned(),
+        })
+    }
+
+    async fn speak_stream(
+        &self,
+        text: &str,
+        speed: Option<f64>,
+    ) -> Result<vibe_talk::speech::SpeechStream, SpeechError> {
+        self.speak(text, speed)
+            .await
+            .map(|_| unreachable!("it refuses"))
+    }
+}
+
+/// A tunnel puts its own page in place of a 502's body, so the reason is kept where the page asks.
+#[tokio::test]
+async fn why_a_read_got_no_audio_at_all_is_kept_under_its_ticket() {
+    let (mut state, chat, _provider) =
+        testing::state_from_toml(&testing::config_toml_without_elevenlabs());
+    state.speech = Arc::new(RefusedAtOnce);
+    let id = chat.seed(&ChannelId(READ_CHANNEL.to_owned()), "Reader", "Some words");
+    let app = router(state);
+    let (status, bytes) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/channels/{READ_CHANNEL}/speech/prepare"),
+        Some(json!({"ids": [id.0]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let prepared: Value = serde_json::from_slice(&bytes).expect("prepared response");
+    let url = prepared["prepared"][0]["url"].as_str().expect("ticket");
+    let (status, _) = call(&app, "GET", &format!("{url}?reason=autoplay"), None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, bytes) = call(&app, "GET", &format!("{url}/failure"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let why: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(why["error"], "elevenlabs_error");
+    assert!(why["detail"]
+        .as_str()
+        .is_some_and(|detail| detail.contains("invalid speed")));
+}
+
 #[tokio::test]
 async fn why_a_cut_off_read_failed_is_kept_under_its_ticket() {
     let (mut state, chat, _provider) =

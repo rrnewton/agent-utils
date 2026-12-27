@@ -32,7 +32,7 @@ use jiff::Timestamp;
 /// A resolved IANA time zone, together with the name the operator configured it under.
 ///
 /// Constructed only through [`zone`], so a `Zone` in hand is always one the database knows.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Zone {
     name: String,
     tz: TimeZone,
@@ -138,6 +138,23 @@ pub fn spoken(iso: &str, zone: &Zone) -> String {
         .to_string()
 }
 
+/// The instant `iso` names, written with the zone's own offset: `2026-08-19T09:51:00.5-04:00`.
+///
+/// The same instant to the last digit, so it can still be handed back as a position, and the clock
+/// the reader's own: a voice model given UTC beside the local time read the UTC one out. A zone at
+/// UTC, and anything that is not an instant, comes back as it was given.
+#[must_use]
+pub fn exact(iso: &str, zone: &Zone) -> String {
+    let Ok(instant) = iso.parse::<Timestamp>() else {
+        return iso.to_owned();
+    };
+    let local = instant.to_zoned(zone.tz.clone());
+    if local.offset().seconds() == 0 {
+        return iso.to_owned();
+    }
+    local.strftime("%Y-%m-%dT%H:%M:%S%.f%:z").to_string()
+}
+
 /// Parse an ISO-8601 instant into milliseconds since the Unix epoch.
 ///
 /// Returns `None` for anything that is not an instant, so a caller-supplied time range can be
@@ -162,6 +179,24 @@ pub fn iso_from_ms(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exact_instant_is_written_with_the_readers_own_offset() {
+        let new_york = zone("America/New_York").expect("a zone");
+        for (given, written) in [
+            (
+                "2026-12-27T16:50:05.237000+00:00",
+                "2026-12-27T11:50:05.237-05:00",
+            ),
+            ("2026-07-01T03:00:00Z", "2026-06-30T23:00:00-04:00"),
+            ("not a time", "not a time"),
+        ] {
+            assert_eq!(exact(given, &new_york), written);
+            assert_eq!(instant_ms(given), instant_ms(written));
+        }
+        let utc = zone("UTC").expect("a zone");
+        assert_eq!(exact("2026-07-01T03:00:00Z", &utc), "2026-07-01T03:00:00Z");
+    }
 
     #[test]
     fn an_instant_is_rendered_in_the_configured_zone() {

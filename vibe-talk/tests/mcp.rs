@@ -593,9 +593,9 @@ async fn the_count_is_not_the_page_size() {
 /// The reported failure was the assistant being handed `13:51:25` in UTC and saying "thirteen
 /// fifty-one Eastern Time" — the right clock with the wrong label. The fix is that the server
 /// converts, so the two halves that have to hold are: the spoken form MOVES when the configured
-/// zone moves, and the exact instant does NOT. Asserting only the first would pass against a
-/// conversion that quietly did nothing; asserting only the second would pass against no feature
-/// at all.
+/// zone moves, and the instant the exact form names does NOT. Asserting only the first would pass
+/// against a conversion that quietly did nothing; asserting only the second would pass against no
+/// feature at all.
 #[tokio::test]
 async fn the_spoken_time_is_in_the_operators_zone_and_the_exact_instant_survives() {
     let mut said = Vec::new();
@@ -623,11 +623,10 @@ async fn the_spoken_time_is_in_the_operators_zone_and_the_exact_instant_survives
         eastern.contains("| 08:01 |"),
         "the same instant in Eastern is four hours earlier, and says so: {eastern}"
     );
-    assert_eq!(
-        eastern.matches("12:01:00").count(),
-        1,
-        "the UTC digits may appear ONLY inside the exact instant. A second occurrence is the \
-         reported bug — UTC digits sitting where the local time should be: {eastern}"
+    assert!(
+        !eastern.contains("12:01"),
+        "UTC digits reached a model whose listener is on another clock, and it read them out: \
+         {eastern}"
     );
     assert!(
         !utc.contains("| 08:01 |"),
@@ -647,11 +646,14 @@ async fn the_spoken_time_is_in_the_operators_zone_and_the_exact_instant_survives
         );
     }
 
-    // And the machine-readable half is byte-identical in both, unrounded.
-    for text in [utc, eastern] {
+    // And the machine-readable half names the same instant in both, each with its own offset.
+    for (text, exact) in [
+        (utc, "exact 2026-08-18T12:01:00+00:00"),
+        (eastern, "exact 2026-08-18T08:01:00-04:00"),
+    ] {
         assert!(
-            text.contains("exact 2026-08-18T12:01:00+00:00"),
-            "the exact instant must survive the conversion untouched: {text}"
+            text.contains(exact),
+            "the exact instant must survive the conversion: {text}"
         );
     }
 }

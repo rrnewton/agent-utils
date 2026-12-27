@@ -868,7 +868,27 @@ impl Fill {
 
     /// Offer one change from the live feed, observed when the fill began: the poller's, when the
     /// fill was begun for it, and otherwise an adapter's ([`observe::PushedBy`]).
+    ///
+    /// A creation Discord's Gateway sends is the whole message, as its reads return it, so it is
+    /// offered as a message this server posted is, not as a bridge's push, whose text may be a
+    /// snippet and is kept out of every answer until a read proves it whole. One with no text at all
+    /// is not taken at its word: a bot without the message-content intent is sent that.
     pub fn offer_push(self, live: &LiveMessage) {
+        if self.grant.server_fill() == ServerFill::Gateway
+            && live.kind == crate::live::LiveKind::Create
+            && !live.message.content.is_empty()
+        {
+            let thread = live
+                .message
+                .thread
+                .as_ref()
+                .filter(|thread| !thread.is_root);
+            let thread_id = thread.map(|thread| thread.id.as_str());
+            let observations =
+                observe::posted(self.shape, &live.message, thread_id, self.observed_ms);
+            self.offer(observations);
+            return;
+        }
         let by = if self.grant.server_fill() == ServerFill::Poller {
             observe::PushedBy::Poller
         } else {
@@ -1162,6 +1182,9 @@ pub struct CopyIncomplete {
     /// The instant the answer is complete up to, local time; `None` leaves the caller to date
     /// it by the scope's checked instant.
     pub as_of_ms: Option<i64>,
+    /// Whether all it may lack is replies in threads not read in full: the channel's own messages
+    /// are whole, up to when its newest end was last read.
+    pub replies_only: bool,
 }
 
 /// The bounded-All notice: the wording an upstream All read uses when it brings a bounded
@@ -1371,6 +1394,7 @@ fn synthesise_flat(
             parts.join("; ")
         ),
         as_of_ms: oldest_short_root,
+        replies_only: false,
     });
     Some(FlatSynthesis { long, incomplete })
 }
@@ -3309,6 +3333,7 @@ impl Sink {
                 why: "This view has not been read from the chat service yet; showing what arrived live."
                     .to_owned(),
                 as_of_ms: None,
+                replies_only: false,
             });
         };
         let checked = view.head_checked_ms.unwrap_or(head.head_listed_ms);
@@ -3317,6 +3342,7 @@ impl Sink {
                 why: "A change upstream could not be kept, so some messages here may be missing or out of date."
                     .to_owned(),
                 as_of_ms: Some(checked),
+                replies_only: false,
             });
         }
         let bottom = view.rows.first().map_or(0, |row| row.created_ms);
@@ -3349,6 +3375,7 @@ impl Sink {
                 why: "Some messages in this stretch have not been read from the chat service yet."
                     .to_owned(),
                 as_of_ms: proven_wall.or(Some(bottom)),
+                replies_only: false,
             });
         }
         if partial_withheld {
@@ -3356,6 +3383,7 @@ impl Sink {
                 why: "Some messages here arrived without their full text and are not shown yet."
                     .to_owned(),
                 as_of_ms: Some(checked),
+                replies_only: false,
             });
         }
         None
@@ -3501,28 +3529,34 @@ impl Sink {
                 // incomplete; it never sends the read upstream (`#2845`).
                 let bottom = view.rows.first().map_or(0, |row| row.created_ms);
                 let dropped = view.dropped_ms.max(cache.last_drop_ms(&chan));
-                let gap = match view.head {
-                    None => true,
-                    Some(head) => {
+                // A hole in Main, or a change to it that was lost.
+                let hole = view.head.is_none_or(|head| {
+                    let top = head.settled_top();
+                    let checked = view.head_checked_ms.unwrap_or(head.head_listed_ms);
+                    let lower = bottom.max(top);
+                    // A dropped offer newer than the listing that vouches for the head
+                    // may have been a creation, edit or deletion in this stretch.
+                    dropped.is_some_and(|dropped| checked <= dropped)
+                        || (bottom < top
+                            && super::coverage::covers(&view.coverage, bottom, top).is_none())
+                        || (lower <= head.head_ms
+                            && view.head_checked_from_ms.is_none_or(|from| from > lower))
+                });
+                // Or a row the live feed brought since the latest listing, which has not seen it.
+                let gap = hole
+                    || view.head.is_some_and(|head| {
                         let top = head.settled_top();
                         let checked = view.head_checked_ms.unwrap_or(head.head_listed_ms);
-                        let lower = bottom.max(top);
-                        // A dropped offer newer than the listing that vouches for the head
-                        // may have been a creation, edit or deletion in this stretch.
-                        dropped.is_some_and(|dropped| checked <= dropped)
-                            || (bottom < top
-                                && super::coverage::covers(&view.coverage, bottom, top).is_none())
-                            || (lower <= head.head_ms
-                                && view.head_checked_from_ms.is_none_or(|from| from > lower))
-                            || view.rows.iter().any(|row| {
-                                row.created_ms > head.head_ms
-                                    || (row.created_ms >= top
-                                        && row.vouched_ms.is_none_or(|v| v < checked))
-                            })
-                    }
-                };
+                        view.rows.iter().any(|row| {
+                            row.created_ms > head.head_ms
+                                || (row.created_ms >= top
+                                    && row.vouched_ms.is_none_or(|v| v < checked))
+                        })
+                    });
                 synthesis = synthesise_flat(&cache, &chan, &mut view.rows, None, gap, &excluded);
-                synthesis.as_ref()?;
+                if let Some(incomplete) = &mut synthesis.as_mut()?.incomplete {
+                    incomplete.replies_only = !hole;
+                }
             }
             // Only a text this view could have shown: naming a hidden
             // thread's snippet would describe a row the page never had.
@@ -3533,6 +3567,13 @@ impl Sink {
                 .iter()
                 .any(|row| row.content_partial && !excluded.excludes_message(&row.message));
             view.rows.retain(|row| !row.content_partial);
+            // A message withheld from the page is more than a reply not read.
+            if let Some(short) = synthesis
+                .as_mut()
+                .and_then(|synthesis| synthesis.incomplete.as_mut())
+            {
+                short.replies_only &= !partial_withheld;
+            }
             let doubt = if flat_synthesis {
                 None
             } else {
@@ -3699,6 +3740,7 @@ impl Sink {
                     incomplete: (total > 0).then(|| CopyIncomplete {
                         why: "Some threads here are not shown yet.".to_owned(),
                         as_of_ms: list.main_checked_ms,
+                        replies_only: false,
                     }),
                 }))
             })
@@ -3757,6 +3799,7 @@ impl Sink {
                         why: "Some messages here arrived without their full text and are not shown yet."
                             .to_owned(),
                         as_of_ms: checked_ms,
+                        replies_only: false,
                     }),
                 }))
             })
@@ -4042,6 +4085,7 @@ impl Sink {
                 }
             ),
             as_of_ms: list.main_checked_ms,
+            replies_only: false,
         });
         Some(StaleTimeline {
             messages: Vec::new(),
@@ -4565,6 +4609,7 @@ impl Sink {
                     (!is_proven).then(|| CopyIncomplete {
                         why: "vibe-talk is showing the older messages it holds; this stretch hasn't been checked against the chat service, so some may be missing.".to_owned(),
                         as_of_ms: Some(listed_ms),
+                        replies_only: false,
                     })
                 });
             let (has_more, is_proven) = if incomplete.is_some() {

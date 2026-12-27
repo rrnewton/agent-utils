@@ -817,3 +817,113 @@ async fn a_read_that_misses_its_deadline_still_lands_for_the_next_catch_up() {
         "only the two channels nothing had read were read; the late read was kept"
     );
 }
+
+/// Call one tool with `arguments` on a read credential, and answer its text.
+async fn ask(state: &AppState, tool: &str, arguments: Value) -> String {
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments },
+    });
+    text_of(&dispatch(state, Scope::Read, &call).await)
+}
+
+/// The owner, 2026-12-27: the voice agent "told me there were no unread messages in a channel with
+/// tons of unread messages". The channel's agents answer in threads, and Discord's own page of a
+/// channel leaves thread replies out, so every successful read emptied the catch-up. It reads them
+/// now, first call and later ones, and the tools that read the channel's own messages say that
+/// they do not.
+#[tokio::test(start_paused = true)]
+async fn news_in_threads_is_unread_news_on_every_call() {
+    let (state, fake) = testing::state();
+    fake.keep_replies_apart();
+    let lead = channel(WRITE_CHANNEL);
+    let now = ops::now_ms();
+    let root = fake.seed_at(&lead, "agent", "the plan", now - 30 * HOUR_MS);
+    fake.seed_thread_at(
+        &lead,
+        "agent",
+        "the tests are green",
+        root.as_str(),
+        false,
+        Some(&root),
+        Some(now - HOUR_MS),
+    );
+    let unread = json!({ "channel_id": WRITE_CHANNEL, "unread_only": true });
+    for call in 0..3 {
+        let text = ask(&state, "recent_activity", unread.clone()).await;
+        assert!(text.contains("the tests are green"), "call {call}: {text}");
+        assert!(
+            !text.contains("no unread messages in"),
+            "call {call}: {text}"
+        );
+        // Far enough apart that each call's read has landed and the next must read again.
+        tokio::time::sleep(Duration::from_secs(90)).await;
+    }
+    // A read of the channel's own messages does not take the replies away again.
+    ops::messages(&state, Scope::Read, WRITE_CHANNEL, None)
+        .await
+        .expect("the channel is read");
+    let text = ask(&state, "recent_activity", unread).await;
+    assert!(text.contains("the tests are green"), "{text}");
+    for tool in ["read_page", "count_messages"] {
+        let text = ask(&state, tool, json!({ "channel_id": WRITE_CHANNEL })).await;
+        assert!(
+            text.contains("Replies inside threads are NOT included here"),
+            "{tool}: {text}"
+        );
+    }
+}
+
+/// An empty copy whose newest read failed says that the channel could not be checked, never that
+/// nothing is unread.
+#[tokio::test(start_paused = true)]
+async fn nothing_in_a_copy_that_could_not_be_refreshed_is_not_nothing_unread() {
+    let (state, fake) = testing::state();
+    let lead = channel(WRITE_CHANNEL);
+    fake.seed_at(&lead, "agent", "old news", ops::now_ms() - 30 * HOUR_MS);
+    let unread = json!({ "channel_id": WRITE_CHANNEL, "unread_only": true });
+    let text = ask(&state, "recent_activity", unread.clone()).await;
+    assert!(text.contains("no unread messages in the last"), "{text}");
+
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    fake.fail_next("the chat service is down");
+    // This call starts the read that fails; it already cannot vouch for a copy this old.
+    for call in 0..2 {
+        let text = ask(&state, "recent_activity", unread.clone()).await;
+        assert!(
+            text.contains("COULD NOT CHECK for unread messages"),
+            "call {call}: {text}"
+        );
+        assert!(
+            !text.contains("no unread messages in"),
+            "call {call}: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for (tool, arguments) in [
+        ("read_page", json!({ "channel_id": WRITE_CHANNEL })),
+        (
+            "find_message",
+            json!({ "channel_id": WRITE_CHANNEL, "query": "a green build" }),
+        ),
+    ] {
+        fake.fail_next("the chat service is down");
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        });
+        let Outcome::Reply(response) = dispatch(&state, Scope::Read, &call).await else {
+            panic!("{tool} answers");
+        };
+        let result = response.result.as_ref().expect("a result");
+        let text = result["content"][0]["text"].as_str().expect("text");
+        assert!(
+            result["isError"] == true || text.contains("NOT CURRENT"),
+            "{tool}: {text}"
+        );
+    }
+}

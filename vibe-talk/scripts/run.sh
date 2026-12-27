@@ -255,6 +255,7 @@ OPTIONAL_VARS=(
     VIBE_TALK_APP_SHORT_NAME
     VIBE_TALK_SKIP_STARTUP_PROBE
     VIBE_TALK_STORAGE_PATH
+    VIBE_TALK_CONFIG
     VIBE_TALK_CONFIG_OVERLAY
     RUST_LOG
 )
@@ -1218,19 +1219,50 @@ stop_running() {
     done <<< "$found"
 }
 
-remove_stopped() {
-    local found="$1" id name
-    while IFS='|' read -r id _image name _ports _status; do
-        [ -n "$id" ] || continue
-        step "Removing stopped container $name ($id) to free the name and the port"
-        note "its logs go with it — read them first with --logs if you still need them."
-        if [ "$DRY_RUN" = 1 ]; then
-            note "(dry run) $ENGINE rm $id"
-        else
-            "$ENGINE" rm "$id" >/dev/null \
-                || die "failed to remove stopped container $id ($name). Remove it by hand: $ENGINE rm $id"
-        fi
-    done <<< "$found"
+# Free the fixed name without destroying what holds it: the stopped container is renamed, so its
+# logs, its image and its exact settings are still there, and going back is two commands. Nothing
+# here removes a container; that is the operator's to do, once the new one has proven itself.
+keep_previous() {
+    local id="$1" kept
+    kept="${CONTAINER_NAME}-previous-$(date -u +%Y%m%dT%H%M%SZ)"
+    step "Keeping the stopped container '$CONTAINER_NAME' ($id) as '$kept'"
+    if [ "$DRY_RUN" = 1 ]; then
+        note "(dry run) $ENGINE rename $id $kept"
+    else
+        "$ENGINE" rename "$id" "$kept" >/dev/null \
+            || die "failed to rename '$CONTAINER_NAME' ($id). Rename it by hand: $ENGINE rename $id $kept"
+        # A policy of "always" would start it again beside the new one after a reboot.
+        "$ENGINE" update --restart=no "$id" >/dev/null 2>&1 \
+            || note "its restart policy could not be cleared; if that is \"always\", remove it once the new one is proven"
+    fi
+    KEPT_PREVIOUS="$kept"
+}
+
+# Refuse to replace a container by one with fewer mounts, before anything is stopped: a file or a
+# directory mounted by hand would otherwise be gone from the new one without a word.
+refuse_lost_mounts() {
+    local holder source destination spec found
+    holder="$("$ENGINE" ps -a --filter "name=^${CONTAINER_NAME}$" --format '{{.ID}}' 2>/dev/null | head -1 || true)"
+    [ -n "$holder" ] || return 0
+    while IFS='|' read -r source destination; do
+        [ -n "$destination" ] || continue
+        case "$destination" in
+            "$CONTAINER_DATA_DIR") continue ;;
+            /etc/vibe-talk/overlay.toml) [ -z "${VIBE_TALK_OVERLAY_HOST_FILE:-}" ] || continue ;;
+        esac
+        found=0
+        IFS=';' read -r -a _specs <<< "${VIBE_TALK_EXTRA_MOUNTS:-}"
+        for spec in "${_specs[@]}"; do
+            case "$spec:" in *":$destination:"*) found=1 ;; esac
+        done
+        [ "$found" = 1 ] || die "the container '$CONTAINER_NAME' has a mount the new one would lack:
+  $source -> $destination
+Nothing was stopped or changed. Add it to VIBE_TALK_EXTRA_MOUNTS in your config file, for example
+  VIBE_TALK_EXTRA_MOUNTS='$source:$destination:ro,Z'
+(separate several with ';'), or, if it is no longer wanted, rename that container first:
+  $ENGINE rename $CONTAINER_NAME $CONTAINER_NAME-old"
+    done < <("$ENGINE" inspect --format \
+        '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}|{{.Destination}}{{"\n"}}{{end}}{{end}}' "$holder" 2>/dev/null)
 }
 
 # --------------------------------------------------------------------------------------------
@@ -1456,7 +1488,10 @@ if [ "$LOGS_ONLY" = 1 ] || [ "$FOLLOW" = 1 ]; then
     if [ -n "$FOUND" ]; then
         target="$(head -1 <<< "$FOUND")"
     else
-        target="$(all_containers | head -1 || true)"
+        # The one with the fixed name first: earlier containers are kept beside it under other names.
+        target="$(all_containers | awk -F'|' -v name="$CONTAINER_NAME" '
+            $3 == name { print; found = 1; exit } first == "" { first = $0 }
+            END { if (!found && first != "") print first }' || true)"
     fi
     if [ -z "${target%%|*}" ] || [ -z "$target" ]; then
         die "no vibe-talk container to read logs from.
@@ -1475,6 +1510,10 @@ Otherwise start it with: $SCRIPT_DIR/run.sh"
     step "Logs for $log_name ($log_id) — $log_status"
     if [ "$DRY_RUN" = 1 ]; then note "(dry run) $ENGINE logs $log_id"; exit 0; fi
     exec "$ENGINE" logs "$log_id"
+fi
+
+if [ "$SHUTDOWN" != 1 ] && { [ -z "$FOUND" ] || [ "$RESTART" = 1 ]; }; then
+    refuse_lost_mounts
 fi
 
 if [ -n "$FOUND" ]; then
@@ -1628,35 +1667,23 @@ fi
 # up in `ps`, in a shell history, or in this script's own output.
 # ---------------------------------------------------------------------------------------------
 
-# The leftover-container sweep happens HERE, as late as possible — after the build has succeeded
-# — and not up in the detection section. Removing a stopped container destroys its logs, so if
-# the run is going to abort for a bad config or a failed build, the evidence from the previous
-# instance is still there to read.
-STOPPED="$(stopped_containers || true)"
-if [ -n "$STOPPED" ]; then
-    remove_stopped "$STOPPED"
-fi
-
-# Narrow safety net, not the detection rule: a container could hold the fixed name without
-# matching our image or port (someone launched one by hand, or the image was renamed). Without
-# this, `run --name` fails with an engine-level error that says nothing about this script.
+# The name is freed HERE, as late as possible, after the build has succeeded. A stopped container
+# holds no port, so only the one that has the fixed name is in the way, whatever image or port it
+# was made with. It is renamed, never removed.
+KEPT_PREVIOUS=""
 NAME_HOLDER="$("$ENGINE" ps -a --filter "name=^${CONTAINER_NAME}$" --format '{{.ID}}|{{.Image}}|{{.Status}}' 2>/dev/null | head -1 || true)"
 if [ -n "$NAME_HOLDER" ]; then
     holder_id="${NAME_HOLDER%%|*}"
     if "$ENGINE" ps --filter "name=^${CONTAINER_NAME}$" --format '{{.ID}}' 2>/dev/null | grep -qxF -- "$holder_id"; then
-        die "the name '$CONTAINER_NAME' is held by a RUNNING container that does not match
+        if [ "$DRY_RUN" != 1 ]; then
+            die "the name '$CONTAINER_NAME' is held by a RUNNING container that does not match
 image '$IMAGE_REF' or host port $HOST_PORT:
   $NAME_HOLDER
 Refusing to touch it — it is not ours to stop. Stop it yourself, or set
 VIBE_TALK_CONTAINER_NAME to a different name."
+        fi
     fi
-    step "Removing stopped container '$CONTAINER_NAME' ($holder_id) that holds the name"
-    if [ "$DRY_RUN" = 1 ]; then
-        note "(dry run) $ENGINE rm $holder_id"
-    else
-        "$ENGINE" rm "$holder_id" >/dev/null \
-            || die "failed to remove '$CONTAINER_NAME' ($holder_id). Remove it by hand: $ENGINE rm $holder_id"
-    fi
+    keep_previous "$holder_id"
 fi
 
 # -d and no --rm: see the header. The container outlives this shell, and keeps its logs when it
@@ -1770,11 +1797,18 @@ fi
 
 CONTAINER_ID="$("$ENGINE" "${run_args[@]}")" \
     || die "the container failed to start. The image built fine, so this is a runtime problem:
-  $ENGINE logs $CONTAINER_NAME"
+  $ENGINE logs $CONTAINER_NAME${KEPT_PREVIOUS:+
+The previous container is kept. To go back to it:
+  $ENGINE rename $CONTAINER_NAME $CONTAINER_NAME-failed; $ENGINE rename $KEPT_PREVIOUS $CONTAINER_NAME && $ENGINE start $CONTAINER_NAME}"
 
 step "Started $CONTAINER_NAME (${CONTAINER_ID:0:12})"
 note "follow the output:  $SCRIPT_DIR/run.sh --follow"
 note "one-shot log dump:  $SCRIPT_DIR/run.sh --logs"
-note "stop it:            $SCRIPT_DIR/run.sh --shutdown   (logs survive; they go at the next launch)"
+note "stop it:            $SCRIPT_DIR/run.sh --shutdown   (logs survive)"
 note "state, any time:    $SCRIPT_DIR/run.sh --status"
+if [ -n "$KEPT_PREVIOUS" ]; then
+    note "the one before it is kept as $KEPT_PREVIOUS. To go back to it:"
+    note "  $ENGINE stop $CONTAINER_NAME && $ENGINE rename $CONTAINER_NAME $CONTAINER_NAME-replaced && $ENGINE rename $KEPT_PREVIOUS $CONTAINER_NAME && $ENGINE start $CONTAINER_NAME"
+    note "  once you no longer need it:  $ENGINE rm $KEPT_PREVIOUS"
+fi
 note "durable state:      $DATA_DIR (mounted at $CONTAINER_DATA_DIR; survives rebuilds, delete it to purge)"

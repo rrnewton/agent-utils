@@ -2547,13 +2547,16 @@ fn spawn_window_refresh(
         if let Some(fill) = fill {
             fill.offer_recent_dated(&read);
         }
-        state.live.recent().record_as_of(
-            &channel,
-            &read.messages,
-            limit,
-            mark,
-            read.as_of.as_deref(),
-        );
+        // A read without the threads' replies never takes the place of a window that has them.
+        if !crate::recent_view::replies_apart(&state, &channel) {
+            state.live.recent().record_as_of(
+                &channel,
+                &read.messages,
+                limit,
+                mark,
+                read.as_of.as_deref(),
+            );
+        }
         let mut messages = read.messages;
         stamp(&state, &mut messages);
         crate::noise::filter_for(&state, &channel)
@@ -2716,13 +2719,16 @@ async fn read_window(
     if let Some(fill) = fill {
         fill.offer_recent_dated(&read);
     }
-    state.live.recent().record_as_of(
-        &channel.id,
-        &read.messages,
-        limit,
-        mark,
-        read.as_of.as_deref(),
-    );
+    // A read without the threads' replies never takes the place of a window that has them.
+    if !crate::recent_view::replies_apart(state, &channel.id) {
+        state.live.recent().record_as_of(
+            &channel.id,
+            &read.messages,
+            limit,
+            mark,
+            read.as_of.as_deref(),
+        );
+    }
     let mut messages = read.messages;
     stamp(state, &mut messages);
     // `#196 auto-read-noise`. Decided HERE, on every read, from the text as it now stands — never
@@ -6376,6 +6382,12 @@ async fn stood_in(
             .then(|| as_of.map(crate::clock::iso_from_ms))
             .flatten(),
         refresh_failed: why,
+        newest_read_ms: checked_ms.filter(|_| {
+            held.incomplete
+                .as_ref()
+                .is_some_and(|short| short.replies_only)
+                && state.live.unreconciled(&channel.id).is_none()
+        }),
         ..crate::threads::TimelinePage::default()
     };
     // `#2582 freshness-pill-blames-provider`: why the copy is old, when the schedule knows —
@@ -6950,6 +6962,9 @@ pub struct ChannelActivity {
     /// Whether a live producer feeds the channel ([`crate::recent::live_fed`]), so that a copy
     /// has had every change since it was read merged in.
     pub fed: bool,
+    /// Whether the copy is known to lack something: a thread's replies not read in full, or a gap.
+    /// Nothing found in it is then not nothing in the channel, however recently it was listed.
+    pub short: bool,
 }
 
 /// How current one channel's part of an [`Activity`] is. `#210 voice-catchup-speed`.
@@ -7284,10 +7299,12 @@ pub(crate) async fn cached_window(
     channel: &ChannelId,
     scan: u16,
 ) -> Option<crate::cache::sink::StaleTimeline> {
-    for view in [
-        crate::threads::TimelineView::Flat,
-        crate::threads::TimelineView::Main,
-    ] {
+    let mut views = vec![crate::threads::TimelineView::Flat];
+    // Main leaves out the replies a provider keeps apart, so it does not stand in for them there.
+    if !crate::recent_view::replies_apart(state, channel) {
+        views.push(crate::threads::TimelineView::Main);
+    }
+    for view in views {
         if let Some(copy) = cached_view(state, channel, view, usize::from(scan)).await {
             return Some(copy);
         }
@@ -7421,6 +7438,7 @@ async fn channel_activity(
         .map(|error| OpError::Chat(error).code());
     // A copy the cache's coverage does not prove whole is counted as at least what it shows.
     let mut exact = true;
+    let mut short = false;
     let (messages, whole, currency, as_of, copied_at) = match (known.held, cached) {
         (Some(held), None) => {
             let (currency, copied_at) =
@@ -7437,7 +7455,8 @@ async fn channel_activity(
             (held.messages, held.whole, currency, held.as_of, copied_at)
         }
         (_, Some((copy, proven))) => {
-            exact = proven;
+            short = copy.incomplete.is_some();
+            exact = proven && !short;
             // On the cache's own clock, which dated the listing.
             let cache_now_ms = state
                 .message_cache
@@ -7469,6 +7488,7 @@ async fn channel_activity(
                 as_of: None,
                 copied_at: None,
                 fed,
+                short,
             };
         }
     };
@@ -7502,6 +7522,7 @@ async fn channel_activity(
         as_of,
         copied_at,
         fed,
+        short,
     }
 }
 

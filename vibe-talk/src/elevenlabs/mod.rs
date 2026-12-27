@@ -24,6 +24,7 @@ pub mod http;
 pub mod mock;
 pub mod socket;
 pub mod speech;
+pub mod stretch;
 
 // Keep the audio client API usable while shared handlers use `crate::speech::SpeechProvider`.
 pub use crate::speech::{clamp_speed, Speech, MAX_SPEECH_SPEED, MIN_SPEECH_SPEED};
@@ -54,9 +55,23 @@ pub enum SignedUrlError {
         /// Response body, truncated and redacted.
         body: String,
     },
+    /// The account has no credits left. It arrives as a 401, and is not a bad key.
+    /// `#683 elevenlabs-credits`.
+    #[error("{OUT_OF_CREDITS}")]
+    OutOfCredits,
     /// The response did not have the shape this server expects.
     #[error("elevenlabs response could not be understood: {0}")]
     Shape(String),
+}
+
+/// What a reader is told when the ElevenLabs account has no credits left: what it is, and where to
+/// add them. `#683 elevenlabs-credits`.
+pub const OUT_OF_CREDITS: &str = "the ElevenLabs account is out of credits; add more at \
+     https://elevenlabs.io/app/subscription";
+
+/// Whether a refusal's body says the account is out of credits.
+fn out_of_credits(body: &str) -> bool {
+    body.contains("quota_exceeded")
 }
 
 /// Truncate to at most `max` bytes at a character boundary. Vendor text is
@@ -80,6 +95,9 @@ impl SignedUrlError {
     /// `Status` variant goes through here so there is one place to check.
     #[must_use]
     pub fn from_response(status: u16, body: &str, api_key: &Secret) -> Self {
+        if out_of_credits(body) {
+            return Self::OutOfCredits;
+        }
         let mut body = redact(body, api_key);
         truncate_at_boundary(&mut body, 500);
         Self::Status { status, body }
@@ -90,6 +108,7 @@ impl SignedUrlError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotConfigured(_) => "elevenlabs_not_configured",
+            Self::OutOfCredits => "elevenlabs_out_of_credits",
             Self::Transport(_) | Self::Status { .. } | Self::Shape(_) => "elevenlabs_error",
         }
     }
@@ -213,6 +232,10 @@ pub enum SpeechError {
         /// Response body, truncated and redacted.
         body: String,
     },
+    /// The account has no credits left. It arrives as a 401, and is not a bad key.
+    /// `#683 elevenlabs-credits`.
+    #[error("{OUT_OF_CREDITS}")]
+    OutOfCredits,
     /// There was nothing worth sending, so nothing was sent.
     ///
     /// A separate variant rather than an empty success: spending a vendor call on a message with
@@ -229,6 +252,9 @@ impl SpeechError {
     /// credential back in its own error text, and that text ends up in a log and in an API answer.
     #[must_use]
     pub fn from_response(status: u16, body: &str, api_key: &Secret) -> Self {
+        if out_of_credits(body) {
+            return Self::OutOfCredits;
+        }
         let mut body = redact(body, api_key);
         truncate_at_boundary(&mut body, 500);
         Self::Status { status, body }
@@ -242,6 +268,7 @@ impl SpeechError {
         match self {
             Self::NotConfigured(_) => "elevenlabs_not_configured",
             Self::Empty => "nothing_to_read",
+            Self::OutOfCredits => "elevenlabs_out_of_credits",
             Self::Transport(_) | Self::Status { .. } => "elevenlabs_error",
         }
     }
@@ -257,6 +284,7 @@ pub fn speech_from_signed(error: SignedUrlError) -> SpeechError {
         SignedUrlError::NotConfigured(what) => SpeechError::NotConfigured(what),
         SignedUrlError::Transport(detail) => SpeechError::Transport(detail),
         SignedUrlError::Status { status, body } => SpeechError::Status { status, body },
+        SignedUrlError::OutOfCredits => SpeechError::OutOfCredits,
         SignedUrlError::Shape(detail) => SpeechError::Transport(detail),
     }
 }
@@ -521,6 +549,7 @@ pub fn chat_from_signed(error: SignedUrlError) -> ChatError {
     match error {
         SignedUrlError::NotConfigured(what) => ChatError::NotConfigured(what),
         SignedUrlError::Transport(detail) => ChatError::Transport(detail),
+        SignedUrlError::OutOfCredits => ChatError::Refused(OUT_OF_CREDITS.to_owned()),
         // Already redacted and truncated at construction; re-wrapping the sentence is all that is
         // left to do.
         SignedUrlError::Status { status, body } => {
@@ -752,6 +781,28 @@ mod tests {
             chat_from_signed(SignedUrlError::Shape("no signed_url".to_owned())),
             ChatError::Shape(_)
         ));
+    }
+
+    #[test]
+    fn an_empty_account_is_told_from_a_bad_key_though_both_are_a_401() {
+        let key = Secret::new("k");
+        let empty =
+            r#"{"detail":{"type":"quota_error","code":"quota_exceeded","message":"0 left"}}"#;
+        let bad = r#"{"detail":{"code":"invalid_api_key","message":"Invalid API key"}}"#;
+        let signed = SignedUrlError::from_response(401, empty, &key);
+        let speech = SpeechError::from_response(401, empty, &key);
+        assert_eq!(signed.code(), "elevenlabs_out_of_credits");
+        assert_eq!(speech.code(), "elevenlabs_out_of_credits");
+        assert_eq!(speech_from_signed(signed).code(), speech.code());
+        assert!(speech.to_string().contains("out of credits"), "{speech}");
+        assert_eq!(
+            SpeechError::from_response(401, bad, &key).code(),
+            "elevenlabs_error"
+        );
+        assert_eq!(
+            SignedUrlError::from_response(401, bad, &key).code(),
+            "elevenlabs_error"
+        );
     }
 
     #[test]

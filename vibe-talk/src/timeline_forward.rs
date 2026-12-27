@@ -549,6 +549,7 @@ pub async fn generic_since<C: ChatClient + ?Sized>(
             refresh_failed: newest.refresh_failed,
             // Why the newest page's copy is old, when it is (`#2582`).
             stale_reason: newest.stale_reason,
+            newest_read_ms: newest.newest_read_ms,
             // A delta is no step back. `#2264`.
             older_pending: false,
             // Stamped when served, never by a read. `#2858`.

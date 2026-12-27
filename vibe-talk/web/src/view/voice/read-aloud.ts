@@ -797,8 +797,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (!row) return;
     let area: HTMLElement | null = null;
     try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
-    const rect = row.getBoundingClientRect();
-    const tallerThanPort = area !== null && area.clientHeight > 0 && rect.bottom - rect.top > area.clientHeight;
+    const tallerThanPort = area !== null && tallerThanSeen(row, area);
     let landed = false;
     if (deps.landOnTarget && deps.floatingClearance && deps.drawnTop && deps.nudge) {
       if (area && (advance || tallerThanPort)) {
@@ -1366,16 +1365,18 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    */
   async function prepareSpeechFor(ids: string[]) {
     const channel = deps.selectedChannelId();
-    if (!channel || readAloudPlayback !== "audio") return;
+    if (!channel || readAloudPlayback !== "audio") return false;
     const missing = ids.map(String).filter((id) => id && !preparedEntry(id));
-    if (missing.length === 0) return;
+    if (missing.length === 0) return false;
     // The batch gives way: on the server its lookup would sit ahead of this one. `#375`. The tap
     // starts it again (`readAloud`) once this is answered.
     cancelPrepareSpeech();
     try {
       await requestPreparedSpeech(channel, missing);
+      return true;
     } catch (_error) {
       // As for the batch: the slower route still reads it.
+      return false;
     }
   }
 
@@ -1827,14 +1828,16 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * reason is said in short words and stays up, and Read with device voice reads that message by the
    * phone's own voice. `report` tells the server (`reportSpeechFailure`).
    */
-  function cloudReadFailed(reason: string, detail: unknown, parts: string[], report: ((reason: string, text: string) => void) | null = null) {
+  function cloudReadFailed(reason: string, detail: unknown, parts: string[],
+      report: ((reason: string, text: string) => void) | null = null, autoplayed = false) {
     noteReadStop("error");
     stopReading();
     if (readingMode) setReadState("failed");
     // The server's own word for a turn of silence (`conversation_speech_silent`), or the voice's
     // (`speech_silent`), is the silence this page detects itself, and is said and reported as one.
     if (/speech_silent/u.test(String(detail))) reason = "silent";
-    const text = cloudFailureText(reason, detail);
+    // The reader tapped another message: say why this one was tried at all.
+    const text = (autoplayed ? "Autoplay went on to the next message. " : "") + cloudFailureText(reason, detail);
     deps.setStatus(text);
     deps.showError(text, { stay: true });
     deviceRetryParts = Array.isArray(parts) && parts.length > 0 ? parts.slice() : null;
@@ -2714,7 +2717,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (area && startScrollPort !== area && typeof area.addEventListener === "function") {
       startScrollPort = area;
       const port = area;
-      const hand = () => startScroll.readerHand();
+      const hand = () => { startScroll.readerHand(); followPause.readerHand(); };
       port.addEventListener("wheel", hand, { passive: true, capture: true });
       port.addEventListener("touchmove", hand, { passive: true, capture: true });
       // The scrollbar is the port itself under the pointer; a row, a button or a chip is not.
@@ -2728,6 +2731,46 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       port.addEventListener("scroll", () => startScroll.scrolled(), { passive: true });
     }
     startScroll.open(id);
+  }
+
+  /** The part of `area` a reader can see: its client box, less what floats over its foot. */
+  function uncoveredPort(area: HTMLElement): { top: number; bottom: number } {
+    const rect0 = area.getBoundingClientRect();
+    // The client box, as the jump-to-reading centre is measured: the border box
+    // would centre a few pixels off where scrollIntoView puts a row.
+    const port = { top: rect0.top + (area.clientTop || 0), bottom: rect0.top + (area.clientTop || 0) + area.clientHeight };
+    // `#1866 vibe-talk-read-follow-clears-reader-strip`: the reader strip and the reading
+    // notice float over the list's foot, so a sentence kept in the port's band can still
+    // stand under them (the desktop shots of #1856). They cover the port's bottom:
+    // measured live at every follow, because the strip can be dragged and the notice
+    // comes and goes.
+    for (const coverId of ["read-steer", "status-line"]) {
+      let cover: HTMLElement | null = null;
+      try { cover = deps.el(coverId); } catch (_error) { cover = null; }
+      if (!cover || cover.hidden || typeof cover.getBoundingClientRect !== "function") continue;
+      const coverRect = cover.getBoundingClientRect();
+      if (coverRect.height > 0 && coverRect.top < port.bottom && coverRect.bottom > port.top) {
+        port.bottom = Math.min(port.bottom, coverRect.top);
+      }
+    }
+    return port;
+  }
+
+  /**
+   * Whether `row` is taller than the part of `area` a reader can see, between what floats over its
+   * head and its foot. Measured by the list's whole height, a row that fits the list but not what the
+   * strip leaves of it was centred, its first sentences above the screen while they were read.
+   */
+  function tallerThanSeen(row: Element, area: HTMLElement): boolean {
+    if (!(area.clientHeight > 0) || typeof area.getBoundingClientRect !== "function") return false;
+    const rect = row.getBoundingClientRect();
+    const port = uncoveredPort(area);
+    let top = port.top;
+    try {
+      const head = deps.floatingClearance ? deps.floatingClearance(area) : top;
+      if (Number.isFinite(head)) top = Math.max(top, head);
+    } catch (_error) { /* the raw port stands */ }
+    return rect.bottom - rect.top > Math.max(0, port.bottom - top);
   }
 
   /**
@@ -2756,29 +2799,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         area.addEventListener("scroll", () => {
           if (!nowPlaying) return;
           // The follow's own scroll lands where it was headed; any other landing is the reader's.
-          if (followTargetTop !== null && Math.abs(area.scrollTop - followTargetTop) <= 2) { followTargetTop = null; return; }
+          if (followTargetTop !== null && Math.abs(area.scrollTop - followTargetTop) <= 2) { followTargetTop = null; followPause.ownScrollLanded(); return; }
           followPause.noteScroll(nowPlaying.id);
         }, { passive: true });
       }
     }
-    const rect0 = area.getBoundingClientRect();
-    // The client box, as the jump-to-reading centre is measured: the border box
-    // would centre a few pixels off where scrollIntoView puts a row.
-    const port = { top: rect0.top + (area.clientTop || 0), bottom: rect0.top + (area.clientTop || 0) + area.clientHeight };
-    // `#1866 vibe-talk-read-follow-clears-reader-strip`: the reader strip and the reading
-    // notice float over the list's foot, so a sentence kept in the port's band can still
-    // stand under them (the desktop shots of #1856). They cover the port's bottom:
-    // measured live at every follow, because the strip can be dragged and the notice
-    // comes and goes.
-    for (const coverId of ["read-steer", "status-line"]) {
-      let cover: HTMLElement | null = null;
-      try { cover = deps.el(coverId); } catch (_error) { cover = null; }
-      if (!cover || cover.hidden || typeof cover.getBoundingClientRect !== "function") continue;
-      const coverRect = cover.getBoundingClientRect();
-      if (coverRect.height > 0 && coverRect.top < port.bottom && coverRect.bottom > port.top) {
-        port.bottom = Math.min(port.bottom, coverRect.top);
-      }
-    }
+    const port = uncoveredPort(area);
     // `reader-huge-msg-scroll`: a tall target aligns to the head of the visible
     // area, below the header, the floating glass and any banner (`#2721`'s
     // clearance), never to the list's raw top under them. A fitting row's band
@@ -3168,9 +3194,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (followRow && litSentenceRange) {
       let area: HTMLElement | null = null;
       try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
-      const portH = area ? area.clientHeight : 0;
-      const rowRect = followRow.getBoundingClientRect();
-      const tallRow = portH > 0 && rowRect.bottom - rowRect.top > portH;
+      const tallRow = area !== null && tallerThanSeen(followRow, area);
       followReading(tallRow ? litSentenceRange : followRow, 24, tallRow);
     }
   }
@@ -4908,7 +4932,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       if (isDocument) {
         const from = modelFromSegment(segments[at]!);
         cloudDocumentFailed(reason, detail, payload!, from.block, reportFailure(at), from.piece);
-      } else cloudReadFailed(reason, detail, parts, reportFailure(at));
+      } else cloudReadFailed(reason, detail, parts, reportFailure(at), read.reason === "autoplay");
     };
     // `#1039 documents-read-parity`. The chain's device tail of either kind, from segment `at`.
     const deviceTail = (at: number) => {
@@ -5115,7 +5139,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         // the ticket (`speechStreamFailure`), and is asked first. A dropped connection or a restarted
         // server has nothing kept, and the read is tried again as before.
         // An `<audio>` element's failure says nothing either, and is asked about the same way.
-        if (streamed && (lost || typeof why !== "string")) {
+        // So is a refusal with no reason in it: a tunnel puts its own page in place of the server's.
+        if (streamed && (lost || typeof why !== "string" || (reason === "refused" && said === ""))) {
           const entry = ready[segments[at]!.part]!;
           speechStreamFailure(entry && entry.url, segments[at]!.block).then((reason) => {
             if (ticket !== readingTicket) return;
@@ -5292,10 +5317,16 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // that reaches this row does NOT wait for it: it prepares this row alone and reads it, and the
     // batch for the rest carries on behind. `#191 read-aloud-first-lag`.
     if (!streamed) {
-      await prepareSpeechFor(parts);
-      if (ticket !== readingTicket) return;
-      ready = parts.map((part) => preparedEntry(part));
-      streamed = ready.every((entry) => entry && typeof entry.url === "string" && entry.url.length > 0);
+      // Asked once more where the answer left a message out: the server gives up on a slow lookup
+      // but lets it land behind the answer. The slower route has no blocks, so its read lights no
+      // sentence and cannot be stepped.
+      for (let tries = 0; !streamed && tries < 2; tries += 1) {
+        const answered = await prepareSpeechFor(parts);
+        if (ticket !== readingTicket) return;
+        ready = parts.map((part) => preparedEntry(part));
+        streamed = ready.every((entry) => entry && typeof entry.url === "string" && entry.url.length > 0);
+        if (!answered) break;
+      }
       deps.guardQuietly(prepareSpeech)();
     }
     let blobs;

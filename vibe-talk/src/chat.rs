@@ -2287,6 +2287,7 @@ pub fn newer_than_trimmed(
         refresh_failed: page.refresh_failed,
         // Why the newest page's copy is old, when it is (`#2582`).
         stale_reason: page.stale_reason,
+        newest_read_ms: page.newest_read_ms,
         // A delta is no step back. `#2264`.
         older_pending: false,
         // Stamped when served, never by a read. `#2858`.

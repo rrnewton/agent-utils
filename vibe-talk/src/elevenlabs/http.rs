@@ -7,6 +7,7 @@
 
 use async_trait::async_trait;
 
+use super::stretch::{vendor_speed, Stretch};
 use super::{
     clamp_speed, configured_voice, credentials, speech_from_signed, speech_key, voice_source_agent,
     Account, AgentProfile, SignedUrl, SignedUrlError, SignedUrlProvider, Speech, SpeechError,
@@ -267,7 +268,12 @@ pub fn speech_body(text: &str, style: &VoiceStyle, speed: Option<f64>) -> serde_
         }
     };
     // The READER's speed wins over the agent's, because they asked for it on this pass.
-    put("speed", clamp_speed(speed).or(style.speed));
+    // Held to what the vendor accepts: one outside it fails the whole read with HTTP 400.
+    // `speak_stream` makes up the rest of the reader's pace itself.
+    put(
+        "speed",
+        clamp_speed(speed).or(style.speed).map(vendor_speed),
+    );
     put("stability", style.stability);
     put("similarity_boost", style.similarity_boost);
     if !settings.is_empty() {
@@ -560,6 +566,11 @@ impl SpeechProvider for HttpElevenLabsClient {
                 chunk.map_err(|e| SpeechError::Transport(super::redact(&e.to_string(), &redaction)))
             })
             .boxed();
+        let chunks =
+            match clamp_speed(speed).and_then(|pace| Stretch::by(pace / vendor_speed(pace))) {
+                Some(stretch) => stretched(chunks, stretch),
+                None => chunks,
+            };
         Ok(super::SpeechStream {
             content_type,
             preamble: Some(bytes::Bytes::from(crate::speech::wav_header(
@@ -571,6 +582,36 @@ impl SpeechProvider for HttpElevenLabsClient {
             chunks,
         })
     }
+}
+
+/// `chunks` through `stretch`, and then what it still held. A failed chunk is passed on, and
+/// nothing after it: a read that broke off must not end as though it were whole.
+fn stretched(
+    chunks: futures_util::stream::BoxStream<'static, Result<bytes::Bytes, SpeechError>>,
+    stretch: Stretch,
+) -> futures_util::stream::BoxStream<'static, Result<bytes::Bytes, SpeechError>> {
+    use futures_util::StreamExt as _;
+
+    futures_util::stream::unfold(Some((chunks, stretch)), |state| async move {
+        let (mut chunks, mut stretch) = state?;
+        loop {
+            match chunks.next().await {
+                Some(Ok(chunk)) => {
+                    let ready = stretch.push(&chunk);
+                    if !ready.is_empty() {
+                        return Some((Ok(ready.into()), Some((chunks, stretch))));
+                    }
+                }
+                Some(Err(error)) => return Some((Err(error), None)),
+                // Nothing at all is no audio, and is reported as that, as it is unstretched.
+                None => {
+                    let rest = stretch.finish();
+                    return (!rest.is_empty()).then(|| (Ok(rest.into()), None));
+                }
+            }
+        }
+    })
+    .boxed()
 }
 
 #[cfg(test)]
@@ -623,9 +664,11 @@ mod tests {
     /// test notices.
     async fn one_shot_server(
         status: &'static str,
-        body: &'static str,
+        body: impl Into<String>,
     ) -> (String, tokio::task::JoinHandle<String>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let body: String = body.into();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -794,6 +837,32 @@ mod tests {
         let request = server.await.expect("request");
         assert!(request.contains("output_format=pcm_24000"));
         assert!(!request.contains("opus_"));
+    }
+
+    /// The owner read at 150% and every message failed: the vendor refuses a `speed` over 1.2.
+    #[tokio::test]
+    async fn a_pace_past_the_vendors_limit_is_asked_within_it_and_made_up_here() {
+        use futures_util::StreamExt as _;
+
+        let second = "\x01\x01".repeat(24_000);
+        for (pace, asked, seconds) in [(1.5, "1.2", 0.8), (1.0, "1.0", 1.0), (0.5, "0.7", 1.4)] {
+            let (base, server) = one_shot_server("200 OK", second.clone()).await;
+            let client = HttpElevenLabsClient::new().expect("client");
+            let mut config = live_config(base);
+            config.agent_id = None;
+            let mut stream = client
+                .speak_stream(&config, "hello", Some(pace))
+                .await
+                .expect("speech");
+            let mut pcm = 0_u32;
+            while let Some(chunk) = stream.chunks.next().await {
+                pcm += u32::try_from(chunk.expect("audio").len()).expect("small");
+            }
+            let request = server.await.expect("request");
+            assert!(request.contains(&format!("\"speed\":{asked}")), "{request}");
+            let heard = f64::from(pcm) / 48_000.0;
+            assert!((heard - seconds).abs() < 0.05, "{pace}: {heard}");
+        }
     }
 
     #[test]

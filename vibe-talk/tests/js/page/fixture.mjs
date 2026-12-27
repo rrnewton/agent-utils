@@ -3132,6 +3132,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     speakCalls: [],
     /** `#read-aloud-latency`: every prepare request, so "ahead of the tap" is testable. */
     prepareCalls: [],
+    /** How many prepare answers still to come leave their messages out. */
+    prepareMisses: 0,
     /** `#375 read-aloud-latency`: each prepare request's abort signal, null when it had none. */
     prepareSignals: [],
     /** `#375`: prepare requests unanswered right now, and the most there ever were at once. */
@@ -4309,6 +4311,11 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         page.setClock(page.clock() + page.prepareResponseDelayMs);
         if (page.prepareFails) {
           return json(500, { error: "nope", detail: "no" });
+        }
+        // An answer that leaves its messages out: the lookup took too long, and lands behind it.
+        if (page.prepareMisses > 0) {
+          page.prepareMisses -= 1;
+          return json(200, { prepared: [], expires_in_seconds: page.speechTicketTtlSeconds });
         }
         // `#1039 documents-read-parity`: a document's prepare names no ids; its key is the path's,
         // answered as its one prepared id, in this same shape.

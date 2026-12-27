@@ -33,6 +33,8 @@ pub struct Owner {
     name: Option<String>,
     /// Every account that is his. Never holds an empty string.
     ids: Vec<String>,
+    /// The zone his clock shows, when a deployment says.
+    zone: Option<crate::clock::Zone>,
 }
 
 impl Owner {
@@ -52,7 +54,20 @@ impl Owner {
                 kept.push(id);
             }
         }
-        Self { name, ids: kept }
+        Self {
+            name,
+            ids: kept,
+            zone: None,
+        }
+    }
+
+    /// `iso` as a model is given it beside the local time: the same instant, with the offset of
+    /// the owner's own clock ([`crate::clock::exact`]).
+    #[must_use]
+    pub fn exact(&self, iso: &str) -> String {
+        self.zone
+            .as_ref()
+            .map_or_else(|| iso.to_owned(), |zone| crate::clock::exact(iso, zone))
     }
 
     /// The deployment's owner: `[owner]`, and every provider's `owner_user_id`.
@@ -71,7 +86,10 @@ impl Owner {
                 .iter()
                 .filter_map(|p| p.owner_user_id().map(str::to_owned)),
         );
-        Self::new(config.owner.name.clone(), configured)
+        Self {
+            zone: Some(config.timezone.clone()),
+            ..Self::new(config.owner.name.clone(), configured)
+        }
     }
 
     /// Whether any account at all is configured as his.
@@ -190,7 +208,8 @@ mod tests {
         assert!(!owner.is_owner("U0SOMEONE"));
         assert_eq!(owner.label(), "the user (Ada Lovelace)");
         let (bare, _fake) = crate::testing::state();
-        assert_eq!(Owner::of(&bare), Owner::nobody());
+        let nobody = Owner::of(&bare);
+        assert!(nobody.name.is_none() && nobody.ids.is_empty());
     }
 
     #[test]

@@ -5293,6 +5293,14 @@
           },
           "type": "array"
         },
+        "newest_read_ms": {
+          "description": "When the newest end of this view was last read from the provider, in local milliseconds: sent\nbeside `refresh_failed` only where nothing failed and the page lacks no more than replies in\nthreads this server has not read in full. `as_of` is then the oldest such thread's instant,\ndays old while the newest messages are seconds old, and says nothing of them.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "next_after": {
           "description": "Forward cursor for this view: what to pass as `after` to learn what changed since this\npage. `#203 incremental-refresh`.\n\nFrom a backend, present only when that backend answers `after` itself. Above the backend\nvibe-talk always fills it on a newest page or a delta — with its own generic cursor when\nthe backend left it empty — and removes it from a `before` page, which says nothing about\nthe newest end. Absent from an older bridge's answer, which therefore still parses.",
           "type": [

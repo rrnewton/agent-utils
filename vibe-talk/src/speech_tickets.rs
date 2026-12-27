@@ -148,6 +148,8 @@ pub struct ReadFailure {
 #[derive(Debug, Default)]
 pub struct ReadAloudCounters {
     inner: Mutex<ReadAloudDay>,
+    /// When the voice service last answered a read, and how.
+    last_answer: Mutex<Option<(tokio::time::Instant, Result<(), &'static str>)>>,
 }
 
 #[derive(Debug, Default)]
@@ -215,6 +217,23 @@ impl ReadAloudCounters {
             };
         }
         Some(act(&mut inner))
+    }
+
+    /// The voice service answered a read, or a check, just now: audio, or this failure code.
+    pub fn answered(&self, how: Result<(), &'static str>) {
+        if let Ok(mut last) = self.last_answer.lock() {
+            *last = Some((tokio::time::Instant::now(), how));
+        }
+    }
+
+    /// Whether the voice service gave audio within `within`, with no failure since.
+    #[must_use]
+    pub fn spoke_within(&self, within: std::time::Duration) -> bool {
+        self.last_answer
+            .lock()
+            .ok()
+            .and_then(|last| *last)
+            .is_some_and(|(at, how)| how.is_ok() && at.elapsed() < within)
     }
 
     /// One read-aloud failure of `class` (a page reason or a stream error code).

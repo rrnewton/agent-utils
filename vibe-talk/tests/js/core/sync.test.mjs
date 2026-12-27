@@ -713,6 +713,13 @@ test("`#2582 freshness-pill-blames-provider`: a stale as_of is blamed only on th
   assert.equal(reader.freshDecision({ as_of: recent, refresh_failed: "copy", stale_reason: "refreshing" }).freshness, "fresh");
   // An old copy the server could not refresh: a refresh failure, as before.
   assert.equal(reader.freshDecision({ as_of: old, refresh_failed: "copy" }).freshness, "failed");
+  // The newest end read just now, and an old thread not read in full: nothing failed, and it says so.
+  const short = { as_of: old, refresh_failed: "copy", newest_read_ms: NOW - 1000 };
+  assert.deepEqual(reader.freshDecision(short),
+    { asOf: Date.parse(old), freshAt: NOW - 1000, failed: true, staleReason: "replies_unread", freshness: "fresh" });
+  assert.equal(reader.freshDecision({ ...short, stale_reason: "refreshing" }).freshness, "fresh");
+  assert.equal(reader.freshDecision({ ...short, stale_reason: "provider_timeout" }).freshness, "failed");
+  assert.equal(reader.freshDecision({ ...short, newest_read_ms: NOW - 600000 }).freshness, "failed", "an old read passed for a new one");
   // Stale with no reason — an older server sends no stale_reason — is never the provider's fault.
   const bare = reader.freshDecision({ as_of: old });
   assert.equal(bare.freshness, "stale", "a bare stale as_of was blamed as slow");
