@@ -162,7 +162,7 @@ pub struct VoiceInfo {
 }
 
 /// Why a message could not be read aloud.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum SpeechError {
     /// A required provider setting is absent; no request was attempted.
     #[error("{detail}")]
@@ -230,6 +230,9 @@ pub struct SpeechStream<E = SpeechError> {
     /// Reported explicitly rather than inferred from a zero connection time, because a rounded
     /// zero cannot distinguish a reused session from a fast new one.
     pub session: Option<SessionUse>,
+    /// Played from audio this server already held ([`crate::held_audio`]): the voice service was
+    /// not asked, so this neither costs anything nor says how the service is doing now.
+    pub held: bool,
     /// Successive chunks of encoded audio, or a failure during generation.
     pub chunks: futures_util::stream::BoxStream<'static, Result<bytes::Bytes, E>>,
 }
@@ -328,6 +331,7 @@ pub trait SpeechProvider: Send + Sync {
             preamble: None,
             voice: None,
             session: None,
+            held: false,
             chunks: Box::pin(futures_util::stream::once(async move {
                 Ok(bytes::Bytes::from(spoken.audio))
             })),
@@ -380,6 +384,9 @@ pub trait SpeechProvider: Send + Sync {
         self.speak_stream_for_selection(text, speed, selection)
             .await
     }
+
+    /// Drop any message audio held in memory for playing again. The default holds none.
+    fn forget_held(&self) {}
 
     /// The voices this provider offers, for the Settings picker.
     ///
@@ -1438,6 +1445,7 @@ impl SpeechProvider for ConversationSpeech {
             preamble: Some(bytes::Bytes::from(wav_header(u32::MAX, 24_000))),
             voice: None,
             session: Some(begun.session),
+            held: false,
             chunks: Box::pin(
                 futures_util::stream::once(async move { Ok(begun.first) }).chain(rest),
             ),

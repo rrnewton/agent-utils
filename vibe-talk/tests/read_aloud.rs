@@ -1190,6 +1190,7 @@ impl SpeechProvider for DeniedAfterAudio {
             content_type: "audio/wav".to_owned(),
             preamble: None,
             session: None,
+            held: false,
             chunks: futures_util::stream::iter(chunks).boxed(),
             voice: None,
         })
@@ -1675,6 +1676,88 @@ async fn a_message_of_several_blocks_is_prepared_and_played_block_by_block() {
     assert_eq!(said(bytes), "one block only");
     let (status, _bytes) = call(&app, "GET", &format!("{short_url}?block=1"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// `#683 elevenlabs-credits`. Jumping back in a message plays the audio already paid for: however
+/// often, and also after the page has prepared the message again. Another speed is other audio, and
+/// erasing the store drops what was held.
+#[tokio::test]
+async fn jumping_back_in_a_message_buys_nothing() {
+    let (state, chat, elevenlabs) = testing::state_from_toml(&testing::config_toml());
+    let id = chat.seed(
+        &ChannelId(READ_CHANNEL.to_owned()),
+        "Reader",
+        "First part.\n\nSecond part.\n\nThird part.",
+    );
+    let app = router(state);
+    let prepare = |speed: f64| {
+        let (app, id) = (app.clone(), id.0.clone());
+        async move {
+            let (status, bytes) = call(
+                &app,
+                "POST",
+                &format!("/api/v1/channels/{READ_CHANNEL}/speech/prepare"),
+                Some(json!({"ids": [id], "speed": speed})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let prepared: Value = serde_json::from_slice(&bytes).expect("prepared");
+            prepared["prepared"][0]["url"]
+                .as_str()
+                .expect("ticket")
+                .to_owned()
+        }
+    };
+    let play = |url: String, block: usize, reason: &'static str| {
+        let app = app.clone();
+        async move {
+            let uri = format!("{url}?block={block}&selection={reason}{block}&reason={reason}");
+            let (status, bytes) = call(&app, "GET", &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{reason} to block {block}");
+            bytes
+        }
+    };
+    let bought = || elevenlabs.spoken().concat().chars().count();
+
+    let url = prepare(1.0).await;
+    let mut first = Vec::new();
+    for block in 0..3 {
+        first.push(play(url.clone(), block, "tap").await);
+    }
+    let paid = bought();
+    assert_eq!(paid, "First part.Second part.Third part.".len());
+
+    for block in [1, 0] {
+        assert_eq!(play(url.clone(), block, "jump").await, first[block]);
+    }
+    let again = prepare(1.0).await;
+    assert_ne!(again, url);
+    assert_eq!(play(again, 2, "tap").await, first[2]);
+    assert_eq!(bought(), paid, "a repeat was paid for");
+
+    let faster = prepare(1.1).await;
+    play(faster, 0, "tap").await;
+    assert_eq!(
+        bought(),
+        paid + "First part.".len(),
+        "another speed is other audio"
+    );
+
+    let url = prepare(1.0).await;
+    let erase = Request::builder()
+        .method("DELETE")
+        .uri("/api/v1/storage")
+        .header("authorization", format!("Bearer {}", testing::WRITE_TOKEN))
+        .body(Body::empty())
+        .expect("request");
+    let erased = app.clone().oneshot(erase).await.expect("router");
+    assert_eq!(erased.status(), StatusCode::OK);
+    play(url, 0, "jump").await;
+    assert_eq!(
+        bought(),
+        paid + 2 * "First part.".len(),
+        "erased audio was still held"
+    );
 }
 
 /// `#2625 vibe-talk-read-aloud-block0-asked-twice`. A speech request may name why the page

@@ -380,6 +380,7 @@ impl SpeechProvider for WitSpeech {
             preamble: None,
             voice: None,
             session: None,
+            held: false,
             chunks: Box::pin(futures_util::stream::once(async move {
                 Ok(bytes::Bytes::from(spoken.audio))
             })),

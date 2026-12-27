@@ -145,6 +145,7 @@ mod tests {
                 content_type: self.mime.to_owned(),
                 preamble: Some(crate::speech::wav_header(u32::MAX, 24_000).into()),
                 session: None,
+                held: false,
                 voice: None,
                 chunks: futures_util::stream::iter([Ok(bytes::Bytes::from_static(self.samples))])
                     .boxed(),

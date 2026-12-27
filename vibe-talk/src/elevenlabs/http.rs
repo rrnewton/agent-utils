@@ -581,6 +581,7 @@ impl SpeechProvider for HttpElevenLabsClient {
             ))),
             voice: None,
             session: None,
+            held: false,
             chunks,
         })
     }

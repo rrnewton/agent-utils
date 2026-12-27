@@ -8031,14 +8031,16 @@ pub const PURGED: &[&str] = &[
 /// the running loop as well as in the store, so nothing more is marked read at a provider once
 /// Settings says Off.
 ///
-/// And it empties four of the copies of channel text held in memory: read-aloud's recently
+/// And it empties five of the copies of channel text held in memory: read-aloud's recently
 /// fetched messages ([`crate::read_ahead::ReadAhead::clear`], `#191 read-aloud-first-lag`), the
+/// messages ElevenLabs has spoken ([`crate::held_audio::HeldAudio::clear`], `#683
+/// elevenlabs-credits`), the
 /// voice catch-up's channel windows with their journalled pushes
 /// ([`crate::recent::RecentWindows::clear`], `#210 voice-catchup-speed`), the recent reads a
 /// bridge's recent-view shadow holds waiting for their check ([`crate::recent_view::Shadow::clear`],
 /// `#208 persistent-cache`), and the voice agent's recent sends
 /// ([`crate::post_gate::PostGate::forget_sends`], `#270 voice-transcript-markers`). The first
-/// three refuse what a read already running when the purge came brings back, so none can be
+/// four refuse what a read already running when the purge came brings back, so none can be
 /// refilled from before it; a shadow check already running keeps only counts from its read; and a
 /// send still on its way when the purge came is filed nowhere when it settles.
 ///
@@ -8052,7 +8054,8 @@ pub const PURGED: &[&str] = &[
 ///   [`crate::speech_tickets::TICKET_TTL`];
 /// * thread names and their one-sentence summaries already read from the summary cache: this route
 ///   erases the rows, but [`crate::summarize::threads::ThreadNames`] answers from what it read
-///   before; and
+///   before;
+/// * the sentences the Wit.ai and local voices have spoken, a bounded number of each; and
 /// * smaller records, such as the paren tags [`crate::heading::HeadingTags`] has seen.
 ///
 /// Only a restart clears every copy held in memory.
@@ -8083,6 +8086,7 @@ pub async fn purge_storage(
     state.live.history().clear();
     // Not durable, so not in the list below, but channel text all the same.
     state.read_ahead.clear();
+    state.speech.forget_held();
     state.landed.clear();
     state.live.recent().clear();
     state.recent_view_shadow.clear();
@@ -10352,6 +10356,8 @@ pub async fn play_speech(
         block = query.block,
         // `#2625`: why the page asked — a reader's gesture or the page's own machinery.
         reason = query.reason.as_deref(),
+        // `#683 elevenlabs-credits`: played from memory, so these characters were not bought.
+        held = stream.held,
         session = session.map(|session| session.generation),
         turn = session.map(|session| session.turn),
         session_reused = session.map(|session| session.reused),
@@ -10411,6 +10417,7 @@ pub async fn play_speech(
         counters.answered(Err("primary_voice_failed"));
     }
     let proof = std::sync::Arc::clone(&counters);
+    let held = stream.held;
     let mut remaining = stream.chunks;
     let mut failed = false;
     let checked = futures_util::stream::poll_fn(move |cx| {
@@ -10422,7 +10429,8 @@ pub async fn play_speech(
                 odd ^= bytes.len() % 2 != 0;
             }
             Poll::Ready(Some(Err(_))) => failed = true,
-            Poll::Ready(None) if !failed && is_primary => {
+            // Held audio says nothing about how the voice service is doing now.
+            Poll::Ready(None) if !failed && is_primary && !held => {
                 proof.answered(if nonzero && !odd {
                     Ok(())
                 } else {

@@ -6,19 +6,25 @@ use async_trait::async_trait;
 use futures_util::StreamExt as _;
 
 use crate::config::ElevenLabsConfig;
+use crate::held_audio::{HeldAudio, Said};
 use crate::speech::{Description, Playback, Speech, SpeechError, SpeechProvider, SpeechStream};
 
 /// ElevenLabs read-aloud with its configuration held behind the provider boundary.
 pub struct ElevenLabsSpeech {
     client: Arc<dyn super::SpeechProvider>,
     config: ElevenLabsConfig,
+    held: Arc<HeldAudio>,
 }
 
 impl ElevenLabsSpeech {
     /// Use the given client's connection pool and the deployment's speech settings.
     #[must_use]
     pub fn new(client: Arc<dyn super::SpeechProvider>, config: ElevenLabsConfig) -> Self {
-        Self { client, config }
+        Self {
+            client,
+            config,
+            held: Arc::default(),
+        }
     }
 }
 
@@ -32,6 +38,29 @@ fn shared_error(error: super::SpeechError) -> SpeechError {
         | super::SpeechError::Status { .. }
         | super::SpeechError::OutOfCredits => SpeechError::Backend { code, detail },
     }
+}
+
+async fn ask(
+    client: &dyn super::SpeechProvider,
+    config: &ElevenLabsConfig,
+    text: &str,
+    speed: Option<f64>,
+) -> Result<SpeechStream, SpeechError> {
+    let stream = client
+        .speak_stream(config, text, speed)
+        .await
+        .map_err(shared_error)?;
+    Ok(SpeechStream {
+        content_type: stream.content_type,
+        preamble: stream.preamble,
+        voice: stream.voice,
+        session: stream.session,
+        held: false,
+        chunks: stream
+            .chunks
+            .map(|chunk| chunk.map_err(shared_error))
+            .boxed(),
+    })
 }
 
 #[async_trait]
@@ -97,26 +126,36 @@ impl SpeechProvider for ElevenLabsSpeech {
             .map_err(shared_error)
     }
 
+    /// Always asks ElevenLabs: the health check comes this way, and held audio would tell it
+    /// nothing. What a reader hears comes through [`SpeechProvider::speak_stream_voiced`].
     async fn speak_stream(
         &self,
         text: &str,
         speed: Option<f64>,
     ) -> Result<SpeechStream, SpeechError> {
-        let stream = self
-            .client
-            .speak_stream(&self.config, text, speed)
+        ask(&*self.client, &self.config, text, speed).await
+    }
+
+    /// `#683 elevenlabs-credits`. Words already said at this speed are played again, not bought
+    /// again. The voice, model and format are this provider's own, fixed while it runs.
+    async fn speak_stream_voiced(
+        &self,
+        text: &str,
+        speed: Option<f64>,
+        _selection: Option<&str>,
+        _voice: Option<&str>,
+    ) -> Result<SpeechStream, SpeechError> {
+        let (client, config) = (Arc::clone(&self.client), self.config.clone());
+        let words = text.to_owned();
+        self.held
+            .play(Said::new(text, speed), async move {
+                ask(&*client, &config, &words, speed).await
+            })
             .await
-            .map_err(shared_error)?;
-        Ok(SpeechStream {
-            content_type: stream.content_type,
-            preamble: stream.preamble,
-            voice: stream.voice,
-            session: stream.session,
-            chunks: stream
-                .chunks
-                .map(|chunk| chunk.map_err(shared_error))
-                .boxed(),
-        })
+    }
+
+    fn forget_held(&self) {
+        self.held.clear();
     }
 }
 
@@ -149,6 +188,7 @@ mod tests {
                 preamble: Some(crate::speech::wav_header(u32::MAX, 24_000).into()),
                 voice: None,
                 session: None,
+                held: false,
                 chunks: futures_util::stream::iter([
                     Ok(bytes::Bytes::from_static(&[1, 2])),
                     Ok(bytes::Bytes::from_static(&[3, 4])),

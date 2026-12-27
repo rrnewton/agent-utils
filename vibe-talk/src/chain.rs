@@ -148,6 +148,12 @@ impl SpeechProvider for ChainSpeech {
         Err(last.expect("a chain has a provider"))
     }
 
+    fn forget_held(&self) {
+        for provider in &self.providers {
+            provider.forget_held();
+        }
+    }
+
     async fn voices(&self) -> Result<Vec<VoiceInfo>, SpeechError> {
         // The first catalogue wins: that is the voice the reader will
         // most likely hear, and its names are the ones a pick must use.

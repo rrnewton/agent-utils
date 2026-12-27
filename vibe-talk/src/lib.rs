@@ -77,6 +77,7 @@ pub mod glossary_lookup_log;
 pub mod glossary_query;
 pub mod glossary_resolver;
 pub mod heading;
+pub mod held_audio;
 pub mod held_replies;
 pub mod history_control;
 pub mod http;

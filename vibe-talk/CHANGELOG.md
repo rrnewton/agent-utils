@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.28.4 — 2026-12-27
+
+Jumping back in a message, or hearing it again, no longer costs ElevenLabs credits. The server keeps what ElevenLabs has spoken in memory, for up to 30 minutes and 64 MiB, and plays it again when the same words are asked for at the same speed. A part you jump away from is still kept whole. Failed or silent audio is never kept, and erasing the store drops it all (#683 elevenlabs-credits).
+
 ## 0.28.3 — 2026-12-27
 
 When a fallback speaks, the next health check tests the primary again. A read waiting for a Wit.ai voice list now follows a newer list request if one starts in the meantime.
