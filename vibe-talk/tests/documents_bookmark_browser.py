@@ -666,7 +666,9 @@ def open_document(page: Page, shape: Shape, name: str, marker: str) -> None:
     a frame recording, where it would read as the bookmark moving the
     reader."""
     page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
-    card = page.locator("#documents-list .doc-card", has_text=name).first
+    # The title, not the card's centre: which of the detail line's links falls
+    # under the centre depends on the installed fonts.
+    card = page.locator("#documents-list .doc-card", has_text=name).first.locator(".doc-title")
     if shape.touch:
         card.tap()
     else:
