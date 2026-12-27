@@ -28,9 +28,9 @@ fn shared_error(error: super::SpeechError) -> SpeechError {
     match error {
         super::SpeechError::NotConfigured(_) => SpeechError::NotConfigured { code, detail },
         super::SpeechError::Empty => SpeechError::Empty,
-        super::SpeechError::Transport(_) | super::SpeechError::Status { .. } => {
-            SpeechError::Backend { code, detail }
-        }
+        super::SpeechError::Transport(_)
+        | super::SpeechError::Status { .. }
+        | super::SpeechError::OutOfCredits => SpeechError::Backend { code, detail },
     }
 }
 

@@ -86,7 +86,11 @@ function serviceEndedSentence(span: string, lost: boolean, reason: unknown): str
       "goodbye — by the network, the phone or the service, not by Hang up. Start a new call to carry on.";
   }
   const given = String(reason || "").slice(0, 120).replace(/[\s.]+$/u, "");
-  const said = given ? ` It said: ${given}.` : "";
+  // ElevenLabs' words when the account is empty, among other causes: the call is still opened, then
+  // closed with these. `#683 elevenlabs-credits`.
+  const empty = /agent you are trying to reach is not available|quota/iu.test(given)
+    ? " The ElevenLabs account may be out of credits: see elevenlabs.io/app/subscription." : "";
+  const said = given ? ` It said: ${given}.${empty}` : "";
   return `The voice service ended the call${into} — you did not hang up.${said} Start a new call to carry on.`;
 }
 

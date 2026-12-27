@@ -83,6 +83,8 @@ struct State {
     /// Whether a test fixture has seeded thread-bearing messages, at which
     /// point this fake advertises the timeline views it now serves (`#1843`).
     threading_enabled: bool,
+    /// Whether a page of a channel leaves its threads' replies out, as Discord's own does.
+    replies_apart: bool,
     /// The threads whose roots a fixture gave an exact reply count (`#2385`,
     /// [`FakeDiscord::count_thread_replies`]): each reply seeded in one of
     /// them raises its root's count by one. Every other thread's root carries
@@ -787,6 +789,12 @@ impl FakeDiscord {
         state.known.insert(channel.clone());
         state.threading_enabled = true;
         state.thread_containers.insert(channel.clone());
+    }
+
+    /// Leave thread replies out of a channel's own pages from now on, as Discord itself does: only
+    /// the timeline views list them.
+    pub fn keep_replies_apart(&self) {
+        self.lock().replies_apart = true;
     }
 
     /// Refuse thread creation in `channel` for missing permission (`#2858`), sticky
@@ -1784,6 +1792,7 @@ impl ChatClient for FakeDiscord {
                     .messages
                     .iter()
                     .filter(|m| &m.channel_id == channel)
+                    .filter(|m| !state.replies_apart || m.thread.as_ref().is_none_or(|t| t.is_root))
                     .filter(|m| {
                         let Some(id) = m.id.numeric() else {
                             // An unparseable id cannot be placed relative to a cursor, so it is

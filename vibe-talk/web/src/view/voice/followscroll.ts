@@ -97,11 +97,17 @@ export function createFollowPause(now: () => number = () => Date.now()) {
   return {
     /** The follow is about to scroll: the scroll event it promptly causes is not the reader's. */
     noteOwnScroll(): void { ownScrollAt = now(); },
-    /** A scroll event on the port: the reader's own scroll pauses following. A follow's
-     *  own event is only recognised promptly — a stale flag must not swallow a later
+    /** The follow's scroll reached where it was headed: the next scroll event is not its own. */
+    ownScrollLanded(): void { ownScrollAt = Number.NEGATIVE_INFINITY; },
+    /** The reader's hand on the list: whatever scrolls next is theirs, a follow under way or not. */
+    readerHand(): void { ownScrollAt = Number.NEGATIVE_INFINITY; },
+    /** A scroll event on the port: the reader's own scroll pauses following. A smooth follow
+     *  makes an event a frame until it lands, and every one of them is the follow's: counting
+     *  only the first left following paused by its own second frame, and the sentence being
+     *  read off screen. A second with none ends it — a stale flag must not swallow a later
      *  scroll of the reader's (the jump-chip walk scrolls away and waits). */
     noteScroll(readId: string): void {
-      if (now() - ownScrollAt < 1000) { ownScrollAt = Number.NEGATIVE_INFINITY; return; }
+      if (now() - ownScrollAt < 1000) { ownScrollAt = now(); return; }
       pausedFor = readId;
     },
     /** Pause following for `readId` outright (`#2527`: the reader scrolled before the read began). */

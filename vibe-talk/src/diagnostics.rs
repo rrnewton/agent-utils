@@ -299,6 +299,10 @@ fn classify_elevenlabs(error: &SignedUrlError, not_found: Diagnosis) -> Diagnosi
         SignedUrlError::NotConfigured(setting) => Diagnosis::NotConfigured(setting),
         SignedUrlError::Transport(detail) => Diagnosis::Unreachable(detail.clone()),
         SignedUrlError::Shape(detail) => Diagnosis::Unintelligible(detail.clone()),
+        SignedUrlError::OutOfCredits => Diagnosis::UnexpectedStatus {
+            status: 401,
+            body: crate::elevenlabs::OUT_OF_CREDITS.to_owned(),
+        },
         SignedUrlError::Status { status, body } => match status {
             401 | 403 => Diagnosis::KeyRejected,
             404 => not_found,

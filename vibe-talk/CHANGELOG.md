@@ -18,6 +18,26 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.27.8 — 2026-12-27
+
+The voice agent no longer says "no unread messages" about a channel whose news is in its threads: on Discord itself a catch-up now reads thread replies too. When a channel cannot be read, or the copy is old, it says it could not check.
+
+A Discord channel with more than 256 threads is shown again. The 256 most recently active threads are read, and a page that may lack older ones says so. The All view asks Discord only about threads that can reach the page.
+
+Read-aloud with ElevenLabs works at every Pace. The vendor refuses anything outside 70% to 120%, which failed every message at 150%; the server now makes up the rest itself, at the same pitch.
+
+An ElevenLabs account with no credits left is named as that, on a voice call and on read-aloud, instead of a bad key or a general error. The health check listens to the reads you make and pays for speech of its own only when there has been none for six hours, or the last one failed.
+
+The list follows the sentence being read. It stopped after its first move, because the page took its own smooth scroll for the reader's, and a message a little taller than the space above the reading controls was centred with its first sentences off screen. Sentences also light up in a message that was slow to look up: the page asks for its parts again before it falls back to the route that has none.
+
+When a read started by Autoplay fails, the page says that Autoplay went on to the next message, and gives the voice service's reason. The server's log says why each failed read was asked for.
+
+A message Discord pushes shows at once in All and in its thread. It was kept back until the thread was next read, minutes later, as if its text could be only a snippet.
+
+The exact time beside each message the voice agent reads is written in your time zone, not UTC, so it cannot read out a time hours off your clock.
+
+`scripts/run.sh` keeps the container it replaces, under another name, and prints how to go back to it. It refuses a launch that would drop a mount the current container has; list such mounts in `VIBE_TALK_EXTRA_MOUNTS`. `VIBE_TALK_CONFIG` is passed on to the container.
+
 ## 0.27.7 — 2026-12-26
 
 A review of 0.27.6 found two statements its new shapes made without the evidence for them. A forum whose only thread was hidden kept its miss, as that release promised, and then the recount undid it: threads past a cursor were inferred from `has_more` alone, and a miss has more because nothing proves it empty rather than because a cursor names threads past it, so every hidden read answered no titles beside `has_threads=true` while its own channel summary counted none. That term needs a cursor beside the claim now, which only a merged list ever needed it for and exactly what a merged list has. The merged list also inherited the miss's sentence about an empty answer that wasn't empty any more, redated and nothing else, so a list showing everything still said some threads weren't shown yet. Keeping the field is right, since a record the copy learned after that upstream read really may not be in the list, but the words say what the answered twin says now — the copy may be missing threads it cannot list yet, with no count, because the miss counted no unlisted subset to name. A restart's empty answer keeps the miss's own words, and the same test pins both sides of that line. (#3470 system-raw-surfaces)

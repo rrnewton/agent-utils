@@ -117,6 +117,57 @@ pub async fn read(
     Ok(read)
 }
 
+/// Whether `channel`'s recent read leaves its threads' replies out: Discord itself, whose
+/// `/messages` is a channel's own messages only. A bridge's and Slack's recent reads carry them.
+#[must_use]
+pub fn replies_apart(state: &AppState, channel: &ChannelId) -> bool {
+    state
+        .providers
+        .key_for(channel)
+        .and_then(|key| state.config.provider(&key))
+        .is_some_and(|provider| match &provider.kind {
+            ProviderKind::Discord(discord) => {
+                discord.thread_api == crate::threads::ThreadApi::Native
+            }
+            ProviderKind::Slack(_) => false,
+        })
+        && state.chat.supports_threading()
+}
+
+/// The newest `limit` messages of `channel` with its threads' replies among them, from the
+/// provider's Flat view, for a channel whose recent read leaves them out ([`replies_apart`]).
+///
+/// A voice agent asked for unread messages was answered "no unread messages" from a read of the
+/// channel's own messages, while everything new was in its threads.
+///
+/// # Errors
+///
+/// As [`crate::chat::ChatClient::fetch_timeline`].
+pub async fn read_with_replies(
+    state: &AppState,
+    channel: &ChannelId,
+    limit: u16,
+) -> Result<crate::threads::TimelinePage, ChatError> {
+    let mut request = crate::threads::TimelineRequest {
+        view: crate::threads::TimelineView::Flat,
+        limit: limit.min(crate::ops::MAX_PAGE),
+        ..crate::threads::TimelineRequest::default()
+    };
+    let mut page = state.chat.fetch_timeline(channel, &request).await?;
+    // One page is a message short of the longest window: a window shorter than was asked for
+    // means the whole channel, so it is filled while there is more.
+    if page.messages.len() < usize::from(limit) {
+        if let Some(before) = page.next_before.clone() {
+            request.before = Some(before);
+            let older = state.chat.fetch_timeline(channel, &request).await?;
+            page.messages.splice(0..0, older.messages);
+            page.has_more = older.has_more;
+            page.next_before = older.next_before;
+        }
+    }
+    Ok(page)
+}
+
 /// Read the newest messages of several channels in one call, through their providers.
 /// remote-ops-audit W13 `#287 bulk-reads`.
 ///

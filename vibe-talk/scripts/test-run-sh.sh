@@ -52,6 +52,9 @@ OLDSTYLE_CONTAINER=""
 DECOY_CONTAINER=""
 
 cleanup() {
+    # What run.sh kept of this suite's own containers (`<name>-previous-<time>`).
+    "$ENGINE" ps -a --format '{{.Names}}' 2>/dev/null | grep "^$TEST_CONTAINER_NAME-previous-" \
+        | xargs -r "$ENGINE" rm -f >/dev/null 2>&1 || true
     if [ -n "$CREATED_CONTAINER" ]; then
         "$ENGINE" rm -f "$CREATED_CONTAINER" >/dev/null 2>&1 || true
     fi
@@ -998,12 +1001,11 @@ EOF
         grep -q -- '--follow' <<< "$out" || fail "the launch does not tell the operator how to follow the output: $out"
         ok "run.sh launches the container detached and says how to follow it"
 
-        # The leftover stopped container was in the way of both the name and the port. It must
-        # have been removed as part of the launch, not left to collide with it.
-        grep -q 'Removing stopped container' <<< "$out" || fail "the launch did not report sweeping the stopped container: $out"
+        # A stopped container that does not hold the fixed name is in the way of nothing, and is
+        # somebody's logs: it is left where it is.
         "$ENGINE" ps -a --format '{{.ID}}' | grep -q "$stopped_before" \
-            && fail "the stopped container was not removed, so the relaunch would collide with it"
-        ok "a stopped container present before a launch is swept, not collided with"
+            || fail "the launch removed a stopped container that was in the way of nothing"
+        ok "a stopped container present before a launch is left alone"
 
         LAUNCHED_ID="$("$ENGINE" ps --filter "name=^${TEST_CONTAINER_NAME}$" --format '{{.ID}}')"
         [ -n "$LAUNCHED_ID" ] || fail "no running container carries the fixed name $TEST_CONTAINER_NAME"
@@ -1111,6 +1113,30 @@ EOF
         [ "$("$ENGINE" ps -a --filter "name=^${TEST_CONTAINER_NAME}$" --format '{{.ID}}' | wc -l)" -eq 1 ] \
             || fail "more than one container now carries the name $TEST_CONTAINER_NAME"
         ok "relaunching over a stopped, same-named container replaces it cleanly"
+        KEPT="$("$ENGINE" ps -a --filter "id=$LAUNCHED_ID" --format '{{.Names}}')"
+        [[ "$KEPT" == "$TEST_CONTAINER_NAME-previous-"* ]] || fail "the container before it was not kept: '$KEPT'"
+        grep -q "rename $KEPT $TEST_CONTAINER_NAME" <<< "$out" || fail "the launch does not say how to go back: $out"
+        ok "the container before it is kept, and the launch says how to go back to it"
+        "$ENGINE" rm "$KEPT" >/dev/null
+
+        # A mount the new container would lack stops the launch before anything is stopped.
+        run_sh --config "$GOOD_CONFIG" --shutdown >/dev/null
+        "$ENGINE" rm -f "$TEST_CONTAINER_NAME" >/dev/null 2>&1 || true
+        mkdir -p "$TMPDIR_TEST/extra"
+        "$ENGINE" create --name "$TEST_CONTAINER_NAME" -v "$TMPDIR_TEST/extra:/run/extra:ro" "$BASE_IMAGE" sleep 5 >/dev/null
+        rc=0
+        out="$(ENGINE_FOR_RUN="$FAKE_ENGINE" run_sh --config "$GOOD_CONFIG" --no-tunnel)" || rc=$?
+        [ "$rc" -ne 0 ] || fail "a launch dropped a mount without a word: $out"
+        grep -q '/run/extra' <<< "$out" || fail "the refusal does not name the mount: $out"
+        MOUNT_CONFIG="$TMPDIR_TEST/with-mount.env"
+        { cat "$GOOD_CONFIG"; echo "VIBE_TALK_EXTRA_MOUNTS='$TMPDIR_TEST/extra:/run/extra:ro'"; } > "$MOUNT_CONFIG"
+        rc=0
+        out="$(ENGINE_FOR_RUN="$FAKE_ENGINE" run_sh --config "$MOUNT_CONFIG" --no-tunnel)" || rc=$?
+        [ "$rc" -eq 0 ] || fail "the launch that names the mount failed: $out"
+        "$ENGINE" inspect --format '{{range .Mounts}}{{.Destination}} {{end}}' "$TEST_CONTAINER_NAME" | grep -q '/run/extra' \
+            || fail "the new container lacks the mount"
+        ok "a launch that would lose a mount is refused, and one that names it keeps it"
+        "$ENGINE" ps -a --format '{{.Names}}' | grep "^$TEST_CONTAINER_NAME-previous-" | xargs -r "$ENGINE" rm >/dev/null
 
         # A container can hold the fixed name while matching NEITHER the image nor the port —
         # someone started one by hand, or the tag moved. Detection is image-or-port by design and
@@ -1122,9 +1148,10 @@ EOF
         rc=0
         out="$(ENGINE_FOR_RUN="$FAKE_ENGINE" run_sh --config "$GOOD_CONFIG" --no-tunnel)" || rc=$?
         [ "$rc" -eq 0 ] || fail "a stale container holding the fixed name blocked the launch: $out"
-        grep -q 'holds the name' <<< "$out" || fail "the launch did not report clearing the name: $out"
-        "$ENGINE" ps -a --format '{{.ID}}' | grep -q "${FOREIGN:0:12}" \
-            && fail "the stale name-holder was not removed, so the name is still taken"
+        grep -q 'Keeping the stopped container' <<< "$out" || fail "the launch did not report clearing the name: $out"
+        "$ENGINE" ps -a --format '{{.ID}} {{.Names}}' | grep -q "^${FOREIGN:0:12} $TEST_CONTAINER_NAME-previous-" \
+            || fail "the stale name-holder was not kept under another name"
+        "$ENGINE" rm "$FOREIGN" >/dev/null
         "$ENGINE" ps --filter "name=^${TEST_CONTAINER_NAME}$" --format '{{.Image}}' | grep -q "$TEST_IMAGE_NAME" \
             || fail "the relaunched container is not ours"
         ok "a stale container holding the fixed name is cleared, not collided with"

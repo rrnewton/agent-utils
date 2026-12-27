@@ -41,6 +41,8 @@ export const CLOUD_NO_AUDIO = "Cloud voice isn't producing audio: no speech came
  * @type {Array<[RegExp, string]>}
  */
 export const CLOUD_CAUSES: [RegExp, string][] = [
+  [/out of credits|out_of_credits|quota_exceeded/iu,
+    "the ElevenLabs account is out of credits; add more at elevenlabs.io/app/subscription"],
   [/speech_access_denied|\bACL\b|access denied/iu,
     "speech access denied (ACL)"],
   [/speech_silent|silence|no_audio|without returning audio|no audio/iu, "it is not producing audio"],

@@ -2547,13 +2547,16 @@ fn spawn_window_refresh(
         if let Some(fill) = fill {
             fill.offer_recent_dated(&read);
         }
-        state.live.recent().record_as_of(
-            &channel,
-            &read.messages,
-            limit,
-            mark,
-            read.as_of.as_deref(),
-        );
+        // A read without the threads' replies never takes the place of a window that has them.
+        if !crate::recent_view::replies_apart(&state, &channel) {
+            state.live.recent().record_as_of(
+                &channel,
+                &read.messages,
+                limit,
+                mark,
+                read.as_of.as_deref(),
+            );
+        }
         let mut messages = read.messages;
         stamp(&state, &mut messages);
         crate::noise::filter_for(&state, &channel)
@@ -2716,13 +2719,16 @@ async fn read_window(
     if let Some(fill) = fill {
         fill.offer_recent_dated(&read);
     }
-    state.live.recent().record_as_of(
-        &channel.id,
-        &read.messages,
-        limit,
-        mark,
-        read.as_of.as_deref(),
-    );
+    // A read without the threads' replies never takes the place of a window that has them.
+    if !crate::recent_view::replies_apart(state, &channel.id) {
+        state.live.recent().record_as_of(
+            &channel.id,
+            &read.messages,
+            limit,
+            mark,
+            read.as_of.as_deref(),
+        );
+    }
     let mut messages = read.messages;
     stamp(state, &mut messages);
     // `#196 auto-read-noise`. Decided HERE, on every read, from the text as it now stands — never
@@ -7284,10 +7290,12 @@ pub(crate) async fn cached_window(
     channel: &ChannelId,
     scan: u16,
 ) -> Option<crate::cache::sink::StaleTimeline> {
-    for view in [
-        crate::threads::TimelineView::Flat,
-        crate::threads::TimelineView::Main,
-    ] {
+    let mut views = vec![crate::threads::TimelineView::Flat];
+    // Main leaves out the replies a provider keeps apart, so it does not stand in for them there.
+    if !crate::recent_view::replies_apart(state, channel) {
+        views.push(crate::threads::TimelineView::Main);
+    }
+    for view in views {
         if let Some(copy) = cached_view(state, channel, view, usize::from(scan)).await {
             return Some(copy);
         }

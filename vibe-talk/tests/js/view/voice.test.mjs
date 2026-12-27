@@ -68,8 +68,15 @@ test("`#1587 autoplay-follow-scroll`: the band is the middle third; only a highl
   assert.equal(followBehavior(true), "auto");
   const pause = createFollowPause();
   pause.noteOwnScroll();
-  pause.noteScroll("m1");
+  // A smooth follow makes a scroll event a frame, and every one is its own.
+  for (let frame = 0; frame < 20; frame += 1) pause.noteScroll("m1");
   assert.equal(pause.paused("m1", false), false, "the follow's own scroll paused following");
+  pause.readerHand();
+  pause.noteScroll("m1");
+  assert.equal(pause.paused("m1", false), true, "the reader's scroll during a follow did not pause it");
+  pause.reset();
+  pause.noteOwnScroll();
+  pause.ownScrollLanded();
   pause.noteScroll("m1");
   assert.equal(pause.paused("m1", false), true, "the reader's scroll did not pause following");
   assert.equal(pause.paused("m1", true), false, "following stayed paused with the highlight back in the band");

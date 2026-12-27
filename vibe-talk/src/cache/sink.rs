@@ -868,7 +868,27 @@ impl Fill {
 
     /// Offer one change from the live feed, observed when the fill began: the poller's, when the
     /// fill was begun for it, and otherwise an adapter's ([`observe::PushedBy`]).
+    ///
+    /// A creation Discord's Gateway sends is the whole message, as its reads return it, so it is
+    /// offered as a message this server posted is, not as a bridge's push, whose text may be a
+    /// snippet and is kept out of every answer until a read proves it whole. One with no text at all
+    /// is not taken at its word: a bot without the message-content intent is sent that.
     pub fn offer_push(self, live: &LiveMessage) {
+        if self.grant.server_fill() == ServerFill::Gateway
+            && live.kind == crate::live::LiveKind::Create
+            && !live.message.content.is_empty()
+        {
+            let thread = live
+                .message
+                .thread
+                .as_ref()
+                .filter(|thread| !thread.is_root);
+            let thread_id = thread.map(|thread| thread.id.as_str());
+            let observations =
+                observe::posted(self.shape, &live.message, thread_id, self.observed_ms);
+            self.offer(observations);
+            return;
+        }
         let by = if self.grant.server_fill() == ServerFill::Poller {
             observe::PushedBy::Poller
         } else {

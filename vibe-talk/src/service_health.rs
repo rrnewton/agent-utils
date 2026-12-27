@@ -1,7 +1,9 @@
 //! Small, content-free dependency checks, independent of browser activity.
 //!
-//! Every ten minutes, mint a conversation URL without opening a billed call and synthesize
-//! "OK." through the configured ElevenLabs read-aloud path. Never log URLs, keys or audio.
+//! Every ten minutes, mint a conversation URL without opening a billed call. Read-aloud is proved
+//! by the last real read; only when none has given audio for [`SPEECH_PROOF`], or the last one
+//! failed, does the check synthesize "OK." through the configured ElevenLabs path, which costs
+//! credits. Never log URLs, keys or audio.
 
 use std::time::Duration;
 
@@ -11,6 +13,10 @@ use crate::state::AppState;
 
 /// The dependency check cadence; `/healthz` remains process liveness only.
 pub const INTERVAL: Duration = Duration::from_secs(600);
+/// How long one read that gave audio stands as proof that read-aloud works: at most four paid
+/// checks a day while it does. A failure is checked again every time, and costs nothing while it
+/// lasts. `#683 elevenlabs-credits`.
+pub const SPEECH_PROOF: Duration = Duration::from_secs(6 * 3600);
 const DEADLINE: Duration = Duration::from_secs(30);
 
 async fn speech(state: &AppState) -> Result<(), &'static str> {
@@ -68,7 +74,12 @@ pub async fn check(state: &AppState) -> [Option<Result<(), &'static str>>; 2] {
         if state.speech.describe().backend != "elevenlabs" {
             return None;
         }
-        Some(bounded(speech(state)).await)
+        if state.read_aloud_counters.spoke_within(SPEECH_PROOF) {
+            return Some(Ok(()));
+        }
+        let heard = bounded(speech(state)).await;
+        state.read_aloud_counters.answered(heard);
+        Some(heard)
     };
     let (auth, audio) = tokio::join!(auth, audio);
     [auth, audio]
@@ -158,6 +169,70 @@ mod tests {
         let results = check(&state).await;
         assert!(results[0].expect("auth selected").is_err());
         assert_eq!(results[1], Some(Ok(())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_day_of_checks_pays_for_speech_a_few_times_and_still_sees_a_failure() {
+        struct Counted(
+            std::sync::atomic::AtomicUsize,
+            std::sync::atomic::AtomicBool,
+        );
+        #[async_trait::async_trait]
+        impl SpeechProvider for Counted {
+            fn describe(&self) -> Description {
+                Audio {
+                    mime: "audio/wav",
+                    samples: &[1, 0],
+                }
+                .describe()
+            }
+            async fn speak(&self, _: &str, _: Option<f64>) -> Result<Speech, SpeechError> {
+                unreachable!("the check must exercise the streaming path")
+            }
+            async fn speak_stream(
+                &self,
+                text: &str,
+                speed: Option<f64>,
+            ) -> Result<SpeechStream, SpeechError> {
+                use std::sync::atomic::Ordering::SeqCst;
+                self.0.fetch_add(1, SeqCst);
+                if self.1.load(SeqCst) {
+                    return Err(SpeechError::Backend {
+                        code: "elevenlabs_out_of_credits",
+                        detail: String::new(),
+                    });
+                }
+                Audio {
+                    mime: "audio/wav",
+                    samples: &[1, 0],
+                }
+                .speak_stream(text, speed)
+                .await
+            }
+        }
+        use std::sync::atomic::Ordering::SeqCst;
+        let (mut state, _, _) = crate::testing::state_parts();
+        let voice = Arc::new(Counted(0.into(), false.into()));
+        state.speech = voice.clone();
+        for _ in 0..144 {
+            assert_eq!(check(&state).await[1], Some(Ok(())));
+            tokio::time::advance(INTERVAL).await;
+        }
+        assert_eq!(voice.0.load(SeqCst), 4, "paid checks in a day");
+        // A real read fails: the next check asks for itself, and says why until it works again.
+        voice.1.store(true, SeqCst);
+        state
+            .read_aloud_counters
+            .answered(Err("elevenlabs_out_of_credits"));
+        for _ in 0..2 {
+            assert_eq!(
+                check(&state).await[1],
+                Some(Err("elevenlabs_out_of_credits"))
+            );
+        }
+        voice.1.store(false, SeqCst);
+        assert_eq!(check(&state).await[1], Some(Ok(())));
+        assert_eq!(voice.0.load(SeqCst), 7);
     }
 
     #[tokio::test(start_paused = true)]

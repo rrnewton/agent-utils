@@ -169,7 +169,13 @@ scripts/run.sh --tunnel-status   # the cloudflared unit: active, since when, whi
 ```
 
 `--tunnel-status` only reports; it never starts or stops anything. Logs are kept when the
-container stops and are discarded at the next launch, so read them before you relaunch.
+container stops. A launch keeps the container it replaces too, stopped, as
+`vibe-talk-previous-<time>`, and prints the command that goes back to it; remove it with `podman rm`
+once you no longer need it.
+
+A file or directory the container needs beside its data goes in `VIBE_TALK_EXTRA_MOUNTS`, as
+`host-path:container-path:ro,Z`, several separated by `;`. A launch that would drop a mount the current
+container has is refused before anything is stopped.
 
 For server-audio read-aloud, a completed browser start writes `read-aloud reached audible
 playback` with one opaque `observation` and millisecond fields. `message_preparation` normally

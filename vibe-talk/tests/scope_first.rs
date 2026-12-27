@@ -1731,6 +1731,18 @@ mod read_scope_writes_nothing {
             assert_eq!(status, StatusCode::OK, "{uri}: {body}");
             filled(&state).await;
         }
+        // And the catch-up's own windows, which a read without the threads' replies does not
+        // fill: the read-token call below is answered from them, and reads no channel itself.
+        let (status, body) = send(
+            &router,
+            "POST",
+            "/mcp",
+            WRITE_TOKEN,
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recent_activity","arguments":{}}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "recent_activity: {body}");
+        filled(&state).await;
         let deleted = ids[2].clone();
         fake.delete(&deleted);
         // Past `LISTED_FRESH` (90 s): this channel is live-fed, so a
