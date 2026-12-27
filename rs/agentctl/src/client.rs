@@ -6740,6 +6740,16 @@ elif args[:2] == ["pane", "send-keys"]:
         }
     }
 
+    /// A sleep program that still works under another name. Ubuntu 26.04's `sleep` is one of many
+    /// commands in a single file, which picks its job by the name it is started with.
+    #[cfg(target_os = "linux")]
+    fn sleep_elf() -> &'static str {
+        ["/usr/bin/gnusleep", "/bin/sleep"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .unwrap()
+    }
+
     #[cfg(target_os = "linux")]
     fn install_test_elf(source: &str, destination: &Path) {
         fs::copy(source, destination).unwrap();
@@ -7945,7 +7955,7 @@ elif args[:2] == ["pane", "send-keys"]:
     fn recorded_custom_identity_survives_atomic_pathname_replacement() {
         let herdr = FakeExecutable::new("{}");
         let harness = herdr.root.join("muse");
-        install_test_elf("/bin/sleep", &harness);
+        install_test_elf(sleep_elf(), &harness);
         let pinned = pin_harness_executable(harness.clone()).unwrap();
         let process = spawn_test_process(&harness);
         let pid = process.0.id();
@@ -7979,7 +7989,7 @@ elif args[:2] == ["pane", "send-keys"]:
         // the custom-pane path and composer proof are Muse's.
         let herdr = FakeExecutable::new("{}");
         let harness = herdr.root.join("harness");
-        install_test_elf("/bin/sleep", &harness);
+        install_test_elf(sleep_elf(), &harness);
         let process = spawn_long_lived_test_process(&harness);
         let pid = process.0.id();
         wait_until_execd(pid, &harness);
@@ -8082,7 +8092,7 @@ elif args[:2] == ["pane", "send-keys"]:
     fn recorded_custom_identity_refuses_replacement_process_and_field_mismatches() {
         let herdr = FakeExecutable::new("{}");
         let harness = herdr.root.join("muse");
-        install_test_elf("/bin/sleep", &harness);
+        install_test_elf(sleep_elf(), &harness);
         let pinned = pin_harness_executable(harness.clone()).unwrap();
         let mut original = spawn_test_process(&harness);
         let original_pid = original.0.id();
@@ -8187,7 +8197,7 @@ elif args[:2] == ["pane", "send-keys"]:
         original.0.kill().unwrap();
         original.0.wait().unwrap();
         let replacement = herdr.root.join("muse.replacement");
-        install_test_elf("/bin/sleep", &replacement);
+        install_test_elf(sleep_elf(), &replacement);
         fs::rename(&replacement, &harness).unwrap();
         let replacement = spawn_test_process(&harness);
         herdr.set_response(&process_info_response(replacement.0.id(), &harness));

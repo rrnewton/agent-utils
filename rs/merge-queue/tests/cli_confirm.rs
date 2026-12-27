@@ -208,7 +208,7 @@ struct Daemon(Child);
 impl Daemon {
     /// One run (`--once`): two batches in flight at first, up to three changes each.
     fn start(fx: &Fixture) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_merge-queue"));
+        let mut command = Command::new(support::bin());
         command
             .args([
                 "serve",

@@ -309,7 +309,7 @@ fn process_cpu_seconds(pid: u32) -> Option<f64> {
     let ticks: u64 = fields.get(11)?.parse().ok()?;
     let ticks: u64 = ticks + fields.get(12)?.parse::<u64>().ok()?;
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    (hz > 0).then(|| ticks as f64 / hz as f64)
+    (hz > 0).then_some(ticks as f64 / hz as f64)
 }
 
 /// Wait for `child` to exit, with `limit` as its CPU budget: a child that is

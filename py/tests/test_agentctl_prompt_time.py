@@ -6,10 +6,12 @@ same opening for the same queue document at the same instant.
 
 from __future__ import annotations
 
+import calendar
 import errno
 import fcntl
 import json
 import os
+import struct
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -75,8 +77,24 @@ def test_the_opening_matches_the_rust_drain() -> None:
     assert prompt_time.opening("yesterday", at(MORNING)) == ""
 
 
-def test_the_stamp_uses_calendar_arithmetic_under_a_leap_second_zone(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TZ", "right/UTC")
+def leap_second_utc() -> bytes:
+    """The compiled `right/UTC` zone, which newer distributions no longer install."""
+    days = [f"{year}-06-30" for year in (1972, 1981, 1982, 1983, 1985, 1992, 1993, 1994, 1997, 2012, 2015)]
+    days += [f"{year}-12-31" for year in (
+        1972, 1973, 1974, 1975, 1976, 1977, 1978, 1979, 1987, 1989, 1990, 1995, 1998, 2005, 2008, 2016)]
+    leaps = b"".join(
+        struct.pack(">ll", calendar.timegm(time.strptime(day, "%Y-%m-%d")) + 86_400 + before, before + 1)
+        for before, day in enumerate(sorted(days)))
+    counts = struct.pack(">6l", 0, 0, len(days), 0, 1, 4)
+    return b"TZif" + bytes(16) + counts + struct.pack(">lBB", 0, 0, 0) + b"UTC\0" + leaps
+
+
+def test_the_stamp_uses_calendar_arithmetic_under_a_leap_second_zone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    zone = tmp_path / "right-utc"
+    zone.write_bytes(leap_second_utc())
+    monkeypatch.setenv("TZ", f":{zone}")
     time.tzset()
     assert prompt_time.opening("2017-01-01T00:00:00Z", at(1_483_228_800)) == "Sent 2017.01.01:00:00 UTC. "
 

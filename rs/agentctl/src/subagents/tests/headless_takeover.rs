@@ -191,7 +191,11 @@ fn argv_names_session_needs_the_flag_and_the_exact_id() {
 /// when `own_session` (as an interactive Claude in another terminal is), else in this one.
 fn session_writer(session: &str, own_session: bool) -> std::process::Child {
     let mut command = std::process::Command::new("sh");
-    command.args(["-c", "sleep 30; :", "claude", "--resume", session]);
+    // `read` is built into the shell. A `sleep` would be a second process that, until it has
+    // started, still carries this command line and counts as one more writer.
+    command
+        .args(["-c", "read -r _; :", "claude", "--resume", session])
+        .stdin(std::process::Stdio::piped());
     if own_session {
         // SAFETY: setsid is async-signal-safe and touches no memory of this process.
         unsafe {

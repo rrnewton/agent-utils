@@ -1083,7 +1083,7 @@ fn wait_for_marker(path: &Path, what: &str) {
 fn kill_process_group(child: &mut std::process::Child) {
     let pid = child.id();
     let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
+        .args(["-KILL", "--", &format!("-{pid}")])
         .status();
     let _ = child.wait();
 }

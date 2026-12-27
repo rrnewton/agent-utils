@@ -4894,7 +4894,7 @@ def test_a_carried_v2_document_nobody_can_load_stays_named(
             ("notice-failed", "failed", tear)):
         manager, fake, old = carried(tmp_path / name)
         assert old.native_session is not None
-        notice_id = f"restart-{old.native_session["value"][:8]}"
+        notice_id = f"restart-{old.native_session['value'][:8]}"
         queue = manager._directory("worker") / "queue"
         if lane == "inbox":
             _queue_doc(queue, lane, notice_id, "an earlier restart notice")

@@ -124,10 +124,9 @@ fn legacy_start_keeps_the_inherited_session_for_its_goal_brief() {
     install(&tools.join("herdr"), FAKE_HERDR.as_bytes());
     install(&tools.join("agentcloudctl"), FAKE_AGENTCLOUDCTL.as_bytes());
     // The viewer must be a real ELF so its identity can be pinned; sleep stands in for it.
-    install(
-        &tools.join("agentterm"),
-        &fs::read("/usr/bin/sleep").unwrap(),
-    );
+    // Ubuntu 26.04's own `sleep` picks its job by its name; the renamable one is gnusleep there.
+    let sleep = fs::read("/usr/bin/gnusleep").or_else(|_| fs::read("/usr/bin/sleep"));
+    install(&tools.join("agentterm"), &sleep.unwrap());
 
     let output = Command::new(env!("CARGO_BIN_EXE_herdr-agent"))
         .args(["start", "worker", "--harness", "agentcloud", "--cwd"])

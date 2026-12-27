@@ -46,6 +46,10 @@ from agentctl.errors import HerdrUnavailable, launch_failure_class
 from agentctl.procstat import ProcessStat, parse_process_stat
 import pytest
 
+# A sleep program that still works under another name: Ubuntu 26.04's own `sleep` is one of many
+# commands in a single file, which picks its job by the name it is started with.
+SLEEP_ELF = next(p for p in ("/usr/bin/gnusleep", "/usr/bin/sleep", "/bin/sleep") if os.path.exists(p))
+
 
 class Runner:
     def __init__(self, response: dict[str, object]) -> None:
@@ -1153,7 +1157,7 @@ def test_custom_muse_launch_rides_out_transient_identity_looks(
     # a failed launch. The bound still ends a launch whose identity
     # never settles, naming that last look rather than the composer.
     executable = tmp_path / "muse"
-    shutil.copyfile("/usr/bin/sleep", executable)
+    shutil.copyfile(SLEEP_ELF, executable)
     executable.chmod(0o700)
     process = subprocess.Popen([str(executable), "30"], start_new_session=True)
     try:
@@ -1802,7 +1806,7 @@ def test_suggestion13_unknown_argv_can_verify_only_kernel_generation_or_opened_l
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = tmp_path / "muse"
-    shutil.copyfile("/usr/bin/sleep", executable)
+    shutil.copyfile(SLEEP_ELF, executable)
     executable.chmod(0o700)
     process = subprocess.Popen([str(executable), "30"], start_new_session=True)
     try:
@@ -2772,7 +2776,7 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
 ) -> None:
     executable = tmp_path / "muse"
     replacement = tmp_path / "muse.new"
-    shutil.copyfile("/bin/sleep", executable)
+    shutil.copyfile(SLEEP_ELF, executable)
     executable.chmod(0o700)
     client = HerdrClient(herdr_bin="fixture-herdr", run=Runner({}))
     first = subprocess.Popen([str(executable), "60"], start_new_session=True)
@@ -2790,7 +2794,7 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
         assert isinstance(identity, CustomProcessIdentity)
         assert client._pane_process_identity(first_info, str(executable)) == identity
 
-        shutil.copyfile("/bin/sleep", replacement)
+        shutil.copyfile(SLEEP_ELF, replacement)
         replacement.chmod(0o700)
         os.replace(replacement, executable)
 

@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.53.1] - 2026-12-27
+
+### Fixed
+
+- The Python edition loads on Python 3.10 and 3.11 again: one message in its revive module used a quoting form only Python 3.12 reads.
+
 ## [0.53.0] - 2026-12-24
 
 ### Fixed

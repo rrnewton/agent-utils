@@ -784,7 +784,7 @@ fn detached_run_survives_caller_group_kill() {
     impl Drop for KillGroupOnDrop {
         fn drop(&mut self) {
             let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{}", self.0)])
+                .args(["-KILL", "--", &format!("-{}", self.0)])
                 .status();
         }
     }
@@ -829,7 +829,7 @@ fn detached_run_survives_caller_group_kill() {
     // Kill the caller's whole group; the supervisor is in its
     // own session and must be untouched.
     let killed = Command::new("kill")
-        .args(["-KILL", &format!("-{wrapper_pgid}")])
+        .args(["-KILL", "--", &format!("-{wrapper_pgid}")])
         .status()
         .expect("kill runs");
     assert!(killed.success());
