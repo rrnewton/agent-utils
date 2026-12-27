@@ -94,6 +94,12 @@ pub struct WorkerConfig {
     /// Veto file: while it exists, claim nothing.
     #[serde(default)]
     pub veto_file: Option<PathBuf>,
+    /// Optional desktop training lock. When held, reserve CPU for the trainer.
+    #[serde(default)]
+    pub gpu_slot_lock: Option<PathBuf>,
+    /// Threads to keep available while the desktop GPU is occupied (default 8).
+    #[serde(default)]
+    pub gpu_reserved_cpus: Option<u64>,
     /// Submitters allowed; empty means any authenticated submitter,
     /// which a device-granting profile refuses at load.
     #[serde(default)]
@@ -183,8 +189,50 @@ pub struct WorkerConfig {
     /// (`podman-oci`). Eliminates per-workload profile proliferation while
     /// keeping digest-pinned image allowlisting and `--network none --read-only`
     /// volunteer container isolation.
+    /// Absent, a worker with Podman uses [`OciRunnerConfig::farm_default`].
     #[serde(default)]
     pub oci_runner: Option<OciRunnerConfig>,
+    /// Room and speed for the images the farm sends.
+    #[serde(default)]
+    pub images: ImageLimits,
+}
+
+/// Largest piece of an image sent at once.
+pub const IMAGE_CHUNK_MAX: u64 = 16 << 20;
+
+/// What the owner lets farm images use on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ImageLimits {
+    /// Most disk all downloaded images may take together (default 20 GiB).
+    pub cache_bytes: u64,
+    /// Free disk a download never touches (default 20 GiB).
+    pub min_free_bytes: u64,
+    /// Download speed on average, bytes a second (default 5 MB).
+    pub max_bytes_per_sec: u64,
+    /// First wait after a failed piece; it doubles each time.
+    #[serde(skip)]
+    pub retry_base: std::time::Duration,
+}
+
+impl Default for ImageLimits {
+    fn default() -> Self {
+        ImageLimits {
+            cache_bytes: 20 << 30,
+            min_free_bytes: 20 << 30,
+            max_bytes_per_sec: 5_000_000,
+            retry_base: std::time::Duration::from_secs(2),
+        }
+    }
+}
+
+impl ImageLimits {
+    #[cfg(not(windows))]
+    pub(crate) fn valid(&self) -> bool {
+        self.cache_bytes <= 1 << 55
+            && self.min_free_bytes <= 1 << 55
+            && (10_000..=10_000_000_000).contains(&self.max_bytes_per_sec)
+    }
 }
 
 /// Canonical profile name for jobs routed to the generic signed-OCI runner.
@@ -266,6 +314,27 @@ pub struct OciRunnerConfig {
     #[cfg(not(windows))]
     #[serde(default)]
     pub gpu_devices: Vec<executor::DeviceGrant>,
+}
+
+impl OciRunnerConfig {
+    /// The runner every worker has unless its owner wrote another one: images
+    /// the farm sent and no others, any kind of job, no network, no GPU.
+    pub fn farm_default() -> Self {
+        OciRunnerConfig {
+            classes: crate::CLASSES.iter().map(|c| c.to_string()).collect(),
+            placements: vec!["foreground".into(), "background".into()],
+            networks: oci_networks_default(),
+            allowed_image_prefixes: vec!["localhost/farm-image@".into()],
+            allowed_digests: vec![],
+            binary: None,
+            pids: oci_pids_default(),
+            storage_root: None,
+            limits: oci_limits_default(),
+            allow_gpu: false,
+            #[cfg(not(windows))]
+            gpu_devices: vec![],
+        }
+    }
 }
 
 /// Cross-platform check that `image` is strictly `name@sha256:<64 lowercase hex>`

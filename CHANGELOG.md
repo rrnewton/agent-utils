@@ -14,6 +14,9 @@ Older changes are in the git history. If your team went down, start with the
 **wrkslots**
 - wrkslots 0.27.0: `python3 -m wrkslots.targetroute` routes a checkout's Cargo target to the central build cache by symlink, repairs it after `cargo clean` or `git clean`, and refuses a misplaced real target by name; `py/wrkslots/shims/cargo` and a `post-checkout` hook call it, so a routed checkout holds no real target directory once the shim is first on its PATH. Both editions' `finish`, `audit`, `recycle` and `remove` (and Python's `clean-caches`) treat an exact routed link as a kept cache link, so a routed slot completes its lifecycle with no host configuration (#3472 target-output-enforcement).
 
+**farmd**
+- farmd 0.66.0 lets workers run containers from the farm with machine limits alone, resume interrupted image downloads and show the owner what the worker reports. The fleet page shows a day of machine utilization. Upgrade the server first.
+
 ## Week of 2026-12-20 (Dec 20-26)
 
 **vibe-talk**
