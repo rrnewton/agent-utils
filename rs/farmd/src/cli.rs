@@ -132,6 +132,7 @@ const COMMANDS: &[Command] = &[
     row("quickstart", Audience::Learn, "install and run the local demo, limits first", Some("the demo and the Windows client, limits first"), &[], Tier::Top, DOCUMENT),
     row("userguide", Audience::Learn, "detailed rules, defaults, limits, and non-claims", Some("detailed rules, defaults, limits, and non-claims"), &[], Tier::Top, DOCUMENT),
     row("token", Audience::Operators, "mint|mint-pairing|list|revoke|bind-worker-view tokens (hash stored, shown once)", None, &["mint", "mint-pairing", "list", "revoke", "bind-worker-view"], Tier::Adv, JsonClass::RefusesSome(&[("mint", "a minted token is a secret shown once in plain form, and it doesn't acquire a second machine-readable copy of itself here")])),
+    row("image", Audience::Operators, "add|list|remove|trusted: container images the server hands out", None, &["add", "list", "remove", "trusted"], Tier::Adv, JsonClass::Answers),
     row("identity", Audience::Operators, "print the server public key clients pin (--server-key)", None, &[], Tier::Adv, JsonClass::Answers),
     row("serve", Audience::Operators, "queue server on numeric loopback or unix:/abs/path (+ --http-listen)", None, &[], Tier::Adv, DAEMON),
     row("worker", Audience::Operators, "pull worker from a strict JSON config", None, &[], Tier::Adv, DAEMON),
@@ -667,11 +668,12 @@ fn print_help(cmd: &str, text: &str) {
 /// with a socket, a unit, or an output name isn't what Linux does.
 const HELP: &[(&str, &str)] = &[
         ("token", "farmd token bind-worker-view --state DIR --id CLIENT --worker WORKER\n  Give an existing dashboard client access to the running jobs on one\n  registered worker. Example: farmd token bind-worker-view --state state --id desktop --worker w1\nfarmd token mint --state DIR --id ID --role submitter|worker|client|admin\nfarmd token mint-pairing --state DIR --id ID --role ROLE [--ttl-secs 900]\n  Mint-pairing prints one JSON single-use pairing token with its expiry;\n  the installer redeems it once for a long-lived credential.\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n"),
+        ("image", "farmd image add --state DIR --archive FILE --unpacked-bytes N\n  Put a container image where workers can download it. Prepare it with:\n    podman tag IMAGE localhost/farm-image:TAG\n    podman save --format oci-archive -o FILE localhost/farm-image:TAG\n    podman image inspect --format '{{.Size}}' IMAGE   (this is N)\n  Prints the name a job uses as its image. Only registered workers of\n  trusted owners may download images or receive jobs that use them.\nfarmd image list --state DIR\nfarmd image remove --state DIR --digest HEX\nfarmd image trusted --state DIR [--owner LABEL --set NAME,NAME]\n  List current approvals or replace one approved owner's whole set of\n  registered workers. Use a private owner label and --set '' to revoke.\n  A new credential needs new approval. Only the server operator can do this.\n"),
         ("identity", "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n"),
         ("release", "farmd release --job ID [farm connection options]\n  Return the manually held job with ID from farmd queue to admission.\n  Example: farmd release --job job-000042 --backend-config farm.json\n\nfarmd release keygen --out FILE\nfarmd release sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...\n  Offline Ed25519 release signing (separate from the live server's transport\n  identity.key). keygen writes a mode-600 private key to FILE and prints its\n  64-hex public key for pinning in client/worker release_keys and portal\n  --release-key. sign hashes each release binary in DIR and writes a pre-signed\n  DIR/releases.json; farmd serve never signs releases itself.\n"),
         ("serve", "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000] [--releases-dir DIR]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0, soak 0; aged protection is decided before credits.\n  --releases-dir DIR publishes signed client/worker binaries from DIR over the\n  authenticated releases API (Linux farmd + Windows farmd.exe) for self-update.\n"),
-        ("worker", "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600, bundle_cache_bytes 0 (off; opt-in pull-worker\n  bundle-cache quota in bytes, at most disk_bytes),\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root, devices [], identity null, capabilities [],
-  build_mount false, empty_mounts [], writable_rootfs false, seccomp runtime-default, unmask_proc false, systempaths_unconfined false, delegated_cgroup false, limits cgroup}, network none|egress|host, cpuset false}}.\n  devices is default-empty explicit grants, today only\n  [{\"path\": \"/dev/kvm\", \"access\": \"rw\"}] on ungoverned rootless\n  podman at network none; no privileged or group field\n  exists, and host/docker/oci-runner, egress/host,\n  governed, HTCondor, and CONTAINER_HOST refuse by name (the\n  snapshot withholds the label under a service, so no attempt is\n  burned), and a device grant requires non-empty\n  allowed_submitters. The\n  dev-kvm label is generated by a host probe that opens the device,\n  never typed. identity {size 65536, uid, gid} maps subordinate IDs only\n  (--uidmap=0:1:size; the worker isn't mapped) and starts at uid:gid,\n  governed rootless podman at network none for named trusted\n  submitters only, with the ranges and the worker's TMPDIR ancestry\n  probed before admission and again per attempt (a mode-700\n  ancestor refuses as identity-tmpdir-ancestry, could-not-run\n  rather than a crun exit; plain profiles aren't probed);\n  capabilities names CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL,\n  SETGID, or SETUID beside cap-drop ALL for root setup,\n  writable_rootfs names --read-only=false (the overlay is outside the disk\n  declaration), and build_mount gives /build a fresh kernel tmpfs\n  capped below the payload memory by a heap-and-init reserve (a\n  third of the payload, at least 134217728 bytes;\n  rw,nosuid,nodev,mode=1777, no noexec), so a full tree is a\n  clean ENOSPC rather than an OOM that takes init, and a payload\n  leaving under 33554432 bytes of build refuses as\n  build-mount-memory-under-reserve in admission and plan. The bytes\n  spend declared memory rather than disk, since the FUSE /work\n  records permissions without enforcing them, and no size or reserve\n  field exists in config. A builder\n  dropped from root keeps granted capabilities in its bounding set\n  (no SETPCAP), with empty effective and permitted sets.\n  Host/docker/oci-runner, egress/host, ungoverned, devices, HTCondor,\n  and CONTAINER_HOST refuse an identity by name. empty_mounts is\n  default-empty, today only [\"/test\"] from a closed in-code\n  allowlist: a fresh writable tmpfs per attempt on podman at any\n  network, governed or not\n  (--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=<payload memory/2>,\n  no noexec), with no source, options, or size in config; the bytes\n  spend declared memory, not declared disk, and host/docker/oci-runner\n  and HTCondor refuse one by name. See farmd userguide.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, two host bind\n  mounts by default (/work rw, /checkout ro), a read-only root by default, a bounded tmpfs /tmp,\n  declared CPU/memory (8 MiB floor), and ungoverned no hard disk quota.\n  Settled containers.conf can't undo a podman profile's namespaces,\n  limits, mounts, or environment: farmd names private namespaces,\n  cgroups, privileged and the host environment off, and the\n  read-only root in both shapes on argv, while its pin clears the\n  settled mounts, devices, volumes, and environment lists. Seccomp stays the operator's settled default unless a trusted network-none podman profile names seccomp unconfined (#3113; devices, service, HTCondor and egress refuse). unmask_proc adds only --security-opt unmask=/proc/* on those same terms, so a nested namespace can mount fresh proc. systempaths_unconfined adds only --security-opt systempaths=unconfined on those terms, identity refusing beside it, so fresh sysfs mounts; masked proc paths become readable to trusted code. delegated_cgroup is governed-only and requires unconfined seccomp and systempaths (the probed shape, not yet re-probed without them), since a prestart hook delegates the Podman payload cgroup for nested cases and fresh-mounts cgroup2 over /sys/fs/cgroup in the container's namespaces before job code, so the job nests as its own uid where an ordinary container's in-box cgroup stays read-only; any mount failure refuses the attempt, the hook refuses a payload outside the attempt leaf, the job root is mode 700, trusted code can raise payload caps to the root declaration, and a live governed validate job still owes proof.\n  farmd never pulls or prunes an image. A configured storage_root\n  refuses at load (storage-tier-overlap) where it overlaps\n  state_dir/attempts/ or bundles/ in either direction, or nests\n  inside a distinct store, symlinks resolved as far as they exist;\n  a sibling such as state_dir/podman, shared exactly, stays ordinary.\n  attempts/ and bundles/ may not resolve to overlapping trees either\n  (a pre-existing symlink, cache off included); attempts/ on a\n  separate scratch tree is ordinary.\n  limits is cgroup by default: declared CPU, memory and pids a delegated\n  controller enforces, and a box whose administrator hasn't delegated\n  them refuses every job as runtime-controllers-missing, with doctor\n  naming the user@.service.d Delegate= drop-in and the fresh session\n  it needs. limits wall-timeout-only is the operator's named choice for\n  such a box, never a fallback: ungoverned rootless podman at network\n  none, named trusted submitters, one slot, and no cpuset, device,\n  widening grant, service or HTCondor, because job code then runs with\n  no cgroup CPU, memory or pids bound at all (--cgroups=disabled, no\n  private cgroup namespace) and a runaway meets the host rather than\n  its declaration. The wall timeout still binds, declarations still\n  decide admission, thread caps and tmpfs sizes, the advertisement and\n  every attempt reason name the policy, and a box that can enforce\n  limits refuses the stale opt-in as limits-wall-timeout-unneeded.\n  An optional governor block (see farmd governor --help) makes host\n  profiles and podman network-none profiles (--cgroups=split inside the\n  job cgroup, ext4-image /work, 128 MiB of declared memory kept for the\n  runtime; docker/oci-runner and egress/host containers refuse)\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing.\n  FARMD_UPDATE_CHECK_SECS names the self-update check interval in\n  seconds (default 10800; a value that isn't a positive number\n  falls back to it), and FARMD_SCOPED_GPU_DUTY=1 opts a delegated\n  Linux host worker into cgroup-only GPU duty cycle. See farmd userguide.\n"),
+        ("worker", "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  farmd worker --config FILE --show-report\n  --show-report prints what this worker tells the farm about itself (version,\n  last update check, whether the release key, Podman and WSL are present) and\n  the steps for anything missing, then exits.\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600, bundle_cache_bytes 0 (off; opt-in pull-worker\n  bundle-cache quota in bytes, at most disk_bytes),\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root, devices [], identity null, capabilities [],
+  build_mount false, empty_mounts [], writable_rootfs false, seccomp runtime-default, unmask_proc false, systempaths_unconfined false, delegated_cgroup false, limits cgroup}, network none|egress|host, cpuset false}}.\n  devices is default-empty explicit grants, today only\n  [{\"path\": \"/dev/kvm\", \"access\": \"rw\"}] on ungoverned rootless\n  podman at network none; no privileged or group field\n  exists, and host/docker/oci-runner, egress/host,\n  governed, HTCondor, and CONTAINER_HOST refuse by name (the\n  snapshot withholds the label under a service, so no attempt is\n  burned), and a device grant requires non-empty\n  allowed_submitters. The\n  dev-kvm label is generated by a host probe that opens the device,\n  never typed. identity {size 65536, uid, gid} maps subordinate IDs only\n  (--uidmap=0:1:size; the worker isn't mapped) and starts at uid:gid,\n  governed rootless podman at network none for named trusted\n  submitters only, with the ranges and the worker's TMPDIR ancestry\n  probed before admission and again per attempt (a mode-700\n  ancestor refuses as identity-tmpdir-ancestry, could-not-run\n  rather than a crun exit; plain profiles aren't probed);\n  capabilities names CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL,\n  SETGID, or SETUID beside cap-drop ALL for root setup,\n  writable_rootfs names --read-only=false (the overlay is outside the disk\n  declaration), and build_mount gives /build a fresh kernel tmpfs\n  capped below the payload memory by a heap-and-init reserve (a\n  third of the payload, at least 134217728 bytes;\n  rw,nosuid,nodev,mode=1777, no noexec), so a full tree is a\n  clean ENOSPC rather than an OOM that takes init, and a payload\n  leaving under 33554432 bytes of build refuses as\n  build-mount-memory-under-reserve in admission and plan. The bytes\n  spend declared memory rather than disk, since the FUSE /work\n  records permissions without enforcing them, and no size or reserve\n  field exists in config. A builder\n  dropped from root keeps granted capabilities in its bounding set\n  (no SETPCAP), with empty effective and permitted sets.\n  Host/docker/oci-runner, egress/host, ungoverned, devices, HTCondor,\n  and CONTAINER_HOST refuse an identity by name. empty_mounts is\n  default-empty, today only [\"/test\"] from a closed in-code\n  allowlist: a fresh writable tmpfs per attempt on podman at any\n  network, governed or not\n  (--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=<payload memory/2>,\n  no noexec), with no source, options, or size in config; the bytes\n  spend declared memory, not declared disk, and host/docker/oci-runner\n  and HTCondor refuse one by name. See farmd userguide.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, two host bind\n  mounts by default (/work rw, /checkout ro), a read-only root by default, a bounded tmpfs /tmp,\n  declared CPU/memory (8 MiB floor), and ungoverned no hard disk quota.\n  Settled containers.conf can't undo a podman profile's namespaces,\n  limits, mounts, or environment: farmd names private namespaces,\n  cgroups, privileged and the host environment off, and the\n  read-only root in both shapes on argv, while its pin clears the\n  settled mounts, devices, volumes, and environment lists. Seccomp stays the operator's settled default unless a trusted network-none podman profile names seccomp unconfined (#3113; devices, service, HTCondor and egress refuse). unmask_proc adds only --security-opt unmask=/proc/* on those same terms, so a nested namespace can mount fresh proc. systempaths_unconfined adds only --security-opt systempaths=unconfined on those terms, identity refusing beside it, so fresh sysfs mounts; masked proc paths become readable to trusted code. delegated_cgroup is governed-only and requires unconfined seccomp and systempaths (the probed shape, not yet re-probed without them), since a prestart hook delegates the Podman payload cgroup for nested cases and fresh-mounts cgroup2 over /sys/fs/cgroup in the container's namespaces before job code, so the job nests as its own uid where an ordinary container's in-box cgroup stays read-only; any mount failure refuses the attempt, the hook refuses a payload outside the attempt leaf, the job root is mode 700, trusted code can raise payload caps to the root declaration, and a live governed validate job still owes proof.\n  farmd fetches only images the farm server offers for a waiting\n  podman-oci job (farmd image --help), within images {cache_bytes 20 GiB,\n  min_free_bytes 20 GiB, max_bytes_per_sec 5000000}, and removes only those\n  again; a profile image it never pulls or prunes. A configured storage_root\n  refuses at load (storage-tier-overlap) where it overlaps\n  state_dir/attempts/ or bundles/ in either direction, or nests\n  inside a distinct store, symlinks resolved as far as they exist;\n  a sibling such as state_dir/podman, shared exactly, stays ordinary.\n  attempts/ and bundles/ may not resolve to overlapping trees either\n  (a pre-existing symlink, cache off included); attempts/ on a\n  separate scratch tree is ordinary.\n  limits is cgroup by default: declared CPU, memory and pids a delegated\n  controller enforces, and a box whose administrator hasn't delegated\n  them refuses every job as runtime-controllers-missing, with doctor\n  naming the user@.service.d Delegate= drop-in and the fresh session\n  it needs. limits wall-timeout-only is the operator's named choice for\n  such a box, never a fallback: ungoverned rootless podman at network\n  none, named trusted submitters, one slot, and no cpuset, device,\n  widening grant, service or HTCondor, because job code then runs with\n  no cgroup CPU, memory or pids bound at all (--cgroups=disabled, no\n  private cgroup namespace) and a runaway meets the host rather than\n  its declaration. The wall timeout still binds, declarations still\n  decide admission, thread caps and tmpfs sizes, the advertisement and\n  every attempt reason name the policy, and a box that can enforce\n  limits refuses the stale opt-in as limits-wall-timeout-unneeded.\n  An optional governor block (see farmd governor --help) makes host\n  profiles and podman network-none profiles (--cgroups=split inside the\n  job cgroup, ext4-image /work, 128 MiB of declared memory kept for the\n  runtime; docker/oci-runner and egress/host containers refuse)\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing.\n  FARMD_UPDATE_CHECK_SECS names the self-update check interval in\n  seconds (default 10800; a value that isn't a positive number\n  falls back to it), and FARMD_SCOPED_GPU_DUTY=1 opts a delegated\n  Linux host worker into cgroup-only GPU duty cycle. See farmd userguide.\n"),
         ("doctor", "farmd doctor [--config FILE]\n  Runs no job, pulls nothing, starts no container; a governed config's
   ext4-image quota is proved by mounting one minimum-size image under
   state_dir, O_TRUNC probe included, then removing it (an absent
@@ -679,9 +681,9 @@ const HELP: &[(&str, &str)] = &[
   wider one is named state-permissions, neither chmodded nor probed
   under, and the verdict is nonzero), so a FUSE stack
   that keeps stale tails refuses here instead of corrupting a build; it\n  also prints the resolved fuse2fs path (configured fuse2fs_path or PATH\n  discovery) and its bounded -V, which is a name, not a gate. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, a configured device opened on the host (host open\n  only; in-container use is the recorded acceptance probe and the\n  job's own assertion), a subordinate identity's ranges and TMPDIR\n  ancestry read on the host beside its FUSE /work and bounding-set\n  caveats, and the gaps it can see, by name. Without one, host\n  plus podman/docker on PATH. It does not prove SSH, the server, Git, a\n  profile program, or a real job. With a config it also prints\n  read-only storage lines before any governed probe: state_dir,\n  bundles (quota or off), attempts, and each distinct profile\n  storage_root, present or missing (never created by these lines; a\n  missing tier's filesystem is its nearest existing ancestor's, said\n  as such) with st_dev and statvfs capacity/available bytes, a podman or\n  docker profile without a storage_root named as the runtime's\n  resolved store (that profile's report names it when the runtime\n  answers), shared and unbounded, an oci-runner's store not\n  configured and not resolved by farmd (unbounded; jobs refuse\n  anyway), and the worst-case arithmetic once\n  (governed bounded disk_bytes + bundle_cache_bytes, checkout/setup/\n  log and the image store outside it; ungoverned no hard disk quota,\n  retention 20 directories of any size). Available bytes under the\n  bounded worst case are a named finding, not a failure; nothing\n  walks attempts or bundles, and there is no compiler-cache or\n  environment line. Docker is unproven live in this tree;\n  an oci-runner's jobs refuse (limits unenforced). Exits nonzero when\n  any report cannot run jobs.\n"),
-        ("submit", "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--classification undecided|internal-only|external-approved] [--placement foreground|background]\n             [--approval-ref <64 hex, external-approved only>]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n             [--category NAME]\nfarmd submit --graph MANIFEST.json --backend-config FILE\n  With --graph MANIFEST.json: validates and submits a whole farmd/graph/v1\n  dependency graph in one call (lowered to HTCondor DAGMan; cycles and\n  unknown parents refuse before anything is queued).\n  Classes: ci benchmark batch backfill soak. Soak needs a governed worker with soak_memory_cap_bytes, never runs exclusively, and yields first. Classification says what the\n  content may reach, decided before anything transfers: HTCondor refuses\n  undecided at submit, internal-only runs only on an internal worker, and\n  external-approved needs --approval-ref, 64 lowercase hex hashing the\n  decision record rather than naming it. A worker with no data_tier takes\n  only undecided work, so classifying a job never widens where it can go.\n  --category is your own word for this kind of work (1 to 64 of\n  a-z A-Z 0-9 . _ -), used to group and filter jobs and nothing else.\n  No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n  Declare detail logs as fixed --output names and compress the ones\n  that can approach the artifact cap (out/build.log.gz): collection\n  runs after any exit code, while an oversized plain log drops as\n  artifact-cap. Declaration order is priority under that shared\n  cap (at most 64 outputs), so small provenance goes first and\n  build products last; a missing declared output lands in\n  missing_outputs rather than failing the job. See farmd userguide.\n"),
+        ("submit", "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--oci-image NAME@sha256:HEX  (in place of --profile)]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--classification undecided|internal-only|external-approved] [--placement foreground|background]\n             [--approval-ref <64 hex, external-approved only>]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n             [--category NAME]\nfarmd submit --graph MANIFEST.json --backend-config FILE\n  With --graph MANIFEST.json: validates and submits a whole farmd/graph/v1\n  dependency graph in one call (lowered to HTCondor DAGMan; cycles and\n  unknown parents refuse before anything is queued).\n  Classes: ci benchmark batch backfill soak. Soak needs a governed worker with soak_memory_cap_bytes, never runs exclusively, and yields first. Classification says what the\n  content may reach, decided before anything transfers: HTCondor refuses\n  undecided at submit, internal-only runs only on an internal worker, and\n  external-approved needs --approval-ref, 64 lowercase hex hashing the\n  decision record rather than naming it. A worker with no data_tier takes\n  only undecided work, so classifying a job never widens where it can go.\n  --category is your own word for this kind of work (1 to 64 of\n  a-z A-Z 0-9 . _ -), used to group and filter jobs and nothing else.\n  No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n  Declare detail logs as fixed --output names and compress the ones\n  that can approach the artifact cap (out/build.log.gz): collection\n  runs after any exit code, while an oversized plain log drops as\n  artifact-cap. Declaration order is priority under that shared\n  cap (at most 64 outputs), so small provenance goes first and\n  build products last; a missing declared output lands in\n  missing_outputs rather than failing the job. See farmd userguide.\n"),
         ("status", "farmd status --job ID (--backend-config FILE | --client-config FILE | --server ADDR --server-key HEX --token-file FILE)\nfarmd status --graph GRAPH_ID --backend-config FILE\nfarmd status --queue-health [--warn-hours 4] [--alert-hours 1] [--default-job-secs 600] (--backend-config FILE | --client-config FILE | --server ...)\nfarmd status [--client-config FILE]\n  With --job ID: the job record plus explain (why it waits, runs, or ended).\n  With --graph GRAPH_ID: live reconciled state of every node in a dependency graph.\n  With --queue-health: farmd/queue-health/v1 JSON grading queue starvation\n  (OK/WARN/ALERT, runnable queued slot-hours excluding waiting/blocked DAG\n  nodes, idle slots, online capacity, and recommended_submit_slot_hours).\n  Bare (no --job): local client status, control mode, and live user presence.\n"),
-        ("fleet", "farmd fleet [now|load|jobs] [--window 24h|7d] [--category NAME]\n            (--state DIR | --client-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  The whole farm, in JSON, for its operator. `now` lists every worker with\n  totals for cores, RAM and declared GPU TFLOPS. `load` is the server's\n  five-minute load history. `jobs` counts finished jobs, CPU-hours and\n  GPU-hours, overall and by category; --category narrows it to one.\n  Reference server only. --state reads the server's own directory, and\n  needs its owner; the other forms need an admin token.\n  Example: farmd fleet jobs --window 7d --category ci --state /var/lib/farmd/server\n"),
+        ("fleet", "farmd fleet [now|machines|load|jobs] [--window 24h|7d] [--category NAME]\n            (--state DIR | --client-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  The whole farm, in JSON, for its operator. `machines` shows measured\n  CPU, memory, disk and available GPU readings over the last 24 hours. `now` lists every worker with\n  totals for cores, RAM and declared GPU TFLOPS. `load` is the server's\n  five-minute load history. `jobs` counts finished jobs, CPU-hours and\n  GPU-hours, overall and by category; --category narrows it to one.\n  Reference server only. --state reads the server's own directory, and\n  needs its owner; the other forms need an admin token.\n  Example: farmd fleet jobs --window 7d --category ci --state /var/lib/farmd/server\n"),
         ("memory-loss", "farmd memory-loss [--window 24h|7d | --job ID] (--client-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  Reference server admin report, in JSON. The default window is 24h.\n  Group retained terminal jobs and attempts by profile and class. Report\n  memory-limit job losses, measured core-seconds and evidence coverage.\n  --job returns the selected job's terminal resource receipt instead.\n  Example: farmd memory-loss --window 7d --client-config admin.json\n"),
         ("queue", "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\nfarmd queue [--explain] --client-config FILE\n  A paired client sees the same machine jobs as its dashboard.\n  Submitters and administrators see the regular queue.\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n"),
         ("hold", "farmd hold --job ID [farm connection options]\n  Hold the queued job with ID from farmd queue.\n  Example: farmd hold --job job-000042 --backend-config farm.json\n"),
@@ -1017,6 +1019,81 @@ pub fn main(args: Vec<String>) -> i32 {
 }
 
 /// A command that is only success or an error, as a code.
+/// `farmd image`: the images this server hands out, and to whom.
+#[cfg(not(windows))]
+fn image_command(rest: &[String], json: bool) -> Result<i32, String> {
+    let sub = rest.first().map_or("", String::as_str);
+    let options: &[&str] = match sub {
+        "add" => &["state", "archive", "unpacked-bytes"],
+        "list" => &["state"],
+        "remove" => &["state", "digest"],
+        "trusted" => &["state", "owner", "set"],
+        _ => {
+            return Err(format!(
+                "usage: farmd image {} --state DIR",
+                subcommand_list("image")
+            ))
+        }
+    };
+    let o = parse_opts(&rest[1..], options, &[])?;
+    let state = Path::new(o.req("state")?);
+    match sub {
+        "add" => {
+            let unpacked = o
+                .req("unpacked-bytes")?
+                .parse()
+                .map_err(|_| "bad-unpacked-bytes: want a whole number")?;
+            let image = image_store::add(state, Path::new(o.req("archive")?), unpacked)?;
+            if json {
+                print(&serde_json::to_value(&image).unwrap());
+            } else {
+                println!("{}", image.offer.image);
+            }
+        }
+        "list" => {
+            let images = image_store::list(state)?;
+            if json {
+                print(&json!({"schema": "farmd/image-list/v1", "images": images}));
+            } else {
+                for i in &images {
+                    println!("{}\t{} bytes\ttrusted owners", i.offer.image, i.offer.bytes);
+                }
+            }
+        }
+        "remove" => {
+            let digest = o.req("digest")?;
+            image_store::remove(state, digest)?;
+            if json {
+                print(&json!({"schema": "farmd/image-remove/v1", "digest": digest}));
+            }
+        }
+        _ => {
+            match (o.get("owner"), o.get("set")) {
+                (Some(owner), Some(names)) => {
+                    let mut workers = std::collections::BTreeSet::new();
+                    if !names.is_empty() {
+                        workers.extend(names.split(',').map(|n| n.trim().to_owned()));
+                    }
+                    image_store::set_trusted(state, owner, &workers)?;
+                }
+                (None, None) => {}
+                _ => return Err("usage: supply both --owner LABEL and --set NAME,NAME".into()),
+            }
+            let trusted = image_store::trusted(state)?;
+            if json {
+                print(&json!({"schema": "farmd/image-trusted/v1", "trusted": trusted}));
+            } else {
+                for (owner, ids) in trusted {
+                    for id in ids {
+                        println!("{owner}\t{id}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn done(result: Result<(), String>) -> Result<i32, String> {
     result.map(|()| 0)
 }
@@ -1140,6 +1217,8 @@ fn run(args: &[String], json: bool, via_adv: bool) -> Result<i32, String> {
             print!("{}", include_str!("embedded_userguide.md"));
             Ok(0)
         }
+        #[cfg(not(windows))]
+        "image" => image_command(rest, json),
         #[cfg(not(windows))]
         "identity" => {
             let o = parse_opts(rest, &["state"], &[])?;
@@ -1391,8 +1470,26 @@ fn run(args: &[String], json: bool, via_adv: bool) -> Result<i32, String> {
         }
         #[cfg(not(windows))]
         "worker" => {
-            let o = parse_opts(rest, &["config", CLIENT[0], CLIENT[1], CLIENT[2]], &[])?;
+            let o = parse_opts(
+                rest,
+                &["config", CLIENT[0], CLIENT[1], CLIENT[2]],
+                &["show-report"],
+            )?;
             let cfg = worker::load_config(Path::new(o.req("config")?))?;
+            if o.flag("show-report") {
+                let report = crate::self_report::SelfReport::last(&cfg.state_dir)?
+                    .unwrap_or_else(|| crate::self_report::SelfReport::observe(&cfg, Default::default()));
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "sent_to_the_farm": report,
+                        "last_machine_sample": crate::utilization::last(&cfg.state_dir)?,
+                        "next_steps": report.next_steps(),
+                    }))
+                    .unwrap()
+                );
+                return Ok(0);
+            }
             if cfg.governor.is_some() {
                 governor::ensure_scope(&cfg.state_dir, &replay_args().unwrap_or_else(|| args.to_vec()))?;
             }
@@ -4106,6 +4203,28 @@ fn apply_machine_install(
     })
 }
 
+/// Fail unless the worker service still runs a few seconds after its start.
+/// systemd calls a service started as soon as its program is launched, so a
+/// worker that exits at once would otherwise look installed.
+#[cfg(not(windows))]
+fn worker_unit_stays_up(started: bool) -> Result<(), String> {
+    const LOG: &str = "To see the reason, enter: journalctl --user -u farmd-worker -n 20";
+    if !started {
+        return Err(format!("worker-not-started: the farm program is installed, but this computer runs no jobs, because its worker service could not be started. {LOG}"));
+    }
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_secs(1));
+        let up = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "farmd-worker.service"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !up {
+            return Err(format!("worker-not-started: the farm program is installed, but this computer runs no jobs, because its worker stops right after it starts. {LOG}"));
+        }
+    }
+    Ok(())
+}
+
 /// Whether this install will update itself, for the installer's report: an
 /// install without a pinned key stays at its version.
 fn self_update_state(client: &install::Client) -> &'static str {
@@ -4385,6 +4504,8 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             #[cfg_attr(windows, allow(unused_mut))]
             let mut systemd_started: Vec<String> = Vec::new();
             #[cfg(not(windows))]
+            let mut missing: Option<&'static str> = None;
+            #[cfg(not(windows))]
             if o.flag("worker") {
                 // On Linux with --worker, locate an existing worker config in
                 // config_dir (preferring worker.json, then any worker-*.json),
@@ -4457,6 +4578,15 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                 let _ = std::fs::create_dir_all(&request.units_dir);
                 std::fs::write(&unit_path, unit)
                     .map_err(|e| format!("write {}: {e}", unit_path.display()))?;
+                // The worker refuses a bad config at every start, long after
+                // this installer has gone.
+                let cfg = worker::load_config(&worker_cfg).map_err(|e| {
+                    format!("worker-not-started: the farm program is installed, but this computer runs no jobs, because its worker settings are not valid: {e}")
+                })?;
+                if cfg.profiles.is_empty() {
+                    missing = crate::self_report::SelfReport::observe(&cfg, Default::default())
+                        .blocks_jobs();
+                }
             }
             #[cfg(not(windows))]
             {
@@ -4523,7 +4653,20 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                             .status();
                         systemd_started.push("farmd-worker.service".into());
                     }
+                    if o.flag("worker") {
+                        worker_unit_stays_up(
+                            systemd_started.iter().any(|u| u == "farmd-worker.service"),
+                        )?;
+                    }
                 }
+            }
+            // The worker runs and notices the missing piece once it is there, but nobody should
+            // read this as a finished setup.
+            #[cfg(not(windows))]
+            if let Some(step) = missing {
+                return Err(format!(
+                    "worker-not-ready: the farm program is installed. {step}"
+                ));
             }
             if o.flag("launch-tray") {
                 let _child = spawn_installed_tray(&request)?;
@@ -7197,6 +7340,7 @@ mod tests {
             absent,
             [
                 "token",
+                "image",
                 "identity",
                 "serve",
                 "worker",
@@ -7335,6 +7479,7 @@ mod tests {
             usage_rows(&adv),
             [
                 "token",
+                "image",
                 "identity",
                 "serve",
                 "worker",
@@ -7526,6 +7671,7 @@ mod tests {
             moved,
             [
                 "token",
+                "image",
                 "identity",
                 "serve",
                 "worker",

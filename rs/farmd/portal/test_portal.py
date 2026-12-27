@@ -13,7 +13,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import stat
 import struct
 import subprocess
@@ -159,6 +158,9 @@ if len(args) >= 2 and args[0] == "token" and args[1] == "mint-pairing":
     if "--state" not in args or "--id" not in args:
         print("missing state or id", file=sys.stderr)
         sys.exit(4)
+    if args[args.index("--id") + 1] == "taken-name":
+        print("farmd: wrong-role: taken-name is reserved for role client, not worker", file=sys.stderr)
+        sys.exit(1)
     print(json.dumps({{"pairing_token": "pair_tok_secret_1234567890", "expires_ms": 2000000000000}}))
     sys.exit(0)
 if len(args) >= 1 and args[0] == "ping":
@@ -494,7 +496,6 @@ def test_e2e_registration_idempotent_and_never_logs_token(
         assert data["farmd_server_key"] == SERVER_KEY
         # Secret token must never be embedded in copy-paste installer commands
         assert data["token"] not in data["install_commands"]["linux"]
-        assert data["token"] not in data["install_commands"]["windows_powershell"]
 
         lines = portal_env.authz_path.read_text(encoding="utf-8").splitlines()
         assert lines == [f"restrict,port-forwarding ssh-ed25519 {expected_b64} farmd-tunnel@bob-box"]
@@ -519,7 +520,7 @@ def test_e2e_registration_idempotent_and_never_logs_token(
 def test_download_endpoints_and_sha256_headers(portal_env: PortalEnv) -> None:
     base = portal_env.base_url
     good_jwt = _sign_cf_jwt(portal_env.priv_key, email="alice@example.com")
-    for path in ("/downloads/install.sh", "/downloads/install.ps1", "/downloads/farmd"):
+    for path in ("/downloads/install.sh", "/downloads/farmd"):
         status, headers, body = _http_request(base, path, headers={"Cf-Access-Jwt-Assertion": good_jwt})
         assert status == 200, path
         assert headers["x-content-sha256"] == hashlib.sha256(body).hexdigest()
@@ -562,10 +563,9 @@ def test_download_versions_come_from_the_release_list_beside_the_binaries(portal
     release_list("0.65.0", "0.65.0")
     badges, exe, elf, page = seen()
     assert (badges, exe, elf) == (["Latest: v0.65.0"], "farmd-0.65.0.exe", "farmd-0.65.0-linux-x86_64")
-    assert "Download farmd.exe v0.65.0" in page and "Download farmd v0.65.0" in page
+    assert "Download farmd v0.65.0" in page
     # The commands on the page name the files the browser saves.
-    assert "chmod +x ~/Downloads/farmd-0.65.0-linux-x86_64 " in page
-    assert "double-click <code>farmd-0.65.0.exe</code>" in page
+    assert 'const FILE = "farmd-0.65.0-linux-x86_64";' in page
 
     release_list("0.65.1", "0.65.0")
     assert seen()[:3] == (
@@ -585,7 +585,31 @@ def test_download_versions_come_from_the_release_list_beside_the_binaries(portal
     (linux.parent / "releases.json").unlink()
     badges, exe, elf, page = seen()
     assert (badges, exe, elf) == ([], "farmd.exe", "farmd")
-    assert "chmod +x ~/Downloads/farmd " in page
+    assert 'const FILE = "farmd";' in page
+
+
+def _installer_env(tmp_path: Path, podman: bool) -> dict[str, str]:
+    """An environment in which the install script does or doesn't find Podman, whatever this host has."""
+    startup = tmp_path / f"podman-{podman}.bash"
+    startup.write_text(
+        "podman() { :; }\n" if podman
+        else 'command() { [[ "$*" == *podman* ]] && return 1; builtin command "$@"; }\n',
+        encoding="utf-8",
+    )
+    return {**os.environ, "BASH_ENV": str(startup)}
+
+
+def test_linux_installer_says_so_when_podman_is_missing(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        ["bash", str(PORTAL_DIR / "install-worker.sh"), "--worker-name", "bob-box", "--server-key", SERVER_KEY,
+         "--farmd-bin", str(_make_fake_farmd(tmp_path, ping_role="worker")), "--config-dir", str(tmp_path / "cfg"),
+         "--state-dir", str(tmp_path / "state"), "--units-dir", str(tmp_path / "units"),
+         "--autostart=no", "--skip-systemd", "--skip-smoke"],
+        input="tok\n", text=True, capture_output=True, check=False, env=_installer_env(tmp_path, podman=False),
+    )
+    assert proc.returncode == 1
+    assert "can't run farm jobs yet, because Podman is missing" in proc.stderr
+    assert "profiles" not in json.loads((tmp_path / "cfg" / "worker.json").read_text(encoding="utf-8"))
 
 
 def test_linux_installer_piped_default_yes_mode600_and_smoke(tmp_path: Path) -> None:
@@ -620,8 +644,11 @@ def test_linux_installer_piped_default_yes_mode600_and_smoke(tmp_path: Path) -> 
             "--smoke-socket",
             str(tmp_path / "fake.sock"),
             "--skip-systemd",
+            "--release-key",
+            "ab" * 32,
         ],
         input=f"{secret_token}\n\n",  # token + empty Enter -> default Yes for [Y/n]
+        env=_installer_env(tmp_path, podman=True),
         text=True,
         capture_output=True,
         check=False,
@@ -629,6 +656,10 @@ def test_linux_installer_piped_default_yes_mode600_and_smoke(tmp_path: Path) -> 
     assert proc.returncode == 0, proc.stderr
     assert "Autostart on login: enabled" in proc.stdout
     assert "Smoke test:         PASS" in proc.stdout
+    # Without the release key a worker never updates itself.
+    config_file = cfg_dir / "worker.json"
+    assert json.loads(config_file.read_text(encoding="utf-8"))["release_keys"] == ["ab" * 32]
+    assert stat.S_IMODE(config_file.stat().st_mode) == 0o600
     # Token must never be echoed to stdout or stderr
     assert secret_token not in proc.stdout
     assert secret_token not in proc.stderr
@@ -638,6 +669,9 @@ def test_linux_installer_piped_default_yes_mode600_and_smoke(tmp_path: Path) -> 
     # Polite idle systemd units written
     worker_unit = (units_dir / "farmd-worker.service").read_text(encoding="utf-8")
     assert "Nice=19" in worker_unit and "CPUWeight=idle" in worker_unit
+    assert "PrivateNetwork=yes" not in worker_unit
+    assert "RestrictAddressFamilies=AF_UNIX AF_NETLINK" in worker_unit.splitlines()
+    assert "ExecStartPre=/usr/bin/env podman info" in worker_unit
 
 
 def test_linux_installer_autostart_no_and_negative_controls(tmp_path: Path) -> None:
@@ -667,6 +701,7 @@ def test_linux_installer_autostart_no_and_negative_controls(tmp_path: Path) -> N
             "--skip-systemd",
         ],
         input="tok_autostart_no\nn\n",
+        env=_installer_env(tmp_path, podman=True),
         text=True,
         capture_output=True,
         check=False,
@@ -732,45 +767,6 @@ def test_linux_installer_autostart_no_and_negative_controls(tmp_path: Path) -> N
     assert "Smoke test:         FAIL" in fail_smoke.stdout
 
 
-def test_powershell_installer_static_and_parser_check() -> None:
-    ps1_path = PORTAL_DIR / "install-worker.ps1"
-    text = ps1_path.read_text(encoding="utf-8")
-    assert "#Requires -Version 5.1" in text
-    assert "Read-Host -AsSecureString 'Paste your farm.example.com worker token'" in text
-    assert "ZeroFreeBSTR" in text
-    assert "Start farmd worker automatically on user login? [Y/n]" in text
-    assert "New-ScheduledTaskTrigger -AtLogOn" in text
-    assert '"role"\\s*:\\s*"worker"' in text
-
-    ps_exe = shutil.which("pwsh") or (
-        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
-        if Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe").exists()
-        else None
-    )
-    if ps_exe is not None:
-        if ps_exe.endswith(".exe"):
-            win_path = subprocess.check_output(["wslpath", "-w", str(ps1_path)], text=True).strip()
-        else:
-            win_path = str(ps1_path)
-        parse_cmd = (
-            f"$errors = $null; "
-            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{win_path}', [ref]$null, [ref]$errors); "
-            f"if ($errors.Count -gt 0) {{ $errors | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}"
-        )
-        res = subprocess.run(
-            [ps_exe, "-NoProfile", "-Command", parse_cmd],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        # Inside `unshare --user --pid` (e.g. scripts/validate.py), WSL binfmt
-        # interop cannot exec Windows .exe binaries and returns EINVAL
-        # ("Invalid argument"). Static checks above still ran; skip only the
-        # Windows .exe parser check when WSL interop is unavailable.
-        if not (ps_exe.endswith(".exe") and res.returncode != 0 and "Invalid argument" in res.stderr):
-            assert res.returncode == 0, f"PowerShell syntax check failed:\n{res.stdout}\n{res.stderr}"
-
-
 def test_windows_download_and_optional_dashboards(tmp_path: Path, portal_env: PortalEnv) -> None:
     # Unconfigured Windows download returns 404 and hides the card.
     tok_alice = _sign_cf_jwt(portal_env.priv_key, email="alice@example.com")
@@ -831,13 +827,23 @@ def test_windows_download_and_optional_dashboards(tmp_path: Path, portal_env: Po
         st, _, html_body = _http_request(base_url, "/", headers={"Cf-Access-Jwt-Assertion": tok_worker})
         assert st == 200
         html_text = html_body.decode("utf-8")
-        assert "/downloads/farmd.exe" in html_text
-        assert expected_win_sha in html_text
+        assert "/downloads/farmd.exe" not in html_text  # it has no worker, so the page doesn't offer it
         assert "/downloads/farmd" in html_text
         assert hashlib.sha256(portal_env.fake_download.read_bytes()).hexdigest() in html_text
         assert "/validate/" in html_text
-        # Page order: Step 1 (download) comes before Step 2 (register).
-        assert html_text.index("Step 1.") < html_text.index("Step 2.")
+        # The farm has only workers. A volunteer's computer was once registered as a viewer without
+        # its owner noticing, so the page must not offer or mention any other kind.
+        radios = re.findall(r'<input type="radio" name="(\w+)" value="(\w+)"([^>]*)>', html_text)
+        assert [(n, v) for n, v, _ in radios] == [("system", "windows"), ("system", "linux")]
+        assert all("checked" not in rest and "required" in rest for _, _, rest in radios)
+        assert "client" not in html_text and "only show" not in html_text.lower()
+        assert 'role: "worker" }' in html_text
+        assert "After this setup, the computer runs farm jobs." in html_text
+        assert html_text.index("This computer will store our neural network.") < html_text.index('id="register-form"')
+        assert "You must not pass it on to anyone else." in html_text
+        # Workers are generic: the commands install Podman and write limits, never a job profile.
+        assert "apt-get install -y podman" in html_text
+        assert '"profiles"' not in html_text
         # Header shows just the signed-in email (no "Signed in as" prefix) and
         # wraps body in Cloudflare email_off; SSH endpoint is plain text, never an <a>.
         assert "Signed in as" not in html_text
@@ -896,6 +902,17 @@ def test_crit1_connection_code_auth_and_owner_binding(portal_env: PortalEnv) -> 
     )
     assert st_bob == 200
     assert json.loads(body_bob.decode("utf-8"))["connection_code"].startswith("farmd1_")
+
+    # A name registered earlier for another role can't become a worker; the page says so plainly.
+    st_taken, _, body_taken = _http_request(
+        base,
+        "/api/connection-code",
+        method="POST",
+        headers={"Cf-Access-Jwt-Assertion": bob_jwt},
+        json_body={"worker_name": "taken-name", "role": "worker"},
+    )
+    assert (st_taken, json.loads(body_taken)["error"]) == (
+        409, "The name taken-name is already taken. Please choose a different name.")
 
     # 3. Another allowlisted user (alice@example.com) MUST be rejected with 403
     # on both /api/connection-code and /api/register for bob-desktop.
@@ -1006,7 +1023,7 @@ def _fleet_calls(env: PortalEnv) -> list[str]:
     return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
 
-@pytest.mark.parametrize("path", ["/farm", "/api/fleet/workers", "/api/fleet/load", "/api/fleet/jobs"])
+@pytest.mark.parametrize("path", ["/farm", "/api/fleet/machines", "/api/fleet/workers", "/api/fleet/load", "/api/fleet/jobs"])
 def test_fleet_pages_need_a_signed_in_user(portal_env: PortalEnv, path: str) -> None:
     status, _, body = _http_request(portal_env.base_url, path)
     assert status in (401, 403)
@@ -1037,6 +1054,8 @@ def test_fleet_workers_are_paged(portal_env: PortalEnv) -> None:
 
 
 def test_fleet_history_and_category_reach_farmd_only_when_valid(portal_env: PortalEnv) -> None:
+    _, machines = _get_json(portal_env, "/api/fleet/machines")
+    assert machines == {"view": "machines", "args": []}
     _, load = _get_json(portal_env, "/api/fleet/load?window=7d")
     assert load == {"view": "load", "args": ["--window", "7d"]}
     _, jobs = _get_json(portal_env, "/api/fleet/jobs?window=24h&category=self-play")

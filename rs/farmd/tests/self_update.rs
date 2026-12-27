@@ -42,6 +42,14 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_farmd"))
 }
 
+// Keep the write handle in a separate process. A concurrent test
+// forking while std::fs::copy holds the destination open can otherwise
+// retain it until exec, causing ETXTBSY when this test starts the worker.
+fn copy_worker(path: &Path) {
+    let result = Command::new("cp").arg(bin()).arg(path).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
 fn mint_token(state: &Path, id: &str, role: &str, out: &Path) -> String {
     let o = Command::new(bin())
         .args(["token", "mint", "--state"])
@@ -205,7 +213,7 @@ fn http_releases_require_auth_and_worker_self_updates_on_newer_signed_release() 
 
     // 3. Copy real farmd binary into an isolated prefix and run worker against the server.
     let worker_bin = tmp.0.join("installed-farmd");
-    std::fs::copy(bin(), &worker_bin).unwrap();
+    copy_worker(&worker_bin);
     std::fs::set_permissions(&worker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let worker_state = tmp.0.join("worker-state");
     std::fs::create_dir_all(&worker_state).unwrap();
@@ -398,7 +406,7 @@ fn running_job_defers_update_until_idle_and_opt_out_skips_update() {
         .to_string();
 
     let worker_bin = tmp.0.join("installed-farmd");
-    std::fs::copy(bin(), &worker_bin).unwrap();
+    copy_worker(&worker_bin);
     std::fs::set_permissions(&worker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let worker_state = tmp.0.join("worker-state");
     std::fs::create_dir_all(&worker_state).unwrap();
@@ -496,7 +504,7 @@ fn running_job_defers_update_until_idle_and_opt_out_skips_update() {
 
     // Verify auto_update=false skips update completely.
     let worker_bin2 = tmp.0.join("optout-farmd");
-    std::fs::copy(bin(), &worker_bin2).unwrap();
+    copy_worker(&worker_bin2);
     std::fs::set_permissions(&worker_bin2, std::fs::Permissions::from_mode(0o755)).unwrap();
     let worker_state2 = tmp.0.join("worker-state-optout");
     std::fs::create_dir_all(&worker_state2).unwrap();

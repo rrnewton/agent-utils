@@ -5,6 +5,11 @@ line names its tracking issue; `#N` is `.minibeads/issues/agent-utils-N.md` in t
 Older changes are in the git history. If your team went down, start with the
 [recovery guide](common/docs/agentctl/recovery.md).
 
+## Week of 2026-12-27 (Dec 27-Jan 2)
+
+**farmd**
+- farmd 0.66.0 lets workers run containers from the farm with machine limits alone, resume interrupted image downloads and show the owner what the worker reports. The fleet page shows a day of machine utilization. Upgrade the server first.
+
 ## Week of 2026-12-20 (Dec 20-26)
 
 **vibe-talk**

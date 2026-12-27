@@ -1767,6 +1767,9 @@ impl HtCondorScheduler {
                     cuda_probe_status: None,
                     oci_runner: None,
                     cached_oci_digests: vec![],
+                    self_report: None,
+                    utilization: None,
+                    image: None,
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.
@@ -1969,14 +1972,24 @@ impl HtCondorScheduler {
         for l in &s.requirements {
             reqs.push(format!("member(\"{l}\", split(FarmLabels ?: \"\", \",\"))"));
         }
-        // Unconditional: the inventory is non-empty at load.
+        // Never trust a node's cache advertisement to authorize private
+        // images. Even an external-approved job needs the server's grant.
         let set: Vec<String> = self
             .cfg
             .inventory
             .iter()
+            .filter(|node| {
+                s.oci_image.as_deref().is_none_or(|image| {
+                    crate::image_store::may_run(&self.cfg.state_dir, node, image)
+                })
+            })
             .map(|n| format!("\"{n}\""))
             .collect();
-        reqs.push(format!("member(FarmNode, {{{}}})", set.join(", ")));
+        if set.is_empty() {
+            reqs.push("false".into());
+        } else {
+            reqs.push(format!("member(FarmNode, {{{}}})", set.join(", ")));
+        }
         // The tier in Requirements, never in Rank, because a
         // preference can't enforce a boundary. The startd's START
         // refuses the same classification from its side, so a stale
@@ -6960,7 +6973,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("farmd-condor-oci-rank-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        secure_state_root(&dir).unwrap();
         let backend = HtCondorScheduler::new(CondorConfig {
             backend: "htcondor".into(),
             state_dir: dir.clone(),
@@ -7004,6 +7017,29 @@ mod tests {
             !req_line.contains("FarmCachedOciDigests"),
             "cache locality must be a soft rank preference, never a hard requirement: {req_line}"
         );
+        // A job carrying weights must exclude an unmarked machine even
+        // if the submitter approved external work and the cache is warm.
+        job.spec.classification = "external-approved".into();
+        let file = crate::image_store::tests::archive(&dir, "localhost/farm-image:w", &digest);
+        job.spec.oci_image = Some(crate::image_store::add(&dir, &file, 9).unwrap().offer.image);
+        crate::server::mint(&dir, "ep1", "worker").unwrap();
+        let requirements = || {
+            backend
+                .submit_text(&job, 0, 1, 1, None, &[])
+                .lines()
+                .find(|l| l.starts_with("requirements = "))
+                .unwrap()
+                .to_owned()
+        };
+        let denied = requirements();
+        assert!(denied.contains("&& false"), "{denied}");
+        crate::image_store::set_trusted(&dir, "invited", &["ep1".to_owned()].into()).unwrap();
+        let granted = requirements();
+        assert!(
+            granted.contains(r#"member(FarmNode, {"ep1"})"#),
+            "{granted}"
+        );
+        assert!(!granted.contains("&& false"));
         // Legacy job without oci_image emits no rank line at all.
         job.spec.oci_image = None;
         job.spec.profile = "p".into();

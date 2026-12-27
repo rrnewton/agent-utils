@@ -1665,7 +1665,7 @@ pub struct Runtime {
     scope: PathBuf,
     jobs: PathBuf,
     primary: PathBuf,
-    soak_cgroup: PathBuf,
+    pub(crate) soak_cgroup: PathBuf,
     state_dir: PathBuf,
     snapshot: Mutex<GovernorAd>,
     /// Job roots with their payload leaves (custody is per root).

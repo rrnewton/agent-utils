@@ -6,6 +6,8 @@
 //! accident boundary; container profiles run one ephemeral digest-pinned
 //! container per attempt (see `executor`).
 
+use crate::image_fetch::ImageFetcher;
+use crate::self_report::{SelfReport, UpdateCheck};
 use crate::*;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -136,6 +138,8 @@ struct HostProbes {
     /// Locally warm OCI image SHA-256 digests (`64` lowercase hex, sorted, capped at 256)
     /// queried from Podman when `cfg.oci_runner` is configured.
     cached_oci_digests: Vec<String>,
+    /// What this worker tells the farm about its own readiness.
+    self_report: Option<SelfReport>,
 }
 
 /// Parse `podman images --no-trunc --format {{.Digest}}` output into unique,
@@ -156,45 +160,143 @@ pub(crate) fn parse_podman_image_digests(stdout: &str) -> Vec<String> {
 /// strict 10-second wall timeout. Fails open to empty vec on error so a transient
 /// Podman hiccup never blocks job claiming.
 fn probe_cached_oci_digests(oci: &shared::OciRunnerConfig) -> Vec<String> {
-    let bin = oci.binary.as_deref().unwrap_or("podman");
-    let mut cmd = std::process::Command::new(bin);
+    let args = ["images", "--no-trunc", "--format", "{{.Digest}}"];
+    podman_answer(oci, &args, Duration::from_secs(10))
+        .map(|out| parse_podman_image_digests(&out))
+        .unwrap_or_default()
+}
+
+/// Run one Podman command on the runner's store, within `bound`, and return
+/// what it printed. The commands used here print a few kilobytes at most.
+fn podman_answer(
+    oci: &shared::OciRunnerConfig,
+    args: &[&str],
+    bound: Duration,
+) -> Result<String, String> {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(oci.binary.as_deref().unwrap_or("podman"));
     if let Some(root) = &oci.storage_root {
         cmd.arg("--root")
             .arg(root.join("root"))
             .arg("--runroot")
             .arg(root.join("run"));
     }
-    cmd.args(["images", "--no-trunc", "--format", "{{.Digest}}"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
-        return vec![];
-    };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return vec![];
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return vec![];
-            }
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("podman: {e}"))?;
+    let deadline = Instant::now() + bound;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("podman {}: no answer in {bound:?}", args[0]));
         }
+        std::thread::sleep(Duration::from_millis(25));
     }
-    match child.wait_with_output() {
-        Ok(out) if out.status.success() => {
-            parse_podman_image_digests(&String::from_utf8_lossy(&out.stdout))
-        }
-        _ => vec![],
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("podman: {e}"))?;
+    if !out.status.success() {
+        let why = clean_text(String::from_utf8_lossy(&out.stderr).trim());
+        return Err(format!("podman {}: {}", args[0], truncate_str(&why, 300)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The Podman store the farm's images go into.
+struct PodmanImages {
+    oci: shared::OciRunnerConfig,
+    root: PathBuf,
+    fetcher: Arc<ImageFetcher>,
+}
+
+impl PodmanImages {
+    fn open(oci: &shared::OciRunnerConfig, fetcher: Arc<ImageFetcher>) -> Result<Self, String> {
+        let args = ["info", "--format", "{{.Store.GraphRoot}}"];
+        let root = podman_answer(oci, &args, Duration::from_secs(30))?;
+        Ok(PodmanImages {
+            oci: oci.clone(),
+            root: PathBuf::from(root.trim()),
+            fetcher,
+        })
+    }
+}
+
+impl image_gc::ImageRuntime for PodmanImages {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+    fn images(&mut self) -> Result<Vec<image_gc::CachedImage>, String> {
+        let present = image_fetch::ImageStore::present(self)?;
+        Ok(self.fetcher.inventory(&present))
+    }
+    fn remove(&mut self, digest: &str) -> Result<(), String> {
+        let image = format!("{}@sha256:{digest}", image_store::FARM_IMAGE);
+        let id = ["image", "inspect", "--format", "{{.Id}}", &image];
+        let id = podman_answer(&self.oci, &id, Duration::from_secs(30))?;
+        // By its id, so its tag goes too. Never forced: Podman then refuses an
+        // image that any container still uses.
+        podman_answer(&self.oci, &["rmi", id.trim()], Duration::from_secs(300)).map(|_| ())
+    }
+}
+
+impl image_fetch::ImageStore for PodmanImages {
+    fn present(&mut self) -> Result<std::collections::BTreeSet<String>, String> {
+        let args = ["images", "--no-trunc", "--format", "{{.Digest}}"];
+        podman_answer(&self.oci, &args, Duration::from_secs(30)).map(|out| {
+            out.lines()
+                .filter_map(|l| l.trim().strip_prefix("sha256:"))
+                .map(str::to_string)
+                .collect()
+        })
+    }
+    fn load(&mut self, archive: &Path) -> Result<(), String> {
+        let archive = archive.to_str().ok_or("image folder: not a plain path")?;
+        let args = ["load", "-q", "-i", archive];
+        podman_answer(&self.oci, &args, Duration::from_secs(1800)).map(|_| ())
+    }
+    fn free_bytes(&mut self) -> Result<u64, String> {
+        Ok(image_gc::statvfs(&self.root)?.available_bytes())
+    }
+}
+
+/// Fetch offered images in the background, for the life of the worker.
+fn start_image_fetcher(ctx: &Ctx) {
+    let Some(oci) = ctx.cfg.oci_runner.clone() else {
+        return;
+    };
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("image-fetch".into())
+        .spawn(move || {
+            let store = loop {
+                match PodmanImages::open(&oci, ctx.fetcher.clone()) {
+                    Ok(s) => break s,
+                    Err(e) => eprintln!("farmd worker: farm images: {e}"),
+                }
+                std::thread::sleep(Duration::from_secs(60));
+            };
+            ctx.fetcher.run(
+                store,
+                |digest, offset, len| ctx.image_piece(digest, offset, len),
+                || lock_recover(&ctx.cached_oci_digests).0 = None,
+            )
+        });
+    if let Err(e) = spawned {
+        eprintln!("farmd worker: image download thread didn't spawn: {e}");
+    }
+}
+
+/// Give a worker whose owner wrote no runner the farm's own, once Podman is there.
+fn default_runner(ctx: &mut Ctx) {
+    if ctx.cfg.oci_runner.is_none() && self_report(ctx).podman {
+        ctx.cfg.oci_runner = Some(shared::OciRunnerConfig::farm_default());
+        eprintln!("farmd worker: this computer now takes the farm's container jobs");
+        start_image_fetcher(ctx);
     }
 }
 
@@ -887,7 +989,7 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
     let cfg: WorkerConfig =
         serde_json::from_str(text).map_err(|e| format!("worker config {}: {e}", path.display()))?;
     if !(1..=256).contains(&cfg.slots)
-        || (cfg.profiles.is_empty() && cfg.oci_runner.is_none())
+        || !cfg.images.valid()
         || cfg.profiles.len() > 64
         || cfg.cpus > 100_000
         || cfg.memory_bytes > 1 << 55
@@ -1293,7 +1395,12 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
     // the same shapes generically and a bad-advertisement speaking
     // first would leave the operator guessing. A named limits refusal
     // keeps its name; only the generic shape needs config context.
-    validate_ad(&advertise(&cfg, &[], None, &reserved, &BTreeMap::new())).map_err(|e| {
+    let mut ad = advertise(&cfg, &[], None, &reserved, &BTreeMap::new());
+    if ad.oci_runner.is_none() {
+        // What [`default_runner`] adds; a config without a single job setting is the normal one.
+        ad.oci_runner = Some(oci_runner_ad(&shared::OciRunnerConfig::farm_default()));
+    }
+    validate_ad(&ad).map_err(|e| {
         if e.starts_with("limits-") {
             e
         } else {
@@ -1336,6 +1443,50 @@ struct Ctx {
     /// Cached locally warm OCI image SHA-256 digests (`podman images --no-trunc`),
     /// refreshed at startup and every 60s when `cfg.oci_runner` is configured.
     cached_oci_digests: Arc<Mutex<(Option<Instant>, Vec<String>)>>,
+    /// The report about this machine, looked at again every few minutes, and
+    /// the last update check it carries.
+    self_report: Arc<Mutex<SelfReportCache>>,
+    /// Images the farm sends, downloaded off the claim loop.
+    fetcher: Arc<ImageFetcher>,
+}
+
+/// How long the look at Podman and the settings behind a [`SelfReport`] stands.
+const SELF_REPORT_FRESH: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct SelfReportCache {
+    observed: Option<(Instant, SelfReport)>,
+    update: UpdateCheck,
+}
+
+/// The current report. A missing piece is written to the log once, with the
+/// step that fixes it, and again only when what is missing changes.
+fn self_report(ctx: &Ctx) -> SelfReport {
+    let mut cache = lock_recover(&ctx.self_report);
+    let stale = cache
+        .observed
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() >= SELF_REPORT_FRESH);
+    if stale {
+        let report = SelfReport::observe(&ctx.cfg, cache.update.clone());
+        let before = cache.observed.as_ref().map(|(_, r)| r.next_steps());
+        let steps = report.next_steps();
+        if before.as_ref() != Some(&steps) {
+            for step in &steps {
+                eprintln!("farmd worker: {step}");
+            }
+        }
+        cache.observed = Some((Instant::now(), report));
+    }
+    let mut report = cache.observed.as_ref().map(|(_, r)| r.clone()).unwrap();
+    if ctx.cfg.auto_update {
+        report.update = cache.update.clone();
+    }
+    report
+}
+
+fn record_update_check(ctx: &Ctx, outcome: &str) {
+    lock_recover(&ctx.self_report).update = UpdateCheck::now(outcome);
 }
 
 #[cfg(target_os = "linux")]
@@ -1597,6 +1748,7 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
     } else {
         vec![]
     };
+    let self_report = Some(self_report(ctx));
     if container_host {
         return HostProbes {
             devices: probe_configured_devices(&ctx.cfg, true),
@@ -1605,6 +1757,7 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
             container_host,
             cuda_status,
             cached_oci_digests,
+            self_report,
         };
     }
     let devices = {
@@ -1636,10 +1789,40 @@ fn host_snapshot(ctx: &Ctx) -> HostProbes {
         container_host,
         cuda_status,
         cached_oci_digests,
+        self_report,
+    }
+}
+
+// Each HTTP request needs its own signed challenge. Older servers allow
+// 60 per address per minute. Keep polls and transfers to 12 + 20 so the
+// default single slot can renew, stream logs and finish while downloading.
+// Local policy and pause checks still run at the configured poll interval.
+fn web_intervals(addr: &str) -> (Duration, Duration) {
+    if https_wire::is_http_server(addr) {
+        (Duration::from_secs(5), Duration::from_secs(3))
+    } else {
+        (Duration::ZERO, Duration::ZERO)
     }
 }
 
 impl Ctx {
+    /// One piece of an image, over whichever connection this worker has.
+    fn image_piece(&self, digest: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+        let bound = Duration::from_secs(300);
+        if https_wire::is_http_server(&self.addr) {
+            return https_wire::get_authenticated(
+                &self.addr,
+                &self.server_key,
+                &self.token,
+                &format!("/images/{offset}/{len}/{digest}"),
+                bound,
+                len as usize,
+            );
+        }
+        let body = json!({"digest": digest, "offset": offset, "len": len});
+        self.call_deadline("get-image", body, &[], bound)
+            .map(|(_, piece)| piece)
+    }
     fn call(
         &self,
         verb: &str,
@@ -2094,6 +2277,8 @@ fn admit(
             "disk-quota-unenforceable: {} bytes under the {DISK_QUOTA_MIN_BYTES}-byte ext4-image minimum",
             r.disk_bytes
         ))
+    } else if r.millicores() > gpu_cpu_offer(cfg, running) {
+        Some("resources over this worker's free capacity (desktop GPU CPU reserve)".into())
     } else if fit.is_some() || r.memory_bytes > host_free {
         Some(format!(
             "resources over this worker's free capacity ({})",
@@ -2242,6 +2427,10 @@ pub fn run_with_token_file(
         // quota lowered since the last run evicts down before claims.
         bundles.startup()?;
     }
+    let (claim_interval, piece_interval) = web_intervals(&addr);
+    let mut fetcher = ImageFetcher::new(&cfg.state_dir, cfg.images.clone());
+    fetcher.min_piece_interval = piece_interval;
+    let fetcher = Arc::new(fetcher);
     let mut ctx = Ctx {
         addr,
         server_key,
@@ -2258,6 +2447,8 @@ pub fn run_with_token_file(
         manifests: Arc::new(Mutex::new(BTreeMap::new())),
         cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
         cached_oci_digests: Arc::new(Mutex::new((None, vec![]))),
+        self_report: Arc::default(),
+        fetcher,
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
@@ -2286,6 +2477,7 @@ pub fn run_with_token_file(
     // round runs at once, and container profiles advertise cold
     // until their store answers.
     start_image_probes(&ctx.cfg, ctx.images.clone());
+    start_image_fetcher(&ctx);
     {
         let (cfg2, out) = (ctx.cfg.clone(), ctx.manifests.clone());
         if let Err(e) = std::thread::Builder::new().spawn(move || {
@@ -2305,6 +2497,11 @@ pub fn run_with_token_file(
     }
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     let mut claim_errors: u32 = 0;
+    let mut next_claim = Instant::now();
+    let mut saved_report = None;
+    let soak = ctx.governor.as_ref().map(|g| g.soak_cgroup.clone());
+    let mut sampler =
+        crate::utilization::Sampler::new(&ctx.server_key, soak.as_deref(), &ctx.cfg.state_dir);
     let update_interval = Duration::from_secs(
         std::env::var("FARMD_UPDATE_CHECK_SECS")
             .ok()
@@ -2387,6 +2584,7 @@ pub fn run_with_token_file(
                     no_release_key_logged = true;
                 }
                 last_update_check = Some(Instant::now());
+                record_update_check(&ctx, "off");
             } else {
                 let active_count = running.lock().unwrap().len();
                 if active_count > 0 {
@@ -2395,6 +2593,7 @@ pub fn run_with_token_file(
                             "farmd worker: auto-update check deferred while {active_count} job(s) running"
                         );
                         deferred_logged = true;
+                        record_update_check(&ctx, "waiting-for-job");
                     }
                 } else {
                     deferred_logged = false;
@@ -2421,8 +2620,9 @@ pub fn run_with_token_file(
                                     std::process::exit(75);
                                 }
                             }
-                            Ok(None) => {}
+                            Ok(None) => record_update_check(&ctx, "current"),
                             Err(e) => {
+                                record_update_check(&ctx, "failed");
                                 eprintln!("farmd worker: auto-update skipped/failed: {e}");
                             }
                         }
@@ -2434,6 +2634,7 @@ pub fn run_with_token_file(
             let snap = running.lock().unwrap().clone();
             maybe_refresh_cuda_probe(&ctx, &snap);
         }
+        default_runner(&mut ctx);
         let mut probes = host_snapshot(&ctx);
         let mut ad = advertise_probed(
             &ctx.cfg,
@@ -2444,7 +2645,34 @@ pub fn run_with_token_file(
             &probes.images,
             probes.cuda_status,
         );
+        if Instant::now() < next_claim {
+            ctx.fetcher.set_paused(ad.vetoed);
+            std::thread::sleep(Duration::from_millis(ctx.cfg.poll_ms));
+            continue;
+        }
+        next_claim = Instant::now() + claim_interval;
+        ctx.fetcher.round(ad.vetoed);
         ad.cached_oci_digests = probes.cached_oci_digests.clone();
+        ctx.fetcher.hide_withheld(&mut ad.cached_oci_digests);
+        ad.self_report = probes.self_report.clone();
+        if let Some(report) = &ad.self_report {
+            if saved_report.as_ref() != Some(report) {
+                match report.save(&ctx.cfg.state_dir) {
+                    Ok(()) => saved_report = Some(report.clone()),
+                    Err(e) => eprintln!("farmd worker: could not save the local report: {e}"),
+                }
+            }
+        }
+        ad.image = ctx.fetcher.status();
+        ad.utilization = sampler.sample(&ctx.cfg.state_dir, soak.as_deref(), || {
+            running
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|j| matches!(j.class.as_str(), "soak" | "backfill"))
+                .map(|j| j.key.clone())
+                .collect()
+        });
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
                 claim_errors = 0; // a claimed job proved the path too
@@ -2508,6 +2736,9 @@ pub fn run_with_token_file(
                                 // panic included.
                                 let unproven = Arc::new(AtomicBool::new(false));
                                 let held = unproven.clone();
+                                let image = (job.spec.profile == shared::GENERIC_OCI_PROFILE)
+                                    .then(|| ctx.fetcher.hold(job.spec.oci_image.as_deref()?))
+                                    .flatten();
                                 match std::thread::Builder::new().spawn(move || {
                                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                         || execute(&c, &job2, grant, &profile, &cpus, &held),
@@ -2527,6 +2758,7 @@ pub fn run_with_token_file(
                                         }
                                         r.clone()
                                     };
+                                    drop(image);
                                     prune_attempts(&c.cfg, &snapshot);
                                 }) {
                                     Ok(_) => continue, // fill other free slots
@@ -2549,7 +2781,11 @@ pub fn run_with_token_file(
                     Err(e) => eprintln!("farmd worker: refusing claim: {e}"),
                 }
             }
-            Ok(_) => claim_errors = 0,
+            Ok((body, _)) => {
+                claim_errors = 0;
+                ctx.fetcher
+                    .offered(serde_json::from_value(body["image"].clone()).ok());
+            }
             Err(e) => {
                 // A down tunnel backs off (to 30 s) and logs once per
                 // streak, instead of journal spam every poll.
@@ -2837,6 +3073,28 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
     Some(budget)
 }
 
+/// Check the same lock on both advertisement and admission. Never wait
+/// behind a trainer, create its file, or change a running allocation.
+fn gpu_cpu_offer(cfg: &WorkerConfig, running: &[RunningJob]) -> u64 {
+    use std::os::fd::AsRawFd;
+    let Some(path) = &cfg.gpu_slot_lock else {
+        return u64::MAX;
+    };
+    // A missing or unreadable configured lock is not evidence of an idle GPU.
+    if std::fs::File::open(path).is_ok_and(|file| {
+        // SAFETY: the file owns this descriptor until the end of the check.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) == 0 }
+    }) {
+        return u64::MAX;
+    }
+    let reserve = cfg.gpu_reserved_cpus.unwrap_or(8).saturating_mul(1000);
+    running
+        .iter()
+        .fold(cfg.millicores().saturating_sub(reserve), |free, j| {
+            free.saturating_sub(j.res.millicores())
+        })
+}
+
 fn advertise_probed(
     cfg: &WorkerConfig,
     running: &[RunningJob],
@@ -2948,6 +3206,7 @@ fn advertise_probed(
     } else {
         (free_milli, free_memory)
     };
+    let free_milli = free_milli.min(gpu_cpu_offer(cfg, running));
     let cuda_probe_gated_off =
         cfg.cuda_probe.as_ref().is_some_and(|p| p.enabled) && cuda_status != Some("passed");
     let (gpu_memory_bytes, free_gpu_memory_bytes) = match cfg.gpu_memory_bytes {
@@ -3056,6 +3315,9 @@ fn advertise_probed(
         },
         oci_runner: cfg.oci_runner.as_ref().map(oci_runner_ad),
         cached_oci_digests: vec![],
+        self_report: None,
+        utilization: None,
+        image: None,
     }
 }
 
@@ -5206,7 +5468,7 @@ fn execute(
         // signal is cleared by fork. A governed tree is its cgroup's,
         // an ungoverned host tree the recorded group's, reaped by a
         // successor rather than at this worker's death.
-        let nice = job_nice(job.spec.background());
+        let nice = job_nice(job.spec.background() || job.spec.class == "backfill");
         cmd.pre_exec(move || {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             // Refused only when the worker is already nicer than this,
@@ -5891,6 +6153,68 @@ fn execute(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn web_polls_and_downloads_leave_room_for_lease_and_log_updates() {
+        for addr in [
+            "https://farm.example/api",
+            "http://127.0.0.1:7922/farm-api/v1",
+        ] {
+            let (claim, piece) = web_intervals(addr);
+            let minute = 60_000;
+            let background = minute / claim.as_millis() + minute / piece.as_millis();
+            let renew_and_log = 2 * minute / 5_000;
+            assert!(background + renew_and_log < 60);
+        }
+        for addr in ["unix:/tmp/farm.sock", "127.0.0.1:7411"] {
+            assert_eq!(web_intervals(addr), (Duration::ZERO, Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn a_desktop_training_lock_reserves_cpu_without_stopping_jobs() {
+        use std::os::fd::AsRawFd;
+        let state = std::env::temp_dir().join(format!("farmd-gpu-cpus-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let path = state.join("gpu.lock");
+        let mut cfg = load_config_bytes(
+            json!({"state_dir":state,"slots":2,"cpus":16,"memory_bytes":4_294_967_296u64,
+                   "disk_bytes":10_737_418_240u64,"gpu_slot_lock":path})
+            .to_string()
+            .as_bytes(),
+            Path::new("worker.json"),
+        )
+        .unwrap();
+        assert_eq!(gpu_cpu_offer(&cfg, &[]), 8000);
+        let lock = std::fs::File::create(&path).unwrap();
+        assert_eq!(gpu_cpu_offer(&cfg, &[]), u64::MAX);
+        // SAFETY: lock stays open through the assertions.
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert_eq!(gpu_cpu_offer(&cfg, &[]), 8000);
+        cfg.gpu_reserved_cpus = Some(16);
+        assert_eq!(gpu_cpu_offer(&cfg, &[]), 0);
+        drop(lock);
+        assert_eq!(gpu_cpu_offer(&cfg, &[]), u64::MAX);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn limits_alone_are_a_complete_worker_config() {
+        // What the installer writes on a new computer: no profile, no runner, only limits.
+        let state = std::env::temp_dir().join(format!("farmd-plain-{}", std::process::id()));
+        let cfg = load_config_bytes(
+            json!({"state_dir": state, "slots": 1, "cpus": 2, "memory_bytes": 4_294_967_296u64,
+                   "disk_bytes": 10_737_418_240u64})
+            .to_string()
+            .as_bytes(),
+            Path::new("worker.json"),
+        )
+        .unwrap();
+        assert!(cfg.profiles.is_empty() && cfg.oci_runner.is_none());
+    }
 
     #[test]
     fn owner_requeue_tag_precedes_wall_timeout_only_annotation() {
@@ -8750,6 +9074,8 @@ mod tests {
             manifests: Arc::new(Mutex::new(BTreeMap::new())),
             cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
             cached_oci_digests: Arc::new(Mutex::new((None, vec![]))),
+            self_report: Arc::default(),
+            fetcher: Arc::new(ImageFetcher::new(&dir, shared::ImageLimits::default())),
         };
         let attempt1 = dir.join("attempt1");
         std::fs::create_dir_all(&attempt1).unwrap();
@@ -9025,6 +9351,8 @@ mod tests {
                 manifests: Arc::new(Mutex::new(BTreeMap::new())),
                 cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
                 cached_oci_digests: Arc::new(Mutex::new((None, vec![]))),
+                self_report: Arc::default(),
+                fetcher: Arc::new(ImageFetcher::new(state_dir, shared::ImageLimits::default())),
             }
         };
 
@@ -9359,6 +9687,8 @@ mod tests {
             manifests: Arc::new(Mutex::new(BTreeMap::new())),
             cuda_probe: Arc::new(Mutex::new(CudaProbeState::default())),
             cached_oci_digests: Arc::new(Mutex::new((None, vec![]))),
+            self_report: Arc::default(),
+            fetcher: Arc::new(ImageFetcher::new(&dir, shared::ImageLimits::default())),
         };
         maybe_refresh_cuda_probe(&ctx, &running);
         assert!(

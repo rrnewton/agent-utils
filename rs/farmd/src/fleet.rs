@@ -2,9 +2,10 @@
 //! was over the last week, and what its jobs cost. Admin only on the wire;
 //! `farmd fleet --state` reads the same records beside the server.
 //!
-//! Two bounded files under `fleet/` in the server state back it: `load.jsonl`
+//! Bounded files under `fleet/` in the server state back it: `load.jsonl`
 //! holds one load sample per interval, and `jobs.jsonl` keeps a one-line
-//! summary of each finished job that retention removed.
+//! summary of each finished job that retention removed. The minutes/ directory
+//! holds one bounded series of whole-host measurements per worker.
 
 use crate::{atomic_write, Job, WorkerRecord};
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,15 @@ struct WorkerRow {
     cuda_probe_status: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     oci_runner: bool,
+    /// What the worker says about itself; absent before farmd 0.66.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    self_report: Option<crate::self_report::SelfReport>,
+    /// What is missing on that machine, each with the step that fixes it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    next_steps: Vec<&'static str>,
+    /// The image it is fetching, or why it couldn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<crate::ImageStatus>,
     profiles: Vec<String>,
     labels: Vec<String>,
 }
@@ -173,6 +183,13 @@ fn survey(
             budget_reason: w.ad.budget_reason.clone(),
             cuda_probe_status: w.ad.cuda_probe_status.clone(),
             oci_runner: w.ad.oci_runner.is_some(),
+            next_steps: w
+                .ad
+                .self_report
+                .as_ref()
+                .map_or_else(Vec::new, |r| r.next_steps()),
+            self_report: w.ad.self_report.clone(),
+            image: w.ad.image.clone(),
             profiles,
             labels: w.ad.labels.clone(),
         };
@@ -241,6 +258,177 @@ pub(crate) fn now_view(
 ) -> Value {
     let (load, rows) = survey(jobs, workers, now, online);
     json!({"schema": FLEET_SCHEMA, "now_ms": now, "load": load, "workers": rows})
+}
+
+/// Minute samples use the server's clock. Keep only aggregate measurements
+/// and whether this worker had matching backfill waiting at the time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Minute {
+    t_ms: u64,
+    foreground: u8,
+    background: u8,
+    memory: Option<u8>,
+    disk: Option<u8>,
+    gpu: Option<u8>,
+    backfill: bool,
+}
+
+fn minute_path(state: &Path, id: &str) -> PathBuf {
+    state.join("fleet/minutes").join(format!("{id}.jsonl"))
+}
+
+pub(crate) fn record_minute(
+    state: &Path,
+    worker: &WorkerRecord,
+    now: u64,
+    backfill: bool,
+) -> Result<(), String> {
+    let Some(u) = worker.ad.utilization.as_ref() else {
+        return Ok(());
+    };
+    let path = minute_path(state, &worker.id);
+    let mut rows = read_lines::<Minute>(&path)?;
+    if rows.last().is_some_and(|r| now / 60_000 <= r.t_ms / 60_000) {
+        return Ok(());
+    }
+    let row = Minute {
+        t_ms: now,
+        foreground: u.foreground,
+        background: u.background,
+        memory: u.memory,
+        disk: u.disk,
+        gpu: u.gpu,
+        backfill,
+    };
+    if rows.len() < 1500 {
+        return append_lines(&path, &[row]);
+    }
+    rows.retain(|r| r.t_ms >= now.saturating_sub(24 * HOUR_MS));
+    rows.push(row);
+    atomic_write(&path, &to_lines(&rows))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Thresholds {
+    silent_minutes: u64,
+    idle_percent: u8,
+    idle_minutes: u64,
+    foreground_percent: u8,
+    foreground_minutes: u64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            silent_minutes: 10,
+            idle_percent: 15,
+            idle_minutes: 15,
+            foreground_percent: 10,
+            foreground_minutes: 30,
+        }
+    }
+}
+
+impl Thresholds {
+    fn load(state: &Path) -> Result<Self, String> {
+        let limits: Self = match std::fs::read(state.join("fleet/thresholds.json")) {
+            Ok(data) => {
+                serde_json::from_slice(&data).map_err(|e| format!("fleet thresholds: {e}"))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(format!("read fleet thresholds: {e}")),
+        };
+        if limits.idle_percent > 100
+            || limits.foreground_percent > 100
+            || [
+                limits.silent_minutes,
+                limits.idle_minutes,
+                limits.foreground_minutes,
+            ]
+            .iter()
+            .any(|n| !(1..=1440).contains(n))
+        {
+            return Err("fleet thresholds require 0–100 percent and 1–1440 minutes".into());
+        }
+        Ok(limits)
+    }
+
+    fn alarms(&self, samples: &[Minute], now: u64, seen: u64) -> Value {
+        let silent = now.saturating_sub(seen) >= self.silent_minutes * 60_000;
+        // Allow polling jitter across a minute boundary. Never interpolate
+        // over a dropped sample, or count a stale observation as current.
+        let sustained = |minutes: u64, bad: &dyn Fn(&Minute) -> bool| {
+            let mut next = now;
+            let mut count = 0;
+            for r in samples.iter().rev() {
+                if next.saturating_sub(r.t_ms) > 90_000 || !bad(r) {
+                    break;
+                }
+                next = r.t_ms;
+                count += 1;
+                if count >= minutes {
+                    return true;
+                }
+            }
+            false
+        };
+        json!({
+            "silent": silent,
+            "backfill_idle": !silent && sustained(self.idle_minutes, &|s| s.backfill &&
+                100u8.saturating_sub(s.foreground).saturating_sub(s.background) > self.idle_percent),
+            // Only the operator knows whether this machine has active agents.
+            "low_foreground": !silent && sustained(self.foreground_minutes, &|s| s.foreground < self.foreground_percent)
+        })
+    }
+}
+
+pub(crate) fn machines(state: &Path, workers: &[WorkerRecord], now: u64) -> Result<Value, String> {
+    let limits = Thresholds::load(state)?;
+    let mut hosts: BTreeMap<String, Vec<&WorkerRecord>> = BTreeMap::new();
+    for w in workers {
+        let id =
+            w.ad.utilization
+                .as_ref()
+                .map(|u| u.machine.clone())
+                .unwrap_or_else(|| format!("legacy:{}", w.id));
+        hosts.entry(id).or_default().push(w);
+    }
+    let mut output = Vec::new();
+    for group in hosts.values() {
+        let mut samples = BTreeMap::<u64, Minute>::new();
+        let mut last_seen = 0;
+        let mut names = Vec::new();
+        for w in group {
+            last_seen = last_seen.max(w.last_seen_ms);
+            names.push(&w.id);
+            for r in read_lines::<Minute>(&minute_path(state, &w.id))? {
+                if r.t_ms > now || now - r.t_ms >= 24 * HOUR_MS {
+                    continue;
+                }
+                // Multiple workers can see the same machine. Use the latest
+                // observation, never sum host utilization twice.
+                let key = r.t_ms / 60_000;
+                if let Some(old) = samples.get_mut(&key) {
+                    let demand = old.backfill || r.backfill;
+                    if r.t_ms > old.t_ms {
+                        *old = r;
+                    }
+                    old.backfill = demand;
+                } else {
+                    samples.insert(key, r);
+                }
+            }
+        }
+        let samples: Vec<_> = samples.into_values().collect();
+        let alarms = limits.alarms(&samples, now, last_seen);
+        output.push(
+            json!({"workers":names,"last_seen_ms":last_seen,"samples":samples, "alarms":alarms}),
+        );
+    }
+    Ok(
+        json!({"schema":"farmd/machines/v1","now_ms":now,"sample_secs":60,"thresholds":limits,"machines":output}),
+    )
 }
 
 fn load_path(state: &Path) -> PathBuf {
@@ -658,6 +846,84 @@ mod tests {
             ad["gpu_memory_bytes"] = json!(8u64 << 30);
         }
         serde_json::from_value(json!({"id": id, "last_seen_ms": seen, "ad": ad})).unwrap()
+    }
+
+    #[test]
+    fn alarms_require_fresh_continuous_demand_and_strict_percentages() {
+        let t = Thresholds::default();
+        let mut rows: Vec<_> = (0..30)
+            .rev()
+            .map(|i| Minute {
+                t_ms: NOW - i * 60_000,
+                foreground: 9,
+                background: 75,
+                memory: None,
+                disk: None,
+                gpu: None,
+                backfill: true,
+            })
+            .collect();
+        let alarms = |s: &[Minute]| t.alarms(s, NOW, NOW);
+        assert_eq!(
+            alarms(&rows),
+            json!({"silent":false,"backfill_idle":true,"low_foreground":true})
+        );
+        assert_eq!(alarms(&rows[1..])["low_foreground"], false);
+        assert_eq!(alarms(&rows[15..])["backfill_idle"], true);
+        assert_eq!(alarms(&rows[16..])["backfill_idle"], false);
+        assert_eq!(alarms(&rows[..28])["backfill_idle"], false);
+        rows[20].backfill = false;
+        assert_eq!(alarms(&rows)["backfill_idle"], false);
+        rows[20].backfill = true;
+        rows[20].foreground = 10;
+        assert_eq!(
+            alarms(&rows),
+            json!({"silent":false,"backfill_idle":false,"low_foreground":false})
+        );
+        rows.remove(20);
+        assert_eq!(alarms(&rows)["backfill_idle"], false);
+        assert_eq!(t.alarms(&[], NOW, NOW - 599_999)["silent"], false);
+        assert_eq!(t.alarms(&[], NOW, NOW - 600_000)["silent"], true);
+        let state = state_dir("alarm-limits");
+        std::fs::create_dir_all(state.join("fleet")).unwrap();
+        let path = state.join("fleet/thresholds.json");
+        std::fs::write(&path, r#"{"idle_minutes":2,"foreground_percent":8}"#).unwrap();
+        let custom = Thresholds::load(&state).unwrap();
+        assert_eq!(custom.alarms(&rows, NOW, NOW)["backfill_idle"], true);
+        std::fs::write(&path, r#"{"idle_minutes":0}"#).unwrap();
+        assert!(Thresholds::load(&state).is_err());
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn machine_history_deduplicates_workers_and_drops_old_samples() {
+        let state = state_dir("minutes");
+        let mut a = worker("one", None, NOW);
+        a.ad.utilization = Some(crate::MachineUse {
+            machine: "a".repeat(64),
+            at_ms: NOW,
+            foreground: 21,
+            background: 52,
+            memory: Some(42),
+            disk: Some(80),
+            gpu: None,
+        });
+        let mut b = a.clone();
+        b.id = "two".into();
+        record_minute(&state, &a, NOW - 25 * HOUR_MS, false).unwrap();
+        record_minute(&state, &a, NOW, true).unwrap();
+        record_minute(&state, &b, NOW + 1, false).unwrap();
+        let view = machines(&state, &[a, b], NOW + 2).unwrap();
+        let hosts = view["machines"].as_array().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["workers"], json!(["one", "two"]));
+        let readings = hosts[0]["samples"].as_array().unwrap();
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0]["foreground"], 21);
+        assert_eq!(readings[0]["background"], 52);
+        assert_eq!(readings[0]["backfill"], true);
+        assert!(readings[0]["gpu"].is_null());
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

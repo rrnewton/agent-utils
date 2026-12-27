@@ -16,7 +16,7 @@ Governed host jobs receive `FARMD_DELEGATED_CGROUP`;
 `DAGRUN_DELEGATED_CGROUP` carries the same value for compatibility with
 nested tools that already read it. Remote
 execution is intentional code execution. A job never carries a command,
-environment, or secret — it names a worker-configured profile. A host
+environment, or secret. It names a container image by fingerprint or an existing worker profile. A host
 profile executes a submitted commit as the worker's user: an accident
 boundary, not a security boundary. A container profile runs one ephemeral
 digest-pinned container per attempt (below); that is isolation from the
@@ -25,7 +25,7 @@ unowned boxes, which also need enrollment, revocation, and result
 validation. Design: `ai_docs/plans/2026-12-12-job-farm-containers-wan.md`.
 
 Dependencies: a Rust build of this tree, `git` on workers that run
-bundle jobs, and a rootless container runtime only for container profiles. No database, HTTP framework, async runtime, or system package. The
+bundle jobs, and rootless Podman for the default worker. No database, HTTP framework, async runtime, or system package. The
 trays keep that promise too: Linux speaks D-Bus over the session bus
 socket itself, and Windows declares its few Win32 calls in the tree,
 so neither adapter brought a dependency with it.
@@ -305,7 +305,7 @@ one by hand is unsupported, and none of them appears in help.
   submitter), `poll_ms` (500), `renew_ms`
   (5000, clamped to a third of the granted lease), `setup_timeout_secs`
   (600), `bundle_cache_bytes` (0, off; see the bundle cache below),
-  and `profiles` mapping a
+  and an optional `profiles` mapping a
   name to `argv`, allowed `classes`, and optionally `executor`,
   `network`, and `cpuset` (false; see fractional CPU below). Placeholders are `{checkout}`,
   `{work}`, `{job_id}` only. The worker polls and advertises itself even
@@ -471,6 +471,100 @@ A farm administrator can associate a desktop client with its worker using
 A registered client can then see the labels, profiles, CPU allocations and
 progress of running jobs on its associated worker. The grant covers job
 metadata. Access to job logs and artifacts still follows the job credential.
+
+## Running a container from the farm
+
+A registered Linux worker with rootless Podman can take a job by image
+fingerprint. The job runs the entry point in the image. The default runner
+uses a read-only root filesystem, no network and no GPU access. Existing
+named profiles and explicit runner restrictions remain in effect.
+
+The worker owner can inspect the last readiness report locally.
+
+```sh
+farmd adv worker --config "$HOME/.config/farmd/worker.json" --show-report
+```
+
+Before the first report, this command checks the current installation.
+The report includes the farmd version, when it last checked for an update
+and the result, and whether it found a release key, Podman and Windows
+Subsystem for Linux (WSL). It never includes the key itself. A worker
+without the release key cannot verify an automatic update. Run setup
+again with a fresh registration code to install the key.
+
+### Preparing an image
+
+Update the server before the workers. On the server, use the farm's state
+directory for `STATE` and the name of a locally built image for `SOURCE`.
+Use an opaque tag unrelated to the work. Save one image per archive.
+
+```sh
+podman tag "$SOURCE" localhost/farm-image:v1
+podman save --format oci-archive -o farm.tar localhost/farm-image:v1
+size=$(podman image inspect --format '{{.Size}}' localhost/farm-image:v1)
+image=$(farmd adv image add --state "$STATE" --archive farm.tar --unpacked-bytes "$size")
+farmd adv image list --state "$STATE"
+```
+
+The server copies the archive and prints the exact image reference to use
+with `farmd submit --oci-image "$image"`. Include the usual connection
+settings, job identifier and resource request. The worker checks the archive
+checksum and requires the requested image digest in Podman before running it.
+
+The server treats every managed image as private. Keep model weights out of
+public repositories and public registries. Deliver images only through
+the authenticated farm server. The join page tells owners that the computer
+will store the neural network and they must keep it private.
+
+After the farm owner approves an invited owner, verify their registered
+worker names against the portal ownership records. On the server, choose
+a private owner label and list that owner's approved registrations.
+
+```sh
+farmd adv image trusted --state "$STATE" --owner household1 --set box1,box2
+farmd adv image trusted --state "$STATE"
+```
+
+The first command replaces that owner's entire set. An empty set
+(`--set ''`) revokes it. Only existing worker registrations can be
+approved. Replacing a credential requires another approval. Unmarked
+workers cannot receive the image or claim its job, including from cache.
+Use the same worker names and coordinator state for HTCondor. Its job
+requirements capture eligible machines at submission. Drain or withdraw
+queued work before changing trust. Revocation cannot recall existing copies.
+
+### Disk space, downloads and pause
+
+These optional settings in the worker JSON show the defaults in bytes.
+
+```json
+{
+  "images": {
+    "cache_bytes": 21474836480,
+    "min_free_bytes": 21474836480,
+    "max_bytes_per_sec": 5000000
+  }
+}
+```
+
+The download needs room for the remaining archive and the unpacked image
+above the free-space reserve. The worker removes its oldest unused downloads
+first and leaves images installed by the owner alone. A paused worker stops
+between pieces. After a break the next attempt resumes at the saved offset.
+If an image cannot be fetched, the job stays available to other workers.
+The fleet page shows the reason.
+
+For web connections the worker spaces job requests at least five seconds
+apart and successful image pieces at least three seconds apart. The server
+allows 60 unanswered identity checks per minute per address. A worker
+echoes the random challenge in the authenticated follow-up request. The
+server counts the match against that worker's separate limit of 6,272
+per minute. This covers 256 slots renewing and sending logs 12 times
+each, 12 polls, 20 image pieces, and eight extra calls per new claim.
+Older workers without the echo still share the address limit.
+Local pause checks keep their configured interval.
+Unix socket and direct loopback connections keep their configured job poll
+interval.
 
 ## Container profiles
 
@@ -1919,6 +2013,46 @@ lists those jobs, with the queued ones the machine could run. Click a column
 to sort. The controls above the list narrow it by text, state, class,
 profile, category, and GPU use. The operator's view of every machine is
 `farmd adv fleet`, and the portal's fleet page drawn from it.
+
+The fleet page and `farmd --json adv fleet machines --state DIR` show the
+last 24 hours by machine, sampled once a minute. An operator can use
+`--client-config FILE` instead of local server state. On the worker,
+`farmd adv worker --config FILE --show-report` includes the last local
+measurement and the farm-specific identifier shared by workers on this
+Linux installation. The worker hashes the machine ID (or boot ID when
+unavailable) with the server key. No process or file names are sent.
+
+CPU percentages cover all Linux cores. Under WSL they cover the Linux
+virtual machine. CPU spent in the worker's idle job cgroups counts as
+background. The rest of busy time counts as foreground. Short-lived scopes
+that disappear between observations can appear in foreground instead.
+Memory use comes from available RAM, disk use from the worker state volume
+and GPU use from the highest available kernel busy counter. There is no
+external GPU probe for this report. A blank is unknown. Until the first
+minute completes, older or starting workers appear separately.
+
+On a desktop, set `gpu_slot_lock` in the CPU worker configuration to
+the file the local trainer locks exclusively. Set `gpu_reserved_cpus` to
+the number of threads to leave for it (default 8). The worker reduces
+free CPU offers and rechecks before starting a job. Already running
+jobs finish. If the configured file is missing or inaccessible, the
+reserve stays in effect. Without this setting there is no lock check.
+Backfill starts at nice 19.
+
+The server reads optional `fleet/thresholds.json` in its state directory.
+Default settings follow. Durations are whole minutes from 1 to 1440 and
+percentages range from 0 through 100.
+
+```json
+{"silent_minutes":10,"idle_percent":15,"idle_minutes":15,
+ "foreground_percent":10,"foreground_minutes":30}
+```
+
+The alarms flag a missing heartbeat, sustained idle **above** the threshold
+while compatible background work is queued, or foreground **below** the
+threshold. An operator should act on the last signal only on machines with
+active agent lanes. Missing observations break a streak. The server never
+needs the identities of the agents.
 
 The **Server Connection** card shows the configured farm server, the
 connection state and the age of the last successful dashboard poll.
