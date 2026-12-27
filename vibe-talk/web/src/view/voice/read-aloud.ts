@@ -2,7 +2,7 @@
 import { browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createReaderIntent, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, resyncThrough, sentenceEnds, silenceFrameCount, speechElapsedMs, speechPosition, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
 import { READ_NO_SPEECH_MS, cloudFailureText } from "../../present/call/index.ts";
 import { spokenSentenceLength } from "../../foundation/index.ts";
-import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, MAX_READ_SPEED, MIN_READ_SPEED, clampReadSpeed, clampReadSteerWidth } from "../../core/settings/index.ts";
+import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, clampReadSteerWidth, nearestPace, readPace } from "../../core/settings/index.ts";
 import { cardRootOf, idsOf, rowMessages, rowSeen, REPLY_LANDING_GAP_PX } from "../../view/channel/index.ts";
 import { browserSpeechFailure } from "../../present/notices/index.ts";
 import { isNoise } from "../../present/rows/index.ts";
@@ -21,6 +21,7 @@ import type { PreparedBlock, PreparedEntry, ReadReason, SpeechMoment } from "../
  * the same block over and over by machinery alone.
  */
 export const READ_REASK_LIMIT = 3;
+import type { Pacing } from "../../core/settings/index.ts";
 import type { AudioPort, SpeechSynthesisPort } from "../../ports/index.ts";
 import type { ElementById } from "../dom/index.ts";
 
@@ -28,7 +29,7 @@ interface VoiceConfig {
   readonly playback?: string;
   readonly label?: string;
   readonly chain?: readonly string[];
-  readonly pace_supported?: boolean;
+  readonly pacing?: Pacing | null;
 }
 interface PrepareReply {
   readonly voices?: readonly { name: string }[];
@@ -297,8 +298,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * right behaviour with no preference expressed is to match it rather than to impose 100%. The
    * server borrows the agent's pace when this sends nothing.
    *
-   * The bounds match the server's own clamp: below half the words stop being words, above double the
-   * audio outruns following it, and both ends are a vendor request nobody wanted to pay for.
+   * Its bounds are the voice's own, as the server states them (`pacing`).
    */
   /** `#567 pace-stepper`. What one press of − or +, or one arrow key in the box, moves the pace by. */
   const READ_SPEED_STEP = 10;
@@ -318,33 +318,51 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   const PREPARE_GROUPS_AT_ONCE = 4;
   let readSpeed: number | null = null;
   /**
-   * `#2053 vibe-talk-pace-has-no-effect`. Whether the voice that will read can
-   * be paced at all, as client-config's `read_aloud.pace_supported` reports it.
-   * True until a server says otherwise: every backend but the conversational
-   * cascade honours a pace, and an older server that does not send the field
-   * keeps the controls live rather than greyed on a guess.
+   * The paces the voice that will read can deliver, as client-config states them for it: null for a
+   * voice that cannot be paced at all (`#2053 vibe-talk-pace-has-no-effect`), undefined until the
+   * server has said. Pace offers nothing outside it.
    */
-  let paceSupported = true;
+  let pacing: Pacing | null | undefined = undefined;
+  /** The device voice's own, which stands whichever server voice is configured. */
+  let devicePacing: Pacing | undefined = undefined;
   /** Why Pace is greyed, in the popover, the button's title and its aria. */
   const PACE_UNAVAILABLE = "Pace isn't available with this voice";
+  const PACE_UNKNOWN = "Pace can be set once the server has answered";
+  /** The pace a read is asked for: none of a voice that takes none, whatever was chosen for another. */
+  const paceToRead = () => pacing === null ? null : readSpeed;
+  /** The same as a multiplier, 1 being normal. */
+  const paceOf = () => { const pace = paceToRead(); return pace === null ? null : pace / 100; };
 
   /** Put the pace on the page and remember it. */
   function applyReadSpeed(value: number | null) {
     const previous = readSpeed;
-    readSpeed = value === null ? null : clampReadSpeed(value);
-    const shown = readSpeed === null ? 100 : readSpeed;
+    const asked = readPace(value);
+    // Never one this voice does not have. One chosen for another voice waits, unused, where this one
+    // takes none.
+    readSpeed = asked !== null && pacing ? nearestPace(pacing, asked) : asked;
+    const reading = paceToRead();
+    const shown = reading === null ? 100 : reading;
+    const why = pacing === null ? PACE_UNAVAILABLE : pacing === undefined ? PACE_UNKNOWN : null;
     deps.el("read-speed-box").value = `${shown}%`;
     // A voice that cannot be paced greys the whole stepper, bounds included:
     // the controls must not move a number nothing will honour (`#2053`).
-    deps.el("read-speed-down").disabled = !paceSupported || shown <= MIN_READ_SPEED;
-    deps.el("read-speed-up").disabled = !paceSupported || shown >= MAX_READ_SPEED;
-    deps.el("read-speed-box").disabled = !paceSupported;
-    deps.el("read-speed").title = paceSupported ? "" : PACE_UNAVAILABLE;
-    if (paceSupported) {
+    deps.el("read-speed-down").disabled = !pacing || shown <= pacing.min;
+    deps.el("read-speed-up").disabled = !pacing || nearestPace(pacing, shown + pacing.step) <= shown;
+    deps.el("read-speed-box").disabled = !pacing;
+    // Faster than the voice speaks itself: the finished audio is sped up, which can be heard. Said in
+    // words beside the red number.
+    const spedUp = Boolean(pacing) && shown > pacing!.own_max;
+    deps.el("read-speed-box").setAttribute("data-sped-up", spedUp ? "true" : "false");
+    deps.el("read-speed-label").setAttribute("data-sped-up", spedUp ? "true" : "false");
+    deps.el("read-speed-sped-up").hidden = !spedUp;
+    deps.el("read-speed-sped-up").textContent = spedUp
+      ? `Sped up: this voice itself speaks up to ${pacing!.own_max}%.` : "";
+    deps.el("read-speed").title = why ?? "";
+    if (why === null) {
       deps.el("read-speed").removeAttribute("aria-label");
       deps.el("read-speed").removeAttribute("aria-disabled");
     } else {
-      deps.el("read-speed").setAttribute("aria-label", `Pace. ${PACE_UNAVAILABLE}.`);
+      deps.el("read-speed").setAttribute("aria-label", `Pace. ${why}.`);
       // The BUTTON is muted too, not only the stepper inside its popover: a
       // live-looking tile hid the fact until it was opened. `aria-disabled`,
       // not `disabled` (the bar's standing rule, 18-control-bar.css): the
@@ -358,21 +376,21 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       deps.el("read-speed-box").focus();
     }
     deps.el("speed-value").textContent =
-      readSpeed === null
+      reading === null
         ? readAloudPlayback === "browser" ? "Pace: device default" : "Pace: as the agent speaks"
-        : `Pace: ${readSpeed}%`;
-    deps.el("read-pace-help").textContent = !paceSupported
-      ? `${PACE_UNAVAILABLE}.`
-      : readAloudPlayback === "browser"
+        : `Pace: ${reading}%`;
+    deps.el("read-pace-help").textContent = !pacing
+      ? `${why}.`
+      : `This voice reads at ${pacing.min}% to ${pacing.max}%. ` + (readAloudPlayback === "browser"
         ? "Unset, a message uses the device voice's normal pace. A change applies at once, from the " +
           "sentence being read."
         : "Unset, a message is read at whatever pace the voice agent is configured with. A change " +
-          "applies at once, from the block being read (a message read whole starts again).";
-    deps.el("read-speed-box").setAttribute("aria-label", !paceSupported
-      ? `reading pace. ${PACE_UNAVAILABLE}`
+          "applies at once, from the block being read (a message read whole starts again).");
+    deps.el("read-speed-box").setAttribute("aria-label", why !== null
+      ? `reading pace. ${why}`
       : readAloudPlayback === "browser"
         ? "reading pace, percent of the device voice's normal pace" : "reading pace, percent of the agent's own");
-    deps.el("read-speed-label").textContent = readSpeed === null ? "Pace" : `${readSpeed}%`;
+    deps.el("read-speed-label").textContent = reading === null ? "Pace" : `${reading}%`;
     try {
       deps.deviceSettings().keep(DEVICE_SETTINGS.readSpeed, readSpeed);
     } catch (_error) {
@@ -422,11 +440,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
 
   /** `#567 pace-stepper`. One press of − (`-1`) or + (`+1`): to the next step of ten, within the range. */
   function stepReadSpeed(direction: number) {
+    if (!pacing) return;
     const from = readSpeed === null ? 100 : readSpeed;
-    const next = direction > 0
+    const next = nearestPace(pacing, direction > 0
       ? Math.floor(from / READ_SPEED_STEP) * READ_SPEED_STEP + READ_SPEED_STEP
-      : Math.ceil(from / READ_SPEED_STEP) * READ_SPEED_STEP - READ_SPEED_STEP;
-    applyReadSpeed(Math.min(MAX_READ_SPEED, Math.max(MIN_READ_SPEED, next)));
+      : Math.ceil(from / READ_SPEED_STEP) * READ_SPEED_STEP - READ_SPEED_STEP);
+    // A voice with coarser paces than a press moves by: to the one beside it, never nowhere.
+    applyReadSpeed((next - from) * direction > 0 ? next : nearestPace(pacing, from + direction * pacing.step));
   }
 
   /**
@@ -575,8 +595,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       : readAudioSource === "agent" ? agentReadAloud : null;
     // `#2053 vibe-talk-pace-has-no-effect`: the pace lives or dies with the
     // voice that will read. The device voice always takes a rate; a server
-    // voice takes one only where its backend says so in client-config.
-    paceSupported = serverSpeech ? serverSpeech.pace_supported !== false : true;
+    // voice takes what its backend says in client-config, and nothing else.
+    pacing = serverSpeech ? serverSpeech.pacing ?? null : devicePacing;
     if (serverSpeech) {
       readAloudPlayback = String(serverSpeech.playback || "audio");
       readAloudLabel = String(serverSpeech["label"] || "Agent voice");
@@ -619,8 +639,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       deps.guardQuietly(prepareSpeech)();
     }
     deps.renderControlBar();
+    const chosen = readSpeed;
     applyReadSpeed(readSpeed);
-    if (announce) deps.setStatus(`Messages will use ${readAloudLabel}.`);
+    const moved = pacing && chosen !== null && readSpeed !== chosen
+      ? ` Pace is now ${readSpeed}%: this voice reads at ${pacing.min}% to ${pacing.max}%.` : "";
+    if (announce || moved) deps.setStatus(`Messages will use ${readAloudLabel}.${moved}`);
   }
 
   /** The device's speech engine, or null where it has none that can list voices, speak and cancel (`browserPorts`). */
@@ -1008,7 +1031,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       const utterance = deps.browserPorts().speech.utterance(saying.text);
       utterance.voice = voice;
       utterance.lang = voice.lang;
-      utterance.rate = readSpeed === null ? 1 : readSpeed / 100;
+      utterance.rate = paceOf() ?? 1;
       const isCurrentPart = () => current() && nowPlaying!.utterance === utterance;
       const watch = (delay: number, error: string) => {
         if (nowPlaying!.speechTimer! !== null) clearTimeout(nowPlaying!.speechTimer!);
@@ -1295,7 +1318,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       const requestedAt = speechDeadlineNow();
       const batch: PrepareReply = await deps.api(
         `/api/v1/channels/${encodeURIComponent(channel)}/speech/prepare`,
-        { method: "POST", body: { ids: messageIds, speed: readSpeed === null ? null : readSpeed / 100,
+        { method: "POST", body: { ids: messageIds, speed: paceOf(),
           ...(readAudioSource === "wit" && witVoice ? { voice: witVoice } : {}),
           ...(threadId ? { thread_id: threadId } : {}) }, ...(signal ? { signal } : {}) }
       );
@@ -1333,7 +1356,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const requestedAt = speechDeadlineNow();
     const batch = await deps.api(
       `/api/v1/documents/${encodeURIComponent(key)}/speech/prepare`,
-      { method: "POST", body: { speed: readSpeed === null ? null : readSpeed / 100,
+      { method: "POST", body: { speed: paceOf(),
         ...(readAudioSource === "wit" && witVoice ? { voice: witVoice } : {}) } }
     );
     const until = preparedUntil(requestedAt, batch);
@@ -1714,7 +1737,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   async function fetchSpeech(channel: string, id: string) {
     // Nothing at all when no pace was chosen, so the server borrows the agent's. Sending 100 would
     // silently OVERRIDE an agent configured to speak faster, which is the bug this avoids.
-    const pace = readSpeed === null ? "" : `?speed=${(readSpeed / 100).toFixed(2)}`;
+    const speed = paceOf();
+    const pace = speed === null ? "" : `?speed=${speed.toFixed(2)}`;
     const response = await deps.fetch(
       deps.withThreadQuery(`/api/v1/channels/${encodeURIComponent(channel)}/messages/${encodeURIComponent(id)}/speak${pace}`, deps.threadForMessageId(id)),
       { method: "POST", headers: { Authorization: `Bearer ${deps.token()}` } }
@@ -2647,10 +2671,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * voice change never inherits the old rate. Null until a block has arrived whole.
    */
   let learnedRate: { key: string; secondsPerChar: number; chars: number } | null = null;
-  const speakingRateKey = () => `${readSpeed}|${readAudioSource}|${witVoice}`;
+  const speakingRateKey = () => `${paceToRead()}|${readAudioSource}|${witVoice}`;
   const speakingPerChar = () => learnedRate !== null && learnedRate.key === speakingRateKey()
     ? learnedRate.secondsPerChar
-    : READ_SECONDS_PER_CHAR / (readSpeed === null ? 1 : readSpeed / 100);
+    : READ_SECONDS_PER_CHAR / (paceOf() ?? 1);
   let sentenceTimer: ReturnType<typeof setTimeout> | null = null;
   /** The sentence lit now, as "row part block index", so an unchanged one is not set again. */
   let litSentence = "";
@@ -5549,7 +5573,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   get preparedSpeech() { return preparedSpeech; },
   get readAloudContext() { return readAloudContext; },
   get readSpeed() { return readSpeed; }, set readSpeed(value: typeof readSpeed) { readSpeed = value; },
-  get paceSupported() { return paceSupported; }, set paceSupported(value: typeof paceSupported) { paceSupported = value; },
+  get devicePacing() { return devicePacing; }, set devicePacing(value: typeof devicePacing) { devicePacing = value; },
   applyReadSpeed,
   stepReadSpeed,
   commitReadSpeedBox,

@@ -35,7 +35,7 @@ import {
   clampMsgScale,
   clampReadKeepAliveMs,
   clampReadPrerollMs,
-  clampReadSpeed,
+  readPace,
   clampReadSteerWidth,
   clampReadingWidth,
   clampTwoColumnSplit,
@@ -493,7 +493,7 @@ export const DEVICE_SETTINGS = Object.freeze({
   /** The reading pace, a percentage, or null (nothing kept) for however the agent speaks. Synced. */
   readSpeed: {
     key: "vibe-talk.voice.read-speed",
-    read: (raw: string | null) => (raw === null ? null : clampReadSpeed(raw)),
+    read: (raw: string | null) => readPace(raw),
     write: (pct: number | null) => (pct === null ? null : String(pct)),
   } satisfies DeviceSetting<number | null>,
   /** `#610 mobile-keyboard-compose`. Whether the keyboard layout debug readout is drawn: kept "1", forgotten when off. */

@@ -2376,6 +2376,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           instance_id: page.agentId,
         },
         read_aloud: page.readAloud,
+        device_voice_pacing: { min: 50, max: 200, step: 1, own_max: 200 },
         live_poll_seconds: page.livePollSeconds,
         live_delivery: page.liveDelivery,
         channel_registration_supported: page.channelRegistrationSupported,
@@ -2834,7 +2835,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
      * The read-aloud backend the server describes. Server audio by default, with the neutral
      * label the page once assumed when a server said nothing — every server now says.
      */
-    readAloud: { backend: "provider", label: "Voice provider", playback: "audio", local_only: false },
+    readAloud: { backend: "provider", label: "Voice provider", playback: "audio", local_only: false,
+      pacing: { min: 50, max: 200, step: 1, own_max: 200 } },
     /** The conversational provider description comes from the backend trait. */
     voiceProviderName: "Example voice provider",
     /**
@@ -6906,12 +6908,6 @@ const TUNING_BANDS = {
     "one press of the − or + beside the slider (`#230 text-size-buttons`), and the slider's own " +
     "step. Past ten per cent a press jumps the size a reader was trying to fine-tune, and the " +
     "range holds only a handful of sizes"],
-  MIN_READ_SPEED: [25, 100,
-    "the slowest a message may be read, as a percentage of the agent's own pace. Much below half " +
-    "and the words stop being words, which is a vendor request nobody wanted to pay for"],
-  MAX_READ_SPEED: [110, 400,
-    "the fastest. Past about double, the audio outruns being able to follow it, and the reader " +
-    "taps again rather than listening"],
   GLOM_WINDOW_MS: [500, 30000,
     "how close two messages have to be to be drawn as one. The whole safety of the rule is that a " +
     "PERSON does not send twice inside it: at half a minute two genuinely separate remarks by the " +

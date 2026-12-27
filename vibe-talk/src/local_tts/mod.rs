@@ -25,6 +25,9 @@ pub mod speech;
 
 use async_trait::async_trait;
 
+/// The paces the sidecar synthesizes at.
+pub const PACING: crate::speech::Pacing = crate::speech::Pacing::percent(50, 200);
+
 /// One voice the local model offers, as the sidecar reports it.
 pub type Voice = crate::speech::VoiceInfo;
 

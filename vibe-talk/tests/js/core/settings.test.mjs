@@ -210,7 +210,7 @@ test("`#624 voice-page-modularity`: each device setting reads, keeps and refuses
   const keptText = (text) => createDeviceSettings({ getItem: () => text, setItem: () => {}, removeItem: () => {} });
   assert.deepStrictEqual([keptText("4000").get(DEVICE_SETTINGS.readingWidth), keptText("1").get(DEVICE_SETTINGS.msgScale),
     keptText("99").get(DEVICE_SETTINGS.collapsedLines), keptText("0").get(DEVICE_SETTINGS.cardMaxLines),
-    keptText("999").get(DEVICE_SETTINGS.readSpeed)], [120, 80, 8, 1, 200]);
+    keptText("999").get(DEVICE_SETTINGS.readSpeed)], [120, 80, 8, 1, 999]);
   assert.deepStrictEqual([stray.get(DEVICE_SETTINGS.readingWidth), stray.get(DEVICE_SETTINGS.msgScale),
     stray.get(DEVICE_SETTINGS.collapsedLines), stray.get(DEVICE_SETTINGS.cardMaxLines), stray.get(DEVICE_SETTINGS.readSpeed)],
   [72, 100, 3, 5, null]);

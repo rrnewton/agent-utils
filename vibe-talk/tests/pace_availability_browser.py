@@ -57,7 +57,7 @@ class PaceApi(VoicesApi):
         if not self.pace_supported:
             config = {**config, "read_aloud": {
                 "backend": "conversation", "label": "Check voice",
-                "playback": "audio", "local_only": False, "pace_supported": False}}
+                "playback": "audio", "local_only": False, "pacing": None}}
         return config
 
 

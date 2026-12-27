@@ -612,6 +612,7 @@ export interface ElementById {
   "read-speed-box": HTMLInputElement;
   "read-speed-down": HTMLButtonElement;
   "read-speed-label": HTMLSpanElement;
+  "read-speed-sped-up": HTMLParagraphElement;
   "read-speed-up": HTMLButtonElement;
   "read-steer": HTMLDivElement;
   "read-steer-balance": HTMLSpanElement;

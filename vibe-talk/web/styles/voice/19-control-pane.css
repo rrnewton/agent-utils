@@ -387,6 +387,18 @@
   opacity: 0.4;
 }
 
+/* Faster than the voice speaks itself: the audio is sped up. The words under the number say it too. */
+#read-speed-box[data-sped-up="true"],
+#read-speed-label[data-sped-up="true"],
+#read-speed-sped-up {
+  color: var(--sped-up);
+}
+
+#read-speed-sped-up {
+  margin: 0.4rem 0 0;
+  font-weight: 600;
+}
+
 #read-speed-box {
   min-height: 3rem;
   width: 100%;

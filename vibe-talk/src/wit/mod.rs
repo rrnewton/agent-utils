@@ -239,19 +239,21 @@ pub fn sentence_chunks(text: &str) -> Vec<String> {
     chunks
 }
 
+/// The paces Wit.ai's synthesis takes.
+pub const PACING: crate::speech::Pacing = crate::speech::Pacing::percent(50, 200);
+
 /// The pace Wit.ai is asked for: a percentage, 100 being the voice's own.
 ///
-/// Read-aloud speeds are multipliers (0.5 to 2.0, see
-/// [`crate::speech::clamp_speed`]); Wit.ai takes a percentage of the same
-/// range. `None` asks for the vendor default by omitting the field, which
+/// Read-aloud speeds are multipliers, held to [`PACING`]; Wit.ai takes a
+/// percentage of the same range. `None` asks for the vendor default by omitting the field, which
 /// happens exactly when the multiplier is the voice's own 1.0.
 #[must_use]
 pub fn speed_percent(speed: Option<f64>) -> Option<u32> {
-    let speed = crate::speech::clamp_speed(speed)?;
+    let speed = PACING.nearest(speed)?;
     if (speed - 1.0).abs() < f64::EPSILON {
         return None;
     }
-    Some((speed * 100.0).round().clamp(50.0, 200.0) as u32)
+    Some((speed * 100.0).round() as u32)
 }
 
 #[cfg(test)]
@@ -283,6 +285,13 @@ mod tests {
         assert_eq!(speed_percent(Some(1.5)), Some(150));
         assert_eq!(speed_percent(Some(9.0)), Some(200));
         assert_eq!(speed_percent(Some(f64::NAN)), None);
+        for percent in -50..=400 {
+            let sent = speed_percent(Some(f64::from(percent) / 100.0));
+            assert!(
+                sent.is_none_or(|sent| (50..=200).contains(&sent)),
+                "{percent}%: {sent:?}"
+            );
+        }
     }
 
     #[test]

@@ -3312,11 +3312,8 @@ fn wit_config(
         }
     };
     if let Some(speed) = file.speed {
-        if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
-            return Err(invalid(
-                "speed",
-                format!("{speed} is outside 0.5 to 2.0; give a pace multiplier"),
-            ));
+        if let Err(detail) = crate::wit::PACING.check(speed) {
+            return Err(invalid("speed", detail));
         }
     }
     Ok(WitConfig {
@@ -3383,10 +3380,10 @@ fn local_tts_config(
 ) -> Result<LocalTtsConfig, ConfigError> {
     let text = |value: Option<String>| value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     if let Some(speed) = file.speed {
-        if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
+        if let Err(detail) = crate::local_tts::PACING.check(speed) {
             return Err(ConfigError::Invalid {
                 field: "local_tts.speed".to_owned(),
-                detail: format!("{speed} is outside 0.5 to 2.0; give a pace multiplier"),
+                detail,
             });
         }
     }

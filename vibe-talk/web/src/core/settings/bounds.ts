@@ -253,18 +253,29 @@ function clampDiscussWidth(value: unknown): number {
 }
 
 /**
- * How fast a message is read, as a PERCENTAGE, or null for "however the agent speaks".
- *
- * The bounds match the server's own clamp: below half the words stop being words, above double the
- * audio outruns following it, and both ends are a vendor request nobody wanted to pay for.
+ * The paces a voice can be read at, in percent of its normal speed. The server's, one for each voice
+ * (`read_aloud.pacing` and `device_voice_pacing` in client-config): no range is written here.
  */
-const MIN_READ_SPEED = 50;
-const MAX_READ_SPEED = 200;
+export interface Pacing {
+  readonly min: number;
+  readonly max: number;
+  readonly step: number;
+  /** The fastest the voice speaks itself: above it the finished audio is sped up. */
+  readonly own_max: number;
+}
 
-/** A pace this page will send: null, no preference, for anything that is not a number. */
-const clampReadSpeed = (value: unknown): number | null => {
-  const n = Math.round(Number(value));
-  return Number.isFinite(n) ? Math.min(MAX_READ_SPEED, Math.max(MIN_READ_SPEED, n)) : null;
+/** The pace nearest `percent` that a voice with this `pacing` can be read at. */
+const nearestPace = (pacing: Pacing, percent: number): number => {
+  const step = Math.max(1, pacing.step);
+  const last = pacing.min + Math.floor((pacing.max - pacing.min) / step) * step;
+  const held = Math.min(pacing.max, Math.max(pacing.min, percent));
+  return Math.min(last, pacing.min + Math.round((held - pacing.min) / step) * step);
+};
+
+/** A pace as a whole percent, or null, no preference, for anything that is none. */
+const readPace = (value: unknown): number | null => {
+  const n = value === null || value === "" ? NaN : Math.round(Number(value));
+  return Number.isFinite(n) && n > 0 ? n : null;
 };
 
 /**
@@ -349,7 +360,6 @@ export {
   MAX_READ_KEEP_ALIVE_MS,
   MAX_READ_PREROLL_MS,
   MAX_READING_CH,
-  MAX_READ_SPEED,
   MAX_TWO_COLUMN_SPLIT,
   MIN_CARD_MAX_LINES,
   MIN_COLLAPSED_LINES,
@@ -363,7 +373,6 @@ export {
   MIN_READ_KEEP_ALIVE_MS,
   MIN_READ_PREROLL_MS,
   MIN_READING_CH,
-  MIN_READ_SPEED,
   MIN_TWO_COLUMN_SPLIT,
   DEFAULT_DATA_REACH_BACK,
   MAX_DATA_REACH_BACK,
@@ -380,7 +389,8 @@ export {
   clampQuoteReadPercent,
   clampReadKeepAliveMs,
   clampReadPrerollMs,
-  clampReadSpeed,
+  nearestPace,
+  readPace,
   clampReadSteerWidth,
   clampReadingWidth,
   clampTwoColumnSplit,

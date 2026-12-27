@@ -343,6 +343,20 @@ async fn the_readers_pace_reaches_the_sidecar() {
     assert_eq!(seen.len(), 1, "{seen:?}");
     let sent: Value = serde_json::from_str(&seen[0].body).expect("json body");
     assert_eq!(sent["speed"], 1.5, "{sent}");
+
+    // One no page offers is moved to the nearest the voice has, before it is sent.
+    let (status, _headers, _body) = call_bytes(
+        &harness,
+        &format!(
+            "/api/v1/channels/{WRITE_CHANNEL}/messages/{}/speak?speed=9",
+            harness.message
+        ),
+        Some(READ_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sent: Value = serde_json::from_str(&server.seen()[1].body).expect("json body");
+    assert_eq!(sent["speed"], 2.0, "{sent}");
 }
 
 #[tokio::test]

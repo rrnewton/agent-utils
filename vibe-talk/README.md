@@ -790,6 +790,14 @@ again to stop it, or tap another to switch. **Stop** leaves reading mode; **Pace
 speed. A combined row is read in order, and messages are marked read only after playback finishes.
 This works independently of the conversational voice mode and per-message summarisation.
 
+**Reading pace.** Pace offers only what the voice that reads can deliver. Each backend states its
+range beside the code that has to deliver it (`speech::Pacing`), the page reads it from client-config,
+and the server holds every request to it again. ElevenLabs itself accepts 70% to 120%; the server
+makes up the rest of 50% to 200% on the finished audio, at the same pitch, and Pace then shows red
+with the words "Sped up". The range was measured with 90 recordings of read English (1,956 words) put
+through that step and a speech recogniser: words it got wrong were 69 untouched, 65 at 50%, 69 at 150%,
+78 at 175% and 86 at 200%. A stretch by 2.0, as 240% would need, gave 145, which is why it stops at 200%.
+
 Chrome on Android exposes the installed Android text-to-speech service through the Web Speech
 API. The page selects a voice the browser reports as local, loads voices as they become available,
 and starts playback from a tap. If no voice is available, install or download a voice in Android's

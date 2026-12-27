@@ -315,9 +315,10 @@ fn client_config(
                 Playback::Browser
             },
             local_only: !full,
-            pace_supported: true,
+            pacing: Some(vibe_talk::speech::DEVICE_PACING),
             chain: Vec::new(),
         },
+        device_voice_pacing: vibe_talk::speech::DEVICE_PACING,
         version: "0.0.0",
         build_sha: Some("0123456789"),
         build_date: Some("2026-12-13"),

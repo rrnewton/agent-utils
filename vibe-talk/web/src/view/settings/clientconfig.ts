@@ -8,12 +8,14 @@
 // list and the Settings boxes drawn from it, summaries, replay, and the feature settings applied
 // after the token's scope. Every owner it touches is handed in; the order below is the page's.
 
+import type { Pacing } from "../../core/settings/index.ts";
 
 /** The read-aloud owner, as client-config writes it. */
 export interface ReadAloudConfigTarget {
   agentReadAloud: unknown;
   witReadAloud: unknown;
   chainDeviceTail: boolean;
+  devicePacing: Pacing | undefined;
   witVoice: unknown;
   storedWitVoice(): unknown;
   setReadAudioSource(source: string, announce: boolean): void;
@@ -26,7 +28,8 @@ export interface ReadAloudConfigTarget {
 /** The client-config answer, as this owner reads it. */
 export interface ClientConfigLike {
   boot_id?: unknown;
-  read_aloud?: { backend?: string; label?: string; playback?: string; local_only?: boolean; chain?: string[]; pace_supported?: boolean } | null;
+  read_aloud?: { backend?: string; label?: string; playback?: string; local_only?: boolean; chain?: string[]; pacing?: Pacing | null } | null;
+  device_voice_pacing?: Pacing;
   threading_supported?: boolean;
   broadcast_supported?: boolean;
   live_poll_seconds?: unknown;
@@ -292,6 +295,7 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     // last resort only when the configured order ends with it.
     const chainLabels = Array.isArray(effectiveSpeech.chain) ? effectiveSpeech.chain : [];
     deps.readAloud().chainDeviceTail = chainLabels.length > 0 && chainLabels[chainLabels.length - 1] === "Device voice";
+    deps.readAloud().devicePacing = config.device_voice_pacing;
     if (deps.readAloud().witReadAloud && !deps.readAloud().witVoice) deps.readAloud().witVoice = deps.readAloud().storedWitVoice();
     deps.readAloud().setReadAudioSource(
       deps.readAloud().storedReadAudioSource() || (deps.readAloud().witReadAloud ? "wit" : deps.readAloud().agentReadAloud ? "agent" : "device"), false);

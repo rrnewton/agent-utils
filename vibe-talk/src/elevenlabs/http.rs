@@ -7,10 +7,10 @@
 
 use async_trait::async_trait;
 
-use super::stretch::{vendor_speed, Stretch};
+use super::stretch::{vendor_speed, Stretch, PACING};
 use super::{
-    clamp_speed, configured_voice, credentials, speech_from_signed, speech_key, voice_source_agent,
-    Account, AgentProfile, SignedUrl, SignedUrlError, SignedUrlProvider, Speech, SpeechError,
+    configured_voice, credentials, speech_from_signed, speech_key, voice_source_agent, Account,
+    AgentProfile, SignedUrl, SignedUrlError, SignedUrlProvider, Speech, SpeechError,
     SpeechProvider, VoiceStyle,
 };
 use crate::config::{ElevenLabsConfig, Secret};
@@ -272,7 +272,7 @@ pub fn speech_body(text: &str, style: &VoiceStyle, speed: Option<f64>) -> serde_
     // `speak_stream` makes up the rest of the reader's pace itself.
     put(
         "speed",
-        clamp_speed(speed).or(style.speed).map(vendor_speed),
+        PACING.nearest(speed).or(style.speed).map(vendor_speed),
     );
     put("stability", style.stability);
     put("similarity_boost", style.similarity_boost);
@@ -566,11 +566,13 @@ impl SpeechProvider for HttpElevenLabsClient {
                 chunk.map_err(|e| SpeechError::Transport(super::redact(&e.to_string(), &redaction)))
             })
             .boxed();
-        let chunks =
-            match clamp_speed(speed).and_then(|pace| Stretch::by(pace / vendor_speed(pace))) {
-                Some(stretch) => stretched(chunks, stretch),
-                None => chunks,
-            };
+        let chunks = match PACING
+            .nearest(speed)
+            .and_then(|pace| Stretch::by(pace / vendor_speed(pace)))
+        {
+            Some(stretch) => stretched(chunks, stretch),
+            None => chunks,
+        };
         Ok(super::SpeechStream {
             content_type,
             preamble: Some(bytes::Bytes::from(crate::speech::wav_header(
@@ -618,6 +620,26 @@ fn stretched(
 mod tests {
     use super::*;
     use crate::config::DEFAULT_ELEVENLABS_API_BASE;
+
+    /// Whatever pace is asked for, by the page or by a stray caller, the vendor is asked for one it
+    /// accepts, and the stretch makes up exactly the rest.
+    #[test]
+    fn no_pace_reaches_the_vendor_that_it_would_refuse() {
+        for percent in -50..=400 {
+            let asked = f64::from(percent) / 100.0;
+            let body = speech_body("hello", &VoiceStyle::default(), Some(asked));
+            let sent = body["voice_settings"]["speed"].as_f64().expect("a speed");
+            assert!((0.7..=1.2).contains(&sent), "{percent}%: {sent}");
+            let pace = PACING.nearest(Some(asked)).expect("a pace");
+            assert!((0.5..=2.0).contains(&pace), "{percent}%: {pace}");
+            let rest = pace / vendor_speed(pace);
+            assert_eq!(
+                Stretch::by(rest).is_some(),
+                !(0.7..=1.2).contains(&pace),
+                "{percent}%"
+            );
+        }
+    }
 
     #[test]
     fn the_url_matches_the_documented_endpoint() {

@@ -1424,6 +1424,7 @@ pub async fn client_config(
         },
         conversational_voice: state.conversation.describe(),
         read_aloud: state.speech.describe(),
+        device_voice_pacing: crate::speech::DEVICE_PACING,
         version: env!("CARGO_PKG_VERSION"),
         build_sha: crate::build_info::sha(),
         build_date: crate::build_info::date(),
@@ -2808,7 +2809,10 @@ pub async fn speak(
     let said = message.spoken_body();
     let characters = said.chars().count();
     let asked = std::time::Instant::now();
-    let spoken = state.speech.speak(said, query.speed).await;
+    let spoken = state
+        .speech
+        .speak(said, state.speech.describe().pace(query.speed))
+        .await;
     note_vendor_answer(&state, spoken.as_ref().err());
     let spoken = spoken?;
     let generated_ms = asked.elapsed().as_millis();
@@ -2857,7 +2861,7 @@ pub struct SpeakQuery {
     ///
     /// Clamped rather than validated: a slider is a blunt instrument and a request refused for
     /// being slightly out of range would be a tap that did nothing. See
-    /// [`crate::speech::clamp_speed`].
+    /// [`crate::speech::Description::pace`].
     pub speed: Option<f64>,
 }
 
@@ -10019,7 +10023,7 @@ pub async fn prepare_speech(
             message: message_id.clone(),
             said,
             blocks: blocks.into_iter().map(|block| block.said).collect(),
-            speed: crate::speech::clamp_speed(request.speed),
+            speed: state.speech.describe().pace(request.speed),
             voice: request
                 .voice
                 .as_deref()
@@ -12404,7 +12408,7 @@ pub async fn prepare_document_speech(
         message: key.clone(),
         said,
         blocks: blocks.into_iter().map(|block| block.said).collect(),
-        speed: crate::speech::clamp_speed(request.speed),
+        speed: state.speech.describe().pace(request.speed),
         voice: request
             .voice
             .as_deref()

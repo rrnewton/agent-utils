@@ -24,9 +24,9 @@ use super::http::{
     account_request, agent_request, signed_url_request, speech_request, TTS_CONTENT_TYPE,
 };
 use super::{
-    chat_from_signed, clamp_speed, configured_voice, credentials, speech_key, voice_source_agent,
-    Account, AgentProfile, ChatError, SignedUrl, SignedUrlError, SignedUrlProvider, Speech,
-    SpeechError, SpeechProvider, TextChat, TextChatProvider,
+    chat_from_signed, configured_voice, credentials, speech_key, voice_source_agent, Account,
+    AgentProfile, ChatError, SignedUrl, SignedUrlError, SignedUrlProvider, Speech, SpeechError,
+    SpeechProvider, TextChat, TextChatProvider,
 };
 use crate::config::ElevenLabsConfig;
 
@@ -339,7 +339,9 @@ impl SpeechProvider for FakeElevenLabs {
             ));
         }
         self.lock().spoken.push(text.to_owned());
-        self.lock().speeds.push(clamp_speed(speed));
+        self.lock()
+            .speeds
+            .push(super::stretch::PACING.nearest(speed));
         Ok(Speech {
             audio: fake_audio(text),
             content_type: TTS_CONTENT_TYPE.to_owned(),

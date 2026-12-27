@@ -42,7 +42,6 @@ export {
   MAX_MSG_SCALE,
   MAX_QUOTE_READ_PERCENT,
   MAX_READING_CH,
-  MAX_READ_SPEED,
   MAX_TWO_COLUMN_SPLIT,
   MIN_CARD_MAX_LINES,
   MIN_MARK_READ_FIRST_PERCENT,
@@ -54,7 +53,6 @@ export {
   MIN_MSG_SCALE,
   MIN_QUOTE_READ_PERCENT,
   MIN_READING_CH,
-  MIN_READ_SPEED,
   MIN_TWO_COLUMN_SPLIT,
   clampCardMaxLines,
   clampDataReachBack,
@@ -68,7 +66,8 @@ export {
   clampQuoteReadPercent,
   clampReadKeepAliveMs,
   clampReadPrerollMs,
-  clampReadSpeed,
+  nearestPace,
+  readPace,
   clampReadSteerWidth,
   clampReadingWidth,
   clampTwoColumnSplit,
@@ -95,3 +94,5 @@ export { RESIDENT_MAX_BYTES_DESKTOP, RESIDENT_MAX_BYTES_PHONE, RESIDENT_ROWS_DES
 export { DEFAULT_MESSAGE_LOADING, LOADING_PROFILES, MESSAGE_LOADINGS, loadingProfile, messageLoadingOf } from "./loading.ts";
 export type { LoadingProfile, MessageLoading } from "./loading.ts";
 export type { ResidencyBudget } from "./residency.ts";
+
+export type { Pacing } from "./bounds.ts";

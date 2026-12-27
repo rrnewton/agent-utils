@@ -176,12 +176,15 @@ async fn conversational_read_aloud_drives_the_provider_neutral_socket_and_return
     // `#2053 vibe-talk-pace-has-no-effect`: the cascade's wire carries no
     // rate, so this backend says so and the page greys the Pace controls.
     assert!(
-        !provider.describe().pace_supported,
+        provider.describe().pacing.is_none(),
         "the conversation backend claims a pace it discards"
     );
-    // ...and client-config carries that word: false is the one value sent.
+    // ...and client-config carries that word.
     let described = serde_json::to_value(provider.describe()).expect("description serializes");
-    assert_eq!(described["pace_supported"], json!(false), "{described}");
+    assert!(
+        described.get("pacing").is_some_and(Value::is_null),
+        "{described}"
+    );
     provider.warm_up().await.expect("warms a ready session");
     let spoken = provider
         .speak_stream("hello from the channel", None)
@@ -1066,7 +1069,8 @@ async fn browser_config_advertises_device_playback_and_never_uses_elevenlabs() {
     let config: Value = serde_json::from_slice(&bytes).expect("config");
     assert_eq!(
         config["read_aloud"],
-        json!({"backend": "browser", "label": "Device voice", "playback": "browser", "local_only": true})
+        json!({"backend": "browser", "label": "Device voice", "playback": "browser", "local_only": true,
+            "pacing": {"min": 50, "max": 200, "step": 1, "own_max": 200}})
     );
     // `#302 root-is-the-app`. The agent id used to ride here for the older page's hosted widget,
     // the one thing that read it; the app's own provider description carries what it needs.
@@ -1117,7 +1121,7 @@ impl SpeechProvider for IndependentSpeech {
             label: "Independent voice".to_owned(),
             playback: Playback::Audio,
             local_only: false,
-            pace_supported: true,
+            pacing: Some(vibe_talk::speech::DEVICE_PACING),
             chain: vec![],
         }
     }
@@ -1150,7 +1154,7 @@ impl SpeechProvider for DeniedAfterAudio {
             label: "Denied test voice".to_owned(),
             playback: Playback::Audio,
             local_only: false,
-            pace_supported: true,
+            pacing: Some(vibe_talk::speech::DEVICE_PACING),
             chain: vec![],
         }
     }
@@ -1371,7 +1375,7 @@ impl SpeechProvider for SlowWarmSpeech {
             label: "Timed test voice".to_owned(),
             playback: Playback::Audio,
             local_only: false,
-            pace_supported: true,
+            pacing: Some(vibe_talk::speech::DEVICE_PACING),
             chain: vec![],
         }
     }

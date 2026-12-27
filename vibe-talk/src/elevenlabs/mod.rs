@@ -27,7 +27,7 @@ pub mod speech;
 pub mod stretch;
 
 // Keep the audio client API usable while shared handlers use `crate::speech::SpeechProvider`.
-pub use crate::speech::{clamp_speed, Speech, MAX_SPEECH_SPEED, MIN_SPEECH_SPEED};
+pub use crate::speech::Speech;
 
 /// Audio stream carrying an ElevenLabs client error until the provider adapter handles it.
 pub type SpeechStream = crate::speech::SpeechStream<SpeechError>;

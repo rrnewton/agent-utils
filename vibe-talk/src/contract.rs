@@ -105,6 +105,9 @@ pub struct ClientConfigResponse {
     pub conversational_voice: crate::conversation::VoiceDescription,
     /// Selected read-aloud backend and the playback interface the browser should use.
     pub read_aloud: crate::speech::Description,
+    /// The paces the device's own voice is read at, whichever backend `read_aloud` names: the reader
+    /// may choose the device voice beside it.
+    pub device_voice_pacing: crate::speech::Pacing,
     /// Server version, so a stale cached page is visible.
     pub version: &'static str,
     /// `#3212`: short commit sha this binary was built from, absent when the build could not know.

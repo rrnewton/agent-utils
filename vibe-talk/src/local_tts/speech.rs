@@ -112,7 +112,7 @@ impl LocalSpeech {
             });
         }
         let voice = self.voice(chosen_voice)?;
-        let pace = crate::speech::clamp_speed(speed.or(self.config.speed));
+        let pace = super::PACING.nearest(speed.or(self.config.speed));
         let pace_key = pace.map(|value| (value * 100.0).round() as u32);
         let mut pieces = Vec::new();
         for chunk in sentence_chunks(text) {
@@ -174,7 +174,7 @@ impl SpeechProvider for LocalSpeech {
             label: "Local voice".to_owned(),
             playback: Playback::Audio,
             local_only: false,
-            pace_supported: true,
+            pacing: Some(super::PACING),
             chain: Vec::new(),
         }
     }

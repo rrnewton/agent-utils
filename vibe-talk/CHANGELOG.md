@@ -18,6 +18,14 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.28.0 — 2026-12-27
+
+Pace offers only what the voice that reads can really say. Each voice service states its own slowest and fastest pace, and the control stops there; it is greyed, with the reason, where a voice takes no pace. Changing to a voice with a narrower range moves the pace to the nearest one it has and says so. The server holds every request to the same range, whoever sends it.
+
+A pace faster than the voice service speaks itself (above 120% with ElevenLabs) is shown in red with the words "Sped up", because there the finished audio is sped up. The fastest is still 200%.
+
+- Client-config: `read_aloud.pacing` (`min`, `max`, `step`, `own_max`, or null for a voice that takes no pace) replaces `read_aloud.pace_supported`, and `device_voice_pacing` is new.
+
 ## 0.27.9 — 2026-12-27
 
 - All no longer says "Refresh failed · showing messages from …" while its

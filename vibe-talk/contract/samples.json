@@ -570,6 +570,12 @@
         "name": "voice",
         "settings_url": "https://voice.example/settings"
       },
+      "device_voice_pacing": {
+        "max": 200,
+        "min": 50,
+        "own_max": 200,
+        "step": 1
+      },
       "discuss_available": true,
       "glossary_available": true,
       "hidden_channels": [
@@ -672,6 +678,12 @@
         "backend": "browser",
         "label": "This device",
         "local_only": false,
+        "pacing": {
+          "max": 200,
+          "min": 50,
+          "own_max": 200,
+          "step": 1
+        },
         "playback": "audio"
       },
       "replay_enabled": true,
@@ -750,6 +762,12 @@
       "conversational_voice": {
         "name": "voice"
       },
+      "device_voice_pacing": {
+        "max": 200,
+        "min": 50,
+        "own_max": 200,
+        "step": 1
+      },
       "live_delivery": "poll",
       "live_poll_seconds": 5,
       "owner_author_id": null,
@@ -786,6 +804,12 @@
         "backend": "browser",
         "label": "This device",
         "local_only": true,
+        "pacing": {
+          "max": 200,
+          "min": 50,
+          "own_max": 200,
+          "step": 1
+        },
         "playback": "browser"
       },
       "replay_enabled": false,
@@ -834,6 +858,12 @@
       "conversational_voice": {
         "name": "voice"
       },
+      "device_voice_pacing": {
+        "max": 200,
+        "min": 50,
+        "own_max": 200,
+        "step": 1
+      },
       "live_delivery": "off",
       "live_poll_seconds": 5,
       "owner_author_id": null,
@@ -870,6 +900,12 @@
         "backend": "browser",
         "label": "This device",
         "local_only": true,
+        "pacing": {
+          "max": 200,
+          "min": 50,
+          "own_max": 200,
+          "step": 1
+        },
         "playback": "browser"
       },
       "replay_enabled": false,

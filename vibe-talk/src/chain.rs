@@ -55,7 +55,14 @@ impl SpeechProvider for ChainSpeech {
             label: first.label.clone(),
             playback: first.playback,
             local_only: first.local_only,
-            pace_supported: first.pace_supported,
+            // Any of them may be the one that speaks, so only what every voice that takes a pace can
+            // deliver is offered. A first voice that takes none leaves nothing to set.
+            pacing: first.pacing.and_then(|pacing| {
+                self.providers
+                    .iter()
+                    .filter_map(|provider| provider.describe().pacing)
+                    .try_fold(pacing, crate::speech::Pacing::shared)
+            }),
             chain: self
                 .providers
                 .iter()
@@ -143,11 +150,12 @@ impl SpeechProvider for ChainSpeech {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::speech::{Description, Playback};
+    use crate::speech::{Description, Pacing, Playback, DEVICE_PACING};
     use std::sync::Mutex;
 
     struct Stub {
         label: &'static str,
+        pacing: Option<Pacing>,
         result: Mutex<Option<Result<Speech, SpeechError>>>,
         calls: Mutex<usize>,
     }
@@ -156,6 +164,7 @@ mod tests {
         fn ok(label: &'static str) -> Arc<Self> {
             Arc::new(Self {
                 label,
+                pacing: Some(DEVICE_PACING),
                 result: Mutex::new(Some(Ok(Speech {
                     audio: vec![1],
                     content_type: "audio/wav".to_owned(),
@@ -166,6 +175,7 @@ mod tests {
         fn fails(label: &'static str, error: SpeechError) -> Arc<Self> {
             Arc::new(Self {
                 label,
+                pacing: Some(DEVICE_PACING),
                 result: Mutex::new(Some(Err(error))),
                 calls: Mutex::new(0),
             })
@@ -183,7 +193,7 @@ mod tests {
                 label: self.label.to_owned(),
                 playback: Playback::Audio,
                 local_only: false,
-                pace_supported: true,
+                pacing: self.pacing,
                 chain: Vec::new(),
             }
         }
@@ -202,6 +212,30 @@ mod tests {
         SpeechError::Backend {
             code,
             detail: format!("{code} happened"),
+        }
+    }
+
+    /// Any voice of the chain may be the one that speaks, so only what all of them can say is offered.
+    #[test]
+    fn a_chain_offers_the_paces_its_voices_share() {
+        let paced = |pacing| -> Arc<dyn SpeechProvider> {
+            Arc::new(Stub {
+                label: "Voice",
+                pacing,
+                result: Mutex::new(None),
+                calls: Mutex::new(0),
+            })
+        };
+        let wide = Some(Pacing::percent(50, 200));
+        let narrow = Some(Pacing::percent(70, 120));
+        for (voices, offered) in [
+            (vec![wide, narrow], narrow),
+            (vec![narrow, wide], narrow),
+            (vec![wide, None], wide),
+            (vec![None, wide], None),
+        ] {
+            let chain = ChainSpeech::new(voices.iter().copied().map(paced).collect());
+            assert_eq!(chain.describe().pacing, offered, "{voices:?}");
         }
     }
 

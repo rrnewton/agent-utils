@@ -206,7 +206,8 @@ class VoicesApi(ReplyColumnsApi):
 
     def client_config(self, scope: str) -> Json:
         return {**super().client_config(scope),
-                "read_aloud": {"backend": "conversation", "label": "Check voice", "playback": "audio", "local_only": False}}
+                "device_voice_pacing": {"min": 50, "max": 200, "step": 1, "own_max": 200},
+            "read_aloud": {"pacing": {"min": 50, "max": 200, "step": 1, "own_max": 200}, "backend": "conversation", "label": "Check voice", "playback": "audio", "local_only": False}}
 
     def post(self, path: str, body: Json) -> tuple[int, Json]:
         if path.endswith("/speech/prepare"):

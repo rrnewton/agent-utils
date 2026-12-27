@@ -25,7 +25,7 @@ import { cycleView, BASE_CSS, BOTTOM_SLACK_PX, CHANNEL, CODER, COLLAPSE_OVER_CHA
   withLiveChannel, chooseMode, chooseReadMode, enterChannel, enterDocs, enterVoice} from "./fixture.mjs";
 
 // Device speech is selected by the backend; cloud audio remains covered by the existing tests.
-const DEVICE_SPEECH = { backend: "browser", label: "Device voice", playback: "browser", local_only: true };
+const DEVICE_SPEECH = { backend: "browser", label: "Device voice", playback: "browser", local_only: true, pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
 
 function devicePage(voices, store = new Map()) {
   const page = newPage(store);
@@ -535,7 +535,7 @@ test("device speech cannot overlap a live voice call or be recorded by its micro
 
 test("a configured audio speech backend keeps using server audio even when device voices exist", async () => {
   const page = devicePage();
-  page.readAloud = { backend: "elevenlabs", label: "ElevenLabs", playback: "audio", local_only: false };
+  page.readAloud = { backend: "elevenlabs", label: "ElevenLabs", playback: "audio", local_only: false, pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
   await signIn(page);
   const rows = await inReadingMode(page, [message()]);
   await rows[0].dispatch("click", {});
@@ -552,7 +552,7 @@ test("the channel bar switches between configured agent audio and device audio l
   const shown = (id) => !page.el(id).hasAttribute("hidden");
   const page = devicePage();
   // A label no vendor ships: the agent side is named only by the configured provider profile.
-  page.readAloud = { backend: "conversation", label: "Internal voice preview", playback: "audio", local_only: false };
+  page.readAloud = { backend: "conversation", label: "Internal voice preview", playback: "audio", local_only: false, pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
   await signIn(page);
   const rows = await showDiscord(page, [message({ content: "read this locally" })]);
   const toggle = page.el("audio-source");
@@ -600,6 +600,7 @@ test("settings offers the car-compatible agent audio source and stays in sync wi
     label: "Internal voice preview",
     playback: "audio",
     local_only: false,
+    pacing: { min: 50, max: 200, step: 1, own_max: 200 },
   };
   await signIn(page);
   const setting = page.el("settings-audio-source");
@@ -4099,8 +4100,8 @@ test("`#567 pace-stepper`: the pace is a box between − and +, ten a step, with
 test("`#2053 vibe-talk-pace-has-no-effect`: a voice that cannot be paced greys Pace and says why", async () => {
   const page = newPage();
   // The conversational cascade's description: client-config's one word that
-  // Pace cannot be honoured (`pace_supported: false` from the server).
-  page.readAloud = { backend: "conversation", label: "Internal voice preview", playback: "audio", local_only: false, pace_supported: false };
+  // Pace cannot be honoured (`pacing: null` from the server).
+  page.readAloud = { backend: "conversation", label: "Internal voice preview", playback: "audio", local_only: false, pacing: null };
   await signIn(page);
   await showDiscord(page, [message({ id: "1000000000000000001" })]);
   // The button still opens the popover: the reason has to be reachable.
@@ -4123,7 +4124,7 @@ test("`#2053 vibe-talk-pace-has-no-effect`: a voice that cannot be paced greys P
 
 test("`#2053 vibe-talk-pace-has-no-effect`: a capable voice keeps Pace live, and the device voice always does", async () => {
   const page = newPage();
-  page.readAloud = { backend: "elevenlabs", label: "ElevenLabs", playback: "audio", local_only: false, pace_supported: true };
+  page.readAloud = { backend: "elevenlabs", label: "ElevenLabs", playback: "audio", local_only: false, pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
   await signIn(page);
   await showDiscord(page, [message({ id: "1000000000000000001" })]);
   await page.el("read-speed").click();
@@ -4136,6 +4137,97 @@ test("`#2053 vibe-talk-pace-has-no-effect`: a capable voice keeps Pace live, and
   page.el("audio-source").click();
   await page.settle();
   assert.equal(page.el("read-speed-box").disabled, false, "the device voice greys its pace box");
+});
+
+test("Pace offers only what the voice can say, for every kind of voice and every press and typed number", async () => {
+  for (const pacing of [{ min: 50, max: 200, step: 1, own_max: 200 }, { min: 70, max: 120, step: 1, own_max: 120 }, { min: 75, max: 160, step: 25, own_max: 160 }, { min: 80, max: 80, step: 1, own_max: 80 }]) {
+    const page = newPage();
+    page.readAloud = { backend: "elevenlabs", label: "ElevenLabs", playback: "audio", local_only: false, pacing };
+    await signIn(page);
+    await showDiscord(page, [message({ id: "1000000000000000001" })]);
+    await page.el("read-speed").click();
+    await page.settle();
+    const box = page.el("read-speed-box");
+    const said = JSON.stringify(pacing);
+    const valid = () => {
+      const pace = Number(box.value.replace("%", ""));
+      assert.ok(pace >= pacing.min && pace <= pacing.max && (pace - pacing.min) % pacing.step === 0, `${said}: ${box.value} was offered`);
+      return pace;
+    };
+    for (let typed = 1; typed <= 400; typed += 13) {
+      box.value = String(typed);
+      await paceKey(box, "Enter");
+      valid();
+    }
+    for (const [button, end] of [["read-speed-up", 1], ["read-speed-down", -1]]) {
+      let last = valid();
+      let presses = 0;
+      while (!page.el(button).disabled) {
+        await page.el(button).click();
+        const now = valid();
+        assert.ok((now - last) * end > 0, `${said}: a press at ${last}% went nowhere`);
+        last = now;
+        assert.ok(++presses < 60, `${said}: ${button} never ends`);
+      }
+    }
+    assert.match(page.el("read-pace-help").text(), new RegExp(`^This voice reads at ${pacing.min}% to ${pacing.max}%`));
+  }
+});
+
+/** Pace opened on a voice that speaks up to 120% itself and is sped up to 200%, at `typed`. */
+async function pacedAt(typed) {
+  const page = newPage();
+  page.readAloud = { backend: "elevenlabs", label: "ElevenLabs", playback: "audio", local_only: false,
+    pacing: { min: 50, max: 200, step: 1, own_max: 120 } };
+  await signIn(page);
+  await showDiscord(page, [message({ id: "1000000000000000001" })]);
+  await page.el("read-speed").click();
+  await page.settle();
+  page.el("read-speed-box").value = typed;
+  await paceKey(page.el("read-speed-box"), "Enter");
+  return page;
+}
+
+test("a pace the voice speaks itself is shown as usual", async () => {
+  const page = await pacedAt("120");
+  assert.equal(page.el("read-speed-box").getAttribute("data-sped-up"), "false");
+  assert.equal(page.el("read-speed-label").getAttribute("data-sped-up"), "false");
+  assert.equal(page.el("read-speed-sped-up").hidden, true);
+});
+
+test("a pace above what the voice speaks itself is marked, in colour and in words", async () => {
+  const page = await pacedAt("120");
+  await page.el("read-speed-up").click();
+  assert.equal(page.el("read-speed-box").value, "130%");
+  assert.equal(page.el("read-speed-box").getAttribute("data-sped-up"), "true");
+  assert.equal(page.el("read-speed-label").getAttribute("data-sped-up"), "true");
+  assert.equal(page.el("read-speed-sped-up").hidden, false);
+  assert.equal(page.el("read-speed-sped-up").text(), "Sped up: this voice itself speaks up to 120%.");
+  // The device voice speaks every pace itself.
+  await page.el("audio-source").click();
+  await page.settle();
+  assert.equal(page.el("read-speed-box").value, "130%");
+  assert.equal(page.el("read-speed-sped-up").hidden, true);
+});
+
+test("the pace stops at the fastest that can be made at all", async () => {
+  const page = await pacedAt("999");
+  assert.equal(page.el("read-speed-box").value, "200%");
+  assert.equal(page.el("read-speed-up").disabled, true);
+  assert.equal(page.el("read-speed-box").getAttribute("data-sped-up"), "true");
+});
+
+test("changing to a voice with a narrower range moves the pace to its nearest and says so", async () => {
+  const page = newPage(new Map([["vibe-talk.voice.read-audio-source", "device"], ["vibe-talk.voice.read-speed", "150"]]));
+  page.readAloud = { backend: "elevenlabs", label: "ElevenLabs", playback: "audio", local_only: false, pacing: { min: 70, max: 120, step: 1, own_max: 120 } };
+  await signIn(page);
+  await showDiscord(page, [message({ id: "1000000000000000001" })]);
+  assert.equal(page.el("read-speed-box").value, "150%");
+  await page.el("audio-source").click();
+  await page.settle();
+  assert.equal(page.el("read-speed-box").value, "120%");
+  assert.equal(page.el("read-speed-up").disabled, true);
+  assert.match(page.el("status").text(), /Pace is now 120%: this voice reads at 70% to 120%\./);
 });
 
 test("`#567 pace-stepper`: the keyboard the pace box raises leaves its popover and the bar open, and a disabled end gives the focus to the box", async () => {
@@ -7114,7 +7206,7 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
 
 test("`#1039 documents-read-parity` stage 3: the bar's audio toggle is offered in Documents and picks the next read's voice", async () => {
   const page = devicePage();
-  page.readAloud = { backend: "conversation", label: "Internal voice preview", playback: "audio", local_only: false };
+  page.readAloud = { backend: "conversation", label: "Internal voice preview", playback: "audio", local_only: false, pacing: { min: 50, max: 200, step: 1, own_max: 200 } };
   page.speechBlocks["field-notes"] = DOC_KINDS;
   await openWiredDocument(page);
   const toggle = page.el("audio-source");

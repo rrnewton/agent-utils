@@ -11,6 +11,11 @@ pub const VENDOR_MIN_SPEED: f64 = 0.7;
 /// The fastest `speed` ElevenLabs accepts.
 pub const VENDOR_MAX_SPEED: f64 = 1.2;
 
+/// The paces read-aloud can be delivered at with [`Stretch`] making up what the vendor refuses.
+/// Measured, not guessed: see the table in `README.md` (Reading pace).
+pub const PACING: crate::speech::Pacing =
+    crate::speech::Pacing::percent(50, 200).sped_up_above(120);
+
 /// `speed` as the vendor accepts it.
 #[must_use]
 pub fn vendor_speed(speed: f64) -> f64 {
@@ -200,6 +205,8 @@ mod tests {
     fn a_pace_the_vendor_takes_is_not_stretched_and_a_short_word_survives() {
         assert!(Stretch::by(1.0).is_none());
         assert!((vendor_speed(1.5) - 1.2).abs() < 1e-9);
+        // What the page is told is where the stretch really begins.
+        assert!((f64::from(PACING.own_max) / 100.0 - VENDOR_MAX_SPEED).abs() < 1e-9);
         assert!((vendor_speed(0.5) - 0.7).abs() < 1e-9);
         let word = tone(500, 220.0);
         let mut stretch = Stretch::by(1.25).expect("stretch");

@@ -883,6 +883,11 @@ export interface ClientConfigResponse {
    */
   conversational_voice: VoiceDescription;
   /**
+   * The paces the device's own voice is read at, whichever backend `read_aloud` names: the reader
+   * may choose the device voice beside it.
+   */
+  device_voice_pacing: Pacing;
+  /**
    * Whether Discuss (the catch-up side agent) can answer on this deployment.
    * `catchup-side-agent`.
    *
@@ -1338,17 +1343,12 @@ export interface Description {
    */
   local_only: boolean;
   /**
-   * Whether this backend honours the reader's Pace (`#2053 vibe-talk-pace-has-no-effect`).
-   *
-   * False only where the pace cannot reach the voice at all: the conversational
-   * cascade's wire carries a verbatim-read prompt and no rate, so a pace sent to
-   * it is discarded (`ConversationSpeech::speak_stream_for_selection`). The page
-   * reads this from client-config and greys the Pace controls with the reason
-   * instead of letting the reader move a control that does nothing. Sent only
-   * when false, as [`Description::chain`] is sent only when non-empty: an older
-   * server's silence reads as a pace that works, never as one that does not.
+   * The paces this backend can really deliver, or `None` where a pace cannot reach the voice at
+   * all (`#2053 vibe-talk-pace-has-no-effect`): the conversational cascade's wire carries a
+   * verbatim-read prompt and no rate. The page bounds its Pace control by this, and greys it with
+   * the reason where there is none, so a pace the voice cannot say cannot be chosen.
    */
-  pace_supported?: boolean;
+  pacing: Pacing | null;
   /**
    * Which playback interface the browser should use.
    */
@@ -2645,6 +2645,33 @@ export interface NoiseRules {
    * is the shipped default.
    */
   rules: string[];
+}
+
+/**
+ * The paces a voice can be read at, in percent of its normal speed.
+ *
+ * Each backend states its own, beside the code that has to deliver it. It is the only place the
+ * range is written: the page reads it from client-config, and every request is held to it again
+ * before it reaches the backend.
+ */
+export interface Pacing {
+  /**
+   * The fastest pace.
+   */
+  max: number;
+  /**
+   * The slowest pace.
+   */
+  min: number;
+  /**
+   * The fastest pace the voice speaks itself. Above it the server speeds up the finished audio, and
+   * the page marks the pace as sped up. Equal to `max` where the voice speaks every pace itself.
+   */
+  own_max: number;
+  /**
+   * How far apart two paces it can tell apart are, counted from `min`; at least 1.
+   */
+  step: number;
 }
 
 /**

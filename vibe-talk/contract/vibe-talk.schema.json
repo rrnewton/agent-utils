@@ -1236,6 +1236,10 @@
           "$ref": "#/$defs/VoiceDescription",
           "description": "Selected conversational voice provider, named by its implementation."
         },
+        "device_voice_pacing": {
+          "$ref": "#/$defs/Pacing",
+          "description": "The paces the device's own voice is read at, whichever backend `read_aloud` names: the reader\nmay choose the device voice beside it."
+        },
         "discuss_available": {
           "description": "Whether Discuss (the catch-up side agent) can answer on this deployment.\n`catchup-side-agent`.\n\nTrue exactly when a direct LLM summariser is configured (`[summaries.llm]`), which is\nwhen the server built a side agent. The page draws its Discuss button disabled\nwithout it — a deployment whose summaries come through its ElevenLabs agent is fully\nconfigured for summaries, and its button must not present as broken; the endpoint\nitself answers such a deployment `discuss_not_available_on_this_backend`. Absent,\nfrom an older server, means false.",
           "type": "boolean"
@@ -1484,6 +1488,7 @@
         "channels",
         "conversational_voice",
         "read_aloud",
+        "device_voice_pacing",
         "version",
         "replay_enabled",
         "self_author_id",
@@ -1669,10 +1674,16 @@
           "description": "Whether browser speech must select a voice advertised as running locally.\nThis is the browser's `localService` flag; the device engine controls actual networking.",
           "type": "boolean"
         },
-        "pace_supported": {
-          "default": false,
-          "description": "Whether this backend honours the reader's Pace (`#2053 vibe-talk-pace-has-no-effect`).\n\nFalse only where the pace cannot reach the voice at all: the conversational\ncascade's wire carries a verbatim-read prompt and no rate, so a pace sent to\nit is discarded (`ConversationSpeech::speak_stream_for_selection`). The page\nreads this from client-config and greys the Pace controls with the reason\ninstead of letting the reader move a control that does nothing. Sent only\nwhen false, as [`Description::chain`] is sent only when non-empty: an older\nserver's silence reads as a pace that works, never as one that does not.",
-          "type": "boolean"
+        "pacing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pacing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The paces this backend can really deliver, or `None` where a pace cannot reach the voice at\nall (`#2053 vibe-talk-pace-has-no-effect`): the conversational cascade's wire carries a\nverbatim-read prompt and no rate. The page bounds its Pace control by this, and greys it with\nthe reason where there is none, so a pace the voice cannot say cannot be chosen."
         },
         "playback": {
           "$ref": "#/$defs/Playback",
@@ -1683,7 +1694,8 @@
         "backend",
         "label",
         "playback",
-        "local_only"
+        "local_only",
+        "pacing"
       ],
       "type": "object"
     },
@@ -3216,6 +3228,46 @@
       "required": [
         "rules",
         "matching"
+      ],
+      "type": "object"
+    },
+    "Pacing": {
+      "description": "The paces a voice can be read at, in percent of its normal speed.\n\nEach backend states its own, beside the code that has to deliver it. It is the only place the\nrange is written: the page reads it from client-config, and every request is held to it again\nbefore it reaches the backend.",
+      "properties": {
+        "max": {
+          "description": "The fastest pace.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min": {
+          "description": "The slowest pace.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "own_max": {
+          "description": "The fastest pace the voice speaks itself. Above it the server speeds up the finished audio, and\nthe page marks the pace as sped up. Equal to `max` where the voice speaks every pace itself.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "step": {
+          "description": "How far apart two paces it can tell apart are, counted from `min`; at least 1.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "min",
+        "max",
+        "step",
+        "own_max"
       ],
       "type": "object"
     },

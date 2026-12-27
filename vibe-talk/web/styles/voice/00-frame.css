@@ -184,6 +184,8 @@
      The row menu also renders in the top layer while open (see channelrows.ts), because a z-index
      inside the scrolling list can never rise above a sibling of the list: the list itself is one
      stacking context (contain and mask), so its children's z-indexes compete only among themselves. */
+  /* A pace the voice does not speak itself: red, 8:1 on the dark popover and 6:1 on the light. */
+  --sped-up: #ff8a80;
   --danger: #b3453a;
   --on-warn: #10131a;
   --grey-wash: #808080;
@@ -252,6 +254,7 @@
     --read-ring: #7f8896;
     /* Half the light scheme's `--muted` and half its `--edge`. */
     --thread-grey: #9ba1ac;
+    --sped-up: #b3261e;
     --danger: #b3453a;
   --on-warn: #10131a;
   --grey-wash: #808080;
