@@ -159,6 +159,9 @@ if len(args) >= 2 and args[0] == "token" and args[1] == "mint-pairing":
     if "--state" not in args or "--id" not in args:
         print("missing state or id", file=sys.stderr)
         sys.exit(4)
+    if args[args.index("--id") + 1] == "taken-name":
+        print("farmd: wrong-role: taken-name is reserved for role client, not worker", file=sys.stderr)
+        sys.exit(1)
     print(json.dumps({{"pairing_token": "pair_tok_secret_1234567890", "expires_ms": 2000000000000}}))
     sys.exit(0)
 if len(args) >= 1 and args[0] == "ping":
@@ -562,10 +565,9 @@ def test_download_versions_come_from_the_release_list_beside_the_binaries(portal
     release_list("0.65.0", "0.65.0")
     badges, exe, elf, page = seen()
     assert (badges, exe, elf) == (["Latest: v0.65.0"], "farmd-0.65.0.exe", "farmd-0.65.0-linux-x86_64")
-    assert "Download farmd.exe v0.65.0" in page and "Download farmd v0.65.0" in page
+    assert "Download farmd v0.65.0" in page
     # The commands on the page name the files the browser saves.
-    assert "chmod +x ~/Downloads/farmd-0.65.0-linux-x86_64 " in page
-    assert "double-click <code>farmd-0.65.0.exe</code>" in page
+    assert 'const FILE = "farmd-0.65.0-linux-x86_64";' in page
 
     release_list("0.65.1", "0.65.0")
     assert seen()[:3] == (
@@ -585,7 +587,7 @@ def test_download_versions_come_from_the_release_list_beside_the_binaries(portal
     (linux.parent / "releases.json").unlink()
     badges, exe, elf, page = seen()
     assert (badges, exe, elf) == ([], "farmd.exe", "farmd")
-    assert "chmod +x ~/Downloads/farmd " in page
+    assert 'const FILE = "farmd";' in page
 
 
 def test_linux_installer_piped_default_yes_mode600_and_smoke(tmp_path: Path) -> None:
@@ -831,13 +833,20 @@ def test_windows_download_and_optional_dashboards(tmp_path: Path, portal_env: Po
         st, _, html_body = _http_request(base_url, "/", headers={"Cf-Access-Jwt-Assertion": tok_worker})
         assert st == 200
         html_text = html_body.decode("utf-8")
-        assert "/downloads/farmd.exe" in html_text
-        assert expected_win_sha in html_text
+        assert "/downloads/farmd.exe" not in html_text  # it has no worker, so the page doesn't offer it
         assert "/downloads/farmd" in html_text
         assert hashlib.sha256(portal_env.fake_download.read_bytes()).hexdigest() in html_text
         assert "/validate/" in html_text
-        # Page order: Step 1 (download) comes before Step 2 (register).
-        assert html_text.index("Step 1.") < html_text.index("Step 2.")
+        # The farm has only workers. A volunteer's computer was once registered as a viewer without
+        # its owner noticing, so the page must not offer or mention any other kind.
+        radios = re.findall(r'<input type="radio" name="(\w+)" value="(\w+)"([^>]*)>', html_text)
+        assert [(n, v) for n, v, _ in radios] == [("system", "windows"), ("system", "linux")]
+        assert all("checked" not in rest and "required" in rest for _, _, rest in radios)
+        assert "client" not in html_text and "only show" not in html_text.lower()
+        assert 'role: "worker" }' in html_text
+        assert "This computer will run jobs, once the farm team switches them on." in html_text
+        # farmd refuses a worker without profiles, so the commands write a config that has one.
+        assert '"profiles": {"probe": {"argv": ["/bin/true"]' in html_text
         # Header shows just the signed-in email (no "Signed in as" prefix) and
         # wraps body in Cloudflare email_off; SSH endpoint is plain text, never an <a>.
         assert "Signed in as" not in html_text
@@ -896,6 +905,17 @@ def test_crit1_connection_code_auth_and_owner_binding(portal_env: PortalEnv) -> 
     )
     assert st_bob == 200
     assert json.loads(body_bob.decode("utf-8"))["connection_code"].startswith("farmd1_")
+
+    # A name registered earlier for another role can't become a worker; the page says so plainly.
+    st_taken, _, body_taken = _http_request(
+        base,
+        "/api/connection-code",
+        method="POST",
+        headers={"Cf-Access-Jwt-Assertion": bob_jwt},
+        json_body={"worker_name": "taken-name", "role": "worker"},
+    )
+    assert (st_taken, json.loads(body_taken)["error"]) == (
+        409, "The name taken-name is already taken. Please choose a different name.")
 
     # 3. Another allowlisted user (alice@example.com) MUST be rejected with 403
     # on both /api/connection-code and /api/register for bob-desktop.

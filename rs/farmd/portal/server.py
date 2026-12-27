@@ -867,6 +867,12 @@ class _PortalHandler(BaseHTTPRequestHandler):
             )
         except Exception as exc:
             LOGGER.error("connection-code mint failed user=%s worker=%s error=%s", user_email, worker_name, exc)
+            if "wrong-role" in str(exc):
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"error": f"The name {worker_name} is already taken. Please choose a different name."},
+                )
+                return
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not mint connection code."})
             return
         code = encode_connection_code(
