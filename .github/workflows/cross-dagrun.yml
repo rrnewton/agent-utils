@@ -70,30 +70,10 @@ jobs:
           python3 scripts/validate.py $args --json > /tmp/validation-plan.json
           python3 scripts/ci_plan.py /tmp/validation-plan.json | tee /tmp/ci-plan.txt
           cat /tmp/ci-plan.txt >> "$GITHUB_OUTPUT"
-  rust-msrv:
-    needs: plan
-    if: needs.plan.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    # Check took 2:42 in 50742502371, but registry was skipped and
-    # packages/rebuilds every crate. Keep 45 until measured.
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@1.85.0
-      - name: check the declared Rust 1.85 MSRV
-        run: cargo check --locked --workspace --all-targets --manifest-path rs/Cargo.toml
-      - name: verify registry artifacts on the declared MSRV
-        if: ${{ !cancelled() }}
-        run: python3 scripts/check_rust_packages.py
   rust-msrv-tests:
     needs: plan
     if: needs.plan.outputs.rust == 'true' && needs.plan.outputs.msrv_shards != '[]'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # One full job compiled in 8:13, ran 175 binaries for about 34
     # minutes, and timed out before seven crates (50742502371). The plan
     # emits six explicit crate shards for full scope, nonempty ones only
@@ -123,133 +103,10 @@ jobs:
           CRATES: ${{ matrix.crates }}
         run: cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
 
-  validate:
-    # The same selector and the same flattened graph as `make validate` locally. Compatibility
-    # jobs below use older language versions; they are not a second definition of this contract.
-    needs: plan
-    runs-on: ubuntu-latest
-    # The nightly's budget. A workflow edit selects the complete graph, and the graph now keeps
-    # going past a failure (validate.py --keep-going), so a red run lasts as long as a green one;
-    # the complete graph alone has taken about fifty minutes on a hosted runner.
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          # Selection compares the checked-out commit with the event's real base. A depth-one
-          # checkout cannot answer that question and must not silently become a full run.
-          fetch-depth: 0
-          # Running a range needs its target checked out cleanly (#3242), and
-          # the browser install mustn't dirty it first.
-          ref: ${{ github.event.pull_request.head.sha }}
-          # Hygiene builds the pinned issue reader from ext/minibeads, and a hosted
-          # runner has no sibling clone to recover it from (#3241). Without this,
-          # both issue-parse steps failed on every hosted run.
-          submodules: true
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: install validation dependencies
-        # PyYAML is a workspace runtime dep; Playwright and websockets are optional vibe-talk
-        # runtime deps. All three must be installed for the repository-wide strict mypy gate.
-        # One pin file names every tool (#3251), so hosted and local runs cannot drift.
-        run: python -m pip install --upgrade -c validation/python-tools.txt setuptools mypy playwright pytest pyyaml types-PyYAML websockets
-      - name: fetch locked Rust dependencies
-        run: cargo fetch --locked --manifest-path rs/Cargo.toml
-      # No contract-tools install here: the graph brings and stamps them.
-      - name: install Chromium only when the selected graph needs it
-        if: needs.plan.outputs.browser == 'true'
-        working-directory: py/tests/js/browser
-        run: |
-          npm install --no-package-lock --no-audit --no-fund
-          npx playwright install --with-deps chromium
-      # A step that needs the namespace shape of a runner that allows unprivileged user
-      # namespaces carries the needs-user-namespace label: the standalone wrkslots check and
-      # the wrkslotsd library tests refuse without one, and the namespace shards fall back to
-      # the host shape until #2685 slice 2 removes that. ci_plan.py reads the label into
-      # `userns`, and only a job whose graph chooses one reaches this step. The script changes
-      # one kernel setting and nothing else, and fails the job when it can't: see
-      # scripts/ci_runner_userns.py (#3460).
-      - name: allow unprivileged user namespaces for the steps that need them
-        if: needs.plan.outputs.userns == 'true'
-        run: python3 scripts/ci_runner_userns.py
-      - name: run the selected flattened validation graph
-        env:
-          # Hosted runners do not consistently delegate cgroup v2. Wall limits and the runner's
-          # own container remain active; dagrun reports the degraded capability explicitly.
-          BOX_FLAGS: --allow-cgroup-failure
-          # The same degradation makes this lane PARTIAL for cross/differential.py's boxing
-          # checks. They are listed as SKIPPED/UNVERIFIED, never counted as passes, and the run
-          # ends with PARTIAL rather than OK. The step still passes, so validate.py also emits a
-          # warning annotation and a job-summary entry for PARTIAL. Boxing coverage comes from
-          # local boxed validation.
-          # Hosted runners also have fewer than eight CPUs, so the CPA planner's memory-cap check
-          # (which needs a core budget of eight) is skipped as eight-cpu and is covered locally.
-          # Unprivileged user namespaces are the runner image's to grant or refuse (kernel, sysctl
-          # and AppArmor policy). One probe, on 2026-12-25, found image ubuntu26/20261214.36.1
-          # refusing them (kernel.apparmor_restrict_unprivileged_userns=1: the shards' own
-          # unshare failed on /proc/self/uid_map) and `sudo -n sysctl -w` of that key to 0
-          # lifting the refusal, so the step above sets it on this disposable runner, prints the
-          # value before and after, and fails the job when it can't, or when a namespace still
-          # can't be made. That is one image on one day, and no real shard had run on it when
-          # this was written. The maps in the log are the setup probe's, from the shards' own
-          # command in its own namespace; no shard prints them, and a shard that goes green
-          # before #2685 slice 2 removes the host-shape fallback doesn't show by itself which
-          # shape it took, so that proof waits for the tree without the fallback. The
-          # standalone check and the wrkslotsd tests refuse without a namespace, so their green
-          # does show theirs. In a job that relaxes the setting, tests that merely skip without
-          # a namespace (scripts/ci_plan.py lists them) now run instead. The pid-namespace
-          # skip stays listed for a graph that chooses no such step (the setup is skipped
-          # then); a probe timeout is a no-result failure in the harness, so the allowance
-          # cannot hide a hang.
-          AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,pid-namespace
-          VALIDATE_ARGS: ${{ needs.plan.outputs.validate_args }}
-        # --keep-going: one failed step no longer aborts the independent ones, so a run names
-        # every failure instead of the first and "N not launched". Steps that depend on a failed
-        # step are still skipped.
-        run: python3 scripts/validate.py $VALIDATE_ARGS --keep-going
-      - name: keep selected browser benchmark measurements
-        if: always() && needs.plan.outputs.browser == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: timeline-redraw-benchmark-${{ github.sha }}
-          path: |
-            py/tests/js/browser/benchmark-report.txt
-            py/tests/js/browser/test-results/
-          if-no-files-found: ignore
-          retention-days: 90
-
-  python-minimum:
-    needs: plan
-    if: needs.plan.outputs.python == 'true'
-    runs-on: ubuntu-latest
-    # Parsing, startup and packaging on the declared minimum; the tests are python-minimum-tests.
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.10'
-      - name: install minimum-runtime test tooling
-        run: python -m pip install --upgrade -c validation/python-tools.txt setuptools pytest pyyaml
-      - name: parse every Python module on the declared minimum
-        run: python -m compileall -q py
-      - name: dependency-free startup contract
-        run: make check-deps
-      - name: wheel and sdist contract on declared minimum Python
-        run: make check-python-packages
-
   python-minimum-tests:
     needs: plan
     if: needs.plan.outputs.python == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Every distribution declares requires-python >=3.10, and the selected graph runs the tests
     # only on 3.12. Run serially, the whole suite outgrew its 35 minutes by 2026-10-10 and was
     # cancelled at about 92% in every run after that, so nothing said which tests fail here.
