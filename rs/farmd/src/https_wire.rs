@@ -244,12 +244,12 @@ fn post_json(
 fn post_json_auth(
     base_url: &str,
     endpoint: &str,
-    bearer_token: Option<&str>,
+    authorization: Option<(&str, &str)>,
     payload: &Value,
     deadline: Duration,
     max_response: usize,
 ) -> Result<(u16, Vec<u8>), String> {
-    if let Some(tok) = bearer_token {
+    if let Some((tok, _)) = authorization {
         if tok.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err("bad-token: bearer token contains whitespace or control characters".into());
         }
@@ -290,8 +290,8 @@ fn post_json_auth(
 
     let body = serde_json::to_vec(payload).unwrap();
     let full_path = format!("{}{}", u.base_path, endpoint);
-    let auth_header = match bearer_token {
-        Some(t) if !t.is_empty() => {
+    let auth_header = match authorization {
+        Some((t, nonce)) if !t.is_empty() => {
             let trimmed = t.trim();
             if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
                 return Err(
@@ -299,7 +299,7 @@ fn post_json_auth(
                         .into(),
                 );
             }
-            format!("Authorization: Bearer {trimmed}\r\n")
+            format!("Authorization: Bearer {trimmed}\r\nX-Farm-Challenge: {nonce}\r\n")
         }
         _ => String::new(),
     };
@@ -407,6 +407,7 @@ fn post_json_auth(
 }
 
 fn get_bearer(
+    nonce: &str,
     base_url: &str,
     endpoint: &str,
     token: &str,
@@ -465,6 +466,7 @@ fn get_bearer(
         "GET {full_path} HTTP/1.1\r\n\
          Host: {}\r\n\
          User-Agent: farmd/{}\r\n\
+         X-Farm-Challenge: {nonce}\r\n\
          Authorization: Bearer {}\r\n\
          Connection: close\r\n\r\n",
         u.host_header,
@@ -558,12 +560,12 @@ pub(crate) fn get_authenticated(
     max_response: usize,
 ) -> Result<Vec<u8>, String> {
     let start = Instant::now();
-    verify_server_challenge(base_url, server_key, deadline)?;
+    let nonce = verify_server_challenge(base_url, server_key, deadline)?;
     let rem = deadline
         .checked_sub(start.elapsed())
         .filter(|d| !d.is_zero())
         .ok_or_else(|| format!("overall deadline ({} ms) exceeded", deadline.as_millis()))?;
-    let (status, body) = get_bearer(base_url, endpoint, token, rem, max_response)?;
+    let (status, body) = get_bearer(&nonce, base_url, endpoint, token, rem, max_response)?;
     if status == 401 || status == 403 {
         return Err(format!("unauthorized: {endpoint} answered HTTP {status}"));
     }
@@ -587,7 +589,7 @@ pub(crate) fn verify_server_challenge(
     base_url: &str,
     server_key: &str,
     deadline: Duration,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if !sha256_id(server_key) {
         return Err("bad-server-key: want 64 lowercase hex characters".into());
     }
@@ -641,7 +643,8 @@ pub(crate) fn verify_server_challenge(
         let sig = Signature::from_bytes(&sig_bytes);
         vk.verify_strict(challenge.as_bytes(), &sig)
             .map_err(|_| "server-auth: invalid server signature".to_string())
-    }
+    }?;
+    Ok(challenge)
 }
 
 pub(crate) fn https_request(
@@ -654,7 +657,7 @@ pub(crate) fn https_request(
     deadline: Duration,
 ) -> Result<(Value, Vec<u8>), String> {
     let start = Instant::now();
-    verify_server_challenge(base_url, server_key, deadline)?;
+    let nonce = verify_server_challenge(base_url, server_key, deadline)?;
     let left = deadline
         .saturating_sub(start.elapsed())
         .max(Duration::from_secs(1));
@@ -670,7 +673,7 @@ pub(crate) fn https_request(
     let (status, resp_bytes) = post_json_auth(
         base_url,
         "/wire",
-        token.filter(|t| !t.is_empty()),
+        token.filter(|t| !t.is_empty()).map(|t| (t, nonce.as_str())),
         &payload,
         left,
         8 * 1024 * 1024,

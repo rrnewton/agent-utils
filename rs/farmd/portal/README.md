@@ -13,11 +13,10 @@ Self-service worker onboarding portal and interactive CLI pairing installers for
 | `ui.html` | Dark-mode registration page (no external CDN assets). |
 | `fleet.html` | Fleet dashboard at `/farm`: totals, paged worker list, load charts, and job statistics by category (no external assets). |
 | `install-worker.sh` | Linux interactive CLI pairing installer (masked token prompt, `[Y/n]` login-autostart prompt, polite idle-priority systemd units, live smoke test). |
-| `install-worker.ps1` | Windows PowerShell interactive CLI pairing installer (masked `SecureString` prompt, `[Y/n]` logon-autostart Scheduled Task + WSL2 idle units, live smoke test). |
 | `deploy/Caddyfile.farm` | Caddy site block for `farm.example.com`. |
 | `deploy/farmd-portal.service` | Hardened systemd unit for `farm-server.example.com`. |
 | `deploy/allowlist.example` | Starter allowlist (`alice`, `bob`). |
-| `test_portal.py` | Offline pytest suite covering auth fail-closed, SSH key injection negative controls, end-to-end registration, Linux installer, and PowerShell checks. |
+| `test_portal.py` | Offline pytest suite covering auth fail-closed, SSH key injection negative controls, end-to-end registration, and the Linux installer. |
 
 ## Operator Setup (Cloudflare Access + `farm-server.example.com`)
 

@@ -8,7 +8,7 @@ use crate::scheduler::QueueControl;
 use crate::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::io::AsRawFd;
@@ -229,7 +229,7 @@ fn token_records(state: &Path) -> Result<Vec<TokenRecord>, String> {
 /// The transaction lock, held by `handle` itself (and mint/identity), so
 /// claim/sequence/fencing are safe under any transport, not just this TCP
 /// loop. A file lock: stdio-per-connection would take the same one.
-fn txn_lock(state: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn txn_lock(state: &Path) -> Result<std::fs::File, String> {
     txn_lock_wait(state, Duration::from_secs(30))
 }
 
@@ -1480,14 +1480,58 @@ pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str)
 /// it instead of calling it unfittable — while every test that would
 /// grant, reserve, or drain for a job asks here. Old records and
 /// host profiles are ready.
-fn profile_image_ready(ad: &Advertisement, profile: &str) -> bool {
-    if profile == shared::GENERIC_OCI_PROFILE {
-        return ad.oci_runner.is_some();
+fn profile_image_ready(ad: &Advertisement, spec: &SubmitBody) -> bool {
+    if spec.profile == shared::GENERIC_OCI_PROFILE {
+        return ad.oci_runner.is_some()
+            && spec
+                .oci_image
+                .as_deref()
+                .and_then(oci_image_digest)
+                .is_some_and(|d| ad.cached_oci_digests.iter().any(|c| c == d));
     }
     ad.profiles
         .iter()
-        .find(|p| p.name == profile)
+        .find(|p| p.name == spec.profile)
         .is_some_and(|p| p.image_ready)
+}
+
+/// Whether the farm lets this worker have the job's image.
+fn image_allowed(state: &Path, worker: &str, j: &Job) -> bool {
+    j.spec.profile != shared::GENERIC_OCI_PROFILE
+        || j.spec
+            .oci_image
+            .as_deref()
+            .is_some_and(|i| image_store::may_run(state, worker, i))
+}
+
+/// The image of the first waiting job this worker could run if it had it.
+fn image_offer(
+    cfg: &ServerConfig,
+    all: &[Job],
+    ad: &Advertisement,
+    worker: &str,
+    now: u64,
+) -> Result<Option<ImageOffer>, String> {
+    let mut waiting = vec![];
+    for j in all {
+        if j.state == "queued"
+            && j.spec.profile == shared::GENERIC_OCI_PROFILE
+            && static_fit(ad, &j.spec, &j.submitter)
+            && !profile_image_ready(ad, &j.spec)
+        {
+            waiting.push((
+                !protected(cfg, j, now),
+                j.spec.background(),
+                std::cmp::Reverse(job_priority(&cfg.state, j)?),
+                j.sequence,
+                j.spec.oci_image.as_deref().unwrap_or_default(),
+            ));
+        }
+    }
+    waiting.sort_unstable();
+    Ok(waiting
+        .iter()
+        .find_map(|(.., image)| image_store::offer(&cfg.state, worker, image)))
 }
 
 /// Fits the envelope in force now (not merely the ceiling): the test a
@@ -1498,7 +1542,7 @@ fn envelope_fit(ad: &Advertisement, j: &Job) -> bool {
         // A cold protected job reserves nothing: draining a worker
         // for an image it doesn't hold would idle it until somebody
         // loads the store, while work it can run waits behind.
-        && profile_image_ready(ad, &j.spec.profile)
+        && profile_image_ready(ad, &j.spec)
         && ad.governor.as_ref().is_none_or(|g| {
             r.millicores() <= g.envelope_cpu_millicores && r.memory_bytes <= g.envelope_memory_bytes
         })
@@ -1508,7 +1552,7 @@ fn current_fit(ad: &Advertisement, j: &Job) -> bool {
     let r = &j.spec.resources;
     if !ad.can_claim
         || !static_fit(ad, &j.spec, &j.submitter)
-        || !profile_image_ready(ad, &j.spec.profile)
+        || !profile_image_ready(ad, &j.spec)
         || r.disk_bytes > ad.free_disk_bytes
     {
         return false;
@@ -1593,7 +1637,7 @@ fn soak_reclaim_requested(all: &[Job], workers: &[WorkerRecord], worker: &str, j
                 && static_fit(ad, &j.spec, &j.submitter)
                 // Cold foreground work reclaims no soak either: it
                 // couldn't claim the room a reclaim would make.
-                && profile_image_ready(ad, &j.spec.profile)
+                && profile_image_ready(ad, &j.spec)
                 && governor::soak_blocks(
                     &b,
                     &used,
@@ -1694,17 +1738,28 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
             j.spec.profile, j.spec.class, j.spec.resources.cpus, j.spec.resources.millicores(), j.spec.network, j.spec.resources.memory_bytes, j.spec.resources.disk_bytes, j.spec.requirements
         );
     }
+    if fitting.iter().all(|w| !image_allowed(&cfg.state, &w.id, j)) {
+        return format!(
+            "no matching worker has a trusted owner (farmd adv image trusted): {:?}",
+            fitting.iter().map(|w| &w.id).collect::<Vec<_>>()
+        );
+    }
     // Before vetoed or full, since those read as transient capacity
     // and this one needs somebody to load a store. One warm fitting
     // worker is enough to fall through to the capacity answers.
-    if fitting
-        .iter()
-        .all(|w| !profile_image_ready(&w.ad, &j.spec.profile))
-    {
+    if fitting.iter().all(|w| !profile_image_ready(&w.ad, &j.spec)) {
         return format!(
-            "image not ready for profile {} on all fitting workers: {:?}",
+            "image not ready for profile {} on all fitting workers: {:?}{}",
             j.spec.profile,
-            fitting.iter().map(|w| &w.id).collect::<Vec<_>>()
+            fitting.iter().map(|w| &w.id).collect::<Vec<_>>(),
+            fitting
+                .iter()
+                .filter_map(|w| {
+                    let image = w.ad.image.as_ref()?;
+                    let why = image.reason.as_deref().unwrap_or(&image.state);
+                    Some(format!("; {}: {why}", w.id))
+                })
+                .collect::<String>()
         );
     }
     if fitting.iter().all(|w| w.ad.vetoed) {
@@ -1722,7 +1777,7 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
                     static_fit(&w.ad, &o.spec, &o.submitter)
                         // A cold protected job reserves no worker, so
                         // it isn't ahead of work a worker can run.
-                        && profile_image_ready(&w.ad, &o.spec.profile)
+                        && profile_image_ready(&w.ad, &o.spec)
                 })
         })
     {
@@ -1855,6 +1910,13 @@ struct ReportBody {
 struct MemoryLossBody {
     hours: u64,
     job_id: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetImageBody {
+    digest: String,
+    offset: u64,
+    len: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2438,6 +2500,13 @@ fn handle(
 ) -> Result<(Value, Outgoing), String> {
     // Serve release manifests & binary streams outside txn_lock so downloads
     // never block worker claims or lease renewals (HIGH-3).
+    if req.verb == "get-image" {
+        let who = authenticate(&cfg.state, &req.token)?;
+        role(&who, "get-image", &["worker"])?;
+        let b: GetImageBody = parse(req.body, "get-image")?;
+        let (f, len) = image_store::open_piece(&cfg.state, &who.id, &b.digest, b.offset, b.len)?;
+        return Ok((json!({}), Outgoing::Log(f, len)));
+    }
     if matches!(req.verb.as_str(), "releases" | "get-release") {
         let who = authenticate(&cfg.state, &req.token)?;
         role(
@@ -2992,6 +3061,25 @@ fn handle(
                     && w.ad == rec.ad
                     && now.saturating_sub(w.last_seen_ms) < cfg.worker_stale_ms / 2
             });
+            if ad.utilization.is_some()
+                && !workers
+                    .iter()
+                    .any(|w| w.id == who.id && w.ad.utilization == ad.utilization)
+            {
+                let waiting = !ad.vetoed
+                    && all.iter().any(|j| {
+                        j.state == "queued"
+                            && (j.spec.background()
+                                || j.spec.profile.starts_with("selfplay-")
+                                || crate::shared::priority_bucket(&j.spec.class, &j.spec.profile)
+                                    == "low-priority-background")
+                            && static_fit(&ad, &j.spec, &j.submitter)
+                            && image_allowed(state, &who.id, j)
+                    });
+                if let Err(e) = crate::fleet::record_minute(state, &rec, now, waiting) {
+                    eprintln!("farmd: could not record machine counters: {e}");
+                }
+            }
             if !unchanged {
                 atomic_write(
                     &state.join("workers").join(format!("{}.json", who.id)),
@@ -3003,7 +3091,7 @@ fn handle(
             }
             let mut eligible = Vec::new();
             for (i, j) in all.iter().enumerate() {
-                if j.state == "queued" && current_fit(&ad, j) {
+                if j.state == "queued" && current_fit(&ad, j) && image_allowed(state, &who.id, j) {
                     eligible.push((i, std::cmp::Reverse(job_priority(state, j)?)));
                 }
             }
@@ -3016,6 +3104,7 @@ fn handle(
                     && protected(cfg, j, now)
                     && envelope_fit(&ad, j)
                     && !current_fit(&ad, j)
+                    && image_allowed(state, &who.id, j)
             }) {
                 return Ok((
                     json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
@@ -3047,7 +3136,11 @@ fn handle(
                 })
                 .map(|(i, _)| i);
             let Some(i) = pick else {
-                return Ok((json!({"job": null, "why": "nothing eligible"}), no_blob()));
+                let mut answer = json!({"job": null, "why": "nothing eligible"});
+                if let Some(offer) = image_offer(cfg, &all, &ad, &who.id, now)? {
+                    answer["image"] = serde_json::to_value(offer).unwrap();
+                }
+                return Ok((answer, no_blob()));
             };
             let j = &mut all[i];
             let generation = j
@@ -3375,7 +3468,7 @@ fn handle_rest(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FleetBody {
-    /// `now`, `load`, or `jobs`.
+    /// `now`, `machines`, `load`, or `jobs`.
     pub(crate) view: String,
     pub(crate) hours: u64,
     pub(crate) category: Option<String>,
@@ -3402,11 +3495,14 @@ fn fleet_view(
         "now" => Ok(crate::fleet::now_view(all, workers, now, |w| {
             fresh(cfg, w, now)
         })),
+        "machines" => crate::fleet::machines(&cfg.state, workers, now),
         "load" => crate::fleet::load_view(&cfg.state, now, body.hours),
         "jobs" => {
             crate::fleet::jobs_view(&cfg.state, all, now, body.hours, body.category.as_deref())
         }
-        other => Err(format!("bad-view: {other:?} (now, load, or jobs)")),
+        other => Err(format!(
+            "bad-view: {other:?} (now, machines, load, or jobs)"
+        )),
     }
 }
 
@@ -3745,7 +3841,7 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "submit" => (&["submitter", "admin"], BLOB_CAP),
         "append-log" => (&["worker"], LOG_CHUNK_CAP),
         "upload" => (&["worker"], cfg.artifact_cap),
-        "claim" | "renew" | "report" | "report-usage" => (&["worker"], 0),
+        "claim" | "renew" | "report" | "report-usage" | "get-image" => (&["worker"], 0),
         "memory-loss" | "fleet" => (&["admin"], 0),
         "cancel" | "hold" | "release" | "reorder" | "have-blob" | "submit-graph" => {
             (&["submitter", "admin"], 0)
@@ -3908,7 +4004,8 @@ fn connection(
         // of the two bulk permits, held through the response write;
         // small verbs have their own reserved pool.
         drop(preauth.take());
-        let bulk = h.blob_len > 1 << 20 || matches!(h.verb.as_str(), "get-blob" | "get-log");
+        let bulk =
+            h.blob_len > 1 << 20 || matches!(h.verb.as_str(), "get-blob" | "get-log" | "get-image");
         // Claim/renew/report get one lease-sized slice covering pool
         // wait, body, and transaction-lock wait together — well inside
         // the worker's own claim and lease deadlines (disk inside the
@@ -4320,25 +4417,30 @@ const MAX_RATE_BUCKETS: usize = 4096;
 
 /// Bounded per-client-IP sliding-window rate limiter (HIGH-1): prevents one
 /// unauthenticated IP from locking out legitimate clients globally.
-struct PerIpRateWindow {
-    buckets: Mutex<BTreeMap<String, Vec<Instant>>>,
+struct RateWindow<T = ()> {
+    buckets: Mutex<BTreeMap<String, VecDeque<Hit<T>>>>,
     max_per_min: usize,
 }
 
-impl PerIpRateWindow {
+struct Hit<T> {
+    at: Instant,
+    tag: T,
+}
+
+impl<T> RateWindow<T> {
     fn new(max_per_min: usize) -> Self {
         Self {
             buckets: Mutex::new(BTreeMap::new()),
             max_per_min,
         }
     }
-    fn allow(&self, ip: &str) -> bool {
+    fn reserve(&self, ip: &str, tag: T) -> Option<Instant> {
+        let mut g = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
-        let mut g = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() >= MAX_RATE_BUCKETS && !g.contains_key(ip) {
             g.retain(|_, hits| {
-                hits.retain(|&t| t >= cutoff);
+                hits.retain(|hit| hit.at >= cutoff);
                 !hits.is_empty()
             });
             if g.len() >= MAX_RATE_BUCKETS {
@@ -4348,27 +4450,79 @@ impl PerIpRateWindow {
             }
         }
         let hits = g.entry(ip.to_string()).or_default();
-        hits.retain(|&t| t >= cutoff);
-        if hits.len() >= self.max_per_min {
-            return false;
+        while hits.front().is_some_and(|hit| hit.at < cutoff) {
+            hits.pop_front();
         }
-        hits.push(now);
-        true
+        if hits.len() >= self.max_per_min {
+            return None;
+        }
+        hits.push_back(Hit { at: now, tag });
+        Some(now)
     }
 }
 
+impl RateWindow {
+    fn allow(&self, key: &str) -> bool {
+        self.reserve(key, ()).is_some()
+    }
+}
+
+// One worker can have 256 slots. At the default cadence each can send
+// 12 renewals and 12 log batches per minute. Allow 12 polls, 20 image
+// pieces and eight setup/completion requests per new claim as well.
+const WORKER_CHALLENGES_PER_MINUTE: usize = 256 * (12 + 12) + 12 + 20 + 8 * 12;
+
 struct HttpLimits {
-    challenge: PerIpRateWindow,
-    redeem: PerIpRateWindow,
-    auth_fail: PerIpRateWindow,
+    challenge: RateWindow<Option<[u8; 32]>>,
+    workers: RateWindow,
+    redeem: RateWindow,
+    auth_fail: RateWindow,
 }
 
 fn new_http_limits() -> Arc<HttpLimits> {
     Arc::new(HttpLimits {
-        challenge: PerIpRateWindow::new(60),
-        redeem: PerIpRateWindow::new(15),
-        auth_fail: PerIpRateWindow::new(30),
+        challenge: RateWindow::new(60),
+        workers: RateWindow::new(WORKER_CHALLENGES_PER_MINUTE),
+        redeem: RateWindow::new(15),
+        auth_fail: RateWindow::new(30),
     })
+}
+
+impl HttpLimits {
+    // Reserve before reading the body. Only valid challenges can be
+    // matched later. An old client never sends the optional echo.
+    fn issued(&self, ip: &str, at: Instant, nonce: [u8; 32]) {
+        let mut buckets = self
+            .challenge
+            .buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = buckets.get_mut(ip).and_then(|hits| {
+            hits.iter_mut()
+                .find(|hit| hit.at == at && hit.tag.is_none())
+        }) {
+            hit.tag = Some(nonce);
+        }
+    }
+
+    // A nonce grants no access. Only after bearer authentication may
+    // we move ONE matching request from the shared address budget to
+    // the worker's own budget. Guesses, replays and other IPs earn nothing.
+    fn account_worker(&self, ip: &str, worker: &str, nonce: [u8; 32]) {
+        let mut buckets = self
+            .challenge
+            .buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(hits) = buckets.get_mut(ip) else {
+            return;
+        };
+        if let Some(index) = hits.iter().position(|hit| hit.tag == Some(nonce)) {
+            if self.workers.allow(worker) {
+                hits.remove(index);
+            }
+        }
+    }
 }
 
 struct HttpContext {
@@ -4526,6 +4680,7 @@ fn handle_http_conn<S: Read + Write>(
     let mut content_len = 0usize;
     let mut seen_content_len = false;
     let mut seen_auth = false;
+    let mut challenge_echo = None;
     let mut bearer_token = String::new();
     let mut forwarded_ip: Option<String> = None;
     let mut cf_ip: Option<String> = None;
@@ -4574,6 +4729,8 @@ fn handle_http_conn<S: Read + Write>(
                 if let Some(tok) = vl.strip_prefix("Bearer ") {
                     bearer_token = tok.trim().to_string();
                 }
+            } else if kl.eq_ignore_ascii_case("x-farm-challenge") {
+                challenge_echo = unhex::<32>(vl);
             } else if kl.eq_ignore_ascii_case("cf-connecting-ip")
                 && !vl.is_empty()
                 && vl.len() <= 64
@@ -4599,9 +4756,11 @@ fn handle_http_conn<S: Read + Write>(
     // Pre-body gates (HIGH-1): authenticate header token, apply per-IP rate
     // limits, and enforce per-route body size caps BEFORE reading or parsing
     // any request body bytes.
+    let mut reservation = None;
     let (preauth_who, max_body_len) = match (method, route) {
         ("POST", "/challenge") => {
-            if !limits.challenge.allow(&client_ip) {
+            reservation = limits.challenge.reserve(&client_ip, None);
+            if reservation.is_none() {
                 write_http_json(
                     &mut stream,
                     429,
@@ -4658,7 +4817,7 @@ fn handle_http_conn<S: Read + Write>(
             };
             (Some(who), 0usize)
         }
-        ("GET", p) if p.starts_with("/releases/") => {
+        ("GET", p) if p.starts_with("/releases/") || p.starts_with("/images/") => {
             let tok = (!bearer_token.is_empty()).then(|| bearer_token.clone());
             let who = match authenticate(&cfg.state, &tok) {
                 Ok(w) => w,
@@ -4716,6 +4875,12 @@ fn handle_http_conn<S: Read + Write>(
     }
     body.truncate(content_len);
 
+    if let (Some(who), Some(nonce)) = (&preauth_who, challenge_echo) {
+        if who.role == "worker" {
+            limits.account_worker(&client_ip, &who.id, nonce);
+        }
+    }
+
     match (method, route) {
         ("POST", "/challenge") => {
             let Ok(v) = serde_json::from_slice::<Value>(&body) else {
@@ -4730,6 +4895,9 @@ fn handle_http_conn<S: Read + Write>(
                 );
                 return;
             };
+            if let (Some(at), Some(nonce)) = (reservation, unhex::<32>(ch)) {
+                limits.issued(&client_ip, at, nonce);
+            }
             let domain_msg = format!("farmd/https-challenge/v1\n{ch}");
             let domain_sig = key.sign(domain_msg.as_bytes());
             let sig = key.sign(ch.as_bytes());
@@ -4858,6 +5026,44 @@ fn handle_http_conn<S: Read + Write>(
             let (manifest, _) = scan_releases(cfg);
             write_http_json(&mut stream, 200, &serde_json::to_value(&manifest).unwrap());
         }
+        ("GET", p) if p.starts_with("/images/") => {
+            let Some(_bulk_permit) = try_acquire(&pools.bulk, 4) else {
+                write_http_json(
+                    &mut stream,
+                    503,
+                    &json!({"ok": false, "error": "busy: image download pool full"}),
+                );
+                return;
+            };
+            // `/images/OFFSET/LENGTH/DIGEST`
+            let parts: Vec<&str> = p.trim_start_matches("/images/").split('/').collect();
+            let request = (|| {
+                let who = preauth_who.as_ref().filter(|w| w.role == "worker")?;
+                let [offset, len, digest] = parts[..] else {
+                    return None;
+                };
+                Some((&who.id, digest, offset.parse().ok()?, len.parse().ok()?))
+            })();
+            let piece = request
+                .ok_or_else(|| "bad-image-request".to_string())
+                .and_then(|(worker, digest, offset, len)| {
+                    image_store::open_piece(&cfg.state, worker, digest, offset, len)
+                });
+            match piece {
+                Ok((file, len)) => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                         Content-Length: {len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(head.as_bytes()).is_ok()
+                        && std::io::copy(&mut std::io::Read::take(file, len), &mut stream).is_ok()
+                    {
+                        let _ = stream.flush();
+                    }
+                }
+                Err(e) => write_http_json(&mut stream, 404, &json!({"ok": false, "error": e})),
+            }
+        }
         ("GET", p) if p.starts_with("/releases/") => {
             // Gate binary downloads behind the bulk semaphore and stream in
             // 64 KiB chunks instead of loading 64 MiB binaries into RAM (HIGH-3).
@@ -4941,6 +5147,27 @@ fn handle_http_conn<S: Read + Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_accounting_is_bounded_and_cannot_clear_other_challenges() {
+        let mut limits = new_http_limits();
+        Arc::get_mut(&mut limits).unwrap().workers = RateWindow::new(1);
+        for n in 0..60 {
+            let at = limits.challenge.reserve("shared", None).unwrap();
+            limits.issued("shared", at, [n; 32]);
+        }
+        limits.account_worker("elsewhere", "one", [0; 32]);
+        limits.account_worker("shared", "one", [99; 32]);
+        assert!(limits.challenge.reserve("shared", None).is_none());
+        limits.account_worker("shared", "one", [0; 32]);
+        assert!(limits.challenge.reserve("shared", None).is_some());
+        limits.account_worker("shared", "one", [1; 32]);
+        limits.account_worker("shared", "two", [0; 32]);
+        assert!(limits.challenge.reserve("shared", None).is_none());
+        limits.account_worker("shared", "two", [1; 32]);
+        assert!(limits.challenge.reserve("shared", None).is_some());
+        assert!(limits.challenge.reserve("shared", None).is_none());
+    }
+
     #[test]
     fn protected_reservation_needs_current_envelope() {
         let ad: Advertisement = serde_json::from_value(json!({
@@ -6088,7 +6315,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_prefers_warm_oci_image_cache_and_still_serves_cold_workers() {
+    fn a_container_job_goes_only_to_a_worker_that_holds_its_image() {
         let dir = std::env::temp_dir().join(format!(
             "farmd-oci-cache-locality-{}-{}",
             std::process::id(),
@@ -6193,6 +6420,10 @@ mod tests {
             .unwrap();
             resp["job"]["id"].as_str().unwrap().to_string()
         };
+        // A cached digest cannot override the server's trust decision,
+        // even when it is advertised under another accepted name.
+        let archive = image_store::tests::archive(&dir, "localhost/farm-image:x", &digest_cold);
+        image_store::add(&dir, &archive, 9).unwrap();
         let job_cold_id = submit_oci("oci-cold-first", &img_cold);
         let job_warm_id = submit_oci("oci-warm-second", &img_warm);
 
@@ -6208,17 +6439,28 @@ mod tests {
         .unwrap();
         assert_eq!(c_warm["job"]["id"], job_warm_id);
 
-        // Cold worker still cleanly claims job_cold (soft locality never blocks cold workers!).
-        let (c_cold, _) = request(
-            &addr,
-            &server_key,
-            Some(&cold_tok),
-            "claim",
-            json!({"ad": mk_oci_ad(vec![])}),
-            &[],
-        )
-        .unwrap();
-        assert_eq!(c_cold["job"]["id"], job_cold_id);
+        // Without the image the cold worker gets no job it would only fail.
+        // Nothing is offered either: this image isn't on the farm's shelf.
+        let cold_claim = |cached: Vec<String>| {
+            request(
+                &addr,
+                &server_key,
+                Some(&cold_tok),
+                "claim",
+                json!({"ad": mk_oci_ad(cached)}),
+                &[],
+            )
+            .unwrap()
+            .0
+        };
+        let nothing = cold_claim(vec![]);
+        assert!(nothing["job"].is_null(), "{nothing}");
+        assert!(nothing.get("image").is_none(), "{nothing}");
+        let denied = cold_claim(vec![digest_cold.clone()]);
+        assert!(denied["job"].is_null(), "{denied}");
+        assert!(denied.get("image").is_none(), "{denied}");
+        image_store::set_trusted(&dir, "invited", &["worker-cold".to_owned()].into()).unwrap();
+        assert_eq!(cold_claim(vec![digest_cold])["job"]["id"], job_cold_id);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

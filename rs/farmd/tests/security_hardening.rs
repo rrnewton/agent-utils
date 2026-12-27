@@ -581,3 +581,40 @@ fn high1_wire_authenticates_header_before_reading_or_parsing_body() {
         "oversized /challenge must return 413 before reading body; got: {head3}"
     );
 }
+
+#[test]
+fn shared_address_workers_do_not_exhaust_the_unanswered_challenge_limit() {
+    let tmp = TempDir::new("worker-challenge");
+    let (_srv, _, addr, _) = start_server(&tmp.0, &tmp.0);
+    let workers = ["one", "two"].map(|id| {
+        let out = Command::new(bin())
+            .args(["token", "mint", "--state"])
+            .arg(&tmp.0)
+            .args(["--id", id, "--role", "worker"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        format!("Bearer {}", String::from_utf8(out.stdout).unwrap().trim())
+    });
+    let challenge =
+        |nonce: &str| http_post_json(&addr, "/challenge", &json!({"challenge": nonce}), &[]).0;
+    let ping = |nonce: &str, auth: &str| {
+        http_post_json(
+            &addr,
+            "/wire",
+            &json!({"verb":"ping","body":{}}),
+            &[("X-Farm-Challenge", nonce), ("Authorization", auth)],
+        )
+        .0
+    };
+    for i in 0..112 {
+        let nonce = format!("{i:064x}");
+        assert_eq!(challenge(&nonce), 200);
+        assert_eq!(ping(&nonce, &workers[i % 2]), 200);
+    }
+    for i in 112..172 {
+        assert_eq!(challenge(&format!("{i:064x}")), 200);
+    }
+    assert_eq!(ping(&format!("{:064x}", 112), "Bearer invalid"), 401);
+    assert_eq!(challenge(&format!("{:064x}", 172)), 429);
+}
