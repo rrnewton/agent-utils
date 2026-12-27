@@ -18,6 +18,12 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.28.1 — 2026-12-27
+
+The Pace button now keeps its percentage legible in both light and dark themes, including the red number above the voice’s natural speed.
+
+A saved Wit.ai voice is used only when the current catalogue lists it. If the voice is missing or the list cannot be loaded, Settings explains the fallback to the configured voice.
+
 ## 0.28.0 — 2026-12-27
 
 Pace offers only what the voice that reads can really say. Each voice service states its own slowest and fastest pace, and the control stops there; it is greyed, with the reason, where a voice takes no pace. Changing to a voice with a narrower range moves the pace to the nearest one it has and says so. The server holds every request to the same range, whoever sends it.

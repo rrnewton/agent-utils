@@ -150,11 +150,20 @@ def walk(desk: Desk, api: VoicesApi, touch: bool, benchmark: bool) -> None:
     desk.check(stored == "130", f"the pace was stored as {stored!r}")
     label = page.evaluate("() => document.getElementById('read-speed-label').textContent")
     desk.check(label == "130%", f"the Pace button says {label!r}")
+    desk.check(page.is_visible("#read-speed-sped-up"), "the finished audio is sped up above 120%")
+    desk.check(page.evaluate("""() => {
+      const label = document.getElementById('read-speed-label');
+      const button = document.getElementById('read-speed');
+      const popover = document.getElementById('speed-popover');
+      return getComputedStyle(button).backgroundColor === getComputedStyle(popover).backgroundColor
+          && getComputedStyle(label).color === getComputedStyle(document.getElementById('read-speed-box')).color;
+    }"""), "the red pace must have its popover's contrasting surface on the bar too")
     desk.shot("2-plus-three-times")
 
     page.focus("#read-speed-box")
     page.keyboard.press("ArrowDown")
     shown(desk, "120%", "ArrowDown in the box did not step the pace down to 120%")
+    desk.check(not page.is_visible("#read-speed-sped-up"), "120% is still spoken at native speed")
     page.keyboard.press("ArrowUp")
     page.keyboard.press("ArrowUp")
     shown(desk, "140%", "ArrowUp twice in the box did not step the pace up to 140%")

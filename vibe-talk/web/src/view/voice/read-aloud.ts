@@ -493,7 +493,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   // fallback the empty choice names.
   const WIT_VOICE_KEY = DEVICE_SETTINGS.witVoice.key;
   let witReadAloud: VoiceConfig | null = null;
+  // Only a name in the current catalogue may ride on a speech request. A preference
+  // saved on another device or before a catalogue change can be unavailable here.
   let witVoice = "";
+  const witNames = new Set<string>();
 
   // `#563 read-aloud-fallback-chain`. True when the server's configured
   // chain ends with the device voice: a server read that fails for good is
@@ -539,26 +542,44 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
 
   /** Choose the Wit.ai voice for later reads; the configured voice when cleared. */
   function setWitVoice(name: unknown, announce = true) {
-    witVoice = String(name || "");
+    const selected = String(name || "");
+    if (selected && !witNames.has(selected)) {
+      useWitVoice("");
+      if (witNames.size) deps.el("wit-voice-state").textContent =
+        "The saved voice is unavailable. Using the configured voice.";
+      return;
+    }
+    useWitVoice(selected);
+    if (witNames.size) deps.el("wit-voice-state").textContent = `${witNames.size} Wit.ai voices available.`;
     try {
       deps.deviceSettings().keep(DEVICE_SETTINGS.witVoice, witVoice);
     } catch (_error) {
       // The choice still applies to this page when storage is unavailable.
     }
-    deps.el("settings-wit-voice").value = witVoice;
-    forgetPreparedSpeech();
     if (announce) {
       deps.setStatus(witVoice ? `Wit.ai voice set to ${witVoice}.` : "Wit.ai will use the configured voice.");
     }
   }
 
+  function useWitVoice(name: string) {
+    deps.el("settings-wit-voice").value = name;
+    if (witVoice !== name) {
+      witVoice = name;
+      forgetPreparedSpeech();
+    }
+  }
+
   /** Fill the Wit.ai voice picker from the server's catalogue. */
   async function loadWitVoices() {
-    if (!witReadAloud) return;
+    const provider = witReadAloud;
+    if (!provider) return;
+    const picker = deps.el("settings-wit-voice");
+    picker.disabled = true;
     try {
       const answer = await deps.api("/api/v1/read-aloud/voices");
+      if (witReadAloud !== provider) return;
       const voices = Array.isArray(answer && answer.voices) ? answer.voices! : [];
-      const picker = deps.el("settings-wit-voice");
+      witNames.clear();
       picker.replaceChildren();
       const configured = document.createElement("option");
       configured.value = "";
@@ -566,19 +587,27 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       picker.append(configured);
       for (const voice of voices) {
         const name = String(voice && voice.name || "");
-        if (!name) continue;
+        if (!name.trim() || witNames.has(name)) continue;
+        witNames.add(name);
         const option = document.createElement("option");
         option.value = name;
         option.textContent = name.replace(/^wit\$/u, "");
         picker.append(option);
       }
-      picker.value = witVoice;
-      deps.el("wit-voice-state").textContent = voices.length > 0
-        ? `${voices.length} Wit.ai voices available.`
-        : "Wit.ai listed no voices for this app.";
+      const saved = storedWitVoice();
+      useWitVoice(witNames.has(saved) ? saved : "");
+      picker.disabled = witNames.size === 0;
+      deps.el("wit-voice-state").textContent = saved && !witVoice
+        ? "The saved voice is unavailable. Using the configured voice."
+        : witNames.size > 0
+          ? `${witNames.size} Wit.ai voices available.`
+          : "Wit.ai listed no voices for this app.";
     } catch (_error) {
+      if (witReadAloud !== provider) return;
+      witNames.clear();
+      useWitVoice("");
       deps.el("wit-voice-state").textContent =
-        "Wit.ai voices could not be listed; the configured voice will be used.";
+        "Wit.ai voices could not be listed. Using the configured voice.";
     }
   }
 
@@ -5587,7 +5616,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   storedReadAudioSource,
   WIT_VOICE_KEY,
   get witReadAloud() { return witReadAloud; }, set witReadAloud(value: typeof witReadAloud) { witReadAloud = value; },
-  get witVoice() { return witVoice; }, set witVoice(value: typeof witVoice) { witVoice = value; },
+  get witVoice() { return witVoice; },
   get chainDeviceTail() { return chainDeviceTail; }, set chainDeviceTail(value: typeof chainDeviceTail) { chainDeviceTail = value; },
   storedWitVoice,
   setWitVoice,

@@ -16,8 +16,6 @@ export interface ReadAloudConfigTarget {
   witReadAloud: unknown;
   chainDeviceTail: boolean;
   devicePacing: Pacing | undefined;
-  witVoice: unknown;
-  storedWitVoice(): unknown;
   setReadAudioSource(source: string, announce: boolean): void;
   storedReadAudioSource(): string;
   loadWitVoices(): unknown;
@@ -296,7 +294,6 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     const chainLabels = Array.isArray(effectiveSpeech.chain) ? effectiveSpeech.chain : [];
     deps.readAloud().chainDeviceTail = chainLabels.length > 0 && chainLabels[chainLabels.length - 1] === "Device voice";
     deps.readAloud().devicePacing = config.device_voice_pacing;
-    if (deps.readAloud().witReadAloud && !deps.readAloud().witVoice) deps.readAloud().witVoice = deps.readAloud().storedWitVoice();
     deps.readAloud().setReadAudioSource(
       deps.readAloud().storedReadAudioSource() || (deps.readAloud().witReadAloud ? "wit" : deps.readAloud().agentReadAloud ? "agent" : "device"), false);
     if (deps.readAloud().witReadAloud) void deps.readAloud().loadWitVoices();

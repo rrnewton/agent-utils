@@ -265,6 +265,7 @@ def check(condition: bool, message: str) -> None:
 
 def walk(page: "Page", api: FakeApi, url: str, shot: Callable[[str], None], benchmark: bool) -> None:
     """One reader's walk, the same at phone and desktop sizes."""
+    page.add_init_script("localStorage.setItem('vibe-talk.voice.wit-voice', 'wit$Retired')")
     page.goto(url, wait_until="load")
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
     # `#1781`: sign-in lands on the channel already.
@@ -283,7 +284,13 @@ def walk(page: "Page", api: FakeApi, url: str, shot: Callable[[str], None], benc
     check(page.input_value("#settings-audio-source") == "wit",
           "Settings did not offer the Wit.ai voice as the selected reader")
     check(page.is_visible("#wit-voice-picker"), "the Wit.ai voice picker stayed hidden")
+    check(page.input_value("#settings-wit-voice") == "" and
+          page.evaluate("() => readAloudOwner().witVoice === ''") and
+          "unavailable" in page.inner_text("#wit-voice-state"),
+          "a retired saved voice stayed active or was replaced without telling the reader")
     page.select_option("#settings-wit-voice", "wit$Clara")
+    check("unavailable" not in page.inner_text("#wit-voice-state"),
+          "a valid choice kept the warning about the old voice")
     shot("settings-wit-voice")
     page.click("#close-settings")
 
