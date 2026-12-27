@@ -198,6 +198,8 @@ impl PresenceAggregator {
                 other_user_at_console: other_user,
                 fullscreen_app_active: fullscreen,
                 non_farm_gpu_3d_percent: max_gpu,
+                // Only the OS's own list can say this; no reports means nothing.
+                no_active_session: self.active_sessions.is_some() && active.is_empty(),
             },
             active.len(),
         )
@@ -1356,6 +1358,7 @@ mod tests {
                 other_user_at_console: false,
                 fullscreen_app_active: true,
                 non_farm_gpu_3d_percent: Some(35),
+                no_active_session: false,
             },
         )
         .unwrap();
@@ -1466,6 +1469,49 @@ mod tests {
         let (signals2, _) = agg2.aggregate(now);
         assert!(signals2.other_user_at_console);
         assert!(signals2.secondary_active());
+    }
+
+    #[test]
+    fn sign_in_screen_counts_as_away() {
+        let now = now_ms();
+        let snapshot = |sessions, control: &ControlState| {
+            let mut agg = PresenceAggregator {
+                active_sessions: sessions,
+                host_gpu_3d: Some(|| Some(65)),
+                ..Default::default()
+            };
+            let policy = crate::policy::ModePolicy::default();
+            let (signals, _) = agg.aggregate(now);
+            crate::tray::presence_snapshot_for_signals(signals, control, &policy, now)
+        };
+        let full = ControlState::default_full();
+        // An unattended reboot: Windows lists no active session.
+        let empty: Option<fn() -> Option<Vec<u32>>> = Some(|| Some(vec![]));
+        let away = snapshot(empty, &full);
+        assert_eq!(away.state, "idle");
+        assert_eq!(away.effective_mode.as_deref(), Some("full"));
+        assert_eq!(away.budget_reason, "desktop-idle");
+        assert!(away.no_active_session);
+        // Somebody signs in and no tray has reported yet; or Windows gives no list.
+        for sessions in [Some((|| Some(vec![1])) as fn() -> _), Some(|| None), None] {
+            let held = snapshot(sessions, &full);
+            assert_eq!(held.effective_mode.as_deref(), Some("light"));
+            assert!(!held.no_active_session);
+        }
+        // A chosen Light or Pause still holds with nobody there.
+        let light = ControlState {
+            mode: "light".into(),
+            ..ControlState::default_full()
+        };
+        assert_eq!(
+            snapshot(empty, &light).effective_mode.as_deref(),
+            Some("light")
+        );
+        let paused = ControlState {
+            mode: "paused".into(),
+            ..ControlState::default_full()
+        };
+        assert_eq!(snapshot(empty, &paused).budget_percent, 0);
     }
 
     #[test]

@@ -63,6 +63,9 @@ pub(crate) struct MachinePresenceSignals {
     pub(crate) other_user_at_console: bool,
     pub(crate) fullscreen_app_active: bool,
     pub(crate) non_farm_gpu_3d_percent: Option<u32>,
+    /// The OS answered that no session is active: the sign-in screen after a
+    /// reboot. Nobody can be at the desktop, so the machine counts as away.
+    pub(crate) no_active_session: bool,
 }
 
 impl MachinePresenceSignals {
@@ -72,7 +75,8 @@ impl MachinePresenceSignals {
     }
 
     pub(crate) fn secondary_active(&self) -> bool {
-        self.other_user_at_console || self.fullscreen_app_active || self.gpu_3d_active()
+        !self.no_active_session
+            && (self.other_user_at_console || self.fullscreen_app_active || self.gpu_3d_active())
     }
 }
 
@@ -447,6 +451,7 @@ pub(crate) fn user_presence_for_machine(
             other_user_at_console,
             fullscreen_app_active: false,
             non_farm_gpu_3d_percent: None,
+            no_active_session: false,
         },
         control,
         policy,
@@ -479,6 +484,21 @@ pub(crate) fn user_presence_for_signals(
             .as_deref()
             .unwrap_or_else(|| farm_gets("active"))
     };
+    if signals.no_active_session {
+        let farm_uses = match eff.mode.as_str() {
+            "paused" => "farm is Paused",
+            _ => farm_gets("idle"),
+        };
+        return UserPresence {
+            state: "idle".into(),
+            full_now: false,
+            idle_ms: None,
+            other_user_at_console: false,
+            fullscreen_app_active: false,
+            non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
+            label: format!("Nobody is signed in — {farm_uses}"),
+        };
+    }
     if signals.other_user_at_console {
         return UserPresence {
             state: "active".into(),
@@ -595,6 +615,7 @@ impl PlatformHost for NativeHost {
                 other_user_at_console: crate::win32::other_user_at_console(),
                 fullscreen_app_active: crate::win32::fullscreen_app_active(),
                 non_farm_gpu_3d_percent: crate::win32::non_farm_gpu_3d_percent(),
+                no_active_session: false,
             }
         }
         #[cfg(not(windows))]
@@ -604,6 +625,7 @@ impl PlatformHost for NativeHost {
                 other_user_at_console: false,
                 fullscreen_app_active: false,
                 non_farm_gpu_3d_percent: None,
+                no_active_session: false,
             }
         }
     }
@@ -744,6 +766,9 @@ pub(crate) struct PresenceSnapshot {
     /// Non-farm desktop GPU 3D-engine utilization percentage (0..=100), if observable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) non_farm_gpu_3d_percent: Option<u32>,
+    /// True at the sign-in screen, with no active user session; `state` is `idle`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_active_session: bool,
     /// Live mode resource policy mirrored to the WSL/Linux worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) policy: Option<crate::policy::ModePolicy>,
@@ -793,6 +818,7 @@ pub(crate) fn presence_snapshot_for_machine(
             other_user_at_console,
             fullscreen_app_active: false,
             non_farm_gpu_3d_percent: None,
+            no_active_session: false,
         },
         control,
         policy,
@@ -813,42 +839,38 @@ pub(crate) fn presence_snapshot_for_signals(
     };
     let eff = control.effective(now_ms);
     let threshold = policy.away_threshold_ms();
+    let seen = match effective_idle {
+        _ if signals.no_active_session => "idle",
+        Some(ms) if ms >= threshold => "idle",
+        Some(_) => "present",
+        None => "unknown",
+    };
     let full_now = eff.full_now_since_ms.filter(|_| {
         (eff.mode != "paused" || eff.pause_kind == Some(PauseKind::Drain))
             && signals.idle_ms.is_some_and(|idle| idle < threshold)
     });
     let (state, effective_mode, budget_percent, budget_reason) =
         if eff.pause_kind == Some(PauseKind::Drain) {
-            let state = match effective_idle {
-                Some(ms) if ms >= threshold => "idle",
-                Some(_) => "present",
-                None => "unknown",
-            };
-            (state, "paused", 0, "draining")
+            (seen, "paused", 0, "draining")
         } else if eff.mode == "paused" {
             ("paused", "paused", 0, "paused")
         } else if full_now.is_some() {
             ("present", "full", 100, "full-now-override")
         } else {
-            let state = match effective_idle {
-                Some(ms) if ms >= threshold => "idle",
-                Some(_) => "present",
-                None => "unknown",
-            };
-            let share = policy.share_for(&eff.mode, state);
+            let share = policy.share_for(&eff.mode, seen);
             let budget = match share {
                 Share::None => 0,
                 Share::Light => 50,
                 Share::Full => 100,
             };
-            let reason = match state {
+            let reason = match seen {
                 _ if eff.mode == "light" && share == Share::Light => "light-mode",
                 "idle" if share == Share::Light => "light-mode",
                 "idle" => "desktop-idle",
                 "present" => "desktop-active",
                 _ => "presence-missing",
             };
-            (state, share.mode(), budget, reason)
+            (seen, share.mode(), budget, reason)
         };
     // A worker older than the away setting only follows `mode`, so an away
     // share of Light reaches it as the mode it knows.
@@ -875,6 +897,7 @@ pub(crate) fn presence_snapshot_for_signals(
         other_user_at_console: signals.other_user_at_console,
         fullscreen_app_active: signals.fullscreen_app_active,
         non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
+        no_active_session: signals.no_active_session,
         policy: Some(policy.clone()),
         full_now_since_ms: full_now,
         full_now_present_until_ms: full_now
@@ -900,6 +923,7 @@ pub(crate) fn user_presence_from_snapshot(
             other_user_at_console: snapshot.other_user_at_console,
             fullscreen_app_active: snapshot.fullscreen_app_active,
             non_farm_gpu_3d_percent: snapshot.non_farm_gpu_3d_percent,
+            no_active_session: snapshot.no_active_session,
         },
         &control,
         policy,
@@ -941,10 +965,12 @@ pub(crate) fn publish_presence_with_signals(
             .filter(|p| p.full_now_since_ms == Some(started))
             .and_then(|p| p.full_now_present_until_ms)
             .unwrap_or_else(|| started.saturating_add(policy.away_threshold_ms()));
-        signals.idle_ms.is_some_and(|idle| {
-            idle >= policy.away_threshold_ms()
-                || (now_ms >= prior_deadline && now_ms.saturating_sub(idle) >= prior_deadline)
-        })
+        // The person who asked for Full now has left.
+        signals.no_active_session
+            || signals.idle_ms.is_some_and(|idle| {
+                idle >= policy.away_threshold_ms()
+                    || (now_ms >= prior_deadline && now_ms.saturating_sub(idle) >= prior_deadline)
+            })
     });
     if override_expired {
         observed_control.full_now_since_ms = None;
@@ -2264,6 +2290,7 @@ mod tests {
         assert!(crate::win32::fullscreen_state_is_active(3)); // QUNS_RUNNING_D3D_FULL_SCREEN
         assert!(!crate::win32::fullscreen_state_is_active(5)); // QUNS_ACCEPTS_NOTIFICATIONS
         assert!(crate::win32::is_farm_or_wsl_image("vmmemWSL"));
+        assert!(crate::win32::is_farm_or_wsl_image("vmwp.exe"));
         assert!(crate::win32::is_farm_or_wsl_image(r"C:\farmd\farmd.exe"));
         assert!(!crate::win32::is_farm_or_wsl_image("game.exe"));
         let gpu_sum = crate::win32::sum_non_farm_gpu_3d_utilization(
@@ -2281,6 +2308,7 @@ mod tests {
                 other_user_at_console: false,
                 fullscreen_app_active: true,
                 non_farm_gpu_3d_percent: Some(0),
+                no_active_session: false,
             },
             &full,
             &pol,
@@ -2295,6 +2323,7 @@ mod tests {
                 other_user_at_console: false,
                 fullscreen_app_active: false,
                 non_farm_gpu_3d_percent: Some(49),
+                no_active_session: false,
             },
             &full,
             &pol,
@@ -2308,6 +2337,7 @@ mod tests {
                 other_user_at_console: false,
                 fullscreen_app_active: false,
                 non_farm_gpu_3d_percent: Some(49),
+                no_active_session: false,
             },
             &full,
             &pol,

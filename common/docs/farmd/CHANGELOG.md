@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.65.13] - 2026-12-27
+
+### Fixed
+
+- Windows: a machine at the sign-in screen, with no active session, counts as away, so `auto` gives the farm the whole machine. It used to count as unknown presence, which is treated as someone being there.
+- Windows: GPU use by WSL's virtual machine (`vmwp.exe`) counts as the farm's own, so a farm GPU job no longer makes the machine look busy with someone else's work.
+
 ## [0.65.3] - 2026-12-25
 
 ### Fixed
