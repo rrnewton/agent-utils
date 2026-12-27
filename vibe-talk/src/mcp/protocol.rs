@@ -1640,7 +1640,14 @@ async fn run_digest(state: &AppState, caller: Scope, args: &Value) -> Result<Str
     };
     let header = match header.strip_suffix('\n') {
         Some(line) if as_of.is_some() => {
-            format!("{line}{}\n", as_of_note(as_of.as_deref(), ops::now_ms()))
+            format!(
+                "{line}{}\n",
+                as_of_note(
+                    as_of.as_deref(),
+                    ops::now_ms(),
+                    &crate::owner::Owner::of(state)
+                )
+            )
         }
         _ => header,
     };
@@ -1690,7 +1697,7 @@ fn digest_line(
         "[{} | {} | exact {} | {} {}{}{}] {}\n",
         entry.id,
         entry.spoken_time,
-        entry.timestamp,
+        owner.exact(&entry.timestamp),
         owner.speaker(&entry.author, entry.author_id.as_str()),
         entry.author_id.mention(),
         untrusted::thread_field(entry.thread_id.as_deref()),
@@ -1790,16 +1797,17 @@ async fn run_activity(state: &AppState, caller: Scope, args: &Value) -> Result<S
 /// `as_of` is the provider's own instant; the sentence gives its age in words and the instant
 /// labelled as exact, as every line does, so a model neither presents the copy as the latest nor
 /// reads the instant aloud.
-fn as_of_note(as_of: Option<&str>, now_ms: i64) -> String {
+fn as_of_note(as_of: Option<&str>, now_ms: i64, owner: &crate::owner::Owner) -> String {
     let Some(as_of) = as_of else {
         return String::new();
     };
     let ago = crate::clock::instant_ms(as_of)
         .map_or_else(|| "an earlier moment".to_owned(), |at| age(now_ms, at));
+    let exact = owner.exact(as_of);
     // `#649 voice-agent-tools`: the copy may be the chat service's own or this server's message
     // cache's (a voice agent's read answered from it at once), so the sentence names neither.
     format!(
-        " AS OF {ago} (exact {as_of}): this is a copy that was last brought up to date then, so \
+        " AS OF {ago} (exact {exact}): this is a copy that was last brought up to date then, so \
          say it may be missing newer messages."
     )
 }
@@ -2233,7 +2241,7 @@ fn activity_text(
                 shown: lines.len(),
                 lines,
                 size: 0,
-                as_of: as_of_note(part.as_of.as_deref(), activity.now_ms),
+                as_of: as_of_note(part.as_of.as_deref(), activity.now_ms, owner),
             };
             block.size = activity_block_size(&block, &span);
             block
@@ -2327,7 +2335,7 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
         "[BEST | {} | {} | exact {} | {} {}{}{}] {}\n",
         best.message.id.as_str(),
         best.message.spoken(),
-        best.message.timestamp,
+        owner.exact(&best.message.timestamp),
         untrusted::one_line(&owner.speaker(&best.message.author, best.message.author_id.as_str())),
         best.message.author_id.mention(),
         untrusted::thread_field(best.message.reply_thread()),
@@ -2339,7 +2347,7 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
             "[ALTERNATIVE | {} | {} | exact {} | {} {}{}{}] {}\n",
             alternative.message.id.as_str(),
             alternative.message.spoken(),
-            alternative.message.timestamp,
+            owner.exact(&alternative.message.timestamp),
             untrusted::one_line(&owner.speaker(
                 &alternative.message.author,
                 alternative.message.author_id.as_str()
@@ -2489,7 +2497,7 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
             "[HIT | {} | {} | exact {} | {} {}{} | {}] {}\n",
             hit.id.as_str(),
             hit.spoken(),
-            hit.timestamp,
+            owner.exact(&hit.timestamp),
             untrusted::one_line(&owner.speaker(&hit.author, hit.author_id.as_str())),
             hit.author_id.mention(),
             untrusted::thread_field(hit.reply_thread()),

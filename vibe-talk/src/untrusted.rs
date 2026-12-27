@@ -166,7 +166,7 @@ pub fn model_line_read(
         "[{} | {} | exact {}{} | {} {}{}{}] {}{}\n",
         message.id.as_str(),
         message.spoken(),
-        message.timestamp,
+        owner.exact(&message.timestamp),
         if message.edited_timestamp.is_some() {
             " | edited"
         } else {

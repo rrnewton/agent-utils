@@ -18,6 +18,18 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.12.100 — 2026-12-27
+
+Sentences light up again in a message that was slow to look up. The page asked once for the message's parts, the answer came back without them, and the message was then read by an older route that has no sentences to light. The page now asks again first.
+
+When a read started by Autoplay fails, the page says that Autoplay went on to the next message, and gives the voice service's reason instead of "it could not play this message". The server's log says why each failed read was asked for.
+
+The list follows the sentence being read again. It stopped after its first move, because the page took its own smooth scroll for the reader's, and a message a little taller than the space above the reading controls was centred with its first sentences off screen.
+
+A message Discord pushes shows at once in All and in its thread. It was kept back until the thread was next read, minutes later, as if its text could be only a snippet.
+
+The exact time beside each message the voice agent reads is written in your time zone, not UTC, so it cannot read out a time hours off your clock.
+
 ## 0.12.1 — 2026-12-27
 
 The voice agent no longer says "no unread messages" about a channel whose news is in its threads: on Discord itself a catch-up now reads thread replies too. When a channel cannot be read, or the copy is old, it says it could not check.

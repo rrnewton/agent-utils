@@ -573,12 +573,16 @@ mod tests {
                 .unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(&rows[0].message.id, id);
+            assert!(
+                !rows[0].content_partial,
+                "a pushed message was held back as a snippet"
+            );
             let arrival = state
                 .message_cache
                 .arrival(&chan, id.as_str())
                 .unwrap()
                 .first;
-            assert_eq!((arrival.by, arrival.kind), ("push", "push"));
+            assert_eq!((arrival.by, arrival.kind), ("push", "rows"));
         }
         for id in [&ids[0], &ids[1], &ids[2], &ids[4]] {
             let event = subscription.receiver.try_recv().unwrap();

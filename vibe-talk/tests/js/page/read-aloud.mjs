@@ -1162,6 +1162,51 @@ test("...and a message that could not be prepared still reads, by the older slow
   assert.equal(page.players[0].playCount, 1, "nothing was played on the fallback path");
 });
 
+test("a read Autoplay started that fails says so, with the reason the server kept behind a tunnel's own page", async () => {
+  const { page, rows } = await cloudReadPage();
+  page.el("read-autoplay").click();
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  const stream = page.audioStreams.at(-1);
+  stream.controller.bytes(joined(wavHeader(24000, 1), loudPcm(2400)));
+  await page.settle();
+  // The next one is refused, and the tunnel's page took the place of the server's reason.
+  page.ticketStatus = 502;
+  page.ticketRefusal = null;
+  page.ticketFailure = { error: "elevenlabs_error", detail: "elevenlabs returned HTTP 400: invalid speed" };
+  stream.controller.drop();
+  await page.settle();
+  for (const source of page.audio.sources) source.onended();
+  await page.settle();
+  assert.match(page.el("status").textContent,
+    /^Autoplay went on to the next message\. Cloud voice: elevenlabs returned HTTP 400: invalid speed\. The message was not archived\.$/);
+  assert.deepEqual(page.dismissCalls, [{ messages: ["1000000000000000001"] }], "only the message heard is archived");
+});
+
+test("a message the first prepare answer left out is asked for again, and read with its blocks", async () => {
+  // The slower route reads a message whole: no block, so no sentence lit and nothing to step.
+  const page = newPage();
+  page.prepareMisses = 1000;
+  await signIn(page);
+  const rows = await inReadingMode(page, [message({ id: "1000000000000000001" })]);
+  page.prepareMisses = 1;
+
+  await rows[0].dispatch("click", {});
+  await page.settle();
+
+  assert.deepEqual(page.speakCalls, [], "one late lookup sent the read to the slower route");
+  assert.equal(readAloudMessages(page).length + page.audioStreams.length, 1, "the message was not read");
+
+  // Left out every time, it is still read.
+  const never = newPage();
+  never.prepareMisses = 1000;
+  await signIn(never);
+  const [row] = await inReadingMode(never, [message({ id: "1000000000000000001" })]);
+  await row.dispatch("click", {});
+  await never.settle();
+  assert.deepEqual(never.speakCalls, ["1000000000000000001"]);
+});
+
 // --- `#376 read-aloud-blocks`: a long message read block by block -----------------------------------
 
 /**

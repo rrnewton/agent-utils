@@ -10822,19 +10822,38 @@ pub async fn play_speech(
         .speech_tickets
         .clear_stream_failure(&ticket, query.block);
     let requested = std::time::Instant::now();
-    let mut stream = state
-        .speech
-        .speak_stream_voiced(said, prepared.speed, selection, prepared.voice.as_deref())
-        .await?;
-    let first_audio = match stream.chunks.next().await {
-        Some(Ok(chunk)) => chunk,
-        Some(Err(error)) => return Err(error.into()),
-        None => {
-            return Err(SpeechError::Backend {
+    let begun = async {
+        let mut stream = state
+            .speech
+            .speak_stream_voiced(said, prepared.speed, selection, prepared.voice.as_deref())
+            .await?;
+        match stream.chunks.next().await {
+            Some(Ok(chunk)) => Ok((stream, chunk)),
+            Some(Err(error)) => Err(error),
+            None => Err(SpeechError::Backend {
                 code: "speech_no_audio",
                 detail: "the speech provider completed without returning audio".to_owned(),
-            }
-            .into())
+            }),
+        }
+    }
+    .await;
+    let (stream, first_audio) = match begun {
+        Ok(begun) => begun,
+        Err(error) => {
+            // A tunnel replaces a 502's body with a page of its own, so the reason is kept under
+            // the ticket too, where the page asks for it.
+            let detail = error.to_string();
+            tracing::warn!(
+                observation = prepared.observation,
+                block = query.block,
+                reason = query.reason.as_deref(),
+                code = error.code(),
+                "a read-aloud got no audio"
+            );
+            state
+                .speech_tickets
+                .record_stream_failure(&ticket, query.block, error.code(), &detail);
+            return Err(error.into());
         }
     };
     let request_to_first_audio = requested.elapsed();
