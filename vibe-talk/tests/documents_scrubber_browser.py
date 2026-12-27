@@ -369,7 +369,7 @@ def walk_big(page: Page, touch: bool, card_name: str, label: str, width: int, vo
     def tap_cell(locator: Locator) -> None:
         locator.tap() if touch else locator.click()
 
-    card = page.locator("#documents-list .doc-card", has_text=card_name)
+    card = page.locator("#documents-list .doc-card", has_text=card_name).locator(".doc-title")
     if touch:
         card.tap()
     else:
@@ -534,7 +534,7 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
         if shots is not None:
             page.screenshot(path=str(shots / f"{prefix}-{state}.png"))
 
-    card = page.locator("#documents-list .doc-card", has_text=card_name)
+    card = page.locator("#documents-list .doc-card", has_text=card_name).locator(".doc-title")
     card.tap() if touch else card.click()
     page.wait_for_function(
         "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
@@ -830,7 +830,7 @@ def walk_table(page: Page, touch: bool, voice: str) -> None:
     def tap_cell(locator: Locator) -> None:
         locator.tap() if touch else locator.click()
 
-    card = page.locator("#documents-list .doc-card", has_text="table-doc")
+    card = page.locator("#documents-list .doc-card", has_text="table-doc").locator(".doc-title")
     if touch:
         card.tap()
     else:
@@ -869,7 +869,7 @@ def walk_canary(page: Page, touch: bool, card_name: str, label: str, voice: str)
     def act(selector: str) -> None:
         page.tap(selector) if touch else page.click(selector)
 
-    card = page.locator("#documents-list .doc-card", has_text=card_name)
+    card = page.locator("#documents-list .doc-card", has_text=card_name).locator(".doc-title")
     card.tap() if touch else card.click()
     page.wait_for_function(
         "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
@@ -968,7 +968,7 @@ def walk_geometry(page: Page) -> None:
     """`#2266` step C: the strip holds one size at every position on a
     desk, its width drags wider by its right-edge handle, the width is
     remembered across a reload, and a double-click restores it."""
-    card = page.locator("#documents-list .doc-card", has_text="canary-cloud")
+    card = page.locator("#documents-list .doc-card", has_text="canary-cloud").locator(".doc-title")
     card.click()
     page.wait_for_function(
         "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
@@ -987,7 +987,7 @@ def walk_geometry(page: Page) -> None:
     def reopen_and_read() -> None:
         page.reload(wait_until="load")
         page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
-        page.locator("#documents-list .doc-card", has_text="canary-cloud").first.click()
+        page.locator("#documents-list .doc-card", has_text="canary-cloud").first.locator(".doc-title").click()
         page.wait_for_function(
             "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
             arg="TARGET-cloudcanary-GAMMA-1", timeout=20_000)
@@ -1042,7 +1042,7 @@ def walk_taps(page: Page) -> None:
     marks where Read starts and says nothing; a paused tap cues held;
     a mid-paragraph tap starts at its sentence without scrolling; a
     table tap starts at its row."""
-    card = page.locator("#documents-list .doc-card", has_text="canary-taps")
+    card = page.locator("#documents-list .doc-card", has_text="canary-taps").locator(".doc-title")
     card.click()
     page.wait_for_function(
         "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
@@ -1141,7 +1141,7 @@ def walk_taps(page: Page) -> None:
 
 
 def walk_authored(page: Page, touch: bool) -> None:
-    card = page.locator("#documents-list .doc-card", has_text="authored-doc")
+    card = page.locator("#documents-list .doc-card", has_text="authored-doc").locator(".doc-title")
     if touch:
         card.tap()
     else:

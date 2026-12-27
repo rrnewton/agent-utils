@@ -332,7 +332,7 @@ def main() -> int:
                     f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
                 page.goto(base + "/?v=docs", wait_until="load")
                 page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
-                paste_card = page.locator("#documents-list .doc-card", has_text="layout-doc")
+                paste_card = page.locator("#documents-list .doc-card", has_text="layout-doc").locator(".doc-title")
                 tap_card(page, paste_card)
                 page.wait_for_selector("#doc-body h1", timeout=20_000)
                 check("Layout report" in (page.text_content("#doc-body") or ""),
@@ -353,7 +353,7 @@ def main() -> int:
                     f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
                 dpage.goto(base + "/?v=docs", wait_until="load")
                 dpage.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
-                dpage.locator("#documents-list .doc-card", has_text="layout-doc").click()
+                dpage.locator("#documents-list .doc-card", has_text="layout-doc").locator(".doc-title").click()
                 dpage.wait_for_selector("#doc-body h1", timeout=20_000)
                 # The reader's layout on the desk, and its menu: a bounded,
                 # centred column, no grip over the text, zebra rows,

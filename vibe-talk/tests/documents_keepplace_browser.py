@@ -210,7 +210,8 @@ def tap_visible_card(page: Page, has_touch: bool) -> None:
               return at.top >= view.top && at.bottom <= view.bottom;
             });
           if (!card) return null;
-          const at = card.getBoundingClientRect();
+          // The title: the mentions link can stand under the card's centre.
+          const at = card.querySelector('.doc-title').getBoundingClientRect();
           return { x: at.x + at.width / 2, y: at.y + at.height / 2 };
         }""")
     check(box is not None, "no list card is wholly on screen to tap")

@@ -391,7 +391,7 @@ def walk(page: Page, base: str, touch: bool, name: str, blocks: list[str]) -> No
 
     page.goto(base + "/?v=docs", wait_until="load")
     page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
-    card = page.locator("#documents-list .doc-card", has_text=name)
+    card = page.locator("#documents-list .doc-card", has_text=name).locator(".doc-title")
     if touch:
         card.tap()
     else:
@@ -664,7 +664,7 @@ def walk(page: Page, base: str, touch: bool, name: str, blocks: list[str]) -> No
     wait_stopped(page)
     wait_unlit(page)
     page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
-    card = page.locator("#documents-list .doc-card", has_text=name)
+    card = page.locator("#documents-list .doc-card", has_text=name).locator(".doc-title")
     if touch:
         card.tap()
     else:
@@ -727,7 +727,7 @@ def walk_list(page: Page, base: str) -> None:
     """The list document by touch: lit == spoken through the list, tap-to-read."""
     page.goto(base + "/?v=docs", wait_until="load")
     page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
-    page.locator("#documents-list .doc-card", has_text="list-doc").tap()
+    page.locator("#documents-list .doc-card", has_text="list-doc").locator(".doc-title").tap()
     page.wait_for_function(
         "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
         arg="nested item under five", timeout=20_000)
@@ -866,7 +866,7 @@ def screenshot_matrix(browser: Browser, base: str, out: Path) -> None:
     def open_document(page: Page) -> None:
         page.goto(base + "/?v=docs", wait_until="load")
         page.wait_for_selector("#documents-list .doc-card", timeout=browser_waits.HANG_BACKSTOP_MS)
-        page.locator("#documents-list .doc-card", has_text=name).first.click()
+        page.locator("#documents-list .doc-card", has_text=name).first.locator(".doc-title").click()
         page.wait_for_function(
             "(words) => (document.getElementById('doc-body')?.textContent || '').includes(words)",
             arg=blocks[0][:20], timeout=20_000)

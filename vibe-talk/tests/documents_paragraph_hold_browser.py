@@ -288,7 +288,7 @@ class Walk:
                    f"{name} left the lit paragraph {total:+.2f}px from its pixel")
 
     def open_card(self, name: str) -> None:
-        card = self.page.locator("#documents-list .doc-card", has_text=name)
+        card = self.page.locator("#documents-list .doc-card", has_text=name).locator(".doc-title")
         if self.touch:
             card.tap()
         else:
