@@ -3390,6 +3390,7 @@ fn exclude_classed(
             page.refresh_failed = None;
             page.as_of = None;
             page.stale_reason = None;
+            page.newest_read_ms = None;
             page.notice = Some(notice);
             return;
         }

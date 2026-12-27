@@ -18,6 +18,14 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.27.9 — 2026-12-27
+
+- All no longer says "Refresh failed · showing messages from …" while its
+  messages are current. That line stood for days in a busy channel because a few
+  old threads there had replies the server had not read in full. It now says
+  "Updated 12:28 · some replies not read yet"; a refresh that did fail, and a
+  newest end last read over two minutes ago, still say so.
+
 ## 0.27.8 — 2026-12-27
 
 The voice agent no longer says "no unread messages" about a channel whose news is in its threads: on Discord itself a catch-up now reads thread replies too. When a channel cannot be read, or the copy is old, it says it could not check.

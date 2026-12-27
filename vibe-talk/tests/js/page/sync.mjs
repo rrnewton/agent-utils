@@ -7424,6 +7424,26 @@ test("`#611 timeline-read-failures`: a channel read the server fails ends its lo
   assert.match(said, /Refresh failed|could not|failed/i, `nothing on screen said the read failed: ${said}`);
 });
 
+test("a page whose newest end was just read is not called a failed refresh for an old thread's unread replies", async () => {
+  const page = await threadPage("main");
+  const standard = page.timeline;
+  let read = 1000;
+  page.timeline = async (path, options) => {
+    const response = await standard(path, options);
+    const { delta: _delta, ...newest } = JSON.parse(await response.text());
+    return json(200, { ...newest, as_of: new Date(page.clock() - 4 * 86_400_000).toISOString(),
+      refresh_failed: "This server's copy may be missing replies: 1 thread here has replies this server has not read in full.",
+      newest_read_ms: page.clock() - read });
+  };
+  await reReadChannel(page);
+  assert.equal(freshness(page).getAttribute("data-state"), "fresh");
+  assert.match(freshness(page).textContent, /pdated \d{2}:\d{2} · some replies not read yet$/);
+  // The newest end read long ago is what the warning is for.
+  read = 10 * 60_000;
+  await reReadChannel(page);
+  assert.match(freshness(page).textContent, /^Refresh failed · showing messages from \d{2}:\d{2}$/);
+});
+
 test("`#611 timeline-read-failures`: a page the server answered from its own copy lands, and the pill says it could not refresh", async () => {
   const page = await threadPage("main");
   const standard = page.timeline;

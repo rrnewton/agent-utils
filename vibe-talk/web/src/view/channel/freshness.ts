@@ -185,7 +185,8 @@ export function createFreshness(deps: FreshnessDependencies): Freshness {
     // to refresh, which is what a reader opening the app in the car could not tell apart.
     const current = deps.loadState().freshAt
       ? `${deps.liveAttached() && deps.liveDelivery() !== "off" ? "Live · updated" : "Updated"} ${at}` +
-        (refreshing ? " · refreshing…" : "")
+        (refreshing ? " · refreshing…" : "") +
+        (deps.loadState().freshness === "fresh" && deps.loadState().staleReason === "replies_unread" ? " · some replies not read yet" : "")
       : "";
     const notice = liveRateNotice();
     const text = notice?.text

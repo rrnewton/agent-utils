@@ -82,7 +82,7 @@ export interface FreshDecision {
    */
   readonly freshness: "failed" | "fresh" | "slow" | "stale";
   /** Why the server says the copy is old, when it says; null for an older server. */
-  readonly staleReason: StaleReason | null;
+  readonly staleReason: StaleReason | "replies_unread" | null;
 }
 
 /** What reading the timeline asks of the page, each asked when it is needed. */
@@ -254,6 +254,14 @@ export function createTimelineReader(deps: TimelineReaderDependencies): Timeline
       const failed = deps.refreshFailed(payload);
       const old = deps.now() - freshAt > STALE_AS_OF_MS;
       const staleReason = staleReasonOf(payload);
+      // Nothing failed: the newest end was read just now, and what the copy may lack is replies in
+      // threads not read in full. `as_of` is the oldest such thread's, days old in a busy channel, and
+      // "Refresh failed" over messages seconds old was simply false.
+      const newestRead = failed && (staleReason === null || staleReason === "refreshing") &&
+        typeof payload.newest_read_ms === "number" ? Math.min(payload.newest_read_ms, deps.now()) : null;
+      if (newestRead !== null && old && deps.now() - newestRead <= STALE_AS_OF_MS) {
+        return { asOf, freshAt: newestRead, failed, staleReason: "replies_unread", freshness: "fresh" };
+      }
       // `#2582 freshness-pill-blames-provider`: "slow" blames the provider, so it takes the
       // server's evidence; every other stale copy is "stale" and blames nobody.
       const blamed = staleReason === "provider_timeout" || staleReason === "provider_refused";

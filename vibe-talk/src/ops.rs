@@ -6382,6 +6382,12 @@ async fn stood_in(
             .then(|| as_of.map(crate::clock::iso_from_ms))
             .flatten(),
         refresh_failed: why,
+        newest_read_ms: checked_ms.filter(|_| {
+            held.incomplete
+                .as_ref()
+                .is_some_and(|short| short.replies_only)
+                && state.live.unreconciled(&channel.id).is_none()
+        }),
         ..crate::threads::TimelinePage::default()
     };
     // `#2582 freshness-pill-blames-provider`: why the copy is old, when the schedule knows —

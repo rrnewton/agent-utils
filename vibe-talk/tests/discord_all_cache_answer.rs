@@ -467,6 +467,14 @@ async fn discord_all_answers_from_the_copy_while_upstream_is_held() {
         "{refresh_failed}"
     );
     assert!(body["as_of"].is_string(), "dated: {body}");
+    // Nothing failed: Main was read to its newest end, and only replies may be missing. The page is
+    // told when that was, so it need not call seconds-old messages a failed refresh.
+    assert!(
+        body["newest_read_ms"]
+            .as_i64()
+            .is_some_and(|read| read > at(0)),
+        "when the newest end was read: {body}"
+    );
     assert_eq!(
         body["settled_below_ms"],
         Value::Null,

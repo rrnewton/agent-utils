@@ -2761,7 +2761,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * head and its foot. Measured by the list's whole height, a row that fits the list but not what the
    * strip leaves of it was centred, its first sentences above the screen while they were read.
    */
-  function tallerThanSeen(row: HTMLElement, area: HTMLElement): boolean {
+  function tallerThanSeen(row: Element, area: HTMLElement): boolean {
     if (!(area.clientHeight > 0) || typeof area.getBoundingClientRect !== "function") return false;
     const rect = row.getBoundingClientRect();
     const port = uncoveredPort(area);

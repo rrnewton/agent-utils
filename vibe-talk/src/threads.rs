@@ -824,6 +824,12 @@ pub struct TimelinePage {
     /// page then says the copy is old and blames nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_reason: Option<StaleReason>,
+    /// When the newest end of this view was last read from the provider, in local milliseconds: sent
+    /// beside `refresh_failed` only where nothing failed and the page lacks no more than replies in
+    /// threads this server has not read in full. `as_of` is then the oldest such thread's instant,
+    /// days old while the newest messages are seconds old, and says nothing of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_read_ms: Option<i64>,
     /// On a step back (`before`) only: this server is fetching the rows below the cursor from
     /// the chat service right now, in its one walk of the view, and the page is empty for that
     /// reason, not because nothing is older. The page says so, takes no further step on its own,

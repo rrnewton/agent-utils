@@ -4198,6 +4198,13 @@ export interface TimelineResponse {
    */
   newest_pins?: NewestPin[];
   /**
+   * When the newest end of this view was last read from the provider, in local milliseconds: sent
+   * beside `refresh_failed` only where nothing failed and the page lacks no more than replies in
+   * threads this server has not read in full. `as_of` is then the oldest such thread's instant,
+   * days old while the newest messages are seconds old, and says nothing of them.
+   */
+  newest_read_ms?: number | null;
+  /**
    * Forward cursor for this view: what to pass as `after` to learn what changed since this
    * page. `#203 incremental-refresh`.
    *
