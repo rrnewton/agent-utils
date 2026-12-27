@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.67.0] - 2026-12-27
+
+### Added
+
+- `adv fleet summary` prints one line per machine with a verdict (has room, full, blocked or silent) and the reason: CPU use, run queue, time spent waiting for CPU, memory and disk, free memory and disk, and offered, granted and really used CPUs side by side. `--json` gives the same as a document.
+- Workers measure every 15 seconds instead of every 60, and add pressure, run queue, processes, throttled time and what the farm's own control groups really used.
+- `submitter_limits` in the worker configuration bounds one submitter: job classes, profiles, CPU, memory, time limit and jobs at a time. The worker enforces it itself, and the server names the limit when a job waits or cannot run.
+- A pause file whose first line starts with `farm:` shows the rest of that line in the farm. Any other text stays on the machine.
+- `farmd queue` lists other submitters' open jobs under `others`, with number, state, class, size and submitter, and without label or profile.
+
+### Fixed
+
+- Over HTTPS a submitter may send a request of up to 32 MiB, so that the first git bundle of a new client fits. The limit was 4 MiB. At most two requests over 4 MiB are read at the same time.
+- Over HTTPS a submitter's authenticated requests have their own allowance of 600 per minute and no longer use up the 60 per minute of its address.
+
+### Changed
+
+- Upgrade the server before the workers: a server older than 0.67.0 refuses a worker that sends the new measurements.
+
 ## [0.66.0] - 2026-12-27
 
 ### Added

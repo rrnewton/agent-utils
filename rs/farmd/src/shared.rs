@@ -104,6 +104,9 @@ pub struct WorkerConfig {
     /// which a device-granting profile refuses at load.
     #[serde(default)]
     pub allowed_submitters: Vec<String>,
+    /// Tighter bounds for some of them, by submitter id.
+    #[serde(default)]
+    pub submitter_limits: BTreeMap<String, SubmitterLimit>,
     /// Claim poll interval, milliseconds (default 500).
     #[serde(default = "poll_default")]
     pub poll_ms: u64,
@@ -366,6 +369,79 @@ pub(crate) fn valid_cuda_probe_status(status: &str) -> bool {
 
 fn auto_update_default() -> bool {
     true
+}
+
+/// What one submitter may ask of a worker. Every field but `profiles` is
+/// required, so a forgotten one refuses the config instead of meaning
+/// "no limit".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitterLimit {
+    /// Job classes, for example only `ci`.
+    pub classes: Vec<String>,
+    /// Profiles; empty means every profile that takes those classes.
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    /// Largest declared CPU, in thousandths.
+    pub cpu_millicores: u64,
+    /// Largest declared memory.
+    pub memory_bytes: u64,
+    /// Longest time limit a job may ask for.
+    pub timeout_secs: u64,
+    /// Jobs running here at the same time.
+    pub jobs: u64,
+}
+
+impl SubmitterLimit {
+    pub(crate) fn valid(&self) -> bool {
+        let names = |v: &[String]| v.len() <= 64 && v.iter().all(|n| crate::safe_id(n));
+        !self.classes.is_empty()
+            && names(&self.classes)
+            && names(&self.profiles)
+            && (1..=100_000_000).contains(&self.cpu_millicores)
+            && (1..=1 << 55).contains(&self.memory_bytes)
+            && (1..=7 * 86_400).contains(&self.timeout_secs)
+            && (1..=256).contains(&self.jobs)
+    }
+
+    /// Why a job can never run under this limit. The worker and the server
+    /// both ask here, so they can't disagree.
+    #[cfg(not(windows))]
+    pub(crate) fn refusal(&self, spec: &crate::SubmitBody) -> Option<String> {
+        let r = &spec.resources;
+        if !self.classes.contains(&spec.class) {
+            Some(format!(
+                "class {} (allowed: {:?})",
+                spec.class, self.classes
+            ))
+        } else if !self.profiles.is_empty() && !self.profiles.contains(&spec.profile) {
+            Some(format!(
+                "profile {} (allowed: {:?})",
+                spec.profile, self.profiles
+            ))
+        } else if r.exclusive {
+            Some("an exclusive job takes the whole worker".into())
+        } else if r.millicores() > self.cpu_millicores {
+            Some(format!(
+                "{} millicores over {}",
+                r.millicores(),
+                self.cpu_millicores
+            ))
+        } else if r.memory_bytes == 0 || r.memory_bytes > self.memory_bytes {
+            // Zero is undeclared, which an ungoverned worker leaves uncapped.
+            Some(format!(
+                "memory_bytes {} not in 1..={}",
+                r.memory_bytes, self.memory_bytes
+            ))
+        } else if spec.timeout_secs > self.timeout_secs {
+            Some(format!(
+                "timeout {} s over {} s",
+                spec.timeout_secs, self.timeout_secs
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 impl WorkerConfig {
