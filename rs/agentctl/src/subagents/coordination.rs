@@ -2683,7 +2683,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if node.departing {
                 Some(departing_remedy.clone())
             } else {
-                org_blocker.as_deref().map(&blocked)
+                org_blocker.as_deref().map(blocked)
             }
         };
         let direct_settle = |node: &ControlNode| {
@@ -4260,12 +4260,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if matches!(subject, RehomeSubject::Live { .. }) && node.name == subject_name {
                 continue;
             }
-            let recorded = node.managed_by.as_ref().is_some_and(&names_subject);
+            let recorded = node.managed_by.as_ref().is_some_and(names_subject);
             let remembered = node
                 .parked
                 .as_ref()
                 .and_then(|parked| parked.previous_managed_by.as_ref())
-                .is_some_and(&names_subject);
+                .is_some_and(names_subject);
             if !recorded && !remembered {
                 continue;
             }
@@ -5483,11 +5483,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         r.name == agent
                             || (!journalled.contains(&r.name)
                                 && !snapshot.departures.names_current_token(&r.token)
-                                && (r.edge(MANAGED_BY).as_ref().is_some_and(&here)
+                                && (r.edge(MANAGED_BY).as_ref().is_some_and(here)
                                     || r.parked()
                                         .and_then(|p| p.previous_managed_by)
                                         .as_ref()
-                                        .is_some_and(&here)))
+                                        .is_some_and(here)))
                     })
                     .map(|r| r.name.clone())
                     .collect();
@@ -5541,7 +5541,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             let mut updated = other.clone();
             let mut changed = false;
-            if updated.edge(MANAGED_BY).as_ref().is_some_and(&here) {
+            if updated.edge(MANAGED_BY).as_ref().is_some_and(here) {
                 if updated.parked().is_some() {
                     // Parking wins over the recorded edge, so an
                     // older record carrying both loses the edge and
@@ -5570,7 +5570,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 changed = true;
             }
             if let Some(mut parked) = updated.parked() {
-                if parked.previous_managed_by.as_ref().is_some_and(&here) {
+                if parked.previous_managed_by.as_ref().is_some_and(here) {
                     parked.previous_managed_by = real.then(|| {
                         super::direct_reports::assigned_edge(
                             &snapshot.registry,

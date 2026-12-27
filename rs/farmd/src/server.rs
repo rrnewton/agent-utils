@@ -6118,8 +6118,8 @@ mod tests {
 
         let digest_cold = "a".repeat(64);
         let digest_warm = "b".repeat(64);
-        let img_cold = format!("ghcr.io/deepscryai/ci-toolchain@sha256:{digest_cold}");
-        let img_warm = format!("ghcr.io/deepscryai/minimal-runtime@sha256:{digest_warm}");
+        let img_cold = format!("ghcr.io/example/ci-toolchain@sha256:{digest_cold}");
+        let img_warm = format!("ghcr.io/example/minimal-runtime@sha256:{digest_warm}");
 
         // Open-universe prefix trust: no closed allowed_digests needed!
         let mk_oci_ad = |cached: Vec<String>| {
@@ -6141,7 +6141,7 @@ mod tests {
                     "runtime": "podman-oci",
                     "classes": ["ci", "backfill"],
                     "networks": ["none"],
-                    "allowed_image_prefixes": ["ghcr.io/deepscryai/"]
+                    "allowed_image_prefixes": ["ghcr.io/example/"]
                 },
                 "cached_oci_digests": cached
             })

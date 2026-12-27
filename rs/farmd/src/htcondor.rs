@@ -6983,7 +6983,7 @@ mod tests {
             "result_reason":null,"exit_code":null,"progress":null,
             "spec":{
                 "idempotency_key":"oci-rank","label":"oci-rank","class":"ci","profile":"podman-oci",
-                "oci_image": format!("ghcr.io/deepscryai/minimal-runtime@sha256:{digest}"),
+                "oci_image": format!("ghcr.io/example/minimal-runtime@sha256:{digest}"),
                 "input":{"kind":"none"},
                 "resources":{"cpus":1,"memory_bytes":268435456,"disk_bytes":268435456,"exclusive":false},
                 "requirements":[],"timeout_secs":300,"max_attempts":1,"outputs":[],

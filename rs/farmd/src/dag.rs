@@ -970,7 +970,6 @@ mod tests {
         let handle = ArtifactBlobHandle::new(pinned_sha.clone(), 12345).unwrap();
         let key = handle.blob_key().unwrap();
         assert_eq!(key, format!("blobs/sha256/ab/{pinned_sha}"));
-        assert!(!key.contains("deepscry"));
     }
 
     #[test]
