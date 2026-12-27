@@ -2340,6 +2340,14 @@ pub(crate) fn ignored_path_is_cache(
 ) -> bool {
     // The Python edition's `_ignored_path_is_cache`: the cache
     // definition `clean-caches` shares.
+    //
+    // An exact routed link (#3472) is the kept cache link it is: its
+    // store lives in the build cache root, so there is nothing of it
+    // in the checkout to archive, delete through or refuse. Any other
+    // symlink falls through to today's judgement.
+    if crate::routed_link::exact_routed_link(config, checkout_path, relative) {
+        return true;
+    }
     if crate::finish_write::cache_globs_for(config, checkout_name)
         .iter()
         .any(|pattern| crate::finish_write::cache_glob_contains_path(pattern, relative))

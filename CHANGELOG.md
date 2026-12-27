@@ -5,6 +5,11 @@ line names its tracking issue; `#N` is `.minibeads/issues/agent-utils-N.md` in t
 Older changes are in the git history. If your team went down, start with the
 [recovery guide](common/docs/agentctl/recovery.md).
 
+## Week of 2026-12-27 (Dec 27 - Jan 2)
+
+**wrkslots**
+- wrkslots 0.27.0: `python3 -m wrkslots.targetroute` routes a checkout's Cargo target to the central build cache by symlink, repairs it after `cargo clean` or `git clean`, and refuses a misplaced real target by name; `py/wrkslots/shims/cargo` and a `post-checkout` hook call it, so a routed checkout holds no real target directory once the shim is first on its PATH. Both editions' `finish`, `audit`, `recycle` and `remove` (and Python's `clean-caches`) treat an exact routed link as a kept cache link, so a routed slot completes its lifecycle with no host configuration (#3472 target-output-enforcement).
+
 ## Week of 2026-12-20 (Dec 20-26)
 
 **vibe-talk**

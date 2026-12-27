@@ -1403,6 +1403,122 @@ and diagnosis deletes and restarts nothing. `doctor --quick` skips the check by 
 pays no scan. Budget, registered bytes, and the GC
 trigger are not reported yet (#3067).
 
+
+## Target routes: zero target folders under worktrees
+
+The environment half of the build cache roots above reaches only boxed slot launches. A nested
+worktree (`<slot>/.muse/worktrees/<name>`) is not a slot, a lane started without `--slot` has no
+`CARGO_TARGET_DIR`, and several consumers ignore it by design: a launcher that unsets it and builds
+in a fixed `target` beside its workspace, a build wrapper that drops it, validation steps that pass
+`--target-dir app/target/validation-tests`, and a tool that builds a submodule in place and reads
+`target/release/<tool>` from it. The build-output policy is that all of it sits in the central image
+with zero target folders under worktrees: symlinks, plus the environment for defense in depth, plus a
+guard that refuses a misplaced target (#3472 target-output-enforcement). `python3 -m wrkslots.targetroute`
+is that half.
+
+A symlink alone does not last: `cargo clean` and `git clean -fdx` remove the link itself, after
+which the next build creates a real directory in the checkout, and a dangling link makes Cargo fail
+with "Not a directory". So routing is repaired on use.
+
+```sh
+python3 -m wrkslots.targetroute ensure --checkout DIR [--workspace DIR ...] [--route PATH ...]
+python3 -m wrkslots.targetroute check  --checkout DIR     # exit 1: each real Cargo output dir and migration leftover
+python3 -m wrkslots.targetroute remove --checkout DIR     # one tree root and its links, nothing else
+python3 -m wrkslots.targetroute retire --checkout DIR     # unlink the routes below DIR that are provably DIR's
+python3 -m wrkslots.targetroute show   --checkout DIR     # the derived tree root
+```
+
+- **Derived, almost nothing stored.** A checkout's tree root is
+  `<slot cache root>/trees/<leaf>-<hash8>/`, where the slot cache root is the one `build_cache_root`
+  derives, `<leaf>` is the checkout directory's name and the hash covers its path relative to the slot
+  directory. Each route's store is the same relative path under `routes/` (`routes/app/target`), so no
+  two routes can share one. The root carries `.target-route.json` naming its checkout and listing its
+  routes, which is what lets `remove` and `--migrate` prove the root is the caller's and bounds what
+  `remove` unlinks. `wrkslots remove` deletes the slot's cache root recursively in both editions, so
+  every tree root dies with its slot.
+- **Routes.** `--workspace DIR` links the `target` beside a Cargo workspace; `--route PATH` names the
+  link itself. A route is a canonical checkout-relative path ending in `target` with no other `target`
+  component. A route under an uninitialized submodule is skipped, because a link in its empty directory
+  would make `git submodule update` refuse.
+- **Refusals, by name.** `real-directory` (a non-empty real target: the message gives its size; migrate
+  it with `--migrate --floor-bytes N`, which needs no process holding it, no Cargo lock held in
+  `/proc/locks`, and N free bytes left on the cache filesystem; it copies, then checks that the copy's file
+  contents (SHA-256), links, links to directories and exec bits equal the source's, with the source's names,
+  sizes and times checked on both sides of the content read and again just before it is set aside, so a
+  write at any of those moments refuses with `migrate-failed`; a directory that cannot be listed stops it
+  with `io-error`; it then switches the link atomically and removes the source last, so every file is read
+  twice; a crash after the copy resumes from the identical twin under the same checks, a crash after the
+  switch leaves a `.target.migrated-<pid>` leftover, and a leftover that cannot be removed is
+  `migrate-incomplete`, never "migrated"), `foreign-link` (a link to anywhere but the tree root;
+  `--relink` replaces it), `same-filesystem` (the cache base shares a mount or a device with the checkout or
+  the home directory, so the central image is not mounted there), `held`, `no-floor`, `below-floor`,
+  `marker-mismatch`, `bad-marker`, `orphan`, `bad-route`, `not-a-directory`, `io-error`,
+  `misplaced-target`, `lock-timeout`. A marker is trusted only if it is valid UTF-8 and strict JSON (NaN,
+  the infinities, a number that overflows to infinity and a lone surrogate escape are refused), an object
+  with a `checkout` string and a `routes` list of strings; otherwise it is `bad-marker` in `ensure`,
+  `remove` and `retire`, is never claimed, rewritten or deleted through, and the guard refuses the build by
+  name. The lifecycle commands' test for an exact link reads the marker's `checkout` only: a marker that
+  cannot be read as strict JSON, is not an object or names another checkout makes the link foreign. A checkout whose path is not valid UTF-8 has no tree key: `ensure` refuses it with
+  `bad-route` and none of its links is exact. Before anything else, a `.target.migrated-*` leftover beside a
+  route whose store is not proved (an existing directory whose marker names this checkout and lists the
+  route) makes `ensure` refuse with `orphan`: nothing is created, relinked, replaced, migrated or deleted,
+  whatever state the route is in, and the refusal repeats until you restore the leftover or delete it by
+  hand. An empty directory, or one holding only Cargo's cache tag and the temporary tag file a build wrapper
+  writes before it renames it, is replaced by the link without waiting on any clock: its files are copied
+  into the store and the link is swapped in atomically, so a wrapper mid-rename finds its temporary file
+  through the link and its rename succeeds; where the system has no atomic exchange, the files are moved
+  and the link made, starting over if the wrapper puts something back, and after 20 starts `ensure`
+  refuses with `lock-timeout`. A dangling link is repaired.
+- **Ignore rules.** A repository's ignore pattern for its target directory carries no trailing slash,
+  because a directory-only pattern does not match a symlink; `ensure` also adds an exact line to the
+  repository's `info/exclude` (shared by every worktree of it, newline-safe) when a checkout's own rules
+  do not cover the link.
+- **The slot lifecycle needs no configuration.** Both editions know an exact routed link: a symlink at a
+  routed path whose target is the store this configuration derives for that checkout and route, inside a
+  tree root whose marker, when there is one, names that checkout. Nothing is followed, so a link whose
+  store is gone still counts. It is a kept cache link: `finish` and `audit` do not count it as ignored
+  or untracked work (an ignore rule that was lost changes nothing), provisioning never records it, so a
+  slot a post-checkout hook routed while it was created, or one recycled with its links kept, still
+  finishes after a `cargo clean` removed one, `recycle` keeps it through its clean (the populated
+  submodule route `ext/minibeads/target` included), `clean-caches` neither measures, clears nor crosses
+  it, and `remove` drops it with its checkout whether or not the store still exists, and whatever
+  `WRKSLOTS_TARGET_ROUTE` says. Every other symlink keeps its refusal: a foreign link, a link to a copied
+  or moved store, a link into another checkout's root, a link whose marker is corrupt or names another
+  checkout; `finish` also refuses a foreign symlink at a path the host lists in `cache_globs` (found on the filesystem, so an ignored parent directory does not hide it), unless provisioning recorded that symlink and it is unchanged. List a routed path in no
+  `cache_globs` or `provisioned_allowlist` entry (nothing needs it; a path inside a submodule cannot be a
+  glob at all, and a host that still lists the others keeps working: the link is skipped). The stores are
+  reclaimed with the slot: `remove` deletes the slot's cache root, tree roots included, in both editions;
+  `clean-caches` reports the bytes behind routed links (`routed_target_bytes`) and clears only
+  `<root>/cargo`. `retire --checkout DIR` unlinks the routes it can prove are DIR's, whatever the rollback
+  switch says, and never deletes a store; no lifecycle command needs it.
+- **The guard.** The `shims/cargo` script shipped beside the module, first on a lane's PATH, reads the
+  call the way Cargo does (global options with a separate value such as `--color always`,
+  `+toolchain`, `-C`, `--config` and `--target-dir` in both spellings, nothing after `--`), asks Cargo
+  itself (`cargo metadata --no-deps`) which workspace and which target directory it would use, so
+  `.cargo/config.toml`, `--config build.target-dir=...` and `CARGO_TARGET_DIR` are all seen, and then:
+  leaves alone a target outside the checkout; refuses (exit 3, `misplaced-target`) a target inside the
+  checkout anywhere but under the workspace's own route, however the checkout's path is spelled; repairs a
+  missing, dangling or tag-only route; refuses a real directory by name. Commands that never build, and
+  `cargo clean`, pass straight through; `cargo install --path` builds in place and is guarded (a registry
+  install builds in a temporary directory); an unknown subcommand is treated as building. A Cargo call made
+  by a build script or a test binary goes through the shim again and is guarded the same way; two copies of
+  the shim on PATH do not exec each other. An internal failure of the guard warns and builds. Its fast path
+  trusts a link whose store carries a marker naming the checkout; it does not re-derive the root.
+  `WRKSLOTS_TARGET_ROUTE=off` disables the guard and the hook; a fixture that cannot mount a separate cache
+  sets `WRKSLOTS_TARGET_ROUTE_ALLOW_SAME_FILESYSTEM=1`, and every call says so on stderr. **Not covered:** an
+  alias whose expansion carries `--target-dir`, a `--config <file>.toml` that sets `build.target-dir`, and a
+  script that runs the `CARGO` executable Cargo exports into its environment; `check` finds what slips
+  through.
+- **The hook.** `hooks/target-route/post-checkout`, shipped beside the module, links a worktree made by
+  plain `git worktree add`. Install it as the repository's own hook (a symlink at
+  `$(git rev-parse --git-common-dir)/hooks/post-checkout` where there is none, or a call from yours);
+  do not point `core.hooksPath` at its directory, which replaces the repository's whole hooks directory.
+  A submodule initialized later is routed by the shim or by `ensure`.
+- **Limits.** Holder detection sees only processes this user can read, never mmap-only use; a build that
+  starts after `remove`'s last holder scan can still lose its target. The other edition has no `targetroute`
+  command (it recognizes the links; it does not make them) and no `clean-caches`; floors for the cache
+  filesystem belong to the build-cache admission work, which this command neither includes nor duplicates.
+
 ## Reclaim configured caches
 
 `clean-caches` operates only on directories selected by the configured global or per-repository

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wrkslots"
-version = "0.26.4"
+version = "0.27.0"
 description = "Manage crash-recoverable Git worktree slots for coordinating coding agents."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,4 +34,4 @@ package-dir = { wrkslots = "." }
 include-package-data = false
 
 [tool.setuptools.package-data]
-wrkslots = ["py.typed", "README.md", "USER_GUIDE.md", "examples/*.py"]
+wrkslots = ["py.typed", "README.md", "USER_GUIDE.md", "examples/*.py", "shims/*", "hooks/target-route/*"]

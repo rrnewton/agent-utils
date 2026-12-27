@@ -76,6 +76,71 @@ pub(crate) struct Cfg {
     pub(crate) worktrees_image_state: String,
 }
 
+/// A project's directory name under a build cache base (#2946):
+/// `<project dir name>-<first 8 hex of sha256(project root)>`, mirroring
+/// Python `_build_cache_project_slug`.
+pub(crate) fn project_build_cache_slug(root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
+    let name = root
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("{name}-{}", &digest[..8])
+}
+
+/// One slot's build cache root from the project root and the configured
+/// `build_cache_root` (None when the key is absent), mirroring Python
+/// `_slot_build_cache_root`: `<base>/<project-slug>/<slot>/`. The one
+/// derivation: `Cfg::slot_build_cache_root` and the routed-link
+/// recognition (#3472) both call it. None when the feature is off.
+pub(crate) fn slot_build_cache_root_for(
+    root: &Path,
+    configured: Option<&Path>,
+    slot: &str,
+) -> Option<PathBuf> {
+    // "none" is the explicit rollback switch (#2946).
+    if configured == Some(Path::new("none")) {
+        return None;
+    }
+    let base = match configured {
+        Some(root) => root.to_path_buf(),
+        None => match std::env::var_os("WRKSLOTS_BUILD_CACHE_ROOT") {
+            Some(value) if value == "none" => return None,
+            Some(value) if !value.is_empty() => {
+                let path = PathBuf::from(value);
+                // A box exports the per-slot root itself, while a
+                // host caller sets the documented base; this
+                // project's slug as the parent tells them apart,
+                // as Python `_build_cache_base` explains. The
+                // configured key is always a base.
+                let slug = project_build_cache_slug(root);
+                if path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == std::ffi::OsStr::new(&slug))
+                {
+                    path.parent()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
+                        .unwrap_or(path)
+                } else {
+                    path
+                }
+            }
+            _ => {
+                let home = std::env::var_os("HOME")?;
+                let scratch = PathBuf::from(home).join("agent_scratch");
+                if !scratch.is_dir() {
+                    return None;
+                }
+                scratch.join("targets")
+            }
+        },
+    };
+    Some(base.join(project_build_cache_slug(root)).join(slot))
+}
+
 impl Cfg {
     /// One slot's buck-out root on scratch (#2973): beside cargo.
     pub(crate) fn slot_buck_out_root(&self, slot: &str) -> Option<PathBuf> {
@@ -83,66 +148,11 @@ impl Cfg {
             .map(|root| root.join("buck-out"))
     }
 
-    /// This project's directory name under a build cache base (#2946),
-    /// mirroring Python `_build_cache_project_slug`.
-    fn build_cache_project_slug(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(self.root.to_string_lossy().as_bytes())
-        );
-        let name = self
-            .root
-            .file_name()
-            .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        format!("{name}-{}", &digest[..8])
-    }
-
     /// One slot's build cache root, derived from the slot name
     /// (#2946): `<base>/<project-slug>/<slot>/`, mirroring Python
     /// `_slot_build_cache_root`. None when the feature is off.
     pub(crate) fn slot_build_cache_root(&self, slot: &str) -> Option<PathBuf> {
-        // "none" is the explicit rollback switch (#2946).
-        if self.build_cache_root.as_deref() == Some(Path::new("none")) {
-            return None;
-        }
-        let base = match &self.build_cache_root {
-            Some(root) => root.clone(),
-            None => match std::env::var_os("WRKSLOTS_BUILD_CACHE_ROOT") {
-                Some(value) if value == "none" => return None,
-                Some(value) if !value.is_empty() => {
-                    let path = PathBuf::from(value);
-                    // A box exports the per-slot root itself, while a
-                    // host caller sets the documented base; this
-                    // project's slug as the parent tells them apart,
-                    // as Python `_build_cache_base` explains. The
-                    // configured key is always a base.
-                    let slug = self.build_cache_project_slug();
-                    if path
-                        .parent()
-                        .and_then(Path::file_name)
-                        .is_some_and(|name| name == std::ffi::OsStr::new(&slug))
-                    {
-                        path.parent()
-                            .and_then(Path::parent)
-                            .map(Path::to_path_buf)
-                            .unwrap_or(path)
-                    } else {
-                        path
-                    }
-                }
-                _ => {
-                    let home = std::env::var_os("HOME")?;
-                    let scratch = PathBuf::from(home).join("agent_scratch");
-                    if !scratch.is_dir() {
-                        return None;
-                    }
-                    scratch.join("targets")
-                }
-            },
-        };
-        Some(base.join(self.build_cache_project_slug()).join(slot))
+        slot_build_cache_root_for(&self.root, self.build_cache_root.as_deref(), slot)
     }
 
     /// The GIT_SSH_COMMAND for `remote`, or None when none is declared.

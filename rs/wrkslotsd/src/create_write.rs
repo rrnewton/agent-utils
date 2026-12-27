@@ -1959,7 +1959,7 @@ fn create_slot_inner(
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         );
-        let entries = crate::finish_write::snapshot_provisioned(&path)?;
+        let entries = crate::finish_write::snapshot_provisioned(&cfg, &path)?;
         if !entries.is_empty() {
             if let Some(object) = checkout.as_object_mut() {
                 object.insert("provisioned".to_string(), Value::Array(entries));

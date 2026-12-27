@@ -217,6 +217,8 @@ PROJECTS: tuple[Project, ...] = (
             "USER_GUIDE.md",
             "py.typed",
             "examples/liveness_probe.py",
+            "shims/cargo",
+            "hooks/target-route/post-checkout",
         ),
         required_dependencies=("tomli",),
         # A coordinator box (`wrkslots box`) keeps the agent launcher's registry writable

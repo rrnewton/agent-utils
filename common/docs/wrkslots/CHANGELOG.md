@@ -5,6 +5,66 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.27.0] - 2026-12-26
+
+### Added
+
+- `python3 -m wrkslots.targetroute` routes a checkout's Cargo build output to the central build
+  cache by symlink, repairs it on use, and refuses a misplaced target by name (#3472
+  target-output-enforcement, disk master plan O10: zero target folders under worktrees, symlinks
+  plus environment). #2946 shipped only the environment half, for `agentctl start --slot` boxes; the
+  environment cannot reach `rs/bin/cargo-runner` (which unsets `CARGO_TARGET_DIR`), the validation
+  steps that pass `--target-dir rs/target/...`, the pinned issue reader that builds `ext/minibeads`
+  in place, a nested worktree (not a slot) or a lane started without a box, and a disk census found
+  tens of gigabytes of real targets in exactly those. A tree root is derived, not stored:
+  `<slot cache root>/trees/<leaf>-<hash8>/`, below the root #2946 already derives, with each route's
+  store at `routes/<route>` so no two routes share one, so `remove` of a slot (both editions) deletes
+  every tree root with it. `ensure` is idempotent under one lock per tree: it creates the link,
+  repairs a dangling one, replaces an empty directory or one holding only Cargo's cache tag, refuses a
+  link to anywhere else and a non-empty real directory by name (migrating one only on `--migrate`
+  with no process or Cargo lock holding it, a verified copy and a named `--floor-bytes`, resuming from a
+  crash and never reporting success with the old bytes left), and refuses to route when the cache base
+  shares a mount or a device with the checkout or the home directory, which is what an unmounted
+  scratch image looks like. `check` names every real Cargo output directory by its cache tag, wherever
+  it sits to depth 12, and every migration leftover; `remove` deletes one tree root and the links its
+  marker lists and nothing else, proving identity and holders under the tree lock; `retire` unlinks a
+  checkout's routes for a `pre_remove_hooks` entry. `py/wrkslots/shims/cargo` is the PATH shim that
+  runs the guard before Cargo (`cargo clean` and `git clean -fdx` remove the link, and the next build
+  would otherwise recreate a real directory): it parses Cargo's argv properly, asks `cargo metadata`
+  for the effective target directory, and refuses a target inside the checkout off the route;
+  `py/wrkslots/hooks/target-route/post-checkout` links a worktree made by plain `git worktree add`.
+  `WRKSLOTS_TARGET_ROUTE=off` is the rollback switch for the guard and the hook. The guard also covers
+  `cargo install --path`, `--config=build.target-dir=...` after the subcommand and the Cargo calls a
+  build script or test binary makes; an alias whose expansion carries `--target-dir`, a `--config
+  <file>.toml` that sets the target directory and a script that runs the exported `CARGO` are declared
+  limits, and `check` finds what slips through. A migration's "verified copy" is a content hash of every
+  file plus links, links to directories and exec bits, and the source is set aside only if it did not
+  change on either side of the read; an unreadable directory stops it. A leftover migration directory
+  beside a store that is not proved makes `ensure` refuse (`orphan`) before it does anything else, and
+  is deleted only beside a proved store; a marker that cannot be read, is not strict JSON in UTF-8 or
+  lists no routes is refused (`bad-marker`) rather than claimed. An empty or tag-only target directory
+  is replaced by an atomic swap that carries a build wrapper's in-flight tag file into the store, with
+  no clock deciding the outcome.
+  The Rust edition has no command in this release; both editions derive the same slot root and delete
+  it, tree roots included, with the slot.
+
+### Changed
+
+- A routed checkout's lifecycle needs no configuration in either edition (#3472). `finish`, `audit`,
+  `recycle` and `remove` treat an exact routed link (a symlink at a routed path whose target is the
+  store derived for that checkout and route, in a tree root whose marker, when present, names that
+  checkout) as a kept cache link: it is not ignored or untracked work, provisioning never records it (so
+  a slot routed while it was created, or recycled with its links kept, still finishes after a `cargo
+  clean`), `recycle` keeps it through its clean (the populated `ext/minibeads/target` submodule route
+  included), and `remove` drops it with its checkout even when its store is gone or the rollback switch
+  is set; flat and nested slot layouts alike. `finish` also refuses a foreign symlink at a path the host
+  lists in `cache_globs` (found on the filesystem, so an ignored parent directory does not hide it, and
+  unless provisioning recorded that symlink and it is unchanged), which it used to pass because the
+  status excluded the glob before anyone judged what sat there. `clean-caches` skips it where a host
+  lists the routed path in `cache_globs` and reports the bytes behind routed links as
+  `routed_target_bytes`; it still clears only `<root>/cargo`, so the stores go with the slot. Every
+  other symlink keeps its refusal.
+
 ## [0.26.4] - 2026-12-25
 
 ### Fixed

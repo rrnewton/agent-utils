@@ -813,7 +813,7 @@ impl PlanBudget {
 /// reached without following a symlink, a non-final component
 /// follows symlinks, and each directory listing is debited.
 /// Returns the matches per pattern, in the oracle's order.
-fn expand_cache_globs(
+pub(crate) fn expand_cache_globs(
     checkout_path: &Path,
     globs: &[String],
     budget: &mut PlanBudget,
@@ -947,6 +947,7 @@ fn directory_identity(path: &Path, mounts: &PlanMounts) -> (u64, u64, Option<i64
 }
 
 pub(crate) fn plan_one_checkout(
+    config: &Value,
     checkout_path: &Path,
     globs: &[String],
     name: &str,
@@ -1014,6 +1015,19 @@ pub(crate) fn plan_one_checkout(
                         checkout_path.display()
                     )),
                 );
+            }
+            // An exact routed link (#3472) is the kept cache link it is, not a
+            // cache directory of this checkout: its store lives in the build
+            // cache root. Any other symlink is judged as before.
+            if candidate
+                .strip_prefix(checkout_path)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|relative| {
+                    crate::routed_link::exact_routed_link(config, checkout_path, relative)
+                })
+            {
+                continue;
             }
             if let Some(error) = judge_planned_candidate(checkout_path, candidate, mounts) {
                 return (Vec::new(), Some(error));
@@ -1257,6 +1271,7 @@ fn cache_roots(
             Err(error) => return (Vec::new(), Some(error)),
         };
         let (candidates, error) = plan_one_checkout(
+            config,
             &checkout_path,
             &globs,
             name,
@@ -1443,7 +1458,7 @@ fn unregistered_cache_subject(
     for (index, root) in roots.iter().enumerate() {
         let label = format!("unregistered-{}", index + 1);
         let (candidates, error) =
-            plan_one_checkout(root, &global_globs, &label, None, budget, mounts);
+            plan_one_checkout(config, root, &global_globs, &label, None, budget, mounts);
         if let Some(error) = error {
             return subject(Vec::new(), Some(error));
         }
@@ -1681,6 +1696,7 @@ fn journal_cache_subject(
     for checkout in checkouts {
         let globs = cache_globs_for(config, &checkout.name);
         let (candidates, error) = plan_one_checkout(
+            config,
             &checkout.destination,
             &globs,
             &checkout.name,

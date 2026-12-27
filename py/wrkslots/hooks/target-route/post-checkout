@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# git post-checkout hook (#3472 target-output-enforcement): route a new checkout's Cargo output.
+#
+# `git worktree add` runs this in the new worktree, which is how a nested worktree (not a slot, so
+# wrkslots never provisions it) gets its `target` links into the central build cache. Install it as
+# the repository's own hook, without replacing any other:
+#   ln -s <this repository>/py/wrkslots/hooks/target-route/post-checkout "$(git rev-parse --git-common-dir)/hooks/post-checkout"
+# (only where that repository has no post-checkout hook yet; otherwise call this file from yours).
+# Do NOT point `core.hooksPath` at this directory: that setting replaces the whole hooks directory and
+# silently disables every other hook the repository has.
+# It never fails the checkout: a refusal is printed, not raised. WRKSLOTS_TARGET_ROUTE=off disables it.
+# A submodule that is initialized later is routed by the cargo shim, or by `targetroute ensure`.
+set -uo pipefail
+
+[[ "${WRKSLOTS_TARGET_ROUTE:-}" == "off" ]] && exit 0
+[[ "${3:-0}" == "1" ]] || exit 0
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF")/../../../.." && pwd)"
+PYTHONPATH="$ROOT/py${PYTHONPATH:+:$PYTHONPATH}" \
+  python3 -m wrkslots.targetroute ensure --checkout "$PWD" --best-effort >&2 || true
+exit 0

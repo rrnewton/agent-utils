@@ -1,7 +1,9 @@
 # --- build outputs (produced by ./setup) ---
 # top-level convenience symlink -> the tracked common dispatcher
 /bin
-/rs/target/
+# No trailing slash on the two target patterns: a target routed into the central build cache
+# (#3472) is a symlink, and a directory-only pattern does not match a symlink.
+/rs/target
 /rs/.agent-utils-locks/
 /rs/.agent-utils-snapshots/
 
@@ -41,7 +43,7 @@ ignored/
 # --- vibe-talk (Discord/voice bridge service) ---
 # Its own build tree: vibe-talk is outside the rs/ workspace and has its own target dir. Keep the
 # wildcard so ignored artifacts left in a pre-rename checkout remain ignored after an update.
-/*-talk/target/
+/*-talk/target
 # A filled-in configuration holds the Discord bot token and this server's API tokens.
 # Only vibe-talk.example.toml is tracked; a real one must never be committed.
 /*-talk/*-talk.toml

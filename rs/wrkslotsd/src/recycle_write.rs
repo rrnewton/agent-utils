@@ -2277,6 +2277,7 @@ fn cache_directories(ctx: &Ctx, path: &Path, name: &str, source: Option<&Path>) 
     let mounts = read_plan_mounts();
     let mut budget = PlanBudget::unlimited();
     let (found, error) = plan_one_checkout(
+        &ctx.config,
         path,
         &cache_globs_for(&ctx.config, name),
         name,
@@ -2921,6 +2922,20 @@ fn judge_repository(
         .filter(|v| !v.is_empty())
         .map(str::to_string)
         .collect();
+    // An exact routed link (#3472) is a kept cache link: its store lives in
+    // the build cache root, so recycle neither archives nor refuses it. The
+    // clean keeps it exactly as it keeps a provisioned symlink, and the
+    // journal records it among the kept symlinks.
+    let routed: Vec<(String, String)> = raw_ignored
+        .iter()
+        .map(|name| name.trim_end_matches('/'))
+        .filter(|clean| crate::routed_link::exact_routed_link(&ctx.config, repo_path, clean))
+        .filter_map(|clean| {
+            std::fs::read_link(repo_path.join(clean))
+                .ok()
+                .map(|target| (clean.to_string(), target.to_string_lossy().into_owned()))
+        })
+        .collect();
     for name in &raw_ignored {
         let clean = name.trim_end_matches('/');
         if clean
@@ -2966,6 +2981,7 @@ fn judge_repository(
                 .iter()
                 .any(|entry| path_within_relative(clean, entry))
             || kept.iter().any(|entry| path_within_relative(clean, entry))
+            || routed.iter().any(|(link, _)| link == clean)
         {
             continue;
         }
@@ -3023,6 +3039,11 @@ fn judge_repository(
             ))
         })?;
         symlinks.push((link.to_string(), target.to_string_lossy().into_owned()));
+    }
+    for entry in routed {
+        if !symlinks.iter().any(|(link, _)| *link == entry.0) {
+            symlinks.push(entry);
+        }
     }
     let Some(target_commit) = targets.get(relative).cloned() else {
         return refusal(format!(
@@ -3735,6 +3756,7 @@ fn hook_skip_reason(stderr: &str) -> Option<String> {
 /// Snapshot one checkout into `snapshots` and the journal, in plan
 /// order, ready for the caller's next journal write.
 fn record_snapshot(
+    config: &Value,
     journal: &mut Map<String, Value>,
     snapshots: &mut BTreeMap<String, Value>,
     plans: &[CheckoutPlan],
@@ -3744,7 +3766,7 @@ fn record_snapshot(
     let Some(plan) = plans.iter().find(|entry| entry.name == name) else {
         return refusal(format!("recycle plan names no checkout {name}"));
     };
-    snapshots.insert(name.to_string(), tree_snapshot(&paths[name], plan)?);
+    snapshots.insert(name.to_string(), tree_snapshot(config, &paths[name], plan)?);
     journal.insert(
         "provisioning_snapshots".to_string(),
         Value::Array(
@@ -3808,7 +3830,7 @@ fn run_hooks(
             ));
             journal.insert("hook_progress".to_string(), json!(step + 1));
             journal.insert("hook_failure".to_string(), Value::Null);
-            record_snapshot(journal, snapshots, plans, paths, name)?;
+            record_snapshot(&ctx.config, journal, snapshots, plans, paths, name)?;
             ctx.write_journal(journal)?;
             continue;
         }
@@ -3878,7 +3900,7 @@ fn run_hooks(
                 attempt["status"] = json!("failed-to-start");
                 attempt["detail"] = json!(error.to_string());
                 journal.insert("hook_failure".to_string(), attempt);
-                record_snapshot(journal, snapshots, plans, paths, name)?;
+                record_snapshot(&ctx.config, journal, snapshots, plans, paths, name)?;
                 ctx.write_journal(journal)?;
                 return refusal(format!(
                     "post-provision hook {} for checkout {name} could not start: {error}; slot \
@@ -3901,7 +3923,7 @@ fn run_hooks(
             attempt["status"] = json!("failed");
             attempt["returncode"] = json!(returncode);
             journal.insert("hook_failure".to_string(), attempt);
-            record_snapshot(journal, snapshots, plans, paths, name)?;
+            record_snapshot(&ctx.config, journal, snapshots, plans, paths, name)?;
             ctx.write_journal(journal)?;
             if !stdout.is_empty() {
                 ctx.note("post-provision hook stdout:");
@@ -3930,7 +3952,7 @@ fn run_hooks(
         }
         journal.insert("hook_progress".to_string(), json!(step + 1));
         journal.insert("hook_failure".to_string(), Value::Null);
-        record_snapshot(journal, snapshots, plans, paths, name)?;
+        record_snapshot(&ctx.config, journal, snapshots, plans, paths, name)?;
         ctx.write_journal(journal)?;
     }
     Ok(())
@@ -4152,7 +4174,11 @@ fn verify_archives(inputs: &Inputs) -> R<()> {
 /// and the next finish would refuse it as changed; an entry that's an
 /// ancestor of a cache goes too, because recording it would fingerprint
 /// the cache inside it.
-fn snapshot_recycled_provisioned(path: &Path, plan: &CheckoutPlan) -> R<Vec<Value>> {
+fn snapshot_recycled_provisioned(
+    config: &Value,
+    path: &Path,
+    plan: &CheckoutPlan,
+) -> R<Vec<Value>> {
     let caches: Vec<String> = plan
         .repositories
         .iter()
@@ -4201,7 +4227,18 @@ fn snapshot_recycled_provisioned(path: &Path, plan: &CheckoutPlan) -> R<Vec<Valu
     Ok(entries
         .into_iter()
         .filter(|entry| {
+            let root = path;
             let path = text(entry, "path");
+            // A routed link (#3472) is a kept cache link, never provisioned
+            // output: recording it would make the next finish refuse a
+            // `cargo clean`, which removes the link until the next build. Only an
+            // EXACT link: a foreign link a hook made is provisioned output and
+            // stays recorded.
+            if text(entry, "kind") == "symlink"
+                && crate::routed_link::exact_routed_link(config, root, path)
+            {
+                return false;
+            }
             !caches
                 .iter()
                 .any(|cache| path_within_relative(path, cache) || path_within_relative(cache, path))
@@ -4252,7 +4289,7 @@ fn describe_snapshot_path(name: &str, base: &Path, relative: &str) -> R<Value> {
 /// Kept caches stay out, as they are before the hooks, and contents
 /// inside an unpopulated gitlink aren't here either: no status line
 /// names them, so that judgement runs beside this one.
-fn tree_snapshot(path: &Path, plan: &CheckoutPlan) -> R<Value> {
+fn tree_snapshot(config: &Value, path: &Path, plan: &CheckoutPlan) -> R<Value> {
     let planned: BTreeMap<&str, &RepoPlan> = plan
         .repositories
         .iter()
@@ -4345,7 +4382,7 @@ fn tree_snapshot(path: &Path, plan: &CheckoutPlan) -> R<Value> {
     }
     Ok(json!({
         "checkout": plan.name,
-        "provisioned": snapshot_recycled_provisioned(path, plan)?,
+        "provisioned": snapshot_recycled_provisioned(config, path, plan)?,
         "repositories": repositories,
     }))
 }
@@ -4555,6 +4592,7 @@ fn snapshot_difference(
 
 /// Hold one checkout to its journaled snapshot, touching nothing.
 fn assert_snapshot(
+    config: &Value,
     path: &Path,
     plan: &CheckoutPlan,
     expected: &Value,
@@ -4582,7 +4620,7 @@ fn assert_snapshot(
         }
         assert_kept_paths(repo, &repo_path)?;
     }
-    let current = tree_snapshot(path, plan)?;
+    let current = tree_snapshot(config, path, plan)?;
     if let Some(difference) =
         snapshot_difference(expected, &current, resume, submodule_update_running)
     {
@@ -4623,7 +4661,7 @@ fn verify_recycled_checkouts(
                 text(&checkout, "name")
             ));
         };
-        let current = assert_snapshot(&path, plan, expected, false, false)?;
+        let current = assert_snapshot(&ctx.config, &path, plan, expected, false, false)?;
         if current["provisioned"] != Value::Array(items(&checkout, "provisioned")) {
             return refusal(format!(
                 "checkout {} no longer holds the provisioned paths its final row records; the \
@@ -4899,7 +4937,7 @@ fn assert_switched_tree(
                                 provisioned by this run. remedy: preserve or remove those \
                                 contents, then run 'wrkslots recover'";
     if let (Some(snapshot), false) = (snapshot, running) {
-        assert_snapshot(path, plan, snapshot, true, update_running)?;
+        assert_snapshot(&ctx.config, path, plan, snapshot, true, update_running)?;
         return Ok(());
     }
     if running {
@@ -5389,12 +5427,26 @@ fn execute(
             // update couldn't move last time.
             for checkout in &tentative {
                 let name = text(checkout, "name").to_string();
-                record_snapshot(journal, &mut snapshots, &inputs.checkouts, &paths, &name)?;
+                record_snapshot(
+                    &ctx.config,
+                    journal,
+                    &mut snapshots,
+                    &inputs.checkouts,
+                    &paths,
+                    &name,
+                )?;
                 journal.insert("submodule_update_running".to_string(), json!(name));
                 ctx.write_journal(journal)?;
                 update_submodules(&paths[&name]);
                 interrupt_for_test("during-recycle-submodule-update");
-                record_snapshot(journal, &mut snapshots, &inputs.checkouts, &paths, &name)?;
+                record_snapshot(
+                    &ctx.config,
+                    journal,
+                    &mut snapshots,
+                    &inputs.checkouts,
+                    &paths,
+                    &name,
+                )?;
                 journal.insert("submodule_update_running".to_string(), Value::Null);
                 ctx.write_journal(journal)?;
             }

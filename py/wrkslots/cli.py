@@ -40760,9 +40760,14 @@ def _describe_provisioned(base: Path, relative: str) -> ProvisionedPath:
 
 
 def _snapshot_provisioned(
-    checkout: Checkout, path: Path, vcs: _GitVcs
+    config: Config, checkout: Checkout, path: Path, vcs: _GitVcs
 ) -> tuple[ProvisionedPath, ...]:
-    """Record every untracked/ignored path provisioning made (#1369)."""
+    """Record every untracked/ignored path provisioning made (#1369).
+
+    An exact routed target link (#3472) is never recorded: a post-checkout hook
+    routes a slot while it is created, and the next ``cargo clean`` removes the
+    link, which finish would then refuse as a changed provisioned path.
+    """
     roots: list[tuple[str, Path]] = [("", path)]
     for submodule in vcs.initialized_submodules(path):
         roots.append((submodule, path / submodule))
@@ -40778,6 +40783,8 @@ def _snapshot_provisioned(
             relative = f"{prefix}/{found}" if prefix else found
             relative = relative.rstrip("/")
             if relative in entries:
+                continue
+            if _exact_routed_link(config, path.joinpath(*relative.split("/"))):
                 continue
             try:
                 entries[relative] = _describe_provisioned(path, relative)
@@ -44391,7 +44398,9 @@ def _assert_checkout_safe(
         vcs,
         _cache_globs_for(config, checkout.name),
     )
-    status = vcs.status(path, _cache_globs_for(config, checkout.name))
+    status = _status_outside_routed_links(
+        config, path, vcs.status(path, _cache_globs_for(config, checkout.name))
+    )
     nested_prefixes: list[str] = []
     if status and accounting:
         # A nested linked worktree is a checkout boundary, not dirt: its
@@ -44418,6 +44427,7 @@ def _assert_checkout_safe(
     for entry in checkout.provisioned:
         if not _provisioned_unchanged(path, entry):
             raise _provisioned_changed_refusal(checkout.name, entry)
+    _assert_no_foreign_cache_link(config, checkout, path, nested_prefixes, tolerated_provisioned)
     if expected_ignored is not None:
         # A remove recheck of a finish-recorded decision (#1686): the
         # ignored files must still be exactly what finish recorded.
@@ -51143,6 +51153,100 @@ class _IgnoredFile:
         }
 
 
+def _exact_routed_link(config: Config, link: Path) -> bool:
+    """Whether ``link`` is exactly a Cargo target route link (#3472).
+
+    A routed checkout keeps its build output in the central build cache and
+    holds only a symlink named ``target``.  That link is a fact both editions
+    know: it is the link ``python3 -m wrkslots.targetroute ensure`` makes,
+    meaning its lexical target is the store this configuration derives for
+    that checkout and route, in a tree root whose marker, when there is one,
+    names that checkout.  Nothing is followed, so a link whose store is gone
+    is still exact.  Any other symlink (foreign, copied, moved, in another
+    checkout's root, a corrupt marker) is not, and keeps its refusals.  The
+    enclosing checkouts are tried nearest first: a nested worktree and an
+    initialized submodule each carry their own routes.
+    """
+
+    if link.name != "target":
+        return False
+    try:
+        if not stat.S_ISLNK(os.lstat(link).st_mode):
+            return False
+    except OSError:
+        return False
+    from wrkslots import targetroute
+
+    base = _build_cache_base(config)
+    if base is None:
+        return False
+    return targetroute.routed_link_in(
+        link, base=base, project_slug=_build_cache_project_slug(config), slots=config.worktrees
+    )
+
+
+def _status_outside_routed_links(config: Config, root: Path, status: str) -> str:
+    """Drop porcelain-v2 ``! <path>`` and ``? <path>`` lines that are exact routed links (#3472).
+
+    An exact routed link is the kept cache link it is, not ignored work, and a
+    fact both editions know whether or not an ignore rule still covers it; any
+    other line, a foreign symlink included, stays and still blocks.
+    """
+
+    kept: list[str] = []
+    for line in status.splitlines():
+        if line.startswith(("! ", "? ")):
+            relative = line[2:].rstrip("/")
+            if relative and _exact_routed_link(config, root.joinpath(*relative.split("/"))):
+                continue
+        kept.append(line)
+    return "\n".join(kept) + ("\n" if kept else "")
+
+
+def _assert_no_foreign_cache_link(
+    config: Config,
+    checkout: Checkout,
+    path: Path,
+    nested_prefixes: Sequence[str],
+    tolerated: Sequence[str] = (),
+) -> None:
+    """Refuse a symlink at a configured cache path that is not a routed target link (#3472).
+
+    Finish's status pathspecs exclude the configured cache globs before anyone
+    judges what sits there, so a foreign symlink under a glob finished clean while
+    audit, recycle and remove refused it.  An exact routed link stays fine.
+    """
+
+    globs = _cache_globs_for(config, checkout.name)
+    if not globs:
+        return
+    try:
+        expanded = _expand_cache_globs(path, globs, None)
+    except (OSError, ValueError):
+        return
+    for _pattern, matches in expanded:
+        for candidate in matches:
+            absolute = candidate.absolute()
+            if not absolute.is_symlink() or _exact_routed_link(config, absolute):
+                continue
+            try:
+                relative = absolute.relative_to(path.absolute()).as_posix()
+            except ValueError:
+                continue
+            if any(_path_within_relative(relative, prefix) for prefix in nested_prefixes):
+                continue
+            if any(_path_within_relative(relative, entry) for entry in tolerated):
+                # Provisioning recorded this link and it is exactly as recorded: finish
+                # already judged it, and refusing it would leave no legal next step
+                # (removing it is a changed provisioned path).
+                continue
+            raise Refusal(
+                f"checkout {checkout.name} holds a symlink at a configured cache path that is "
+                f"not a routed link: {relative}; a cache glob can't judge a link, so remove it "
+                "or route it with the target-route tool, then rerun finish"
+            )
+
+
 def _ignored_path_is_cache(
     config: Config,
     checkout: Checkout,
@@ -51155,11 +51259,15 @@ def _ignored_path_is_cache(
     This is the cache definition ``clean-caches`` uses: the configured
     cache globs for the checkout (``_cache_globs_for``), a checkout's own
     cargo ``target`` when no per-repository cache policy is configured
-    (#1042), and any marker-proven nested cargo target.  The caller
-    memoises the marker probes in ``cargo_targets`` because one cache can
-    hold many files.
+    (#1042), an exact routed target link (#3472), and any marker-proven
+    nested cargo target.  The caller memoises the marker probes in
+    ``cargo_targets`` because one cache can hold many files.
     """
 
+    if relative.rsplit("/", 1)[-1] == "target" and _exact_routed_link(
+        config, checkout_path.joinpath(*relative.split("/"))
+    ):
+        return True
     if any(
         _cache_glob_contains_path(pattern, relative)
         for pattern in _cache_globs_for(config, checkout.name)
@@ -65035,7 +65143,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 dataclasses.replace(
                     item,
                     provisioned=_snapshot_provisioned(
-                        item, _stored_path(config, item.path, "checkout path"), vcs
+                        config, item, _stored_path(config, item.path, "checkout path"), vcs
                     ),
                 )
                 for item in created
@@ -69439,6 +69547,7 @@ def _recycle_admission(
                 ignored.append((repo_checkout.name, repo_checkout, repo_path, archives))
             archive_paths = {entry.path for entry in archives}
             cargo_targets: dict[str, bool] = {}
+            routed_links: list[str] = []
             for name in raw_ignored:
                 clean_name = name.rstrip("/")
                 if (
@@ -69446,6 +69555,11 @@ def _recycle_admission(
                     or any(_path_within_relative(clean_name, entry) for entry in tolerated)
                     or any(_path_within_relative(clean_name, entry) for entry in kept)
                 ):
+                    continue
+                if _exact_routed_link(config, repo_path.joinpath(*clean_name.split("/"))):
+                    # A routed target link (#3472) is kept through the clean like
+                    # a provisioned symlink: its store lies outside the checkout.
+                    routed_links.append(clean_name)
                     continue
                 # A marker-proven cargo target the depth-bounded walk
                 # missed is still a cache to keep, not cruft to lose.
@@ -69491,6 +69605,11 @@ def _recycle_admission(
                         "is no longer a symlink; preserve the slot for inspection"
                     )
                 symlinks.append((link_path, os.readlink(full)))
+            for routed in routed_links:
+                if all(existing != routed for existing, _target in symlinks):
+                    symlinks.append(
+                        (routed, os.readlink(repo_path.joinpath(*routed.split("/"))))
+                    )
             target_commit = targets.get(relative)
             if target_commit is None:
                 raise Refusal(
@@ -69730,7 +69849,7 @@ def _verify_recycle_archives(config: Config, inputs: _RecycleJournalInputs) -> N
 
 
 def _recycle_snapshot_provisioned(
-    checkout: Checkout, path: Path, vcs: _GitVcs, plan: _RecycleCheckoutPlan
+    config: Config, checkout: Checkout, path: Path, vcs: _GitVcs, plan: _RecycleCheckoutPlan
 ) -> tuple[ProvisionedPath, ...]:
     """What provisioning made, minus everything a kept cache explains.
 
@@ -69748,7 +69867,7 @@ def _recycle_snapshot_provisioned(
     ]
     return tuple(
         entry
-        for entry in _snapshot_provisioned(checkout, path, vcs)
+        for entry in _snapshot_provisioned(config, checkout, path, vcs)
         if not any(
             _path_within_relative(entry.path, cache)
             or _path_within_relative(cache, entry.path)
@@ -69773,7 +69892,7 @@ def _recycle_describe(name: str, base: Path, relative: str) -> dict[str, object]
 
 
 def _recycle_tree_snapshot(
-    checkout: Checkout, path: Path, vcs: _GitVcs, plan: _RecycleCheckoutPlan
+    config: Config, checkout: Checkout, path: Path, vcs: _GitVcs, plan: _RecycleCheckoutPlan
 ) -> dict[str, object]:
     """One switched checkout as provisioning left it.
 
@@ -69869,7 +69988,7 @@ def _recycle_tree_snapshot(
         "checkout": plan.name,
         "provisioned": [
             _provisioned_to_obj(entry)
-            for entry in _recycle_snapshot_provisioned(checkout, path, vcs, plan)
+            for entry in _recycle_snapshot_provisioned(config, checkout, path, vcs, plan)
         ],
         "repositories": repositories,
     }
@@ -70013,6 +70132,7 @@ def _recycle_snapshot_difference(
 
 
 def _assert_recycle_snapshot(
+    config: Config,
     checkout: Checkout,
     path: Path,
     vcs: _GitVcs,
@@ -70043,7 +70163,7 @@ def _assert_recycle_snapshot(
                 refusal_class="operator",
             )
         _assert_recycle_kept_paths(repo, repo_path)
-    current = _recycle_tree_snapshot(checkout, path, vcs, plan)
+    current = _recycle_tree_snapshot(config, checkout, path, vcs, plan)
     difference = _recycle_snapshot_difference(
         expected,
         current,
@@ -70086,7 +70206,7 @@ def _verify_recycled_checkouts(
     for checkout, plan in zip(record.checkouts, plans, strict=True):
         path = _stored_path(config, checkout.path, "checkout path")
         current = _assert_recycle_snapshot(
-            checkout, path, vcs, plan, snapshots[checkout.name]
+            config, checkout, path, vcs, plan, snapshots[checkout.name]
         )
         if current["provisioned"] != [
             _provisioned_to_obj(entry) for entry in checkout.provisioned
@@ -70278,6 +70398,7 @@ def _assert_recycle_switched_tree(
     )
     if snapshot is not None and not running:
         _assert_recycle_snapshot(
+            config,
             checkout,
             path,
             vcs,
@@ -70666,7 +70787,7 @@ def _recycle_execute(
         def record_snapshot(item: Checkout) -> None:
             plan_item = next(entry for entry in inputs.checkouts if entry.name == item.name)
             snapshots[item.name] = _recycle_tree_snapshot(
-                item, paths[item.name], vcs, plan_item
+                config, item, paths[item.name], vcs, plan_item
             )
             journal["provisioning_snapshots"] = [
                 snapshots[entry.name]
@@ -76873,6 +76994,11 @@ def _cache_directories_for_path(
                     raise Refusal(
                         f"cache glob {pattern!r} escaped checkout {checkout_path}"
                     )
+                if _exact_routed_link(config, absolute):
+                    # The routed link is the checkout's whole footprint of this
+                    # cache (#3472): its store lies outside the checkout, so there
+                    # is no directory here to measure, clear or keep.
+                    continue
                 _ensure_no_symlink_components(checkout_path, absolute, "cache path")
                 _ensure_no_mount_components(checkout_path, absolute, "cache path")
                 _assert_no_mountinfo_crossing(checkout_path, absolute, "cache path")
@@ -82634,9 +82760,14 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             build_bytes = 0
             cargo_bytes = 0
             buck_out_bytes = 0
+            routed_target_bytes = 0
             if build_root is not None and hold is None and slot not in excluded_set:
                 cargo_bytes = _tree_allocated_bytes(build_root / "cargo")
                 buck_out_bytes = _tree_allocated_bytes(build_root / "buck-out")
+                # The stores behind routed target links (#3472) are reported, never
+                # cleared here: a live checkout points into them, so they go with
+                # the slot's removal (or `targetroute remove`).
+                routed_target_bytes = _tree_allocated_bytes(build_root / "trees")
                 build_bytes = cargo_bytes + buck_out_bytes
                 if build_bytes and slot in selected and slot not in gate_by_slot:
                     action = "REMOVED"
@@ -82666,6 +82797,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                     "build_cache_bytes": build_bytes,
                     "cargo_bytes": cargo_bytes,
                     "buck_out_bytes": buck_out_bytes,
+                    "routed_target_bytes": routed_target_bytes,
                     "registered": cache_slot.state == "active",
                     "state": cache_slot.state,
                     "cache_error": cache_error,
@@ -106684,7 +106816,7 @@ def _recover_create(
             dataclasses.replace(
                 item,
                 provisioned=_snapshot_provisioned(
-                    item, _stored_path(config, item.path, "checkout path"), vcs
+                    config, item, _stored_path(config, item.path, "checkout path"), vcs
                 ),
             )
             for item in created

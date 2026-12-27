@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# cargo shim (#3472 target-output-enforcement): refuse a misplaced Cargo target, then run the real Cargo.
+#
+# Put this directory first on a lane's PATH. Before a Cargo command that may write a target directory
+# (build, check, test, run, package, `install --path`, an external subcommand, ...), the guard in
+# py/wrkslots/targetroute.py places the Cargo workspace of the call in its slot, makes sure its
+# `target` is a link into the central build cache (creating or repairing the link, which `cargo clean`
+# and `git clean -fdx` remove), and refuses by name, exit 3, when a real directory sits where the link
+# belongs or a target directory is set inside the checkout but off the route (`--target-dir`,
+# `--config build.target-dir=...`, `CARGO_TARGET_DIR`, a `.cargo/config.toml`). `cargo clean` and the
+# commands that never build (--version, fmt, metadata, ...) pass straight through. It leaves alone any
+# call it cannot place: no workspace, not inside a slot, a target directory outside the checkout, or
+# WRKSLOTS_TARGET_ROUTE=off (the rollback switch). An internal failure of the guard warns and builds
+# anyway; only a named refusal stops the build.
+#
+# NOT covered: a Cargo alias whose expansion carries a `--target-dir` (the guard sees the alias name,
+# not its expansion); a `--config <file>.toml` that sets `build.target-dir`; a build script or test
+# binary that runs the Cargo named by the `CARGO` variable Cargo exports (a plain `cargo` through PATH
+# is guarded, nested or not); and a Cargo that nothing puts this directory in front of. `python3 -m
+# wrkslots.targetroute check` finds what slipped past.
+#
+# Two copies of this shim on PATH (a harness copy and a slot copy) must not exec each other: a copy is
+# recognized by its second line and skipped, and the guard asks the real Cargo by absolute path. The
+# shim sets no variable for the Cargo it runs, so every nested call is guarded like the first.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF")/../../.." && pwd)"
+
+REAL=""
+IFS=: read -r -a DIRS <<<"${PATH:-}"
+for dir in "${DIRS[@]}"; do
+  [[ -n "$dir" ]] || continue
+  candidate="$dir/cargo"
+  [[ -f "$candidate" && -x "$candidate" ]] || continue
+  [[ "$(readlink -f "$candidate")" == "$SELF" ]] && continue
+  # Read only the head of the file and drop NUL bytes: the real Cargo is usually a binary, and the shell
+  # warns about a NUL in a command substitution on every call.
+  second="$(head -c 256 "$candidate" 2>/dev/null | sed -n '2p' | tr -d '\0' || true)"
+  if [[ "$second" == "# cargo shim (#3472 target-output-enforcement)"* ]]; then
+    continue
+  fi
+  REAL="$candidate"
+  break
+done
+if [[ -z "$REAL" ]]; then
+  echo "cargo shim: no real cargo found on PATH" >&2
+  exit 127
+fi
+
+if [[ "${WRKSLOTS_TARGET_ROUTE:-}" != "off" ]]; then
+  rc=0
+  PYTHONPATH="$ROOT/py${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 -m wrkslots.targetroute guard --real-cargo "$REAL" --cwd "$PWD" -- "$@" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) exit 3 ;;
+    *) echo "cargo shim: the target-route guard failed ($rc); building anyway" >&2 ;;
+  esac
+fi
+exec "$REAL" "$@"

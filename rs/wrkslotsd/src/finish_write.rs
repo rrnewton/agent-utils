@@ -1321,6 +1321,69 @@ pub(crate) fn assert_cache_policy_untracked(
     Ok(())
 }
 
+/// A symlink that sits at a path a cache glob names is judged by nothing else
+/// (the status above excludes cache-glob paths before anyone reads them), so a
+/// foreign link there would finish clean. Refuse it by name; an exact routed
+/// link (#3472) is the kept cache link it is and passes. Only a symlink that a
+/// glob matches whole is considered: a link deeper inside a cache directory is
+/// the cache's own.
+fn assert_no_foreign_link_at_cache_path(
+    config: &Value,
+    path: &Path,
+    name: &str,
+    globs: &[String],
+    tolerated: &[String],
+    nested_prefixes: &[String],
+) -> Result<()> {
+    if globs.is_empty() {
+        return Ok(());
+    }
+    // The cache paths are enumerated on the filesystem, as the Python edition does: git
+    // collapses an ignored parent directory into one status line and would never name a
+    // link below it.
+    let mut budget = crate::audit_state::PlanBudget::unlimited();
+    let Ok(expanded) = crate::audit_state::expand_cache_globs(path, globs, &mut budget) else {
+        return Ok(());
+    };
+    let within = |relative: &str, prefix: &str| {
+        let prefix = prefix.trim_end_matches('/');
+        relative == prefix || relative.starts_with(&format!("{prefix}/"))
+    };
+    for matches in expanded {
+        for candidate in matches {
+            let is_link = std::fs::symlink_metadata(&candidate)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false);
+            if !is_link {
+                continue;
+            }
+            let Ok(relative_path) = candidate.strip_prefix(path) else {
+                continue;
+            };
+            let relative = relative_path.to_string_lossy().into_owned();
+            if crate::routed_link::exact_routed_link(config, path, &relative) {
+                continue;
+            }
+            // Provisioning recorded this link and it is exactly as recorded: finish
+            // already judged it, and refusing it would leave no legal next step (removing it
+            // is a changed provisioned path).
+            if tolerated.iter().any(|entry| within(&relative, entry)) {
+                continue;
+            }
+            if nested_prefixes
+                .iter()
+                .any(|prefix| within(&relative, prefix))
+            {
+                continue;
+            }
+            return Err(format!(
+                "checkout {name} holds a symlink at a configured cache path that is not a routed link: {relative}; a cache glob can't judge a link, so remove it or route it with the target-route tool, then rerun finish"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn cache_globs_for(config: &Value, checkout_name: &str) -> Vec<String> {
     let mut selected: Vec<String> = Vec::new();
     if let Some(items) = config.get("cache_globs").and_then(Value::as_array) {
@@ -3110,8 +3173,15 @@ pub(crate) fn initialized_submodules(path: &Path) -> Result<Vec<String>> {
     Ok(result)
 }
 
-/// Record every untracked/ignored path provisioning made (#1369).
-pub(crate) fn snapshot_provisioned(path: &Path) -> Result<Vec<Value>> {
+/// Record every untracked/ignored path provisioning made (#1369), except an
+/// exact routed target link (#3472): that link is a kept cache link, and
+/// recording it would make the next finish refuse a `cargo clean`, which
+/// removes it until the next build. A foreign link a hook made stays recorded.
+pub(crate) fn snapshot_provisioned(
+    cfg: &crate::active_state::Cfg,
+    path: &Path,
+) -> Result<Vec<Value>> {
+    let settings = crate::routed_link::Settings::from_cfg(cfg);
     let mut roots: Vec<(String, PathBuf)> = vec![(String::new(), path.to_path_buf())];
     for submodule in initialized_submodules(path)? {
         roots.push((submodule.clone(), path.join(submodule)));
@@ -3146,6 +3216,11 @@ pub(crate) fn snapshot_provisioned(path: &Path) -> Result<Vec<Value>> {
                 continue;
             }
             if let Ok(entry) = describe_provisioned(path, &relative) {
+                if entry.get("kind").and_then(Value::as_str) == Some("symlink")
+                    && crate::routed_link::exact_routed_link_with(&settings, path, &relative)
+                {
+                    continue;
+                }
                 seen.push(relative);
                 entries.push(entry);
             }
@@ -3516,6 +3591,9 @@ pub(crate) fn assert_checkout_safe_judged(
     }
     let status_refs: Vec<&str> = status_args.iter().map(String::as_str).collect();
     let mut status = git(&path, &status_refs)?;
+    // An exact routed link (#3472) is the kept cache link it is, not
+    // ignored content; any other ignored symlink still reads as before.
+    status = crate::routed_link::status_outside_routed_links(config, &path, &status);
     let mut nested_prefixes: Vec<String> = Vec::new();
     if accounting.is_some() && !status.is_empty() {
         // A nested linked worktree is a checkout boundary, not dirt (#1364).
@@ -3563,6 +3641,14 @@ pub(crate) fn assert_checkout_safe_judged(
             return Err(provisioned_changed_refusal(&name, entry));
         }
     }
+    assert_no_foreign_link_at_cache_path(
+        config,
+        &path,
+        &name,
+        &globs,
+        &tolerated,
+        &nested_prefixes,
+    )?;
     if let Some(expected) = expected {
         // A remove recheck of a finish-recorded decision (#1686).
         let collected = crate::remove_write::ignored_files_outside_caches(config, &name, &path)?;
