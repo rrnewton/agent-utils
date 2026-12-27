@@ -9,7 +9,6 @@ Endpoints:
   POST /api/register           Validate worker + SSH key, update authorized_keys,
                                mint one-time worker-only token (auth required)
   GET  /downloads/install.sh   Linux interactive pairing installer (+ X-Content-Sha256)
-  GET  /downloads/install.ps1  PowerShell interactive pairing installer (+ X-Content-Sha256)
   GET  /downloads/farmd        Configured Linux farmd binary (+ X-Content-Sha256)
   GET  /downloads/farmd.exe    Configured Windows farmd client (+ X-Content-Sha256)
   GET  /farm                   Fleet dashboard: workers, load history, job statistics
@@ -79,7 +78,6 @@ class PortalConfig:
     release_keys: tuple[str, ...] = ()
     owners_dir: Optional[Path] = None
     install_sh_path: Path = HERE / "install-worker.sh"
-    install_ps1_path: Path = HERE / "install-worker.ps1"
     ui_html_path: Path = HERE / "ui.html"
     fleet_html_path: Path = HERE / "fleet.html"
 
@@ -384,7 +382,7 @@ def encode_connection_code(
 
 
 def build_install_commands(cfg: PortalConfig, worker_name: str, farmd_sha256: Optional[str]) -> dict[str, str]:
-    """Build copy-pasteable Linux and PowerShell installer commands (never containing the token)."""
+    """Build the copy-pasteable installer command (never containing the token)."""
     base = cfg.portal_url.rstrip("/")
     linux_args = [
         "--portal-url",
@@ -402,33 +400,16 @@ def build_install_commands(cfg: PortalConfig, worker_name: str, farmd_sha256: Op
         linux_args += ["--ssh-fingerprint", cfg.ssh_host_fingerprint]
     if farmd_sha256:
         linux_args += ["--farmd-sha256", farmd_sha256]
+    for key in cfg.release_keys:
+        linux_args += ["--release-key", key]
 
     linux_cmd = (
         f"curl -fsSL {shlex.quote(base + '/downloads/install.sh')} -o /tmp/install-worker.sh "
         f"&& bash /tmp/install-worker.sh {shlex.join(linux_args)}"
     )
 
-    def _ps_quote(val: str) -> str:
-        return "'" + val.replace("'", "''") + "'"
-
-    ps_parts = [
-        f"Invoke-WebRequest -UseBasicParsing -Uri {_ps_quote(base + '/downloads/install.ps1')} "
-        "-OutFile \"$env:TEMP\\install-worker.ps1\";",
-        "& \"$env:TEMP\\install-worker.ps1\"",
-        f"-PortalUrl {_ps_quote(base)}",
-        f"-WorkerName {_ps_quote(worker_name)}",
-        f"-SshHost {_ps_quote(cfg.ssh_host)}",
-        f"-SshUser {_ps_quote(cfg.ssh_user)}",
-        f"-ServerKey {_ps_quote(cfg.farmd_server_key)}",
-    ]
-    if cfg.ssh_host_fingerprint:
-        ps_parts.append(f"-SshFingerprint {_ps_quote(cfg.ssh_host_fingerprint)}")
-    if farmd_sha256:
-        ps_parts.append(f"-FarmdSha256 {_ps_quote(farmd_sha256)}")
-
     return {
         "linux": linux_cmd,
-        "windows_powershell": " ".join(ps_parts),
     }
 
 
@@ -688,9 +669,6 @@ class _PortalHandler(BaseHTTPRequestHandler):
         if path == "/downloads/install.sh":
             self._send_file(cfg.install_sh_path, "text/x-shellscript; charset=utf-8", "install-worker.sh")
             return
-        if path == "/downloads/install.ps1":
-            self._send_file(cfg.install_ps1_path, "text/plain; charset=utf-8", "install-worker.ps1")
-            return
         if path == "/downloads/farmd":
             self._send_file(
                 cfg.farmd_download_path,
@@ -811,7 +789,6 @@ class _PortalHandler(BaseHTTPRequestHandler):
                 "farmd_server_key": cfg.farmd_server_key,
                 "downloads": {
                     "install_sh": "/downloads/install.sh",
-                    "install_ps1": "/downloads/install.ps1",
                     "farmd": "/downloads/farmd",
                     "farmd_sha256": farmd_sha256,
                     "farmd_windows": "/downloads/farmd.exe" if farmd_windows_sha256 else None,
@@ -867,6 +844,12 @@ class _PortalHandler(BaseHTTPRequestHandler):
             )
         except Exception as exc:
             LOGGER.error("connection-code mint failed user=%s worker=%s error=%s", user_email, worker_name, exc)
+            if "wrong-role" in str(exc):
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"error": f"The name {worker_name} is already taken. Please choose a different name."},
+                )
+                return
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not mint connection code."})
             return
         code = encode_connection_code(

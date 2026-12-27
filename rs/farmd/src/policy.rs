@@ -1745,6 +1745,13 @@ mod tests {
         assert!(d_light_over.over_limit);
         assert_eq!(d_light_over.reason, "gpu-memory-over-limit");
 
+        // Full defaults to the CPU quota of this test runner, which may
+        // itself be one CPU. Exercise both sides of the two-CPU boundary.
+        p.full.cpus = 1;
+        let limited = evaluate_job_control("full", &p, true, 2000, 4 << 30, 8 << 30, 100);
+        assert!(limited.freeze && limited.over_limit);
+        assert_eq!(limited.reason, "resource-over-mode-limit");
+        p.full.cpus = 2;
         // Up-shift back to Full -> thaws immediately!
         let d_full = evaluate_job_control("full", &p, true, 2000, 4 << 30, 8 << 30, 100);
         assert!(!d_full.freeze);

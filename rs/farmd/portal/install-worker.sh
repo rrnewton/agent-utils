@@ -20,6 +20,7 @@ SSH_KEY="${HOME}/.ssh/farmd-tunnel_ed25519"
 SERVER_KEY="39bec9a304f45aa9bfd9e97a55d67c3a37ab5b7764f5d2b6ba3b9646578f5090"
 FARMD_BIN=""
 FARMD_SHA256=""
+RELEASE_KEYS=()
 AUTOSTART="prompt"
 CONFIG_DIR="${HOME}/.config/farmd"
 STATE_DIR="${HOME}/.local/state/farmd"
@@ -29,6 +30,7 @@ TOKEN_FILE=""
 SOCKET_PATH=""
 SMOKE_SOCKET=""
 SKIP_SYSTEMD=0
+WORKER_STARTED=0
 SKIP_SMOKE=0
 DRY_RUN=0
 
@@ -45,6 +47,8 @@ Options:
   --ssh-known-hosts-line LINE Explicit known_hosts line to pin
   --ssh-key PATH              Worker SSH private key (default: ~/.ssh/farmd-tunnel_ed25519)
   --server-key HEX64          Pinned 64-hex farmd server public key
+  --release-key HEX64         Key that signs farmd releases; without it the worker never
+                              updates itself (repeatable)
   --farmd-bin PATH            Use an existing farmd binary instead of downloading
   --farmd-sha256 HEX64        Expected SHA-256 of the farmd binary
   --autostart=yes|no          Non-interactive override for login autostart prompt
@@ -79,6 +83,8 @@ while [[ $# -gt 0 ]]; do
         --ssh-key=*) SSH_KEY="${1#*=}"; shift ;;
         --server-key) SERVER_KEY="$2"; shift 2 ;;
         --server-key=*) SERVER_KEY="${1#*=}"; shift ;;
+        --release-key) RELEASE_KEYS+=("$2"); shift 2 ;;
+        --release-key=*) RELEASE_KEYS+=("${1#*=}"); shift ;;
         --farmd-bin) FARMD_BIN="$2"; shift 2 ;;
         --farmd-bin=*) FARMD_BIN="${1#*=}"; shift ;;
         --farmd-sha256) FARMD_SHA256="$2"; shift 2 ;;
@@ -121,6 +127,12 @@ if [[ ! "${SERVER_KEY}" =~ ^[0-9a-f]{64}$ ]]; then
     echo "ERROR: --server-key must be 64 lowercase hex characters." >&2
     exit 2
 fi
+for key in ${RELEASE_KEYS[@]+"${RELEASE_KEYS[@]}"}; do
+    if [[ ! "${key}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: --release-key must be 64 lowercase hex characters." >&2
+        exit 2
+    fi
+done
 
 if [[ ! "${SSH_HOST}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$ ]]; then
     echo "ERROR: Invalid --ssh-host '${SSH_HOST}'." >&2
@@ -336,16 +348,28 @@ if [[ ! -f "${WORKER_CONFIG_FILE}" ]]; then
   "disk_bytes": 21474836480,
   "labels": ["x86-64-v3"],
   "veto_file": "${CONFIG_DIR}/VETO",
-  "allowed_submitters": ["newton"],
-  "profiles": {
-    "probe": {
-      "argv": ["/bin/true"],
-      "classes": ["backfill"]
-    }
-  }
+  "allowed_submitters": ["newton"]
 }
 EOF
     chmod 600 "${WORKER_CONFIG_FILE}"
+fi
+# Also into settings from an earlier install: a worker without the key never updates.
+if [[ ${#RELEASE_KEYS[@]} -gt 0 ]]; then
+    python3 - "${WORKER_CONFIG_FILE}" "${RELEASE_KEYS[@]}" <<'EOF' || {
+import json, os, sys
+path, keys = sys.argv[1], sys.argv[2:]
+with open(path, encoding="utf-8") as f:
+    config = json.load(f)
+if config.get("release_keys") != keys:
+    config["release_keys"] = keys
+    with open(path + ".new", "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        json.dump(config, f, indent=2)
+        f.write("\n")
+    os.replace(path + ".new", path)
+EOF
+        echo "ERROR: Could not write the release key into ${WORKER_CONFIG_FILE}. Without it this computer never updates itself." >&2
+        exit 1
+    }
 fi
 
 # 6. Configure login-autostart systemd --user units when requested
@@ -398,7 +422,11 @@ CPUWeight=idle
 IOWeight=1
 MemoryMax=4G
 MemorySwapMax=0
-PrivateNetwork=yes
+# The SSH tunnel owns the Internet connection. A private user namespace
+# here can prevent rootless Podman from creating its own namespace.
+# Allow local sockets and kernel queries only. Jobs also use --network=none.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ExecStartPre=/usr/bin/env podman info --format {{.Host.Security.Rootless}}
 ExecStart=${TARGET_FARMD} worker --config ${WORKER_CONFIG_FILE} --server unix:${SOCKET_PATH} --server-key ${SERVER_KEY} --token-file ${TOKEN_FILE}
 Restart=on-failure
 RestartSec=60
@@ -408,7 +436,11 @@ WantedBy=default.target
 EOF
     if [[ "${SKIP_SYSTEMD}" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
         systemctl --user daemon-reload
-        systemctl --user enable --now farmd-tunnel.service farmd-worker.service
+        if ! systemctl --user enable --now farmd-tunnel.service farmd-worker.service; then
+            echo "ERROR: The tunnel or worker could not start. To see the reason, enter: journalctl --user -u farmd-tunnel -u farmd-worker -n 20" >&2
+            exit 1
+        fi
+        WORKER_STARTED=1
     fi
 fi
 
@@ -443,4 +475,18 @@ echo "farmd binary:       ${TARGET_FARMD}"
 echo "Token file:         ${TOKEN_FILE} (mode 0600)"
 echo "Autostart on login: $([[ ${AUTOSTART_ENABLED} -eq 1 ]] && echo enabled || echo disabled)"
 echo "Smoke test:         ${SMOKE_STATUS}"
+# systemd calls a service started as soon as its program is launched, so look again.
+if [[ "${WORKER_STARTED}" -eq 1 ]]; then
+    sleep 5
+    if systemctl --user is-active --quiet farmd-worker.service; then
+        echo "Worker:             running"
+    else
+        echo "ERROR: The worker does not run, so this computer gets no jobs. To see the reason, enter: journalctl --user -u farmd-worker -n 20" >&2
+        exit 1
+    fi
+fi
+if ! command -v podman >/dev/null 2>&1; then
+    echo "ERROR: This computer can't run farm jobs yet, because Podman is missing. Install it with: sudo apt install podman" >&2
+    exit 1
+fi
 exit "${SMOKE_RC}"

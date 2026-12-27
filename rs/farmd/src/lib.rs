@@ -52,6 +52,8 @@ pub mod executor;
 /// Foreground-aware cgroup governor for a worker.
 #[cfg(not(windows))]
 pub(crate) mod fleet;
+#[cfg(not(windows))]
+mod utilization;
 
 #[cfg(not(windows))]
 pub mod governor;
@@ -66,9 +68,15 @@ pub mod host_store;
 pub mod htcondor;
 /// Direct HTTPS / loopback HTTP client transport and connection codes.
 pub(crate) mod https_wire;
+/// Downloading the image a waiting job needs, within the owner's limits.
+#[cfg(not(windows))]
+pub(crate) mod image_fetch;
 /// Kubelet-style image GC over a proved, quota-bounded cache filesystem.
 #[cfg(not(windows))]
 pub mod image_gc;
+/// The farm server's container images and who may have each one.
+#[cfg(not(windows))]
+pub mod image_store;
 /// Machine-level multi-user Windows client service and session bridge.
 pub(crate) mod machine_service;
 /// Canonical hash-addressed job, profile, and result manifests.
@@ -91,10 +99,11 @@ pub mod quarantine;
 pub mod registration;
 /// The client scheduler trait and the dumb reference backend behind it.
 pub mod scheduler;
+/// Types the client surfaces and the worker both need.
+pub mod self_report;
 /// Queue server and its locked transactions.
 #[cfg(not(windows))]
 pub mod server;
-/// Types the client surfaces and the worker both need.
 pub mod shared;
 /// Pull worker.
 #[cfg(not(windows))]
@@ -541,7 +550,8 @@ pub fn oci_image_digest(image: &str) -> Option<&str> {
 
 /// Soft locality penalty (in equivalent transfer-weight units) when a candidate
 /// worker does not already hold a job's digest-pinned `oci_image` in its local
-/// Podman image store. Never blocks cold workers from matching or claiming.
+/// Podman image store. The reference server grants a container job only to a
+/// worker that holds the image; an HTCondor rank stays a preference.
 pub const OCI_COLD_IMAGE_WEIGHT: u64 = 512 << 20;
 
 /// Check whether a job spec requests GPU/CUDA execution (used by Unix server & worker).
@@ -1392,6 +1402,30 @@ impl OciRunnerAd {
     }
 }
 
+/// A minute of host utilization. Percentages use the whole machine as denominator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineUse {
+    pub(crate) machine: String,
+    pub(crate) at_ms: u64,
+    pub(crate) foreground: u8,
+    pub(crate) background: u8,
+    pub(crate) memory: Option<u8>,
+    pub(crate) disk: Option<u8>,
+    pub(crate) gpu: Option<u8>,
+}
+impl MachineUse {
+    fn valid(&self) -> bool {
+        sha256_id(&self.machine)
+            && self.at_ms != 0
+            && u16::from(self.foreground) + u16::from(self.background) <= 100
+            && [self.memory, self.disk, self.gpu]
+                .into_iter()
+                .flatten()
+                .all(|p| p <= 100)
+    }
+}
+
 /// What a worker advertises on every claim poll, vetoed and full included,
 /// so `queue --explain` reads the same records the claim pass reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1483,6 +1517,70 @@ pub struct Advertisement {
     /// locality ranking. Omitted when empty for wire backward compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cached_oci_digests: Vec<String>,
+    /// Version, update state, and what this machine still lacks. A server
+    /// before 0.66.0 refuses a worker that sends it, so update the server first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_report: Option<self_report::SelfReport>,
+    /// Whole-machine measurements, independent of resource reservations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization: Option<MachineUse>,
+    /// The image this worker is fetching, or why it couldn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageStatus>,
+}
+
+/// An image the farm offers a worker, in the answer to a claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageOffer {
+    /// Digest-pinned reference, as the waiting job names it.
+    pub image: String,
+    /// SHA-256 of the archive.
+    pub sha256: String,
+    /// Size of the archive.
+    pub bytes: u64,
+    /// Size once Podman has unpacked it.
+    pub unpacked_bytes: u64,
+}
+
+impl ImageOffer {
+    #[cfg(not(windows))]
+    pub(crate) fn valid(&self) -> bool {
+        shared::digest_pinned_image(&self.image)
+            && sha256_id(&self.sha256)
+            && (1..=1 << 45).contains(&self.bytes)
+            && (1..=1 << 45).contains(&self.unpacked_bytes)
+    }
+}
+
+/// Longest reason in an [`ImageStatus`].
+pub(crate) const IMAGE_REASON_MAX: usize = 240;
+
+/// How an image download stands on a worker. It names no image.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageStatus {
+    /// One of `downloading | paused | loading | failed`.
+    pub state: String,
+    /// Bytes of the archive that are here.
+    pub done_bytes: u64,
+    /// Size of the archive.
+    pub total_bytes: u64,
+    /// Why it failed, in plain words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ImageStatus {
+    pub(crate) fn valid(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "downloading" | "paused" | "loading" | "failed"
+        ) && self.done_bytes <= self.total_bytes
+            && self.total_bytes <= 1 << 45
+            && self
+                .reason
+                .as_deref()
+                .is_none_or(|r| bounded(r, IMAGE_REASON_MAX))
+    }
 }
 
 impl Advertisement {
@@ -2103,6 +2201,9 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
             !oci.valid()
                 || (oci.limits == shared::LIMITS_WALL_TIMEOUT_ONLY && ad.slots != 1)
         })
+        || ad.utilization.as_ref().is_some_and(|u| !u.valid())
+        || ad.self_report.as_ref().is_some_and(|r| !r.valid())
+        || ad.image.as_ref().is_some_and(|i| !i.valid())
         || ad.cached_oci_digests.len() > 256
         || ad.cached_oci_digests.iter().any(|d| !sha256_id(d))
         || !unique(&ad.cached_oci_digests)
@@ -2135,7 +2236,8 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || !unique(&ad.labels)
         || ad.allowed_submitters.len() > 256
         || ad.allowed_submitters.iter().any(|s| !safe_id(s))
-        || (ad.profiles.is_empty() && ad.oci_runner.is_none())
+        // A worker that can run nothing yet is let in to say what it lacks.
+        || (ad.profiles.is_empty() && ad.oci_runner.is_none() && ad.self_report.is_none())
         || ad.profiles.iter().any(|p| {
             p.placements.is_empty()
                 || p.placements.len() > 2
@@ -2733,6 +2835,7 @@ fn response_caps(verb: &str) -> (u64, u64) {
         "queue" | "memory-loss" | "fleet" => (RESPONSE_BODY_CAP, 0),
         "get-blob" => (HEADER_CAP, BLOB_CAP),
         "get-release" => (HEADER_CAP, self_update::RELEASE_MAX_BYTES),
+        "get-image" => (HEADER_CAP, shared::IMAGE_CHUNK_MAX),
         "get-log" => (HEADER_CAP, 65 << 20),
         "status" | "submit" | "claim" | "cancel" | "hold" | "release" | "reorder" | "report"
         | "report-usage" | "upload" => (4 << 20, 0),

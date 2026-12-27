@@ -75,6 +75,8 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         "quickstart",
         "userguide",
         "token",
+        // The image catalog and distribution policy live in local server state.
+        "image",
         "identity",
         "serve",
         "worker",

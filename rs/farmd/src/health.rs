@@ -1218,6 +1218,9 @@ mod tests {
                 cuda_probe_status: None,
                 oci_runner: None,
                 cached_oci_digests: vec![],
+                self_report: None,
+                utilization: None,
+                image: None,
             },
         }
     }

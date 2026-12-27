@@ -102,6 +102,8 @@ class FleetReader:
 
     def answer(self, route: str, query: dict[str, list[str]]) -> Optional[Reply]:
         """The reply for `/api/fleet/<route>`, or None when there is no such route."""
+        if route == "machines":
+            return self._read("machines")
         if route == "workers":
             return self._workers(query)
         if route not in ("load", "jobs"):

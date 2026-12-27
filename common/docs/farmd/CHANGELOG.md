@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.66.0] - 2026-12-27
+
+### Added
+
+- A desktop CPU worker can reserve threads automatically while the local GPU training lock is held. Backfill jobs start at nice 19.
+
+- The fleet page and `adv fleet machines` show a day of CPU use by machine with background work separate, memory, disk and GPU readings where available, and configurable alarm thresholds.
+
+- Workers with Podman can run digest-pinned images using only machine limits. Only workers approved on the server for a trusted owner may receive private images or run their jobs. Downloads resume after interruption and respect pause, free space, the image cache limit and the owner's speed limit.
+- The fleet page and the local `--show-report` command show the worker version, update check, release key presence, Podman and WSL status.
+
+### Changed
+
+- Upgrade the server first to accept the new worker fields. Web workers pace polling and downloads to leave room for lease renewals. Authenticated worker requests now have a separate allowance from the 60 unanswered challenges per minute per address.
+- Registration installs a worker. The Linux installer checks startup, and the SSH installer stores the release key. The separate PowerShell installer has been removed.
+
 ## [0.65.3] - 2026-12-25
 
 ### Fixed
