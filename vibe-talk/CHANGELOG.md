@@ -25,6 +25,13 @@ How versions move (semver while below 1.0):
   old threads there had replies the server had not read in full. It now says
   "Updated 12:28 · some replies not read yet"; a refresh that did fail, and a
   newest end last read over two minutes ago, still say so.
+- Right after a restart the voice agent answers from the server's own copy. When
+  that copy lacks replies in some thread, it now says it could not check instead
+  of "no unread messages".
+- `find_message` says that replies in threads are not searched, on Discord.
+- A read stretched past 120% that brings no sound at all is reported as that.
+- `run.sh` clears the restart policy of the container it keeps, so that an old
+  one does not start beside the new one after a reboot.
 
 ## 0.27.8 — 2026-12-27
 

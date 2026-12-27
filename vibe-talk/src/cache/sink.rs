@@ -3567,6 +3567,13 @@ impl Sink {
                 .iter()
                 .any(|row| row.content_partial && !excluded.excludes_message(&row.message));
             view.rows.retain(|row| !row.content_partial);
+            // A message withheld from the page is more than a reply not read.
+            if let Some(short) = synthesis
+                .as_mut()
+                .and_then(|synthesis| synthesis.incomplete.as_mut())
+            {
+                short.replies_only &= !partial_withheld;
+            }
             let doubt = if flat_synthesis {
                 None
             } else {

@@ -1231,6 +1231,9 @@ keep_previous() {
     else
         "$ENGINE" rename "$id" "$kept" >/dev/null \
             || die "failed to rename '$CONTAINER_NAME' ($id). Rename it by hand: $ENGINE rename $id $kept"
+        # A policy of "always" would start it again beside the new one after a reboot.
+        "$ENGINE" update --restart=no "$id" >/dev/null 2>&1 \
+            || note "its restart policy could not be cleared; if that is \"always\", remove it once the new one is proven"
     fi
     KEPT_PREVIOUS="$kept"
 }

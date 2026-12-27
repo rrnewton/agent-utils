@@ -6962,6 +6962,9 @@ pub struct ChannelActivity {
     /// Whether a live producer feeds the channel ([`crate::recent::live_fed`]), so that a copy
     /// has had every change since it was read merged in.
     pub fed: bool,
+    /// Whether the copy is known to lack something: a thread's replies not read in full, or a gap.
+    /// Nothing found in it is then not nothing in the channel, however recently it was listed.
+    pub short: bool,
 }
 
 /// How current one channel's part of an [`Activity`] is. `#210 voice-catchup-speed`.
@@ -7435,6 +7438,7 @@ async fn channel_activity(
         .map(|error| OpError::Chat(error).code());
     // A copy the cache's coverage does not prove whole is counted as at least what it shows.
     let mut exact = true;
+    let mut short = false;
     let (messages, whole, currency, as_of, copied_at) = match (known.held, cached) {
         (Some(held), None) => {
             let (currency, copied_at) =
@@ -7451,7 +7455,8 @@ async fn channel_activity(
             (held.messages, held.whole, currency, held.as_of, copied_at)
         }
         (_, Some((copy, proven))) => {
-            exact = proven;
+            short = copy.incomplete.is_some();
+            exact = proven && !short;
             // On the cache's own clock, which dated the listing.
             let cache_now_ms = state
                 .message_cache
@@ -7483,6 +7488,7 @@ async fn channel_activity(
                 as_of: None,
                 copied_at: None,
                 fed,
+                short,
             };
         }
     };
@@ -7516,6 +7522,7 @@ async fn channel_activity(
         as_of,
         copied_at,
         fed,
+        short,
     }
 }
 

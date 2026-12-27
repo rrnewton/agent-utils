@@ -603,7 +603,11 @@ fn stretched(
                     }
                 }
                 Some(Err(error)) => return Some((Err(error), None)),
-                None => return Some((Ok(stretch.finish().into()), None)),
+                // Nothing at all is no audio, and is reported as that, as it is unstretched.
+                None => {
+                    let rest = stretch.finish();
+                    return (!rest.is_empty()).then(|| (Ok(rest.into()), None));
+                }
             }
         }
     })

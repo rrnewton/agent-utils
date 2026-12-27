@@ -2036,6 +2036,10 @@ fn copy_note(
     let fed =
         part.fed && (!matches!(part.currency, ops::Currency::Cached { .. }) || age <= CACHE_FRESH);
     match (failed, fed) {
+        (None, _) if part.short => format!(
+            " NOT COMPLETE: from {what}{at} ({ago}), which lacks some replies in threads; a fresh \
+             read is running behind this answer, so say there may be more, and ask again in a moment."
+        ),
         (None, true) => format!(
             " From {what}{at} ({ago}), with every change the live feed reported since; a fresh read \
              is running behind this answer."
@@ -2053,8 +2057,11 @@ fn copy_note(
 
 /// Whether one channel's part is current enough for "there is nothing" to be true of it: read just
 /// now, or a copy the live feed has kept, read within [`CACHE_FRESH`], whose newest read did not
-/// fail.
+/// fail. Never a copy known to lack some of the channel.
 fn vouched(part: &ops::ChannelActivity) -> bool {
+    if part.short {
+        return false;
+    }
     match part.currency {
         ops::Currency::Current => part.as_of.is_none(),
         ops::Currency::Held { age, failed } | ops::Currency::Cached { age, failed } => {
@@ -2345,10 +2352,11 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     let Some(best) = resolution.best else {
         return Ok(format!(
             "No message in the last {searched} of {} matched \"{}\". Nothing is being guessed at; \
-             ask for a digest or describe it differently.{}",
+             ask for a digest or describe it differently.{}{}",
             info.display_name(),
             query,
-            failed_read_note(state, &info.id)
+            failed_read_note(state, &info.id),
+            threads_apart_note(state, &info.id)
         ));
     };
     let header = format!(
