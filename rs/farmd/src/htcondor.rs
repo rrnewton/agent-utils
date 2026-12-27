@@ -1741,6 +1741,8 @@ impl HtCondorScheduler {
                     labels,
                     profiles,
                     allowed_submitters: vec![],
+                    submitter_limits: Default::default(),
+                    pause_note: None,
                     slots,
                     cpus,
                     memory_bytes,
@@ -5333,6 +5335,9 @@ pub(crate) fn wrapper_admission<'a>(
         && std::env::var("FARMD_GOVERNED_CONDOR_PROOF").as_deref() != Ok("disposable")
     {
         return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; startd START-policy integration is a named gap, so a governed box runs no HTCondor job".into());
+    }
+    if cfg.submitter_limits.contains_key(&job.submitter) {
+        return Err(format!("submitter-limits-scheduler-unproven: {} has limits here, and this backend can't count one submitter's running jobs", job.submitter));
     }
     let r = &job.spec.resources;
     if (!cfg.allowed_submitters.is_empty() && !cfg.allowed_submitters.contains(&job.submitter))

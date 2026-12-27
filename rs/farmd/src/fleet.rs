@@ -431,6 +431,332 @@ pub(crate) fn machines(state: &Path, workers: &[WorkerRecord], now: u64) -> Resu
     )
 }
 
+/// One machine of the summary. Workers that report the same machine share a
+/// line, so its CPUs are not counted twice.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct MachineLine {
+    pub(crate) workers: Vec<String>,
+    /// `has room`, `full`, `blocked` or `silent`.
+    #[serde(default)]
+    pub(crate) verdict: String,
+    #[serde(default)]
+    pub(crate) why: String,
+    pub(crate) last_seen_ms: u64,
+    pub(crate) jobs_running: u64,
+    pub(crate) offered_millicores: u64,
+    pub(crate) granted_millicores: u64,
+    pub(crate) free_millicores: u64,
+    /// Queued jobs that this machine could run when it is free.
+    pub(crate) jobs_waiting: u64,
+    pub(crate) profiles: Vec<String>,
+    pub(crate) paused: bool,
+    pub(crate) pause_notes: Vec<String>,
+    /// The desktop owner's limits, when they are what holds work back.
+    pub(crate) budget_reasons: Vec<String>,
+    /// Whole-machine measurement, unless it is missing or old.
+    pub(crate) measured: Option<crate::MachineUse>,
+}
+
+/// No sign of life for this long: nothing else about the machine is known.
+const SILENT_MS: u64 = 120_000;
+/// A measurement older than this is not the present any more.
+const OLD_MS: u64 = 120_000;
+/// Less idle CPU than this is a full machine, whatever it still offers.
+const FULL_IDLE_PERCENT: u8 = 15;
+
+/// What to think of one machine, and why. Pure: the caller gathers.
+fn verdict(m: &MachineLine, now: u64) -> (&'static str, String) {
+    let silent = now.saturating_sub(m.last_seen_ms);
+    if silent > SILENT_MS {
+        return (
+            "silent",
+            format!("no sign of life for {} min", silent / 60_000),
+        );
+    }
+    let cpus = |milli: u64| (milli + 500) / 1000;
+    let busy = m
+        .measured
+        .as_ref()
+        .map(|u| u.foreground.saturating_add(u.background).min(100));
+    let idle = busy.map(|b| 100 - b);
+    if m.paused {
+        let mut why = vec![if m.pause_notes.is_empty() {
+            "paused by a pause file or by its owner".to_string()
+        } else {
+            format!("paused: {}", m.pause_notes.join("; "))
+        }];
+        if !m.budget_reasons.is_empty() {
+            // Shown beside a pause file, this is easily taken for the cause.
+            why.push(format!("desktop mode: {}", m.budget_reasons.join(", ")));
+        }
+        why.extend(idle.map(|i| format!("{i}% of the CPU is idle")));
+        return ("blocked", why.join("; "));
+    }
+    if !m.profiles.is_empty() && m.profiles.iter().all(|p| p.contains("probe")) {
+        return (
+            "blocked",
+            format!(
+                "its settings accept only test jobs ({})",
+                m.profiles.join(", ")
+            ),
+        );
+    }
+    let mut also = Vec::new();
+    if let Some(host) = m.measured.as_ref().and_then(|u| u.host.as_ref()) {
+        if cpus(m.offered_millicores) > u64::from(host.threads) {
+            also.push(format!(
+                "offers {} CPUs but has {} threads",
+                cpus(m.offered_millicores),
+                host.threads
+            ));
+        }
+        let p = &host.pressure;
+        for (name, value) in [("memory", p.memory), ("disk", p.io)] {
+            if let Some(v) = value.filter(|v| *v >= 20) {
+                also.push(format!("work waits for {name} {v}% of the time"));
+            }
+        }
+    }
+    if let Some(farm) = m.measured.as_ref().and_then(|u| u.farm.as_ref()) {
+        if m.granted_millicores >= 2000 && farm.cpu_millicores * 10 < m.granted_millicores * 7 {
+            also.push(format!(
+                "the farm uses only {} of its {} granted CPUs",
+                cpus(farm.cpu_millicores),
+                cpus(m.granted_millicores)
+            ));
+        }
+    }
+    let with = |first: String| {
+        let mut all = vec![first];
+        all.extend(also);
+        all.join("; ")
+    };
+    match (busy, idle) {
+        (Some(b), Some(i)) if i <= FULL_IDLE_PERCENT => {
+            return ("full", with(format!("CPU {b}% busy")));
+        }
+        _ => {}
+    }
+    let idle = idle.map_or(String::new(), |i| format!(", {i}% of the CPU is idle"));
+    if m.free_millicores < 1000 {
+        // Idle CPU here is what the offer or the size of the jobs leaves.
+        return (
+            "full",
+            with(format!("no offered CPU or job place is free{idle}")),
+        );
+    }
+    let wait = if m.jobs_waiting == 0 {
+        "no waiting job is of a kind it takes".to_string()
+    } else {
+        format!("{} waiting jobs could run here", m.jobs_waiting)
+    };
+    (
+        "has room",
+        with(format!(
+            "{} of {} offered CPUs free{idle}; {wait}",
+            cpus(m.free_millicores),
+            cpus(m.offered_millicores)
+        )),
+    )
+}
+
+/// One line per machine with a verdict: the page to look at every hour.
+pub(crate) fn summary(
+    jobs: &[Job],
+    workers: &[WorkerRecord],
+    now: u64,
+    fits: impl Fn(&WorkerRecord, &Job) -> bool,
+) -> Value {
+    let mut hosts: BTreeMap<String, Vec<&WorkerRecord>> = BTreeMap::new();
+    for w in workers {
+        let id = match &w.ad.utilization {
+            Some(u) => u.machine.clone(),
+            None => format!("unknown:{}", w.id),
+        };
+        hosts.entry(id).or_default().push(w);
+    }
+    let mut lines: Vec<MachineLine> = hosts
+        .into_values()
+        .map(|all| line(&all, jobs, now, &fits))
+        .collect();
+    // What needs attention first, then by name.
+    let rank = |v: &str| match v {
+        "blocked" => 0,
+        "silent" => 1,
+        "has room" => 2,
+        _ => 3,
+    };
+    lines.sort_by(|a, b| (rank(&a.verdict), &a.workers).cmp(&(rank(&b.verdict), &b.workers)));
+    let queued = jobs.iter().filter(|j| j.state == "queued").count();
+    json!({"schema": "farmd/fleet-summary/v1", "now_ms": now, "jobs_queued": queued,
+           "machines": lines})
+}
+
+fn line(
+    all: &[&WorkerRecord],
+    jobs: &[Job],
+    now: u64,
+    fits: &impl Fn(&WorkerRecord, &Job) -> bool,
+) -> MachineLine {
+    let age = |w: &WorkerRecord| now.saturating_sub(w.last_seen_ms);
+    // A worker that is gone offers nothing beside one that is there.
+    let mut here: Vec<&WorkerRecord> = all
+        .iter()
+        .copied()
+        .filter(|w| age(w) <= SILENT_MS)
+        .collect();
+    if here.is_empty() {
+        here = all.to_vec();
+    }
+    let open: Vec<&WorkerRecord> = here.iter().copied().filter(|w| !w.ad.vetoed).collect();
+    let set = |texts: Vec<String>| -> Vec<String> {
+        texts
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let mut m = MachineLine {
+        workers: set(here.iter().map(|w| w.id.clone()).collect()),
+        verdict: String::new(),
+        why: String::new(),
+        last_seen_ms: here.iter().map(|w| w.last_seen_ms).max().unwrap_or(0),
+        jobs_running: 0,
+        offered_millicores: here.iter().map(|w| w.ad.millicores()).sum(),
+        granted_millicores: 0,
+        free_millicores: open
+            .iter()
+            .filter(|w| w.ad.can_claim)
+            .map(|w| w.ad.free_millicores())
+            .sum(),
+        jobs_waiting: jobs
+            .iter()
+            .filter(|j| j.state == "queued" && here.iter().any(|w| fits(w, j)))
+            .count() as u64,
+        profiles: set(open
+            .iter()
+            .flat_map(|w| {
+                let image = w.ad.oci_runner.is_some().then(|| "any image".to_string());
+                w.ad.profiles.iter().map(|p| p.name.clone()).chain(image)
+            })
+            .collect()),
+        paused: open.is_empty(),
+        pause_notes: set(here
+            .iter()
+            .filter_map(|w| w.ad.pause_note.clone())
+            .collect()),
+        budget_reasons: set(here
+            .iter()
+            .filter_map(|w| w.ad.budget_reason.clone())
+            .filter(|r| r != "desktop-idle")
+            .collect()),
+        measured: here
+            .iter()
+            .filter_map(|w| w.ad.utilization.as_ref())
+            .max_by_key(|u| u.at_ms)
+            // The worker's clock may be off, so its own age is added to
+            // the time since we heard from it, never compared alone.
+            .filter(|u| now.abs_diff(u.at_ms) <= OLD_MS)
+            .cloned(),
+    };
+    for j in jobs.iter().filter(|j| j.state == "running") {
+        if j.attempts
+            .last()
+            .is_some_and(|a| here.iter().any(|w| w.id == a.worker))
+        {
+            m.jobs_running += 1;
+            m.granted_millicores += j.spec.resources.millicores();
+        }
+    }
+    let (v, why) = verdict(&m, now);
+    (m.verdict, m.why) = (v.to_string(), why);
+    m
+}
+
+/// The summary as a table for a terminal.
+pub(crate) fn summary_text(v: &Value) -> Result<String, String> {
+    let lines: Vec<MachineLine> =
+        serde_json::from_value(v["machines"].clone()).map_err(|e| format!("bad-summary: {e}"))?;
+    let gb = |b: u64| format!("{} GB", b >> 30);
+    let dash = || "-".to_string();
+    let pct = |p: Option<u8>| p.map_or_else(dash, |p| format!("{p}%"));
+    let cpus = |m: u64| ((m + 500) / 1000).to_string();
+    let mut rows = vec![[
+        "machine",
+        "verdict",
+        "CPU",
+        "offered",
+        "granted",
+        "used",
+        "jobs",
+        "queue",
+        "wait cpu/mem/disk",
+        "throttled",
+        "processes",
+        "free mem",
+        "free disk",
+        "gpu",
+    ]
+    .map(String::from)
+    .to_vec()];
+    for m in &lines {
+        let u = m.measured.as_ref();
+        let host = u.and_then(|u| u.host.as_ref());
+        let farm = u.and_then(|u| u.farm.as_ref());
+        rows.push(vec![
+            m.workers.join("+"),
+            m.verdict.clone(),
+            pct(u.map(|u| u.foreground.saturating_add(u.background).min(100))),
+            cpus(m.offered_millicores),
+            cpus(m.granted_millicores),
+            farm.map_or_else(dash, |f| cpus(f.cpu_millicores)),
+            m.jobs_running.to_string(),
+            host.map_or_else(dash, |h| format!("{}/{}", h.run_queue, h.threads)),
+            host.map_or_else(dash, |h| {
+                let p = &h.pressure;
+                [p.cpu, p.memory, p.io].map(pct).join(" ")
+            }),
+            farm.map_or_else(dash, |f| {
+                format!(
+                    "{:.1} s/s",
+                    f.throttled_ms as f64 / f.sample_ms.max(1) as f64
+                )
+            }),
+            farm.map_or_else(dash, |f| f.processes.to_string()),
+            host.map_or_else(dash, |h| gb(h.memory_free_bytes)),
+            host.map_or_else(dash, |h| gb(h.disk_free_bytes)),
+            pct(u.and_then(|u| u.gpu)),
+        ]);
+    }
+    let width = |c: usize| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..rows[0].len()).map(width).collect();
+    let mut out = String::new();
+    for r in &rows {
+        let cells: Vec<String> = r
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
+    }
+    out.push('\n');
+    for m in &lines {
+        out.push_str(&format!(
+            "{}: {}: {}",
+            m.workers.join("+"),
+            m.verdict,
+            m.why
+        ));
+        if m.measured.is_none() {
+            out.push_str("; no recent measurements (worker older than 0.67.0, or just started)");
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!("{} jobs wait in the farm.\n", v["jobs_queued"]));
+    Ok(out)
+}
+
 fn load_path(state: &Path) -> PathBuf {
     state.join("fleet").join("load.jsonl")
 }
@@ -896,6 +1222,98 @@ mod tests {
     }
 
     #[test]
+    fn summary_gives_each_machine_one_line_and_the_real_cause() {
+        let use_ = |machine: &str, busy: u8, farm_milli: u64| -> crate::MachineUse {
+            serde_json::from_value(json!({
+                "machine": machine.repeat(64), "at_ms": NOW - 5_000, "foreground": busy,
+                "background": 0, "memory": 50, "disk": 40, "gpu": null,
+                "host": {"threads": 64, "run_queue": 90, "processes": 5000,
+                         "memory_free_bytes": 9u64 << 30, "disk_free_bytes": 100u64 << 30,
+                         "pressure": {"cpu": 60, "memory": 0, "io": 30}},
+                "farm": {"sample_ms": 15_000, "cpu_millicores": farm_milli,
+                         "throttled_ms": 30_000, "processes": 700,
+                         "pressure": {"cpu": 80, "memory": 0, "io": 0}},
+            }))
+            .unwrap()
+        };
+        let named = |w: &mut WorkerRecord, p: &str| {
+            w.ad.profiles =
+                serde_json::from_value(json!([{"name": p, "classes": ["ci"]}])).unwrap();
+        };
+        let mut a = worker("big-a", None, NOW - 1000);
+        a.ad.cpus = 104;
+        a.ad.free_cpus = 100;
+        a.ad.utilization = Some(use_("a", 99, 300));
+        named(&mut a, "play");
+        let mut b = worker("big-b", None, NOW - 2000);
+        b.ad.utilization = Some(use_("a", 10, 0));
+        b.ad.utilization.as_mut().unwrap().at_ms -= 15_000;
+        let mut paused = worker("desk", None, NOW);
+        paused.ad.vetoed = true;
+        paused.ad.can_claim = false;
+        paused.ad.pause_note = Some("training until 5 PM".into());
+        paused.ad.budget_reason = Some("desktop-active".into());
+        let mut probe = worker("guest", None, NOW);
+        named(&mut probe, "gpu-probe");
+        let mut old = worker("old", None, NOW);
+        named(&mut old, "play");
+        let gone = worker("gone", None, NOW - 600_000);
+        // `job` grants two CPUs on its worker; four such make eight.
+        let mut jobs: Vec<Job> = (0..4)
+            .map(|i| job(&format!("job-00000{i}"), "running", "play", None, 0))
+            .collect();
+        for j in &mut jobs {
+            j.attempts[0].worker = "big-a".into();
+        }
+        jobs.push(job("job-000009", "queued", "play", None, 0));
+        let v = summary(&jobs, &[a, b, paused, probe, old, gone], NOW, |w, _| {
+            w.id == "old"
+        });
+        let find = |id: &str| -> MachineLine {
+            v["machines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| serde_json::from_value::<MachineLine>(m.clone()).unwrap())
+                .find(|m| m.workers.iter().any(|w| w == id))
+                .unwrap()
+        };
+        assert_eq!(v["machines"].as_array().unwrap().len(), 5);
+        let big = find("big-a");
+        assert_eq!(big.workers, ["big-a", "big-b"]);
+        // The newer of the two measurements, once.
+        assert_eq!(
+            (big.verdict.as_str(), big.why.as_str()),
+            (
+                "full",
+                "CPU 99% busy; offers 112 CPUs but has 64 threads; work waits for disk 30% of \
+                 the time; the farm uses only 0 of its 8 granted CPUs"
+            )
+        );
+        let desk = find("desk");
+        assert_eq!(desk.verdict, "blocked");
+        assert_eq!(
+            desk.why,
+            "paused: training until 5 PM; desktop mode: desktop-active"
+        );
+        assert_eq!(find("guest").verdict, "blocked");
+        assert_eq!(find("gone").why, "no sign of life for 10 min");
+        let old = find("old");
+        assert_eq!(
+            (old.verdict.as_str(), old.why.as_str()),
+            (
+                "has room",
+                "8 of 8 offered CPUs free; 1 waiting jobs could run here"
+            )
+        );
+        let text = summary_text(&v).unwrap();
+        assert!(text.contains("60% 0% 30%"), "{text}");
+        assert!(text.contains("2.0 s/s"), "{text}");
+        assert!(text.contains("old: has room: "), "{text}");
+        assert_eq!(text.matches("no recent measurements").count(), 4, "{text}");
+    }
+
+    #[test]
     fn machine_history_deduplicates_workers_and_drops_old_samples() {
         let state = state_dir("minutes");
         let mut a = worker("one", None, NOW);
@@ -907,6 +1325,8 @@ mod tests {
             memory: Some(42),
             disk: Some(80),
             gpu: None,
+            host: None,
+            farm: None,
         });
         let mut b = a.clone();
         b.id = "two".into();

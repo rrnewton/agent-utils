@@ -302,7 +302,7 @@ one by hand is unsupported, and none of them appears in help.
 - `adv worker --config FILE` takes strict JSON (unknown fields refuse):
   `state_dir`, `slots`, `cpus`, `memory_bytes`, `disk_bytes`, `labels`,
   `veto_file`, `allowed_submitters` (empty means any authenticated
-  submitter), `poll_ms` (500), `renew_ms`
+  submitter), `submitter_limits` (see below), `poll_ms` (500), `renew_ms`
   (5000, clamped to a third of the granted lease), `setup_timeout_secs`
   (600), `bundle_cache_bytes` (0, off; see the bundle cache below),
   and an optional `profiles` mapping a
@@ -554,6 +554,25 @@ between pieces. After a break the next attempt resumes at the saved offset.
 If an image cannot be fetched, the job stays available to other workers.
 The fleet page shows the reason.
 
+The owner of a machine can let another team in without giving it everything.
+Name the submitter in `allowed_submitters` and bound it in
+`submitter_limits`:
+
+```json
+"allowed_submitters": ["me", "other-team"],
+"submitter_limits": {"other-team": {"classes": ["ci"], "profiles": ["check"],
+  "cpu_millicores": 32000, "memory_bytes": 42949672960,
+  "timeout_secs": 3600, "jobs": 1}}
+```
+
+Every field except `profiles` is required, and without `profiles` all that
+take those classes are allowed. The worker checks this itself before it starts
+a job, so a server cannot override it. Such a submitter can never run
+exclusive jobs or jobs without declared memory. What the job can reach is
+decided by the profile: give a guest one with `network` `none` and without
+writable mounts that your own jobs also use, or its code can change what your
+jobs read later. The HTCondor backend refuses submitters that have limits.
+
 For web connections the worker spaces job requests at least five seconds
 apart and successful image pieces at least three seconds apart. The server
 allows 60 unanswered identity checks per minute per address. A worker
@@ -562,6 +581,8 @@ server counts the match against that worker's separate limit of 6,272
 per minute. This covers 256 slots renewing and sending logs 12 times
 each, 12 polls, 20 image pieces, and eight extra calls per new claim.
 Older workers without the echo still share the address limit.
+Submitters have such a limit of their own, 600 per minute, and may send up to
+32 MiB in one request, which holds a git bundle of about 24 MB.
 Local pause checks keep their configured interval.
 Unix socket and direct loopback connections keep their configured job poll
 interval.
@@ -2014,8 +2035,31 @@ to sort. The controls above the list narrow it by text, state, class,
 profile, category, and GPU use. The operator's view of every machine is
 `farmd adv fleet`, and the portal's fleet page drawn from it.
 
+`farmd adv fleet summary` is the page to look at first. It prints one line
+per machine and then one sentence each with a verdict:
+
+- **has room**: offered CPUs are free, and how many waiting jobs could use them.
+- **full**: at most 15% of the CPU is idle, or no offered CPU or job place is free.
+- **blocked**: paused, or set up to accept only test jobs. The reason is named.
+- **silent**: no sign of life for two minutes.
+
+`used` is what the farm's control groups really consumed, next to what was
+offered and granted. A farm that uses less than 70% of its granted CPUs is
+pointed out: other programs on the machine go first, or a job holds CPUs it
+does not need. `wait cpu/mem/disk` is the share of the last minute in which
+some program waited for that resource (`some avg60` in `/proc/pressure`).
+`throttled` counts the seconds per second in which a group had used up its
+own CPU limit. It is added up over all groups inside, since the kernel counts
+it only where the limit is. With `--json` before the command the same values
+come as `farmd/fleet-summary/v1`. Workers measure every 15 seconds.
+
+To tell the farm why a machine is paused, start the first line of the pause
+file (`veto_file`) with `farm:`, for example `farm: training until 5 PM`. The
+summary shows up to 120 characters of it. Without `farm:` the text stays on
+the machine.
+
 The fleet page and `farmd --json adv fleet machines --state DIR` show the
-last 24 hours by machine, sampled once a minute. An operator can use
+last 24 hours by machine, one sample a minute. An operator can use
 `--client-config FILE` instead of local server state. On the worker,
 `farmd adv worker --config FILE --show-report` includes the last local
 measurement and the farm-specific identifier shared by workers on this
