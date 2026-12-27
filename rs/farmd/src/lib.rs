@@ -1402,7 +1402,7 @@ impl OciRunnerAd {
     }
 }
 
-/// A minute of host utilization. Percentages use the whole machine as denominator.
+/// One sample of host utilization. Percentages use the whole machine as denominator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineUse {
@@ -1413,7 +1413,59 @@ pub struct MachineUse {
     pub(crate) memory: Option<u8>,
     pub(crate) disk: Option<u8>,
     pub(crate) gpu: Option<u8>,
+    /// Queues and pressure of the whole machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host: Option<HostLoad>,
+    /// What the farm's own control groups really used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) farm: Option<FarmLoad>,
 }
+
+/// Percent of the last minute in which something had to wait for the
+/// resource: the `some avg60` of the kernel's pressure files.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pressure {
+    pub(crate) cpu: Option<u8>,
+    pub(crate) memory: Option<u8>,
+    pub(crate) io: Option<u8>,
+}
+
+/// The whole machine at the time of the sample.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostLoad {
+    pub(crate) threads: u32,
+    /// Threads running or waiting for a CPU.
+    pub(crate) run_queue: u32,
+    /// Every thread the kernel schedules, as `/proc/loadavg` counts them.
+    pub(crate) processes: u32,
+    pub(crate) memory_free_bytes: u64,
+    pub(crate) disk_free_bytes: u64,
+    pub(crate) pressure: Pressure,
+}
+
+/// The farm's control groups, over the time between two samples.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FarmLoad {
+    pub(crate) sample_ms: u64,
+    pub(crate) cpu_millicores: u64,
+    pub(crate) throttled_ms: u64,
+    pub(crate) processes: u64,
+    /// The highest of the farm's groups, since pressures don't add up.
+    pub(crate) pressure: Pressure,
+}
+
+impl Pressure {
+    fn valid(&self) -> bool {
+        [self.cpu, self.memory, self.io]
+            .into_iter()
+            .flatten()
+            .all(|p| p <= 100)
+    }
+}
+
 impl MachineUse {
     fn valid(&self) -> bool {
         sha256_id(&self.machine)
@@ -1423,6 +1475,11 @@ impl MachineUse {
                 .into_iter()
                 .flatten()
                 .all(|p| p <= 100)
+            && self
+                .host
+                .as_ref()
+                .is_none_or(|h| h.threads > 0 && h.pressure.valid())
+            && self.farm.as_ref().is_none_or(|f| f.pressure.valid())
     }
 }
 
@@ -1437,6 +1494,9 @@ pub struct Advertisement {
     pub profiles: Vec<ProfileAd>,
     /// Submitters allowed; empty means any authenticated submitter.
     pub allowed_submitters: Vec<String>,
+    /// Tighter bounds for some submitters, as the worker enforces them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub submitter_limits: BTreeMap<String, shared::SubmitterLimit>,
     /// Concurrent slots.
     pub slots: u64,
     /// Total CPUs.
@@ -1455,6 +1515,9 @@ pub struct Advertisement {
     pub running: u64,
     /// Local veto present: the box says no, whatever the farm wants.
     pub vetoed: bool,
+    /// What the pause file says after `farm:`, when it says that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_note: Option<String>,
     /// A slot is free, no exclusive job runs, and no veto stands.
     pub can_claim: bool,
     /// Total (ceiling when governed) CPU, millicores; 0 on old records.
@@ -2202,6 +2265,7 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
                 || (oci.limits == shared::LIMITS_WALL_TIMEOUT_ONLY && ad.slots != 1)
         })
         || ad.utilization.as_ref().is_some_and(|u| !u.valid())
+        || ad.pause_note.as_deref().is_some_and(|n| !bounded(n, 4 * 120))
         || ad.self_report.as_ref().is_some_and(|r| !r.valid())
         || ad.image.as_ref().is_some_and(|i| !i.valid())
         || ad.cached_oci_digests.len() > 256
@@ -2236,6 +2300,11 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
         || !unique(&ad.labels)
         || ad.allowed_submitters.len() > 256
         || ad.allowed_submitters.iter().any(|s| !safe_id(s))
+        || ad.submitter_limits.len() > 64
+        || ad
+            .submitter_limits
+            .iter()
+            .any(|(s, l)| !safe_id(s) || !l.valid())
         // A worker that can run nothing yet is let in to say what it lacks.
         || (ad.profiles.is_empty() && ad.oci_runner.is_none() && ad.self_report.is_none())
         || ad.profiles.iter().any(|p| {

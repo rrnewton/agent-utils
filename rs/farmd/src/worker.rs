@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 
 pub use crate::shared::{Profile, WorkerConfig};
 
+/// Longest text a pause file sends to the farm.
+pub(crate) const PAUSE_NOTE_CHARS: usize = 120;
+
 /// Cached host device probes by path (#3066 farmd-device-profiles).
 type DeviceProbes = BTreeMap<String, Result<executor::DeviceSeen, String>>;
 /// Cached identity host probes by mapping size (#3112
@@ -988,6 +991,17 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
         std::str::from_utf8(bytes).map_err(|e| format!("worker config {}: {e}", path.display()))?;
     let cfg: WorkerConfig =
         serde_json::from_str(text).map_err(|e| format!("worker config {}: {e}", path.display()))?;
+    for (who, limit) in &cfg.submitter_limits {
+        if !safe_id(who) || !limit.valid() || cfg.submitter_limits.len() > 64 {
+            return Err(format!("bad-submitter-limits: {who}: {limit:?}"));
+        }
+        if !cfg.allowed_submitters.contains(who) {
+            // A limit alone lets nobody in, and a reader could think so.
+            return Err(format!(
+                "bad-submitter-limits: {who} is not in allowed_submitters"
+            ));
+        }
+    }
     if !(1..=256).contains(&cfg.slots)
         || !cfg.images.valid()
         || cfg.profiles.len() > 64
@@ -1865,6 +1879,7 @@ impl Ctx {
 pub(crate) struct RunningJob {
     key: (String, u64),
     class: String,
+    submitter: String,
     res: Resources,
     cpus: Option<Vec<u32>>,
     is_gpu: bool,
@@ -1985,6 +2000,20 @@ enum Admission {
 /// CPU set a profile that opted in is pinned to. A refused
 /// or duplicate copy therefore has no accounting to erase, no attempt
 /// directory, and no lease thread.
+/// The owner's bound for this submitter, checked on the machine itself: a
+/// server that ignores it still can't start the job here.
+fn over_submitter_limit(cfg: &WorkerConfig, running: &Running, job: &Job) -> Option<String> {
+    let limit = cfg.submitter_limits.get(&job.submitter)?;
+    let why = limit.refusal(&job.spec).or_else(|| {
+        let n = running
+            .iter()
+            .filter(|r| r.submitter == job.submitter)
+            .count() as u64;
+        (n >= limit.jobs).then(|| format!("{n} of {} jobs already running", limit.jobs))
+    })?;
+    Some(format!("submitter-limit: {}: {why}", job.submitter))
+}
+
 fn admit(
     cfg: &WorkerConfig,
     gov: Option<&Arc<governor::Runtime>>,
@@ -2233,6 +2262,8 @@ fn admit(
         || cfg.allowed_submitters.contains(&job.submitter))
     {
         Some(format!("submitter {} not allowed here", job.submitter))
+    } else if let Some(e) = over_submitter_limit(cfg, running, job) {
+        Some(e)
     } else if device.is_some() {
         device
     } else if identity.is_some() {
@@ -2344,6 +2375,7 @@ fn admit(
             running.push(RunningJob {
                 key: (job.id.clone(), generation),
                 class: job.spec.admission_key().into(),
+                submitter: job.submitter.clone(),
                 res: r.clone(),
                 cpus: cpus.clone(),
                 is_gpu: job_is_gpu,
@@ -2669,8 +2701,10 @@ pub fn run_with_token_file(
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|j| matches!(j.class.as_str(), "soak" | "backfill"))
-                .map(|j| j.key.clone())
+                .map(|j| {
+                    let background = matches!(j.class.as_str(), "soak" | "backfill");
+                    (j.key.0.clone(), j.key.1, background)
+                })
                 .collect()
         });
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
@@ -3095,6 +3129,26 @@ fn gpu_cpu_offer(cfg: &WorkerConfig, running: &[RunningJob]) -> u64 {
         })
 }
 
+/// The words after `farm:` in the first line of a pause file. Any other text
+/// stays on the machine: its owner may have written it for nobody else.
+fn pause_note(file: Option<&Path>) -> Option<String> {
+    let mut start = String::new();
+    std::fs::File::open(file?)
+        .ok()?
+        .take(512)
+        .read_to_string(&mut start)
+        .ok()?;
+    let note: String = start
+        .lines()
+        .next()?
+        .strip_prefix("farm:")?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(PAUSE_NOTE_CHARS)
+        .collect();
+    Some(note.trim().to_string()).filter(|n| !n.is_empty())
+}
+
 fn advertise_probed(
     cfg: &WorkerConfig,
     running: &[RunningJob],
@@ -3278,6 +3332,7 @@ fn advertise_probed(
             })
             .collect(),
         allowed_submitters: cfg.allowed_submitters.clone(),
+        submitter_limits: cfg.submitter_limits.clone(),
         slots: cfg.slots,
         cpus: total_milli.div_ceil(1000),
         memory_bytes: total_memory,
@@ -3287,6 +3342,7 @@ fn advertise_probed(
         free_disk_bytes: cfg.disk_bytes.saturating_sub(raw.disk),
         running: raw.primary_slots,
         vetoed,
+        pause_note: pause_note(cfg.veto_file.as_deref()),
         can_claim: !vetoed
             && !running.iter().any(|j| j.res.exclusive)
             && ((!frozen && raw.primary_slots < cfg.slots)
@@ -8198,6 +8254,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
     }
     #[test]
+    fn a_limited_submitter_gets_what_the_owner_allows_and_no_more() {
+        let state = cache_state("submitter-limits");
+        let base = json!({"state_dir": state.join("w"), "slots": 5, "cpus": 64,
+            "memory_bytes": 200_000_000_000u64, "disk_bytes": 200_000_000_000u64,
+            "allowed_submitters": ["me", "guest"],
+            "submitter_limits": {"guest": {"classes": ["ci"], "profiles": ["check"],
+                "cpu_millicores": 32_000, "memory_bytes": 40_000_000_000u64,
+                "timeout_secs": 3600, "jobs": 1}},
+            "profiles": {
+                "check": {"argv": ["/guest"], "classes": ["ci", "batch"]},
+                "train": {"argv": ["/guest"], "classes": ["ci", "batch"]}}});
+        let load = |v: &serde_json::Value| {
+            let f = state.join("worker.json");
+            std::fs::write(&f, v.to_string()).unwrap();
+            load_config(&f)
+        };
+        let cfg = load(&base).unwrap();
+        let job = |id: &str, who: &str, change: serde_json::Value| -> Job {
+            let mut spec = json!({"idempotency_key": id, "label": id, "class": "ci",
+                "profile": "check", "input": {"kind": "none"},
+                "resources": {"cpus": 32, "memory_bytes": 40_000_000_000u64,
+                    "disk_bytes": 0, "exclusive": false},
+                "requirements": [], "timeout_secs": 3600, "max_attempts": 1, "outputs": []});
+            for (k, v) in change.as_object().unwrap() {
+                match k.as_str() {
+                    "class" | "profile" | "timeout_secs" => spec[k] = v.clone(),
+                    _ => spec["resources"][k] = v.clone(),
+                }
+            }
+            serde_json::from_value(json!({
+                "schema": "farmd/job/v1", "id": id, "sequence": 1, "submitter": who,
+                "body_sha256": "0".repeat(64), "state": "running", "submitted_ms": 0,
+                "updated_ms": 0, "attempts": [], "cancel_requested": false, "log_bytes": 0,
+                "log_truncated": false, "artifacts": [], "missing_outputs": [],
+                "stale_rejections": [], "result_reason": null, "exit_code": null,
+                "progress": null, "spec": spec}))
+            .unwrap()
+        };
+        let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
+        crate::validate_ad(&ad).unwrap();
+        // The machine and the server give the same answer to each.
+        let ask = |running: &mut Running, j: &Job| match admit(
+            &cfg,
+            None,
+            running,
+            j,
+            1,
+            &HostProbes::default(),
+        ) {
+            Admission::Refused(e) => Some(e),
+            Admission::Admitted(..) => None,
+            Admission::Duplicate => panic!("duplicate"),
+        };
+        for (change, word) in [
+            (json!({"class": "batch"}), "class batch"),
+            (json!({"profile": "train"}), "profile train"),
+            (json!({"cpus": 33}), "33000 millicores over 32000"),
+            (json!({"memory_bytes": 40_000_000_001u64}), "memory_bytes"),
+            (json!({"memory_bytes": 0}), "memory_bytes 0"),
+            (json!({"timeout_secs": 3601}), "timeout"),
+            (json!({"exclusive": true}), "exclusive"),
+        ] {
+            let j = job("g", "guest", change.clone());
+            let e = ask(&mut vec![], &j).unwrap();
+            assert!(
+                e.starts_with("submitter-limit: guest: ") && e.contains(word),
+                "{e}"
+            );
+            assert!(
+                !crate::server::static_fit(&ad, &j.spec, "guest"),
+                "{change}"
+            );
+            if change != json!({"memory_bytes": 0}) {
+                // The same job of someone without a limit runs.
+                assert_eq!(ask(&mut vec![], &job("m", "me", change)), None);
+            }
+        }
+        let mut running = vec![];
+        let first = job("g1", "guest", json!({}));
+        assert!(crate::server::static_fit(&ad, &first.spec, "guest"));
+        assert_eq!(ask(&mut running, &first), None);
+        let e = ask(&mut running, &job("g2", "guest", json!({"cpus": 1}))).unwrap();
+        assert!(e.contains("1 of 1 jobs already running"), "{e}");
+        assert_eq!(
+            ask(&mut running, &job("m1", "me", json!({"cpus": 1}))),
+            None
+        );
+
+        // A limit for somebody who isn't let in, a missing field and a
+        // misspelled one all refuse the config.
+        let mut v = base.clone();
+        v["allowed_submitters"] = json!(["me"]);
+        assert!(load(&v).unwrap_err().contains("not in allowed_submitters"));
+        for (name, value) in [
+            ("jobs", serde_json::Value::Null),
+            ("job", json!(1)),
+            ("classes", json!([])),
+        ] {
+            let mut v = base.clone();
+            let limit = v["submitter_limits"]["guest"].as_object_mut().unwrap();
+            if value.is_null() {
+                limit.remove(name);
+            } else {
+                limit.insert(name.into(), value);
+            }
+            assert!(load(&v).is_err(), "{name}");
+        }
+        std::fs::write(
+            state.join("pause"),
+            "farm: training until 5 PM\nmy own words",
+        )
+        .unwrap();
+        assert_eq!(
+            pause_note(Some(&state.join("pause"))).as_deref(),
+            Some("training until 5 PM")
+        );
+        std::fs::write(state.join("pause"), "do not wake the baby").unwrap();
+        assert_eq!(pause_note(Some(&state.join("pause"))), None);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
     fn reference_admission_matches_launcher_arithmetic() {
         let state = cache_state("soak-equivalence");
         let cfg: WorkerConfig =
@@ -8360,6 +8538,7 @@ mod tests {
         let mut running = vec![RunningJob {
             key: ("r1".into(), 1),
             class: "ci".into(),
+            submitter: "me".into(),
             res: res(600_000_000),
             cpus: None,
             is_gpu: false,
