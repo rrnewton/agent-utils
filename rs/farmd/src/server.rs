@@ -1446,6 +1446,10 @@ pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str)
     tier_admits(&spec.classification, ad.data_tier.as_deref())
         && (ad.allowed_submitters.is_empty()
             || ad.allowed_submitters.iter().any(|s| s == submitter))
+        && ad
+            .submitter_limits
+            .get(submitter)
+            .is_none_or(|l| l.refusal(spec).is_none())
         && runner_matches
         && spec.requirements.iter().all(|l| ad.labels.contains(l))
         && if spec.background() {
@@ -1472,6 +1476,23 @@ pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str)
                 && g.disk_quota != "none"
                 && r.disk_bytes >= DISK_QUOTA_MIN_BYTES
         })
+}
+
+/// Whether the job's submitter already runs as much on this worker as its
+/// owner allows. Such a job waits for its own predecessor, so it must not
+/// reserve the worker either.
+fn submitter_full(w: &str, ad: &Advertisement, j: &Job, all: &[Job]) -> bool {
+    ad.submitter_limits.get(&j.submitter).is_some_and(|l| {
+        let running = all
+            .iter()
+            .filter(|o| {
+                o.state == "running"
+                    && o.submitter == j.submitter
+                    && o.attempts.last().is_some_and(|a| a.worker == w)
+            })
+            .count() as u64;
+        running >= l.jobs
+    })
 }
 
 /// Whether this worker's latest probe found the job profile's pinned
@@ -1768,6 +1789,13 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
             fitting.iter().map(|w| &w.id).collect::<Vec<_>>()
         );
     }
+    if fitting.iter().all(|w| submitter_full(&w.id, &w.ad, j, all)) {
+        return format!(
+            "submitter-limit: {} already runs as many jobs as {:?} allow it",
+            j.submitter,
+            fitting.iter().map(|w| &w.id).collect::<Vec<_>>()
+        );
+    }
     if !protected(cfg, j, now)
         && all.iter().any(|o| {
             o.state == "queued"
@@ -1775,6 +1803,7 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
                 && protected(cfg, o, now)
                 && fitting.iter().any(|w| {
                     static_fit(&w.ad, &o.spec, &o.submitter)
+                        && !submitter_full(&w.id, &w.ad, o, all)
                         // A cold protected job reserves no worker, so
                         // it isn't ahead of work a worker can run.
                         && profile_image_ready(&w.ad, &o.spec)
@@ -1832,6 +1861,8 @@ struct QueueBody {
     #[serde(default)]
     after_worker: Option<String>,
 }
+/// Other teams' open jobs named on a queue page.
+const MAX_OTHER_JOBS: usize = 200;
 fn queue_limit() -> u64 {
     50
 }
@@ -2706,8 +2737,14 @@ fn handle(
                     .iter()
                     .take(10)
                     .map(|w| {
+                        let limit =
+                            w.ad.submitter_limits
+                                .get(&who.id)
+                                .and_then(|l| l.refusal(&spec))
+                                .map(|e| format!(" submitter-limit: {e}"))
+                                .unwrap_or_default();
                         format!(
-                            "{}:{}cpus/{}mem/{}disk",
+                            "{}:{}cpus/{}mem/{}disk{limit}",
                             w.id, w.ad.cpus, w.ad.memory_bytes, w.ad.disk_bytes
                         )
                     })
@@ -3091,7 +3128,11 @@ fn handle(
             }
             let mut eligible = Vec::new();
             for (i, j) in all.iter().enumerate() {
-                if j.state == "queued" && current_fit(&ad, j) && image_allowed(state, &who.id, j) {
+                if j.state == "queued"
+                    && current_fit(&ad, j)
+                    && image_allowed(state, &who.id, j)
+                    && !submitter_full(&who.id, &ad, j, &all)
+                {
                     eligible.push((i, std::cmp::Reverse(job_priority(state, j)?)));
                 }
             }
@@ -3105,6 +3146,7 @@ fn handle(
                     && envelope_fit(&ad, j)
                     && !current_fit(&ad, j)
                     && image_allowed(state, &who.id, j)
+                    && !submitter_full(&who.id, &ad, j, &all)
             }) {
                 return Ok((
                     json!({"job": null, "why": format!("protected job {} reserved: draining", j.id)}),
@@ -3468,7 +3510,7 @@ fn handle_rest(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FleetBody {
-    /// `now`, `machines`, `load`, or `jobs`.
+    /// `now`, `summary`, `machines`, `load`, or `jobs`.
     pub(crate) view: String,
     pub(crate) hours: u64,
     pub(crate) category: Option<String>,
@@ -3496,12 +3538,15 @@ fn fleet_view(
             fresh(cfg, w, now)
         })),
         "machines" => crate::fleet::machines(&cfg.state, workers, now),
+        "summary" => Ok(crate::fleet::summary(all, workers, now, |w, j| {
+            static_fit(&w.ad, &j.spec, &j.submitter)
+        })),
         "load" => crate::fleet::load_view(&cfg.state, now, body.hours),
         "jobs" => {
             crate::fleet::jobs_view(&cfg.state, all, now, body.hours, body.category.as_deref())
         }
         other => Err(format!(
-            "bad-view: {other:?} (now, machines, load, or jobs)"
+            "bad-view: {other:?} (now, summary, machines, load, or jobs)"
         )),
     }
 }
@@ -3743,6 +3788,20 @@ fn handle_read(
                 used += n;
                 worker_page.push(w);
             }
+            // What a submitter waits behind. No label, profile or reason:
+            // those are the other team's own words.
+            let others: Vec<Value> = all
+                .iter()
+                .filter(|j| who.role != "admin" && j.submitter != who.id)
+                .filter(|j| matches!(j.state.as_str(), "queued" | "running"))
+                .take(MAX_OTHER_JOBS)
+                .map(|j| {
+                    json!({"id": j.id, "state": j.state, "class": j.spec.class,
+                           "cpu_millicores": j.spec.resources.millicores(),
+                           "memory_bytes": j.spec.resources.memory_bytes,
+                           "submitter": j.submitter, "submitted_ms": j.submitted_ms})
+                })
+                .collect();
             let next_after_sequence =
                 (job_rest.len() > rows.len()).then(|| last_sequence.unwrap_or(0));
             let next_after_worker = (worker_rest.len() > worker_page.len()).then(|| {
@@ -3755,7 +3814,8 @@ fn handle_read(
             let next = (next_after_sequence.is_some() || next_after_worker.is_some())
                 .then_some((off + taken.max(1)) as u64);
             Ok((
-                json!({"jobs": rows, "workers": worker_page, "jobs_total": visible.len(),
+                json!({"jobs": rows, "others": others,
+                       "workers": worker_page, "jobs_total": visible.len(),
                        "workers_total": workers.len(), "offset": b.offset,
                        "next_offset": next, "next_after_sequence": next_after_sequence,
                        "next_after_worker": next_after_worker}),
@@ -4475,14 +4535,22 @@ const WORKER_CHALLENGES_PER_MINUTE: usize = 256 * (12 + 12) + 12 + 20 + 8 * 12;
 struct HttpLimits {
     challenge: RateWindow<Option<[u8; 32]>>,
     workers: RateWindow,
+    submitters: RateWindow,
     redeem: RateWindow,
     auth_fail: RateWindow,
+    large: Sem,
 }
+
+/// A waiting `farmd submit` client asks about twice a second at most, and a
+/// team has several of them.
+const SUBMITTER_CHALLENGES_PER_MINUTE: usize = 600;
 
 fn new_http_limits() -> Arc<HttpLimits> {
     Arc::new(HttpLimits {
         challenge: RateWindow::new(60),
         workers: RateWindow::new(WORKER_CHALLENGES_PER_MINUTE),
+        submitters: RateWindow::new(SUBMITTER_CHALLENGES_PER_MINUTE),
+        large: Sem::default(),
         redeem: RateWindow::new(15),
         auth_fail: RateWindow::new(30),
     })
@@ -4507,8 +4575,8 @@ impl HttpLimits {
 
     // A nonce grants no access. Only after bearer authentication may
     // we move ONE matching request from the shared address budget to
-    // the worker's own budget. Guesses, replays and other IPs earn nothing.
-    fn account_worker(&self, ip: &str, worker: &str, nonce: [u8; 32]) {
+    // the identity's own budget. Guesses, replays and other IPs earn nothing.
+    fn account(&self, own: &RateWindow, ip: &str, id: &str, nonce: [u8; 32]) {
         let mut buckets = self
             .challenge
             .buckets
@@ -4518,7 +4586,7 @@ impl HttpLimits {
             return;
         };
         if let Some(index) = hits.iter().position(|hit| hit.tag == Some(nonce)) {
-            if self.workers.allow(worker) {
+            if own.allow(id) {
                 hits.remove(index);
             }
         }
@@ -4531,6 +4599,12 @@ struct HttpContext {
     limits: Arc<HttpLimits>,
     pools: Arc<Pools>,
 }
+
+const MAX_WIRE_BODY: usize = 4 << 20;
+/// A submitter's first bundle carries a whole history, not a difference.
+const MAX_SUBMIT_BODY: usize = 32 << 20;
+/// Bodies over the ordinary size held in memory at the same time.
+const MAX_LARGE_BODIES: usize = 2;
 
 fn serve_http_api_tcp(
     listener: TcpListener,
@@ -4795,7 +4869,12 @@ fn handle_http_conn<S: Read + Write>(
                     return;
                 }
             };
-            (Some(who), 4 * 1024 * 1024usize)
+            let max = if who.role == "submitter" {
+                MAX_SUBMIT_BODY
+            } else {
+                MAX_WIRE_BODY
+            };
+            (Some(who), max)
         }
         ("GET", "/releases") => {
             let tok = (!bearer_token.is_empty()).then(|| bearer_token.clone());
@@ -4854,6 +4933,21 @@ fn handle_http_conn<S: Read + Write>(
         );
         return;
     }
+    // Held until the request ends, so that a few big uploads can't fill
+    // a small server's memory.
+    let _large = if content_len > MAX_WIRE_BODY {
+        let Some(permit) = try_acquire(&limits.large, MAX_LARGE_BODIES) else {
+            write_http_json(
+                &mut stream,
+                503,
+                &json!({"ok": false, "error": "busy: other large uploads are running; try again"}),
+            );
+            return;
+        };
+        Some(permit)
+    } else {
+        None
+    };
     let mut body = buf[split + 4..].to_vec();
     while body.len() < content_len {
         if Instant::now() >= read_deadline {
@@ -4876,8 +4970,10 @@ fn handle_http_conn<S: Read + Write>(
     body.truncate(content_len);
 
     if let (Some(who), Some(nonce)) = (&preauth_who, challenge_echo) {
-        if who.role == "worker" {
-            limits.account_worker(&client_ip, &who.id, nonce);
+        match who.role.as_str() {
+            "worker" => limits.account(&limits.workers, &client_ip, &who.id, nonce),
+            "submitter" => limits.account(&limits.submitters, &client_ip, &who.id, nonce),
+            _ => {}
         }
     }
 
@@ -5148,6 +5244,69 @@ fn handle_http_conn<S: Read + Write>(
 mod tests {
     use super::*;
     #[test]
+    fn a_submitter_at_its_job_limit_waits_without_reserving_the_worker() {
+        let ad: Advertisement = serde_json::from_value(json!({
+            "labels": [], "profiles": [{"name": "p", "classes": ["ci"]}],
+            "allowed_submitters": ["me", "guest"], "slots": 4, "cpus": 8,
+            "submitter_limits": {"guest": {"classes": ["ci"], "cpu_millicores": 4000,
+                "memory_bytes": 1000, "timeout_secs": 60, "jobs": 1}},
+            "memory_bytes": 10_000, "disk_bytes": 0, "free_cpus": 8,
+            "free_memory_bytes": 10_000, "free_disk_bytes": 0, "running": 0,
+            "vetoed": false, "can_claim": true,
+        }))
+        .unwrap();
+        crate::validate_ad(&ad).unwrap();
+        let job = |id: &str, who: &str, state: &str| -> Job {
+            let attempts = if state == "running" {
+                json!([{"worker": "box", "generation": 1, "lease_expires_ms": 9,
+                        "started_ms": 1, "outcome": null, "reason": null}])
+            } else {
+                json!([])
+            };
+            serde_json::from_value(json!({
+                "schema": "farmd/job/v1", "id": id, "sequence": 1, "submitter": who,
+                "body_sha256": "0".repeat(64), "state": state, "submitted_ms": 0,
+                "updated_ms": 0, "attempts": attempts, "cancel_requested": false,
+                "log_bytes": 0, "log_truncated": false, "artifacts": [],
+                "missing_outputs": [], "stale_rejections": [], "result_reason": null,
+                "exit_code": null, "progress": null,
+                "spec": {"idempotency_key": id, "label": id, "class": "ci", "profile": "p",
+                    "input": {"kind": "none"}, "resources": {"cpus": 1, "memory_bytes": 1000,
+                    "disk_bytes": 0, "exclusive": false}, "requirements": [],
+                    "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+            .unwrap()
+        };
+        let all = [
+            job("a", "guest", "running"),
+            job("b", "guest", "queued"),
+            job("c", "me", "queued"),
+        ];
+        assert!(static_fit(&ad, &all[1].spec, "guest"));
+        assert!(submitter_full("box", &ad, &all[1], &all));
+        assert!(!submitter_full("other", &ad, &all[1], &all));
+        assert!(!submitter_full("box", &ad, &all[2], &all));
+        assert!(!submitter_full("box", &ad, &all[1], &all[1..]));
+        // Old enough to be protected: it still names its own limit, and the
+        // other team's job isn't told to wait behind it.
+        let cfg = ServerConfig::new(std::env::temp_dir().join("farmd-no-such-state"));
+        let now = cfg.protected_after_ms + 1;
+        let w = [WorkerRecord {
+            id: "box".into(),
+            last_seen_ms: now,
+            ad,
+        }];
+        let why = explain(&cfg, &all[1], &all, &w, now);
+        assert!(
+            why.starts_with("submitter-limit: guest already runs"),
+            "{why}"
+        );
+        let mut young = all[2].clone();
+        young.submitted_ms = now;
+        let why = explain(&cfg, &young, &all, &w, now);
+        assert!(why.starts_with("eligible"), "{why}");
+    }
+
+    #[test]
     fn worker_accounting_is_bounded_and_cannot_clear_other_challenges() {
         let mut limits = new_http_limits();
         Arc::get_mut(&mut limits).unwrap().workers = RateWindow::new(1);
@@ -5155,17 +5314,20 @@ mod tests {
             let at = limits.challenge.reserve("shared", None).unwrap();
             limits.issued("shared", at, [n; 32]);
         }
-        limits.account_worker("elsewhere", "one", [0; 32]);
-        limits.account_worker("shared", "one", [99; 32]);
+        limits.account(&limits.workers, "elsewhere", "one", [0; 32]);
+        limits.account(&limits.workers, "shared", "one", [99; 32]);
         assert!(limits.challenge.reserve("shared", None).is_none());
-        limits.account_worker("shared", "one", [0; 32]);
+        limits.account(&limits.workers, "shared", "one", [0; 32]);
         assert!(limits.challenge.reserve("shared", None).is_some());
-        limits.account_worker("shared", "one", [1; 32]);
-        limits.account_worker("shared", "two", [0; 32]);
+        limits.account(&limits.workers, "shared", "one", [1; 32]);
+        limits.account(&limits.workers, "shared", "two", [0; 32]);
         assert!(limits.challenge.reserve("shared", None).is_none());
-        limits.account_worker("shared", "two", [1; 32]);
+        limits.account(&limits.workers, "shared", "two", [1; 32]);
         assert!(limits.challenge.reserve("shared", None).is_some());
         assert!(limits.challenge.reserve("shared", None).is_none());
+        // A submitter's requests come out of its own budget, not a worker's.
+        limits.account(&limits.submitters, "shared", "one", [2; 32]);
+        assert!(limits.challenge.reserve("shared", None).is_some());
     }
 
     #[test]

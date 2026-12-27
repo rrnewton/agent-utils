@@ -717,6 +717,7 @@ impl Scheduler for ReferenceScheduler {
         // the whole queue, skipping nothing a prune moved.
         let (mut jobs, mut workers) = (vec![], vec![]);
         let (mut after, mut after_worker) = (0u64, String::new());
+        let mut others = serde_json::Value::Null;
         // Until one page exhausts both collections. A collection
         // exhausted earlier keeps its cursor advanced past its last
         // row (below), so later pages neither repeat it nor refuse a
@@ -732,6 +733,9 @@ impl Scheduler for ReferenceScheduler {
             if page["worker_id"].is_string() {
                 // Paired clients receive the bounded dashboard view.
                 return Ok(page);
+            }
+            if others.is_null() {
+                others = page["others"].clone();
             }
             let (page_jobs, page_workers) = (
                 page["jobs"].as_array().cloned().unwrap_or_default(),
@@ -805,7 +809,11 @@ impl Scheduler for ReferenceScheduler {
                 break;
             }
         }
-        Ok(json!({"jobs": jobs, "workers": workers}))
+        let mut out = json!({"jobs": jobs, "workers": workers});
+        if others.as_array().is_some_and(|o| !o.is_empty()) {
+            out["others"] = others;
+        }
+        Ok(out)
     }
     fn collect(&self, job_id: &str, out: &Path) -> Result<Value, String> {
         let body = self.status(job_id)?;

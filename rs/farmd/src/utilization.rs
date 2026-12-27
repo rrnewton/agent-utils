@@ -1,5 +1,5 @@
 //! Machine-wide counters. Only the aggregate values leave the worker.
-use crate::MachineUse;
+use crate::{FarmLoad, HostLoad, MachineUse, Pressure};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -9,7 +9,16 @@ struct Counters {
     total: u64,
     idle: u64,
     background: BTreeMap<PathBuf, u64>,
+    /// Usage of the farm's outermost groups, foreground included.
+    farm: BTreeMap<PathBuf, u64>,
+    /// Throttled time of those groups and every group inside them.
+    throttled: BTreeMap<PathBuf, u64>,
 }
+
+/// How often a machine is measured.
+const SAMPLE: Duration = Duration::from_secs(15);
+/// A longer gap means the machine slept, so the difference says nothing.
+const STALE: Duration = Duration::from_secs(45);
 
 fn cpu(text: &str) -> Option<Counters> {
     // guest and guest_nice are already included in user and nice.
@@ -78,7 +87,123 @@ fn container_groups(root: &Path, attempts: &Path, jobs: Vec<(String, u64)>) -> V
     groups
 }
 
-fn counters(soak: Option<&Path>, state: &Path, jobs: Vec<(String, u64)>) -> Option<Counters> {
+/// A `name value` line of a cgroup's cpu.stat.
+fn stat(group: &Path, name: &str) -> Option<u64> {
+    std::fs::read_to_string(group.join("cpu.stat"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
+}
+
+/// The groups no other one contains. The kernel already adds a group's
+/// children to its usage, so counting both would count the work twice.
+fn outermost(mut groups: Vec<PathBuf>) -> Vec<PathBuf> {
+    groups.sort();
+    groups.dedup();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for g in groups {
+        // Component-wise and sorted, so a parent always comes first.
+        if !out.iter().any(|o| g.starts_with(o)) {
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// `group` and what is inside it. Unlike usage, throttled time is counted
+/// only for the group whose own limit was hit.
+fn inside(group: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    out.push(group.to_owned());
+    if depth == 0 || out.len() >= 256 {
+        return;
+    }
+    for e in std::fs::read_dir(group).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            inside(&e.path(), depth - 1, out);
+        }
+    }
+}
+
+/// The group this worker runs in: its service, or the farm slice around it.
+fn own_group() -> Option<PathBuf> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = text.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    // Started by hand, a worker shares its login's group with other programs.
+    path.ends_with(".service")
+        .then(|| Path::new("/sys/fs/cgroup").join(path))
+}
+
+fn pressure_of(text: &str) -> Option<u8> {
+    let some = text.lines().find(|l| l.starts_with("some "))?;
+    let v: f64 = some
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("avg60="))?
+        .parse()
+        .ok()?;
+    Some(v.clamp(0.0, 100.0).round() as u8)
+}
+
+fn pressure(file: impl Fn(&str) -> PathBuf) -> Pressure {
+    let read = |name| pressure_of(&std::fs::read_to_string(file(name)).ok()?);
+    Pressure {
+        cpu: read("cpu"),
+        memory: read("memory"),
+        io: read("io"),
+    }
+}
+
+/// (running or waiting, all) from `/proc/loadavg`.
+fn queue(text: &str) -> Option<(u32, u32)> {
+    let (run, all) = text.split_whitespace().nth(3)?.split_once('/')?;
+    Some((run.parse().ok()?, all.parse().ok()?))
+}
+
+fn host_load(state: &Path, meminfo: &str) -> Option<HostLoad> {
+    let (run_queue, processes) = queue(&std::fs::read_to_string("/proc/loadavg").ok()?)?;
+    let disk = crate::image_gc::statvfs(state).ok()?;
+    Some(HostLoad {
+        threads: u32::try_from(std::thread::available_parallelism().ok()?.get()).ok()?,
+        run_queue,
+        processes,
+        memory_free_bytes: meminfo_kb(meminfo, "MemAvailable:")? * 1024,
+        disk_free_bytes: disk.capacity_bytes().saturating_sub(disk.used_bytes()),
+        pressure: pressure(|r| Path::new("/proc/pressure").join(r)),
+    })
+}
+
+fn farm_load(a: &Counters, b: &Counters, elapsed: Duration) -> FarmLoad {
+    let ms = u64::try_from(elapsed.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    // A group that is new or gone has no difference; its first or last
+    // seconds are missing rather than wrong.
+    let grown = |a: &BTreeMap<PathBuf, u64>, b: &BTreeMap<PathBuf, u64>| -> u64 {
+        b.iter()
+            .filter_map(|(p, v)| v.checked_sub(*a.get(p)?))
+            .sum()
+    };
+    let mut out = FarmLoad {
+        sample_ms: ms,
+        // Microseconds of CPU per millisecond are thousandths of a CPU.
+        cpu_millicores: grown(&a.farm, &b.farm) / ms,
+        throttled_ms: grown(&a.throttled, &b.throttled) / 1000,
+        ..Default::default()
+    };
+    for group in b.farm.keys() {
+        out.processes += std::fs::read_to_string(group.join("pids.current"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let p = pressure(|r| group.join(format!("{r}.pressure")));
+        out.pressure.cpu = out.pressure.cpu.max(p.cpu);
+        out.pressure.memory = out.pressure.memory.max(p.memory);
+        out.pressure.io = out.pressure.io.max(p.io);
+    }
+    out
+}
+
+/// `jobs` are the running ones as (id, generation, runs in the background).
+fn counters(soak: Option<&Path>, state: &Path, jobs: Vec<(String, u64, bool)>) -> Option<Counters> {
     let mut out = cpu(&std::fs::read_to_string("/proc/stat").ok()?)?;
     let uid = unsafe { libc::geteuid() };
     let root = PathBuf::from(format!(
@@ -91,32 +216,53 @@ fn counters(soak: Option<&Path>, state: &Path, jobs: Vec<(String, u64)>) -> Opti
     if let Some(path) = soak {
         groups.push(path.to_owned());
     }
-    groups.extend(container_groups(&root, &state.join("attempts"), jobs));
+    let (behind, front): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|j| j.2);
+    let scopes = |jobs: Vec<(String, u64, bool)>| {
+        let ids = jobs.into_iter().map(|(id, g, _)| (id, g)).collect();
+        container_groups(&root, &state.join("attempts"), ids)
+    };
+    groups.extend(scopes(behind));
+    let mut farm = groups.clone();
+    farm.extend(scopes(front));
+    farm.push(root.join("farm.slice"));
+    farm.extend(own_group());
     for group in groups {
-        if let Ok(stats) = std::fs::read_to_string(group.join("cpu.stat")) {
-            if let Some(us) = stats
-                .lines()
-                .find_map(|l| l.strip_prefix("usage_usec ")?.parse().ok())
-            {
-                out.background.insert(group, us);
+        if let Some(us) = stat(&group, "usage_usec ") {
+            out.background.insert(group, us);
+        }
+    }
+    for group in outermost(farm) {
+        let Some(us) = stat(&group, "usage_usec ") else {
+            continue;
+        };
+        let mut all = Vec::new();
+        inside(&group, 3, &mut all);
+        for g in all {
+            if let Some(us) = stat(&g, "throttled_usec ") {
+                out.throttled.insert(g, us);
             }
         }
+        out.farm.insert(group, us);
     }
     Some(out)
 }
 
+fn meminfo_kb(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        line.strip_prefix(name)?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
 fn memory(text: &str) -> Option<u8> {
-    let kb = |name: &str| {
-        text.lines().find_map(|line| {
-            line.strip_prefix(name)?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-    };
-    let total = kb("MemTotal:")?;
-    Some(percent(total.checked_sub(kb("MemAvailable:")?)?, total))
+    let total = meminfo_kb(text, "MemTotal:")?;
+    Some(percent(
+        total.checked_sub(meminfo_kb(text, "MemAvailable:")?)?,
+        total,
+    ))
 }
 
 fn gpu() -> Option<u8> {
@@ -180,9 +326,9 @@ impl Sampler {
         &mut self,
         state: &Path,
         soak: Option<&Path>,
-        jobs: impl FnOnce() -> Vec<(String, u64)>,
+        jobs: impl FnOnce() -> Vec<(String, u64, bool)>,
     ) -> Option<MachineUse> {
-        if self.last.elapsed() < Duration::from_secs(60) {
+        if self.last.elapsed() < SAMPLE {
             return self.latest.clone();
         }
         let elapsed = self.last.elapsed();
@@ -190,23 +336,25 @@ impl Sampler {
         let next = counters(soak, state, jobs());
         let prev = std::mem::replace(&mut self.previous, next);
         self.latest = None;
-        if elapsed > Duration::from_secs(100) {
+        if elapsed > STALE {
             return None;
         }
         let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
-        let (foreground, background) = split(prev.as_ref()?, self.previous.as_ref()?, ticks)?;
+        let (prev, next) = (prev.as_ref()?, self.previous.as_ref()?);
+        let (foreground, background) = split(prev, next, ticks)?;
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         self.latest = Some(MachineUse {
             machine: self.machine.clone()?,
             at_ms: crate::now_ms(),
             foreground,
             background,
-            memory: std::fs::read_to_string("/proc/meminfo")
-                .ok()
-                .and_then(|s| memory(&s)),
+            memory: memory(&meminfo),
             disk: crate::image_gc::statvfs(state)
                 .ok()
                 .map(|d| percent(d.used_bytes(), d.capacity_bytes())),
             gpu: gpu(),
+            host: host_load(state, &meminfo),
+            farm: Some(farm_load(prev, next, elapsed)),
         });
         if let Err(e) = crate::atomic_write(
             &state.join("machine-use.json"),
@@ -254,5 +402,74 @@ mod tests {
         assert_eq!(split(&last, &last, 100), None);
         assert_eq!(memory("MemTotal: 1000 kB\nMemAvailable: 470 kB"), Some(53));
         assert_eq!(memory("MemTotal: 1000 kB"), None);
+    }
+
+    #[test]
+    fn kernel_files_are_read_as_the_kernel_writes_them() {
+        let psi = "some avg10=12.84 avg60=19.50 avg300=21.89 total=20211342562\n\
+                   full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        assert_eq!(pressure_of(psi), Some(20));
+        assert_eq!(
+            pressure_of("full avg10=0.00 avg60=9.00 avg300=0 total=0"),
+            None
+        );
+        assert_eq!(
+            queue("108.00 103.26 99.90 102/5035 1427432\n"),
+            Some((102, 5035))
+        );
+        assert_eq!(queue("108.00 103.26"), None);
+    }
+
+    #[test]
+    fn farm_groups_are_counted_once_and_throttling_where_it_happens() {
+        let list = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            outermost(list(&[
+                "/a/farm.slice/x",
+                "/a/farm.slice",
+                "/a/farm.slice-2",
+                "/a/farm.slice"
+            ])),
+            list(&["/a/farm.slice", "/a/farm.slice-2"])
+        );
+        let temp = std::env::temp_dir().join(format!("farmd-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let job = temp.join("jobs.slice/box.scope");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("cpu.stat"), "usage_usec 7\nthrottled_usec 90\n").unwrap();
+        let mut all = Vec::new();
+        inside(&temp, 3, &mut all);
+        assert_eq!(all.len(), 3);
+        assert_eq!(stat(&all[2], "throttled_usec "), Some(90));
+        std::fs::remove_dir_all(&temp).unwrap();
+
+        let (mut a, mut b) = (Counters::default(), Counters::default());
+        a.farm.insert("/none/old".into(), 5_000_000);
+        b.farm.insert("/none/old".into(), 35_000_000);
+        // Started in between: unknown, not thirty CPUs at once.
+        b.farm.insert("/none/new".into(), 400_000_000);
+        a.throttled.insert("/none/old/in".into(), 0);
+        b.throttled.insert("/none/old/in".into(), 2_000_000);
+        let f = farm_load(&a, &b, Duration::from_secs(15));
+        assert_eq!(
+            (f.cpu_millicores, f.throttled_ms, f.sample_ms),
+            (2000, 2000, 15_000)
+        );
+    }
+
+    #[test]
+    fn a_real_sample_of_this_machine_is_valid() {
+        let temp = std::env::temp_dir().join(format!("farmd-real-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut s = Sampler::new("key", None, &temp);
+        s.last = Instant::now().checked_sub(SAMPLE).unwrap();
+        // The tick counters need a moment to move.
+        std::thread::sleep(Duration::from_millis(60));
+        let u = s.sample(&temp, None, Vec::new).expect("a sample");
+        assert!(u.valid(), "{u:?}");
+        let host = u.host.expect("host values");
+        assert!(host.processes > 0 && host.memory_free_bytes > 0 && host.disk_free_bytes > 0);
+        assert_eq!(last(&temp).unwrap().unwrap().farm, u.farm);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 }

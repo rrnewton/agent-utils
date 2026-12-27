@@ -1192,6 +1192,8 @@ mod tests {
                     manifest: None,
                 }],
                 allowed_submitters: vec![],
+                submitter_limits: Default::default(),
+                pause_note: None,
                 slots: 1,
                 cpus: 2,
                 memory_bytes: 10,
