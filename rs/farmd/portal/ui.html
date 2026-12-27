@@ -358,26 +358,17 @@
 
     <section class="card step-card primary-step" id="ask-section">
       <h2>Add this computer to the farm __VERSION_BADGES__</h2>
-      <p class="hint">Add only a computer that you trust: a worker runs the farm's programs and reports the results.</p>
+      <p class="hint">The farm runs its jobs on this computer when it has processor time to spare. Add only a computer that you trust.</p>
       <div id="error-box" class="error-box" role="alert"></div>
       <form id="register-form">
-        <fieldset id="ask-role">
-          <legend>What should this computer do?</legend>
-          <div class="choices">
-            <label class="choice"><input type="radio" name="role" value="worker" required>
-              <span><strong>Run farm jobs</strong><span class="hint">It lends its processor to the farm when it has time to spare.</span></span></label>
-            <label class="choice"><input type="radio" name="role" value="client" required>
-              <span><strong>Only show the farm</strong><span class="hint">You see what the farm is doing. This computer runs no jobs.</span></span></label>
-          </div>
-        </fieldset>
         <fieldset id="ask-system">
-          <legend>Which system does it have?</legend>
+          <legend>Which system does this computer have?</legend>
           <div class="choices">
             <label class="choice"><input type="radio" name="system" value="windows" required><span><strong>Windows</strong></span></label>
             <label class="choice"><input type="radio" name="system" value="linux" required><span><strong>Linux</strong></span></label>
           </div>
         </fieldset>
-        <p class="hint" id="windows-worker-note" hidden>On Windows, farm jobs run inside Ubuntu, a Linux system that Windows can install for you. <code>farmd.exe</code> alone runs no jobs. The next page shows each step.</p>
+        <p class="hint" id="windows-note" hidden>On Windows, farm jobs run inside Ubuntu, a Linux system that Windows can install for you. The next page shows each step.</p>
         <label for="worker-name">Name of this computer</label>
         <span class="hint">2 to 32 lowercase letters, digits or hyphens, for example <code>bob-desktop</code>. Use a new name for each computer.</span>
         <input id="worker-name" name="worker_name" type="text" required
@@ -389,44 +380,27 @@
 
     <section id="result-section" class="card result-section" aria-live="polite">
       <h2>Set up <span id="res-name"></span></h2>
-      <div class="outcome" id="outcome"><strong id="outcome-title"></strong><span id="outcome-text"></span></div>
+      <div class="outcome" id="outcome"><strong>This computer will run jobs, once the farm team switches them on.</strong><span>After the setup it is in the farm's machine list and runs only a short test. Tell the farm team its name, and they switch on real jobs for it.</span></div>
       <div class="warn-banner">Finish within 15 minutes. After that the code below no longer works, and you need to come back here for a new one.</div>
-      <pre id="pairing-code" hidden></pre>
-
-      <ol class="do-list" data-path="client-windows" hidden>
-        <li><strong>Download the farm program.</strong>__WINDOWS_DOWNLOAD_BLOCK__</li>
-        <li><strong>Open the downloaded file</strong>, <code>__WINDOWS_FILENAME__</code>. If Windows warns you about an unknown app, choose <strong>More info</strong>, then <strong>Run anyway</strong>.</li>
-        <li><strong>Paste this connection code</strong> into the installer, then choose <strong>Preview plan</strong> and <strong>Install</strong>.
-          <div class="code-row"><pre class="code" data-code></pre><button type="button" class="secondary" data-copy>Copy</button></div></li>
-        <li><strong>Check:</strong> the farm icon appears next to the clock. It opens the farm page.</li>
-      </ol>
-
-      <ol class="do-list" data-path="client-linux" hidden>
+      <ol class="do-list" data-path="linux" hidden>
         <li><strong>Download the farm program</strong> to your Downloads folder.__LINUX_DOWNLOAD_BLOCK__</li>
         <li><strong>Copy this into a terminal</strong> on the same computer and press Enter.
-          <div class="code-row"><pre class="code" data-command="client-linux"></pre><button type="button" class="secondary" data-copy>Copy</button></div></li>
-        <li><strong>Check:</strong> the farm icon appears in your desktop's icon area. It opens the farm page.</li>
-      </ol>
-
-      <ol class="do-list" data-path="worker-linux" hidden>
-        <li><strong>Download the farm program</strong> to your Downloads folder.<span data-linux-download></span></li>
-        <li><strong>Copy this into a terminal</strong> on the same computer and press Enter.
-          <div class="code-row"><pre class="code" data-command="worker-linux"></pre><button type="button" class="secondary" data-copy>Copy</button></div></li>
+          <div class="code-row"><pre class="code" data-command="linux"></pre><button type="button" class="secondary" data-copy>Copy</button></div></li>
         <li><strong>Check:</strong> the last line says <code>The worker is running</code>. The computer then appears under <strong>Machines now</strong> on the farm page.</li>
       </ol>
 
-      <ol class="do-list" data-path="worker-windows" hidden>
+      <ol class="do-list" data-path="windows" hidden>
         <li><strong>Install Ubuntu</strong>, unless you have it already. Right-click the Start button, choose <strong>Terminal (Admin)</strong>, and enter this. Restart Windows if it asks you to, then choose a user name and password for Ubuntu.
           <div class="code-row"><pre class="code">wsl --install -d Ubuntu</pre><button type="button" class="secondary" data-copy>Copy</button></div>
           <span class="hint">If this takes longer than 15 minutes, choose <strong>Change the answers</strong> below, then <strong>Continue</strong>, for a new code.</span></li>
         <li><strong>Download the farm program for Linux</strong> with your Windows browser, to your Downloads folder.<span data-linux-download></span></li>
         <li><strong>Open Ubuntu</strong> from the Start menu, copy this into its window and press Enter.
-          <div class="code-row"><pre class="code" data-command="worker-windows"></pre><button type="button" class="secondary" data-copy>Copy</button></div></li>
+          <div class="code-row"><pre class="code" data-command="windows"></pre><button type="button" class="secondary" data-copy>Copy</button></div></li>
         <li><strong>Check:</strong> the last line says <code>The worker is running</code>. The computer then appears under <strong>Machines now</strong> on the farm page.</li>
         <li><strong>Keep the Ubuntu window open</strong> while the farm may use this computer. Closing it stops the worker.</li>
       </ol>
 
-      <div id="limits" class="sub-box" hidden>
+      <div class="sub-box">
         <h3>Limits and pausing</h3>
         <p style="margin:0">The farm uses at most 2 processor threads and 4 GB of memory here. To pause it, enter <code>touch ~/.config/farmd/VETO</code> in the same terminal. To let it continue, enter <code>rm ~/.config/farmd/VETO</code>.</p>
       </div>
@@ -436,7 +410,7 @@
     <section class="card">
       <details>
         <summary>For experts: SSH tunnel and server details</summary>
-        <p class="hint">Only needed if this computer can't reach the farm directly over HTTPS. This makes a worker. Create a key, paste the public part here, and use the name field above.</p>
+        <p class="hint">Only needed if this computer can't reach the farm directly over HTTPS. Create a key, paste the public part here, and use the name field above.</p>
         <div class="code-row">
           <pre id="cmd-keygen" class="code">ssh-keygen -t ed25519 -f ~/.ssh/farmd-tunnel_ed25519 -N "" &amp;&amp; cat ~/.ssh/farmd-tunnel_ed25519.pub</pre>
           <button type="button" class="secondary" data-copy>Copy</button>
@@ -525,57 +499,40 @@
           sel.addRange(range);
         }
       });
-      // The Linux download block is in the page once; the worker steps show a copy of it.
-      const linuxBlock = [...document.querySelector('[data-path="client-linux"] li').childNodes].slice(2);
-      for (const spot of document.querySelectorAll("[data-linux-download]")) {
-        spot.append(...linuxBlock.map((n) => n.cloneNode(true)));
-        for (const n of spot.querySelectorAll("[id]")) n.removeAttribute("id");
+      // The download block is in the page once; the Windows steps show a copy of it.
+      for (const n of [...document.querySelector('[data-path="linux"] li').childNodes].slice(2)) {
+        const copy = n.cloneNode(true);
+        if (copy.querySelectorAll) for (const e of copy.querySelectorAll("[id]")) e.removeAttribute("id");
+        document.querySelector("[data-linux-download]").append(copy);
       }
 
-      const OUTCOMES = {
-        worker: ["This computer will run jobs, once the farm team switches them on.",
-          "After the setup it is in the farm's machine list and runs only a short test. Tell the farm team its name, and they switch on real jobs for it."],
-        client: ["This computer only shows the farm and runs no jobs.",
-          "It is not in the machine list. If it should run jobs, change the answers and use a different name."],
-      };
       const FILE = "__LINUX_FILENAME__";
-      function commands(path, code) {
+      function commands(system, code) {
         const lines = [];
         let program = `~/Downloads/${FILE}`;
-        if (path === "worker-windows") {
+        if (system === "windows") {
           lines.push(`cp "$(ls -t /mnt/c/Users/*/Downloads/${FILE} | head -n 1)" ~/`);
           program = `~/${FILE}`;
         }
-        if (path !== "client-linux") {
-          lines.push(
-            "mkdir -p ~/.config/farmd",
-            "[ -e ~/.config/farmd/worker.json ] || cat > ~/.config/farmd/worker.json <<END",
-            '{"state_dir": "$HOME/.local/state/farmd/worker", "veto_file": "$HOME/.config/farmd/VETO",',
-            ' "slots": 1, "cpus": 2, "memory_bytes": 4294967296, "disk_bytes": 21474836480,',
-            ' "labels": ["x86-64-v3"], "allowed_submitters": ["newton"],',
-            ' "profiles": {"probe": {"argv": ["/bin/true"], "classes": ["backfill"]}}}',
-            "END");
-        }
-        lines.push(`echo '${code}' > ~/farmd-code.txt`, `chmod +x ${program}`);
-        if (path === "client-linux") {
-          lines.push(`${program} install apply --yes --code-file ~/farmd-code.txt --client`);
-        } else {
-          lines.push(`${program} install apply --yes --code-file ~/farmd-code.txt --worker`,
-            "loginctl enable-linger 2>/dev/null; sleep 5",
-            'systemctl --user is-active --quiet farmd-worker && echo "The worker is running" || echo "The worker is NOT running. Please tell the farm team."');
-        }
+        lines.push(
+          "mkdir -p ~/.config/farmd",
+          "[ -e ~/.config/farmd/worker.json ] || cat > ~/.config/farmd/worker.json <<END",
+          '{"state_dir": "$HOME/.local/state/farmd/worker", "veto_file": "$HOME/.config/farmd/VETO",',
+          ' "slots": 1, "cpus": 2, "memory_bytes": 4294967296, "disk_bytes": 21474836480,',
+          ' "labels": ["x86-64-v3"], "allowed_submitters": ["newton"],',
+          ' "profiles": {"probe": {"argv": ["/bin/true"], "classes": ["backfill"]}}}',
+          "END");
+        lines.push(`echo '${code}' > ~/farmd-code.txt`, `chmod +x ${program}`,
+          `${program} install apply --yes --code-file ~/farmd-code.txt --worker`,
+          "loginctl enable-linger 2>/dev/null; sleep 5",
+          'systemctl --user is-active --quiet farmd-worker && echo "The worker is running" || echo "The worker is NOT running. Please tell the farm team."');
         return lines.join("\n") + "\n";
       }
 
-      function showResult(name, role, system, code) {
-        const path = role + "-" + system;
+      function showResult(name, system, code) {
         $("res-name").textContent = name;
-        [$("outcome-title").textContent, $("outcome-text").textContent] = OUTCOMES[role];
-        $("pairing-code").textContent = code;
-        for (const list of document.querySelectorAll("[data-path]")) list.hidden = list.dataset.path !== path;
-        for (const box of document.querySelectorAll("[data-code]")) box.textContent = code;
+        for (const list of document.querySelectorAll("[data-path]")) list.hidden = list.dataset.path !== system;
         for (const box of document.querySelectorAll("[data-command]")) box.textContent = commands(box.dataset.command, code);
-        $("limits").hidden = role !== "worker";
         $("ask-section").hidden = true;
         $("result-section").style.display = "block";
         $("result-section").scrollIntoView({ block: "start" });
@@ -585,7 +542,7 @@
         $("ask-section").hidden = false;
       });
       form.addEventListener("change", () => {
-        $("windows-worker-note").hidden = !(picked("role") === "worker" && picked("system") === "windows");
+        $("windows-note").hidden = picked("system") !== "windows";
       });
 
       async function post(path, payload) {
@@ -599,11 +556,10 @@
         ev.preventDefault();
         showError("");
         submitBtn.disabled = true;
-        const name = $("worker-name").value.trim(), role = picked("role"), system = picked("system");
+        const system = picked("system");
         try {
-          const data = await post("/api/connection-code", { worker_name: name, role });
-          // What the server recorded decides the sentence, not what this page asked for.
-          showResult(data.worker_name, data.role, system, data.connection_code);
+          const data = await post("/api/connection-code", { worker_name: $("worker-name").value.trim(), role: "worker" });
+          showResult(data.worker_name, system, data.connection_code);
         } catch (err) {
           showError(err instanceof TypeError ? "The farm can't be reached. Check your connection and try again." : err.message);
         } finally {

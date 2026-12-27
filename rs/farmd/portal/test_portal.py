@@ -565,10 +565,9 @@ def test_download_versions_come_from_the_release_list_beside_the_binaries(portal
     release_list("0.65.0", "0.65.0")
     badges, exe, elf, page = seen()
     assert (badges, exe, elf) == (["Latest: v0.65.0"], "farmd-0.65.0.exe", "farmd-0.65.0-linux-x86_64")
-    assert "Download farmd.exe v0.65.0" in page and "Download farmd v0.65.0" in page
+    assert "Download farmd v0.65.0" in page
     # The commands on the page name the files the browser saves.
     assert 'const FILE = "farmd-0.65.0-linux-x86_64";' in page
-    assert "Open the downloaded file</strong>, <code>farmd-0.65.0.exe</code>" in page
 
     release_list("0.65.1", "0.65.0")
     assert seen()[:3] == (
@@ -834,18 +833,17 @@ def test_windows_download_and_optional_dashboards(tmp_path: Path, portal_env: Po
         st, _, html_body = _http_request(base_url, "/", headers={"Cf-Access-Jwt-Assertion": tok_worker})
         assert st == 200
         html_text = html_body.decode("utf-8")
-        assert "/downloads/farmd.exe" in html_text
-        assert expected_win_sha in html_text
+        assert "/downloads/farmd.exe" not in html_text  # it has no worker, so the page doesn't offer it
         assert "/downloads/farmd" in html_text
         assert hashlib.sha256(portal_env.fake_download.read_bytes()).hexdigest() in html_text
         assert "/validate/" in html_text
-        # Nobody becomes a viewer by accident: both roles are offered, each says what it does, and
-        # neither is chosen in advance. (A volunteer's computer was once a viewer without knowing it.)
-        radios = re.findall(r'<input type="radio" name="(role|system)" value="(\w+)"([^>]*)>', html_text)
-        assert [(n, v) for n, v, _ in radios] == [
-            ("role", "worker"), ("role", "client"), ("system", "windows"), ("system", "linux")]
+        # The farm has only workers. A volunteer's computer was once registered as a viewer without
+        # its owner noticing, so the page must not offer or mention any other kind.
+        radios = re.findall(r'<input type="radio" name="(\w+)" value="(\w+)"([^>]*)>', html_text)
+        assert [(n, v) for n, v, _ in radios] == [("system", "windows"), ("system", "linux")]
         assert all("checked" not in rest and "required" in rest for _, _, rest in radios)
-        assert "This computer only shows the farm and runs no jobs." in html_text
+        assert "client" not in html_text and "only show" not in html_text.lower()
+        assert 'role: "worker" }' in html_text
         assert "This computer will run jobs, once the farm team switches them on." in html_text
         # farmd refuses a worker without profiles, so the commands write a config that has one.
         assert '"profiles": {"probe": {"argv": ["/bin/true"]' in html_text
@@ -908,7 +906,7 @@ def test_crit1_connection_code_auth_and_owner_binding(portal_env: PortalEnv) -> 
     assert st_bob == 200
     assert json.loads(body_bob.decode("utf-8"))["connection_code"].startswith("farmd1_")
 
-    # A name that a viewer already holds can't become a worker, and the page says so in plain words.
+    # A name registered earlier for another role can't become a worker; the page says so plainly.
     st_taken, _, body_taken = _http_request(
         base,
         "/api/connection-code",
@@ -917,7 +915,7 @@ def test_crit1_connection_code_auth_and_owner_binding(portal_env: PortalEnv) -> 
         json_body={"worker_name": "taken-name", "role": "worker"},
     )
     assert (st_taken, json.loads(body_taken)["error"]) == (
-        409, "The name taken-name already belongs to a computer that only shows the farm. Please choose a different name.")
+        409, "The name taken-name is already taken. Please choose a different name.")
 
     # 3. Another allowlisted user (alice@example.com) MUST be rejected with 403
     # on both /api/connection-code and /api/register for bob-desktop.
