@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.28.3 — 2026-12-27
+
+When a fallback speaks, the next health check tests the primary again. A read waiting for a Wit.ai voice list now follows a newer list request if one starts in the meantime.
+
 ## 0.28.2 — 2026-12-27
 
 Read-aloud limits how much speech a fast voice buys ahead of playback. A jump discards less unused audio. The whole-message fallback keeps the selected voice and pace. A saved Wit.ai voice waits for the current catalogue, and a secondary Wit.ai provider can use its configured credentials.

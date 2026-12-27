@@ -1255,6 +1255,39 @@ async fn why_a_read_got_no_audio_at_all_is_kept_under_its_ticket() {
 }
 
 #[tokio::test]
+async fn a_working_backup_revokes_fresh_primary_proof_on_both_audio_routes() {
+    let (mut state, chat, _) = testing::state_from_toml(&testing::config_toml_without_elevenlabs());
+    state.speech = Arc::new(vibe_talk::chain::ChainSpeech::new(vec![
+        Arc::new(RefusedAtOnce),
+        Arc::new(IndependentSpeech),
+    ]));
+    let id = chat.seed(&ChannelId(READ_CHANNEL.to_owned()), "Reader", "Backup");
+    let counters = state.read_aloud_counters.clone();
+    let app = router(state);
+    let base = format!("/api/v1/channels/{READ_CHANNEL}");
+    let (status, bytes) = call(
+        &app,
+        "POST",
+        &format!("{base}/speech/prepare"),
+        Some(json!({"ids": [id.0]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let prepared: Value = serde_json::from_slice(&bytes).expect("prepared");
+    let url = prepared["prepared"][0]["url"].as_str().expect("ticket");
+    let buffered = format!("{base}/messages/{id}/speak");
+    for (method, path) in [("GET", url), ("POST", buffered.as_str())] {
+        let recent = || counters.spoke_within(vibe_talk::service_health::SPEECH_PROOF);
+        counters.answered(Ok(()));
+        assert!(recent());
+        let (status, body) = call(&app, method, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"Backup");
+        assert!(!recent(), "{method} hid a primary failure");
+    }
+}
+
+#[tokio::test]
 async fn why_a_cut_off_read_failed_is_kept_under_its_ticket() {
     let (mut state, chat, _provider) =
         testing::state_from_toml(&testing::config_toml_without_elevenlabs());

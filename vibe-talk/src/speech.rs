@@ -298,7 +298,8 @@ pub trait SpeechProvider: Send + Sync {
     /// provider whose speech runs in the browser instead of on the server.
     async fn speak(&self, text: &str, speed: Option<f64>) -> Result<Speech, SpeechError>;
 
-    /// Read a whole message with the selected catalogue voice, including on fallback.
+    /// Read a whole message with the selected catalogue voice. On fallback,
+    /// also return the primary failure code so a working backup cannot mask it.
     ///
     /// # Errors
     /// The same failures as [`SpeechProvider::speak`].
@@ -307,8 +308,8 @@ pub trait SpeechProvider: Send + Sync {
         text: &str,
         speed: Option<f64>,
         _voice: Option<&str>,
-    ) -> Result<Speech, SpeechError> {
-        self.speak(text, speed).await
+    ) -> Result<(Speech, Option<&'static str>), SpeechError> {
+        self.speak(text, speed).await.map(|audio| (audio, None))
     }
 
     /// Stream encoded audio, or send a single chunk when a provider cannot stream.

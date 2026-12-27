@@ -2817,11 +2817,11 @@ pub async fn speak(
             query.voice.as_deref(),
         )
         .await;
-    // A buffered chain does not identify the provider that answered.
-    if spoken.is_err() || state.speech.describe().chain.is_empty() {
-        note_vendor_answer(&state, spoken.as_ref().err());
+    match &spoken {
+        Ok((_, Some(code))) => state.read_aloud_counters.answered(Err(code)),
+        _ => note_vendor_answer(&state, spoken.as_ref().err()),
     }
-    let spoken = spoken?;
+    let (spoken, _) = spoken?;
     let generated_ms = asked.elapsed().as_millis();
     let bytes = spoken.audio.len();
     // At the vendor's default mp3 bitrate this is roughly sixteen kilobytes per second of speech,
@@ -10405,6 +10405,11 @@ pub async fn play_speech(
     let observation = prepared.observation.clone();
     let primary = state.speech.describe();
     let is_primary = primary.chain.is_empty() || spoken_by.as_ref() == Some(&primary.label);
+    if !is_primary {
+        // The backup only speaks after a refusal. Even if the reader
+        // cancels this body, the earlier primary proof is already stale.
+        counters.answered(Err("primary_voice_failed"));
+    }
     let proof = std::sync::Arc::clone(&counters);
     let mut remaining = stream.chunks;
     let mut failed = false;

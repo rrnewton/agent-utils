@@ -85,7 +85,9 @@ impl SpeechProvider for ChainSpeech {
     }
 
     async fn speak(&self, text: &str, speed: Option<f64>) -> Result<Speech, SpeechError> {
-        self.speak_voiced(text, speed, None).await
+        self.speak_voiced(text, speed, None)
+            .await
+            .map(|(audio, _)| audio)
     }
 
     async fn speak_voiced(
@@ -93,16 +95,20 @@ impl SpeechProvider for ChainSpeech {
         text: &str,
         speed: Option<f64>,
         voice: Option<&str>,
-    ) -> Result<Speech, SpeechError> {
+    ) -> Result<(Speech, Option<&'static str>), SpeechError> {
         if text.trim().is_empty() {
             return Err(SpeechError::Empty);
         }
         let mut last: Option<SpeechError> = None;
+        let mut primary_error = None;
         for provider in &self.providers {
             match provider.speak_voiced(text, speed, voice).await {
-                Ok(spoken) => return Ok(spoken),
+                Ok((spoken, error)) => return Ok((spoken, primary_error.or(error))),
                 Err(SpeechError::Empty) => return Err(SpeechError::Empty),
-                Err(error) => last = Some(error),
+                Err(error) => {
+                    primary_error.get_or_insert(error.code());
+                    last = Some(error);
+                }
             }
         }
         Err(last.expect("a chain has a provider"))

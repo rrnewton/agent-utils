@@ -361,8 +361,10 @@ impl SpeechProvider for WitSpeech {
         text: &str,
         speed: Option<f64>,
         voice: Option<&str>,
-    ) -> Result<Speech, SpeechError> {
-        self.speak_with(text, speed, voice).await
+    ) -> Result<(Speech, Option<&'static str>), SpeechError> {
+        self.speak_with(text, speed, voice)
+            .await
+            .map(|audio| (audio, None))
     }
 
     async fn speak_stream_voiced(

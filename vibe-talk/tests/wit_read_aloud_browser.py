@@ -282,8 +282,18 @@ def walk(page: "Page", api: FakeApi, url: str, shot: Callable[[str], None], benc
         check(bool(held), "the catalogue was not requested")
         with api.lock:
             check(not api.prepares, "the first read raced the saved voice lookup")
-        for route in held:
-            route.fulfill(json={"backend": "wit", "voices": VOICES})
+        # Refresh the same provider while the tap is waiting. The old answer
+        # must neither choose a voice nor release a read on the new catalogue.
+        page.evaluate("() => { void readAloudOwner().loadWitVoices(); }")
+        deadline = time.monotonic() + STATE_S
+        while len(held) < 2 and time.monotonic() < deadline:
+            page.wait_for_timeout(20)
+        check(len(held) == 2, "the second catalogue was not requested")
+        held[0].fulfill(json={"backend": "wit", "voices": []})
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        with api.lock:
+            check(not api.prepares, "a superseded catalogue released the read")
+        held[1].fulfill(json={"backend": "wit", "voices": VOICES})
         page.unroute("**/api/v1/read-aloud/voices")
         page.wait_for_function("() => readAloudOwner().preparedSpeech.size() > 0")
         page.evaluate("() => readAloudOwner().stopReading()")

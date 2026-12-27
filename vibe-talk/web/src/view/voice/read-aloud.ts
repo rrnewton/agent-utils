@@ -497,6 +497,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   // saved on another device or before a catalogue change can be unavailable here.
   let witVoice = "";
   let catalogue: Promise<void> | null = null;
+  let catalogueVersion = 0;
   let preparedGeneration = 0;
   const witNames = new Set<string>();
 
@@ -575,18 +576,21 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   function loadWitVoices() {
     witNames.clear();
     useWitVoice("");
-    catalogue = fetchWitVoices();
+    const version = ++catalogueVersion;
+    catalogue = fetchWitVoices(version).finally(() => {
+      if (version === catalogueVersion) catalogue = null;
+    });
     return catalogue;
   }
 
-  async function fetchWitVoices() {
+  async function fetchWitVoices(version: number) {
     const provider = witReadAloud;
     if (!provider) return;
     const picker = deps.el("settings-wit-voice");
     picker.disabled = true;
     try {
       const answer = await deps.api("/api/v1/read-aloud/voices");
-      if (witReadAloud !== provider) return;
+      if (version !== catalogueVersion || witReadAloud !== provider) return;
       const voices = Array.isArray(answer && answer.voices) ? answer.voices! : [];
       witNames.clear();
       picker.replaceChildren();
@@ -612,11 +616,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
           ? `${witNames.size} Wit.ai voices available.`
           : "Wit.ai listed no voices for this app.";
     } catch (_error) {
-      if (witReadAloud !== provider) return;
+      if (version !== catalogueVersion || witReadAloud !== provider) return;
       witNames.clear();
       useWitVoice("");
       deps.el("wit-voice-state").textContent =
-        "Wit.ai voices could not be listed. Using the configured voice.";
+        "Wit.ai voices could not be listed. Reading requires a configured voice until the list returns.";
     }
   }
 
@@ -1343,7 +1347,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * @param {AbortSignal | null} [signal] stops it between requests, and closes those in flight.
    */
   async function requestPreparedSpeech(channel: string, ids: string[], signal: AbortSignal | null = null) {
-    if (readAudioSource === "wit" && catalogue) await catalogue;
+    while (readAudioSource === "wit" && catalogue) await catalogue;
     if (signal?.aborted) return;
     // A tap, unlike the background batch, has no AbortSignal. A reply
     // to an earlier voice or pace must not repopulate the cleared cache.
@@ -1396,7 +1400,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * as a channel ticket's is (`requestPreparedSpeech`, `#290 speech-ticket-refresh`).
    */
   async function prepareDocumentSpeech(key: string): Promise<PreparedEntry> {
-    if (readAudioSource === "wit" && catalogue) await catalogue;
+    while (readAudioSource === "wit" && catalogue) await catalogue;
     const generation = preparedGeneration;
     const requestedAt = speechDeadlineNow();
     const batch = await deps.api(
