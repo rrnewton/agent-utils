@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   plan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.partition.outputs.matrix }}
     steps:
@@ -54,7 +54,7 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.matrix) }}
     name: contract (${{ matrix.shard.name }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Generated namespace shards (#3244); rebalance before raising this.
     timeout-minutes: 90
     steps:
@@ -215,7 +215,7 @@ jobs:
       always() && github.event_name == 'schedule' &&
       (needs.plan.result == 'failure' || needs.plan.result == 'cancelled' ||
       needs.contract.result == 'failure' || needs.contract.result == 'cancelled')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: read

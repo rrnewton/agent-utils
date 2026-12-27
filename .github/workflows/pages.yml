@@ -42,7 +42,7 @@ concurrency:
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Checking and uploading a few megabytes takes well under a minute. This bounds a
     # hang, not a slow run.
     timeout-minutes: 10

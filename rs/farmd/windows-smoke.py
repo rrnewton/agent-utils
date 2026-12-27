@@ -168,7 +168,7 @@ if ($group -and $group -notlike 'S-1-*') {
 
             # Hold the same session mutex as an existing tray. This tests the
             # duplicate path even when the runner has no interactive Explorer.
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # Windows only
             kernel.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
             kernel.CreateMutexW.restype = ctypes.c_void_p
             kernel.CloseHandle.argtypes = kernel.ReleaseMutex.argtypes = (ctypes.c_void_p,)

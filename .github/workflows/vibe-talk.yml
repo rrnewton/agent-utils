@@ -18,7 +18,7 @@ on:
 
 jobs:
   msrv:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: vibe-talk
@@ -38,7 +38,7 @@ jobs:
   container:
     # The image is the deployment artifact; a Containerfile that stopped building would otherwise
     # only be discovered at deploy time.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - name: build the container image

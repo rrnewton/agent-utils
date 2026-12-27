@@ -1372,10 +1372,9 @@ mod tests {
         let config = transport.config_text("POST", "/channels/1/messages", Some(&body));
         assert!(config.contains("header = \"Authorization: Bot abc.DEF.ghi\"\n"));
         // The JSON body's quotes and the escaped newline survive curl's quoting.
-        assert!(
-            config.contains(r#"data-binary = "{\"allowed_mentions\""#),
-            "{config}"
-        );
+        // Key order follows serde_json's features, which the other crates in the build choose.
+        assert!(config.contains(r#"data-binary = "{\""#), "{config}");
+        assert!(config.contains(r#"\"allowed_mentions\":"#), "{config}");
         assert!(config.contains(r#"say \\\"hi\\\"\\nnow"#), "{config}");
         assert_eq!(config.lines().count(), 6);
     }

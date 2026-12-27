@@ -23,7 +23,7 @@ env:
 
 jobs:
   plan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       validate_args: ${{ steps.select.outputs.validate_args }}
       browser: ${{ steps.select.outputs.browser }}
@@ -73,7 +73,7 @@ jobs:
   rust-msrv:
     needs: plan
     if: needs.plan.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Check took 2:42 in 50742502371, but registry was skipped and
     # packages/rebuilds every crate. Keep 45 until measured.
     timeout-minutes: 45
@@ -93,7 +93,7 @@ jobs:
   rust-msrv-tests:
     needs: plan
     if: needs.plan.outputs.rust == 'true' && needs.plan.outputs.msrv_shards != '[]'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # One full job compiled in 8:13, ran 175 binaries for about 34
     # minutes, and timed out before seven crates (50742502371). The plan
     # emits six explicit crate shards for full scope, nonempty ones only
@@ -121,13 +121,15 @@ jobs:
       - name: test ${{ matrix.name }} targets on the declared MSRV
         env:
           CRATES: ${{ matrix.crates }}
+          # Plain cargo leaves no stamp beside merge-queue; its donor tests need the revision.
+          MERGE_QUEUE_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
 
   validate:
     # The same selector and the same flattened graph as `make validate` locally. Compatibility
     # jobs below use older language versions; they are not a second definition of this contract.
     needs: plan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The nightly's budget. A workflow edit selects the complete graph, and the graph now keeps
     # going past a failure (validate.py --keep-going), so a red run lasts as long as a green one;
     # the complete graph alone has taken about fifty minutes on a hosted runner.
@@ -227,7 +229,7 @@ jobs:
   python-minimum:
     needs: plan
     if: needs.plan.outputs.python == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Parsing, startup and packaging on the declared minimum; the tests are python-minimum-tests.
     timeout-minutes: 15
     steps:
@@ -249,7 +251,7 @@ jobs:
   python-minimum-tests:
     needs: plan
     if: needs.plan.outputs.python == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Every distribution declares requires-python >=3.10, and the selected graph runs the tests
     # only on 3.12. Run serially, the whole suite outgrew its 35 minutes by 2026-10-10 and was
     # cancelled at about 92% in every run after that, so nothing said which tests fail here.
