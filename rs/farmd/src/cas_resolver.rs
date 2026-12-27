@@ -1143,8 +1143,9 @@ mod tests {
 
         assert_eq!(resolved.tier, ResolutionTier::LocalCas);
         assert_eq!(resolved.bytes, payload.len() as u64);
-        assert!(resolved.blob_key.starts_with("blobs/sha256/"));
-        assert!(!resolved.path.to_string_lossy().contains("deepscry"));
+        // The path holds the content digest and nothing about the job.
+        assert_eq!(resolved.blob_key, opaque_blob_key(&handle.sha256).unwrap());
+        assert_eq!(resolved.path, root.join(&resolved.blob_key));
         assert_eq!(fs::read(&resolved.path).unwrap(), payload);
         let _ = fs::remove_dir_all(&root);
     }

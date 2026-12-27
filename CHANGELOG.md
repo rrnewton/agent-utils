@@ -5,6 +5,11 @@ line names its tracking issue; `#N` is `.minibeads/issues/agent-utils-N.md` in t
 Older changes are in the git history. If your team went down, start with the
 [recovery guide](common/docs/agentctl/recovery.md).
 
+## Week of 2026-12-27 (Dec 27-Jan 2)
+
+**agentctl**
+- agentctl 0.53.1: the Python edition loads on Python 3.10 and 3.11 again, because a message in its revive module no longer uses a quoting form only Python 3.12 reads.
+
 ## Week of 2026-12-20 (Dec 20-26)
 
 **vibe-talk**

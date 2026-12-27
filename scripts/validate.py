@@ -608,7 +608,10 @@ def _close_over_deps(
     return chosen
 
 
-def _script_references(text: str) -> set[str]:
+# One process plans many times (its own contract test does, once per script),
+# and parsing every script again each time was most of that cost.
+@functools.lru_cache(maxsize=None)
+def _script_references(text: str) -> frozenset[str]:
     """Sibling modules a script imports at any depth or names as text,
     Other shapes need a table entry."""
     names: set[str] = set()
@@ -630,7 +633,7 @@ def _script_references(text: str) -> set[str]:
                     names.add(node.value)
     else:  # shell wrappers
         names |= set(re.findall(r"([A-Za-z_]\w*)\.py\b", text))
-    return names
+    return frozenset(names)
 
 
 def path_steps(
@@ -645,7 +648,7 @@ def path_steps(
     texts = {f"scripts/{f.name}": f.read_text(errors="ignore")
              for f in directory.iterdir()
              if f.is_file()} if directory.is_dir() else {}
-    references: dict[str, set[str]] = {}
+    references: dict[str, frozenset[str]] = {}
     pending = list(scripts)
     while pending:
         path = pending.pop()

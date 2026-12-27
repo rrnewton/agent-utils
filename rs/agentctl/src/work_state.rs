@@ -342,7 +342,7 @@ impl ProcView for LinuxProc {
             .ok()?;
         // SAFETY: sysconf has no preconditions.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        (ticks > 0).then(|| boot + start_ticks as f64 / ticks as f64)
+        (ticks > 0).then_some(boot + start_ticks as f64 / ticks as f64)
     }
 
     fn read_tail(&self, path: &Path, limit: u64) -> Option<String> {
