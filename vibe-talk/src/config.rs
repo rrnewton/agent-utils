@@ -2953,7 +2953,8 @@ impl Config {
             get(ENV_WIT_TOKEN_FILE),
             get(ENV_WIT_VOICE),
             get(ENV_WIT_API_BASE),
-            read_aloud_backend == ReadAloudBackend::Wit,
+            read_aloud_backend == ReadAloudBackend::Wit
+                || file.read_aloud.fallback.contains(&ReadAloudBackend::Wit),
         )?;
         let local_tts = local_tts_config(
             file.local_tts,
@@ -3278,7 +3279,7 @@ fn wit_config(
     let token_file = token_file_env
         .map(str::to_owned)
         .or_else(|| text(file.token_file));
-    // The token file is read only when Wit.ai is the selected backend:
+    // The token file is read when Wit.ai is primary or a fallback:
     // a deployment reading through another voice is not stopped at
     // startup by a Wit.ai file it never uses. An inline token is refused
     // either way — a secret in the file is wrong whoever reads aloud.

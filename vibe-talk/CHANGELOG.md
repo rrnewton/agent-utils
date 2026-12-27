@@ -18,6 +18,12 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.28.2 — 2026-12-27
+
+Read-aloud limits how much speech a fast voice buys ahead of playback. A jump discards less unused audio. The whole-message fallback keeps the selected voice and pace. A saved Wit.ai voice waits for the current catalogue, and a secondary Wit.ai provider can use its configured credentials.
+
+Health checks exercise the primary voice even with fallbacks enabled. A complete, non-silent stream can postpone the next paid check. An interrupted or silent stream cannot.
+
 ## 0.28.1 — 2026-12-27
 
 The Pace button now keeps its percentage legible in both light and dark themes, including the red number above the voice’s natural speed.

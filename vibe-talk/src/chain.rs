@@ -85,18 +85,31 @@ impl SpeechProvider for ChainSpeech {
     }
 
     async fn speak(&self, text: &str, speed: Option<f64>) -> Result<Speech, SpeechError> {
+        self.speak_voiced(text, speed, None).await
+    }
+
+    async fn speak_voiced(
+        &self,
+        text: &str,
+        speed: Option<f64>,
+        voice: Option<&str>,
+    ) -> Result<Speech, SpeechError> {
         if text.trim().is_empty() {
             return Err(SpeechError::Empty);
         }
         let mut last: Option<SpeechError> = None;
         for provider in &self.providers {
-            match provider.speak(text, speed).await {
+            match provider.speak_voiced(text, speed, voice).await {
                 Ok(spoken) => return Ok(spoken),
                 Err(SpeechError::Empty) => return Err(SpeechError::Empty),
                 Err(error) => last = Some(error),
             }
         }
         Err(last.expect("a chain has a provider"))
+    }
+
+    async fn probe_stream(&self, text: &str) -> Result<SpeechStream, SpeechError> {
+        self.providers[0].probe_stream(text).await
     }
 
     async fn speak_stream_voiced(

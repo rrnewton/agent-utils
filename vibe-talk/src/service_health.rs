@@ -22,7 +22,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 async fn speech(state: &AppState) -> Result<(), &'static str> {
     let mut stream = state
         .speech
-        .speak_stream("OK.", None)
+        .probe_stream("OK.")
         .await
         .map_err(|error| error.code())?;
     // The browser's incremental decoder accepts PCM WAV, not an arbitrary encoded audio body.
@@ -213,10 +213,20 @@ mod tests {
         use std::sync::atomic::Ordering::SeqCst;
         let (mut state, _, _) = crate::testing::state_parts();
         let voice = Arc::new(Counted(0.into(), false.into()));
-        state.speech = voice.clone();
-        for _ in 0..144 {
+        state.speech = Arc::new(crate::chain::ChainSpeech::new(vec![
+            voice.clone(),
+            Arc::new(Audio {
+                mime: "audio/wav",
+                samples: &[1, 0],
+            }),
+        ]));
+        // Stop at 23:50, with the proof from 18:00 still valid. At midnight
+        // the test would also pass if a failure never revoked that proof.
+        for tick in 0..144 {
+            if tick != 0 {
+                tokio::time::advance(INTERVAL).await;
+            }
             assert_eq!(check(&state).await[1], Some(Ok(())));
-            tokio::time::advance(INTERVAL).await;
         }
         assert_eq!(voice.0.load(SeqCst), 4, "paid checks in a day");
         // A real read fails: the next check asks for itself, and says why until it works again.

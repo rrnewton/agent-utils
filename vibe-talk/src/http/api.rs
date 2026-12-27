@@ -2811,9 +2811,16 @@ pub async fn speak(
     let asked = std::time::Instant::now();
     let spoken = state
         .speech
-        .speak(said, state.speech.describe().pace(query.speed))
+        .speak_voiced(
+            said,
+            state.speech.describe().pace(query.speed),
+            query.voice.as_deref(),
+        )
         .await;
-    note_vendor_answer(&state, spoken.as_ref().err());
+    // A buffered chain does not identify the provider that answered.
+    if spoken.is_err() || state.speech.describe().chain.is_empty() {
+        note_vendor_answer(&state, spoken.as_ref().err());
+    }
     let spoken = spoken?;
     let generated_ms = asked.elapsed().as_millis();
     let bytes = spoken.audio.len();
@@ -2853,6 +2860,8 @@ pub async fn speak(
 /// Query parameters for reading a message aloud.
 #[derive(Debug, Default, Deserialize)]
 pub struct SpeakQuery {
+    /// Selected voice for a provider with a catalogue.
+    pub voice: Option<String>,
     /// Thread containing the message, when reading a thread or a flattened timeline.
     pub thread_id: Option<String>,
     /// How many recent messages to look through for the id.
@@ -10285,7 +10294,9 @@ pub async fn play_speech(
         }
     }
     .await;
-    note_vendor_answer(&state, begun.as_ref().err());
+    if let Err(error) = &begun {
+        note_vendor_answer(&state, Some(error));
+    }
     let (stream, first_audio) = match begun {
         Ok(begun) => begun,
         Err(error) => {
@@ -10371,6 +10382,11 @@ pub async fn play_speech(
             session.generation, session.turn, session.reused
         );
     }
+    // A header and the first audio are enough to start playback. Only a complete,
+    // non-silent read can replace a dependency check. A cancelled HTTP response
+    // never polls EOF and therefore contributes no proof.
+    let mut nonzero = first_audio.iter().any(|b| *b != 0);
+    let mut odd = first_audio.len() % 2 != 0;
     let prefix = stream
         .preamble
         .into_iter()
@@ -10387,7 +10403,32 @@ pub async fn play_speech(
     let counters = std::sync::Arc::clone(&state.read_aloud_counters);
     let failed_block = query.block;
     let observation = prepared.observation.clone();
-    let chunks = stream.chunks.inspect(move |chunk| {
+    let primary = state.speech.describe();
+    let is_primary = primary.chain.is_empty() || spoken_by.as_ref() == Some(&primary.label);
+    let proof = std::sync::Arc::clone(&counters);
+    let mut remaining = stream.chunks;
+    let mut failed = false;
+    let checked = futures_util::stream::poll_fn(move |cx| {
+        use std::task::Poll;
+        let item = remaining.poll_next_unpin(cx);
+        match &item {
+            Poll::Ready(Some(Ok(bytes))) => {
+                nonzero |= bytes.iter().any(|b| *b != 0);
+                odd ^= bytes.len() % 2 != 0;
+            }
+            Poll::Ready(Some(Err(_))) => failed = true,
+            Poll::Ready(None) if !failed && is_primary => {
+                proof.answered(if nonzero && !odd {
+                    Ok(())
+                } else {
+                    Err("empty_or_silent_audio")
+                });
+            }
+            _ => {}
+        }
+        item
+    });
+    let chunks = checked.inspect(move |chunk| {
         let Err(error) = chunk else { return };
         // `#2056`: every stream failure is counted by class, superseded
         // included. A supersede is the reader's choice, so it is logged at
@@ -10411,6 +10452,7 @@ pub async fn play_speech(
             detail = detail.as_str(),
             "a read-aloud's audio stream ended in an error"
         );
+        counters.answered(Err(error.code()));
         tickets.record_stream_failure(&ticket, failed_block, error.code(), &detail);
     });
     let body = axum::body::Body::from_stream(futures_util::stream::iter(prefix).chain(chunks));

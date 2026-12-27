@@ -1265,6 +1265,7 @@ async fn why_a_cut_off_read_failed_is_kept_under_its_ticket() {
         "Reader",
         "Words the voice will not say",
     );
+    let counters = state.read_aloud_counters.clone();
     let app = router(state);
     let (status, bytes) = call(
         &app,
@@ -1295,6 +1296,10 @@ async fn why_a_cut_off_read_failed_is_kept_under_its_ticket() {
         .expect("router");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
+    // A fresh proof must be revoked when the stream fails, even after a 200.
+    counters.answered(Ok(()));
+    let recent = || counters.spoke_within(vibe_talk::service_health::SPEECH_PROOF);
+    assert!(recent());
     // The read starts, and is cut off after its silent first audio.
     let response = app
         .clone()
@@ -1305,6 +1310,10 @@ async fn why_a_cut_off_read_failed_is_kept_under_its_ticket() {
     assert!(
         response.into_body().collect().await.is_err(),
         "a failed read's body ended cleanly"
+    );
+    assert!(
+        !recent(),
+        "the next check must probe after the stream error"
     );
 
     let response = app
@@ -1346,9 +1355,14 @@ async fn why_a_cut_off_read_failed_is_kept_under_its_ticket() {
         .await
         .expect("router");
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(!recent(), "a first chunk alone should not suppress a probe");
     assert!(
         response.into_body().collect().await.is_ok(),
         "the restored read was cut off"
+    );
+    assert!(
+        recent(),
+        "complete non-silent speech should suppress the probe"
     );
     let response = app
         .clone()

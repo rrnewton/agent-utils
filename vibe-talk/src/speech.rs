@@ -298,6 +298,19 @@ pub trait SpeechProvider: Send + Sync {
     /// provider whose speech runs in the browser instead of on the server.
     async fn speak(&self, text: &str, speed: Option<f64>) -> Result<Speech, SpeechError>;
 
+    /// Read a whole message with the selected catalogue voice, including on fallback.
+    ///
+    /// # Errors
+    /// The same failures as [`SpeechProvider::speak`].
+    async fn speak_voiced(
+        &self,
+        text: &str,
+        speed: Option<f64>,
+        _voice: Option<&str>,
+    ) -> Result<Speech, SpeechError> {
+        self.speak(text, speed).await
+    }
+
     /// Stream encoded audio, or send a single chunk when a provider cannot stream.
     ///
     /// # Errors
@@ -318,6 +331,14 @@ pub trait SpeechProvider: Send + Sync {
                 Ok(bytes::Bytes::from(spoken.audio))
             })),
         })
+    }
+
+    /// Check the configured primary without letting a fallback conceal its failure.
+    ///
+    /// # Errors
+    /// The primary provider's streaming errors.
+    async fn probe_stream(&self, text: &str) -> Result<SpeechStream, SpeechError> {
+        self.speak_stream(text, None).await
     }
 
     /// Stream one part of what the reader selected.

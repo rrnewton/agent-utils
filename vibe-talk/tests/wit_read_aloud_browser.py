@@ -265,13 +265,32 @@ def check(condition: bool, message: str) -> None:
 
 def walk(page: "Page", api: FakeApi, url: str, shot: Callable[[str], None], benchmark: bool) -> None:
     """One reader's walk, the same at phone and desktop sizes."""
-    page.add_init_script("localStorage.setItem('vibe-talk.voice.wit-voice', 'wit$Retired')")
+    valid = (page.viewport_size or {"width": 1440})["width"] < 600
+    saved = "wit$Clara" if valid else "wit$Retired"
+    page.add_init_script(f"localStorage.setItem('vibe-talk.voice.wit-voice', '{saved}')")
+    held = []
+    if valid:
+        page.route("**/api/v1/read-aloud/voices", lambda route: held.append(route))
     page.goto(url, wait_until="load")
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
     # `#1781`: sign-in lands on the channel already.
     last = list(MESSAGES)[-1]
     page.wait_for_selector(f'#discord-log > li[data-id="{last}"]', timeout=browser_waits.HANG_BACKSTOP_MS)
 
+    if valid:
+        page.click("#read-aloud")
+        check(bool(held), "the catalogue was not requested")
+        with api.lock:
+            check(not api.prepares, "the first read raced the saved voice lookup")
+        for route in held:
+            route.fulfill(json={"backend": "wit", "voices": VOICES})
+        page.unroute("**/api/v1/read-aloud/voices")
+        page.wait_for_function("() => readAloudOwner().preparedSpeech.size() > 0")
+        page.evaluate("() => readAloudOwner().stopReading()")
+        page.click("#read-aloud")
+        with api.lock:
+            check(bool(api.prepares) and all(p.get("voice") == saved for p in api.prepares),
+                  "an immediate read used a different voice")
     # Settings names the Wit.ai voice and lists its catalogue.
     page.click("#open-settings")
     page.wait_for_selector("#screen-settings", state="visible", timeout=int(STATE_S * 1000))
@@ -284,11 +303,21 @@ def walk(page: "Page", api: FakeApi, url: str, shot: Callable[[str], None], benc
     check(page.input_value("#settings-audio-source") == "wit",
           "Settings did not offer the Wit.ai voice as the selected reader")
     check(page.is_visible("#wit-voice-picker"), "the Wit.ai voice picker stayed hidden")
-    check(page.input_value("#settings-wit-voice") == "" and
-          page.evaluate("() => readAloudOwner().witVoice === ''") and
-          "unavailable" in page.inner_text("#wit-voice-state"),
-          "a retired saved voice stayed active or was replaced without telling the reader")
-    page.select_option("#settings-wit-voice", "wit$Clara")
+    if valid:
+        check(page.input_value("#settings-wit-voice") == saved, "a valid saved voice was lost")
+        page.route("**/api/v1/read-aloud/voices", lambda route: route.fulfill(status=503, json={}))
+        page.evaluate("() => readAloudOwner().loadWitVoices()")
+        check(page.is_disabled("#settings-wit-voice") and "could not" in page.inner_text("#wit-voice-state"),
+              "a failed list left a stale picker")
+        page.unroute("**/api/v1/read-aloud/voices")
+        page.evaluate("() => readAloudOwner().loadWitVoices()")
+        check(page.input_value("#settings-wit-voice") == saved, "a temporary outage erased the choice")
+    else:
+        check(page.input_value("#settings-wit-voice") == "" and
+              page.evaluate("() => readAloudOwner().witVoice === ''") and
+              "unavailable" in page.inner_text("#wit-voice-state"),
+              "a retired saved voice stayed active or was replaced without telling the reader")
+        page.select_option("#settings-wit-voice", "wit$Clara")
     check("unavailable" not in page.inner_text("#wit-voice-state"),
           "a valid choice kept the warning about the old voice")
     shot("settings-wit-voice")

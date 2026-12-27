@@ -567,7 +567,12 @@ test("the channel bar switches between configured agent audio and device audio l
   assert.match(HTML_CODE, /id="audio-device-icon"[^>]*data-icon="device"/);
   assert.match(HTML_CODE, /id="audio-agent-icon"[^>]*data-icon="cloud"/);
   for (const [where, code] of [["web/voice.js", SCRIPT_CODE], ["web/src/", MODULE_CODE], ["web/voice.html", HTML_CODE]]) {
-    assert.doesNotMatch(code, /elevenlabs/i, `${where} names a speech vendor instead of the profile label`);
+    // #683 elevenlabs-credits names the vendor and its billing page in
+    // two quota notices. The ordinary controls still use the profile label.
+    const ordinary = code
+      .replace("the ElevenLabs account is out of credits; add more at elevenlabs.io/app/subscription", "")
+      .replace("The ElevenLabs account may be out of credits: see elevenlabs.io/app/subscription.", "");
+    assert.doesNotMatch(ordinary, /elevenlabs/i, `${where} names a speech vendor instead of the profile label`);
   }
   const requests = page.prepareCalls.length;
   await toggle.click();
@@ -1175,7 +1180,7 @@ test("a read Autoplay started that fails says so, with the reason the server kep
   page.ticketStatus = 502;
   page.ticketRefusal = null;
   page.ticketFailure = { error: "elevenlabs_error", detail: "elevenlabs returned HTTP 400: invalid speed" };
-  stream.controller.end();
+  stream.controller.drop();
   await page.settle();
   for (const source of page.audio.sources) source.onended();
   await page.settle();
@@ -1270,6 +1275,22 @@ async function speakBlock(page, at, frames = 100) {
  * is drawn as.
  */
 const BLOCKS_FIXTURE = JSON.parse(readFileSync(join(WEB, "..", "tests", "fixtures", "read_aloud_blocks.json"), "utf8"));
+
+test("a fast provider buys at most two future blocks while the clock stands still", async () => {
+  const { page, rows } = await blockedRead({ content: BLOCKS_FIXTURE.content, html: BLOCKS_FIXTURE.html,
+    kinds: BLOCKS_FIXTURE.blocks.map((kind) => ({ kind, spoken: true })) });
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  for (let at = 0; at < 3; at += 1) await speakBlock(page, at, 1000);
+  assert.equal(page.audio.currentTime, 0);
+  assert.deepEqual(page.audioStreams.map((stream) => blockOf(stream.url)), ["0", "1", "2"]);
+  const scheduled = page.audio.sources.filter((source) => source.buffer.getChannelData(0)[0] !== 0);
+  const due = scheduled[1].startedAt;
+  page.audio.currentTime = due + 0.01;
+  page.expireTimers(announceWakeupMs(due, 0, 0));
+  await page.settle();
+  assert.deepEqual(page.audioStreams.map((stream) => blockOf(stream.url)), ["0", "1", "2", "3"]);
+});
 
 test("THE PAGE FINDS, in the server's rendering of a long message, exactly the blocks the server lists", async () => {
   // The two halves of one rule: the server walks its tree and its HTML, the page walks the body it

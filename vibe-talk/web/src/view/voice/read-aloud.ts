@@ -496,6 +496,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   // Only a name in the current catalogue may ride on a speech request. A preference
   // saved on another device or before a catalogue change can be unavailable here.
   let witVoice = "";
+  let catalogue: Promise<void> | null = null;
+  let preparedGeneration = 0;
   const witNames = new Set<string>();
 
   // `#563 read-aloud-fallback-chain`. True when the server's configured
@@ -570,7 +572,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   /** Fill the Wit.ai voice picker from the server's catalogue. */
-  async function loadWitVoices() {
+  function loadWitVoices() {
+    witNames.clear();
+    useWitVoice("");
+    catalogue = fetchWitVoices();
+    return catalogue;
+  }
+
+  async function fetchWitVoices() {
     const provider = witReadAloud;
     if (!provider) return;
     const picker = deps.el("settings-wit-voice");
@@ -617,7 +626,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // voice on this one: the picker is the same choice under its own name.
     readAudioSource = source === "wit" && witReadAloud ? "wit"
       : source === "agent" && witReadAloud ? "wit"
-      : source === "agent" && agentReadAloud ? "agent" : "device";
+      : (source === "agent" || source === "wit") && agentReadAloud ? "agent" : "device";
     stopReading();
     forgetPreparedSpeech();
     const serverSpeech = readAudioSource === "wit" ? witReadAloud
@@ -1334,6 +1343,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * @param {AbortSignal | null} [signal] stops it between requests, and closes those in flight.
    */
   async function requestPreparedSpeech(channel: string, ids: string[], signal: AbortSignal | null = null) {
+    if (readAudioSource === "wit" && catalogue) await catalogue;
+    if (signal?.aborted) return;
+    // A tap, unlike the background batch, has no AbortSignal. A reply
+    // to an earlier voice or pace must not repopulate the cleared cache.
+    const generation = preparedGeneration;
     const groups = new Map<string | null, string[]>();
     for (const id of ids) {
       const threadId = deps.threadForMessageId(id);
@@ -1352,7 +1366,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
           ...(threadId ? { thread_id: threadId } : {}) }, ...(signal ? { signal } : {}) }
       );
       // Cancelled while it was answered: its tickets may be for a pace or a screen that has gone.
-      if (signal && signal.aborted) return;
+      if (signal?.aborted || generation !== preparedGeneration) return;
       const until = preparedUntil(requestedAt, batch);
       for (const entry of (batch && batch.prepared) || []) {
         // `#376 read-aloud-blocks`. The blocks the server will read the message as, when it is more
@@ -1365,7 +1379,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     for (let at = 0; at < Math.min(PREPARE_GROUPS_AT_ONCE, queue.length); at += 1) {
       workers.push((async () => {
         for (;;) {
-          if (signal && signal.aborted) return;
+          if (signal?.aborted || generation !== preparedGeneration) return;
           const next = queue.shift();
           if (!next) return;
           await askGroup(next);
@@ -1382,12 +1396,15 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * as a channel ticket's is (`requestPreparedSpeech`, `#290 speech-ticket-refresh`).
    */
   async function prepareDocumentSpeech(key: string): Promise<PreparedEntry> {
+    if (readAudioSource === "wit" && catalogue) await catalogue;
+    const generation = preparedGeneration;
     const requestedAt = speechDeadlineNow();
     const batch = await deps.api(
       `/api/v1/documents/${encodeURIComponent(key)}/speech/prepare`,
       { method: "POST", body: { speed: paceOf(),
         ...(readAudioSource === "wit" && witVoice ? { voice: witVoice } : {}) } }
     );
+    if (generation !== preparedGeneration) throw new Error("The reading settings changed. Try again.");
     const until = preparedUntil(requestedAt, batch);
     const first = batch && batch.prepared ? batch.prepared[0] : null;
     if (!first || typeof first.url !== "string" || first.url.length === 0) {
@@ -1440,6 +1457,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * batch still in flight would bring back tickets at the old pace: it is cancelled.
    */
   function forgetPreparedSpeech() {
+    preparedGeneration += 1;
     cancelPrepareSpeech();
     preparedSpeech.clear();
   }
@@ -1767,7 +1785,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // Nothing at all when no pace was chosen, so the server borrows the agent's. Sending 100 would
     // silently OVERRIDE an agent configured to speak faster, which is the bug this avoids.
     const speed = paceOf();
-    const pace = speed === null ? "" : `?speed=${speed.toFixed(2)}`;
+    const params = new URLSearchParams();
+    if (speed !== null) params.set("speed", speed.toFixed(2));
+    if (readAudioSource === "wit" && witVoice) params.set("voice", witVoice);
+    const pace = params.toString() ? `?${params.toString()}` : "";
     const response = await deps.fetch(
       deps.withThreadQuery(`/api/v1/channels/${encodeURIComponent(channel)}/messages/${encodeURIComponent(id)}/speak${pace}`, deps.threadForMessageId(id)),
       { method: "POST", headers: { Authorization: `Bearer ${deps.token()}` } }
@@ -4952,11 +4973,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         ...(speechAt[at]! === null ? {} : { tap_to_speech_ms: speechElapsedMs(tapBegan, speechAt[at]!) }),
       }, segments[at]!.block);
     };
-    // ONE block ahead, never more: the next is asked for once this one is both playing and has
-    // audio. A provider that serves reads side by side would otherwise be asked for the whole message
-    // at once, each block's first audio asking for the one after it.
+    // A fast provider can finish a whole message before the first block is
+    // heard. Keep one successor scheduled and one loading. Only the audio
+    // clock advances this window. A jump discards at most two future blocks.
+    let heardThrough = first;
+    const drained = new Set<number>();
     const prefetchAfter = (at: number) => {
-      if (streamed && started[at]! && loadedAt[at]! !== null && at + 1 < sources.length && !players[at + 1]) {
+      if (streamed && at <= heardThrough + 1 && started[at]! && loadedAt[at]! !== null && at + 1 < sources.length && !players[at + 1]) {
         addPlayer(at + 1);
       }
     };
@@ -5076,7 +5099,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
           return;
         }
         learnSpeakingRate(audio, segments[at]!, blocks);
-        if (at + 1 < sources.length) startNext(at + 1);
+        drained.add(at);
+        if (at <= heardThrough + 1 && at + 1 < sources.length) startNext(at + 1);
       });
       audio.addEventListener("speech", (inMs) => {
         if (!streamed || speechAt[at]! !== null) return;
@@ -5105,6 +5129,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         }
         if (audibleAt[at]! !== null || !streamed) return;
         audibleAt[at]! = speechTimingNow();
+        if (at > heardThrough) {
+          heardThrough = at;
+          if (drained.has(at + 1) && at + 2 < sources.length) startNext(at + 2);
+          else if (at + 1 < sources.length) prefetchAfter(at + 1);
+        }
         if (speechAt[at]! !== null || !hearsSpeech) {
           reportTiming(at);
         } else {

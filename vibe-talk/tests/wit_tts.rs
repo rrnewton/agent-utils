@@ -593,6 +593,27 @@ async fn a_voice_chosen_in_settings_is_the_voice_asked_for() {
     assert_eq!(synth.len(), 1, "{seen:?}");
     let sent: Value = serde_json::from_str(&synth[0].body).expect("json body");
     assert_eq!(sent["voice"], "wit$Clara", "{sent}");
+    let (status, _) = call(
+        &harness,
+        "POST",
+        &format!(
+            "/api/v1/channels/{WRITE_CHANNEL}/messages/{}/speak?voice=wit%24Clara",
+            harness.message
+        ),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        server
+            .seen()
+            .iter()
+            .filter(|s| s.path.starts_with("/synthesize"))
+            .count(),
+        1,
+        "the fallback should reuse Clara's audio, not synthesize the default voice"
+    );
 }
 
 #[test]
@@ -660,6 +681,16 @@ fn the_token_comes_from_the_file_and_wit_is_a_backend_choice() {
         "trimmed, from the file"
     );
     assert_eq!(config.wit.voice.as_deref(), Some("wit$Remi"));
+    let fallback = text.replace(
+        r#"backend = "wit""#,
+        "backend = \"elevenlabs\"\nfallback = [\"wit\"]",
+    );
+    let config =
+        Config::from_toml_and_env(&fallback, &std::collections::BTreeMap::new()).expect("fallback");
+    assert!(
+        config.wit.token.is_some(),
+        "a secondary Wit voice needs its token too"
+    );
     let _ = std::fs::remove_file(&file);
     assert!(!file.exists(), "wit token temp file leaked: {file:?}");
 }

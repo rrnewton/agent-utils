@@ -983,10 +983,16 @@ async fn a_message_written_before_the_read_the_answer_rests_on_is_missing_and_wa
         "missing_rows=1",
         "claim=band",
         "arrived=refresher/listing@+0ms",
-        "file=absent",
         "held_back=0",
     ] {
         assert!(line.contains(field), "{field} in {line}");
     }
+    // The comparison used the held snapshot. The diagnostic reads the file
+    // again after releasing the provider, so this request's own write can
+    // already be visible. Only that write, at the time of this ask, is valid.
+    assert!(
+        line.contains(" file=absent ") || line.contains(" file=held(observed=+0ms,scopes=main) "),
+        "unexpected state of the late message: {line}"
+    );
     assert!(!log.contains("secret"), "no text is logged:\n{log}");
 }

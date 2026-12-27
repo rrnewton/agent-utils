@@ -155,15 +155,27 @@ def walk(desk: Desk, api: VoicesApi, touch: bool, benchmark: bool) -> None:
       const label = document.getElementById('read-speed-label');
       const button = document.getElementById('read-speed');
       const popover = document.getElementById('speed-popover');
-      return getComputedStyle(button).backgroundColor === getComputedStyle(popover).backgroundColor
+      const rgb = css => css.match(/[0-9]+/g).slice(0, 3).map(Number);
+      const luminance = css => rgb(css).reduce((sum, x, i) => {
+        const s = x / 255;
+        return sum + [0.2126, 0.7152, 0.0722][i] * (s <= .04045 ? s / 12.92 : ((s + .055) / 1.055) ** 2.4);
+      }, .05);
+      const foreground = getComputedStyle(label).color;
+      const [r,g,b] = rgb(foreground);
+      const ratio = luminance(foreground) / luminance(getComputedStyle(button).backgroundColor);
+      return r > g + 60 && r > b + 60 && Math.max(ratio, 1 / ratio) >= 4.5
+          && getComputedStyle(button).backgroundColor === getComputedStyle(popover).backgroundColor
           && getComputedStyle(label).color === getComputedStyle(document.getElementById('read-speed-box')).color;
     }"""), "the red pace must have its popover's contrasting surface on the bar too")
+    red = page.locator("#read-speed-label").evaluate("el => getComputedStyle(el).color")
     desk.shot("2-plus-three-times")
 
     page.focus("#read-speed-box")
     page.keyboard.press("ArrowDown")
     shown(desk, "120%", "ArrowDown in the box did not step the pace down to 120%")
     desk.check(not page.is_visible("#read-speed-sped-up"), "120% is still spoken at native speed")
+    desk.check(page.locator("#read-speed-label").evaluate("el => getComputedStyle(el).color") != red,
+               "the pace at the native maximum is still red")
     page.keyboard.press("ArrowUp")
     page.keyboard.press("ArrowUp")
     shown(desk, "140%", "ArrowUp twice in the box did not step the pace up to 140%")
@@ -219,7 +231,7 @@ def run(chromium: BrowserType, args: argparse.Namespace, touch: bool) -> str:
         with tempfile.TemporaryDirectory(prefix="vibe-talk-chrome-pace-") as profile:
             context = chromium.launch_persistent_context(
                 profile, headless=True, executable_path=args.browser_executable,
-                viewport={"width": width, "height": height}, color_scheme="dark", has_touch=touch, is_mobile=touch)
+                viewport={"width": width, "height": height}, color_scheme="light" if touch else "dark", has_touch=touch, is_mobile=touch)
             browser_waits.hot_host_timeouts(context)
             version = context.browser.version if context.browser else "Chromium"
             page = context.pages[0]
