@@ -3169,8 +3169,9 @@ in Slack's All view, which waits for that thread's next full read (see "The flat
 only threads that moved" in Slack's Limits); forward reads there serve live arrivals and a
 return to the page.
 
-The native backend includes accessible active and archived threads. It bounds discovery at 256
-threads and 100 pages per archived collection, retains pagination inventories for five minutes,
+The native backend includes accessible active and archived threads. It reads the 256
+most recently active threads of a channel, and a page that may lack messages of older ones says so
+in its notice. It bounds discovery at 100 pages per archived collection, retains pagination inventories for five minutes,
 and bounds a timeline request at 90 seconds. Exceeding those limits returns an explicit error.
 Native reply counts are marked approximate because older provider counters may be capped. An
 expired cursor reloads the newest history with a fresh continuation. Forum and media channel Main

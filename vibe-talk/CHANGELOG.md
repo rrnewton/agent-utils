@@ -18,6 +18,14 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.12.1 — 2026-12-27
+
+The voice agent no longer says "no unread messages" about a channel whose news is in its threads: on Discord itself a catch-up now reads thread replies too. When a channel cannot be read, or the copy is old, it says it could not check.
+
+A Discord channel with more than 256 threads is shown again. The 256 most recently active threads are read, and a page that may lack older ones says so. The All view asks Discord only about threads that can reach the page.
+
+Read-aloud with ElevenLabs works at every Pace. The vendor refuses anything outside 70% to 120%, which failed every message at 150%; the server now makes up the rest itself, at the same pitch.
+
 ## 0.12.0 — 2026-12-20
 
 Native Discord pushes new messages in configured guild channels and visible threads to the cache and app over the Discord Gateway. Configured REST polling and refresh remain available during outages.

@@ -1310,6 +1310,11 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
             )
         )
     });
+    let copy = format!(
+        "{copy}{}{}",
+        failed_read_note(state, &page.channel.id),
+        threads_apart_note(state, &page.channel.id)
+    );
     let header = match header.strip_suffix('\n') {
         Some(line) if !copy.is_empty() => format!("{line}{copy}\n"),
         _ => header,
@@ -1553,24 +1558,30 @@ async fn run_count(state: &AppState, caller: Scope, args: &Value) -> Result<Stri
             )
         )
     });
+    let apart = threads_apart_note(state, id);
+    let as_of = if as_of.is_empty() {
+        as_of
+    } else {
+        format!("{as_of}{}", failed_read_note(state, id))
+    };
     if tally.at_least && !as_of.is_empty() {
         // From the cache, with a stretch its coverage does not vouch for.
         Ok(format!(
             "{label} (id {id}) holds AT LEAST {} {plural}{scope}. That is a lower bound, not a \
-             total: this server's copy may be missing some of them, so say \"at least\".{as_of}",
+             total: this server's copy may be missing some of them, so say \"at least\".{as_of}{apart}",
             tally.counted
         ))
     } else if tally.at_least {
         Ok(format!(
             "{label} (id {id}) holds AT LEAST {} {plural}{scope}. That is a lower bound, not a \
              total: the walk stopped once it had passed this server's ceiling of {}, and there \
-             are older messages it never reached. Say \"at least\" when you report it.",
+             are older messages it never reached. Say \"at least\" when you report it.{apart}",
             tally.counted, tally.cap
         ))
     } else {
         Ok(format!(
             "{label} (id {id}) holds exactly {} {plural}{scope}. The walk reached the end, so \
-             this is the whole count.{as_of}",
+             this is the whole count.{as_of}{apart}",
             tally.counted
         ))
     }
@@ -1893,6 +1904,20 @@ fn activity_block_around(block: &ActivityBlock<'_>, span: &str, body: &str) -> S
         ),
     };
     let held = format!("{held}{}", block.as_of);
+    if read.counted == 0 && !vouched(block.part) {
+        // "No unread messages" was said of a channel full of them, because its reads were failing.
+        // Nothing found in a copy that may lack the newest messages is not nothing said.
+        let what = if block.unread_only {
+            "unread messages"
+        } else {
+            "messages"
+        };
+        return format!(
+            "{label} (id {id}):{held} COULD NOT CHECK for {what} in the last {span}: that copy \
+             holds none, and it may be missing the newest. Do NOT say there are none: say the \
+             channel could not be read just now, and call recent_activity again in a moment.\n"
+        );
+    }
     if read.counted == 0 {
         let none = if block.unread_only {
             "no unread messages"
@@ -1983,6 +2008,43 @@ fn copy_note(
     }
 }
 
+/// Whether one channel's part is current enough for "there is nothing" to be true of it: read just
+/// now, or a copy the live feed has kept, read within [`CACHE_FRESH`], whose newest read did not
+/// fail.
+fn vouched(part: &ops::ChannelActivity) -> bool {
+    match part.currency {
+        ops::Currency::Current => part.as_of.is_none(),
+        ops::Currency::Held { age, failed } | ops::Currency::Cached { age, failed } => {
+            failed.is_none() && part.as_of.is_none() && part.fed && age <= CACHE_FRESH
+        }
+    }
+}
+
+/// What a tool that answered from a copy adds when the newest read of the channel failed, or
+/// nothing: "no match" and "nothing unread" in a copy that cannot be brought up to date is not an
+/// answer about the channel.
+fn failed_read_note(state: &AppState, channel: &crate::model::ChannelId) -> String {
+    let recent = state.live.recent().snapshot(channel);
+    recent.failure.map_or_else(String::new, |error| {
+        format!(
+            " NOT CURRENT: the latest read of this channel failed ({}), so newer messages may be \
+             missing. Do NOT say there is nothing new: say the channel could not be read just now.",
+            OpError::Chat(error).code()
+        )
+    })
+}
+
+/// What a tool that reads a channel's own messages adds where its threads' replies are kept apart,
+/// so that nothing on its page is not taken for nothing in the channel.
+fn threads_apart_note(state: &AppState, channel: &crate::model::ChannelId) -> &'static str {
+    if crate::recent_view::replies_apart(state, channel) {
+        " Replies inside threads are NOT included here; recent_activity includes them, so use it \
+         before saying whether anything is new or unread."
+    } else {
+        ""
+    }
+}
+
 /// How recently the message cache must have listed a channel for its copy to be presented without
 /// a warning that it may be missing newer messages. `#649 voice-agent-tools`.
 const CACHE_FRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -2033,7 +2095,11 @@ fn read_channels_phrase(activity: &ops::Activity) -> String {
     match activity
         .channels
         .iter()
-        .filter(|part| part.read.is_err())
+        .filter(|part| {
+            part.read
+                .as_ref()
+                .map_or(true, |read| read.counted == 0 && !vouched(part))
+        })
         .count()
     {
         0 => "any channel".to_owned(),
@@ -2236,19 +2302,21 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     let Some(best) = resolution.best else {
         return Ok(format!(
             "No message in the last {searched} of {} matched \"{}\". Nothing is being guessed at; \
-             ask for a digest or describe it differently.",
+             ask for a digest or describe it differently.{}",
             info.display_name(),
-            query
+            query,
+            failed_read_note(state, &info.id)
         ));
     };
     let header = format!(
-        "Best match in {} (searched the last {searched} messages){}:\n",
+        "Best match in {} (searched the last {searched} messages){}:{}\n",
         info.display_name(),
         if resolution.ambiguous {
             ", AMBIGUOUS — the runner-up scored nearly as well, so confirm which was meant"
         } else {
             ""
-        }
+        },
+        failed_read_note(state, &info.id)
     );
     let owner = crate::owner::Owner::of(state);
     let found: Vec<crate::model::Message> = std::iter::once(best.message.clone())
@@ -2450,6 +2518,10 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
                     ""
                 }
             ));
+        }
+        let failed = failed_read_note(state, &scope.channel.id);
+        if !failed.is_empty() {
+            scopes.push(format!("{}:{failed}\n", scope.channel.display_name()));
         }
     }
     let mut header = format!(

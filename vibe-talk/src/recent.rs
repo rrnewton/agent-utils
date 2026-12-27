@@ -945,7 +945,8 @@ async fn read_alone(state: AppState, claim: Claim, limit: u16) {
             .grant
             .and_then(|grant| state.message_cache.begin(&grant, &claim.channel));
         let started = mark.started();
-        let read = match permits.acquire().await {
+        let permit = permits.acquire().await;
+        let read = match &permit {
             // `remote-ops-audit`: counted as the catch-up's, whoever's request queued it.
             Ok(_permit) => {
                 crate::read_reason::ReadReason::Recent
@@ -960,6 +961,22 @@ async fn read_alone(state: AppState, claim: Claim, limit: u16) {
         if let (Some(fill), Ok(read)) = (fill, &read) {
             fill.offer_recent_dated(read);
         }
+        // Where that read is the channel's own messages only, the window kept is the newest
+        // messages of the channel AND its threads, or the read failed: a window without the
+        // replies would answer "nothing unread" for a channel whose news is all in threads.
+        let read = match read {
+            Ok(_) if crate::recent_view::replies_apart(&state, &claim.channel) => {
+                let page = crate::read_reason::ReadReason::Recent
+                    .scope(crate::read_reason::hurry(
+                        gives_up_early(&state),
+                        crate::recent_view::read_with_replies(&state, &claim.channel, limit),
+                    ))
+                    .await;
+                page.map(|page| page.into_recent(limit))
+            }
+            read => read,
+        };
+        drop(permit);
         let retry_delay = match &read {
             Err(error)
                 if claim.retry

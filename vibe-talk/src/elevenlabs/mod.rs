@@ -24,6 +24,7 @@ pub mod http;
 pub mod mock;
 pub mod socket;
 pub mod speech;
+pub mod stretch;
 
 // Keep the audio client API usable while shared handlers use `crate::speech::SpeechProvider`.
 pub use crate::speech::{clamp_speed, Speech, MAX_SPEECH_SPEED, MIN_SPEECH_SPEED};
