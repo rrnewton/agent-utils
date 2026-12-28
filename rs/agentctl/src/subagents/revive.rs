@@ -3584,14 +3584,6 @@ fn printed_shell_word(value: &str) -> Option<String> {
     }
 }
 
-/// A custody or journal path as it may be shown and persisted
-/// (#3437 review). Damage sentences now land in driver state,
-/// request files, receipts and restore reports, so the generation
-/// token in a `.restarts` or custody filename can't ride along:
-/// the filename becomes the token's marker, which still tells two
-/// copies apart, and the shared scan masks every other
-/// token-bearing path, an archived queue included. The shared scan
-/// alone wasn't enough, since `.restarts/custody/` isn't one of
 /// One token-bearing filename, from its bytes: a known ending
 /// stays when something precedes it, and everything before it --
 /// or the whole name, when no known ending does -- becomes that
@@ -3615,12 +3607,16 @@ fn masked_journal_filename(file: &[u8]) -> (String, &'static str) {
     (shown, suffix)
 }
 
-/// A custody or journal path as it may be shown and persisted:
-/// the filename becomes its marker under
-/// [`masked_journal_filename`], and the shared scan masks every
-/// other token-bearing path. The shared scan alone wasn't enough,
-/// since `.restarts/custody/` isn't one of its contexts and
-/// loaders accept unshaped tokens.
+/// A custody or journal path as it may be shown and persisted
+/// (#3437 review). Damage sentences now land in driver state,
+/// request files, receipts and restore reports, so the generation
+/// token in a `.restarts` or custody filename can't ride along:
+/// the filename becomes the token's marker under
+/// [`masked_journal_filename`], which still tells two copies
+/// apart, and the shared scan masks every other token-bearing
+/// path, an archived queue included. The shared scan alone wasn't
+/// enough, since `.restarts/custody/` isn't one of its contexts
+/// and loaders accept unshaped tokens.
 pub(super) fn shown_custody_path(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt as _;
     let bearing = path

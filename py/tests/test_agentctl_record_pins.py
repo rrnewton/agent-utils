@@ -708,11 +708,12 @@ def test_custody_directory_is_exactly_the_restart_readers_only_exemption(
     # print, and a non-UTF-8 name earns a marker from its bytes
     # rather than a UnicodeEncodeError where callers expect a
     # clean refusal. Rust pins the same set.
-    for index, name in enumerate((
-            b"stray.other-generation-secret",
-            b"other-generation-secret.txt",
-            b"other-generation-secret-\xff.json",
-            b"stray-\xff")):
+    for index, (name, shown) in enumerate((
+            (b"stray.other-generation-secret", "sha256:d0c0cdda4bfb"),
+            (b"other-generation-secret.txt", "sha256:fc466012a3b4"),
+            (b"other-generation-secret-\xff.json",
+             "sha256:3ce8495c59dd.json"),
+            (b"stray-\xff", "sha256:e1506a40432f"))):
         manager = _manager(tmp_path / f"case-{index}")
         registry = manager.registry
         _record(registry, "worker")
@@ -724,6 +725,8 @@ def test_custody_directory_is_exactly_the_restart_readers_only_exemption(
             manager._restart_journals()
         assert "other-generation-secret" not in str(raised.value)
         assert "stray" not in str(raised.value)
+        # The exact marker Rust pins too.
+        assert shown in str(raised.value)
 
 
 def test_an_owed_exited_switch_blocks_a_dry_revive_and_names_the_rust_rerun(

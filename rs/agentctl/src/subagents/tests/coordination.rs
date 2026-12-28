@@ -4224,11 +4224,20 @@ fn a_stray_restart_name_masks_whole_whatever_its_bytes() {
     // Whatever follows the last dot isn't a suffix anyone may
     // print, and a non-UTF-8 name earns a marker from its bytes
     // rather than a lossy raw path. Python pins the same set.
-    for name in [
-        b"stray.other-generation-secret".as_slice(),
-        b"other-generation-secret.txt".as_slice(),
-        b"other-generation-secret-\xff.json".as_slice(),
-        b"stray-\xff".as_slice(),
+    for (name, shown) in [
+        (
+            b"stray.other-generation-secret".as_slice(),
+            "sha256:d0c0cdda4bfb",
+        ),
+        (
+            b"other-generation-secret.txt".as_slice(),
+            "sha256:fc466012a3b4",
+        ),
+        (
+            b"other-generation-secret-\xff.json".as_slice(),
+            "sha256:3ce8495c59dd.json",
+        ),
+        (b"stray-\xff".as_slice(), "sha256:e1506a40432f"),
     ] {
         let (fixture, _) = setup(&["gone"]);
         let restarts = registry(&fixture).join(".restarts");
@@ -4242,6 +4251,9 @@ fn a_stray_restart_name_masks_whole_whatever_its_bytes() {
                 && !findings[0].to_string().contains("stray"),
             "{findings:?}"
         );
+        // The exact marker, which Python pins too: keeping `.txt`
+        // or drifting from the byte rule can't pass this.
+        assert!(findings[0]["detail"].as_str().unwrap().contains(shown));
         assert!(!manager
             .restart_journals()
             .err()
