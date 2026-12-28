@@ -14608,12 +14608,13 @@ pub async fn resolve_short_ref(
                     format!("No message {n} in this channel.")
                 }));
             };
+            let service = crate::short_refs::service_of(&channel.id.0).key();
             Ok((
                 channel,
                 ResolvedRef {
-                    // The numbers are the Slack bridge's, as the renderer marks
-                    // them (`render::short_ref_link`).
-                    service: "slack".to_owned(),
+                    // The bridge's service, as the renderer marks the numbers
+                    // (`render::short_ref_link`).
+                    service: service.to_owned(),
                     kind,
                     message: resolved.message,
                     thread: resolved.thread,

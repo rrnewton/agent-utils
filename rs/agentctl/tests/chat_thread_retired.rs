@@ -52,6 +52,7 @@ impl Scratch {
             &state,
             BridgeConfiguration {
                 slack_workspace_url: Some("https://example.invalid".to_owned()),
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),

@@ -3862,6 +3862,21 @@ references are reported only (`chat status` counts them as
 `short-refs.json` in the state directory (`agentctl-short-refs/v1`). Without
 the keys, numbers stay plain, exactly as before.
 
+On Discord the key is `discord_guild_id`, the server's id (for example
+`"discord_guild_id": "1400000000000000900"`; with Developer Mode on, right-click the
+server and Copy Server ID). Threads then link to
+`https://discord.com/channels/<server>/<thread>` and messages to
+`https://discord.com/channels/<server>/<channel or thread>/<message>`, written as
+Markdown links, which Discord draws. `short-refs.json` holds the bare Discord ids where
+Slack's timestamps stand.
+
+The bridge's own replies are numbered from the same counter as the messages it
+receives: `agentctl chat reply` prints the number as `message` (`:email:NNN`), and
+`agentctl chat thread` shows it beside the reply. It links once the reply is posted and
+as long as its request is retained. When the bridge's provider has no such key set,
+`agentctl chat health` says on its `links:` line which one is missing
+(`unlinked_references` in the JSON form); that changes no verdict.
+
 Resource names. The channel is the Slack conversation ID (`C…`). A message is
 `C…/messages/<ts>`, a thread is `C…/threads/<root ts>`, and a reaction receipt
 is `C…/messages/<ts>/reactions/<name>`. A sender is the Slack user ID (`U…`), so

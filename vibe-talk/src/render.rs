@@ -1603,7 +1603,7 @@ fn bridge_thread_target(
         return None;
     }
     Some(crate::message_links::Target {
-        service: crate::message_links::Service::Slack,
+        service: crate::short_refs::service_of(&target.channel),
         channel: target.channel.clone(),
         message: None,
         thread: Some(root.to_owned()),
@@ -1619,15 +1619,16 @@ fn short_ref_link(href: &str) -> Option<(String, crate::message_links::Target, &
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     let target =
         |channel: &str, message: Option<&str>, thread: Option<&str>| crate::message_links::Target {
-            service: crate::message_links::Service::Slack,
+            service: crate::short_refs::service_of(channel),
             channel: channel.to_owned(),
             message: message.map(str::to_owned),
             thread: thread.map(str::to_owned),
         };
     let message_link = |channel: &str, message: &str, thread: Option<&str>| {
         let mut deep = format!(
-            "?c={}&v=all&m=slack:{}:{}",
+            "?c={}&v=all&m={}:{}:{}",
             short_ref_encode(channel),
+            crate::short_refs::service_of(channel).key(),
             short_ref_encode(channel),
             short_ref_encode(message)
         );
@@ -7788,6 +7789,33 @@ mod short_ref_tests {
             Some("https://tracker.example.invalid/issues/{n}".to_owned()),
         );
         to_html_named_in(text, Markup::Slack, &[], None, Some(channel))
+    }
+
+    /// `#694`: a Discord bridge's numbers link as Discord's, by the ids Discord gave.
+    #[test]
+    fn a_discord_bridges_references_link_on_discord() {
+        const PARENT: &str = "1538907155300745327";
+        const DISCORD: &str = r#"{"schema":"agentctl-short-refs/v1","threads":[{"n":1,"channel":"1538907155300745327","root_ts":"1581805555037638708","root_message":"1581805555037638708"}],"messages":[{"n":2,"channel":"1538907155300745327","message":"1581807588520099933","thread_root_ts":"1581805555037638708"}]}"#;
+        let refs = ShortRefs::parse(DISCORD).expect("parses");
+        let _guard = ShortRefsGuard::set(refs, None);
+        let html = to_html_named_in(
+            "see :thread:001 and :email:2",
+            Markup::Slack,
+            &[],
+            None,
+            Some(PARENT),
+        );
+        assert!(
+            html.contains(&format!("?c={PARENT}&v=thread&t=1581805555037638708")),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "m=discord:{PARENT}:1581807588520099933:1581805555037638708"
+            )),
+            "{html}"
+        );
+        assert!(!html.contains("slack"), "{html}");
     }
 
     #[test]

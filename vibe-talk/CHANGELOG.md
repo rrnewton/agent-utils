@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.30.0 — 2026-12-27
+
+Short references from a Discord bridge (`:thread:NNN`, `:email:NNN`) are links, as Slack's already were. The bridge sends Discord's own ids, and the server marks the links as Discord's (#694 short-message-references).
+
 ## 0.29.1 — 2026-12-27
 
 `scripts/verify-deployment.sh` works again against a server that sends only on the owner's explicit ask. It says the ask, as the voice page would, and quotes it. A refused request now fails the check instead of reading as a proposal.

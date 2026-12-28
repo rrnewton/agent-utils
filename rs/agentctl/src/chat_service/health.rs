@@ -1456,6 +1456,12 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
             reply.last_send_failure_code.as_deref().unwrap_or("unknown")
         );
     }
+    // Said once here, beside the warning each reply earns (#694). Every message still goes out,
+    // so it changes no verdict.
+    let unlinked = BridgeState::unlinked_references(configuration);
+    if let Some(why) = &unlinked {
+        let _ = writeln!(text, "links: {why}");
+    }
     if let Some(last) = status["repoint"]["last"].as_object() {
         let _ = writeln!(
             text,
@@ -1477,6 +1483,7 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
         "schema": "agentctl-chat-health/v1",
         "verdict": verdict,
         "deregistration": status["deregistration"],
+        "unlinked_references": unlinked,
         "problems": {
             "down": problems.down,
             "stalled": problems.stalled,

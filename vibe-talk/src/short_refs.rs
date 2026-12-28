@@ -103,6 +103,17 @@ fn pick<'a, T>(
     found
 }
 
+/// The chat service whose bridge numbered `channel`'s messages, from the shape of its id: Discord's
+/// are snowflakes, and Slack's, which begin with a letter, never are. `#694`.
+#[must_use]
+pub fn service_of(channel: &str) -> crate::message_links::Service {
+    if crate::upstream_url::is_snowflake(channel) {
+        crate::message_links::Service::Discord
+    } else {
+        crate::message_links::Service::Slack
+    }
+}
+
 /// A provider message id as this server names it: a Slack `ts` becomes its
 /// snowflake-shaped id; anything else is taken verbatim.
 fn server_message_id(provider_id: &str) -> String {

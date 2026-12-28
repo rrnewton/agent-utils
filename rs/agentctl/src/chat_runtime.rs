@@ -119,6 +119,8 @@ pub(crate) const MAX_SUBMITTED_REPLY_BYTES: usize = 1_024 * 1_024;
 pub(crate) const THINKING_NOT_SENT: &str =
     "A reply written only in your thinking is not delivered: print each pair as ordinary text.";
 const MAX_REPLY_RECORD_BYTES: usize = 64 * 1_024;
+// What `"message_number":` and the longest number add to a saved reply (#694).
+const MESSAGE_NUMBER_BYTES: usize = 48;
 const MAX_REPLY_ORDINAL: u32 = 999_999;
 const MAX_REQUEST_REPLIES: u32 = 4_096;
 const MAX_REQUEST_REPLY_BYTES: u64 = 64 * 1_024 * 1_024;
@@ -884,6 +886,11 @@ pub struct BridgeConfiguration {
     /// chat-bridge-permalinks). Absent, no thread link is ever formed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack_workspace_url: Option<String>,
+    /// The Discord server (guild) id that thread and message links are built on, locally and
+    /// without a provider call (#694). A Discord bridge without it forms no link, and `chat
+    /// health` says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_guild_id: Option<String>,
     /// Issue link template holding exactly one `{n}` placeholder, such as
     /// `https://github.com/OWNER/REPO/blob/main/.minibeads/issues/project-{n}.md`
     /// or `https://github.com/OWNER/REPO/issues/{n}` (#658). Absent, issue
@@ -1189,6 +1196,13 @@ impl BridgeConfiguration {
                 return Err(ChatRuntimeError::invalid(
                     "slack_workspace_url must be one https:// origin, such as \
                      https://acme.slack.com",
+                ));
+            }
+        }
+        if let Some(guild) = &self.discord_guild_id {
+            if !crate::chat_links::is_snowflake(guild) {
+                return Err(ChatRuntimeError::invalid(
+                    "discord_guild_id must be a Discord server id, 17 to 20 digits",
                 ));
             }
         }
@@ -4192,6 +4206,18 @@ impl ReplyOrigin {
     }
 }
 
+/// The id `short-refs.json` holds for `id`, an id of `message`'s thread: the bare
+/// `ts` on Slack, the bare snowflake on Discord (#694). `None` for an id that is
+/// neither, or of another channel.
+fn short_ref_id(message: &SavedMessage, id: &str) -> Option<String> {
+    let (channel, thread) = (&message.channel_id, &message.thread_id);
+    crate::chat_links::bare_ts(id, channel).or_else(|| {
+        crate::chat_links::discord_thread_root(channel, id)
+            .or_else(|| crate::chat_links::discord_message(channel, thread, id).map(|(_, own)| own))
+            .map(str::to_owned)
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct ReplyRecord {
     version: u32,
@@ -4203,6 +4229,11 @@ struct ReplyRecord {
     phase: ReplyPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_message_id: Option<String>,
+    /// The reply's own short number, from the counter its thread's messages are
+    /// numbered by, so `:email:NNN` can cite it (#694). Absent in a record an
+    /// older build wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_number: Option<u64>,
     captured_at_millis: u64,
     /// This reply's block was written before the process that captured it began
     /// (a late block, #2205): it alone carries the late line at send. Old records
@@ -4292,6 +4323,7 @@ impl ReplyRecord {
             reserved_bytes: 0,
             phase: ReplyPhase::Pending,
             provider_message_id: None,
+            message_number: None,
             captured_at_millis: unix_millis(),
             late_block: false,
             sent_at_millis: None,
@@ -4311,7 +4343,8 @@ impl ReplyRecord {
         let initial = encoded_document_bytes(&record)?;
         let receipt_reservation = chat_subscription::MAX_RESOURCE_ID_BYTES
             .saturating_mul(6)
-            .saturating_add(128);
+            .saturating_add(128)
+            .saturating_add(MESSAGE_NUMBER_BYTES);
         record.reserved_bytes = u64::try_from(initial.saturating_add(receipt_reservation))
             .map_err(|_| ChatRuntimeError::invalid("reply reservation does not fit u64"))?;
         record.validate(request_key, ordinal)?;
@@ -14377,10 +14410,14 @@ complete record.\n",
                         }
                         (ReplyPhase::Failed, _) => "send permanently failed".to_owned(),
                     };
+                    let number = reply
+                        .message_number
+                        .map(|number| format!(", :email:{number}"))
+                        .unwrap_or_default();
                     entries.push((
                         (at, admitted, request.key.clone(), ordinal),
                         format!(
-                            "[{}, {}] {label} replied to message {message_id} (reply {ordinal}, {outcome}):\n{}",
+                            "[{}, {}] {label} replied to message {message_id} (reply {ordinal}, {outcome}{number}):\n{}",
                             utc_timestamp(at),
                             format_age(now, at),
                             quote_lines(&terminal_safe_text(&reply.body)),
@@ -15545,31 +15582,34 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
     /// Slack-shaped: then the thread is named by number alone, never by a
     /// guessed link.
     /// The provider permalink of a closed request's thread, for the agent
-    /// summary that outlives the request record (#2555). `None` when no
-    /// workspace is configured or the ids are not provider-shaped.
+    /// summary that outlives the request record (#2555). `None` when neither
+    /// a workspace nor a Discord server is configured or the ids are not
+    /// provider-shaped.
     pub(crate) fn closure_thread_link(&self, channel_id: &str, thread_id: &str) -> Option<String> {
-        let workspace = self.config.slack_workspace_url.as_deref()?;
-        crate::chat_links::slack_thread_permalink(workspace, channel_id, thread_id)
+        self.thread_link(channel_id, thread_id)
+    }
+
+    /// The permalink of the thread `thread_id` names, on Slack or on Discord:
+    /// the id's own shape says which, so a bridge can never form one
+    /// provider's link from the other's ids.
+    fn thread_link(&self, channel_id: &str, thread_id: &str) -> Option<String> {
+        let slack =
+            self.config.slack_workspace_url.as_deref().and_then(|at| {
+                crate::chat_links::slack_thread_permalink(at, channel_id, thread_id)
+            });
+        slack.or_else(|| {
+            let guild = self.config.discord_guild_id.as_deref()?;
+            crate::chat_links::discord_thread_permalink(guild, channel_id, thread_id)
+        })
     }
 
     fn message_thread_permalink(&self, message: &SavedMessage) -> Option<String> {
-        let workspace = self.config.slack_workspace_url.as_deref()?;
         // A thread reply's root is its `thread_id`; a top-level message is its
         // own root. Trying both, in that order, lets either record shape name
         // the thread; the builder reads bare and provider-qualified ids
         // alike and refuses anything else (#1705).
-        crate::chat_links::slack_thread_permalink(
-            workspace,
-            &message.channel_id,
-            &message.thread_id,
-        )
-        .or_else(|| {
-            crate::chat_links::slack_thread_permalink(
-                workspace,
-                &message.channel_id,
-                &message.message_id,
-            )
-        })
+        self.thread_link(&message.channel_id, &message.thread_id)
+            .or_else(|| self.thread_link(&message.channel_id, &message.message_id))
     }
 
     /// Every assigned reply alias's thread permalink, from local state alone.
@@ -15600,23 +15640,101 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
                         links.insert(number, link);
                     }
                 }
+                for (number, sent, threaded) in self.numbered_replies(record) {
+                    let thread = &record.message.thread_id;
+                    let root = threaded.then_some(thread.as_str());
+                    let channel = &record.message.channel_id;
+                    if let Some(link) = self.message_link(channel, thread, &sent, root) {
+                        links.insert(number, link);
+                    }
+                }
             }
         }
         links
+    }
+
+    /// The number `:email:NNN` cites a stored reply by; `None` for one an
+    /// older build stored, or one that cannot be read (#694).
+    pub(crate) fn reply_number(&self, key: &str, ordinal: u32) -> Option<u64> {
+        self.read_reply(key, ordinal).ok()?.message_number
+    }
+
+    /// The numbered replies of `record` that were posted: number and provider
+    /// message id, and whether it stands in the thread rather than at the top
+    /// level, where a reply its thread refused is posted (#694). A reply that
+    /// cannot be read is left out, as its request's own number is when the
+    /// record is gone.
+    fn numbered_replies(&self, record: &RequestRecord) -> Vec<(u64, String, bool)> {
+        (1..=record.reply_count)
+            .filter_map(|ordinal| {
+                let reply = self.read_reply(&record.key, ordinal).ok()?;
+                let threaded = reply.send_fallback_request_id.is_none();
+                Some((reply.message_number?, reply.provider_message_id?, threaded))
+            })
+            .collect()
     }
 
     /// The Slack permalink of one message: its own id, in its thread when it
     /// is a reply there. `None` under the same rules as
     /// [`Self::message_thread_permalink`].
     fn message_permalink(&self, message: &SavedMessage) -> Option<String> {
-        let workspace = self.config.slack_workspace_url.as_deref()?;
         let root = message.thread_reply.then_some(message.thread_id.as_str());
-        crate::chat_links::slack_message_permalink(
-            workspace,
+        self.message_link(
             &message.channel_id,
+            &message.thread_id,
             &message.message_id,
             root,
         )
+    }
+
+    /// The permalink of `message_id`, which stands in `thread_id` of
+    /// `channel_id`; `root` is the thread a Slack link carries, for a reply.
+    fn message_link(
+        &self,
+        channel_id: &str,
+        thread_id: &str,
+        message_id: &str,
+        root: Option<&str>,
+    ) -> Option<String> {
+        let slack = self.config.slack_workspace_url.as_deref().and_then(|at| {
+            crate::chat_links::slack_message_permalink(at, channel_id, message_id, root)
+        });
+        slack.or_else(|| {
+            let guild = self.config.discord_guild_id.as_deref()?;
+            crate::chat_links::discord_message_permalink(guild, channel_id, thread_id, message_id)
+        })
+    }
+
+    /// Whether references leave as Markdown links: on the converted path, whose
+    /// helper converts Markdown itself, and on Discord, which draws Markdown
+    /// and shows Slack's `<url|label>` as it stands.
+    fn links_as_markdown(&self, format: Option<SlackFormat>) -> bool {
+        self.config.discord_guild_id.is_some() || matches!(format, Some(SlackFormat::Converted))
+    }
+
+    /// Why short references cannot be linked here, naming the setting to add,
+    /// or `None` when they can (#694). For `chat health`: each reply's own
+    /// warning says only that one reference stayed plain.
+    pub(crate) fn unlinked_references(config: &BridgeConfiguration) -> Option<String> {
+        let discord = config
+            .channel_ids
+            .iter()
+            .any(|channel| crate::chat_links::is_snowflake(channel));
+        let slack = config
+            .channel_ids
+            .iter()
+            .any(|channel| crate::chat_links::is_conversation_id(channel));
+        let setting = if discord && config.discord_guild_id.is_none() {
+            "discord_guild_id"
+        } else if slack && config.slack_workspace_url.is_none() {
+            "slack_workspace_url"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "short references (:thread:NNN, :email:NNN) are sent as plain text: {setting} is not \
+             set in the bridge configuration"
+        ))
     }
 
     /// Render `body`'s references for the wire: the rendered text, the
@@ -15689,10 +15807,8 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
             .effective_slack_format(channel_id)
             .ok()
             .flatten();
-        let (linked_body, link_warnings, guard_notices) = self.render_outbound_links_as(
-            body,
-            matches!(effective_format, Some(SlackFormat::Converted)),
-        );
+        let (linked_body, link_warnings, guard_notices) =
+            self.render_outbound_links_as(body, self.links_as_markdown(effective_format));
         let linked_body = match effective_format {
             Some(SlackFormat::Converted) => linked_body,
             _ => crate::chat_links::strip_link_titles(&linked_body),
@@ -15790,11 +15906,8 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
                             &root.message.message_id
                         };
                         let (Some(root_ts), Some(root_message)) = (
-                            crate::chat_links::bare_ts(root_id, &root.message.channel_id),
-                            crate::chat_links::bare_ts(
-                                &root.message.message_id,
-                                &root.message.channel_id,
-                            ),
+                            short_ref_id(&root.message, root_id),
+                            short_ref_id(&root.message, &root.message.message_id),
                         ) else {
                             continue;
                         };
@@ -15812,6 +15925,24 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
         }
         let mut messages = Vec::new();
         for (record, _) in &records {
+            for (number, sent, threaded) in self.numbered_replies(record) {
+                let root = if threaded {
+                    &record.message.thread_id
+                } else {
+                    &sent
+                };
+                if let (Some(message), Some(root)) = (
+                    short_ref_id(&record.message, &sent),
+                    short_ref_id(&record.message, root),
+                ) {
+                    messages.push(json!({
+                        "n": number,
+                        "channel": record.message.channel_id,
+                        "message": message,
+                        "thread_root_ts": root,
+                    }));
+                }
+            }
             if let Some(number) = record.message_number {
                 let root_id = if record.message.thread_reply {
                     &record.message.thread_id
@@ -15819,11 +15950,8 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
                     &record.message.message_id
                 };
                 let (Some(message_ts), Some(thread_root_ts)) = (
-                    crate::chat_links::bare_ts(
-                        &record.message.message_id,
-                        &record.message.channel_id,
-                    ),
-                    crate::chat_links::bare_ts(root_id, &record.message.channel_id),
+                    short_ref_id(&record.message, &record.message.message_id),
+                    short_ref_id(&record.message, root_id),
                 ) else {
                     continue;
                 };
@@ -18128,7 +18256,10 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             // Every bound is checked before the first reply is written, so a refusal leaves no
             // reply that its request does not count.
             let request_bytes = self.accounted_request_bytes(&request, &checkpoint)?;
-            for (path, reply) in &unwritten {
+            for (path, reply) in &mut unwritten {
+                // Numbered only now, once every bound has been checked, so a
+                // refused block uses up no number.
+                reply.message_number = Some(self.assign_message_number()?);
                 write_document(path, reply)?;
             }
             // An earlier attempt can rename a reply file into place and then fail to sync the
@@ -18541,10 +18672,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             .effective_slack_format(&request_snapshot.message.channel_id)
             .ok()
             .flatten();
-        let (linked_body, link_warnings, guard_notices) = self.render_outbound_links_as(
-            &reply.body,
-            matches!(effective_format, Some(SlackFormat::Converted)),
-        );
+        let (linked_body, link_warnings, guard_notices) =
+            self.render_outbound_links_as(&reply.body, self.links_as_markdown(effective_format));
         for warning in &link_warnings {
             eprintln!("agentctl: chat reply link: {warning}");
         }
@@ -18787,6 +18916,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             Some(&reply_body_hash(&current.body)),
         )?;
         write_document(&self.reply_path(key, current.ordinal), &current)?;
+        // Its number names a posted message from here on.
+        self.note_short_refs_changed();
         log_reply_metadata(&provider_message_id, reply_to_set);
         reply = current;
         let mut request = self.read_request(key)?;
@@ -29127,6 +29258,107 @@ pub(crate) mod tests {
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
+    /// #694: on a Discord bridge with its server's id, a thread, a message and
+    /// the bridge's own reply are Markdown links to their places, and
+    /// `short-refs.json` names them by their bare ids. Without the id the text
+    /// stays plain and the health note names the setting.
+    #[test]
+    fn a_discord_bridge_links_threads_messages_and_its_own_replies() {
+        const GUILD: &str = "1400000000000000900";
+        const CHANNEL: &str = "1538907155300745327";
+        const ASKED: &str = "1581805555037638708";
+        const ANSWER: &str = "1581807588520099933";
+        for guild in [Some(GUILD), None] {
+            let root = temporary("discord-links");
+            let mut configuration = config_without_reaction();
+            configuration.channel_ids = vec![CHANNEL.to_owned()];
+            configuration.discord_guild_id = guild.map(str::to_owned);
+            let state =
+                BridgeState::initialize(&root, configuration.clone()).expect("initialize state");
+            let message = InboundMessage::new(
+                ChannelId::new(CHANNEL).expect("channel"),
+                MessageId::new(format!("{CHANNEL}/messages/{ASKED}")).expect("message"),
+                ThreadId::new(format!("{CHANNEL}/threads/{ASKED}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                "what is a pod?",
+                "2026-12-27T12:00:00Z",
+                false,
+            )
+            .expect("normalized message");
+            let batch = DeliveryBatch::new(
+                EventSequence::new(1).expect("sequence"),
+                ProviderCursor::new("cursor-1").expect("cursor"),
+                DeliveryId::new("delivery-1").expect("delivery"),
+                vec![CommittableEvent::message_created(message)],
+            )
+            .expect("delivery");
+            let key = state
+                .admit_batch(&batch)
+                .expect("admission")
+                .new_request_keys
+                .remove(0);
+            state.prompt(&key, "").expect("prompt");
+            assert_eq!(
+                state
+                    .submit_reply(&key, "001", "a pod is a group")
+                    .expect("store"),
+                stored_reply(1, false)
+            );
+            assert_eq!(state.reply_number(&key, 1), Some(2), "the question is 1");
+            let body = "see :thread:001, :email:1 and :email:2";
+            let (before, _, _) = state.render_trace_links(CHANNEL, body);
+            assert!(before.ends_with(":email:2"), "not posted yet: {before}");
+
+            let mut reply = state.read_reply(&key, 1).expect("reply");
+            reply.phase = ReplyPhase::Sent;
+            reply.provider_message_id = Some(format!("{ASKED}/messages/{ANSWER}"));
+            write_document(&state.reply_path(&key, 1), &reply).expect("posted");
+            let (wire, warnings, _) = state.render_trace_links(CHANNEL, body);
+            let history = state
+                .thread_history(&format!("{CHANNEL}/threads/{ASKED}"), 10)
+                .expect("history");
+            assert!(history.contains(", :email:2)"), "{history}");
+            let document = state.short_refs_document();
+            assert_eq!(document["threads"][0]["root_ts"], ASKED);
+            let messages = document["messages"].as_array().expect("messages");
+            let answer = messages
+                .iter()
+                .find(|entry| entry["n"] == 2)
+                .expect("the reply's own number");
+            assert_eq!(answer["message"], ANSWER);
+            assert_eq!(answer["thread_root_ts"], ASKED);
+            let note = BridgeState::unlinked_references(&configuration);
+            if guild.is_some() {
+                let at = format!("https://discord.com/channels/{GUILD}");
+                assert_eq!(
+                    wire,
+                    format!(
+                        "see [:thread:001]({at}/{ASKED}), [:email:1]({at}/{CHANNEL}/{ASKED}) and \
+                         [:email:2]({at}/{ASKED}/{ANSWER})"
+                    )
+                );
+                assert!(warnings.is_empty(), "{warnings:?}");
+                assert_eq!(note, None);
+            } else {
+                assert_eq!(wire, body);
+                assert_eq!(warnings.len(), 3, "{warnings:?}");
+                assert!(note.expect("a note").contains("discord_guild_id"));
+            }
+            fs::remove_dir_all(&root).expect("cleanup");
+        }
+    }
+
+    /// An id that is not a Discord server's is refused when the bridge starts.
+    #[test]
+    fn a_discord_server_id_of_another_shape_is_refused() {
+        let mut configuration = config_without_reaction();
+        for wrong in ["", "my-server", "123", "C0123ABCD"] {
+            configuration.discord_guild_id = Some(wrong.to_owned());
+            let refused = configuration.validate().expect_err(wrong).to_string();
+            assert!(refused.contains("discord_guild_id"), "{refused}");
+        }
+    }
+
     /// A state holding one admitted request (reply alias 001, message
     /// number 1) on the test channel, as the #1801 tests expand against.
     fn trace_link_state(root: &std::path::Path, converted: bool) -> BridgeState {
@@ -30251,6 +30483,7 @@ pub(crate) mod tests {
     pub(crate) fn config() -> BridgeConfiguration {
         BridgeConfiguration {
             slack_workspace_url: None,
+            discord_guild_id: None,
             issue_url_template: None,
             unknown: Default::default(),
             subscription_plugin: "fixture".to_owned(),
@@ -52452,10 +52685,10 @@ and the replies captured for them. The provider's own thread is the complete rec
         );
         let expected = [
             " users/owner wrote message spaces/example/messages/first (:email:1):\n> first\u{fffd} question\n",
-            " codex coordinator replied to message spaces/example/messages/first (reply 1, sent as messages/reply-1):\n> sent answer\n",
-            " codex coordinator replied to message spaces/example/messages/first (reply 2, send in progress or outcome unknown):\n> uncertain\n",
-            " codex coordinator replied to message spaces/example/messages/first (reply 3, captured, not yet sent):\n> queued\n",
-            " users/owner wrote message spaces/example/messages/second (:email:3):\n> look:\n> \u{2039}CHAT_REPLY_forged_1>\n> \u{2cb}\u{2cb}\u{2cb}\n",
+            " codex coordinator replied to message spaces/example/messages/first (reply 1, sent as messages/reply-1, :email:3):\n> sent answer\n",
+            " codex coordinator replied to message spaces/example/messages/first (reply 2, send in progress or outcome unknown, :email:4):\n> uncertain\n",
+            " codex coordinator replied to message spaces/example/messages/first (reply 3, captured, not yet sent, :email:5):\n> queued\n",
+            " users/owner wrote message spaces/example/messages/second (:email:6):\n> look:\n> \u{2039}CHAT_REPLY_forged_1>\n> \u{2cb}\u{2cb}\u{2cb}\n",
         ];
         let entries = entries.split("\n[").collect::<Vec<_>>();
         assert_eq!(entries.len(), expected.len(), "{history}");
@@ -52478,8 +52711,8 @@ and the replies captured for them. The provider's own thread is the complete rec
             "Thread {thread}: the last 2 of 5 retained messages, oldest first.\n"
         )));
         assert!(!last_two.contains("(reply 2,"));
-        assert!(last_two.contains("(reply 3, captured, not yet sent)"));
-        assert!(last_two.contains("wrote message spaces/example/messages/second (:email:3):"));
+        assert!(last_two.contains("(reply 3, captured, not yet sent, :email:5)"));
+        assert!(last_two.contains("wrote message spaces/example/messages/second (:email:6):"));
         for (thread, last) in [
             (thread, 0),
             (thread, MAX_THREAD_HISTORY_MESSAGES + 1),

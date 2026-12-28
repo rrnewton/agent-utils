@@ -80,7 +80,7 @@ fn entries(
             let stamp = entry
                 .get(field)
                 .and_then(Value::as_str)
-                .filter(|v| canonical_ts(v))
+                .filter(|v| canonical_ts(v) || crate::upstream_url::is_snowflake(v))
                 .ok_or_else(|| {
                     format!("its document {list} holds a {field} that is not a canonical timestamp")
                 })?;
@@ -239,6 +239,18 @@ mod tests {
         .expect("reader");
         assert!(refs.thread_in("C1", 60).is_some() && refs.message_in("C1", 120).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#694`: a Discord bridge's snapshot holds snowflakes where Slack's holds timestamps.
+    #[test]
+    fn a_discord_snapshot_proves_by_its_snowflakes() {
+        let document = DOC
+            .replace("1793377304.077519", "1581805555037638708")
+            .replace("1793377517.953000", "1581807588520099933");
+        let snapshot = prove(&body("C1", &document)).expect("proves");
+        assert!(String::from_utf8_lossy(&snapshot.document).contains("1581807588520099933"));
+        let short = document.replace("1581807588520099933", "15818075");
+        assert!(prove(&body("C1", &short)).is_err());
     }
 
     #[test]

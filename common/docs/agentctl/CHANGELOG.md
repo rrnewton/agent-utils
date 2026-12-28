@@ -17,6 +17,14 @@ again.
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-27
+
+### Added
+
+- A chat bridge on Discord links its short references. With the server's id in `discord_guild_id`, `:thread:NNN` and `:email:NNN` leave as Markdown links to the thread and the message, a prompt's header and `chat thread` name the same links, and `short-refs.json` and the `short_refs.snapshot` record carry the bare Discord ids. An older vibe-talk refuses such a snapshot and resolves nothing, as before (#694 short-message-references).
+- The bridge's own replies take a number from the counter its messages use, so a later message can cite them: `chat reply` prints it as `message`, `chat thread` shows it, and `:email:NNN` links once the reply is posted. **Persisted format:** a saved reply gains an optional `message_number`; one written before has none and is not numbered later.
+- `chat health` names the setting that is missing when short references cannot be linked, on a `links:` line and as `unlinked_references`. It changes no verdict.
+
 ## [0.53.0] - 2026-12-24
 
 ### Fixed

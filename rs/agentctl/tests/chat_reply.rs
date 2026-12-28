@@ -57,6 +57,7 @@ impl Scratch {
             &state,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -285,12 +286,19 @@ impl Scratch {
 
     /// The JSON object that a run storing a reply of this state's request prints.
     fn result(&self, outcome: &str, ordinal: u32) -> Value {
+        self.result_after(1, outcome, ordinal)
+    }
+
+    /// [`Self::result`] of a state that admitted `messages` before its first reply: replies are
+    /// numbered on from them.
+    fn result_after(&self, messages: u32, outcome: &str, ordinal: u32) -> Value {
         json!({
             "request": self.key,
             "reply_id": self.reply_id,
             "outcome": outcome,
             "ordinal": ordinal,
             "phase": "pending",
+            "message": format!(":email:{}", messages + ordinal),
             "service_woken": false,
         })
     }
@@ -861,7 +869,7 @@ fn chat_reply_refuses_a_duplicate_in_the_same_thread_and_honours_the_override() 
     let first = scratch.file("first.md", text.as_bytes());
     assert_stored(
         &scratch.reply_with(&scratch.reply_id, &first),
-        &scratch.result("stored", 1),
+        &scratch.result_after(3, "stored", 1),
     );
     // An exact repeat for another request in the same thread is refused, naming the
     // earlier post and the override; nothing is stored for that request.
@@ -911,7 +919,7 @@ fn chat_reply_refuses_a_duplicate_in_the_same_thread_and_honours_the_override() 
     // A retry the first request already holds stays an idempotent success.
     assert_stored(
         &scratch.reply_with(&scratch.reply_id, &first),
-        &scratch.result("already_stored", 1),
+        &scratch.result_after(3, "already_stored", 1),
     );
 }
 
@@ -931,7 +939,7 @@ fn chat_reply_refuses_a_near_duplicate_and_ignores_one_outside_the_window() {
     let first = scratch.file("first.md", original.as_bytes());
     assert_stored(
         &scratch.reply_with(&scratch.reply_id, &first),
-        &scratch.result("stored", 1),
+        &scratch.result_after(2, "stored", 1),
     );
     // One word changed in a long text is still a 99% match.
     let near = scratch.file("near.md", changed.as_bytes());
@@ -1055,6 +1063,7 @@ fn chat_publish_removes_the_file_once_posted_and_keeps_it_when_refused() {
         &state,
         BridgeConfiguration {
             slack_workspace_url: None,
+            discord_guild_id: None,
             issue_url_template: None,
             unknown: Default::default(),
             subscription_plugin: "fixture".to_owned(),

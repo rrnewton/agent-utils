@@ -207,6 +207,7 @@ mod tests {
     fn configuration(channels: &[&str]) -> BridgeConfiguration {
         BridgeConfiguration {
             slack_workspace_url: None,
+            discord_guild_id: None,
             issue_url_template: None,
             unknown: Default::default(),
             subscription_plugin: "fake".to_owned(),

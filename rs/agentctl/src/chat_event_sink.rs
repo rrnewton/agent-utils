@@ -269,6 +269,11 @@ fn canonical_ts_in_form(value: &str) -> bool {
     crate::chat_links::canonical_ts(value).as_deref() == Some(value)
 }
 
+/// A message id as `short-refs.json` holds it: a canonical Slack `ts`, or a Discord snowflake (#694).
+fn short_ref_id_in_form(value: &str) -> bool {
+    canonical_ts_in_form(value) || crate::chat_links::is_snowflake(value)
+}
+
 /// Prove one list of a short-reference document (#3196): at most
 /// [`MAX_SHORT_REFS_ENTRIES`] entries, each an object naming a
 /// number from 1, the record's own channel, and canonical
@@ -311,7 +316,7 @@ fn prove_short_refs_entries(
             if !entry
                 .get(field)
                 .and_then(Value::as_str)
-                .is_some_and(canonical_ts_in_form)
+                .is_some_and(short_ref_id_in_form)
             {
                 return Err(format!(
                     "its document {list} holds a {field} that is not a canonical timestamp"

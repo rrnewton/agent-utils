@@ -187,6 +187,66 @@ pub fn slack_message_permalink(
     (url.len() <= MAX_URL_BYTES).then_some(url)
 }
 
+/// Whether `id` is a Discord snowflake: 17 to 20 digits, the lengths Discord mints. Mirrors
+/// vibe-talk's `upstream_url::is_snowflake`. A Slack `ts` has at most twelve digits before its
+/// point, so no id reads as both.
+#[must_use]
+pub fn is_snowflake(id: &str) -> bool {
+    (17..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The parts of a Discord id as the subscription plugin and the send helper name it: the space it
+/// stands in (a channel, or a thread, which Discord makes a channel of its own) and the snowflake
+/// after `/<kind>/`.
+fn discord_parts<'a>(id: &'a str, kind: &str) -> Option<(&'a str, &'a str)> {
+    let (space, rest) = id.split_once('/')?;
+    let own = rest.strip_prefix(kind)?.strip_prefix('/')?;
+    (is_snowflake(space) && is_snowflake(own)).then_some((space, own))
+}
+
+/// The thread root a Discord `<channel>/threads/<root>` names in `channel`.
+#[must_use]
+pub fn discord_thread_root<'a>(channel: &str, thread_id: &'a str) -> Option<&'a str> {
+    let (space, root) = discord_parts(thread_id, "threads")?;
+    (space == channel).then_some(root)
+}
+
+/// A Discord thread's address, `https://discord.com/channels/<guild>/<thread>` (#694). A thread is
+/// a channel whose id is its first message's. `None` unless every part is a snowflake and the
+/// thread is of `channel`.
+#[must_use]
+pub fn discord_thread_permalink(guild: &str, channel: &str, thread_id: &str) -> Option<String> {
+    let root = discord_thread_root(channel, thread_id)?;
+    is_snowflake(guild).then(|| format!("https://discord.com/channels/{guild}/{root}"))
+}
+
+/// A Discord message's snowflake, when it stands in `channel` or in its thread `thread_id`, with
+/// the space it stands in.
+#[must_use]
+pub fn discord_message<'a>(
+    channel: &str,
+    thread_id: &str,
+    message_id: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let (space, message) = discord_parts(message_id, "messages")?;
+    let placed = space == channel || discord_thread_root(channel, thread_id) == Some(space);
+    placed.then_some((space, message))
+}
+
+/// A Discord message's address,
+/// `https://discord.com/channels/<guild>/<channel or thread>/<message>` (#694). `None` under the
+/// rules of [`discord_message`].
+#[must_use]
+pub fn discord_message_permalink(
+    guild: &str,
+    channel: &str,
+    thread_id: &str,
+    message_id: &str,
+) -> Option<String> {
+    let (space, message) = discord_message(channel, thread_id, message_id)?;
+    is_snowflake(guild).then(|| format!("https://discord.com/channels/{guild}/{space}/{message}"))
+}
+
 /// Why an `issue_url_template` cannot be used, or `None` when it can: it must
 /// be one `https` address holding exactly one `{n}` placeholder and no other
 /// brace, whitespace or control character.

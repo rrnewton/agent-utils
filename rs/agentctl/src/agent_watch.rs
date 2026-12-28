@@ -18238,6 +18238,7 @@ mod tests {
             &root,
             crate::chat_runtime::BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),

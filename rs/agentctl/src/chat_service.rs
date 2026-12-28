@@ -2214,6 +2214,10 @@ pub fn reply_checked(
         "outcome": if stored.already_stored { "already_stored" } else { "stored" },
         "ordinal": stored.ordinal,
         "phase": stored.phase,
+        // What a later message cites this reply by (#694).
+        "message": state
+            .reply_number(key, stored.ordinal)
+            .map(|number| format!(":email:{number}")),
         "service_woken": service_woken,
     })))
 }
@@ -11720,6 +11724,7 @@ mod tests {
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -13713,6 +13718,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -14368,6 +14374,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -14450,6 +14457,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -14530,6 +14538,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -14637,6 +14646,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -14734,6 +14744,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -15279,6 +15290,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -16955,6 +16967,7 @@ arrive after it; chat provider worker panicked"
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -17701,6 +17714,7 @@ arrive after it; chat provider worker panicked"
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -18119,6 +18133,7 @@ esac
     fn service_join_ceiling_includes_the_configured_outbound_operation() {
         let configuration = BridgeConfiguration {
             slack_workspace_url: None,
+            discord_guild_id: None,
             issue_url_template: None,
             unknown: Default::default(),
             subscription_plugin: "fixture".to_owned(),
@@ -18595,6 +18610,7 @@ esac
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -20763,6 +20779,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             &root,
             BridgeConfiguration {
                 slack_workspace_url: None,
+                discord_guild_id: None,
                 issue_url_template: None,
                 unknown: Default::default(),
                 subscription_plugin: "fixture".to_owned(),
@@ -27795,6 +27812,8 @@ request. No open chat request has been sent to you."]
                 "outcome": outcome,
                 "ordinal": ordinal,
                 "phase": "pending",
+                // The request is message 1.
+                "message": format!(":email:{}", ordinal + 1),
                 "service_woken": false,
             })
         };
@@ -28693,6 +28712,8 @@ printf '{"version":1,"id":"%s","action":"send","ok":true,"receipt":{"message_id"
                 "outcome": outcome,
                 "ordinal": ordinal,
                 "phase": phase,
+                // The request is message 1.
+                "message": format!(":email:{}", ordinal + 1),
                 "service_woken": service_woken,
             })
         };
