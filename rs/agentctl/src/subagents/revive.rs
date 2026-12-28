@@ -3668,7 +3668,7 @@ fn journal_by_hand_remedy(path: &Path) -> String {
 /// An underlying error with `path` masked wherever it quoted the
 /// path whole, since a durable-JSON failure names the file it
 /// couldn't write.
-fn shown_custody_error(error: &dyn std::fmt::Display, path: &Path) -> String {
+pub(super) fn shown_custody_error(error: &dyn std::fmt::Display, path: &Path) -> String {
     let shown = shown_custody_path(path);
     let mut text = error.to_string();
     // The queue library quotes its own masked spelling, and our

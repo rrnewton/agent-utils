@@ -1714,6 +1714,32 @@ fn doctor_names_and_retires_an_orphaned_restart_journal() {
         journal_bytes
     );
 
+    // A proved journal that can't move exits 1, with the failure
+    // in the same document rather than an error that drops the rest.
+    fs::write(&journal, &journal_bytes).expect("journal again");
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).expect("mode");
+    fs::set_permissions(
+        registry.join(".restarts"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .expect("read-only restarts");
+    let output = scratch.run(&[
+        "--registry",
+        &registry_text,
+        "doctor",
+        "--repair-orphan-restart-journals",
+        "--json",
+    ]);
+    fs::set_permissions(
+        registry.join(".restarts"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("restore restarts");
+    assert_eq!(code(&output), 1, "{}", text(&output.stdout));
+    let report = document(&output, "failed repair");
+    assert_eq!(report["failures"].as_array().expect("failures").len(), 1);
+    assert!(!text(&output.stdout).contains(token));
+
     // Help says the flag writes, that it's Rust-only, and which
     // schema the report carries.
     let output = scratch.run(&["doctor", "--help"]);

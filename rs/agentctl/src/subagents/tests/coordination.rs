@@ -4019,3 +4019,143 @@ fn an_orphan_collision_earns_a_numbered_copy_and_masks_its_token() {
     );
     assert!(!journal.exists());
 }
+
+#[test]
+fn an_orphan_report_names_switches_contention_and_partial_work() {
+    // A switch stands with its reason, as an exiting journal does.
+    let (fixture, _) = setup(&["gone"]);
+    archive_gone(&fixture, "gone-generation", "stopped");
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    restart_journal(
+        &fixture,
+        "gone-generation",
+        json!({
+            "schema": "agentctl-restart/v1", "name": "gone",
+            "token": "gone-generation", "session": "session-1",
+            "session_transcript": null, "started_at": unix_seconds() - 60.0,
+            "harness_switch": {"from_harness": "claude", "harness": "muse",
+                "arguments": [], "brief": null, "old_record": {}},
+            "phase": "exited",
+        }),
+    );
+    let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+    assert_eq!(report["standing"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(
+        report["standing"][0]["operation"],
+        "interrupted harness switch"
+    );
+
+    // An alias and the unrestored carry each leave it standing.
+    let fixture = orphan_fixture();
+    let aliases = registry(&fixture).join("aliases");
+    agent::create_private_directory(&aliases, "aliases", false, false).unwrap();
+    agent::atomic_json(
+        &aliases.join("gone.json"),
+        &json!({"schema": ALIAS_SCHEMA, "old": "gone", "new": "coord",
+                "token": "coord-generation", "created": 1.0, "expires": 9_999_999_999.0}),
+    )
+    .unwrap();
+    let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+    assert!(
+        report["standing"].to_string().contains("is an alias"),
+        "{report}"
+    );
+
+    let fixture = orphan_fixture();
+    let custody = registry(&fixture).join(".restarts/custody");
+    agent::create_private_directory(&custody, "custody directory", false, false).unwrap();
+    fs::write(custody.join("gone-generation.unrestored.json"), b"{}").unwrap();
+    let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+    assert!(
+        report["standing"].to_string().contains("queue custody"),
+        "{report}"
+    );
+
+    // A running operation owns the lane: contention stands by name.
+    let fixture = orphan_fixture();
+    let manager = fixture.manager();
+    let _held = manager.operation_lock("gone", "a test operation").unwrap();
+    let report = manager.repair_orphan_restart_journals().unwrap();
+    assert_eq!(report["retired"].as_array().unwrap().len(), 0, "{report}");
+    assert!(
+        report["standing"].to_string().contains("already running"),
+        "{report}"
+    );
+    drop(_held);
+
+    // Damage that appears after the first retirement can't swallow
+    // it: the move reports beside the failure.
+    let (fixture, _) = setup(&["coord", "gone", "also"]);
+    archive_gone(&fixture, "gone-generation", "stopped");
+    let mut also = document(&fixture, "also");
+    also["lifecycle"] = json!("stopped");
+    let archived = registry(&fixture).join("archive/also-also-generation");
+    agent::create_private_directory(&archived, "archived agent", true, true).unwrap();
+    agent::atomic_json(&archived.join("agent.json"), &also).unwrap();
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    fs::remove_dir_all(directory(&fixture, "also")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    ordinary_restart(&fixture, "also", "also-generation", "exited");
+    let revives = registry(&fixture).join(".revives");
+    crate::subagents::revive::act_once("orphan-journal-candidate", move || {
+        agent::create_private_directory(&revives, "revive journals", false, false).unwrap();
+        fs::write(revives.join("torn-generation.json"), b"{ torn").unwrap();
+    });
+    let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["failures"].as_array().unwrap().len(), 1, "{report}");
+
+    // Unreadable journals keep their own labels in bare doctor,
+    // and the rename finding isn't doubled.
+    let (fixture, _) = setup(&["gone"]);
+    let revives = registry(&fixture).join(".revives");
+    agent::create_private_directory(&revives, "revive journals", false, false).unwrap();
+    fs::write(revives.join("torn-generation.json"), b"{ torn").unwrap();
+    let findings = fixture.manager().orphan_restart_journal_findings();
+    assert_eq!(
+        findings[0]["finding"], "revive-journal-unreadable",
+        "{findings:?}"
+    );
+    let (fixture, _) = setup(&["gone"]);
+    rename_journal(&fixture.manager(), "gone");
+    for entry in fs::read_dir(registry(&fixture).join(".renames"))
+        .unwrap()
+        .flatten()
+    {
+        fs::write(entry.path(), b"{ torn").unwrap();
+    }
+    assert!(fixture
+        .manager()
+        .orphan_restart_journal_findings()
+        .is_empty());
+}
+
+#[test]
+fn an_orphan_move_failure_masks_an_unshaped_token() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (fixture, _) = setup(&["gone"]);
+    archive_gone(&fixture, "gone-generation-secret", "stopped");
+    // The archive record's token has to be the unshaped one.
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation-secret", "exited");
+    let retired = registry(&fixture).join(".restarts/custody/retired");
+    for directory in [registry(&fixture).join(".restarts/custody"), retired] {
+        agent::create_private_directory(&directory, "custody", false, false).unwrap();
+    }
+    fs::set_permissions(
+        registry(&fixture).join(".restarts"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+    fs::set_permissions(
+        registry(&fixture).join(".restarts"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    assert_eq!(report["failures"].as_array().unwrap().len(), 1, "{report}");
+    assert!(
+        !report.to_string().contains("gone-generation-secret"),
+        "{report}"
+    );
+}

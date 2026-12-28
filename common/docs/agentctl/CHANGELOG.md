@@ -17,11 +17,17 @@ again.
 
 ## [Unreleased]
 
+## [0.56.1] - 2026-12-28
+
+### Fixed
+
+- The orphan journal repair reports partial work beside any later lock, rejudgement or move failure, masks unshaped generation tokens in failures, and gives every standing journal its reason; bare doctor labels unreadable journals by the reader that refused (#3492 orphan-restart-journal).
+
 ## [0.56.0] - 2026-12-28
 
 ### Added
 
-- `doctor --repair-orphan-restart-journals` (the Rust edition only) retires an exited restart journal no rerun can clear, whole into `.restarts/custody/retired/` (#3492 orphan-restart-journal). Bare doctor reports the finding first, and the restart, revive and grant refusals name the remedy in both editions. The repair proves the live record absent rather than unreadable, reads the archived generation strictly, refuses beside a revive, rename, departure or custody, and re-judges the exact bytes under the operation, binding and lifecycle locks before anything moves; anything else stays standing with its reason.
+- `doctor --repair-orphan-restart-journals` (the Rust edition only) retires an exited restart journal no rerun can clear, whole into `.restarts/custody/retired/` (#3492 orphan-restart-journal). Bare doctor reports the finding first, and the revive and grant refusals name the remedy in both editions. The repair proves the live record absent rather than unreadable, reads the archived generation strictly, refuses beside a revive, rename, departure or custody, and re-judges the exact bytes under the operation, binding and lifecycle locks before anything moves; anything else stays standing with its reason.
 
 ## [0.55.1] - 2026-12-28
 

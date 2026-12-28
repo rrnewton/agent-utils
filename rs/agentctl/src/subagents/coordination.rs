@@ -3804,6 +3804,8 @@ pub(super) struct RestartJournalPin {
 
 /// One exited restart journal proved orphaned (#3492), with the
 /// exact bytes the judgement read.
+type OrphanJudgement = (Vec<OrphanRestartJournal>, Vec<Value>);
+
 struct OrphanRestartJournal {
     name: String,
     token: String,
@@ -4130,24 +4132,35 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// One exited restart journal this repair proved orphaned, with
     /// the exact bytes the judgement read.
-    fn judge_orphan_restart_journals(&self) -> Result<(Vec<OrphanRestartJournal>, Vec<Value>)> {
+    fn judge_orphan_restart_journals(
+        &self,
+    ) -> std::result::Result<OrphanJudgement, Box<(&'static str, AgentError)>> {
         // Every journal kind reads strictly first. An unreadable
         // revive or rename journal could pin any name here, so it
         // refuses the whole judgement rather than letting one lane
-        // retire beside damage nobody can attribute.
-        let revives = super::revive::journals(&self.registry)?;
-        let renames = self.rename_journals()?;
+        // retire beside damage nobody can attribute. Which reader
+        // refused rides with the error, since bare doctor has to
+        // label the damage it actually found.
+        let revives = super::revive::journals(&self.registry)
+            .map_err(|error| Box::new(("revive-journal-unreadable", error)))?;
+        let renames = self
+            .rename_journals()
+            .map_err(|error| Box::new(("rename-journal-unreadable", error)))?;
         let departures = read_departures(&self.registry);
-        departures.require_clean()?;
+        departures
+            .require_clean()
+            .map_err(|error| Box::new(("departure-marker-unreadable", error)))?;
+        let restarts = self
+            .restart_journals()
+            .map_err(|error| Box::new(("restart-journal-unreadable", error)))?;
         let mut candidates = Vec::new();
         let mut standing = Vec::new();
-        for journal in self.restart_journals()? {
-            if journal.operation != "interrupted restart" || journal.phase != "exited" {
-                continue;
-            }
+        for journal in restarts {
             let (Some(name), Some(token)) = (
                 journal.document["name"].as_str(),
-                journal.document["old_token"].as_str(),
+                journal.document["old_token"]
+                    .as_str()
+                    .or_else(|| journal.document["token"].as_str()),
             ) else {
                 continue;
             };
@@ -4156,10 +4169,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 standing.push(json!({
                     "name": name,
                     "journal": super::revive::shown_custody_path(&journal.path),
-                    "phase": "exited",
+                    "phase": journal.phase,
+                    "operation": journal.operation,
                     "reason": reason,
                 }));
             };
+            if journal.operation != "interrupted restart" {
+                stand("a switch or replace owes its own operation, so only its rerun or a proved superseded-copy retirement can clear it");
+                continue;
+            }
+            if journal.phase != "exited" {
+                stand("the restart hasn't exited, so its rerun still owns it");
+                continue;
+            }
             // The file a restart claims is named for the generation
             // it exits. A document at another token's path isn't
             // that claim, whoever put it there.
@@ -4304,10 +4326,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     })
                 })
                 .collect(),
-            Err(error) => vec![json!({
-                "finding": "restart-journal-unreadable",
-                "detail": error.to_string(),
-            })],
+            // Doctor already made the rename finding itself, so
+            // that reader adds nothing here.
+            Err(error) if error.0 == "rename-journal-unreadable" => Vec::new(),
+            Err(error) => {
+                let (finding, error) = *error;
+                vec![json!({
+                    "finding": finding,
+                    "detail": error.to_string(),
+                })]
+            }
         }
     }
 
@@ -4332,11 +4360,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// copy, as a superseded copy's does, and a failure names
     /// itself beside whatever already moved.
     pub fn repair_orphan_restart_journals(&self) -> Result<Value> {
-        let (candidates, mut standing) = self.judge_orphan_restart_journals()?;
+        let (candidates, mut standing) = self
+            .judge_orphan_restart_journals()
+            .map_err(|error| error.1)?;
         let mut retired = Vec::new();
         let mut failures = Vec::new();
         for candidate in candidates {
-            let (name, path) = (candidate.name, candidate.path);
+            let (name, path, token) = (candidate.name, candidate.path, candidate.token);
+            // Every failure after the first candidate has to report
+            // beside whatever already moved, so locks, rejudgement
+            // and the move all answer through this row. The error is
+            // masked where the paths are still data: the queue
+            // library quotes its own spelling, and an unshaped token
+            // isn't one any shape scan can see.
+            macro_rules! fail_candidate {
+                ($error:expr) => {{
+                    let error = $error;
+                    let shown = super::revive::shown_custody_error(&error, &path)
+                        .replace(&token, &token_marker(&token));
+                    failures.push(json!({
+                        "name": name,
+                        "journal": super::revive::shown_custody_path(&path),
+                        "error": shown,
+                    }));
+                    continue;
+                }};
+            }
             let operation = match self.operation_lock(&name, "the orphan journal repair") {
                 Ok(lock) => lock,
                 Err(error) => {
@@ -4349,19 +4398,39 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     continue;
                 }
             };
-            let binding = chat_binding_lock(&self.registry)?;
-            let lifecycle = self.lock(&name)?;
+            let binding = match chat_binding_lock(&self.registry) {
+                Ok(lock) => lock,
+                Err(error) => fail_candidate!(error),
+            };
+            let lifecycle = match self.lock(&name) {
+                Ok(lock) => lock,
+                Err(error) => fail_candidate!(error),
+            };
             // The judgement that binds is the one under these locks.
-            let (judged, judged_standing) = self.judge_orphan_restart_journals()?;
+            let (judged, judged_standing) = match self.judge_orphan_restart_journals() {
+                Ok(judged) => judged,
+                Err(error) => fail_candidate!(error.1),
+            };
             let Some(OrphanRestartJournal {
                 token, path, bytes, ..
             }) = judged.into_iter().find(|judged| judged.path == path)
             else {
-                standing.extend(
-                    judged_standing
-                        .into_iter()
-                        .filter(|row| row["name"] == name),
-                );
+                // By path, not by name: a second journal for the
+                // same lane has its own row, and a journal that
+                // vanished still owes one.
+                let shown = super::revive::shown_custody_path(&path);
+                match judged_standing
+                    .into_iter()
+                    .find(|row| row["journal"] == shown)
+                {
+                    Some(row) => standing.push(row),
+                    None => standing.push(json!({
+                        "name": name,
+                        "journal": shown,
+                        "phase": "exited",
+                        "reason": "the journal no longer stands as judged",
+                    })),
+                }
                 continue;
             };
             let retired_dir = self.registry.join(".restarts/custody/retired");
@@ -4456,13 +4525,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     failures.push(json!({
                         "name": name,
                         "journal": super::revive::shown_custody_path(&path),
-                        "error": error.to_string(),
+                        "error": super::revive::shown_custody_error(&error, &path)
+                            .replace(&token, &token_marker(&token)),
                     }));
                 }
             }
             drop(lifecycle);
             drop(binding);
             drop(operation);
+            let _ = super::revive::checkpoint("orphan-journal-candidate");
         }
         Ok(json!({
             "retired": retired,
