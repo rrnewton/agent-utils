@@ -1,7 +1,7 @@
-"""Host relay for slot-box protocol verbs (#2935).
+"""Host relay for slot-box protocol verbs (#2935, #3493).
 
 A slot box binds the wrkslots control directory read-only, so the
-owner verbs (adopt, heartbeat, write-handoff, release,
+owner verbs (adopt, heartbeat, write-handoff, finish, release,
 transfer-owner) cannot write their events from inside the box.
 The relay runs those verbs on the host instead: an in-box shim
 frames the parsed request onto the ``systemd-run --pipe`` stdin,
@@ -11,10 +11,18 @@ recorded owner inside the slot's own cgroup slice; the host
 derives every pid from the holder, never from shim claims, and
 rechecks the proof under the control locks at execution time
 through the ordinary owner checks. The allowlist is the security
-boundary: only the five owner verbs relay, only for the slot
+boundary: only the six owner verbs relay, only for the slot
 whose slice the holder sits in, and coordinator claims never
 relay. No persisted format changes: host writers produce the
 same events, shards, sidecars, and queue items as direct runs.
+
+``finish`` is the one relayed verb that judges a checkout: the
+host runs the ordinary finish, whose clean-tree, commit-accounting,
+remote-identity and path checks read the slot's own checkout from
+the host side. Those reads trust the checkout's repository-local
+Git configuration exactly as a coordinator's removal of the same
+slot does; the box is an accident boundary, not containment, and
+the guide's "Limits of the box" says so.
 """
 
 from __future__ import annotations
@@ -39,8 +47,15 @@ if TYPE_CHECKING:
     from wrkslots.cli import ActiveRecord, Config, ProcessIdentity, _RegularFileIdentity
 
 RELAY_VERBS = frozenset(
-    {"adopt", "heartbeat", "write-handoff", "release", "transfer-owner"}
+    {"adopt", "heartbeat", "write-handoff", "finish", "release", "transfer-owner"}
 )
+#: Flags that make a relayed frame a coordinator claim rather than the
+#: slot owner's own request. transfer-owner has always refused them on
+#: the host; finish has no such flags of its own, so a frame carrying one
+#: is refused by name instead of reaching the argument parser (#3493).
+_COORDINATOR_CLAIM_FLAGS = ("--reopen", "--coordinator-pid", "--coordinator-authorized")
+_COORDINATOR_CLAIM_VERBS = frozenset({"transfer-owner", "finish"})
+
 HOST_MARKER_ENV = "WRKSLOTS_RELAY_HOST"
 _FRAME_LIMIT = 2 * 1024 * 1024
 _LOG_LIMIT_BYTES = 1024 * 1024
@@ -49,6 +64,27 @@ _START_FAILURE_MARKERS = (
     "Failed to create bus connection",
     "Failed to start transient service",
 )
+
+
+def _carries_coordinator_claim(raw_arguments: list[str]) -> bool:
+    """Whether any word is a coordinator-claim flag, spelled any way argparse accepts.
+
+    Exact, ``--flag=value`` and unique-prefix spellings all count, so the
+    refusal cannot be dodged by how a claim is written; words after ``--``
+    are operands, not flags.
+    """
+
+    for item in raw_arguments:
+        if item == "--":
+            break
+        if not item.startswith("--"):
+            continue
+        spelled = item.split("=", 1)[0]
+        if len(spelled) > 2 and any(
+            flag.startswith(spelled) for flag in _COORDINATOR_CLAIM_FLAGS
+        ):
+            return True
+    return False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -407,12 +443,11 @@ def host_entry() -> int:
             isinstance(item, str) for item in raw_arguments
         ):
             raise cli.Refusal("relay frame arguments are malformed; nothing was run")
-        if verb == "transfer-owner" and any(
-            item in raw_arguments
-            for item in ("--reopen", "--coordinator-pid", "--coordinator-authorized")
+        if verb in _COORDINATOR_CLAIM_VERBS and _carries_coordinator_claim(
+            raw_arguments
         ):
             raise cli.Refusal(
-                "relay refuses coordinator claims on transfer-owner; "
+                f"relay refuses coordinator claims on {verb}; "
                 "run it from the coordinator"
             )
         cwd = str(frame.get("cwd") or "/")

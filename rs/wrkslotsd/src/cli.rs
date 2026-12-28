@@ -2330,6 +2330,7 @@ pub(crate) fn relay_command_verb(command: &Command) -> Option<&'static str> {
         Command::Readers(Readers::Heartbeat { .. }) => Some("heartbeat"),
         Command::Readers(Readers::WriteHandoff { .. }) => Some("write-handoff"),
         Command::Readers(Readers::Release { .. }) => Some("release"),
+        Command::Lifecycle(Lifecycle::Finish { .. }) => Some("finish"),
         Command::Recovery(Recovery::Adopt { .. }) => Some("adopt"),
         Command::Recovery(Recovery::TransferOwner { .. }) => Some("transfer-owner"),
         _ => None,
@@ -2346,6 +2347,9 @@ pub(crate) fn relay_command_slot_owner(command: &Command) -> Option<(String, i64
         })
         | Command::Readers(Readers::Release {
             slot, owner_pid, ..
+        })
+        | Command::Lifecycle(Lifecycle::Finish {
+            slot, owner_pid, ..
         }) => Some((slot.clone(), *owner_pid)),
         Command::Recovery(Recovery::Adopt {
             slot, owner_pid, ..
@@ -2361,7 +2365,8 @@ pub(crate) fn relay_command_root_machine(command: &Command) -> (Option<PathBuf>,
     match command {
         Command::Readers(Readers::Heartbeat { root, machine, .. })
         | Command::Readers(Readers::WriteHandoff { root, machine, .. })
-        | Command::Readers(Readers::Release { root, machine, .. }) => {
+        | Command::Readers(Readers::Release { root, machine, .. })
+        | Command::Lifecycle(Lifecycle::Finish { root, machine, .. }) => {
             (root.clone(), machine.clone())
         }
         Command::Recovery(Recovery::Adopt { root, machine, .. })

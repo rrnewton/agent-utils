@@ -21,7 +21,8 @@ use crate::ensure_states::{
     utc_now,
 };
 use crate::finish_write::{
-    assert_checkout_safe, assert_record_paths, assert_slot_contents, stored_repository_path,
+    assert_checkout_safe_judged, assert_record_paths, assert_slot_contents, offline_limitation,
+    slot_offline_reason, stored_repository_path,
 };
 use crate::heartbeat_write::assert_caller;
 use crate::hold_write::{
@@ -136,6 +137,14 @@ pub(crate) fn recover_unbound_owner(
     }
     assert_record_paths(&cfg, &record)?;
     assert_slot_contents(&cfg, &record)?;
+    // #3493: a slot declared offline at create is judged from its recorded
+    // remote-tracking refs, as finish judges it, and the recovery handoff
+    // says so; any other slot keeps the authoritative remote refresh.
+    let offline_reason = slot_offline_reason(&cfg, &record);
+    let mut limitations = limitations.to_vec();
+    if let Some(reason) = &offline_reason {
+        limitations.push(offline_limitation(reason, "recovery"));
+    }
     let mut final_checkouts: Vec<Value> = Vec::new();
     for checkout in record
         .get("checkouts")
@@ -148,7 +157,17 @@ pub(crate) fn recover_unbound_owner(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let (_stored, repository) = stored_repository_path(&cfg, repository_raw)?;
-        final_checkouts.push(assert_checkout_safe(&cfg, &config, &checkout, &repository)?);
+        final_checkouts.push(assert_checkout_safe_judged(
+            &cfg,
+            &config,
+            &checkout,
+            &repository,
+            None,
+            crate::remove_write::IgnoredMode::Refuse,
+            None,
+            None,
+            offline_reason.is_none(),
+        )?);
     }
     ensure_event_log(root, &cfg, &selected)?;
     let previous_revision = active.get("revision").and_then(Value::as_i64).unwrap_or(0);

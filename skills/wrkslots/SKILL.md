@@ -265,6 +265,17 @@ worktrees/wrkslots finish slot01 \
   --validation "make test: pass"
 ```
 
+Inside a slot box the control directory is read-only, so `finish` (like `adopt`, `heartbeat`,
+`write-handoff`, `release` and `transfer-owner`) relays to the host with the same arguments and
+exit status; the host proves the caller from the relay pipe and still demands the live recorded
+owner, the generation and every check above. A slot created with `create --offline-reason` made no
+remote probe at create and makes none at `finish`, `recover-unbound-owner`, `slot-blockers` or
+removal's re-check (removal's salvage still asks and falls back to a verified local archive):
+commits count as published only when a remote-tracking ref the checkout already holds contains
+them, anything else refuses (publish and refresh those refs where the network is reachable, or
+`--discard-unaccounted` for a verified local bundle on finish), and the handoff records the
+limitation.
+
 Only the recorded coordinator may run `remove`. Removal requires the recorded handoff, registered
 liveness rc 0, a dead owner process generation, and independent absence checks for cwd, executable,
 file descriptors, memory maps, mount references, and the recorded cgroup. rc 1, rc 2, a live or

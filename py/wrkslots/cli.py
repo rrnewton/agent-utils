@@ -55302,6 +55302,82 @@ def _nested_worktree_accounting(
             sink.append(entry)
 
 
+_OFFLINE_LIMITATION_REASON_LIMIT = 200
+
+
+def _slot_offline_reason(config: Config, record: ActiveRecord) -> str | None:
+    """The reason this slot was declared offline at create, or None (#3493).
+
+    ``create --offline-reason`` records the reason only in the
+    ``slot-created`` event's evidence (#1929), and the event chain is the
+    registry's own append-only history: a slot box binds it read-only, so
+    the declaration cannot be written by the lane it describes. The event is
+    matched to this slot's lifetime by ``created_at``, so an earlier slot of
+    the same name never lends its declaration to a later one. An unreadable
+    or unverifiable log, a registry with no event log, or a slot created
+    online all answer None, and a caller that gets None keeps today's
+    authoritative remote checks. The answer only ever relaxes a network
+    refresh the slot already declared impossible; it never lets a
+    commit count as published (see `_handoff_preconditions`).
+    """
+
+    try:
+        events = _load_events(config, record.machine)
+    except (StateError, Refusal, OSError):
+        return None
+    for event in reversed(events):
+        if event.get("kind") != "active-state-recorded":
+            continue
+        payload = event.get("payload")
+        if (
+            not isinstance(payload, Mapping)
+            or payload.get("action") != "slot-created"
+            or payload.get("slot") != record.slot
+        ):
+            continue
+        created = payload.get("record")
+        if not isinstance(created, Mapping) or created.get("created_at") != record.created_at:
+            continue
+        evidence = payload.get("evidence")
+        reason = evidence.get("offline_reason") if isinstance(evidence, Mapping) else None
+        return reason if isinstance(reason, str) and reason.strip() else None
+    return None
+
+
+def _offline_limitation(reason: str, verb: str) -> str:
+    """The handoff limitation an offline slot's ``verb`` records (#3493).
+
+    ``verb`` is the command that made the judgement without a remote probe:
+    ``finish``, or ``recovery`` for ``recover-unbound-owner``.
+    """
+
+    shown = " ".join(reason.split())
+    if len(shown) > _OFFLINE_LIMITATION_REASON_LIMIT:
+        shown = shown[: _OFFLINE_LIMITATION_REASON_LIMIT - 3] + "..."
+    return (
+        f"slot declared offline at create ({shown}): {verb} made no remote probe, "
+        "so commit accounting rests on the checkout's recorded remote-tracking refs, "
+        "not on a fresh listing of the remote"
+    )
+
+
+def _offline_unaccounted_remedy(reason: str) -> str:
+    """What an offline slot's finish says when commits are unaccounted (#3493)."""
+
+    shown = " ".join(reason.split())
+    if len(shown) > _OFFLINE_LIMITATION_REASON_LIMIT:
+        shown = shown[: _OFFLINE_LIMITATION_REASON_LIMIT - 3] + "..."
+    return (
+        f"state: REFUSED -- no handoff was recorded. This slot was declared offline "
+        f"at create ({shown}), so finish asked the remote nothing: only the "
+        "remote-tracking refs the checkout already holds count as published. "
+        "remedy: publish the named commits and refresh those refs where the network "
+        "is reachable (for example run `git push` and `git fetch` in the checkout "
+        "through the team's network route), or rerun finish with --discard-unaccounted "
+        "to keep them in a verified local bundle and record their SHAs"
+    )
+
+
 def _handoff_preconditions(
     config: Config,
     record: ActiveRecord,
@@ -55316,6 +55392,21 @@ def _handoff_preconditions(
     eden_candidates_since: str | None = None,
     removal_eden: bool = False,
 ) -> tuple[Path, tuple[Checkout, ...]]:
+    if refresh_remote and _slot_offline_reason(config, record) is not None:
+        # #3493: the slot was declared offline when it was created, so the
+        # remote is one it already said it cannot reach. Asking it again
+        # (an ls-remote and fetch) only turns the declared condition into
+        # a "checkout-unsafe" refusal that no lane can clear. What stands
+        # in for the listing is the checkout's own recorded remote-tracking
+        # refs, read exactly as `wrkslots unpushed` reads them without a
+        # refresh, plus the remote identity digest recorded at create,
+        # which `_assert_checkout_safe` still compares against the
+        # checkout's configured URL before anything else is judged.
+        # A commit those refs don't contain is not published: it stays
+        # unaccounted, and finish refuses it unless --discard-unaccounted
+        # bundles it into the verified local archive. A 403 is never read
+        # as containment: nothing here turns "could not ask" into "safe".
+        refresh_remote = False
     _assert_record_paths(config, record)
     slot_path = _assert_slot_contents(config, record)
     final_checkouts = tuple(
@@ -55462,6 +55553,9 @@ def _slot_blockers(
     )
     final_checkouts: list[Checkout] = []
     all_safe = True
+    # Judged as removal and finish judge it (#3493): a slot declared offline
+    # at create is not asked for a remote listing it already said it can't give.
+    refresh_remote = _slot_offline_reason(config, record) is None
     for item in record.checkouts:
         try:
             final_checkouts.append(
@@ -55469,6 +55563,7 @@ def _slot_blockers(
                     config,
                     item,
                     vcs,
+                    refresh_remote=refresh_remote,
                     accounting=record.handoff is not None,
                     accounting_sink=accounting_sink,
                     expected_ignored=(
@@ -71797,6 +71892,11 @@ def _cmd_recover_unbound_owner(args: argparse.Namespace) -> int:
                 f"slot {record.slot} has a historical owner; coordinator recovery cannot replace it"
             )
         _assert_owner_liveness(config, record)
+        # #3493: a slot declared offline at create is judged from its
+        # recorded remote-tracking refs, as finish judges it (see
+        # `_handoff_preconditions`); the recovery handoff says so, so the
+        # next reader knows the remote was not asked.
+        offline_reason = _slot_offline_reason(config, record)
         _slot_path, final_checkouts = _handoff_preconditions(
             config, record, _GitVcs()
         )
@@ -71811,7 +71911,11 @@ def _cmd_recover_unbound_owner(args: argparse.Namespace) -> int:
             handoff=Handoff(
                 recorded_at=_utc_now(),
                 validation=validation,
-                limitations=limitations,
+                limitations=(
+                    limitations
+                    if offline_reason is None
+                    else (*limitations, _offline_limitation(offline_reason, "recovery"))
+                ),
                 continuation=continuation,
             ),
         )
@@ -96639,6 +96743,9 @@ def _cmd_finish(args: argparse.Namespace) -> int:
         before = _global_rows(states, archives)
         if record.handoff is not None:
             raise Refusal(f"slot {record.slot} already has a recorded handoff")
+        # A slot declared offline at create makes no remote probe here
+        # (#3493); its handoff says so, and a refusal names what to do.
+        offline_reason = _slot_offline_reason(config, record)
         discard = bool(getattr(args, "discard_unaccounted", False))
         if ignored_mode != "refuse" and any(
             item.vcs == "eden" for item in record.checkouts
@@ -96730,6 +96837,8 @@ def _cmd_finish(args: argparse.Namespace) -> int:
                 if final.head in bad_heads:
                     path = _stored_path(config, final.path, "checkout path")
                     message += "\n" + _unpushed_refusal(final, path, final.head, vcs)
+            if offline_reason is not None:
+                message += "\n" + _offline_unaccounted_remedy(offline_reason)
             raise Refusal(message)
         if unaccounted and discard:
             # Eden drafts have no Git bundle to preserve them with:
@@ -96895,13 +97004,18 @@ def _cmd_finish(args: argparse.Namespace) -> int:
             f"wrkslots remove {record.slot} --coordinator-pid "
             f"<current-coordinator-pid> --expected-generation {record.generation}"
         )
+        recorded_limitations = (
+            limitations
+            if offline_reason is None
+            else (*limitations, _offline_limitation(offline_reason, "finish"))
+        )
         updated = dataclasses.replace(
             record,
             checkouts=final_checkouts,
             handoff=Handoff(
                 recorded_at=_utc_now(),
                 validation=validation,
-                limitations=limitations,
+                limitations=recorded_limitations,
                 continuation=continuation,
                 discarded_unaccounted=discarded,
                 ignored_files=tuple(ignored_entries),
@@ -134346,7 +134460,13 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "when that fetch fails. "
             "TEXT (non-empty) is the reason, recorded only in the slot-created "
             "event's evidence; the start ref must already resolve locally and the "
-            "remote's configured URL is still recorded. Without this flag create "
+            "remote's configured URL is still recorded. The declaration carries "
+            "past create: finish, recover-unbound-owner, slot-blockers and removal's "
+            "re-check then make no remote probe for this slot either (removal's "
+            "salvage of the checkout still asks the remote and falls back to a "
+            "verified local archive), and judge commits against the "
+            "remote-tracking refs the checkout already holds (the handoff says "
+            "so as a limitation). Without this flag create "
             "always probes the remote and runs the configured hooks. Cannot combine "
             "with --eden"
         ),
@@ -135954,7 +136074,14 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "handoff for remove to delete; tracked or untracked work always refuses. Then "
             "retain the slot and record the handoff. finish never deletes. A finish "
             "without a handoff can publish its handoff once, afterwards, with "
-            "write-handoff; the finish record itself never changes."
+            "write-handoff; the finish record itself never changes. In a slot box, "
+            "finish relays to the host with the same arguments, output and exit "
+            "status, and the host proves the caller from the relay pipe; "
+            "coordinator claims never relay. A slot created with --offline-reason "
+            "makes no remote probe here: only commits already landed on, or "
+            "contained in a recorded remote-tracking ref of, the checkout count, "
+            "the rest refuse unless --discard-unaccounted bundles them, and the "
+            "handoff records that as a limitation."
         ),
         formatter_class=_HelpFormatter,
     )

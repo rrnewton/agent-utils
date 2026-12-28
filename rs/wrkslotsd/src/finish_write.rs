@@ -3439,41 +3439,16 @@ pub(crate) fn unpushed_refusal(
     ))
 }
 
-pub(crate) fn assert_checkout_safe(
-    cfg: &Cfg,
-    config: &Value,
-    checkout: &Value,
-    repository: &Path,
-) -> Result<Value> {
-    assert_checkout_safe_accounting(cfg, config, checkout, repository, None)
-}
-
-pub(crate) fn assert_checkout_safe_accounting(
-    cfg: &Cfg,
-    config: &Value,
-    checkout: &Value,
-    repository: &Path,
-    accounting: Option<&mut Vec<AccountingEntry>>,
-) -> Result<Value> {
-    assert_checkout_safe_judged(
-        cfg,
-        config,
-        checkout,
-        repository,
-        accounting,
-        crate::remove_write::IgnoredMode::Refuse,
-        None,
-        None,
-        true,
-    )
-}
-
 /// The checkout safety proof with a finish/remove ignored judgment
 /// (#1686): `ignored_mode` plus `ignored_sink` for a finish decision,
 /// or `expected` triples for a remove recheck of a recorded one.
 /// `refresh_remote` is finish's fetch, as in Python; recycle passes
 /// false (#3137), because its caller fetches first and the accounting
-/// must judge the local remote-tracking refs exactly as they stand.
+/// must judge the local remote-tracking refs exactly as they stand, and a
+/// slot declared offline at create passes false (#3493, see
+/// `slot_offline_reason`). Every caller says which it is: a wrapper that
+/// hard-coded `true` once let `recover-unbound-owner` probe a remote its
+/// slot had declared unreachable.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assert_checkout_safe_judged(
     cfg: &Cfg,
@@ -4156,6 +4131,124 @@ pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf>
     Ok(slot_dir)
 }
 
+/// Longest create-time offline reason, in characters, an offline slot's
+/// finish quotes (#3493); longer text is cut with `...`.
+const OFFLINE_LIMITATION_REASON_LIMIT: usize = 200;
+
+/// The offline reason in a verified event list for one slot lifetime.
+///
+/// Newest first; only a `slot-created` active-state event for this slot
+/// whose recorded `created_at` equals the active record's counts, so an
+/// earlier slot of the same name never lends its declaration. A
+/// missing or blank reason answers `None`.
+pub(crate) fn offline_reason_in_events(
+    events: &[Value],
+    slot: &str,
+    created_at: &str,
+) -> Option<String> {
+    for event in events.iter().rev() {
+        if event.get("kind").and_then(Value::as_str) != Some("active-state-recorded") {
+            continue;
+        }
+        let Some(payload) = event.get("payload").and_then(Value::as_object) else {
+            continue;
+        };
+        if payload.get("action").and_then(Value::as_str) != Some("slot-created")
+            || payload.get("slot").and_then(Value::as_str) != Some(slot)
+        {
+            continue;
+        }
+        let Some(created) = payload.get("record").and_then(Value::as_object) else {
+            continue;
+        };
+        if created.get("created_at").and_then(Value::as_str) != Some(created_at) {
+            continue;
+        }
+        return payload
+            .get("evidence")
+            .and_then(|evidence| evidence.get("offline_reason"))
+            .and_then(Value::as_str)
+            .filter(|reason| !python_strip(reason).is_empty())
+            .map(str::to_string);
+    }
+    None
+}
+
+/// The reason this slot was declared offline at create, or `None` (#3493).
+///
+/// Mirrors the Python `_slot_offline_reason`: `create --offline-reason`
+/// records the reason only in the `slot-created` event's evidence, the
+/// event chain is the registry's own append-only history (read-only to a
+/// slot box), and an unreadable or unverifiable chain, a registry with no
+/// derived event log, or a slot created online all answer `None`, so the
+/// caller keeps the authoritative remote checks.
+pub(crate) fn slot_offline_reason(cfg: &Cfg, record: &Value) -> Option<String> {
+    let machine = record.get("machine").and_then(Value::as_str)?;
+    let slot = record.get("slot").and_then(Value::as_str)?;
+    let created_at = record.get("created_at").and_then(Value::as_str)?;
+    validate_name(machine, "machine").ok()?;
+    let directory = cfg.control.join(format!("EVENTS.{machine}"));
+    if !matches!(
+        crate::global_state::event_log_status(&directory),
+        crate::global_state::EventLogStatus::Derived
+    ) {
+        return None;
+    }
+    let events = crate::global_state::load_event_chain_filtered(
+        &directory,
+        machine,
+        &["active-state-recorded"],
+    )
+    .ok()?;
+    offline_reason_in_events(&events, slot, created_at)
+}
+
+/// Python's `str.isspace` for one character: Unicode `White_Space` plus the
+/// four ASCII separators U+001C..U+001F that Python also counts.
+fn python_space(character: char) -> bool {
+    character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
+}
+
+fn python_strip(text: &str) -> &str {
+    text.trim_matches(python_space)
+}
+
+/// `" ".join(reason.split())`, cut to the limit with `...` (characters).
+fn offline_reason_shown(reason: &str) -> String {
+    let shown = reason
+        .split(python_space)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if shown.chars().count() > OFFLINE_LIMITATION_REASON_LIMIT {
+        let mut cut: String = shown
+            .chars()
+            .take(OFFLINE_LIMITATION_REASON_LIMIT - 3)
+            .collect();
+        cut.push_str("...");
+        cut
+    } else {
+        shown
+    }
+}
+
+/// The handoff limitation an offline slot's `verb` records (#3493): `finish`,
+/// or `recovery` for `recover-unbound-owner`.
+pub(crate) fn offline_limitation(reason: &str, verb: &str) -> String {
+    format!(
+        "slot declared offline at create ({}): {verb} made no remote probe, so commit accounting rests on the checkout's recorded remote-tracking refs, not on a fresh listing of the remote",
+        offline_reason_shown(reason)
+    )
+}
+
+/// What an offline slot's finish says when commits are unaccounted (#3493).
+pub(crate) fn offline_unaccounted_remedy(reason: &str) -> String {
+    format!(
+        "state: REFUSED -- no handoff was recorded. This slot was declared offline at create ({}), so finish asked the remote nothing: only the remote-tracking refs the checkout already holds count as published. remedy: publish the named commits and refresh those refs where the network is reachable (for example run `git push` and `git fetch` in the checkout through the team's network route), or rerun finish with --discard-unaccounted to keep them in a verified local bundle and record their SHAs",
+        offline_reason_shown(reason)
+    )
+}
+
 /// Gather finish accounting for one record (preconditions + classify).
 fn gather_finish_accounting(
     cfg: &Cfg,
@@ -4187,6 +4280,14 @@ pub(crate) fn gather_finish_accounting_judged(
     Vec<AccountingEntry>,
     BTreeMap<String, Vec<crate::remove_write::IgnoredFile>>,
 )> {
+    // #3493: a slot declared offline at create is not asked for a remote
+    // listing it already said it cannot give. What stands in for it is the
+    // checkout's recorded remote-tracking refs, read as `unpushed` reads
+    // them without a refresh, plus the remote identity digest recorded at
+    // create, which the checkout judgement still compares first. A commit
+    // those refs don't contain stays unaccounted; nothing here reads "could
+    // not ask" as "contained".
+    let refresh_remote = refresh_remote && slot_offline_reason(cfg, record).is_none();
     let mut entries: Vec<AccountingEntry> = Vec::new();
     let mut final_checkouts: Vec<Value> = Vec::new();
     let checkouts_now = record
@@ -4516,6 +4617,9 @@ pub(crate) fn finish_slot(
     {
         return Err(format!("slot {slot} already has a recorded handoff"));
     }
+    // A slot declared offline at create makes no remote probe here (#3493);
+    // its handoff says so, and a refusal names what to do.
+    let offline_reason = slot_offline_reason(&cfg, &record);
     assert_record_paths(&cfg, &record)?;
     let slot_path = assert_slot_contents(&cfg, &record)?;
     let checkouts_now = record
@@ -4563,7 +4667,12 @@ pub(crate) fn finish_slot(
     };
     let (landed_count, open_count, unaccounted) = accounting_totals(&entries);
     if !unaccounted.is_empty() && !discard_unaccounted {
-        return Err(accounting_refusal(slot, &entries));
+        let mut message = accounting_refusal(slot, &entries);
+        if let Some(reason) = &offline_reason {
+            message.push('\n');
+            message.push_str(&offline_unaccounted_remedy(reason));
+        }
+        return Err(message);
     }
     let mut discarded: Vec<String> = Vec::new();
     let mut bundle_paths: Vec<String> = Vec::new();
@@ -4711,13 +4820,17 @@ pub(crate) fn finish_slot(
     let continuation = format!(
         "wrkslots remove {slot} --coordinator-pid <current-coordinator-pid> --expected-generation {generation}"
     );
+    let mut recorded_limitations: Vec<String> = limitations.to_vec();
+    if let Some(reason) = &offline_reason {
+        recorded_limitations.push(offline_limitation(reason, "finish"));
+    }
     let mut updated = record.clone();
     if let Some(object) = updated.as_object_mut() {
         object.insert("checkouts".to_string(), json!(final_checkouts));
         let mut handoff = json!({
             "recorded_at": utc_now(),
             "validation": validation,
-            "limitations": limitations,
+            "limitations": recorded_limitations,
             "continuation": continuation,
         });
         if !discarded.is_empty() {
@@ -5721,5 +5834,222 @@ mod validate_root_contents_tests {
         });
         assert!(assert_slot_contents(&cfg, &agent).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod offline_finish_tests {
+    use super::*;
+    use std::fs;
+
+    fn created_event(slot: &str, created_at: &str, evidence: Value) -> (String, Value) {
+        (
+            "active-state-recorded".to_string(),
+            json!({
+                "action": "slot-created",
+                "slot": slot,
+                "record": {"slot": slot, "created_at": created_at, "machine": "node-a"},
+                "evidence": evidence,
+                "revision": 1,
+            }),
+        )
+    }
+
+    /// A verified chain on disk: the same canonical digests the loader checks.
+    fn write_chain(directory: &Path, machine: &str, events: &[(String, Value)]) {
+        fs::create_dir_all(directory).unwrap();
+        let mut previous = "0".repeat(64);
+        for (index, (kind, payload)) in events.iter().enumerate() {
+            let mut core = json!({
+                "schema": 1,
+                "machine": machine,
+                "sequence": index + 1,
+                "previous_sha256": previous,
+                "recorded_at": "2026-12-28T00:00:00+00:00",
+                "kind": kind,
+                "payload": payload,
+            });
+            let digest = canonical_sha256(&core).unwrap();
+            core["sha256"] = json!(digest);
+            fs::write(
+                directory.join(format!("{:020}.json", index + 1)),
+                serde_json::to_vec(&core).unwrap(),
+            )
+            .unwrap();
+            previous = digest;
+        }
+    }
+
+    fn record(slot: &str, created_at: &str) -> Value {
+        json!({"slot": slot, "created_at": created_at, "machine": "node-a"})
+    }
+
+    fn fixture(name: &str) -> (PathBuf, Cfg) {
+        let root = std::env::temp_dir().join(format!(
+            "wrkslotsd-offline-finish-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("worktrees")).unwrap();
+        let cfg = crate::active_state::test_cfg(root.clone());
+        (root, cfg)
+    }
+
+    #[test]
+    fn an_offline_slot_answers_its_recorded_reason() {
+        let (root, cfg) = fixture("offline");
+        write_chain(
+            &cfg.control.join("EVENTS.node-a"),
+            "node-a",
+            &[created_event(
+                "slot-a",
+                "2026-12-28T00:00:00Z",
+                json!({"offline_reason": "proxy 403"}),
+            )],
+        );
+        assert_eq!(
+            slot_offline_reason(&cfg, &record("slot-a", "2026-12-28T00:00:00Z")).as_deref(),
+            Some("proxy 403")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_online_slot_answers_none() {
+        let (root, cfg) = fixture("online");
+        write_chain(
+            &cfg.control.join("EVENTS.node-a"),
+            "node-a",
+            &[created_event(
+                "slot-a",
+                "2026-12-28T00:00:00Z",
+                json!({"slot_type": "agent"}),
+            )],
+        );
+        assert_eq!(
+            slot_offline_reason(&cfg, &record("slot-a", "2026-12-28T00:00:00Z")),
+            None
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_reused_slot_name_never_inherits_an_earlier_declaration() {
+        let (root, cfg) = fixture("reused");
+        write_chain(
+            &cfg.control.join("EVENTS.node-a"),
+            "node-a",
+            &[
+                created_event(
+                    "slot-a",
+                    "2026-12-27T00:00:00Z",
+                    json!({"offline_reason": "first lifetime"}),
+                ),
+                created_event("slot-a", "2026-12-28T00:00:00Z", json!({})),
+            ],
+        );
+        assert_eq!(
+            slot_offline_reason(&cfg, &record("slot-a", "2026-12-28T00:00:00Z")),
+            None
+        );
+        assert_eq!(
+            slot_offline_reason(&cfg, &record("slot-a", "2026-12-27T00:00:00Z")).as_deref(),
+            Some("first lifetime")
+        );
+        // A different slot's declaration is never lent either.
+        assert_eq!(
+            slot_offline_reason(&cfg, &record("slot-b", "2026-12-27T00:00:00Z")),
+            None
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_blank_reason_is_no_declaration() {
+        for blank in ["", "  ", "\t\u{1f}\n"] {
+            let events = [created_event(
+                "slot-a",
+                "t",
+                json!({"offline_reason": blank}),
+            )];
+            let loaded: Vec<Value> = events
+                .iter()
+                .map(|(kind, payload)| json!({"kind": kind, "payload": payload}))
+                .collect();
+            assert_eq!(
+                offline_reason_in_events(&loaded, "slot-a", "t"),
+                None,
+                "{blank:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_chain_or_a_registry_without_one_answers_none() {
+        let (root, cfg) = fixture("unreadable");
+        let record = record("slot-a", "2026-12-28T00:00:00Z");
+        // No event log at all: the snapshot-only registry.
+        assert_eq!(slot_offline_reason(&cfg, &record), None);
+        // A log whose chain is broken proves nothing: the online checks stay.
+        let directory = cfg.control.join("EVENTS.node-a");
+        write_chain(
+            &directory,
+            "node-a",
+            &[created_event(
+                "slot-a",
+                "2026-12-28T00:00:00Z",
+                json!({"offline_reason": "proxy 403"}),
+            )],
+        );
+        assert!(slot_offline_reason(&cfg, &record).is_some());
+        let first = directory.join("00000000000000000001.json");
+        let tampered = fs::read_to_string(&first)
+            .unwrap()
+            .replace("proxy 403", "proxy 404");
+        fs::write(&first, tampered).unwrap();
+        assert_eq!(slot_offline_reason(&cfg, &record), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_limitation_and_the_remedy_say_what_stood_in_for_the_listing() {
+        assert_eq!(
+            offline_limitation("proxy 403", "finish"),
+            "slot declared offline at create (proxy 403): finish made no remote probe, so commit accounting rests on the checkout's recorded remote-tracking refs, not on a fresh listing of the remote"
+        );
+        assert_eq!(
+            offline_limitation("proxy 403", "recovery"),
+            "slot declared offline at create (proxy 403): recovery made no remote probe, so commit accounting rests on the checkout's recorded remote-tracking refs, not on a fresh listing of the remote"
+        );
+        let remedy = offline_unaccounted_remedy("proxy 403");
+        assert!(remedy.starts_with(
+            "state: REFUSED -- no handoff was recorded. This slot was declared offline at create (proxy 403), so finish asked the remote nothing: "
+        ));
+        assert!(remedy.ends_with(
+            "or rerun finish with --discard-unaccounted to keep them in a verified local bundle and record their SHAs"
+        ));
+    }
+
+    #[test]
+    fn the_quoted_reason_is_normalised_and_capped_like_python() {
+        // `" ".join(reason.split())`: runs of spaces, tabs and newlines collapse.
+        assert_eq!(offline_reason_shown("a \t b\n\nc  "), "a b c");
+        // Python also counts U+001F as a separator.
+        assert_eq!(offline_reason_shown("a\u{1f}b"), "a b");
+        // 200 characters pass untouched; 201 are cut to 197 plus an ellipsis.
+        let exact = "x".repeat(200);
+        assert_eq!(offline_reason_shown(&exact), exact);
+        let long = "y".repeat(201);
+        let shown = offline_reason_shown(&long);
+        assert_eq!(shown.chars().count(), 200);
+        assert!(shown.ends_with("..."));
+        // Characters, not bytes: multibyte text is cut on code points.
+        let wide = "\u{e9}".repeat(201);
+        let cut = offline_reason_shown(&wide);
+        assert_eq!(cut.chars().count(), 200);
+        assert_eq!(
+            cut.chars().take(197).collect::<String>(),
+            "\u{e9}".repeat(197)
+        );
     }
 }

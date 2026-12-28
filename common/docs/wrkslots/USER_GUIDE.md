@@ -5605,10 +5605,9 @@ rather than building anything, because the root helper accepts none of the Eden 
    registry, journals, and every other slot (including other slots' image mounts) can be read but
    not written. Other slots' private `$HOME` layers (`<control>/slot-state`) and the image
    directory (`<control>/slot-images`) are masked. The owner verbs that write the registry
-   (`adopt`, `heartbeat`, `write-handoff`, `release`, `transfer-owner`) relay to the host
-   instead, as "Owner verbs inside a slot box: the host relay" below describes; other registry
-   commands that write, `finish` included, still run outside the box, for example from the
-   coordinator.
+   (`adopt`, `heartbeat`, `write-handoff`, `finish`, `release`, `transfer-owner`) relay to the
+   host instead, as "Owner verbs inside a slot box: the host relay" below describes; other
+   registry commands that write still run outside the box, for example from the coordinator.
 4. **Writable binds**: the slot, its checkouts (the Git common directories they commit into, or an
    Eden checkout at its mount outside the slot), the project's blessed `outputs`, and `read_write`
    paths.
@@ -5754,6 +5753,28 @@ The box stops accidents, not a process that sets out to leave it:
   a linked worktree: a boxed process can write `.git/hooks/*` (and `config`), which Git runs later
   in other checkouts of the same repository, outside the box.
 - **`cgroup` isolation** applies limits only.
+- **Sibling slots stay readable.** The control directory is bound read-only,
+  not hidden: the registry, the event log, and every other slot's checkout
+  below it can be read from inside a box. What the view masks is each other
+  slot's private state (`slot-images`, `slot-state`, `box-state`, which hold
+  private home layers) and the `home_hidden` credential paths. The box stops
+  a boxed agent from writing its neighbours, not from reading them.
+- **Memory has no ceiling of its own unless one is configured.** The slot's slice
+  carries `TasksMax` (default 8192, dropped when the configured value is null) and a
+  `CPUQuota` only when `limits.cpu_quota` or a matching `limits.slot_cpu_quotas` prefix sets
+  one. `MemoryMax` and `MemoryHigh` are written only when `limits.memory_max` and
+  `limits.memory_high` are set, and both default to unset, so a slot's slice without them
+  leaves its own `memory.max` and `memory.high` at `max`: one runaway agent can use memory
+  until it reaches the nearest ceiling above it. That is the host's memory unless
+  `limits.all_slots_memory_max` caps the parent `wrkslots.slice` (a ceiling the slots share
+  together, not one each), or the enclosing slice the slot's slices are created in carries
+  its own. Set `memory_max` (swap is then disabled for the slice) and usually `memory_high`
+  where one agent must not take the shared budget. Read what a running slice really carries
+  from the unit name the manager reports, not one built by hand: the slot name is escaped
+  (a dash becomes `\x2d`), a slot that is not an `agent` slot gets a `<type>:` label, and a
+  caller already inside a slice puts its own name in front. Find the unit with `systemctl
+  --user list-units '*wrkslots*.slice'`, then `systemctl --user show <unit> -p MemoryMax -p
+  MemoryHigh -p CPUQuotaPerSecUSec -p TasksMax`.
 - **A coordinator box can write the registry and every slot, by design** (see "Boxing a
   (sub)coordinator"). It is the one box in which the "registry is read-only" rule does not hold.
   It cannot box a command into a slot itself (`wrkslots run` refuses there, because the
@@ -5767,19 +5788,86 @@ The box stops accidents, not a process that sets out to leave it:
 ### Owner verbs inside a slot box: the host relay
 
 The control directory is read-only inside a slot box, so the owner verbs
-cannot write their events there directly. Five verbs relay to the host
-instead: `adopt`, `heartbeat`, `write-handoff`, `release`, and
+cannot write their events there directly. Six verbs relay to the host
+instead: `adopt`, `heartbeat`, `write-handoff`, `finish`, `release`, and
 `transfer-owner`. Inside a slot box each of them runs on the host through
 the user manager, with the same arguments, output, and exit status as a
 direct run. The host proves the caller from the relay pipe itself: a live
 holder process descended from the slot's recorded owner inside the slot's
 own cgroup slice, rechecked under the control locks. A relay for another
-slot, a forged owner, or a coordinator claim (`transfer-owner --reopen`)
-refuses. Every relay is logged with slot, argv, and verdict in
-`<control>/relay-log/<machine>.jsonl` (rotated at 1 MiB). When the user
-manager is unreachable the verb refuses and names the remediation: run it
-from the coordinator or restore the user manager. Other verbs keep their
-direct behavior, and a coordinator box never relays.
+slot, a forged or dead owner, a wrong generation, or a coordinator claim
+(`--reopen`, `--coordinator-pid`, `--coordinator-authorized`, spelled any
+way the argument parser accepts) refuses. Every relay is logged with slot,
+argv, and verdict in `<control>/relay-log/<machine>.jsonl` (rotated at
+1 MiB). When the user manager is unreachable the verb refuses and names the
+remediation: run it from the coordinator or restore the user manager. Other
+verbs keep their direct behavior, and a coordinator box never relays.
+
+**Finish from inside the box.** `finish` is the one relayed verb that
+judges a checkout, and it needed the relay for two reasons that fed each
+other: inside the box it cannot take the configuration lock (the control
+directory is read-only, so it refused with `Read-only file system`), and
+from outside it demands the recorded owner in the caller's process
+ancestry, which cannot hold because the owner is the process inside the
+box. The relay keeps both halves of the proof (a live owner, and a holder
+descended from it inside the slot's slice) and moves the write to the host.
+Nothing weakens for a slot outside a box: there `finish` runs directly and
+still demands the owner in the invoking ancestry, the generation, a clean
+tree, per-commit accounting, the recorded remote identity and the recorded
+paths, and the host writes the same event and handoff record a direct run
+writes. The host runs Git against the slot's own checkout, whose
+repository-local configuration the boxed agent can write (see "Limits of
+the box": the shared Git directory is writable); relaying finish doesn't
+widen that, because removing the slot from the coordinator reads the same
+checkout the same way.
+
+**Slots created offline.** A slot created with `create --offline-reason`
+declared its remote unreachable and recorded the reason in the
+`slot-created` event's evidence. That declaration now carries past create:
+`finish`, `recover-unbound-owner`, the `slot-blockers` listing, and the
+re-check removal runs after a finish make no remote probe for such a slot (no
+`ls-remote`, no fetch), where they used to turn the declared condition into a
+`checkout-unsafe` refusal that nothing the agent did could clear. The declaration is read from the
+registry's verified event log, which a slot box can't write, matched to this
+slot's lifetime by its creation time. A registry without an event log, an
+unreadable log, or a slot created online reads as online, and an online slot
+keeps today's authoritative checks: finish fetches the remote and refuses
+when it can't.
+
+What stands in for the remote listing is deliberately weaker, and is named
+rather than hidden. A commit counts as landed when the checkout's recorded
+landed ref contains it (or an equivalent patch), as open when a remote-tracking
+ref the checkout already holds contains it, and as unaccounted otherwise.
+Those refs are the checkout's own record of what its remote acknowledged, so
+the agent can write them: a forged ref can only mislead finish about the
+agent's own work, never reach anything it couldn't already reach, but it is
+not the proof a fresh listing is. An unreachable remote is never read as
+containment. Finish still refuses an offline slot when:
+
+- a commit is neither landed nor contained in a recorded remote-tracking ref
+  (the refusal names the commits and the remedy: publish and refresh those
+  refs where the network is reachable, for example `git push` and `git fetch`
+  in the checkout through the team's network route, or rerun with
+  `--discard-unaccounted`, which keeps the commits in a verified local bundle
+  and records their SHAs);
+- the remote's configured URL no longer matches the digest recorded at
+  create;
+- the tree is dirty, a Git operation is unfinished, or the generation, agent
+  or owner proof is wrong, exactly as for an online slot.
+
+The handoff of an offline slot carries one added limitation line, so whoever
+reads it later sees that no remote probe was made and why: the line says
+`finish made no remote probe` for a finish and `recovery made no remote probe`
+for the handoff `recover-unbound-owner` records.
+
+The relaxation covers only those judgements. Removal still salvages the
+checkout's commits, and that step still asks the remote: the Python edition
+tries, and when the remote doesn't answer it keeps a verified local archive of
+the checkout's commits and prints `WARNING: remote salvage did not complete for
+checkout <name>; using verified local archive` instead of refusing. The other
+edition doesn't salvage a checkout that isn't fully published at all, and
+refuses it with "salvage stays with the Python edition for now"; remove such a
+slot with the Python edition.
 
 ### Configuring the box
 

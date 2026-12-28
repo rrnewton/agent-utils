@@ -8770,6 +8770,9 @@ pub(crate) fn slot_blockers(
     let mut accounting: Vec<crate::finish_write::AccountingEntry> = Vec::new();
     let mut final_heads: Vec<String> = Vec::new();
     let mut all_safe = true;
+    // Judged as removal and finish judge it (#3493): a slot declared offline
+    // at create is not asked for a remote listing it already said it can't give.
+    let refresh_remote = crate::finish_write::slot_offline_reason(&cfg, &record).is_none();
     for checkout in record
         .get("checkouts")
         .and_then(Value::as_array)
@@ -8821,7 +8824,7 @@ pub(crate) fn slot_blockers(
             IgnoredMode::Refuse,
             None,
             if has_handoff { Some(&expected) } else { None },
-            true,
+            refresh_remote,
         );
         match judged {
             Ok(safe) => {

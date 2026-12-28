@@ -1430,9 +1430,10 @@ def build_spec(
             raise SandboxError("--checkout-alias binds the checkout writable and refuses a closed set")
         add(alias[0], alias[1])
     # A slot's box never writes the wrkslots control directory (registry,
-    # journals, other slots, slot images, private HOME layers): registry commands
-    # such as heartbeat, finish, and write-handoff run outside it. A coordinator
-    # box is the one exception: its scope includes the control directory.
+    # journals, other slots, slot images, private HOME layers): the owner verbs
+    # (adopt, heartbeat, write-handoff, finish, release, transfer-owner) relay to
+    # the host instead (relay.py). A coordinator box is the one exception: its
+    # scope includes the control directory.
     if view.project_root is not None:
         for relative in settings.outputs:
             path = view.project_root / relative

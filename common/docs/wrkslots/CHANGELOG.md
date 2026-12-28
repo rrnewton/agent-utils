@@ -5,6 +5,71 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.29.0] - 2026-12-28
+
+### Added
+
+- `finish` relays out of a slot box (#3493 finish-relay), joining
+  `adopt`, `heartbeat`, `write-handoff`, `release` and `transfer-owner`
+  on the host relay. A boxed owner used to be unable to retire its own
+  slot: inside the box `finish` refused on the read-only configuration
+  lock (`[Errno 30] Read-only file system`), and from outside it
+  refused because the recorded owner, the one process guaranteed to be
+  inside the box, is never in the caller's ancestry. The host now runs
+  the ordinary finish after proving the caller from the relay pipe
+  (a live holder descended from the recorded owner, inside the slot's
+  own slice, with every pid taken from the pipe rather than from the
+  shim), so the owner-alive proof, the generation check, the clean-tree,
+  per-commit accounting, remote-identity and path checks, the event and
+  the handoff record are the ones a direct run produces. A relay for
+  another slot, a forged or dead owner, a wrong generation or a
+  coordinator claim refuses, and outside a box nothing relays and the
+  ancestry proof is as strict as before. The host refuses a coordinator
+  claim on `finish` or `transfer-owner` in every spelling the argument
+  parser accepts (`--flag=value` and unique prefixes included), where
+  `transfer-owner` used to compare whole words only. Both editions
+  change together.
+
+### Changed
+
+- A slot created with `create --offline-reason` now carries that
+  declaration into `finish`, `recover-unbound-owner`, `slot-blockers`
+  and removal's re-check, which make no remote probe for it (#3493
+  finish-relay). Both editions take it: the Rust recovery writer reads
+  the same declaration, and the recovery handoff carries its own
+  limitation line (`recovery made no remote probe`). Before, an
+  offline slot's remote answered the refresh with a refusal
+  (`checkout-unsafe: ... CONNECT tunnel failed, response 403`) that
+  nothing the agent did could clear. The declaration is read from the
+  registry's verified event log, matched to the slot's creation time,
+  and a registry without an event log or a slot created online keeps
+  today's authoritative fetch. What stands in for the remote listing
+  is the checkout's own recorded remote-tracking refs, read as
+  `unpushed` reads them without a refresh, and the remote identity
+  digest recorded at create; a 403 is never read as containment. A
+  commit those refs don't contain stays unaccounted and finish refuses
+  it, naming the remedy (publish and refresh the refs where the network
+  is reachable, or `--discard-unaccounted` for a verified local
+  bundle). The offline slot's handoff carries one added limitation
+  line saying no remote probe was made. Removal's salvage of the
+  checkout is not part of this: it still asks the remote, and the
+  Python edition falls back to a verified local archive with a
+  warning. No persisted format changed.
+
+### Documentation
+
+- The guide's "Limits of the box" states two measured limits: sibling
+  slots stay readable, because the control directory binds read-only
+  rather than hidden, and the slot's slice carries `TasksMax` (default
+  8192) and a `CPUQuota` only where configured, so the slot's own
+  `memory.max` and `memory.high` stay unset unless `limits.memory_max`
+  and `limits.memory_high` are set (the shared `wrkslots.slice` may
+  still cap them through `limits.all_slots_memory_max`). The guide
+  also says how to find a slice's real unit name, which is escaped and
+  can carry the caller's slice as a prefix. The relay section covers `finish` and
+  offline slots, and the view section no longer says `finish` runs
+  outside the box.
+
 ## [0.28.5] - 2026-12-28
 
 ### Fixed

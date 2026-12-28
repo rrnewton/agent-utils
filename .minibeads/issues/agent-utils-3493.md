@@ -1,0 +1,25 @@
+---
+title: 'finish-relay: a boxed lane can finish its own slot, and an offline create''s reason carries into finish'
+status: closed
+priority: 1
+issue_type: bug
+assignee: cl-finishrelay
+labels:
+- wrkslots
+created_at: 2026-12-28T17:35:00+00:00
+updated_at: 2026-12-28T21:00:00+00:00
+---
+
+# Description
+
+[sonnet 5.5 cl-finishrelay] A lane boxed in a user namespace could not retire its own slot. `wrkslots finish` from inside the box refused on the configuration lock (`[Errno 30] Read-only file system`, because the control directory is read-only there by design). From outside it refused because the recorded owner is not in the caller's process ancestry, and the owner is the one process guaranteed to be inside the box. `agentctl stop` then refused on a missing handoff, on a `checkout-unsafe` blocker (a fresh `git ls-remote` against a remote the slot had declared unreachable at create, answered 403), and on live processes. `write-handoff` already relayed out of the box; `finish` didn't, and a handoff alone doesn't account for commits.
+
+`finish` now relays through the host relay the other owner verbs already use (`adopt`, `heartbeat`, `write-handoff`, `release`, `transfer-owner`). The allowlist is still the security boundary: the verb relays only for the slot whose slice the pipe holder sits in, every pid comes from the pipe holder rather than from the shim's claims, the host rechecks the owner generation, and a coordinator claim never relays (finish has none of its own, so the box's parser refuses one first and a hand-built frame is refused by the host before it reaches the parser, in every spelling the parser accepts, which also closes the `--coordinator-pid=N` and prefix spellings on `transfer-owner`). Outside a box nothing relays and the ancestry proof is exactly as strict as before. The host runs the ordinary finish, so the clean-tree, per-commit accounting, remote-identity and path checks, the event and the handoff record are the ones a direct run produces.
+
+An offline create's reason now carries past create. `create --offline-reason` recorded the reason only in the `slot-created` event's evidence; `finish`, `recover-unbound-owner`, the `slot-blockers` listing and the re-check removal runs after a finish read that evidence from the verified event log, matched to the slot's lifetime by its creation time, and make no remote probe for such a slot. Online slots keep the authoritative fetch. The stand-in proof is named in the code, the guide and the handoff: the checkout's own recorded remote-tracking refs, read as `wrkslots unpushed` reads them without a refresh, plus the remote identity digest recorded at create, which is still compared with the configured URL before anything else is judged. A commit those refs don't contain stays unaccounted and finish refuses it (naming the remedy: publish and refresh those refs where the network is reachable, or `--discard-unaccounted` for a verified local bundle); a 403 is never read as containment; a slot whose declaration can't be read from the log is judged online. The handoff of an offline slot carries one added limitation line saying no remote probe was made (`finish made no remote probe`, or `recovery made no remote probe` for the handoff `recover-unbound-owner` records). Both editions take the recovery change: the Rust recovery writer reads the same declaration, and a differential pins an offline unbound slot, an online twin that still probes, and an unpublished commit that still refuses. Removal's salvage of the checkout is outside this: it still asks the remote, and the Python edition falls back to a verified local archive with a warning (the Rust edition refuses an unpublished checkout there and stays with Python). No persisted format changed.
+
+The guide now states the two limits another team measured: sibling slots stay readable because the control directory binds read-only rather than hidden, and the slot's slice carries `TasksMax` (default 8192) and a `CPUQuota` only where configured while its own `memory.max` and `memory.high` stay unset unless `limits.memory_max` and `limits.memory_high` are set (the shared parent slice can still cap memory through `limits.all_slots_memory_max`). It also says how to find a slice's real unit name, which is escaped and can carry the caller's slice as a prefix.
+
+What this does not settle, by name. The agent's own checkout is read by host Git during a relayed finish, and the agent can write that checkout's repository-local Git configuration; this is the documented "Git directories are writable" limit of the box, the same read a coordinator's removal makes, and not widened here. The offline stand-in is weaker than a fresh listing because the agent can write the refs it relies on; forging one can only mislead finish about the agent's own work. The Rust edition's `finish` stays a fixture-registry writer until cutover, so the Python edition is the one a live registry runs.
+
+Closed by the commit that carries this file; the packet names the live boxed-lane proof, the focused suites and what was not run.

@@ -9,6 +9,13 @@
 //! rechecked under the control locks by the ordinary owner checks.
 //! The allowlist is the security boundary. No persisted format
 //! changes: host writers produce the same events and shards.
+//!
+//! `finish` (#3493) is the one relayed verb that judges a checkout: the
+//! host runs the ordinary finish, whose clean-tree, commit-accounting,
+//! remote-identity and path checks read the slot's own checkout from the
+//! host side. Those reads trust the checkout's repository-local Git
+//! configuration exactly as a coordinator's removal of the same slot does;
+//! the box is an accident boundary, not containment.
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -23,13 +30,21 @@ use crate::status_state::{read_process_identity, Identity};
 
 type Result<T> = std::result::Result<T, String>;
 
-pub(crate) const RELAY_VERBS: [&str; 5] = [
+pub(crate) const RELAY_VERBS: [&str; 6] = [
     "adopt",
     "heartbeat",
     "write-handoff",
+    "finish",
     "release",
     "transfer-owner",
 ];
+/// Flags that make a relayed frame a coordinator claim rather than the
+/// slot owner's own request (#3493). transfer-owner has always refused
+/// them on the host; finish has no such flags of its own, so a frame
+/// carrying one is refused by name instead of reaching the parser.
+const COORDINATOR_CLAIM_FLAGS: [&str; 3] =
+    ["--reopen", "--coordinator-pid", "--coordinator-authorized"];
+const COORDINATOR_CLAIM_VERBS: [&str; 2] = ["transfer-owner", "finish"];
 const FRAME_LIMIT: usize = 2 * 1024 * 1024;
 const LOG_LIMIT_BYTES: u64 = 1024 * 1024;
 const START_FAILURE_MARKERS: [&str; 3] = [
@@ -230,6 +245,29 @@ fn read_frame() -> Result<Value> {
         return Err("relay frame has an unknown shape; nothing was run".to_string());
     }
     Ok(frame)
+}
+
+/// Whether any word is a coordinator-claim flag, spelled any way the
+/// parser accepts: exact, `--flag=value`, or a unique prefix. Words after
+/// `--` are operands, not flags.
+pub(crate) fn carries_coordinator_claim(raw_arguments: &[String]) -> bool {
+    for item in raw_arguments {
+        if item == "--" {
+            break;
+        }
+        if !item.starts_with("--") {
+            continue;
+        }
+        let spelled = item.split('=').next().unwrap_or_default();
+        if spelled.chars().count() > 2
+            && COORDINATOR_CLAIM_FLAGS
+                .iter()
+                .any(|flag| flag.starts_with(spelled))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -592,18 +630,10 @@ fn host_entry_inner() -> Result<u8> {
         .iter()
         .map(|item| item.as_str().unwrap_or_default().to_string())
         .collect();
-    if verb == "transfer-owner"
-        && raw_arguments.iter().any(|item| {
-            matches!(
-                item.as_str(),
-                "--reopen" | "--coordinator-pid" | "--coordinator-authorized"
-            )
-        })
-    {
-        return Err(
-            "relay refuses coordinator claims on transfer-owner; run it from the coordinator"
-                .to_string(),
-        );
+    if COORDINATOR_CLAIM_VERBS.contains(&verb) && carries_coordinator_claim(&raw_arguments) {
+        return Err(format!(
+            "relay refuses coordinator claims on {verb}; run it from the coordinator"
+        ));
     }
     let cwd = frame.get("cwd").and_then(Value::as_str).unwrap_or("/");
     std::env::set_current_dir(cwd).map_err(|error| error.to_string())?;
@@ -774,6 +804,90 @@ mod tests {
         assert_eq!(size, bytes.len() - 4);
         let decoded: Value = serde_json::from_slice(&bytes[4..]).unwrap();
         assert_eq!(decoded, frame);
+    }
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn finish_joins_the_allowlist_and_nothing_else_does() {
+        for verb in [
+            "adopt",
+            "heartbeat",
+            "write-handoff",
+            "finish",
+            "release",
+            "transfer-owner",
+        ] {
+            assert!(RELAY_VERBS.contains(&verb), "{verb}");
+        }
+        assert_eq!(RELAY_VERBS.len(), 6);
+        for verb in ["create", "remove", "recycle", "hold", "register", "recover"] {
+            assert!(!RELAY_VERBS.contains(&verb), "{verb}");
+        }
+    }
+
+    #[test]
+    fn a_coordinator_claim_is_refused_however_it_is_spelled() {
+        assert!(carries_coordinator_claim(&words(&[
+            "--coordinator-pid",
+            "5"
+        ])));
+        assert!(carries_coordinator_claim(&words(&["--coordinator-pid=5"])));
+        assert!(carries_coordinator_claim(&words(&[
+            "--coordinator-authorized"
+        ])));
+        assert!(carries_coordinator_claim(&words(&["--reopen"])));
+        // Unique-prefix spellings the parser would accept.
+        assert!(carries_coordinator_claim(&words(&["--coordinator-p", "5"])));
+        assert!(carries_coordinator_claim(&words(&["--reo"])));
+        assert!(carries_coordinator_claim(&words(&["--coordinator-a=yes"])));
+        // The owner's own words are not claims, and a value that merely
+        // starts like one is longer than the flag it imitates.
+        assert!(!carries_coordinator_claim(&words(&[
+            "finish",
+            "slot-a",
+            "--agent",
+            "agent-a",
+            "--owner-pid",
+            "5",
+            "--validation",
+            "--reopen the thing"
+        ])));
+        assert!(!carries_coordinator_claim(&words(&["--reason", "x"])));
+        assert!(!carries_coordinator_claim(&words(&["--"])));
+        // Words after `--` are operands, not flags.
+        assert!(!carries_coordinator_claim(&words(&["--", "--reopen"])));
+    }
+
+    #[test]
+    fn a_finish_command_parses_into_the_relayed_verb_and_identity() {
+        let command = crate::cli::parse_relay_command(&words(&[
+            "--project-root",
+            "/p",
+            "--machine",
+            "node-a",
+            "finish",
+            "slot-a",
+            "--agent",
+            "agent-a",
+            "--owner-pid",
+            "42",
+            "--expected-generation",
+            "3",
+            "--validation",
+            "ran",
+        ]))
+        .unwrap();
+        assert_eq!(crate::cli::relay_command_verb(&command), Some("finish"));
+        assert_eq!(
+            crate::cli::relay_command_slot_owner(&command),
+            Some(("slot-a".to_string(), 42))
+        );
+        let (root, machine) = crate::cli::relay_command_root_machine(&command);
+        assert_eq!(root, Some(PathBuf::from("/p")));
+        assert_eq!(machine.as_deref(), Some("node-a"));
     }
 
     #[test]
