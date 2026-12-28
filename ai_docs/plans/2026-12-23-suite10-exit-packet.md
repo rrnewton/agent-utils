@@ -444,8 +444,8 @@ gate after it may well find work this estimate doesn't include.
 Both pieces of the critical path ran, and neither started logging. The
 branch now replays cleanly over current main in a separate copy, and a fresh
 reviewer read the cycle hold and amend verb cold. What remains before anyone
-lands this is one decision main created, a version bump, and three sentences
-the probes contradicted.
+lands this sits with the coordinator: one decision main created, a version
+bump, and the owner's Q5 word.
 
 **The rebase.** The copy sits at `5f30e86553`, 25 commits over main
 `9c1cf1e9bd`: the replayed 23 plus two new ones, with the minibeads pin
@@ -463,7 +463,7 @@ and any gate didn't run. Against main the branch changes exactly one human
 issue file, its own #3402, which is the useful tracker claim now that main
 kept filing issues.
 
-Two findings need a decision rather than another rebase edit. Main's
+Two findings go to the coordinator rather than another rebase edit. Main's
 automatic tab timer now warns on an ordinary start where no `systemctl`
 stands, so this branch's clean-environment silence holds for `list` and
 `status` and not for `start`; the core eval records that as a finding instead
@@ -473,8 +473,8 @@ Choosing minor against patch belongs with the landing, not with a conflict
 resolution.
 
 **The cold review.** The reviewer found no logic defect that must fix first,
-and the exit review can rely on minibeads `633cd32` once three wording fixes
-land. The cycle hold is identical in both merge directions and only a declared
+and the exit review can rely on minibeads `438bb8d`, which is the reviewed
+`633cd32` plus the three wording fixes below and nothing else. The cycle hold is identical in both merge directions and only a declared
 coordinator can cut it; amendments retire checks across a merge; an older
 binary fences mutations when it meets the amendment kind. What the words get
 wrong is specific. An amendment racing a finish sometimes applies silently and
@@ -482,7 +482,11 @@ sometimes leaves a permanent doctor refusal, picked by event id, rather than
 always moving nothing. Removing one edge doesn't end a group holding two
 cycles. And the cycle hold adds no event kind, so an older `mb` isn't fenced:
 0.29.0 listed a cycle member as ready and claimed it, which any readiness
-claim in this packet has to carry. Should-fix items include a replayed
+claim in this packet has to carry, along with its neighbour: two coordinators
+who each cut a different edge of one cycle leave both assignments ready with
+doctor silent. All three statements now read that way in the README, the
+`dep remove` help, and the conflict text itself, and 182 assignment tests
+passed over the change. Should-fix items include a replayed
 check-writable verdict under a reused operation id and a coordinator narrowing
 that merge resolution drops silently. Tests, drills, hand-written events, and
 parallel amend-versus-claim races weren't probed.
