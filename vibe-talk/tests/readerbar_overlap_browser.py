@@ -126,7 +126,8 @@ def main() -> int:
     class ReaderApi(kb.FakeApi):
         def client_config(self) -> kb.Json:
             config = super().client_config()
-            config["read_aloud"] = {"backend": "test-agent", "label": "Agent voice",
+            config["read_aloud"] = {"pacing": {"min": 50, "max": 200, "step": 1, "own_max": 200},
+                                    "backend": "test-agent", "label": "Agent voice",
                                     "playback": "audio", "local_only": False}
             return config
 
