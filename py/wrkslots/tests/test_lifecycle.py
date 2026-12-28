@@ -21756,7 +21756,7 @@ def test_paired_finish_for_unsealed_target_refuses_recovery(
     )
     assert rc == 3
     assert (
-        "validation-batch seal has multiple paired finish journals"
+        "validation-batch seal has multiple finish journals for one slot"
         in capsys.readouterr().err
     )
     # Nothing was deleted: both trees survive under their fences.
@@ -34085,7 +34085,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.28.0\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.28.1\ncommit ")
 
     repaired = _repair(project)
 
@@ -43593,6 +43593,254 @@ def test_scoped_private_finish_with_mismatched_seal_refuses_without_deletion(
     assert finish_journal_path(project, "target").is_file()
     assert seal_journal.is_file()
     assert len(active_slots(project)) == 1
+
+
+@pytest.mark.parametrize("archive_midpoint", (False, True))
+def test_recover_sealed_validation_beside_disjoint_agent_finish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    archive_midpoint: bool,
+) -> None:
+    # A seal admitted during another removal's unlocked deletion leaves
+    # a paired private finish beside an ordinary agent finish.  Neither
+    # recovery may strand the other: the validation finish recovers
+    # first, retiring its seal, and the agent finish then recovers on
+    # its own evidence.  The agent process can also die after its
+    # completion wrote the archive and before it removed the active
+    # row, so its journal's own exact overlap can't strand the seal.
+    project, repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    commit_task(repository, checkout(project), "codex/task")
+    assert finish(project).returncode == 0
+    mark_owner_dead(project, slot="slot01")
+    set_liveness(project, "dead")
+    assert create(
+        project, slot="target", slot_type="validate", branch=None
+    ).returncode == 0
+    # In-process, so the agent finish still looks live while the
+    # validation batch takes its seal, as it did in the specimen.
+    def interrupt_agent(point: str) -> None:
+        if point == "after-path-fence":
+            raise _FinishInterrupted
+
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt_agent)
+    with pytest.raises(_FinishInterrupted):
+        wrkslots.main(
+            [
+                "--project-root",
+                str(project),
+                "remove",
+                "slot01",
+                "--coordinator-pid",
+                str(os.getpid()),
+                "--expected-generation",
+                "1",
+            ]
+        )
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", lambda _point: None)
+    stub_validate_batch_censuses(monkeypatch)
+
+    def interrupt(point: str) -> None:
+        if point == "after-path-fence":
+            raise _FinishInterrupted
+
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
+    with pytest.raises(_FinishInterrupted):
+        remove_completed_validation(project)
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", lambda _point: None)
+    config = wrkslots._load_config(str(project), "testhost")
+    target = wrkslots._slot_directory(config, "target", "validate")
+    fenced = tuple(target.parent.glob(".target.fenced.1.*"))[0]
+    assert wrkslots._journal_path(config).is_file()
+    assert finish_journal_path(project, "target").is_file()
+    assert wrkslots._validate_batch_seal_journal_path(config).is_file()
+    assert len(active_slots(project)) == 2
+    if archive_midpoint:
+        # The agent removal died between its archive append and its
+        # ACTIVE removal, so its row stands in both places while the
+        # sealed finish and the seal-only tail recover beside it.
+        _path, agent_raw = wrkslots._load_journal(
+            config, selected_path=wrkslots._journal_path(config)
+        )
+        agent_record = wrkslots._record_from_obj(agent_raw.get("record"), "record")
+        wrkslots._append_archive_once(
+            config,
+            wrkslots._load_archive(config, require_repository=False),
+            wrkslots._archive_entry(agent_raw, agent_record),
+            require_repository=False,
+        )
+    capsys.readouterr()
+
+    assert recover_scoped_target(project) == 0, capsys.readouterr().err
+    assert not fenced.exists()
+    assert not finish_journal_path(project, "target").exists()
+    assert not wrkslots._validate_batch_seal_journal_path(config).exists()
+    # The agent removal is untouched until its own recovery runs.
+    assert wrkslots._journal_path(config).is_file()
+    assert len(active_slots(project)) == 1
+
+    recovered = command(project, "recover", "--coordinator-pid", str(os.getpid()))
+    assert recovered.returncode == 0, recovered.stderr
+    assert active_slots(project) == []
+    assert not list(config.control.glob("*.journal"))
+
+
+def test_create_overlap_paths_include_fence_aliases_and_eden_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    config = wrkslots._load_config(str(project), "testhost")
+    fence = tmp_path / "slots" / ".slot01.fenced.1.tree"
+    fence.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(fence.parent, target_is_directory=True)
+    # Lexical containment misses the alias; the resolved spelling doesn't.
+    assert not wrkslots._path_is_within(alias / fence.name, fence)
+    assert wrkslots._paths_overlap(alias / fence.name / "checkout", fence)
+    assert not wrkslots._paths_overlap(tmp_path / "slots" / "other", fence)
+
+    slot_path = wrkslots._slot_directory(config, "eden01", "agent")
+    row = wrkslots._CreateJournalClassification(
+        path=config.control / "CREATE.testhost.eden01.journal",
+        file_identity=wrkslots._RegularFileIdentity(1, 2, 3, "0" * 64),
+        machine="testhost",
+        slot="eden01",
+        agent="agent01",
+        slot_type="agent",
+        slot_path=slot_path,
+        planned=(),
+        created=(),
+        observed=(),
+        dirty_checkouts=(),
+        owner_state="dead",
+        owner_detail="dead",
+        coordinator_state="dead",
+        coordinator_detail="dead",
+        state="dead-incomplete-create",
+    )
+    fields = wrkslots._EdenCreateFields(
+        slot="eden01",
+        agent="agent01",
+        slot_type="agent",
+        checkout_name="source",
+        backing="backing",
+        requested_rev=None,
+        slot_path=slot_path,
+        config_dir=str(slot_path / ".eden-state"),
+        mount=str(fence / "mount"),
+        unit="unit",
+        phase="provisioning",
+        detail=None,
+        in_slot_targets=("buck-out-target",),
+        derived_targets=(str(tmp_path / "derived" / "buck-out"),),
+    )
+    monkeypatch.setattr(
+        wrkslots, "_load_journal", lambda *_a, **_k: (row.path, {"kind": "create-eden"})
+    )
+    monkeypatch.setattr(wrkslots, "_parse_eden_create_journal", lambda *_a: fields)
+    paths = wrkslots._create_journal_paths(config, row)
+    assert fence / "mount" in paths
+    assert tmp_path / "derived" / "buck-out" in paths
+    assert wrkslots._any_paths_overlap(paths, (fence,))
+
+
+def test_archive_midpoint_keeps_registration_and_create_proofs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A finish at its archive midpoint must not make registration
+    # lookup refuse, or quietly drop a second repository, and a create
+    # claiming that disjoint slot's branch or agent still refuses.
+    project, repository, remote = make_project(tmp_path)
+    other = project / "other"
+    subprocess.run(
+        ["git", "clone", str(remote), str(other)],
+        check=True, capture_output=True, text=True,
+    )
+    assert create(project, slot="slot02", agent="codex-2", branch="codex/other",
+                  repository_name="other").returncode == 0
+    assert create(project).returncode == 0
+    commit_task(repository, checkout(project), "codex/task")
+    assert finish(project).returncode == 0
+    mark_owner_dead(project, slot="slot01")
+    set_liveness(project, "dead")
+
+    def interrupt(point: str) -> None:
+        if point == "after-path-fence":
+            raise _FinishInterrupted
+
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
+    with pytest.raises(_FinishInterrupted):
+        wrkslots.main([
+            "--project-root", str(project), "remove", "slot01",
+            "--coordinator-pid", str(os.getpid()), "--expected-generation", "1",
+        ])
+    monkeypatch.setattr(wrkslots, "_interrupt_for_test", lambda _point: None)
+    config = wrkslots._load_config(str(project), "testhost")
+    _path, raw = wrkslots._load_journal(
+        config, selected_path=wrkslots._journal_path(config)
+    )
+    record = wrkslots._record_from_obj(raw.get("record"), "record")
+    wrkslots._append_archive_once(
+        config, wrkslots._load_archive(config, require_repository=False),
+        wrkslots._archive_entry(raw, record), require_repository=False,
+    )
+    states, _archives = wrkslots._validate_global_state_finish_aware(config)
+    slot02 = wrkslots._find_record(
+        next(state for state in states if state.machine == "testhost"), "slot02"
+    )
+    for repositories in (
+        wrkslots._registration_repositories(config, slot02.checkouts[0]),
+        wrkslots._strict_registration_repositories(
+            config, slot02.checkouts[0], wrkslots._GitVcs()
+        ),
+    ):
+        assert repository.absolute() in repositories
+        assert other.absolute() in repositories
+
+    planned = wrkslots.PlannedCheckout(
+        name="product",
+        destination="worktrees/slots/slot03/product",
+        repository="repo",
+        branch="codex/task",
+        start_point="1" * 40,
+        remote="origin",
+        remote_url_sha256="2" * 64,
+        landed_ref=record.checkouts[0].landed_ref,
+    )
+    row = wrkslots._CreateJournalClassification(
+        path=config.control / "CREATE.testhost.slot03.journal",
+        file_identity=wrkslots._RegularFileIdentity(1, 2, 3, "0" * 64),
+        machine="testhost", slot="slot03", agent="codex-3", slot_type="agent",
+        slot_path=wrkslots._slot_directory(config, "slot03"),
+        planned=(planned,), created=(), observed=(), dirty_checkouts=(),
+        owner_state="dead", owner_detail="dead",
+        coordinator_state="dead", coordinator_detail="dead",
+        state="dead-incomplete-create",
+    )
+    monkeypatch.setattr(
+        wrkslots, "_assert_create_journal_classifications_stable",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        wrkslots, "_create_journal_paths", lambda _c, item: (item.slot_path,)
+    )
+    targets = [(
+        "target", 1,
+        wrkslots._PrivateCleanupTarget(
+            wrkslots._slot_directory(config, "target", "validate"), 0o755, (1, 2, 3)
+        ),
+    )]
+    for candidate, expected in (
+        (row, "branch 'codex/task' is claimed"),
+        (replace(row, agent=record.agent, planned=()), "already belongs to agent"),
+    ):
+        monkeypatch.setattr(
+            wrkslots, "_classify_create_journals",
+            lambda *_a, _row=candidate, **_k: (_row,),
+        )
+        with pytest.raises(wrkslots.Refusal, match=re.escape(expected)):
+            wrkslots._validate_batch_seal_finishes(config, targets)
 
 
 def test_scoped_private_finish_with_substituted_fence_refuses_without_deletion(
@@ -67826,6 +68074,59 @@ def test_recover_finishes_each_member_of_a_crashed_group(
         assert recovered.returncode == 0, (slot, recovered.stderr)
     assert active_slot_names(project) == [slot for slot in slots if slot not in fenced]
     assert sorted(control.glob(".slot0*.fenced.*")) == []
+    assert registry_journals(project) == []
+
+
+def test_recover_finish_beside_archive_midpoint_without_a_seal(
+    tmp_path: Path,
+) -> None:
+    """#3489: a seal-free finish tolerates a sibling's exact midpoint.
+
+    A grouped agent batch carries no validation-batch seal.  Killed
+    after the first member's completion wrote its archive and before
+    it removed the active row, it leaves two finish journals, with
+    that member active and archived at once.  Recovering the other
+    member first does irreversible work, so its after-state check
+    has to read finish-aware state as a sealed finish's check does:
+    a direct global read there reported the sibling's overlap and
+    turned a correct recovery into a failure.
+    """
+
+    project, _repository, slots = dead_agent_batch_project(tmp_path, count=2)
+    assert _forked_agent_batch(project, slots, "after-archive-before-active", 1) == 86
+    config = wrkslots._load_config(str(project), "testhost")
+    assert wrkslots._validate_batch_seal_journals(config) == []
+    assert sorted(_grouped_journals(project)) == slots
+    archived = [
+        str(record["slot"])
+        for record in wrkslots._load_archive(
+            config, require_repository=False
+        ).records
+    ]
+    assert len(archived) == 1
+    midpoint = archived[0]
+    other = next(slot for slot in slots if slot != midpoint)
+    assert sorted(active_slot_names(project)) == slots
+
+    recovered = command(
+        project, "recover", "--coordinator-pid", str(os.getpid()), "--slot", other
+    )
+    assert recovered.returncode == 0, recovered.stderr
+    # The midpoint is untouched until its own recovery runs.
+    assert sorted(_grouped_journals(project)) == [midpoint]
+    assert active_slot_names(project) == [midpoint]
+    assert sorted(
+        str(record["slot"])
+        for record in wrkslots._load_archive(
+            config, require_repository=False
+        ).records
+    ) == slots
+
+    recovered = command(
+        project, "recover", "--coordinator-pid", str(os.getpid()), "--slot", midpoint
+    )
+    assert recovered.returncode == 0, recovered.stderr
+    assert active_slot_names(project) == []
     assert registry_journals(project) == []
 
 

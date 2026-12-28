@@ -18995,37 +18995,47 @@ def _assert_not_in_absent_batch(slot: str, absent_slots: AbstractSet[str]) -> No
         )
 
 
+def _validate_global_state_finish_aware(
+    config: Config, journal: Mapping[str, object] | None = None
+) -> tuple[list[ActiveState], list[ArchiveState]]:
+    """Global state tolerating each readable finish's own archive midpoint.
+
+    This is the one reader finish recovery and everything reachable
+    from it may use.  A direct global read inside registration lookup
+    either refused the sealed finish it served or, worse, fell back
+    to the recorded repository alone and stopped seeing a second
+    repository's locks.
+    """
+
+    journals: list[Mapping[str, object]] = [] if journal is None else [journal]
+    # Every readable finish journal proves only its own exact
+    # active-and-archived overlap below.  A grouped batch was the first
+    # case, but an ordinary removal killed between its archive and its
+    # active-row removal leaves the same window, and it can stand beside
+    # a sealed validation finish or remain after that seal retires.
+    # Restricting the tolerance to seal pairings stranded both.
+    for other_path in _outstanding_journals(config):
+        peeked = _peek_journal_raw(other_path)
+        if peeked is not None and peeked.get("kind") != "finish":
+            continue
+        try:
+            _loaded_path, other = _load_journal(config, selected_path=other_path)
+            if _as_str(other.get("kind"), "journal.kind") != "finish":
+                continue
+            _record_from_obj(other.get("record"), "finish journal.record")
+        except (Refusal, StateError):
+            continue
+        if other not in journals:
+            journals.append(other)
+    if not journals:
+        return _validate_global_state(config, require_repository=False)
+    return _validate_global_state_for_finish_recoveries(config, tuple(journals))
+
+
 def _validate_global_state_for_finish_recovery(
     config: Config, journal: Mapping[str, object]
 ) -> tuple[list[ActiveState], list[ArchiveState]]:
-    journals: list[Mapping[str, object]] = [journal]
-    try:
-        loaded = _load_validate_batch_seal_journal(config)
-    except (Refusal, StateError, KeyError, TypeError, ValueError):
-        loaded = None
-    if loaded is not None:
-        _seal_path, _seal_raw, targets = loaded
-        for other_path in _outstanding_journals(config):
-            try:
-                _loaded_path, other = _load_journal(
-                    config, selected_path=other_path
-                )
-                if other is journal or _as_str(
-                    other.get("kind"), "journal.kind"
-                ) != "finish":
-                    continue
-                other_record = _record_from_obj(
-                    other.get("record"), "finish journal.record"
-                )
-            except (Refusal, StateError):
-                continue
-            try:
-                _matched = _finish_seal_matches(config, targets, other, other_record)
-            except (Refusal, StateError, KeyError, TypeError, ValueError):
-                continue
-            if _matched:
-                journals.append(other)
-    return _validate_global_state_for_finish_recoveries(config, tuple(journals))
+    return _validate_global_state_finish_aware(config, journal)
 
 
 def _validate_global_state_for_finish_recoveries(
@@ -90911,24 +90921,139 @@ def _finish_seal_matches(
     ]
 
 
-def _validate_batch_seal_paired_finishes(
+def _paths_overlap(left: Path, right: Path) -> bool:
+    """Whether two managed paths contain one another, aliases included.
+
+    Stored paths already refuse symlink components under their roots,
+    but a derived slot directory, an Eden mount root or a derived
+    redirection can still stand behind one.  Lexical containment alone
+    would miss that alias, so the resolved spellings are judged too;
+    resolution of a missing path still resolves its existing parents.
+    """
+
+    resolved_left = Path(os.path.realpath(left))
+    resolved_right = Path(os.path.realpath(right))
+    return (
+        _path_is_within(left, right)
+        or _path_is_within(right, left)
+        or _path_is_within(resolved_left, resolved_right)
+        or _path_is_within(resolved_right, resolved_left)
+    )
+
+
+def _any_paths_overlap(left: Sequence[Path], right: Sequence[Path]) -> bool:
+    return any(_paths_overlap(one, other) for one in left for other in right)
+
+
+def _finish_journal_paths(
+    config: Config, record: ActiveRecord, journal: Mapping[str, object]
+) -> tuple[Path, ...]:
+    """Every path one finish owns: slot, fence and checkouts or mount."""
+
+    return (
+        _record_slot_directory(config, record),
+        _finish_fenced_slot(config, record, journal),
+        *(
+            _stored_path(config, checkout.path, "finish journal checkout path")
+            for checkout in record.checkouts
+        ),
+    )
+
+
+def _create_journal_paths(
+    config: Config, row: _CreateJournalClassification
+) -> tuple[Path, ...]:
+    """Every path one classified create owns, Eden storage included.
+
+    The classification row carries a Git create's plan and checkouts.
+    An Eden create has none of those, so its validated journal is read
+    again for the outside mount, the daemon state and the derived
+    redirections; the slot directory alone would miss a mount standing
+    on another removal's fence.
+    """
+
+    paths = [row.slot_path]
+    paths.extend(
+        _stored_path(config, item.destination, "create journal checkout destination")
+        for item in row.planned
+    )
+    paths.extend(
+        _stored_path(config, item.path, "create journal checkout path")
+        for item in (*row.created, *row.observed)
+    )
+    _path, raw = _load_journal(config, selected_path=row.path)
+    if raw.get("kind") == _CREATE_EDEN_KIND:
+        fields = _parse_eden_create_journal(config, raw)
+        paths.append(Path(fields.mount))
+        paths.append(Path(fields.config_dir))
+        paths.extend(fields.slot_path / name for name in fields.in_slot_targets)
+        paths.extend(Path(target) for target in fields.derived_targets)
+    return tuple(dict.fromkeys(paths))
+
+
+def _sealed_target_paths(
+    config: Config,
+    slot: str,
+    target: _PrivateCleanupTarget,
+    active: ActiveRecord | None = None,
+) -> tuple[Path, ...]:
+    """A sealed slot and its Eden mount, plus its active checkouts."""
+
+    paths = [target.path, _eden_mount_path(config, slot, "validate")]
+    if active is not None:
+        paths.append(_record_slot_directory(config, active))
+        paths.extend(
+            _stored_path(config, checkout.path, "checkout path")
+            for checkout in active.checkouts
+        )
+    return tuple(dict.fromkeys(paths))
+
+
+def _finish_disjoint_from_seal(
     config: Config,
     targets: Sequence[tuple[str, int, _PrivateCleanupTarget]],
-) -> list[tuple[ActiveRecord, Path]]:
-    """Classify the mutation state allowed beside a private seal.
+    journal: Mapping[str, object],
+    record: ActiveRecord,
+    journal_path: Path,
+) -> bool:
+    """Whether an ordinary finish provably touches no sealed slot.
 
-    Each outstanding finish must pair with one exact sealed slot, and no
-    two finishes may pair the same slot: a grouped validation batch
-    (#1747) leaves one paired finish per sealed slot.  Every other durable
-    mutation must be a stable create proven disjoint from every still-sealed
-    path.  Merely counting journals would make an unrelated create either look
-    like a paired finish or strand the private directory forever.
+    A seal governs private finishes, so a journal carrying a private
+    census identity is never disjoint here: it still has to pair with
+    its exact target.  An ordinary removal (an agent slot, say) whose
+    verified slot, slot directory, fence and checkouts overlap no
+    sealed path is a separate mutation the batch never owned, however
+    the two interleaved around the registry locks.
     """
+
+    if _finish_private_census_identity(journal) is not None:
+        return False
+    if record.machine != config.machine:
+        return False
+    if _verified_finish_slot(config, journal, journal_path) != record.slot:
+        return False
+    if record.slot in {slot for slot, _generation, _target in targets}:
+        return False
+    return not any(
+        _any_paths_overlap(
+            _finish_journal_paths(config, record, journal),
+            _sealed_target_paths(config, slot, target),
+        )
+        for slot, _generation, target in targets
+    )
+
+
+def _validate_batch_seal_finishes(
+    config: Config,
+    targets: Sequence[tuple[str, int, _PrivateCleanupTarget]],
+) -> tuple[list[tuple[ActiveRecord, Path]], list[tuple[ActiveRecord, Path]]]:
+    """Classify finishes beside a seal into paired and disjoint ordinary."""
 
     finish_paths: list[Path] = []
     paired: list[tuple[ActiveRecord, Path]] = []
-    paired_raws: list[Mapping[str, object]] = []
-    paired_slots: set[str] = set()
+    disjoint: list[tuple[ActiveRecord, Path]] = []
+    finishes: list[tuple[ActiveRecord, Mapping[str, object]]] = []
+    finish_slots: set[str] = set()
     for journal_path in _outstanding_journals(config):
         _loaded_path, journal = _load_journal(
             config, selected_path=journal_path
@@ -90936,36 +91061,38 @@ def _validate_batch_seal_paired_finishes(
         kind = _as_str(journal.get("kind"), "journal.kind")
         if kind != "finish":
             continue
-        finish_paths.append(journal_path)
         record = _record_from_obj(journal.get("record"), "finish journal.record")
         matches = _finish_seal_matches(config, targets, journal, record)
-        if len(matches) != 1:
+        if len(matches) == 1:
+            classified = paired
+        elif not matches and _finish_disjoint_from_seal(
+            config, targets, journal, record, journal_path
+        ):
+            classified = disjoint
+        else:
             raise StateError(
                 "finish journal does not exactly pair with one validation-batch "
                 "seal target"
             )
-        if record.slot in paired_slots:
+        if record.slot in finish_slots:
             raise StateError(
-                "validation-batch seal has multiple paired finish journals"
+                "validation-batch seal has multiple finish journals for one slot"
             )
-        paired_slots.add(record.slot)
-        paired.append((record, journal_path))
-        paired_raws.append(journal)
+        finish_slots.add(record.slot)
+        finish_paths.append(journal_path)
+        classified.append((record, journal_path))
+        finishes.append((record, journal))
 
     excluded = frozenset(finish_paths)
-    if not paired_raws:
-        states, archives = _validate_global_state(
-            config, require_repository=False
-        )
+    if not finishes:
+        states, archives = _validate_global_state_finish_aware(config)
     else:
         states, archives = _validate_global_state_for_finish_recoveries(
-            config, paired_raws
+            config, [raw for _record, raw in finishes]
         )
-        for (paired_record, _paired_path), raw_for_record in zip(
-            paired, paired_raws, strict=True
-        ):
+        for finish_record, raw in finishes:
             _finish_journal_record_is_archived(
-                config, raw_for_record, paired_record, states, archives
+                config, raw, finish_record, states, archives
             )
     create_rows = _classify_create_journals(
         config, states, archives, excluded_paths=excluded
@@ -90975,24 +91102,73 @@ def _validate_batch_seal_paired_finishes(
         for state in states
         for record in state.slots
     }
+    create_paths = [(row, _create_journal_paths(config, row)) for row in create_rows]
     for sealed_slot, sealed_generation, target in targets:
         active = active_records.get((config.machine, sealed_slot))
         if active is not None and active.generation == sealed_generation:
             _assert_interrupted_creates_unrelated_to_record(
                 config, create_rows, active
             )
-        for row in create_rows:
-            if row.slot == sealed_slot or _path_is_within(
-                row.slot_path, target.path
-            ) or _path_is_within(target.path, row.slot_path):
+        else:
+            active = None
+        sealed_paths = _sealed_target_paths(config, sealed_slot, target, active)
+        for row, paths in create_paths:
+            if row.slot == sealed_slot or _any_paths_overlap(paths, sealed_paths):
                 raise Refusal(
                     f"interrupted create {row.machine}/{row.slot} overlaps sealed "
                     f"validation slot {sealed_slot!r}"
                 )
+    for disjoint_record, _disjoint_path in disjoint:
+        if (config.machine, disjoint_record.slot) in active_records:
+            _assert_interrupted_creates_unrelated_to_record(
+                config, create_rows, disjoint_record
+            )
+    for finish_record, raw in finishes:
+        finish_paths_owned = _finish_journal_paths(config, finish_record, raw)
+        for row, paths in create_paths:
+            if row.slot == finish_record.slot or _any_paths_overlap(
+                paths, finish_paths_owned
+            ):
+                raise Refusal(
+                    f"interrupted create {row.machine}/{row.slot} overlaps "
+                    f"finish for {finish_record.slot!r}"
+                )
     _assert_create_journal_classifications_stable(
         config, create_rows, states, archives, excluded_paths=excluded
     )
+    return paired, disjoint
+
+
+def _validate_batch_seal_paired_finishes(
+    config: Config,
+    targets: Sequence[tuple[str, int, _PrivateCleanupTarget]],
+) -> list[tuple[ActiveRecord, Path]]:
+    """Classify the mutation state allowed beside a private seal.
+
+    Each private finish must pair with one exact sealed slot, and no
+    two finishes may claim the same slot: a grouped validation batch
+    (#1747) leaves one paired finish per sealed slot.  An ordinary
+    finish proven disjoint from every sealed path, and every other
+    durable mutation, must likewise be stable and disjoint; a seal
+    admitted during another removal's unlocked deletion otherwise
+    strands both recoveries, since neither journal can clear first.
+    Merely counting journals would make an unrelated create either look
+    like a paired finish or strand the private directory forever.
+    """
+
+    paired, _disjoint = _validate_batch_seal_finishes(config, targets)
     return paired
+
+
+def _validate_batch_seal_finish_paths(config: Config) -> frozenset[Path]:
+    """Every finish proven to coexist with the seal, paired or disjoint."""
+
+    loaded = _load_validate_batch_seal_journal(config)
+    if loaded is None:
+        return frozenset()
+    _seal_path, _seal_raw, targets = loaded
+    paired, disjoint = _validate_batch_seal_finishes(config, targets)
+    return frozenset(path for _record, path in paired + disjoint)
 
 
 def _validate_batch_seal_paired_finish(
@@ -91063,7 +91239,8 @@ def _recover_validate_batch_seal_journal(
     if loaded is None:
         return False
     path, raw, targets = loaded
-    states, archives = _validate_global_state(config, require_repository=False)
+    _validate_batch_seal_finishes(config, targets)
+    states, archives = _validate_global_state_finish_aware(config)
     paired_finishes = _assert_validate_batch_seal_recovery_kind(config, recovery_kind)
     # #2392 seats R4/S2: the policy comes from DURABLE state only -- the seal's
     # own x.removal_policy (written with the seal by a unit-proof batch) or a
@@ -92216,9 +92393,7 @@ def _registration_repositories(
     if getattr(checkout, "vcs", "git") != "eden":
         add(_stored_repository_path(config, checkout.repository)[1])
     try:
-        states, _archives = _validate_global_state(
-            config, require_repository=False
-        )
+        states, _archives = _validate_global_state_finish_aware(config)
     except Exception:  # noqa: BLE001 -- recorded repository alone, see above
         return repositories
     for state in states:
@@ -92290,7 +92465,7 @@ def _strict_registration_repositories(
 
     add(_stored_repository_path(config, checkout.repository)[1])
     try:
-        states, _archives = _validate_global_state(config, require_repository=False)
+        states, _archives = _validate_global_state_finish_aware(config)
     except (Refusal, StateError, OSError) as exc:
         raise Refusal(
             f"the registry could not be read to find every repository that may register "
@@ -132236,8 +132411,14 @@ def _cmd_recover_budgeted(
                 raw.get("record"), "finish journal.record"
             )
             # The other members of a grouped removal (#1201) are fenced
-            # removals of other slots, disjoint from this one.
-            excluded = frozenset({path}) | _grouped_sibling_journals(config, path, raw)
+            # removals of other slots, disjoint from this one.  A seal's
+            # paired and disjoint ordinary finishes are likewise proven
+            # separate mutations, never create journals to classify.
+            excluded = (
+                frozenset({path})
+                | _grouped_sibling_journals(config, path, raw)
+                | _validate_batch_seal_finish_paths(config)
+            )
             coexisting_creates = _classify_disjoint_create_journals_for_record(
                 config,
                 recovery_states,
@@ -132552,14 +132733,17 @@ def _cmd_recover_budgeted(
                             "seal_override": seal_override,
                         },
                     )
-        if kind == "finish" and seal_journals:
+        if kind == "finish":
+            # Every finish, sealed or not: another finish can still
+            # stand at its own exact archive midpoint (a grouped
+            # agent batch carries no seal), and a direct read would
+            # report that overlap after this recovery's irreversible
+            # work is already done.
             after_states, after_archives = (
                 _validate_global_state_for_finish_recovery(config, raw)
             )
         else:
-            after_states, after_archives = _validate_global_state(
-                config, require_repository=kind != "finish"
-            )
+            after_states, after_archives = _validate_global_state(config)
         after = _global_rows(after_states, after_archives)
         if kind == "recover-absent-validate-rows":
             pass

@@ -5,6 +5,36 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.1] - 2026-12-28
+
+### Fixed
+
+- Recovery no longer deadlocks when a validation-batch seal was
+  admitted during an unrelated removal's unlocked deletion
+  (#3489 sealed-validation-disjoint-finish). The seal
+  classification proves an ordinary finish disjoint from every
+  sealed slot, checkout and Eden mount instead of requiring it to
+  pair with the batch, while a private finish must still pair with
+  its exact target. Interrupted creates meet the same proof with
+  every path they own, so a checkout or mount standing on a fence,
+  a derived Eden redirection or a symlink alias still refuses.
+  Finish recovery, seal recovery and registration lookup now read
+  global state through one shared finish-aware reader: each
+  readable finish journal tolerates only its own exact
+  active-and-archived midpoint, which keeps a removal killed after
+  its archive from stranding the sealed finish, and keeps the
+  permissive registration lookup from dropping a second
+  repository's locks. The after-state check takes that reader for
+  every finish, not only a sealed one, so a grouped agent batch
+  member recovered beside a sibling's midpoint doesn't fail once
+  its irreversible work is done. Unrelated slot-local actions beside a dead
+  disjoint finish still refuse; recovery clears the state first.
+  The other edition's journal classifier still treats any
+  outstanding finish as potentially paired when it judges whether
+  a seal is orphaned, so it can report such a seal as blocking;
+  that reader gap stays named in #3489 rather than riding along
+  without its own differential case.
+
 ## [0.28.0] - 2026-12-28
 
 ### Fixed

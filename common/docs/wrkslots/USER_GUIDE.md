@@ -5979,6 +5979,16 @@ receipts, and remaining work. If the mutable journal view is missing, `recover` 
 pending operation from the append-only history. Recovery rechecks every destructive precondition;
 it does not trust the earlier participant's conclusion.
 
+A validation-batch seal can stand beside an unrelated removal, because a removal deletes its
+fenced tree without the registry locks and the batch may take its seal in that window. Recovery
+classifies the ordinary finish by proof rather than by counting journals: its slot, fence and
+checkouts or Eden mount must miss every sealed slot and mount, its record must match the active
+row or its archive exactly, and no interrupted create may touch either side with any path it
+owns, derived redirections and symlink aliases included. The sealed validation finish recovers
+first and retires its seal, and a second `recover` finishes the unrelated removal on its own
+evidence, including when that removal died after writing its archive and before removing its
+active row. A private finish gets no such pass; it must still pair with its exact sealed target.
+
 **Upgrading past #1121 (finish journals name their remover).** Readers check a journal's fields
 exactly, and a wrkslots older than this change does not know the `finish` journal's `owner` field.
 Do not run two wrkslots versions on one registry across this upgrade. While a newer version has a
