@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-38c02abbfe05cce47fbe78e7d49e0d64da9971d685311f9c6c288b4df909cad8",
+  "op_id": "op-evalaudit-deliverable",
+  "op_fingerprint": "048b6a516499d18b2ae24d0f9b3a74ce4dbdc0264738c317c407823d056374bf",
+  "assignment_id": "suite10-evalaudit",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 313,
+  "causal_predecessors": [
+    "evt-3def999d51e557e137ac1b83900b5eb23be1a6dc46332c65871891413b457263"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-evalaudit-worker",
+    "agent_generation_digest": "sha256:evalaudit-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:32:06.255790380Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "deliverable-added",
+    "payload": {
+      "deliverable": {
+        "deliverable_id": "eval-audit",
+        "kind": "doc",
+        "description": "Design doc eval claims corrected against the layer eval, its tests, the Rust law tests and the drills; seven mismatches fixed, receipt recorded",
+        "heads": []
+      }
+    }
+  },
+  "hash": "f972041c90a1fbd0385d2fd098a5e731fdfc7395262b5a098b023faa2b85d59a"
+}

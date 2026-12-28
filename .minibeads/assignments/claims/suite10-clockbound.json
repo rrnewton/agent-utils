@@ -1,0 +1,7 @@
+{
+  "schema": "mb-assignment-claim/1",
+  "assignment_id": "suite10-clockbound",
+  "generation": 1,
+  "claimed_at": "2026-12-24T12:45:08.651700092Z",
+  "op_id": "op-clock-claim"
+}

@@ -1,0 +1,81 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-92c3b95187fc65edf2fe446718fabc59e3c5a8c7303b437823596e3c67b457ec",
+  "op_id": "op-stale-finish",
+  "op_fingerprint": "ec59db99caff2672c7e7205c7718615effefd023cf6536f6eddc53c7e41ec2b5",
+  "assignment_id": "suite10-staleclaim",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 230,
+  "causal_predecessors": [
+    "evt-d06eb0afc3bd50b4013243f225fbad41717be53bc5ad5f5b12065e7daecda0df"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-stale-worker",
+    "agent_generation_digest": "sha256:stale-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T08:37:06.590010432Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "stale-fix"
+        ],
+        "handoff_ref": ".minibeads/assignments/scratch/stale-scratch/handoff-stale.md",
+        "validation_refs": [
+          "cargo test --offline (debug): lib 254, bin 433, assignment_cli 16, e2e 8, migration 1, random 12, regressions 30, all passed",
+          "cargo fmt --check clean; cargo clippy --offline --all-targets: only existing manifest and unused-dependency warnings",
+          "new library test fails on the previous store.rs at the first claim and passes on abc8e37"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "claim fences on the generation it hands out at abc8e37; the cause was claim-generation misread on claim, not --at clocks"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "5 paths inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: cargo test --offline (debug): lib 254, bin 433, assignment_cli 16, e2e 8, migration 1, random 12, regressions 30, all passed, cargo fmt --check clean; cargo clippy --offline --all-targets: only existing manifest and unused-dependency warnings, new library test fails on the previous store.rs at the first claim and passes on abc8e37"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: cargo test --offline (debug): lib 254, bin 433, assignment_cli 16, e2e 8, migration 1, random 12, regressions 30, all passed, cargo fmt --check clean; cargo clippy --offline --all-targets: only existing manifest and unused-dependency warnings, new library test fails on the previous store.rs at the first claim and passes on abc8e37"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: cargo test --offline (debug): lib 254, bin 433, assignment_cli 16, e2e 8, migration 1, random 12, regressions 30, all passed, cargo fmt --check clean; cargo clippy --offline --all-targets: only existing manifest and unused-dependency warnings, new library test fails on the previous store.rs at the first claim and passes on abc8e37"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "84f27efa1d08efdc8cd9d06c320db69ea216175239d98163d927951a3cfa8b92"
+}

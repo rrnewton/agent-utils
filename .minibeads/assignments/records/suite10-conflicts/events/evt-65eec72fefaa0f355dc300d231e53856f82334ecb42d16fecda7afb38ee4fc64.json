@@ -1,0 +1,48 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-65eec72fefaa0f355dc300d231e53856f82334ecb42d16fecda7afb38ee4fc64",
+  "op_id": "op-conf-create",
+  "op_fingerprint": "5031a84d25f25901e5e95efab0477e2ab6697b7189de96730c157d7a2b0ed86e",
+  "assignment_id": "suite10-conflicts",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 301,
+  "causal_predecessors": [],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T23:19:22.563573974Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Audit three main conflicts in detail",
+        "parent": "suite10-round4",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "conflict-audit"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "ai_docs/plans/2026-12-23-suite10-exit-packet.md"
+          ]
+        },
+        "allocations": [
+          "conf-scratch"
+        ],
+        "dependencies": []
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "8f5d65881661863814f6362c9a98a6c58a7bd7a4e61d621fafceb53ee1d10735"
+}

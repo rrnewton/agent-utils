@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-1ed72cdd9b09c133bff44782154692aaedf9a1467f4ee6447535b6c002be7b79",
+  "op_id": "op-cold2-ev5",
+  "op_fingerprint": "737f9d3f7739613c558706f661a580c41a5bf4879f3b204b9c29692313c08799",
+  "assignment_id": "suite10-colddelta2",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 170,
+  "causal_predecessors": [
+    "evt-980e8640dc112a8c7a8d7d33aaa17d8c685e96c8d89d15b3e4a3b888e1cc9338"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cold2-worker",
+    "agent_generation_digest": "sha256:cold2-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T04:09:06.430329895Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-c7d93398552f",
+        "kind": "validation",
+        "reference": "assignments/scratch/cold2-scratch/human-now.txt",
+        "text": "Human issues hash 6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500 before and after the probes, unchanged."
+      }
+    }
+  },
+  "hash": "9141818721702945dc706eb0022c4e70e1f208e5f592682fd53cee5e214344d4"
+}

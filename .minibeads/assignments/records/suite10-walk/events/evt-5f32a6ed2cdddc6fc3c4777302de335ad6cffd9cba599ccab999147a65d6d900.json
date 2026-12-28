@@ -1,0 +1,83 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-5f32a6ed2cdddc6fc3c4777302de335ad6cffd9cba599ccab999147a65d6d900",
+  "op_id": "op-walk-finish",
+  "op_fingerprint": "928e4c74584c8418b398ce3b7b383ecebae558157caa5cb534f655b320c80ae5",
+  "assignment_id": "suite10-walk",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 345,
+  "causal_predecessors": [
+    "evt-13eff02e927d9dd8c5842d1282cbe72a1272cfda80120bfb886de0bda0d06756"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-walk-worker",
+    "agent_generation_digest": "sha256:walk-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T23:58:32.946871949Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "finish-claimed",
+    "payload": {
+      "request": {
+        "deliverables": [
+          "walk"
+        ],
+        "handoff_ref": ".minibeads/assignments/scratch/walk-scratch/handoff-walk.md",
+        "validation_refs": [
+          "python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb",
+          "SUITE10_LAYER_EVAL_MB=ext/minibeads/target/debug/mb python3.12 -m pytest tests/test_suite10_layer_eval.py (from py/)",
+          "python3.12 -m mypy --strict --disallow-any-explicit --disallow-any-decorated scripts/suite10_layer_eval.py py/tests/test_suite10_layer_eval.py",
+          "git diff --check",
+          "python3 scripts/check_client_names.py --base HEAD"
+        ],
+        "declared_outputs_collected": true,
+        "summary": "layer 1b walks a writable-set-only assignment with no scratch root; four mutants fail by name; uncommitted"
+      },
+      "guards": [
+        {
+          "name": "claim_generation_current",
+          "status": "passed",
+          "detail": "generation 1"
+        },
+        {
+          "name": "no_live_children",
+          "status": "passed",
+          "detail": "no live direct reports"
+        },
+        {
+          "name": "dependencies_closed",
+          "status": "passed",
+          "detail": "every blocker is closed"
+        },
+        {
+          "name": "writable_set",
+          "status": "passed",
+          "detail": "2 paths inside the declared set"
+        },
+        {
+          "name": "slot_audit",
+          "status": "unverified",
+          "holder": "wrkslots",
+          "detail": "the prototype doesn't audit slots; validation pointers: python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb, SUITE10_LAYER_EVAL_MB=ext/minibeads/target/debug/mb python3.12 -m pytest tests/test_suite10_layer_eval.py (from py/), python3.12 -m mypy --strict --disallow-any-explicit --disallow-any-decorated scripts/suite10_layer_eval.py py/tests/test_suite10_layer_eval.py, git diff --check, python3 scripts/check_client_names.py --base HEAD"
+        },
+        {
+          "name": "queue_emptiness",
+          "status": "unverified",
+          "holder": "agentctl",
+          "detail": "the prototype doesn't read agent queues; validation pointers: python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb, SUITE10_LAYER_EVAL_MB=ext/minibeads/target/debug/mb python3.12 -m pytest tests/test_suite10_layer_eval.py (from py/), python3.12 -m mypy --strict --disallow-any-explicit --disallow-any-decorated scripts/suite10_layer_eval.py py/tests/test_suite10_layer_eval.py, git diff --check, python3 scripts/check_client_names.py --base HEAD"
+        },
+        {
+          "name": "pushed_head",
+          "status": "unverified",
+          "holder": "git",
+          "detail": "the prototype doesn't check a remote head; validation pointers: python3 scripts/suite10_layer_eval.py --mb ext/minibeads/target/debug/mb, SUITE10_LAYER_EVAL_MB=ext/minibeads/target/debug/mb python3.12 -m pytest tests/test_suite10_layer_eval.py (from py/), python3.12 -m mypy --strict --disallow-any-explicit --disallow-any-decorated scripts/suite10_layer_eval.py py/tests/test_suite10_layer_eval.py, git diff --check, python3 scripts/check_client_names.py --base HEAD"
+        }
+      ],
+      "accepted": true,
+      "refusals": []
+    }
+  },
+  "hash": "c23ee4d795ab72051d16970c25c9f0c7e864c9316cfd6d1577b7f426cea89814"
+}

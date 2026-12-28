@@ -2956,7 +2956,7 @@ struct Start {
     #[arg(long)]
     no_launch: bool,
     /// With --mode headless: launch the wrapper as a detached setsid process instead of
-    /// under its own systemd user unit (the default; the unit is never parented to Herdr). A slotted lane refuses this from inside a mount view, as a wrapper run by hand there does, since nothing can leave a user namespace from inside it
+    /// under its own systemd user unit (the unit is the default where a user manager answers, and it is never parented to Herdr; a host with no systemctl at all launches detached without being asked, while a manager that isn't answering still refuses rather than losing supervision quietly). A slotted lane refuses this from inside a mount view, as a wrapper run by hand there does, since nothing can leave a user namespace from inside it
     #[arg(long)]
     detached: bool,
     #[command(flatten)]
@@ -9717,6 +9717,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         masked_paths_override: masked_override,
                         no_mcp_servers: profile_no_mcp_servers,
                         slot,
+                        pinned: if value.pinned {
+                            Some(true)
+                        } else {
+                            profile_pinned
+                        },
                     },
                 )?
             } else if mode != "interactive" {
@@ -10575,7 +10580,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             // unit names plus the health file, never a unit listing.
             let registry = manager.registry().to_owned();
             let health = crate::restore::default_watch_health_path();
-            let (_, verdict, object) = crate::tab_gardening::status_for(
+            let (facts, verdict, _) = crate::tab_gardening::status_for(
                 &registry,
                 &crate::restore::SystemHost,
                 health.as_deref(),
@@ -10583,9 +10588,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             if let Some(warning) = crate::tab_gardening::off_warning(&verdict) {
                 eprintln!("{warning}");
             }
-            for row in &mut rows {
-                if let Some(object_row) = row.as_object_mut() {
-                    object_row.insert("tab_hygiene".to_owned(), object.clone());
+            if let Some(object) =
+                crate::tab_gardening::ordinary_status_object(&registry, &facts, &verdict)
+            {
+                for row in &mut rows {
+                    if let Some(object_row) = row.as_object_mut() {
+                        object_row.insert("tab_hygiene".to_owned(), object.clone());
+                    }
                 }
             }
             if rows.is_empty() {
@@ -10607,7 +10616,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             let mut status = manager.status_showing(&value.name, value.show_argv)?;
             let registry = manager.registry().to_owned();
             let health = crate::restore::default_watch_health_path();
-            let (_, verdict, object) = crate::tab_gardening::status_for(
+            let (facts, verdict, _) = crate::tab_gardening::status_for(
                 &registry,
                 &crate::restore::SystemHost,
                 health.as_deref(),
@@ -10615,7 +10624,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             if let Some(warning) = crate::tab_gardening::off_warning(&verdict) {
                 eprintln!("{warning}");
             }
-            status["tab_hygiene"] = object;
+            if let Some(object) =
+                crate::tab_gardening::ordinary_status_object(&registry, &facts, &verdict)
+            {
+                status["tab_hygiene"] = object;
+            }
             status
         }
         Commands::Idle(value) => {

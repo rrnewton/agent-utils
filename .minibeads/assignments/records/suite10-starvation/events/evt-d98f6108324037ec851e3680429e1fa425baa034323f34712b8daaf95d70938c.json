@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-d98f6108324037ec851e3680429e1fa425baa034323f34712b8daaf95d70938c",
+  "op_id": "op-starv-human",
+  "op_fingerprint": "b62e4132cca784a91f5fea50f5e11f5bd553dff278a8eb59cf428ba1d5c3b5fa",
+  "assignment_id": "suite10-starvation",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 161,
+  "causal_predecessors": [
+    "evt-2269f0be3e635540dd637dadfe6479d0281b37449f6f540d8b168d2a84a73a81"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-starv-worker",
+    "agent_generation_digest": "sha256:starv-worker-20261223"
+  },
+  "recorded_at": "2026-12-24T03:54:11.657861765Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-d4689774acc9",
+        "kind": "validation",
+        "reference": ".minibeads/{issues,comments}",
+        "text": "Human issues byte-identical: 2985 files, find .minibeads/issues .minibeads/comments -type f | sort | xargs sha256sum | sha256sum = 6ee6d228aa33850a108fcc8e7e9346ac94558cdd5420e99cb706559ba2cc7500, matching the brief, checked after the commit and before the finish."
+      }
+    }
+  },
+  "hash": "96f8309139b55419a778168a25aa88447ceb3d35e980495aa6f2fcba5761444e"
+}

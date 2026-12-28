@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-b6387175ceb0ce1d24e1bf7224342e3c9c30bec9397f11a4bfc7bd3f19dbb60a",
+  "op_id": "op-cdrill-evidence",
+  "op_fingerprint": "d76ba05596ff5851995c55adabb17b7bf7b3d385e6f9a2ca75e5b750fe341f84",
+  "assignment_id": "suite10-cycledrill",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 291,
+  "causal_predecessors": [
+    "evt-c042f448468cf6b45b0a77ec97fb91f05084515d342184fd8add685cc4ba63c9"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-cdrill-worker",
+    "agent_generation_digest": "sha256:cdrill-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T17:48:42.182767639Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-7c5fe092f1d9",
+        "kind": "handoff",
+        "reference": ".minibeads/assignments/scratch/cdrill-scratch/handoff-cycledrill.md",
+        "text": "drills 13 passed 0 skipped 0 findings (rebuilt 0.32.0 debug mb); same drill fails against the 0.29.0 release binary; pytest -k suite10_drills 7 passed with SUITE10_MB_BIN; mutations caught; whole-repo mypy clean; light validation steps run, build-mb and issue-parse not run"
+      }
+    }
+  },
+  "hash": "38ef6a26738892c6a803fc3d0b9481d2a562b9ceaed363c52df65979e16f3661"
+}

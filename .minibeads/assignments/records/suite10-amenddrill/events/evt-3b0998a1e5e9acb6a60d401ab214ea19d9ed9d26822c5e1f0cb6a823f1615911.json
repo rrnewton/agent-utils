@@ -1,0 +1,36 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-3b0998a1e5e9acb6a60d401ab214ea19d9ed9d26822c5e1f0cb6a823f1615911",
+  "op_id": "op-adrill-check",
+  "op_fingerprint": "b0f624203792b7618ce7fbbd3b1da8e2b2b58b0bacba447c32bc58e652947545",
+  "assignment_id": "suite10-amenddrill",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 270,
+  "causal_predecessors": [
+    "evt-915deba023819b4cb362287fe8c0fae376a2e084a50b13f44bfcfe846f289666"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-adrill-worker",
+    "agent_generation_digest": "sha256:adrill-worker-20261224"
+  },
+  "recorded_at": "2026-12-24T13:15:13.493457911Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "scripts/suite10_drills.py",
+        "py/tests/test_suite10_drills.py"
+      ],
+      "violations": [],
+      "byte_total": 43917,
+      "passed": true,
+      "source_violations": [],
+      "build_violations": [],
+      "judged_set": "f974e94d735d9663f6dd6fa5a652ea24043c7192c269cef883be27faab493664"
+    }
+  },
+  "hash": "097203801abc47eb82bf000b0605769b33fdc0d1a003c2c0f470fc36fd3bdf09"
+}

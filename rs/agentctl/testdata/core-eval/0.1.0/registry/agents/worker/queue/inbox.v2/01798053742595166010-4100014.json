@@ -1,0 +1,10 @@
+{
+  "deliver": "turn-boundary",
+  "delivery_attempts": 0,
+  "from": "agentctl",
+  "id": "01798053742595166010-4100014",
+  "not_after": null,
+  "priority": "normal",
+  "queued_at": 1798053742.5952005,
+  "text": "[from fixture@fixture-host via agentctl]\nstill pending at capture"
+}

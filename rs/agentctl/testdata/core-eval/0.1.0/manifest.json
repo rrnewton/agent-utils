@@ -1,0 +1,572 @@
+{
+  "binary": {
+    "commit": "72ebca11c0d9e7fdffa12fcc933f55cb488fdd0c",
+    "sha256": "379dae8d5a23a77b86b3cf2e81bd9dd3c435f5d71dd8df62838c976be9a97ee2",
+    "snapshot_built_at": "2026-12-08T16:05:48Z",
+    "version": "0.1.0",
+    "version_output": [
+      "agentctl 0.1.0",
+      "commit 72ebca11c0d9e7fdffa12fcc933f55cb488fdd0c"
+    ]
+  },
+  "captured_at": "2026-12-23T19:22:19Z",
+  "commands": [
+    {
+      "args": [
+        "--version"
+      ],
+      "exit": 0,
+      "registry": "",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "capabilities"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "--version"
+      ],
+      "exit": 0,
+      "registry": "",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "start",
+        "worker",
+        "--mode",
+        "headless",
+        "--harness",
+        "claude",
+        "--effort",
+        "high",
+        "--harness-arg=--permission-mode=bypassPermissions",
+        "--cwd",
+        "/core-eval-fixture/work",
+        "--pinned",
+        "--detached"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": "agentctl: warning: no viewer tab for worker: no Herdr workspace is known for the console tab of \"worker\"; start it from a Herdr pane or designate a coordinator first"
+    },
+    {
+      "args": [
+        "start",
+        "reviewer",
+        "--mode",
+        "headless",
+        "--harness",
+        "claude",
+        "--effort",
+        "high",
+        "--harness-arg=--permission-mode=bypassPermissions",
+        "--cwd",
+        "/core-eval-fixture/work",
+        "--detached"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": "agentctl: warning: no viewer tab for reviewer: no Herdr workspace is known for the console tab of \"reviewer\"; start it from a Herdr pane or designate a coordinator first"
+    },
+    {
+      "args": [
+        "status",
+        "worker"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "list"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "set",
+        "worker",
+        "--standing"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "send",
+        "worker",
+        "hello core"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "tail",
+        "worker"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "send",
+        "reviewer",
+        "hello reviewer"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "tail",
+        "reviewer"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "send",
+        "worker",
+        "HOLD-TURN please"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "send",
+        "worker",
+        "queued behind the turn",
+        "--queue-only"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "tail",
+        "worker"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "tail",
+        "worker"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "status",
+        "worker"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "send",
+        "reviewer",
+        "SAY-DONE"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "tail",
+        "reviewer"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "status",
+        "reviewer"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "stop",
+        "reviewer"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "list"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "doctor"
+      ],
+      "exit": 69,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": "agentctl: Herdr executable not found: herdr; install Herdr or pass --herdr-bin"
+    },
+    {
+      "args": [
+        "start",
+        "pane",
+        "--cwd",
+        "/core-eval-fixture/work",
+        "--harness",
+        "claude",
+        "--effort",
+        "high",
+        "--harness-arg=--permission-mode=bypassPermissions",
+        "--pinned",
+        "--startup-timeout",
+        "5"
+      ],
+      "exit": 75,
+      "registry": "/core-eval-fixture/pinned-registry",
+      "stderr": "agentctl: launch of \"pane\" failed: Herdr executable not found: herdr; install Herdr or pass --herdr-bin; record and any created tab retained at /core-eval-fixture/pinned-registry/agents/pane"
+    },
+    {
+      "args": [
+        "start",
+        "pane",
+        "--term-backend",
+        "tmux",
+        "--cwd",
+        "/core-eval-fixture/work",
+        "--harness",
+        "claude",
+        "--effort",
+        "high",
+        "--harness-arg=--permission-mode=bypassPermissions",
+        "--pinned",
+        "--startup-timeout",
+        "5"
+      ],
+      "exit": 75,
+      "registry": "/core-eval-fixture/tmux-attempt-registry",
+      "stderr": "agentctl: launch of \"pane\" failed: cannot run tmux: No such file or directory (os error 2); record and any created tab retained at /core-eval-fixture/tmux-attempt-registry/agents/pane"
+    },
+    {
+      "args": [
+        "send",
+        "worker",
+        "HOLD-TURN again"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "send",
+        "worker",
+        "still pending at capture",
+        "--queue-only"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "status",
+        "worker"
+      ],
+      "exit": 0,
+      "registry": "/core-eval-fixture/work/.agentctl",
+      "stderr": ""
+    }
+  ],
+  "directories": {
+    "home/.claude": 493,
+    "home/.claude/projects": 493,
+    "home/.claude/projects/-core-eval-fixture-work": 493,
+    "pinned-registry": 448,
+    "pinned-registry/.lineage": 448,
+    "pinned-registry/.lineage/pane": 448,
+    "pinned-registry/.renames": 448,
+    "pinned-registry/agents": 448,
+    "pinned-registry/agents/pane": 448,
+    "pinned-registry/aliases": 448,
+    "pinned-registry/locks": 448,
+    "registry": 448,
+    "registry/.lineage": 448,
+    "registry/.lineage/reviewer": 448,
+    "registry/.lineage/worker": 448,
+    "registry/.renames": 448,
+    "registry/agents": 448,
+    "registry/agents/worker": 448,
+    "registry/agents/worker/events": 448,
+    "registry/agents/worker/queue": 448,
+    "registry/agents/worker/queue/failed": 448,
+    "registry/agents/worker/queue/inbox": 448,
+    "registry/agents/worker/queue/inbox.v2": 448,
+    "registry/agents/worker/queue/inflight": 448,
+    "registry/agents/worker/queue/processed": 448,
+    "registry/aliases": 448,
+    "registry/archive": 448,
+    "registry/archive/reviewer-1798053740229744805-4100004": 448,
+    "registry/archive/reviewer-1798053740229744805-4100004/events": 448,
+    "registry/archive/reviewer-1798053740229744805-4100004/queue": 448,
+    "registry/archive/reviewer-1798053740229744805-4100004/queue/failed": 448,
+    "registry/archive/reviewer-1798053740229744805-4100004/queue/inbox": 448,
+    "registry/archive/reviewer-1798053740229744805-4100004/queue/inbox.v2": 448,
+    "registry/archive/reviewer-1798053740229744805-4100004/queue/inflight": 448,
+    "registry/archive/reviewer-1798053740229744805-4100004/queue/processed": 448,
+    "registry/locks": 448
+  },
+  "environment": "the core eval's clean environment: allowlisted HOME, XDG and TMPDIR, PATH holding the copied binary, the fake stream-json claude and linked system basics, and none of agentcloudctl, agentterm, codex, gh, git, herdr, mb, minibeads, muse, systemctl, systemd-run, tick-hub, tmux, wrkslots",
+  "files": {
+    "home/.claude/projects/-core-eval-fixture-work/00000000-0000-4000-8000-000000000004.jsonl": {
+      "mode": 420,
+      "sha256": "ce3ab21638f806d19a09557873cfd25793f6fefd40c59a1b47fad58e706019f4"
+    },
+    "home/.claude/projects/-core-eval-fixture-work/00000000-0000-4000-8000-000000000005.jsonl": {
+      "mode": 420,
+      "sha256": "1ecb378b8a93f745ee8bf0d5dbaded7fe850543b859381339e5c493079e20589"
+    },
+    "pinned-registry/.identity.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "pinned-registry/.lineage/pane/entries.jsonl": {
+      "mode": 384,
+      "sha256": "b971c8a08099bce75efcceca3b1d8064bd455249690fef032bf8058e45964afd"
+    },
+    "pinned-registry/.renames/upgrade-agentctl-registry-layout-2": {
+      "mode": 384,
+      "sha256": "e9c0a295b21223c89b22289f486ea9b152f6db53649c2ccdbe091bddce8abc04"
+    },
+    "pinned-registry/agents/agent.json": {
+      "mode": 384,
+      "sha256": "f958e44b8eed25c2a5cde96069c4cbe7b31c0abaef4f1fad5a779f662300252e"
+    },
+    "pinned-registry/agents/pane/agent.json": {
+      "mode": 384,
+      "sha256": "03e231033b0619c69f09774c60eb3c8ced9264d7e69efdbba6b16ecdfd45b837"
+    },
+    "pinned-registry/locks/pane.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "pinned-registry/locks/pane.rank.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "registry/.lineage/reviewer/entries.jsonl": {
+      "mode": 384,
+      "sha256": "27ef932449c471dd8c0924922d28d406bd3668682ce60b2d81f8a1c1806a3b85"
+    },
+    "registry/.lineage/worker/entries.jsonl": {
+      "mode": 384,
+      "sha256": "43bb69da7acd6a0fa1efad4d5273204f66996da34007338a2b003bc03ad3e1e8"
+    },
+    "registry/.renames/upgrade-agentctl-registry-layout-2": {
+      "mode": 384,
+      "sha256": "e9c0a295b21223c89b22289f486ea9b152f6db53649c2ccdbe091bddce8abc04"
+    },
+    "registry/agents/agent.json": {
+      "mode": 384,
+      "sha256": "f958e44b8eed25c2a5cde96069c4cbe7b31c0abaef4f1fad5a779f662300252e"
+    },
+    "registry/agents/worker/agent.json": {
+      "mode": 384,
+      "sha256": "fd0513f9a112c81e155f252cb55bfc334f424969d2fb2540b3c6aec9b9c7993c"
+    },
+    "registry/agents/worker/events/1.jsonl": {
+      "mode": 384,
+      "sha256": "16bdaedc9bf926492f8b0ae7d6fdc4fdb3b7c08268a4e6fee1b54326d7cc5b48"
+    },
+    "registry/agents/worker/events/index.json": {
+      "mode": 384,
+      "sha256": "e4f1ac2ba5653913110e2d3da3df22130469f394e95af21c7d1cda4a039c4a5f"
+    },
+    "registry/agents/worker/harness.json": {
+      "mode": 384,
+      "sha256": "9f0d33902b9797054d1472de495e33495f7b25ce1311c1642071f0b35289408b"
+    },
+    "registry/agents/worker/headless.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "registry/agents/worker/headless.log": {
+      "mode": 384,
+      "sha256": "1a5d3d77bded3679224055c72d29534c5831e68cfd3d2d9171f8f514b128fafd"
+    },
+    "registry/agents/worker/queue/.delivery.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "registry/agents/worker/queue/inbox.v2/01798053742595166010-4100014.json": {
+      "mode": 384,
+      "sha256": "573eb92caf15e3bb09a2b1a14258be8a233a4b9961dfc2ddcd4a85b5b8271b50"
+    },
+    "registry/agents/worker/queue/processed/01798053740928770359-4100007.json": {
+      "mode": 384,
+      "sha256": "2e2d8356829b31fb56af8373f73d426d242aaf366b95d52198a3047c7cc02318"
+    },
+    "registry/agents/worker/queue/processed/01798053741167489782-4100009.json": {
+      "mode": 384,
+      "sha256": "bd099ca647a210c984b0d3f0ac0a4f36651afed9b71718762ef36c70276372c1"
+    },
+    "registry/agents/worker/queue/processed/01798053741485122364-4100010.json": {
+      "mode": 384,
+      "sha256": "8b5a9f5d7376710d6cda598c8c0478a2e66748550eb65d7771ca3befa566b6cf"
+    },
+    "registry/agents/worker/queue/processed/01798053742487396772-4100013.json": {
+      "mode": 384,
+      "sha256": "ea06baa4602dc5458f68cd275f98d79c542e1349a460a2e7f99acd3de1afe06c"
+    },
+    "registry/archive/reviewer-1798053740229744805-4100004/agent.json": {
+      "mode": 384,
+      "sha256": "ca0b4ef9507b94a7405de11727209f6f9fdc22268370d69b6c39f4b6d4a3017e"
+    },
+    "registry/archive/reviewer-1798053740229744805-4100004/events/1.jsonl": {
+      "mode": 384,
+      "sha256": "f7196b89ced69cc93579f90dac06f0738d1c97d6c3a0553a239fb6c7d21526e0"
+    },
+    "registry/archive/reviewer-1798053740229744805-4100004/events/index.json": {
+      "mode": 384,
+      "sha256": "46cc70390ecfdab737daafa119500b6b5228fbde9e16167b7e3022c7e6d16925"
+    },
+    "registry/archive/reviewer-1798053740229744805-4100004/headless.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "registry/archive/reviewer-1798053740229744805-4100004/headless.log": {
+      "mode": 384,
+      "sha256": "f816c6fe358453d900485b2fc5860db00fc7e9de94616da548c3d31d68b8a630"
+    },
+    "registry/archive/reviewer-1798053740229744805-4100004/queue/.delivery.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "registry/archive/reviewer-1798053740229744805-4100004/queue/processed/01798053741049522671-4100008.json": {
+      "mode": 384,
+      "sha256": "f5ea0f9bf69f0f0697353dc43d4fdba2a0c2df2f36f95e5ee48e0fe1e302c4d1"
+    },
+    "registry/archive/reviewer-1798053740229744805-4100004/queue/processed/01798053741713405053-4100011.json": {
+      "mode": 384,
+      "sha256": "7de0ef952bb5a0ce73279081c2b8e71e3b3a9a8608d5123e47e166f7738db517"
+    },
+    "registry/locks/reviewer.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "registry/locks/reviewer.rank.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "registry/locks/worker.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "registry/locks/worker.rank.lock": {
+      "mode": 384,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "observations": {
+    "doctor_at_capture": {
+      "clean": null,
+      "exit": 69,
+      "stderr": "agentctl: Herdr executable not found: herdr; install Herdr or pass --herdr-bin"
+    },
+    "headless_pinned": {
+      "flag": "--pinned on start, exit 0",
+      "record": "absent",
+      "status": "absent"
+    },
+    "pinned_pane": {
+      "exit": 75,
+      "kept": "pinned-registry/",
+      "lifecycle": "launch_failed",
+      "pinned": true,
+      "record_retained": true,
+      "stderr": "agentctl: launch of \"pane\" failed: Herdr executable not found: herdr; install Herdr or pass --herdr-bin; record and any created tab retained at /core-eval-fixture/pinned-registry/agents/pane"
+    },
+    "queue": {
+      "pending_text": "still pending at capture",
+      "reviewer_processed": 2,
+      "worker_pending": 1,
+      "worker_processed": 4
+    },
+    "reviewer": {
+      "archive": "registry/archive/reviewer-1798053740229744805-4100004",
+      "lifecycle": "stopped",
+      "said_done_before_stop": true,
+      "session": "00000000-0000-4000-8000-000000000005"
+    },
+    "tmux_attempt": {
+      "exit": 75,
+      "kept": null,
+      "lifecycle": "launch_failed",
+      "pinned": true,
+      "record_retained": true,
+      "stderr": "agentctl: launch of \"pane\" failed: cannot run tmux: No such file or directory (os error 2); record and any created tab retained at /core-eval-fixture/tmux-attempt-registry/agents/pane",
+      "why_not_kept": "the same launch_failed shape with tmux in the backend field; the fixtures keep one pinned pane record and name this refusal instead of carrying a second copy"
+    },
+    "worker": {
+      "lifecycle": "running",
+      "session": "00000000-0000-4000-8000-000000000004",
+      "standing": true
+    },
+    "wrapper_end": "SIGKILL to agentctl, python3, python3.14 with a turn held open and a prompt queued, so the event index may lag the event log exactly as a crash leaves it"
+  },
+  "redaction": {
+    "omitted": [
+      "registry/agents/worker/control.sock (socket)"
+    ],
+    "placeholder_root": "/core-eval-fixture",
+    "rules": {
+      "digest": 2,
+      "encoded-root": 3,
+      "executable_device": 3,
+      "executable_inode": 3,
+      "lineage-line": 4,
+      "pid": 7,
+      "root-path": 10,
+      "sender": 17,
+      "starttime_ticks": 3,
+      "token-pid": 87,
+      "uuid": 101
+    },
+    "what_stayed": "formatting, key order, float spellings, real capture timestamps, the binary's commit in the event log, prompts, and every field the binary chose to write or leave out",
+    "what_went": "the capture root and its encoded form in paths and contents, sender headers, session and input uuids and the boot id, pids in fields and in token and queue ids, executable device and inode and process start ticks, lineage line ids, argument digests, and the host and user names; one real value maps to one fixture value everywhere, and every JSON file kept its parsed shape"
+  },
+  "schema": "agentctl-core-eval-old-record/v1"
+}

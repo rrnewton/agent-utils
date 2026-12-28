@@ -1,0 +1,27 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-11e5e86171cd44f2b22fcfbe824a22973974abba7208bac33d9286b17c5089cc",
+  "op_id": "op-adrill-close",
+  "op_fingerprint": "a813a09b4aa8c49e757e22a4364e9582f61f0ea52c057049f7a422df1e8cb723",
+  "assignment_id": "suite10-amenddrill",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 274,
+  "causal_predecessors": [
+    "evt-c9c48333fbc636337f2784d24545c9e95001597a0209556efd710bcbaafdf74f"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-24T13:16:02.691452350Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "closed",
+    "payload": {
+      "reason": ""
+    }
+  },
+  "hash": "1726bb566afd22ce634be2fd146e18d0848fc29f42f962ff0ae7e294792e9738"
+}
