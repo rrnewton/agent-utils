@@ -1,2 +1,2 @@
 """local-ci-hub: validation on a dev box, local+remote evidence in one ledger."""
-__version__ = "0.3.2"
+__version__ = "0.3.3"

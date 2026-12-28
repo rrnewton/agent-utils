@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.3] - 2026-12-28
+
+### Fixed
+
+- `land run --holder NAME -- COMMAND` runs the command on every supported
+  Python. Before 3.12.5 it ended with "unrecognized arguments" as soon as an
+  option stood before the `--` (#700).
+
 ## [0.3.2] - 2026-12-20
 
 ### Fixed

@@ -1,6 +1,6 @@
 [package]
 name = "local-ci-hub"
-version = "0.3.2"
+version = "0.3.3"
 description = "Rust CI hub ledger core: typed events, one fold, one verdict predicate, one canonical digest, with fan-out storage"
 publish = false
 edition.workspace = true
