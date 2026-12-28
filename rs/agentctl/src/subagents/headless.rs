@@ -3408,6 +3408,385 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(json!({"name": agent_name, "op": op, "answer": answer}))
     }
 
+    /// The turn a self-heal step may act on (#3473
+    /// agentctl-stuck-turn-selfheal), rechecked now rather than trusted
+    /// from a pass that looked minutes ago: the same record generation,
+    /// the same turn still open at the same progress, the same tool
+    /// counters freshly sampled, and the same declared progress metric.
+    /// Work that resumed during route discovery or note queueing is
+    /// progress, and the step refuses by name.
+    pub(crate) fn self_heal_recheck(&self, agent_name: &str, proof: &Value) -> Result<PathBuf> {
+        let record = self.load(agent_name)?;
+        if !record.is_headless() {
+            return Err(fail(format!(
+                "self-healing applies to headless agents; {agent_name:?} has adapter {:?}",
+                record.adapter
+            )));
+        }
+        if let Some(token) = proof["record_token"].as_str() {
+            Self::check_stop_token(
+                agent_name,
+                &record,
+                &StopOptions {
+                    expected_token: Some(token.to_owned()),
+                    keep_slot: true,
+                    ..StopOptions::default()
+                },
+            )
+            .map_err(|error| fail(format!("self-heal-moved: {error}")))?;
+        }
+        let directory = self.directory(agent_name)?;
+        let view = crate::headless::watch::read(&events::directory(&directory))
+            .map_err(|error| fail(format!("{agent_name}: read the event log: {error}")))?;
+        if view.busy_since.is_none()
+            || Some(view.turn) != proof["turn"].as_u64()
+            || Some(view.last_progress_seq) != proof["progress_seq"].as_u64()
+            || view.pending_approval.is_some_and(|(id, ..)| {
+                !view
+                    .unresolved_decisions
+                    .iter()
+                    .any(|(open, ..)| *open == id)
+            })
+        {
+            return Err(fail(format!(
+                "self-heal-moved: {agent_name}: the turn moved since the watcher judged                  it (turn {}, progress {}, open {}); nothing was touched",
+                view.turn,
+                view.last_progress_seq,
+                view.busy_since.is_some()
+            )));
+        }
+        let row = self.watch_status(agent_name, &mut FleetCache::new());
+        let work = crate::agent_watch::work_for_row(&row, &crate::work_state::PassProc::default())
+            .ok_or_else(|| {
+                fail(format!(
+                    "self-heal-unknown: {agent_name}: its harness processes can't be sampled, \
+                 so stillness can't be re-proved"
+                ))
+            })?;
+        if work.scope_unverified || work.cgroup_unreadable || !work.scoped_live.is_empty() {
+            return Err(fail(format!(
+                "self-heal-unknown: {agent_name}: work stands in a scope the watcher can't name"
+            )));
+        }
+        let counters: std::collections::BTreeMap<String, (u64, u64)> = work
+            .items
+            .iter()
+            .map(|item| (item.key.clone(), (item.cpu_ticks, item.io_bytes)))
+            .collect();
+        let expected: std::collections::BTreeMap<String, (u64, u64)> =
+            serde_json::from_value(proof["counters"].clone()).unwrap_or_default();
+        let progress = match crate::progress_metric::load(&self.registry, agent_name) {
+            Ok(Some(declaration)) => {
+                let cwd = row["cwd"]
+                    .as_str()
+                    .map_or_else(|| self.registry.clone(), PathBuf::from);
+                let reading = crate::progress_metric::read(&declaration, &cwd);
+                if reading.error.is_some() {
+                    return Err(fail(format!(
+                        "self-heal-unknown: {agent_name}: its progress metric can't be read"
+                    )));
+                }
+                reading.value
+            }
+            Ok(None) => None,
+            Err(error) => {
+                return Err(fail(format!(
+                    "self-heal-unknown: {agent_name}: its progress declaration can't be read: {error}"
+                )));
+            }
+        };
+        if counters != expected || progress.as_deref() != proof["progress"].as_str() {
+            return Err(fail(format!(
+                "self-heal-moved: {agent_name}: its tools or progress metric moved since \
+                 the watcher judged it; nothing was touched"
+            )));
+        }
+        Ok(directory)
+    }
+
+    /// Interrupt one provably stuck turn (#3473). The request names the
+    /// judged turn and progress, and the wrapper refuses it atomically
+    /// with its own state if either moved, so this can't land on a
+    /// successor however long the request waited in its channel.
+    pub fn self_heal_interrupt(&self, agent_name: &str, proof: &Value) -> Result<Value> {
+        let _lock = self.lock(agent_name)?;
+        let directory = self.self_heal_recheck(agent_name, proof)?;
+        let socket = hcontrol::socket_path(&directory);
+        let answer = hcontrol::request(
+            &socket,
+            &json!({"op": "interrupt", "release_queue": true,
+                    "expected_turn": proof["turn"],
+                    "expected_progress_seq": proof["progress_seq"]}),
+            CONTROL_TIMEOUT,
+        )
+        .map_err(|error| fail(format!("self-heal-unknown: {agent_name}: {error}")))?;
+        if answer["ok"] != true {
+            let class = if answer["class"] == "self-heal-moved" {
+                "self-heal-moved: "
+            } else {
+                ""
+            };
+            return Err(fail(format!(
+                "{class}{}",
+                control_error(agent_name, "interrupt", &answer)
+            )));
+        }
+        Ok(json!({"name": agent_name, "op": "interrupt", "answer": answer}))
+    }
+
+    /// Restart a stuck agent's wrapper (#3473), keeping its session,
+    /// queue, record and slot. The ordinary stop guards run first, the
+    /// wrapper itself proves the judged turn still stands before it
+    /// stops, and any failure after an accepted stop is named as a
+    /// relaunch owed rather than a restart that happened.
+    pub fn self_heal_restart_wrapper(&self, agent_name: &str, proof: &Value) -> Result<Value> {
+        let lock = self.lock(agent_name)?;
+        let directory = self.self_heal_recheck(agent_name, proof)?;
+        let record = self.load(agent_name)?;
+        self.headless_stop_guards(
+            &record,
+            &StopOptions {
+                expected_token: proof["record_token"].as_str().map(str::to_owned),
+                keep_slot: true,
+                ..StopOptions::default()
+            },
+        )?;
+        let socket = hcontrol::socket_path(&directory);
+        let answer = hcontrol::request(
+            &socket,
+            &json!({"op": "stop-if-turn", "expected_turn": proof["turn"],
+                    "expected_progress_seq": proof["progress_seq"]}),
+            CONTROL_TIMEOUT,
+        )
+        .map_err(|error| {
+            fail(format!(
+                "self-heal-unknown: {agent_name}: the wrapper didn't answer a recovery \
+                 stop, which may still have applied: {error}"
+            ))
+        })?;
+        if answer["ok"] != true {
+            let class = if answer["class"] == "self-heal-moved" {
+                "self-heal-moved: "
+            } else {
+                ""
+            };
+            return Err(fail(format!(
+                "{class}{agent_name}: the wrapper refused to stop: {}",
+                answer["error"].as_str().unwrap_or("no reason given")
+            )));
+        }
+        self.self_heal_launch_owed(agent_name, &directory, lock)
+            .map_err(|error| fail(format!("self-heal-owed: {error}")))
+    }
+
+    /// Finish a recovery restart whose wrapper already stopped (#3473):
+    /// wait for its lock, prove no harness was left behind, and run the
+    /// ordinary relaunch. A wrapper already running again is success,
+    /// since the relaunch somebody else did is the one that was owed.
+    pub fn self_heal_relaunch(&self, agent_name: &str, proof: &Value) -> Result<Value> {
+        let lock = self.lock(agent_name)?;
+        let directory = self.directory(agent_name)?;
+        // An unknown stop may not have applied at all. A wrapper still
+        // busy on the judged turn gets the same expected stop again; one
+        // that moved, or started fresh, owes nothing.
+        let socket = hcontrol::socket_path(&directory);
+        if let Ok(answer) = hcontrol::request(&socket, &json!({"op": "status"}), CONTROL_TIMEOUT) {
+            if answer["ok"] == true && answer["stopping"].is_null() {
+                if answer["busy"].as_bool().is_none()
+                    || answer["turn"].as_u64().is_none()
+                    || answer["last_progress_seq"].as_u64().is_none()
+                {
+                    return Err(fail(format!(
+                        "self-heal-unknown: {agent_name}: its wrapper status names no \
+                         turn or progress, so it's probably an older build"
+                    )));
+                }
+                let same = answer["busy"] == true
+                    && answer["turn"] == proof["turn"]
+                    && answer["last_progress_seq"] == proof["progress_seq"];
+                if !same {
+                    return Ok(json!({"name": agent_name, "op": "restart-wrapper",
+                                     "already_running": true}));
+                }
+                self.self_heal_recheck(agent_name, proof)?;
+                let stopped = hcontrol::request(
+                    &socket,
+                    &json!({"op": "stop-if-turn", "expected_turn": proof["turn"],
+                            "expected_progress_seq": proof["progress_seq"]}),
+                    CONTROL_TIMEOUT,
+                )
+                .map_err(|error| fail(format!("self-heal-unknown: {agent_name}: {error}")))?;
+                if stopped["ok"] != true {
+                    return Err(fail(format!(
+                        "{}the wrapper refused a recovery stop: {}",
+                        if stopped["class"] == "self-heal-moved" {
+                            "self-heal-moved: "
+                        } else {
+                            ""
+                        },
+                        stopped["error"].as_str().unwrap_or("no reason given")
+                    )));
+                }
+            }
+        }
+        self.self_heal_launch_owed(agent_name, &directory, lock)
+    }
+
+    /// Which state a judged coordinator stands in (#3473): `gone`,
+    /// `stopped` (its wrapper wrote lifecycle.stopped at the judged
+    /// token), `running` (the same turn at the same progress), or
+    /// `moved` (anything else, an idle turn that ended on its own
+    /// included).
+    pub(crate) fn self_heal_state(&self, agent_name: &str, proof: &Value) -> String {
+        let Ok(_lock) = self.lock(agent_name) else {
+            return "unknown".to_owned();
+        };
+        let Ok(directory) = self.directory(agent_name) else {
+            return "unknown".to_owned();
+        };
+        if !directory.join("agent.json").exists() {
+            return "gone".to_owned();
+        }
+        let Ok(record) = self.load(agent_name) else {
+            // A corrupt record isn't a missing one, and starting over a
+            // directory that stands would make things worse.
+            return "unknown".to_owned();
+        };
+        if proof["record_token"]
+            .as_str()
+            .is_some_and(|token| !token_matches(token, &record.token))
+        {
+            return "moved".to_owned();
+        }
+        let Ok(view) = crate::headless::watch::read(&events::directory(&directory)) else {
+            return "unknown".to_owned();
+        };
+        // A killed wrapper wrote no lifecycle.stopped, so its log ends
+        // busy forever. The wrapper lock is the proof it isn't running,
+        // and a live orphan harness is a person's call rather than a debt.
+        let wrapper_lock = match wrapper::try_lock(&directory) {
+            Ok(lock) => lock,
+            Err(_) => return "unknown".to_owned(),
+        };
+        if wrapper_lock.is_some() {
+            return if wrapper::live_previous_harness(&directory).is_some() {
+                "orphan".to_owned()
+            } else if view.busy_since.is_some()
+                || view.lifecycle.as_deref() == Some("lifecycle.stopped")
+            {
+                "stopped".to_owned()
+            } else {
+                "moved".to_owned()
+            };
+        }
+        if view.busy_since.is_some()
+            && Some(view.turn) == proof["turn"].as_u64()
+            && Some(view.last_progress_seq) == proof["progress_seq"].as_u64()
+        {
+            "running".to_owned()
+        } else {
+            "moved".to_owned()
+        }
+    }
+
+    /// Stop the judged wrapper for a replacement (#3473), atomically with
+    /// its own state, and wait until it has gone. The record retirement
+    /// that follows can't race a successor turn, because no wrapper runs.
+    pub(crate) fn self_heal_stop_for_replacement(
+        &self,
+        agent_name: &str,
+        proof: &Value,
+    ) -> Result<Value> {
+        let _lock = self.lock(agent_name)?;
+        let directory = self.self_heal_recheck(agent_name, proof)?;
+        let record = self.load(agent_name)?;
+        self.headless_stop_guards(
+            &record,
+            &StopOptions {
+                expected_token: proof["record_token"].as_str().map(str::to_owned),
+                keep_slot: true,
+                ..StopOptions::default()
+            },
+        )?;
+        let socket = hcontrol::socket_path(&directory);
+        let answer = hcontrol::request(
+            &socket,
+            &json!({"op": "stop-if-turn", "expected_turn": proof["turn"],
+                    "expected_progress_seq": proof["progress_seq"]}),
+            CONTROL_TIMEOUT,
+        )
+        .map_err(|error| {
+            fail(format!(
+                "self-heal-unknown: {agent_name}: the recovery stop may still have applied: {error}"
+            ))
+        })?;
+        if answer["ok"] != true {
+            return Err(fail(format!(
+                "{}{agent_name}: the wrapper refused to stop: {}",
+                if answer["class"] == "self-heal-moved" {
+                    "self-heal-moved: "
+                } else {
+                    ""
+                },
+                answer["error"].as_str().unwrap_or("no reason given")
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while wrapper::try_lock(&directory)?.is_none() {
+            if Instant::now() >= deadline {
+                return Err(fail(format!(
+                    "self-heal-owed: {agent_name}: its wrapper still holds its lock"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(json!({"stopped_wrapper": true}))
+    }
+
+    fn self_heal_launch_owed(
+        &self,
+        agent_name: &str,
+        directory: &Path,
+        lock: LifecycleLock,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let wrapper_lock = loop {
+            if let Some(lock) = wrapper::try_lock(directory)? {
+                break lock;
+            }
+            if Instant::now() + Duration::from_secs(55) < deadline {
+                let socket = hcontrol::socket_path(directory);
+                if hcontrol::request(&socket, &json!({"op": "status"}), Duration::from_secs(5))
+                    .is_ok_and(|a| a["ok"] == true && a["stopping"].is_null())
+                {
+                    return Ok(json!({"name": agent_name, "op": "restart-wrapper",
+                                     "already_running": true}));
+                }
+            }
+            // A wrapper answering its socket is running again, whoever
+            // launched it; one still stopping answers nothing useful and
+            // its lock frees inside the wait.
+            if Instant::now() >= deadline {
+                let socket = hcontrol::socket_path(directory);
+                if hcontrol::request(&socket, &json!({"op": "status"}), CONTROL_TIMEOUT)
+                    .is_ok_and(|answer| answer["ok"] == true && answer["stopping"].is_null())
+                {
+                    return Ok(json!({"name": agent_name, "op": "restart-wrapper",
+                                     "already_running": true}));
+                }
+                return Err(fail(format!(
+                    "the headless wrapper of {agent_name:?} still holds its lock 60 s \
+                     after it was asked to stop"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        Self::refuse_live_orphan_harness(agent_name, directory)?;
+        drop(wrapper_lock);
+        let pid = self.launch_wrapper(agent_name, lock)?;
+        Ok(json!({"name": agent_name, "op": "restart-wrapper", "pid": pid}))
+    }
+
     /// The console's view of one override (#1396): harness-valid options,
     /// the declared value and its source, and the effective value the
     /// harness last reported.

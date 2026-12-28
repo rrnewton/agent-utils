@@ -974,7 +974,14 @@ struct PendingApproval {
     /// The prompt's decision stage, for adapters whose answer names it.
     requirement: Option<Value>,
     /// The prompt's offered choices, for adapters whose answer picks one.
-    choices: Vec<(String, String, String)>,
+    choices: Vec<claude::ApprovalChoice>,
+    /// An answer couldn't be built or delivered (#3473): the prompt stays
+    /// held, an update may make it answerable, and the error is logged once
+    /// per offered shape rather than every tick.
+    answer_failed: bool,
+    /// The failed answer was the deadline's own denial, so an update that
+    /// makes the prompt answerable retries it at once.
+    retry_on_update: bool,
     asked_at: Instant,
     deadline: Instant,
     causation: Option<String>,
@@ -1082,6 +1089,10 @@ struct PendingControl {
     /// follow-up was queued (#3091): queuing a console line clears
     /// it, and a refusal must give it back.
     prior_hold: Option<Instant>,
+    /// A recovery interrupt (#3473): the work queued behind the hung turn
+    /// is the whole point, so it runs at once instead of waiting out the
+    /// bare interrupt's hold.
+    release_queue: bool,
 }
 
 /// The running wrapper.
@@ -1122,8 +1133,17 @@ struct Wrapper {
     /// Refusals of this turn's tool calls, by call ID, for its `permission.denied` events.
     denials: HashMap<String, Value>,
     pending_controls: HashMap<String, PendingControl>,
+    /// Approval decides the host hasn't answered (#3473), by the wrapper's
+    /// own control ID: approval, tool use, tool, summary, decision and
+    /// causation, so a refusal lands in the log as itself instead of as an
+    /// unknown input's cancellation.
+    pending_approval_controls: HashMap<String, Value>,
     next_request: u64,
     interrupt_requested: bool,
+    /// The last progress event this wrapper wrote (#3473), so a recovery
+    /// step can name the exact turn and progress it judged and be refused
+    /// here, atomically with the wrapper's own state, if either moved.
+    last_progress_seq: u64,
     /// Set by the control threads when a stop is answered there (#2695); folded into
     /// `stopping` at the loop top and inside exit handling, so an answered stop can
     /// never lose to a restart-limit give-up in the same handling.
@@ -1203,6 +1223,9 @@ impl Wrapper {
             .writer
             .append(kind, causation, data)
             .map_err(|error| io_fail("write event log", error))?;
+        if super::watch::is_progress(kind) {
+            self.last_progress_seq = seq;
+        }
         if notify {
             self.wake_bridges();
         }
@@ -3131,6 +3154,15 @@ impl Wrapper {
                         if !choices.is_empty() {
                             pending.choices = choices;
                         }
+                        // A new stage or new choices may make a prompt
+                        // answerable that wasn't (#3473), and its failure,
+                        // if it still fails, is a new shape worth logging.
+                        if pending.answer_failed {
+                            pending.answer_failed = false;
+                            if pending.retry_on_update {
+                                pending.deadline = Instant::now();
+                            }
+                        }
                     }
                 }
                 Signal::UnknownControlRequest {
@@ -3227,6 +3259,38 @@ impl Wrapper {
                                 }));
                             }
                         }
+                    } else if let Some(sent) = self.pending_approval_controls.remove(&request_id) {
+                        match error {
+                            Some(error) => {
+                                let message = error["message"]
+                                    .as_str()
+                                    .or_else(|| error["error"].as_str())
+                                    .unwrap_or("the harness refused the approval decision")
+                                    .to_owned();
+                                self.emit(
+                                    "error",
+                                    sent["causation"].as_str(),
+                                    json!({"class": "approval_decide_refused",
+                                           "request_id": request_id,
+                                           "id": sent["id"], "tool": sent["tool"],
+                                           "summary": sent["summary"],
+                                           "tool_use_id": sent["tool_use_id"],
+                                           "decision": sent["decision"],
+                                           "message": message,
+                                           "harness_error": error}),
+                                )?;
+                            }
+                            None => {
+                                self.emit(
+                                    "approval.confirmed",
+                                    sent["causation"].as_str(),
+                                    json!({"request_id": request_id,
+                                           "id": sent["id"],
+                                           "tool_use_id": sent["tool_use_id"],
+                                           "decision": sent["decision"]}),
+                                )?;
+                            }
+                        }
                     }
                 }
                 Signal::SessionOpenFailed { message } => {
@@ -3287,6 +3351,21 @@ impl Wrapper {
         }
     }
 
+    /// Whether a recovery request's expected turn and progress still
+    /// stand (#3473). A request that names neither is an ordinary one and
+    /// isn't judged here.
+    fn expected_turn_refusal(&self, body: &Value) -> Option<Value> {
+        let turn = body["expected_turn"].as_u64()?;
+        let seq = body["expected_progress_seq"].as_u64();
+        if self.busy && self.writer.turn() == turn && seq == Some(self.last_progress_seq) {
+            return None;
+        }
+        Some(json!({"ok": false, "class": "self-heal-moved",
+            "error": format!(
+                "the turn moved since the watcher judged it (expected turn {turn} at                  progress {}, now turn {} at progress {}, busy {}); nothing was touched",
+                seq.unwrap_or(0), self.writer.turn(), self.last_progress_seq, self.busy)}))
+    }
+
     fn control(&mut self, request: control::Request) -> Result<()> {
         // Taken up here or not at all (#3045): a request whose wait ended
         // behind exit handling or a harness-line backlog was answered not
@@ -3316,6 +3395,7 @@ impl Wrapper {
                 "running_turn": self.running_turn,
                 "unsettled_turn": self.unsettled_turn,
                 "last_seq": self.writer.next_seq().saturating_sub(1),
+                "last_progress_seq": self.last_progress_seq,
                 "stopping": self.stopping,
                 "held": self.held,
                 "approvals_pending": self.approvals.len(),
@@ -3325,6 +3405,9 @@ impl Wrapper {
             "approvals" => approvals_answer(&self.approvals),
             "approval" => self.approval_answer(&request.body, request.peer)?,
             "console.input" => self.console_input(&request.body, request.peer)?,
+            "interrupt" if self.expected_turn_refusal(&request.body).is_some() => self
+                .expected_turn_refusal(&request.body)
+                .expect("just proved"),
             "interrupt" => {
                 let input = self
                     .harness
@@ -3430,6 +3513,7 @@ impl Wrapper {
                                         turn,
                                         deadline: request.answer_deadline,
                                         prior_hold,
+                                        release_queue: request.body["release_queue"] == true,
                                     },
                                 );
                                 return Ok(());
@@ -3487,6 +3571,27 @@ impl Wrapper {
                     }
                 }
             }
+            // A recovery stop (#3473) goes through the run loop rather
+            // than the connection thread's stop bypass, because only the
+            // loop can prove the judged turn still runs.
+            "stop-if-turn" => match self.expected_turn_refusal(&request.body) {
+                Some(refusal) => refusal,
+                None if request.body["expected_turn"].as_u64().is_none() => {
+                    json!({"ok": false, "error": "stop-if-turn needs expected_turn and expected_progress_seq"})
+                }
+                None => {
+                    let mut recorded = true;
+                    if self.stopping.is_none() {
+                        self.stopping = Some("stop-request".to_owned());
+                        recorded = control::write_stop_marker(
+                            &self.config.agent_directory,
+                            "stop-request",
+                        )
+                        .is_ok();
+                    }
+                    json!({"ok": true, "stopping": true, "recorded": recorded})
+                }
+            },
             "stop" => {
                 // Socket stops are answered by the connection thread (serve_stoppable)
                 // and arrive here only through a direct channel; same recording either
@@ -3540,6 +3645,12 @@ impl Wrapper {
             if !request.choices.is_empty() {
                 pending.choices = request.choices;
             }
+            if pending.answer_failed {
+                pending.answer_failed = false;
+                if pending.retry_on_update {
+                    pending.deadline = Instant::now();
+                }
+            }
             return Ok(());
         }
         // Display fields bounded at ingestion, whichever harness asked
@@ -3560,16 +3671,81 @@ impl Wrapper {
             .asks_wrapper(&self.config.arguments, self.config.approvals)
         {
             // Not asked for; answer at once, as `--permission-prompts none` would.
-            let message = "This headless session takes no approvals, so the call was denied.";
-            self.write_harness(self.config.adapter.permission_answer_line(
+            let message = format!(
+                "Denied automatically (source: {}): this headless session takes no \
+                 approvals, so nothing ran.{} Do not retry the same call.",
+                approval::denial_source(&request.reason_type, "this no-approvals session"),
+                if request.reason.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " The harness asked because: {}.",
+                        request.reason.trim().trim_end_matches('.')
+                    )
+                }
+            );
+            self.next_request += 1;
+            let control_id = format!("agentctl-approval-{}", self.next_request);
+            match self.config.adapter.permission_answer_line(
                 &request.request_id,
                 false,
                 &Value::Null,
-                message,
+                &message,
                 request.requirement.as_ref(),
                 &request.choices,
                 &self.config.session,
-            ));
+                &control_id,
+            ) {
+                Some((line, carried)) => {
+                    if self.write_harness(line) {
+                        if !carried {
+                            self.enqueue_notice_kind(
+                                &format!("denial-g{}-{control_id}", self.writer.generation()),
+                                &format!(
+                                    "[agentctl daemon] Tool failure: {message} The {} call \
+                                     ({}) didn't run.",
+                                    request.tool, request.summary
+                                ),
+                                agent_queue::SendKind::WatcherNotice,
+                                "denial_notice",
+                            )?;
+                        }
+                        self.pending_approval_controls.insert(
+                            control_id,
+                            json!({"id": Value::Null, "tool": request.tool,
+                                   "summary": request.summary,
+                                   "tool_use_id": request.tool_use_id,
+                                   "decision": "denied", "causation": causation}),
+                        );
+                    } else {
+                        self.emit(
+                            "error",
+                            causation.as_deref(),
+                            json!({"class": "approval_answer_unbuildable",
+                                   "id": Value::Null, "tool": request.tool,
+                                   "summary": request.summary,
+                                   "tool_use_id": request.tool_use_id,
+                                   "decision": "denied",
+                                   "message": "the harness input is closed; the answer was not delivered"}),
+                        )?;
+                    }
+                }
+                None => {
+                    self.emit(
+                        "error",
+                        causation.as_deref(),
+                        json!({"class": "approval_answer_unbuildable",
+                               "id": Value::Null, "tool": request.tool,
+                               "summary": request.summary,
+                               "tool_use_id": request.tool_use_id,
+                               "decision": "denied",
+                               "offered": request.choices.iter()
+                                   .map(|choice| choice.decision.clone())
+                                   .collect::<Vec<_>>(),
+                               "message": "the prompt offers no choice that refuses this call, so no answer was sent"}),
+                    )?;
+                }
+            }
             return Ok(());
         }
         if let Some(receipt) = self.config.adapter.permission_receipt_line(&request) {
@@ -3618,6 +3794,8 @@ impl Wrapper {
             tool_use_id: request.tool_use_id,
             requirement: request.requirement,
             choices: request.choices,
+            answer_failed: false,
+            retry_on_update: false,
             asked_at: now,
             deadline: now + wait,
             causation,
@@ -3627,6 +3805,13 @@ impl Wrapper {
 
     /// Answer pending prompt `index` and log the decision: `approved`, `denied` (with the message
     /// the model reads), or `cancelled` (the harness withdrew it or is gone; nothing is sent).
+    ///
+    /// An answer that can't be built or delivered is never logged as a
+    /// decision (#3473 agentctl-stuck-turn-selfheal). The prompt stays held
+    /// with its deadline pushed out, the log names the choices that were
+    /// offered, and the caller gets `unbuildable` instead of a success —
+    /// the old shape wrote an empty line for a prompt with no `denied`
+    /// choice and recorded a denial the harness never saw.
     fn settle_approval(
         &mut self,
         index: usize,
@@ -3634,13 +3819,18 @@ impl Wrapper {
         by: &str,
         reason: Option<&str>,
     ) -> Result<Value> {
-        let pending = self.approvals.remove(index);
         let timeout = self.config.approval_timeout.as_secs();
         let message = match (decision, by) {
-            ("denied", "policy") => approval::policy_denial_message(&pending.id, &pending.reason),
+            ("denied", "policy") => {
+                approval::policy_denial_message(
+                    &self.approvals[index].id,
+                    &self.approvals[index].reason,
+                    &self.approvals[index].reason_type,
+                )
+            }
             ("denied", "timeout") => format!(
                 "Denied: this call needed the owner's approval (approval {}), and no answer came within {timeout} s. Ask the owner in chat if it is still needed.",
-                pending.id
+                self.approvals[index].id
             ),
             ("denied", by) => {
                 let place = if by.starts_with("console:") {
@@ -3651,31 +3841,97 @@ impl Wrapper {
                 match reason {
                     Some(reason) => format!(
                         "The owner denied this call {place} (approval {}): {reason}",
-                        pending.id
+                        self.approvals[index].id
                     ),
-                    None => format!("The owner denied this call {place} (approval {}).", pending.id),
+                    None => {
+                        format!("The owner denied this call {place} (approval {}).", self.approvals[index].id)
+                    }
                 }
             }
             _ => String::new(),
         };
+        let mut message_carried = true;
         if decision != "cancelled" && by != "harness-resolved" {
-            let allow = decision == "approved";
+            self.next_request += 1;
+            let control_id = format!("agentctl-approval-{}", self.next_request);
+            let pending = &self.approvals[index];
             let line = self.config.adapter.permission_answer_line(
                 &pending.request_id,
-                allow,
+                decision == "approved",
                 &pending.input,
                 &message,
                 pending.requirement.as_ref(),
                 &pending.choices,
                 &self.config.session,
+                &control_id,
             );
-            if !self.write_harness(line) {
-                self.emit(
-                    "error",
-                    pending.causation.as_deref(),
-                    json!({"class": "approval_answer", "message": "the harness input is closed; the answer was not delivered", "id": pending.id}),
-                )?;
+            let sent = json!({
+                "id": pending.id, "tool": pending.tool, "summary": pending.summary,
+                "tool_use_id": pending.tool_use_id, "decision": decision,
+                "causation": pending.causation,
+                "offered": pending.choices.iter()
+                    .map(|choice| choice.decision.clone()).collect::<Vec<_>>(),
+            });
+            let failure = match line {
+                None => Some((
+                    "approval_answer_unbuildable",
+                    "the prompt offers no choice that carries this decision, so no answer was sent",
+                )),
+                Some((line, carried)) => {
+                    message_carried = carried;
+                    if self.write_harness(line) {
+                        self.pending_approval_controls
+                            .insert(control_id, sent.clone());
+                        None
+                    } else {
+                        Some((
+                            "approval_answer",
+                            "the harness input is closed; the answer was not delivered",
+                        ))
+                    }
+                }
+            };
+            if let Some((class, message)) = failure {
+                let first = !self.approvals[index].answer_failed;
+                let pending = &mut self.approvals[index];
+                pending.answer_failed = true;
+                pending.retry_on_update = matches!(by, "policy" | "timeout");
+                // Bounded, and never a spin: an update retries at once,
+                // otherwise the deadline looks again in a minute.
+                pending.deadline = pending
+                    .deadline
+                    .max(Instant::now() + Duration::from_secs(60));
+                if first {
+                    self.emit(
+                        "error",
+                        sent["causation"].as_str(),
+                        json!({"class": class, "message": message,
+                               "id": sent["id"], "tool": sent["tool"],
+                               "summary": sent["summary"],
+                               "tool_use_id": sent["tool_use_id"],
+                               "decision": decision, "offered": sent["offered"]}),
+                    )?;
+                }
+                return Ok(json!({"id": sent["id"], "decision": decision,
+                                 "unbuildable": true, "class": class,
+                                 "error": message, "offered": sent["offered"]}));
             }
+        }
+        let pending = self.approvals.remove(index);
+        // OWNER411: a policy denial must reach the agent as a visible
+        // failure with its source, never as a bare rejection or a hang.
+        // The harness ends the call either way; when its reject choice
+        // took no feedback, the reason queues here instead.
+        if decision == "denied" && !message.is_empty() && !message_carried {
+            self.enqueue_notice_kind(
+                &format!("denial-{}", pending.id),
+                &format!(
+                    "[agentctl daemon] Tool failure: {message} The {} call ({}) didn't run.",
+                    pending.tool, pending.summary
+                ),
+                agent_queue::SendKind::WatcherNotice,
+                "denial_notice",
+            )?;
         }
         let data = json!({
             "id": pending.id,
@@ -3685,6 +3941,8 @@ impl Wrapper {
             "tool": pending.tool,
             "summary": pending.summary,
             "tool_use_id": pending.tool_use_id,
+            "reason_type": pending.reason_type,
+            "message_carried": message_carried,
             "waited_ms": pending.asked_at.elapsed().as_millis() as u64,
             "timeout_s": timeout,
         });
@@ -3933,6 +4191,12 @@ impl Wrapper {
             Decision::Deny => "denied",
         };
         let data = self.settle_approval(index, decided, &by, reason.as_deref())?;
+        if data["unbuildable"] == true {
+            return Ok(json!({"ok": false, "class": data["class"],
+                             "error": data["error"], "approval": data,
+                             "pending": self.approvals.iter()
+                                 .map(|p| p.id.clone()).collect::<Vec<_>>() }));
+        }
         if let Some(queue_id) = queue_id {
             if let Some(id) = data["id"].as_str() {
                 self.consume
@@ -3973,7 +4237,7 @@ impl Wrapper {
         // queue for 30 s with the follow-up inside. A bare interrupt
         // likewise holds nothing while another interrupt's follow-up
         // still waits for its answer.
-        if pending.follow.is_some() {
+        if pending.follow.is_some() || pending.release_queue {
             self.interrupt_hold_until = None;
             self.rescan = true;
         } else if self
@@ -4374,6 +4638,21 @@ impl Wrapper {
 
     /// Queue one notice for the agent, at a turn boundary, unless one with this ID exists.
     fn enqueue_notice(&mut self, id: &str, text: &str) -> Result<()> {
+        self.enqueue_notice_kind(
+            id,
+            text,
+            agent_queue::SendKind::RestartNotice,
+            "restart_notice",
+        )
+    }
+
+    fn enqueue_notice_kind(
+        &mut self,
+        id: &str,
+        text: &str,
+        kind: agent_queue::SendKind,
+        error_class: &str,
+    ) -> Result<()> {
         let enqueued = queue::enqueue_into(
             &self.queue_root,
             queue::Lane::InboxV2,
@@ -4384,12 +4663,7 @@ impl Wrapper {
                 let mut item = json!({"id": identifier, "text": text, "queued_at": unix_seconds(),
                        "delivery_attempts": 0, "from": "wrapper", "priority": "normal",
                        "deliver": "turn-boundary"});
-                // Both callers queue a restart notice, which isn't work
-                // and mustn't keep a finished lane unstamped.
-                agent_queue::schema::stamp_send_kind(
-                    &mut item,
-                    agent_queue::SendKind::RestartNotice,
-                );
+                agent_queue::schema::stamp_send_kind(&mut item, kind);
                 item
             },
         );
@@ -4397,7 +4671,7 @@ impl Wrapper {
             self.emit(
                 "error",
                 None,
-                json!({"class": "restart_notice", "message": error.to_string()}),
+                json!({"class": error_class, "message": error.to_string()}),
             )?;
         }
         self.rescan = true;
@@ -5202,8 +5476,10 @@ pub fn run(
         consume: HashMap::new(),
         denials: HashMap::new(),
         pending_controls: HashMap::new(),
+        pending_approval_controls: HashMap::new(),
         next_request: 0,
         interrupt_requested: false,
+        last_progress_seq: 0,
         stop_requested: Arc::clone(&stop_requested),
         stopping: None,
         stop_deadline: None,

@@ -340,10 +340,12 @@ impl HarnessAdapter for AgyHarness {
         _input: &Value,
         _message: &str,
         _requirement: Option<&Value>,
-        _choices: &[(String, String, String)],
+        _choices: &[claude::ApprovalChoice],
         _session: &str,
-    ) -> String {
-        String::new()
+        _control_id: &str,
+    ) -> Option<(String, bool)> {
+        // This harness never asks the wrapper, so no answer can be built.
+        None
     }
 
     fn asks_wrapper(&self, _arguments: &[String], _approvals: bool) -> bool {

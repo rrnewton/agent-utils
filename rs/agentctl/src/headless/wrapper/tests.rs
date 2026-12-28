@@ -1555,8 +1555,10 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
         consume: HashMap::new(),
         denials: HashMap::new(),
         pending_controls: HashMap::new(),
+        pending_approval_controls: HashMap::new(),
         next_request: 0,
         interrupt_requested: false,
+        last_progress_seq: 0,
         stop_requested: Arc::new(AtomicBool::new(false)),
         stopping: None,
         stop_deadline: None,
@@ -5366,7 +5368,9 @@ fn a_zero_timeout_denies_by_policy_after_the_grace_with_the_reason() {
     let completed = fixture.event_data("tool.completed");
     let reason = completed["denied"]["reason"].as_str().unwrap();
     assert!(
-        reason.starts_with(&format!("Denied automatically (approval {id})")),
+        reason.starts_with(&format!(
+            "Denied automatically (approval {id}, source: a hook asked and agentctl's deny-at-once policy refused it):"
+        )),
         "{reason}"
     );
     assert!(reason.contains("nothing ran"), "{reason}");
@@ -5404,8 +5408,12 @@ fn the_policy_message_names_the_reason_and_never_invites_approval() {
     let message = crate::headless::approval::policy_denial_message(
         "a7",
         "Dangerous rm operation on possibly-empty variable path.",
+        "classifier",
     );
-    assert!(message.contains("(approval a7)"), "{message}");
+    assert!(
+        message.contains("approval a7, source: the harness's automated reviewer"),
+        "{message}"
+    );
     assert!(
         message.contains(
             "The harness asked because: Dangerous rm operation on possibly-empty variable path."
@@ -5414,7 +5422,7 @@ fn the_policy_message_names_the_reason_and_never_invites_approval() {
     );
     assert!(message.contains("${VAR:?}"), "{message}");
     assert!(!message.to_lowercase().contains("approve a7"), "{message}");
-    let bare = crate::headless::approval::policy_denial_message("a8", "  ");
+    let bare = crate::headless::approval::policy_denial_message("a8", "  ", "rule");
     assert!(!bare.contains("asked because"), "{bare}");
 }
 
@@ -5800,10 +5808,15 @@ while True:
              "turnId": turn}, "sessionId": session}})
         out({"id": "srv-1", "method": "approval/request", "params": {
             "approvalId": "ap-1", "toolName": "shell", "rawArgs": "{\"command\": \"git push\"}",
-            "itemId": "t1", "currentRequirementId": {"id": "r1"},
-            "availableChoices": [
-                {"choiceId": "allow-once", "decision": "approved", "scope": "once", "label": "Allow"},
-                {"choiceId": "deny-once", "decision": "denied", "scope": "once", "label": "Deny"}]}})
+            "itemId": "t1", "currentRequirementId": {"id": "r1"}, "judgeEscalated": True, "reviewerReason": "consequential action without authorization",
+            "availableChoices": (
+                [{"choiceId": "allow_local_prefix", "decision": "approvedPolicyAmendment",
+                  "scope": "workspace", "label": "Always allow"}]
+                if "NOCHOICE" in text else
+                [{"choiceId": "allow_once", "decision": "approved", "scope": "once", "label": "Allow once"},
+                 {"choiceId": "allow_local_prefix", "decision": "approvedPolicyAmendment",
+                  "scope": "workspace", "label": "Always allow"},
+                 {"choiceId": "abort", "decision": "abort", "scope": "once", "label": "Reject"}])}})
         decide = None
         held = []
         while decide is None:
@@ -5811,11 +5824,29 @@ while True:
             if incoming is None:
                 break
             if incoming.get("method") == "approval/decide":
+                if incoming["params"].get("choiceId") not in ("allow_once", "allow_local_prefix", "abort"):
+                    out({"id": incoming["id"], "error": {"code": -32602,
+                         "message": "choiceId was not offered", "data": {"kind": "invalidParams"}}})
+                    continue
+                if "REFUSEDECIDE" in text:
+                    out({"id": incoming["id"], "error": {"code": -32000,
+                         "message": "the host refused the decision", "data": {"kind": "interrupted"}}})
+                    log({"decide": incoming["params"], "refused": True})
+                    continue
+                out({"id": incoming["id"], "result": {}})
                 decide = incoming
+            elif incoming.get("method") == "turn/interrupt":
+                out({"id": incoming["id"], "result": {"commandId": incoming["params"]["commandId"],
+                     "status": "accepted", "turnId": turn}})
+                out({"method": "turn/completed", "params": {"turnId": turn,
+                     "terminal": "cancelled", "durationMs": 5, "usage": {}}})
+                decide = "interrupted"
             else:
                 held.append(incoming)
         for incoming in held:
             inputs.put(incoming)
+        if decide == "interrupted":
+            continue
         if decide is not None:
             log({"decide": decide["params"]})
             out({"method": "item/completed", "params": {"item": {"itemId": "t1", "kind": "toolCall",
@@ -6490,11 +6521,212 @@ fn a_muse_approval_is_held_and_answered_with_approval_decide() {
     });
     let decide = &fixture.muse_log()[0]["decide"];
     assert_eq!(decide["approvalId"], "ap-1");
-    assert_eq!(decide["choiceId"], "allow-once");
+    assert_eq!(decide["choiceId"], "allow_once");
     assert_eq!(decide["requirementId"], json!({"id": "r1"}));
     fixture.wait("turn completed", || {
         fixture.has_event("turn.completed", |data| data["outcome"] == "completed")
     });
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_muse_policy_denial_picks_the_reject_choice_the_host_offered() {
+    // #3473 agentctl-stuck-turn-selfheal, the incident itself: deny-at-once
+    // against Muse, whose prompt offers `abort` and no `denied`. The old
+    // wrapper wrote an empty line, logged a denial, and the turn hung.
+    let mut fixture = Fixture::muse("muse-policy-deny");
+    fixture.config.approval_timeout = Duration::ZERO;
+    let handle = fixture.start();
+    fixture.enqueue("m1", "ASK to push", json!({"from": "owner"}));
+    fixture.wait("turn completed", || {
+        fixture.has_event("turn.completed", |data| data["outcome"] == "completed")
+    });
+    let log = fixture.muse_log();
+    assert_eq!(log[0]["decide"]["choiceId"], "abort", "{log:?}");
+    assert_eq!(log[0]["decide"].get("feedback"), None, "{log:?}");
+    let decided = fixture.event_data("approval.decided");
+    assert_eq!(decided["decision"], "denied", "{decided}");
+    assert_eq!(decided["by"], "policy", "{decided}");
+    assert!(
+        fixture.has_event("approval.confirmed", |data| data["decision"] == "denied"),
+        "{:?}",
+        fixture.kinds()
+    );
+    // OWNER411: abort took no feedback, so the reason queues as a visible
+    // tool failure naming its source, and the agent actually runs it.
+    assert_eq!(decided["reason_type"], "classifier", "{decided}");
+    assert_eq!(decided["message_carried"], false, "{decided}");
+    fixture.wait("denial note ran", || {
+        fixture.has_event("assistant.text", |data| {
+            data["text"].as_str().is_some_and(|t| {
+                t.contains("Tool failure")
+                    && t.contains("automated reviewer escalated")
+                    && t.contains("deny-at-once policy refused")
+            })
+        })
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_yolo_muse_that_asks_anyway_still_tells_the_agent_why() {
+    // OWNER411: allowAll shouldn't raise a prompt, and the branch exists
+    // because a harness can ask anyway. A bare abort there was the oldest
+    // behavior in the file.
+    let mut fixture = Fixture::muse("muse-yolo-asks");
+    fixture.config.arguments = vec!["--yolo".to_owned()];
+    let handle = fixture.start();
+    fixture.enqueue("m1", "ASK to push", json!({"from": "owner"}));
+    fixture.wait("denial note ran", || {
+        fixture.has_event("assistant.text", |data| {
+            data["text"].as_str().is_some_and(|t| {
+                t.contains("Tool failure")
+                    && t.contains("automated reviewer escalated")
+                    && t.contains("no-approvals session refused")
+                    && !t.contains("deny-at-once")
+            })
+        })
+    });
+    fixture.enqueue("m2", "ASK again", json!({"from": "owner"}));
+    fixture.wait("second note ran", || {
+        fixture
+            .events()
+            .iter()
+            .filter(|event| {
+                event.kind == "assistant.text"
+                    && event.data["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("Tool failure"))
+            })
+            .count()
+            >= 2
+    });
+    // The control counter starts over with every wrapper, while the queue
+    // remembers processed ids forever, so the note id carries the
+    // generation and a third prompt still tells the agent why.
+    fixture.stop(handle);
+    let handle = fixture.start();
+    fixture.enqueue("m3", "ASK after restart", json!({"from": "owner"}));
+    fixture.wait("third note ran", || {
+        fixture
+            .events()
+            .iter()
+            .filter(|event| {
+                event.kind == "assistant.text"
+                    && event.data["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("Tool failure"))
+            })
+            .count()
+            >= 3
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_muse_prompt_with_no_reject_choice_is_never_logged_as_denied() {
+    // #3473: nothing that carries the decision means no answer was sent.
+    // The prompt stays held, the owner hears the truth if they try, an
+    // interrupt can still end the turn, and the watcher can see the call
+    // that owes a result.
+    let mut fixture = Fixture::muse("muse-no-choice");
+    fixture.config.approval_timeout = Duration::ZERO;
+    let handle = fixture.start();
+    fixture.enqueue("m1", "ASK NOCHOICE to push", json!({"from": "owner"}));
+    fixture.wait("the unbuildable answer", || {
+        fixture.has_event("error", |data| {
+            data["class"] == "approval_answer_unbuildable"
+        })
+    });
+    assert!(
+        !fixture.has_event("approval.decided", |_| true),
+        "{:?}",
+        fixture.kinds()
+    );
+    assert_eq!(fixture.request("status")["approvals_pending"], 1);
+    let id = fixture.event_data("approval.requested")["id"].clone();
+    let answer = fixture.answer(json!({"op": "approval", "id": id, "decision": "deny",
+                                       "by": "console:owner"}));
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["class"], "approval_answer_unbuildable", "{answer}");
+    // The error logs once, however often the deadline looks again.
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|event| event.kind == "error")
+            .count(),
+        1,
+        "{:?}",
+        fixture.kinds()
+    );
+    let view = crate::headless::watch::read(&events::directory(&fixture.agent_directory)).unwrap();
+    assert_eq!(view.unresolved_decisions.len(), 1, "{view:?}");
+    assert_eq!(view.open_tools.len(), 1, "{view:?}");
+    // Owner work queued behind the hung turn survives the recovery whole
+    // (#3473): the interrupt ends one turn, and the queue then drains in
+    // order in the same session.
+    fixture.enqueue("owner-1", "first queued request", json!({"from": "owner"}));
+    fixture.enqueue("owner-2", "second queued request", json!({"from": "owner"}));
+    // A recovery step that judged another turn is refused by the wrapper
+    // itself (#3473), atomically with its own state.
+    let view = crate::headless::watch::read(&events::directory(&fixture.agent_directory)).unwrap();
+    for body in [
+        json!({"op": "interrupt", "release_queue": true,
+               "expected_turn": view.turn + 1,
+               "expected_progress_seq": view.last_progress_seq}),
+        json!({"op": "interrupt", "release_queue": true,
+               "expected_turn": view.turn,
+               "expected_progress_seq": view.last_progress_seq + 9}),
+        json!({"op": "stop-if-turn", "expected_turn": view.turn + 1,
+               "expected_progress_seq": view.last_progress_seq}),
+    ] {
+        let refused = fixture.answer(body);
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["class"], "self-heal-moved", "{refused}");
+    }
+    let interrupted = fixture.answer(json!({"op": "interrupt", "release_queue": true,
+        "expected_turn": view.turn, "expected_progress_seq": view.last_progress_seq}));
+    assert_eq!(interrupted["ok"], true, "{interrupted}");
+    fixture.wait("queued work drained", || {
+        fixture.state("owner-1") == Some(queue::MessageState::Processed)
+            && fixture.state("owner-2") == Some(queue::MessageState::Processed)
+    });
+    for text in ["first queued request", "second queued request"] {
+        assert!(
+            fixture.has_event("assistant.text", |data| {
+                data["text"]
+                    .as_str()
+                    .is_some_and(|said| said.contains(text))
+            }),
+            "{text} never ran: {:?}",
+            fixture.kinds()
+        );
+    }
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_muse_decide_the_host_refuses_lands_in_the_log_as_itself() {
+    // #3473: the decide carries the wrapper's own ID now, so a refusal
+    // isn't mistaken for an unknown input's cancellation.
+    let mut fixture = Fixture::muse("muse-refuse-decide");
+    fixture.config.approval_timeout = Duration::ZERO;
+    let handle = fixture.start();
+    fixture.enqueue("m1", "ASK REFUSEDECIDE to push", json!({"from": "owner"}));
+    fixture.wait("the refused decide", || {
+        fixture.has_event("error", |data| data["class"] == "approval_decide_refused")
+    });
+    let refused = fixture.event_data("error");
+    assert_eq!(refused["tool_use_id"], "t1", "{refused}");
+    assert!(
+        refused["message"].as_str().unwrap().contains("refused"),
+        "{refused}"
+    );
+    let view = crate::headless::watch::read(&events::directory(&fixture.agent_directory)).unwrap();
+    assert_eq!(view.unresolved_decisions.len(), 1, "{view:?}");
+    let interrupted = fixture.request("interrupt");
+    assert_eq!(interrupted["ok"], true, "{interrupted}");
     fixture.stop(handle);
 }
 
@@ -6944,6 +7176,8 @@ fn approvals_list_what_fits_and_name_the_rest() {
         tool_use_id: "t".to_owned(),
         requirement: None,
         choices: Vec::new(),
+        answer_failed: false,
+        retry_on_update: false,
         asked_at: Instant::now(),
         deadline: Instant::now() + Duration::from_secs(600),
         causation: None,

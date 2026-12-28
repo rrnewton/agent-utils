@@ -1548,9 +1548,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "handoff_sha256".to_owned(),
                 json!(sha256_hex(text.as_bytes())),
             );
-            let mut session = claude::random_uuid().map_err(|error| fail(error.to_string()))?;
+            let harness = self.load(&name)?.harness;
+            let mut session = mint_turnover_session(&harness)?;
             while session == field(&journal, "old_session") {
-                session = claude::random_uuid().map_err(|error| fail(error.to_string()))?;
+                session = mint_turnover_session(&harness)?;
             }
             journal.insert("new_session".to_owned(), json!(session));
             journal.insert("phase".to_owned(), json!("switching"));
@@ -2246,6 +2247,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 }
 
+/// Muse serve expects a UUIDv7 session id (#3473): turnover handed
+/// lead-449 a v4 one, and the fresh wrapper crash-looped on invalid
+/// `session/start` until the unit hit its start limit. The other
+/// harnesses turnover can move take the random UUID they always did,
+/// and interactive Muse never sees a chosen id at all, since its
+/// fresh arguments ignore the conversation.
+fn mint_turnover_session(harness: &str) -> Result<String> {
+    if harness == "muse" {
+        Ok(crate::headless::muse::uuid_v7())
+    } else {
+        claude::random_uuid().map_err(|error| fail(error.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2263,6 +2278,29 @@ mod tests {
         ));
         fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn a_muse_turnover_mints_a_uuidv7_session() {
+        let session = mint_turnover_session("muse").unwrap();
+        assert_eq!(session.len(), 36);
+        assert_eq!(&session[14..15], "7", "{session}");
+        assert!(
+            hl::adapter::adapter_for("muse")
+                .unwrap()
+                .valid_session_id(&session),
+            "{session}"
+        );
+        // The other harnesses keep their random UUID, and no two
+        // mints collide in the ordinary run.
+        let claude = mint_turnover_session("claude").unwrap();
+        assert!(
+            hl::adapter::adapter_for("claude")
+                .unwrap()
+                .valid_session_id(&claude),
+            "{claude}"
+        );
+        assert_ne!(session, mint_turnover_session("muse").unwrap());
     }
 
     #[test]

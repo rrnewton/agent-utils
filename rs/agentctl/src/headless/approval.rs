@@ -57,10 +57,22 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// which typically settle a prompt within a second, to allow or refuse it first (#2421).
 pub const POLICY_GRACE: Duration = Duration::from_secs(3);
 
+/// Who asked and who refused, in words the agent can act on.
+#[must_use]
+pub fn denial_source(reason_type: &str, refused_by: &str) -> String {
+    match reason_type {
+        "classifier" => format!(
+            "the harness's automated reviewer escalated this call and {refused_by} refused it"
+        ),
+        "hook" => format!("a hook asked and {refused_by} refused it"),
+        _ => format!("the harness asked for approval and {refused_by} refused it"),
+    }
+}
+
 /// What the model reads when the policy denied a prompt nobody was asked about (#2421
 /// agentctl-asks-never-block): that nothing ran, why the harness asked, and what to do instead.
 #[must_use]
-pub fn policy_denial_message(id: &str, reason: &str) -> String {
+pub fn policy_denial_message(id: &str, reason: &str, reason_type: &str) -> String {
     let reason = reason.trim();
     let why = if reason.is_empty() {
         String::new()
@@ -70,8 +82,9 @@ pub fn policy_denial_message(id: &str, reason: &str) -> String {
             excerpt(reason, CHAT_REASON_BYTES).trim_end_matches('.')
         )
     };
+    let source = denial_source(reason_type, "agentctl's deny-at-once policy");
     format!(
-        "Denied automatically (approval {id}): this agent never waits for a person to approve a call, so nothing ran.{why} Do not retry the same call. Do it a way that needs no approval (for rm, literal absolute paths, or ${{VAR:?}} on every variable), or leave it out and say in your reply exactly what you need and why."
+        "Denied automatically (approval {id}, source: {source}): this agent never waits for a person to approve a call, so nothing ran.{why} Do not retry the same call. Do it a way that needs no approval (for rm, literal absolute paths, or ${{VAR:?}} on every variable), or leave it out and say in your reply exactly what you need and why."
     )
 }
 /// Longest reason quoted in a chat post, in bytes.

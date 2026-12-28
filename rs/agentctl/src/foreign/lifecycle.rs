@@ -975,28 +975,6 @@ pub struct ResetResult {
     pub transcript: String,
 }
 
-fn new_uuid4() -> String {
-    let mut bytes = [0_u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes))
-        .is_ok();
-    if !filled {
-        let ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = ((ns >> ((index % 8) * 8)) & 0xff) as u8;
-        }
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
-}
-
 /// Append the reset marker through a checked descriptor (#3038).
 /// `O_NOFOLLOW` refuses a link, so its target is never marked as
 /// this worker's transcript, and
@@ -1069,7 +1047,7 @@ pub fn reset_agent_context_at(
         }
         let previous = record.session_id.clone();
         record.session_id = if record.harness == "muse" {
-            Some(new_uuid4())
+            Some(crate::headless::muse::uuid_v7())
         } else {
             None
         };
@@ -3967,7 +3945,7 @@ pub fn bring_up_agent_at(
                 cwd: root.to_string_lossy().into_owned(),
                 model: model.map(str::to_owned),
                 session_id: if harness == "muse" {
-                    Some(new_uuid4())
+                    Some(crate::headless::muse::uuid_v7())
                 } else {
                     None
                 },
@@ -6172,7 +6150,7 @@ mod tests {
         let session = record.session_id.unwrap();
         assert_ne!(session, "worker-session");
         assert_eq!(session.len(), 36, "{session}");
-        assert_eq!(session.as_bytes()[14], b'4', "{session}");
+        assert_eq!(session.as_bytes()[14], b'7', "{session}");
         assert!(
             matches!(session.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
             "{session}"

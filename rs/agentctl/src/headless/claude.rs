@@ -239,8 +239,8 @@ pub enum Signal {
         request_id: String,
         /// The requirement the next decision must target.
         requirement: Option<Value>,
-        /// The choices now offered, `(id, decision, scope)`.
-        choices: Vec<(String, String, String)>,
+        /// The choices now offered.
+        choices: Vec<ApprovalChoice>,
     },
     /// Opening the recorded session failed; the wrapper logs it and
     /// restarts the harness, whose next handshake corrects course.
@@ -277,6 +277,23 @@ pub struct Denial {
     pub reason: String,
 }
 
+/// One choice a harness offered for deciding a prompt (#3473
+/// agentctl-stuck-turn-selfheal). The wrapper picks one of these and never
+/// invents its own, so what the harness offered travels whole: a reject
+/// choice may carry `abort` rather than `denied`, and only some choices
+/// take feedback text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalChoice {
+    /// The id an answer sends back.
+    pub id: String,
+    /// The decision it applies, in the harness's own open vocabulary.
+    pub decision: String,
+    /// How long the grant lasts (`once`, `session`, ...).
+    pub scope: String,
+    /// Whether this choice takes feedback text for the model.
+    pub accepts_feedback: bool,
+}
+
 /// One `can_use_tool` permission prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PermissionRequest {
@@ -304,13 +321,16 @@ pub struct PermissionRequest {
     /// answer names one (Muse's `currentRequirementId`); echoed unchanged
     /// in the answer. Claude's protocol has no such stage.
     pub requirement: Option<Value>,
-    /// The choices the harness offered, `(id, decision, scope)`, for
-    /// harnesses whose answer picks one (Muse's `availableChoices`).
-    pub choices: Vec<(String, String, String)>,
+    /// The choices the harness offered, for harnesses whose answer picks
+    /// one (Muse's `availableChoices`).
+    pub choices: Vec<ApprovalChoice>,
     /// The transport's per-connection request handle, when it differs
     /// from `request_id` (Muse's JSON-RPC request id, answered with a
-    /// presentation receipt while the decision travels separately).
-    pub wire_id: Option<String>,
+    /// presentation receipt while the decision travels separately). It
+    /// keeps its JSON type (#3473): a string id echoed with its quotes
+    /// inside the string, or a numeric one echoed as a string, is a
+    /// request the host can't match.
+    pub wire_id: Option<Value>,
 }
 
 /// Stream-json framing, factored into a shared crate (`#1331 claude-session-summarizer`);
@@ -1311,10 +1331,14 @@ impl super::adapter::HarnessAdapter for ClaudeHarness {
         input: &Value,
         message: &str,
         _requirement: Option<&Value>,
-        _choices: &[(String, String, String)],
+        _choices: &[ApprovalChoice],
         _session: &str,
-    ) -> String {
-        permission_answer_line(request_id, allow, input, message)
+        _control_id: &str,
+    ) -> Option<(String, bool)> {
+        Some((
+            permission_answer_line(request_id, allow, input, message),
+            true,
+        ))
     }
 
     fn asks_wrapper(&self, arguments: &[String], approvals: bool) -> bool {

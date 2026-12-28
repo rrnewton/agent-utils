@@ -6346,6 +6346,44 @@ reported only in a message to the coordinator, not as the child's closing
 verdict, does not advance the queue. `hold` prints the queue as JSON;
 `--release` exits 1 when the agent had no hold.
 
+#### A stuck headless turn recovers itself
+
+A headless turn can hang with owner work queueing behind it, and the watcher
+used to be able to say so without being able to do anything about it. It acts
+now, on progress rather than on turn length, because a gate that runs for
+hours is legitimate work and a wall-clock cap would kill it for taking the
+time it needs.
+
+Progress is an event-log turn, message, tool or approval event, a tool counter
+that moved, or a declared progress metric that moved. A turn that stands still
+across rechecks, with owner work waiting past `--owner-stuck-minutes`,
+escalates one step at a time with a cooldown between steps. The watcher tells
+somebody past the stuck agent first, then interrupts that exact turn with a
+note queued before it, then restarts the wrapper in a way that keeps the
+session and the queue. A replacement coordinator comes last, and only when
+four rechecks, both earlier steps and a `--self-heal-replace-profile` can all be
+named; anything missing is refused by name and alarmed instead.
+
+Workers keep `--self-heal-minutes` (300) and the designated coordinator gets
+`--self-heal-coordinator-minutes` (60), since its queue holds the owner. A
+denied approval whose call never completed doesn't wait for either bound, as
+long as that call is the only one open and no tool runs under the harness: the
+turn can't advance, so the ladder starts after `--self-heal-denied-minutes`
+(5) and the note tells the next turn not to retry the refused call. Nothing
+the watcher can't know qualifies, which covers an unreadable log, an
+unsamplable harness, work in a scope it can't name, an approval waiting for a
+person, a coordinator with any call open, or a worker call with no local process. A denied call
+with a sibling open stays out of the fast path, though the silent bound can still reach a worker
+whose counters stand still, and the bounds are floors against the watcher interval rather than
+promises about when a step runs.
+
+Every step lands in `self-heal.jsonl` beside the watcher state, with the proof
+it rested on. An exhausted episode waits six hours before anybody tries again,
+`--no-self-heal NAME` opts an agent out, `--self-heal-minutes 0` turns the
+sweep off, and `--check-only` reports what's due without touching anyone.
+Notices name the exact `systemctl --user restart …` command unit discovery
+found, and so does the bridge-down alarm.
+
 Run it beside `agent-watch.service` under its own user unit. This unit is a
 sample: `install-units` does not write it, and nothing here installs it.
 
@@ -9140,8 +9178,8 @@ send`, so re-reading a log repeats nothing.
 | `reply.sent` | after a successful `agentctl chat reply`, `agentctl send`, or `agent-teams reply`/`send` run by the shell tool: `channel` (`chat`, `agent`, `team`), `to`, and the `text` sent (inline, from a here-document, or read back from the named file, up to 32 KiB), or `file` when it could not be read |
 | `permission.denied` | at the turn's end, each refused call: tool, summary, `tool_use_id`, and the `source` and `reason` of its `tool.completed` |
 | `approval.requested` | a permission prompt held for the owner: `id` (`a` and the event's `seq`), tool, summary, `detail` and `complete` (the whole call, see **Approvals**), `reason` (the hook's or classifier's text, or the harness's description of the call), `reason_type` (`rule` when the harness gave none), `blocked_path`, `tool_use_id`, `timeout_s` |
-| `approval.decided` | `id`, `decision` (`approved`, `denied`, `cancelled`), `by` (`chat:SENDER`, `console:USER`, `timeout`, `harness`, `turn-end`, `harness-exit`), the approver's `reason`, tool, summary, `waited_ms` |
-| `approval.refused` | an answer the wrapper did not take: `id`, `decision`, `by`, `peer_pid`, `class` (`invalid`, `refused` for the agent's own process, `not_pending`, `ambiguous`, `incomplete`), `message` |
+| `approval.decided` | `id`, `decision` (`approved`, `denied`, `cancelled`), `by` (`chat:SENDER`, `console:USER`, `policy`, `timeout`, `harness`, `turn-end`, `harness-exit`, `harness-resolved`), the approver's `reason`, tool, summary, `tool_use_id`, `reason_type` (who asked, `classifier` or `hook` or `rule`), `message_carried` (whether the denial reason rode the answer itself, or queued as a tool-failure note instead), `waited_ms`, `timeout_s` |
+| `approval.refused` | an answer the wrapper did not take: `id`, `decision`, `by`, `peer_pid`, `class` (`invalid`, `refused` for the agent's own process, `not_pending`, `ambiguous`, `incomplete`, `policy`), `message` |
 | `input.consumed` | a queued chat message taken as the answer to `approval_id` instead of being typed |
 | `compact.started`, `compact.completed` | trigger, tokens before and after |
 | `interrupt.requested`, `error` | request ID; error class and message |

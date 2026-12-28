@@ -220,9 +220,18 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
     /// The wire form that refuses a control request the wrapper does not serve.
     fn control_error_line(&self, request_id: &str, error: &str) -> String;
 
-    /// The wire form that answers permission prompt `request_id`.
-    /// `requirement` and `choices` carry the prompt's own decision stage
-    /// and offered choices for harnesses whose answer names them.
+    /// The wire form that answers permission prompt `request_id`, or
+    /// `None` when this prompt offers no choice that carries the decision
+    /// (#3473 agentctl-stuck-turn-selfheal). An adapter must never answer
+    /// with an empty line: the wrapper used to write those empty bytes and
+    /// log a denial the harness never saw, and the turn hung for a day and
+    /// a half. `requirement` and `choices` carry the prompt's own decision
+    /// stage and offered choices for harnesses whose answer names them,
+    /// and `control_id` is the wrapper's own ID for this request, so the
+    /// host's answer can be told from an input's. The boolean says
+    /// whether the line carries `message` to the model; a reject choice
+    /// that takes no feedback doesn't, so the wrapper queues the reason
+    /// itself rather than letting a denial read as a bare failure.
     #[allow(clippy::too_many_arguments)]
     fn permission_answer_line(
         &self,
@@ -231,9 +240,10 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
         input: &Value,
         message: &str,
         requirement: Option<&Value>,
-        choices: &[(String, String, String)],
+        choices: &[super::claude::ApprovalChoice],
         session: &str,
-    ) -> String;
+        control_id: &str,
+    ) -> Option<(String, bool)>;
 
     /// A receipt written as soon as a permission prompt is presented,
     /// for harnesses whose wire separates presenting a prompt from

@@ -53,12 +53,14 @@ use crate::agent::{AgentError, DrainOptions, QueueMessageState, SendKind};
 mod bridge_alerts;
 mod digest_ledger;
 mod finished;
+mod selfheal;
 mod tier0;
 pub use bridge_alerts::{
     BridgeAlertFacts, BridgeAlertRequest, BridgeAlertSettings, BridgeDiscoveryFact, BridgeFact,
     BridgeRead, BridgeRecordFact, BridgeRequestFact, BridgeRosterFact, BridgeStateFact,
 };
 pub use finished::{ControlFact, ControlFacts, StampOutcome, StampRequest};
+pub use selfheal::SelfHeal;
 #[path = "agent_watch_recovery.rs"]
 mod recovery;
 #[path = "agent_watch_teams.rs"]
@@ -216,6 +218,9 @@ pub struct WatchAgentsOptions {
     pub owner_alarm_bridge: Option<PathBuf>,
     /// Profile for automatic rechecked-coordinator turnover; None is off.
     pub health_turnover_profile: Option<String>,
+    /// How a provably stuck headless turn recovers itself (#3473
+    /// agentctl-stuck-turn-selfheal).
+    pub self_heal: SelfHeal,
     /// Registry pacing policy (#3131): tier0 and its deadlines.
     pub pacing: agent_queue::pacing::Policy,
 }
@@ -1472,6 +1477,12 @@ struct WatchState {
     /// Turnover owed after a stop whose replacement failed (#3100).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     health_turnover_owed: BTreeMap<String, Value>,
+    /// Stuck headless turns under the self-heal sweep (#3473), by agent:
+    /// persisted so the rechecks, the step reached and the cooldown
+    /// survive watcher restarts. An older build ignores the field, which
+    /// only restarts an episode's rechecks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    self_heal: BTreeMap<String, selfheal::SelfHealEntry>,
     /// Why no pending notice may be flushed: a full pass stamped
     /// finishes and then couldn't rebuild the control view, so every
     /// recipient on file comes from before those stamps. The guard lives in
@@ -2138,6 +2149,18 @@ pub trait Probe {
     fn coordinator_observation(&mut self) -> Option<Observation> {
         None
     }
+    /// The exact command that restarts `agent`'s headless wrapper, when a
+    /// systemd unit names it (#3473). Discovery answers this, so an alarm
+    /// never tells a person to go and find a unit name at three in the
+    /// morning. The default knows none.
+    fn restart_route(&mut self, _agent: &str) -> Option<String> {
+        None
+    }
+    /// The exact command that restarts the bridge whose state lives in
+    /// `state_dir`, when a systemd unit names it (#3473).
+    fn bridge_restart_route(&mut self, _state_dir: &Path) -> Option<String> {
+        None
+    }
     /// Whether this probe can read bridges (#3059). Without one the
     /// report has no `bridge_alerts` field at all.
     fn has_bridge_alert_source(&self) -> bool {
@@ -2508,6 +2531,37 @@ pub trait Notifier {
         _row: &Value,
     ) -> Result<Value> {
         Err(fail("this watcher cannot turn over a coordinator"))
+    }
+    /// Interrupt a provably stuck headless turn (#3473), rechecking under
+    /// the lifecycle lock that the turn and its last progress are the ones
+    /// `proof` names. The default cannot.
+    fn self_heal_interrupt(&mut self, _agent: &str, _proof: &Value) -> Result<Value> {
+        Err(fail("this watcher cannot interrupt a headless turn"))
+    }
+    /// Restart a stuck agent's wrapper, keeping its session and queue
+    /// (#3473), with the same recheck. The default cannot.
+    fn self_heal_restart_wrapper(
+        &mut self,
+        _agent: &str,
+        _proof: &Value,
+        _route: Option<&str>,
+    ) -> Result<Value> {
+        Err(fail("this watcher cannot restart a headless wrapper"))
+    }
+    /// Replace a coordinator the ladder couldn't recover (#3473). `proof`
+    /// names every item the sweep required; a production notifier checks
+    /// it again rather than trusting its caller. The default cannot.
+    fn self_heal_replace_coordinator(
+        &mut self,
+        _agent: &str,
+        _profile: &str,
+        _proof: &Value,
+    ) -> Result<Value> {
+        Err(fail("this watcher cannot replace a coordinator"))
+    }
+    /// Finish a recovery restart whose wrapper already stopped (#3473).
+    fn self_heal_relaunch(&mut self, _agent: &str, _proof: &Value) -> Result<Value> {
+        Err(fail("this watcher cannot relaunch a headless wrapper"))
     }
     /// Start `agent-teams pump --deferred` for this host's outbox without waiting for it, and
     /// say what was started (#721). The default cannot.
@@ -7718,6 +7772,23 @@ fn watch_agents_once(
     };
     let held = report_held_queues(probe, notifier, state, &mut queue_drains, now, options);
     let owner_waits = report_waiting_owner_prompts(probe, notifier, state, now, options);
+    // A provably stuck headless turn recovers itself (#3473), on this
+    // pass's observations and owner waits, the designated coordinator
+    // included: ordinary episodes skip it, and that exemption is how a
+    // coordinator sat in one turn for a day and a half.
+    let self_heal = if probe_error.is_null() {
+        selfheal::sweep(
+            probe,
+            notifier,
+            state,
+            &observations,
+            &owner_waits,
+            now,
+            options,
+        )
+    } else {
+        Vec::new()
+    };
     // Bridges next (#3059), so queue cover and jammed agents are
     // current, and even when the agent probe failed: bridge state
     // does not need Herdr. Notify only.
@@ -7961,6 +8032,7 @@ fn watch_agents_once(
     }
     report["sender_states"] = json!(sender_states);
     report["health_sweep"] = health;
+    report["self_heal"] = json!(self_heal);
     if !finished_stamps.is_empty() {
         report["finished_stamps"] = json!(finished_stamps);
     }
@@ -11073,6 +11145,51 @@ fn log_failed_sends(notice: &Value) {
     }
 }
 
+/// What runs under the pinned harness process one status row names, checked
+/// against its start time so a reused PID is never read as the agent.
+/// A declared progress metric, read for one row. The coordinator gets
+/// this too (#3473): a metric it declared has to be able to protect it.
+fn progress_for_row(
+    registry: &Path,
+    row: &Value,
+    name: &str,
+) -> Option<crate::progress_metric::Reading> {
+    match crate::progress_metric::load(registry, name) {
+        Ok(Some(declaration)) => {
+            let cwd = row["cwd"]
+                .as_str()
+                .map_or_else(|| registry.to_owned(), PathBuf::from);
+            Some(crate::progress_metric::read(&declaration, &cwd))
+        }
+        Ok(None) => None,
+        Err(error) => Some(crate::progress_metric::Reading {
+            error: Some(error.to_string()),
+            window_seconds: f64::INFINITY,
+            source: crate::progress_metric::path(registry, name)
+                .display()
+                .to_string(),
+            ..crate::progress_metric::Reading::default()
+        }),
+    }
+}
+
+pub(crate) fn work_for_row(
+    row: &Value,
+    proc_view: &crate::work_state::PassProc,
+) -> Option<crate::work_state::WorkSample> {
+    let identity = if row["harness_identity"].is_object() {
+        &row["harness_identity"]
+    } else {
+        &row["custom_process_identity"]
+    };
+    identity["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .and_then(|pid| {
+            crate::work_state::sample(proc_view, pid, identity["starttime_ticks"].as_u64())
+        })
+}
+
 /// Read the transcript one status row points at (#2841). The pinned
 /// process is trusted only once a work sample checked its start time;
 /// callers that have no sample still get session/cwd/home hints.
@@ -11395,6 +11512,10 @@ pub struct ManagedProbe<'a, A: ManagedApi + ?Sized> {
     /// Whether the last pass couldn't judge the terminal server, in
     /// [`Probe::terminal_server_unjudged`]'s terms.
     terminal_unjudged_latest: bool,
+    /// Restart routes discovery last named (#3473), and when. A pass asks
+    /// only when an alarm or a ladder step needs one, and discovery walks
+    /// every user unit, so the answer stands for an hour.
+    restart_routes: Option<(Instant, crate::cli::RestartRoutes)>,
 }
 
 impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
@@ -11427,6 +11548,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             pass_rows: Vec::new(),
             designated_latest: None,
             terminal_unjudged_latest: false,
+            restart_routes: None,
         }
     }
 
@@ -11475,6 +11597,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
     /// the rest of that pass, and the next read saw the new name
     /// already cached, so it wouldn't clear the screen then either
     /// while the new coordinator couldn't be read.
+    /// Restart routes, discovered at most hourly and only when asked.
+    fn routes(&mut self) -> &crate::cli::RestartRoutes {
+        if self
+            .restart_routes
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(3600))
+        {
+            self.restart_routes =
+                Some((Instant::now(), crate::cli::restart_routes(&self.registry)));
+        }
+        &self.restart_routes.as_ref().expect("just filled").1
+    }
+
     fn set_designated(&mut self, designated: Option<String>) {
         if designated.is_none() || designated != self.designated_latest {
             self.coordinator_latest = None;
@@ -11655,8 +11790,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
                     detail: row["probe_error"].as_str().unwrap_or_default().to_owned(),
                     recipient: None,
                     backlog: crate::turn_state::backlog(&queue, SystemClock.now(), None),
-                    work: None,
-                    progress: None,
+                    // #3473: the coordinator's tool counters are what tell
+                    // a hung turn from hours of legitimate work, so its
+                    // observation samples them as a lane's does.
+                    work: live.then(|| work_for_row(&row, proc_view)).flatten(),
+                    progress: live
+                        .then(|| progress_for_row(&self.registry, &row, &name))
+                        .flatten(),
                     harness: row["harness"].as_str().map(str::to_owned),
                     transcript: (live && row["adapter"].as_str() != Some(crate::headless::ADAPTER))
                         .then(|| transcript_for_row(&row, None, proc_view, &self.transcripts))
@@ -11800,16 +11940,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
         // The pinned harness process (a custom-pane harness such as Muse is pinned as its
         // custom process), checked against its start time so a reused PID is never read as
         // the agent.
-        let identity = if row["harness_identity"].is_object() {
-            &row["harness_identity"]
+        let work = if gone {
+            None
         } else {
-            &row["custom_process_identity"]
-        };
-        let work = match (gone, identity["pid"].as_u64()) {
-            (false, Some(pid)) => u32::try_from(pid).ok().and_then(|pid| {
-                crate::work_state::sample(proc_view, pid, identity["starttime_ticks"].as_u64())
-            }),
-            _ => None,
+            work_for_row(&row, proc_view)
         };
         let harness = row["harness"].as_str().map(str::to_owned);
         let transcript = if gone || headless.is_some() {
@@ -11817,23 +11951,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
         } else {
             transcript_for_row(&row, work.as_ref(), proc_view, &self.transcripts)
         };
-        let progress = match crate::progress_metric::load(&self.registry, &name) {
-            Ok(Some(declaration)) => {
-                let cwd = row["cwd"]
-                    .as_str()
-                    .map_or_else(|| self.registry.clone(), PathBuf::from);
-                Some(crate::progress_metric::read(&declaration, &cwd))
-            }
-            Ok(None) => None,
-            Err(error) => Some(crate::progress_metric::Reading {
-                error: Some(error.to_string()),
-                window_seconds: f64::INFINITY,
-                source: crate::progress_metric::path(&self.registry, &name)
-                    .display()
-                    .to_string(),
-                ..crate::progress_metric::Reading::default()
-            }),
-        };
+        let progress = progress_for_row(&self.registry, &row, &name);
         Observation {
             detail: if row["record_error"] == true {
                 format!(
@@ -12059,14 +12177,21 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     }
     fn waiting_owner_prompts(&mut self) -> Vec<WaitingOwnerPrompt> {
         let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
         for (agent, queue) in agent_queues(&self.registry) {
-            for lane in ["inbox", "inbox.v2"] {
+            // Inflight counts too (#3473): owner work a wrapper claimed and
+            // then hung on is exactly the work nobody could see, and a
+            // claim with no delivery error still reads as waiting on a busy
+            // agent, so it raises no ordinary notice by itself.
+            for lane in ["inbox", "inbox.v2", "inflight"] {
                 for (path, _) in queue_records(&queue.join(lane)) {
                     let Ok(Value::Object(document)) = crate::agent::read_private_json(&path) else {
                         continue;
                     };
                     let id = record_id(&path, &document);
-                    if !crate::agent::owner_prompt(&id, &document) {
+                    if !crate::agent::owner_prompt(&id, &document)
+                        || !seen.insert((agent.clone(), id.clone()))
+                    {
                         continue;
                     }
                     let Some(queued_at) = document.get("queued_at").and_then(Value::as_f64) else {
@@ -12520,6 +12645,19 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
 
     fn coordinator_observation(&mut self) -> Option<Observation> {
         self.coordinator_observation_latest.clone()
+    }
+    fn restart_route(&mut self, agent: &str) -> Option<String> {
+        self.routes().0.get(agent).cloned()
+    }
+    fn bridge_restart_route(&mut self, state_dir: &Path) -> Option<String> {
+        let canonical = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_owned());
+        self.routes()
+            .1
+            .iter()
+            .find(|(state, _)| {
+                fs::canonicalize(state).unwrap_or_else(|_| (*state).clone()) == canonical
+            })
+            .map(|(_, route)| route.clone())
     }
     fn cloud_health(&mut self, deadline: Instant) -> Vec<Value> {
         let client = self.client;
@@ -13161,20 +13299,41 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
             profile.model.clone()
         };
         let brief = format!(
-            "Emergency coordinator turnover. The previous coordinator was rechecked dead: {row}.              Read agentctl list/tree, queues and transcript tails read-only first, replay missed              prompts verbatim from queues and transcripts, then coordinate. Report what was not recovered.");
+            "Emergency coordinator turnover. The previous coordinator was rechecked stuck or dead, on this proof: {row}.              Read agentctl list/tree, queues and transcript tails read-only first, replay missed              prompts verbatim from queues and transcripts, then coordinate. Report what was not recovered.");
         // The replacement starts into the old coordinator's slot below,
         // so the stop must leave it standing (#3328): a plain stop would
         // refuse on the dead lane's blockers, or worse, remove a clean
         // slot the replacement needs. Interactive lanes had this problem
         // already; a slotted headless coordinator widens it.
+        // A self-heal replacement names its judged turn (#3473): the
+        // wrapper stops atomically with its own state first, after every
+        // pre-stop check above, and only then does the record retire under
+        // its token. Errors before that stop stay ordinary errors.
+        let proof = row.get("proof").filter(|proof| !proof.is_null());
         let stopped = if status.as_object().is_some_and(|o| !o.is_empty()) {
-            Some(manager.stop_with_options(
-                agent,
-                crate::subagents::StopOptions {
-                    keep_slot: status["slot"].as_str().is_some_and(|slot| !slot.is_empty()),
-                    ..crate::subagents::StopOptions::default()
-                },
-            )?)
+            if let Some(proof) = proof.filter(|proof| proof["stopped"] != true) {
+                manager.self_heal_stop_for_replacement(agent, proof)?;
+            }
+            Some(
+                manager
+                    .stop_with_options(
+                        agent,
+                        crate::subagents::StopOptions {
+                            keep_slot: status["slot"].as_str().is_some_and(|slot| !slot.is_empty()),
+                            expected_token: proof
+                                .and_then(|proof| proof["record_token"].as_str())
+                                .map(str::to_owned),
+                            ..crate::subagents::StopOptions::default()
+                        },
+                    )
+                    .map_err(|error| {
+                        if proof.is_some() {
+                            fail(format!("self-heal-owed: {error}"))
+                        } else {
+                            error
+                        }
+                    })?,
+            )
         } else {
             None
         };
@@ -13239,15 +13398,17 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
             no_mcp_servers: profile.no_mcp_servers,
             skip_pretrust: true,
         };
-        let started = match profile.reasoning_effort.as_deref() {
-            Some(effort) => manager.start_with_reasoning_effort(agent, &cwd, effort, options),
-            None => manager.start(agent, &cwd, options),
-        }
-        .map_err(|e| {
-            fail(format!(
-                "coordinator stopped but replacement failed to start: {e}; next recheck retries"
+        let started =
+            match profile.reasoning_effort.as_deref() {
+                Some(effort) => manager.start_with_reasoning_effort(agent, &cwd, effort, options),
+                None => manager.start(agent, &cwd, options),
+            }
+            .map_err(|e| {
+                fail(format!(
+                "{}coordinator stopped but replacement failed to start: {e}; next recheck retries",
+                if proof.is_some() { "self-heal-owed: " } else { "" }
             ))
-        })?;
+            })?;
         let designated = manager.coordinator_set(agent)?;
         Ok(json!({"agent": agent, "model": model, "stopped": stopped,
                   "started": started, "designated": designated}))
@@ -13683,6 +13844,95 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
             "started {} pump --deferred (PID {pid})",
             binary.to_string_lossy()
         ))
+    }
+
+    fn self_heal_interrupt(&mut self, agent: &str, proof: &Value) -> Result<Value> {
+        ManagedAgents::new(self.client, &self.registry)?.self_heal_interrupt(agent, proof)
+    }
+
+    fn self_heal_restart_wrapper(
+        &mut self,
+        agent: &str,
+        proof: &Value,
+        route: Option<&str>,
+    ) -> Result<Value> {
+        let mut detail = ManagedAgents::new(self.client, &self.registry)?
+            .self_heal_restart_wrapper(agent, proof)?;
+        detail["restart_route"] = json!(route);
+        Ok(detail)
+    }
+
+    fn self_heal_replace_coordinator(
+        &mut self,
+        agent: &str,
+        profile: &str,
+        proof: &Value,
+    ) -> Result<Value> {
+        // The sweep required every item, and this checks them again
+        // (#3473): a replacement is the one step that ends a coordinator's
+        // session, so no caller gets to assert its way there.
+        let steps: Vec<&str> = proof["steps"]
+            .as_array()
+            .map(|steps| {
+                steps
+                    .iter()
+                    .filter_map(|row| row["step"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut missing = Vec::new();
+        if proof["checks"].as_u64().is_none_or(|checks| checks < 4) {
+            missing.push("four rechecks");
+        }
+        for step in ["notice", "interrupt", "restart-wrapper"] {
+            if !steps.contains(&step) {
+                missing.push(step);
+            }
+        }
+        if proof["turn"].as_u64().is_none() || proof["progress_seq"].as_u64().is_none() {
+            missing.push("the exact turn");
+        }
+        if !missing.is_empty() {
+            return Err(fail(format!(
+                "replacement of {agent} refused: the proof doesn't name {}",
+                missing.join(", ")
+            )));
+        }
+        // States, not a replay (#3473): a record that's gone finishes
+        // the start with no recheck, a stopped wrapper retires and
+        // starts under its token, a running one goes through stop-if-turn
+        // inside turnover after its pre-stop checks, and a moved turn
+        // ends the debt.
+        let manager = ManagedAgents::new(self.client, &self.registry)?;
+        let row = match manager.self_heal_state(agent, proof).as_str() {
+            "gone" => json!({"agent": agent, "verdict": "stuck-turn-stopped"}),
+            "stopped" => json!({"agent": agent, "verdict": "stuck-turn-stopped",
+                                "proof": {"record_token": proof["record_token"],
+                                          "stopped": true}}),
+            "running" => json!({"agent": agent, "verdict": "stuck-turn", "proof": proof}),
+            "orphan" => {
+                return Err(fail(format!(
+                    "self-heal-orphan: {agent}: a harness is running without its wrapper, \
+                     so only a person can clear it"
+                )));
+            }
+            "unknown" => {
+                return Err(fail(format!(
+                    "self-heal-unknown: {agent}: its event log can't be read"
+                )));
+            }
+            _ => {
+                return Err(fail(format!(
+                    "self-heal-moved: {agent}: the judged turn moved or ended; \
+                     nothing was replaced"
+                )));
+            }
+        };
+        self.turnover_coordinator(agent, profile, &row)
+    }
+
+    fn self_heal_relaunch(&mut self, agent: &str, proof: &Value) -> Result<Value> {
+        ManagedAgents::new(self.client, &self.registry)?.self_heal_relaunch(agent, proof)
     }
 
     fn interrupt_and_deliver(&mut self, agent: &str, expected: u64) -> Result<Interrupt> {
@@ -14223,6 +14473,7 @@ mod tests {
             bridge_check_budget: Duration::from_secs(20),
             owner_alarm_bridge: None,
             health_turnover_profile: None,
+            self_heal: SelfHeal::off(),
             // Ordinary digest tests keep their meaning; tier0 tests opt in.
             pacing: agent_queue::pacing::Policy {
                 tier0: false,

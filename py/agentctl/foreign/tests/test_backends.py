@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Iterator
 
@@ -81,6 +82,30 @@ def test_codex_permissions_are_selected_at_launch_and_retained_for_later_turns(
     flag = "--dangerously-bypass-approvals-and-sandbox"
     assert (flag in argv) is expected
     assert (flag in lib._codex_tui_argv(None, bypass_permissions=rec.codex_bypass_permissions)) is expected
+
+
+def test_a_chosen_muse_session_is_uuidv7_on_bring_up_and_reset(
+    fake_backend_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Muse expects UUIDv7 for a session agentctl chooses (#3473); serve
+    # refused a v4 outright, and the foreign daemon hands this id to
+    # `muse exec --session-id` on every turn.
+    fake_backend_state.mkdir(parents=True)
+    monkeypatch.setattr(lib, "backend_available", lambda backend: True)
+    monkeypatch.setattr(lib, "orphan_window_exists", lambda backend, name: False)
+    monkeypatch.setattr(lib, "gc", lambda: [])
+    monkeypatch.setattr(lib, "launch_window", lambda *args: "original:worker")
+    lib.bring_up_agent("worker", cwd=str(fake_backend_state), brief=None, backend="tmux", mode="headless", harness="muse")
+    fresh = lib.read_registry()["worker"].session_id
+    assert fresh is not None and uuid.UUID(fresh).version == 7 and fresh[19] in "89ab"
+    with lib.registry_lock() as agents:
+        agents["worker"].status = "idle"
+    result = lib.reset_agent_context("worker")
+    assert result.previous_session_id == fresh
+    reset = lib.read_registry()["worker"].session_id
+    assert reset is not None and reset != fresh and uuid.UUID(reset).version == 7
+    lib.bring_up_agent("cx", cwd=str(fake_backend_state), brief=None, backend="tmux", mode="headless", harness="codex")
+    assert lib.read_registry()["cx"].session_id is None
 
 
 @pytest.mark.parametrize("setting", ["", "true", "yes", "2"])

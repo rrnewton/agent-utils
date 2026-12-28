@@ -450,15 +450,16 @@ impl HarnessAdapter for PiHarness {
 
     fn permission_answer_line(
         &self,
-        id: &str,
+        _id: &str,
         _allow: bool,
         _input: &Value,
         _message: &str,
         _requirement: Option<&Value>,
-        _choices: &[(String, String, String)],
+        _choices: &[super::claude::ApprovalChoice],
         _session: &str,
-    ) -> String {
-        self.control_error_line(id, "Pi takes no tool approvals")
+        _control_id: &str,
+    ) -> Option<(String, bool)> {
+        None // This harness never asks the wrapper, so no answer can be built.
     }
 
     fn asks_wrapper(&self, _arguments: &[String], _approvals: bool) -> bool {

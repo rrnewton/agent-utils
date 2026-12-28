@@ -17,6 +17,16 @@ again.
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-28
+
+### Added
+
+- `watch-agents` recovers a provably stuck headless turn without another team, the designated coordinator included. It bounds progress rather than turn length, so a long gate whose counters move is never touched, while a turn that stands still across rechecks with owner work waiting escalates through a notice, an interrupt of that exact turn, a wrapper restart that keeps the session and the queue, and a replacement coordinator only with proof. `--self-heal-minutes` (300), `--self-heal-coordinator-minutes` (60), `--self-heal-denied-minutes` (5) and `--no-self-heal NAME` set the bounds, every step lands in `self-heal.jsonl`, and notices name the exact restart command unit discovery found (#3473 agentctl-stuck-turn-selfheal).
+
+### Fixed
+
+- A headless policy denial reaches the harness that offered `abort` rather than `denied`, instead of writing an empty line and logging a denial nobody received. Feedback rides only on a choice that takes it, and where the reject choice takes none the wrapper queues a tool-failure note for the next turn boundary; a denial the wrapper made itself names who asked and who refused — the harness's automated reviewer or the harness itself, and then the deny-at-once policy, or the no-approvals session for an unasked prompt from an `allowAll` or approvals-off session — while an owner or timeout denial names who answered, or that no answer came, and doesn't name the source, a held prompt's presentation receipt keeps the request id's JSON type, the decide carries the wrapper's own id so its confirmation or refusal lands in the log as itself, and a held prompt offering nothing that carries the decision stays held, and an owner who tries gets told, while an unasked one leaves the call to the self-heal ladder. The bridge-down alarm names its unit's restart command too, and owner work a wrapper claimed and hung on is visible in `owner_waits` (#3473 agentctl-stuck-turn-selfheal). Every Muse session agentctl chooses is UUIDv7 now, turnover and fresh or reset foreign workers alike, since serve refused a v4 session outright.
+
 ## [0.54.5] - 2026-12-28
 
 ### Fixed

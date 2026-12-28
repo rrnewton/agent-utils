@@ -2324,6 +2324,21 @@ struct WatchAgents {
     /// Profile for automatic turnover of a rechecked-dead coordinator (#3100); default off. The watcher smoke-picks a working Muse model, stops the dead coordinator, starts a fresh same-name replacement with a handoff brief, designates it, and allows one turnover per agent per six hours
     #[arg(long = "health-turnover", value_name = "PROFILE")]
     health_turnover: Option<String>,
+    /// Minutes a headless worker's turn may make no progress, with owner work waiting past --owner-stuck-minutes, before the watcher recovers it alone (#3473 agentctl-stuck-turn-selfheal), from 0 to 4320 (default: 300; 0 turns self-healing off). Progress is an event-log turn, message, tool or approval event, a tool counter that moved, or a declared progress metric that moved, so a long gate is never touched however long it runs; an unreadable log, an unsamplable harness, work in a scope the watcher can't name, and an approval waiting for a person all prove nothing. The ladder takes one step at a time with a cooldown between steps: a notice past the stuck agent naming its exact restart route, an interrupt of that exact turn with a note queued first, a wrapper restart that keeps the session and the queue, then a replacement coordinator only with proof and --health-turnover. Every step lands in self-heal.jsonl beside the watcher state, an exhausted episode waits six hours, and --check-only reports without acting. Rust only
+    #[arg(long, default_value = "300", value_parser = clap::value_parser!(u64).range(0..=4320), value_name = "MINUTES")]
+    self_heal_minutes: u64,
+    /// The same no-progress bound for the designated coordinator, from 0 to 4320 (default: 60), because its queue holds the owner and hours of silent work in its own session is already the failure
+    #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(0..=4320), value_name = "MINUTES")]
+    self_heal_coordinator_minutes: u64,
+    /// Minutes a denied approval may sit with no result for its call, that call the only one open and no tool running under the harness, before the same ladder starts whatever waits behind it, from 1 to 1440 (default: 5). That turn can't advance, so it doesn't wait for owner work to pile up, and the note queued before the interrupt tells the next turn not to retry the refused call
+    #[arg(long, default_value = "5", value_parser = clap::value_parser!(u64).range(1..=1440), value_name = "MINUTES")]
+    self_heal_denied_minutes: u64,
+    /// Never self-heal this agent; repeatable (default: none)
+    #[arg(long = "no-self-heal", value_name = "NAME")]
+    no_self_heal: Vec<String>,
+    /// Profile for replacing a live coordinator the self-heal ladder couldn't recover; default off, and deliberately its own switch rather than --health-turnover, because that flag consented to replacing a rechecked-dead coordinator and this one replaces a live session. Replacement needs four rechecks, a notice, an interrupt and a wrapper restart beside it, it honours the six-hour turnover stamp, and a stop that landed without a start stays owed and retries
+    #[arg(long = "self-heal-replace-profile", value_name = "PROFILE")]
+    self_heal_replace_profile: Option<String>,
     /// Chat bridge state directory whose outbound helper posts the watcher's owner alarm, one per episode, to the bridge's first channel when no agent can be told (default: none; the alarm is then only logged)
     #[arg(long, value_name = "DIR")]
     owner_alarm_bridge: Option<PathBuf>,
@@ -6913,7 +6928,59 @@ fn tail_record_is_headless(directory: &Path) -> bool {
 /// `agentctl tail NAME`: read the agent's event log without touching the agent.
 /// The real option tables for reading a service unit's agentctl arguments: the long options that
 /// take a value at each subcommand path, global options included.
-struct CliOptionTables;
+pub(crate) struct CliOptionTables;
+
+/// The exact restart command for every headless wrapper and bridge of
+/// `registry` a systemd unit names (#3473 agentctl-stuck-turn-selfheal),
+/// keyed by agent name and by bridge state directory. Discovery is the
+/// authority on which unit runs what, so an alarm never has to guess a
+/// unit name or tell a person to go and find one. A host with no user
+/// manager, or units that can't be read, simply names no routes.
+pub(crate) type RestartRoutes = (
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<PathBuf, String>,
+);
+
+pub(crate) fn restart_routes(registry: &Path) -> RestartRoutes {
+    let host = crate::services::host::SystemHost {
+        systemctl: PathBuf::from(crate::restore::systemctl_program()),
+        systemd_run: PathBuf::from("systemd-run"),
+    };
+    // Discovery's systemctl calls carry no deadline of their own, and a
+    // watcher pass mustn't hang on a user manager that stopped answering:
+    // twenty seconds, then the alarm simply names no route this hour.
+    let registry = registry.to_owned();
+    let (sent, found) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(crate::services::discover::discover(
+            &host,
+            &CliOptionTables,
+            &registry,
+        ));
+    });
+    let Ok(Ok((services, _))) = found.recv_timeout(Duration::from_secs(20)) else {
+        return Default::default();
+    };
+    let mut agents = std::collections::BTreeMap::new();
+    let mut bridges = std::collections::BTreeMap::new();
+    for service in services {
+        let route = format!("systemctl --user restart {}", service.unit);
+        match service.kind {
+            crate::services::discover::Kind::Headless => {
+                if let Some(agent) = service.agent {
+                    agents.insert(agent, route);
+                }
+            }
+            crate::services::discover::Kind::Bridge => {
+                if let Some(state) = service.bridge_state {
+                    bridges.insert(state, route);
+                }
+            }
+            _ => {}
+        }
+    }
+    (agents, bridges)
+}
 
 impl crate::services::discover::OptionTables for CliOptionTables {
     fn canonical(&self, name: &str) -> String {
@@ -8663,6 +8730,15 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 bridge_check_budget: Duration::from_secs(value.bridge_check_budget_seconds),
                 owner_alarm_bridge: value.owner_alarm_bridge.clone(),
                 health_turnover_profile: value.health_turnover,
+                self_heal: crate::agent_watch::SelfHeal {
+                    after: Duration::from_secs(value.self_heal_minutes * 60),
+                    coordinator_after: Duration::from_secs(
+                        value.self_heal_coordinator_minutes * 60,
+                    ),
+                    denied_after: Duration::from_secs(value.self_heal_denied_minutes * 60),
+                    opt_out: value.no_self_heal,
+                    replace_profile: value.self_heal_replace_profile,
+                },
                 pacing,
             };
             let mut probe = crate::agent_watch::ManagedProbe::new(

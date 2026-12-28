@@ -621,15 +621,16 @@ impl HarnessAdapter for CodexHarness {
 
     fn permission_answer_line(
         &self,
-        request_id: &str,
+        _request_id: &str,
         _allow: bool,
         _input: &Value,
         _message: &str,
         _requirement: Option<&Value>,
-        _choices: &[(String, String, String)],
+        _choices: &[claude::ApprovalChoice],
         _session: &str,
-    ) -> String {
-        self.control_error_line(request_id, "Codex exec takes no approvals")
+        _control_id: &str,
+    ) -> Option<(String, bool)> {
+        None // This harness never asks the wrapper, so no answer can be built.
     }
 
     fn asks_wrapper(&self, _arguments: &[String], _approvals: bool) -> bool {

@@ -1170,6 +1170,7 @@ fn alert_text(
     now: f64,
     wait_seconds: f64,
     replaces_unread: bool,
+    restart_route: Option<&str>,
 ) -> String {
     let registry = crate::lean::shell_quote(&settings.registry.to_string_lossy());
     let dir = crate::lean::shell_quote(&fact.state_dir.to_string_lossy());
@@ -1246,10 +1247,17 @@ fn alert_text(
                 .unwrap_or("incomplete"),
         )),
         "work_undelivered" => text.push_str(&format!(
-            " The health report names the unit, pane, and delivery reasons. No restart command \
-             is printed here, because the watcher does not know the unit. If this is a stale \
+            " The health report names the pane and delivery reasons. {} If this is a stale \
              duplicate, review a silent archive dry run: `agentctl --registry {registry} chat \
-             deregister --bridge-state {dir}`."
+             deregister --bridge-state {dir}`.",
+            // #3473: discovery knows the unit, so the alarm names the exact
+            // command instead of sending a person to find it. The unit word
+            // rides in the command discovery built from systemd's own name.
+            restart_route.map_or_else(
+                || "No systemd unit names this bridge, so there's no unit to restart by hand."
+                    .to_owned(),
+                |route| format!("Its exact restart route is `{route}`."),
+            )
         )),
         _ if code == "deregistration_unreadable" => text.push_str(
             " The deregistration journal (deregistration.json) is corrupt, future, or \
@@ -1528,6 +1536,7 @@ pub(super) fn report_bridge_alerts(
                         &mut route,
                         &mut warnings,
                         &mut save_failed,
+                        probe.bridge_restart_route(&fact.state_dir).as_deref(),
                     );
                 } else if due && save_failed {
                     warnings.push("state_unwritable".to_owned());
@@ -1622,6 +1631,7 @@ fn send_bridge_notice(
     route: &mut Value,
     warnings: &mut Vec<String>,
     save_failed: &mut bool,
+    restart_route: Option<&str>,
 ) {
     if before.alarmed && candidates.is_empty() {
         // One owner alarm stands for this kind; nobody new can be told.
@@ -1653,7 +1663,17 @@ fn send_bridge_notice(
     let step = before.step.saturating_add(1);
     let backoff = crate::chat_service::owner_alarm::BACKOFF;
     let wait = base * backoff[((step - 1) as usize).min(backoff.len() - 1)] as f64;
-    let text = |replaces_unread| alert_text(settings, fact, row, now, wait, replaces_unread);
+    let text = |replaces_unread| {
+        alert_text(
+            settings,
+            fact,
+            row,
+            now,
+            wait,
+            replaces_unread,
+            restart_route,
+        )
+    };
     let message_id = format!(
         "agent-watch-bridge-{}-{}-{}-{step}",
         fact.episode_key(),
@@ -1775,6 +1795,7 @@ mod tests {
         facts: BridgeAlertFacts,
         settings_calls: usize,
         asked: Vec<Vec<String>>,
+        restart: Option<String>,
     }
 
     impl Probe for FakeProbe {
@@ -1794,6 +1815,9 @@ mod tests {
         ) -> Option<BridgeAlertFacts> {
             self.asked.push(request.candidates.to_vec());
             Some(self.facts.clone())
+        }
+        fn bridge_restart_route(&mut self, _state_dir: &Path) -> Option<String> {
+            self.restart.clone()
         }
     }
 
@@ -1949,6 +1973,7 @@ mod tests {
             },
             settings_calls: 0,
             asked: Vec::new(),
+            restart: None,
         }
     }
 
@@ -2860,6 +2885,29 @@ mod tests {
         assert!(text.contains("chat deregister --bridge-state"), "{text}");
         assert!(
             !text.contains("--apply") && !text.contains("--write-off"),
+            "{text}"
+        );
+        assert!(
+            text.contains("No systemd unit names this bridge"),
+            "nothing invented where discovery found none: {text}"
+        );
+
+        // #3473: where discovery does name a unit, the alarm carries the
+        // exact command instead of telling a person to go and find it.
+        let mut probe = fake_probe(vec![bridge(
+            BridgeRead::State(state_fact(vec![request(300.0, false, "other")])),
+            Some(running("target")),
+        )]);
+        probe.restart = Some("systemctl --user restart agentctl-slack-main.service".into());
+        let mut notifier = FakeNotifier::default();
+        let mut state = WatchState::default();
+        pass(&mut probe, &mut notifier, &mut state, NOW, &options());
+        let text = &notifier.sent[0].1;
+        assert!(
+            text.contains(
+                "Its exact restart route is `systemctl --user restart \
+                 agentctl-slack-main.service`"
+            ),
             "{text}"
         );
     }

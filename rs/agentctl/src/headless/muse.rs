@@ -751,12 +751,13 @@ impl MuseHarness {
                     .map(|choices| {
                         choices
                             .iter()
-                            .map(|choice| {
-                                (
-                                    text_of(choice, "choiceId"),
-                                    text_of(choice, "decision"),
-                                    text_of(choice, "scope"),
-                                )
+                            .map(|choice| claude::ApprovalChoice {
+                                id: text_of(choice, "choiceId"),
+                                decision: text_of(choice, "decision"),
+                                scope: text_of(choice, "scope"),
+                                accepts_feedback: choice["acceptsFeedback"]
+                                    .as_bool()
+                                    .unwrap_or(false),
                             })
                             .collect()
                     })
@@ -845,12 +846,11 @@ impl MuseHarness {
             .map(|choices| {
                 choices
                     .iter()
-                    .map(|choice| {
-                        (
-                            text_of(choice, "choiceId"),
-                            text_of(choice, "decision"),
-                            text_of(choice, "scope"),
-                        )
+                    .map(|choice| claude::ApprovalChoice {
+                        id: text_of(choice, "choiceId"),
+                        decision: text_of(choice, "decision"),
+                        scope: text_of(choice, "scope"),
+                        accepts_feedback: choice["acceptsFeedback"].as_bool().unwrap_or(false),
                     })
                     .collect()
             })
@@ -873,7 +873,7 @@ impl MuseHarness {
             tool_use_id: text_of(params, "itemId"),
             requirement: params.get("currentRequirementId").cloned(),
             choices,
-            wire_id: Some(id.to_string()),
+            wire_id: Some(id.clone()),
         }))]
     }
 }
@@ -1141,33 +1141,56 @@ impl HarnessAdapter for MuseHarness {
         _input: &Value,
         message: &str,
         requirement: Option<&Value>,
-        choices: &[(String, String, String)],
+        choices: &[claude::ApprovalChoice],
         session: &str,
-    ) -> String {
-        let wanted = if allow { "approved" } else { "denied" };
-        let choice = choices
-            .iter()
-            .find(|(_, decision, scope)| decision == wanted && scope == "once")
-            .or_else(|| choices.iter().find(|(_, decision, _)| decision == wanted));
-        let Some((choice_id, _, _)) = choice else {
-            return String::new();
+        control_id: &str,
+    ) -> Option<(String, bool)> {
+        // A reject choice isn't always `denied` (#3473): Muse's ordinary
+        // shell prompt offers allow-once, a policy amendment, and `abort`,
+        // which is the choice a person picking Reject sends. Looking only
+        // for `denied` found nothing, and the empty line that followed was
+        // logged as a denial nobody received. Policy amendments and
+        // timeouts stay out of reach either way, since neither is a
+        // decision about this one call.
+        let wanted: &[&str] = if allow {
+            &["approved"]
+        } else {
+            &["denied", "abort"]
         };
+        let choice = wanted
+            .iter()
+            .find_map(|wanted| {
+                choices
+                    .iter()
+                    .find(|choice| choice.decision == *wanted && choice.scope == "once")
+            })
+            .or_else(|| {
+                wanted
+                    .iter()
+                    .find_map(|wanted| choices.iter().find(|choice| choice.decision == *wanted))
+            })?;
+        // `requirementId` is required on the wire, so a prompt that didn't
+        // name its stage can't be answered honestly.
+        let requirement = requirement?;
         let mut params = json!({
             "commandId": uuid_v7(),
             "sessionId": session,
             "approvalId": request_id,
-            "choiceId": choice_id,
+            "choiceId": choice.id,
+            "requirementId": requirement,
         });
-        if let Some(requirement) = requirement {
-            params["requirementId"] = requirement.clone();
-        }
-        if !allow && !message.is_empty() {
+        // Feedback is only valid on a choice that takes it.
+        let carried = !allow && !message.is_empty() && choice.accepts_feedback;
+        if carried {
             params["feedback"] = json!(message);
         }
-        line(json!({
-            "jsonrpc": "2.0", "id": uuid_v7(), "method": "approval/decide",
-            "params": params,
-        }))
+        Some((
+            line(json!({
+                "jsonrpc": "2.0", "id": control_id, "method": "approval/decide",
+                "params": params,
+            })),
+            carried || message.is_empty(),
+        ))
     }
 
     fn permission_receipt_line(&self, request: &PermissionRequest) -> Option<String> {
@@ -2288,14 +2311,18 @@ mod tests {
     #[test]
     fn an_approval_request_names_its_stage_and_choices() {
         let h = harness();
+        // The choices a real shell prompt offers (#3473): there is no
+        // `denied` among them, which is how a policy denial once became an
+        // empty line and a day and a half of silence.
         let request: Value = serde_json::from_str(
             r#"{"id": 7, "method": "approval/request", "params": {
                 "approvalId": "ap-1", "toolName": "shell",
                 "rawArgs": "{\"command\": \"git push\"}", "itemId": "t1",
                 "currentRequirementId": {"id": "r1"},
                 "availableChoices": [
-                    {"choiceId": "allow-once", "decision": "approved", "scope": "once", "label": "Allow"},
-                    {"choiceId": "deny-once", "decision": "denied", "scope": "once", "label": "Deny"}
+                    {"choiceId": "allow_once", "decision": "approved", "scope": "once", "label": "Allow once"},
+                    {"choiceId": "allow_local_prefix", "decision": "approvedPolicyAmendment", "scope": "workspace", "label": "Always allow"},
+                    {"choiceId": "abort", "decision": "abort", "scope": "once", "label": "Reject"}
                 ]}}"#,
         )
         .unwrap();
@@ -2305,41 +2332,81 @@ mod tests {
         assert_eq!(pending.request_id, "ap-1");
         assert_eq!(pending.tool, "shell");
         assert_eq!(pending.requirement, Some(json!({"id": "r1"})));
-        assert_eq!(pending.choices.len(), 2);
-        // The answer names the stage and picks the once-scoped choice.
-        let line = h.permission_answer_line(
-            "ap-1",
-            true,
-            &json!({}),
-            "",
-            pending.requirement.as_ref(),
-            &pending.choices,
-            "sess-1",
-        );
-        let decide: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(pending.choices.len(), 3);
+        let answer = |allow: bool, choices: &[claude::ApprovalChoice]| {
+            h.permission_answer_line(
+                "ap-1",
+                allow,
+                &json!({}),
+                "not now",
+                pending.requirement.as_ref(),
+                choices,
+                "sess-1",
+                "agentctl-approval-1",
+            )
+        };
+        // The answer names the stage and picks the once-scoped choice,
+        // under the wrapper's own ID so its reply can be told from an input's.
+        let decide: Value =
+            serde_json::from_str(&answer(true, &pending.choices).unwrap().0).unwrap();
         assert_eq!(decide["method"], "approval/decide");
+        assert_eq!(decide["id"], "agentctl-approval-1");
         assert_eq!(decide["params"]["approvalId"], "ap-1");
-        assert_eq!(decide["params"]["choiceId"], "allow-once");
+        assert_eq!(decide["params"]["choiceId"], "allow_once");
         assert_eq!(decide["params"]["requirementId"], json!({"id": "r1"}));
         assert_eq!(decide["params"]["sessionId"], "sess-1");
-        let denied = h.permission_answer_line(
-            "ap-1",
-            false,
-            &json!({}),
-            "not now",
-            pending.requirement.as_ref(),
-            &pending.choices,
-            "sess-1",
-        );
-        let decide: Value = serde_json::from_str(&denied).unwrap();
+        // A refusal picks the reject choice the host actually offered, and
+        // sends no feedback to a choice that doesn't take it.
+        let decide: Value =
+            serde_json::from_str(&answer(false, &pending.choices).unwrap().0).unwrap();
+        assert_eq!(decide["params"]["choiceId"], "abort");
+        assert_eq!(decide["params"].get("feedback"), None);
+        // `denied` still wins where it's offered, feedback included.
+        let denied = vec![claude::ApprovalChoice {
+            id: "deny-once".into(),
+            decision: "denied".into(),
+            scope: "once".into(),
+            accepts_feedback: true,
+        }];
+        let decide: Value = serde_json::from_str(&answer(false, &denied).unwrap().0).unwrap();
         assert_eq!(decide["params"]["choiceId"], "deny-once");
         assert_eq!(decide["params"]["feedback"], "not now");
-        // Presenting is receipted at once; the decision travels separately.
-        let receipt = h.permission_receipt_line(pending).unwrap();
-        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        // Nothing that carries the decision means no line at all, never an
+        // empty one and never a policy amendment standing in for it.
+        let only_policy = vec![claude::ApprovalChoice {
+            id: "allow_local_prefix".into(),
+            decision: "approvedPolicyAmendment".into(),
+            scope: "workspace".into(),
+            accepts_feedback: false,
+        }];
+        assert_eq!(answer(false, &only_policy), None);
+        assert_eq!(answer(true, &only_policy), None);
+        assert_eq!(
+            h.permission_answer_line(
+                "ap-1",
+                false,
+                &json!({}),
+                "",
+                None,
+                &pending.choices,
+                "sess-1",
+                "c1",
+            ),
+            None,
+            "a prompt that didn't name its stage can't be answered"
+        );
+        // Presenting is receipted at once, echoing the request ID with its
+        // JSON type intact; the decision travels separately.
+        let receipt: Value =
+            serde_json::from_str(&h.permission_receipt_line(pending).unwrap()).unwrap();
         assert_eq!(receipt["result"], json!({}));
+        assert_eq!(receipt["id"], json!(7));
+        let mut string_id = pending.clone();
+        string_id.wire_id = Some(json!("req-7"));
+        let receipt: Value =
+            serde_json::from_str(&h.permission_receipt_line(&string_id).unwrap()).unwrap();
+        assert_eq!(receipt["id"], json!("req-7"));
     }
-
     #[test]
     fn a_reviewer_reason_is_bounded_and_masked_at_ingestion() {
         // #3045: Claude's reason always was; Muse's travelled whole into
@@ -2387,7 +2454,12 @@ mod tests {
             vec![Signal::PermissionUpdated {
                 request_id: "ap-1".into(),
                 requirement: Some(json!({"id": "r2"})),
-                choices: vec![("allow-2".into(), "approved".into(), "once".into())],
+                choices: vec![claude::ApprovalChoice {
+                    id: "allow-2".into(),
+                    decision: "approved".into(),
+                    scope: "once".into(),
+                    accepts_feedback: false,
+                }],
             }]
         );
     }

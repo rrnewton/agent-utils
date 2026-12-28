@@ -31,6 +31,16 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Iterator, NoReturn, Optional
 
+def _uuid_v7() -> str:
+    """A UUIDv7: Muse expects one for a session agentctl chooses (#3473)."""
+    raw = bytearray(secrets.token_bytes(16))
+    millis = int(time.time() * 1000)
+    raw[0:6] = millis.to_bytes(8, "big")[2:8]
+    raw[6] = (raw[6] & 0x0F) | 0x70
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(raw)))
+
+
 TMUX_SESSION: str = os.environ.get("SUBAGENTS_TMUX_SESSION", "subagents")
 PACKAGE: Path = Path(__file__).resolve().parent
 BASE: Path = Path(os.environ.get(
@@ -2663,7 +2673,7 @@ def bring_up_agent(
             tmux_target=f"{TMUX_SESSION}:{valid_name}",
             cwd=str(root),
             model=model,
-            session_id=str(uuid.uuid4()) if harness == "muse" and mode == HEADLESS_MODE else None,
+            session_id=_uuid_v7() if harness == "muse" and mode == HEADLESS_MODE else None,
             status="starting",
             runner_pid=None,
             runner_started_at=None,
@@ -3145,7 +3155,7 @@ def reset_agent_context(name: str) -> ResetResult:
                 f"agent {valid_name!r} has an active or queued turn; reset it at an idle task boundary",
             )
         previous_session_id = rec.session_id
-        rec.session_id = str(uuid.uuid4()) if rec.harness == "muse" else None
+        rec.session_id = _uuid_v7() if rec.harness == "muse" else None
         transcript = transcript_path(valid_name)
         _append_reset_marker(transcript)
     return ResetResult(

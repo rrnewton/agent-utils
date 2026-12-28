@@ -1169,8 +1169,31 @@ and, for a hook confirmation, the owner alarm.
   model reads `policy_denial_message` (nothing ran, why it asked, what to
   do instead) (`rs/agentctl/src/headless/wrapper.rs`,
   `rs/agentctl/src/headless/approval.rs`,
-  `rs/agentctl/src/subagents/headless.rs`). Headless Muse never asks: its
-  bypass becomes `allowAll` on the wire (Permission bypass at launch).
+  `rs/agentctl/src/subagents/headless.rs`).
+- **Headless (Muse serve)**: supported, and it does ask unless its bypass
+  became `allowAll` on the wire (Permission bypass at launch); an
+  `onRequest` or `promptUnmatched` session sends `approval/request` and
+  the wrapper decides it the same way. The answer picks one of the choices
+  the host offered (#3473): `denied` where that exists, otherwise `abort`,
+  which is what an ordinary shell prompt offers for Reject, and never a
+  policy amendment or a timeout. Feedback rides only on a choice with
+  `acceptsFeedback`, and where the reject choice takes none the wrapper
+  queues a tool-failure note for the next turn boundary; a denial the
+  wrapper made itself names who asked and who refused — the harness's
+  automated reviewer or the harness itself, and then the deny-at-once
+  policy, or the no-approvals session for an unasked prompt from an
+  `allowAll` or approvals-off session — while an owner or timeout denial
+  names who answered, or that no answer came, and doesn't name the source
+  (#3473); a held prompt's presentation receipt echoes the request id with
+  its JSON type intact, and the decide carries the wrapper's own
+  `agentctl-approval-…` id, so the log holds `approval.confirmed` or an
+  `approval_decide_refused` error rather than mistaking the reply for an
+  unknown input's cancellation. A prompt offering nothing that carries the
+  decision gets no line at all: the wrapper logs
+  `approval_answer_unbuildable` once; a prompt the wrapper asked for stays
+  held for an update and an owner who tries gets told, while an unasked one
+  leaves the call to the self-heal ladder. `muse exec` has no
+  approval wire and decides alone.
 - **Headless (Codex)**: nothing to refuse, because the launch settles
   it first. The bypass flag is required at `start` and at every wrapper
   launch or relaunch, and the arguments that would turn approvals or a
@@ -1179,6 +1202,50 @@ and, for a hook confirmation, the owner alarm.
   refused by name instead of being passed through for `codex exec` to
   judge. Don't read that as confinement: the bypass disables Codex's
   own sandbox too, so a Codex lane's boundary is its slot or nothing.
+
+### A stuck headless turn recovers itself (#3473)
+
+No installed harness exposes a native wall-clock turn timeout or approval
+timeout, so agentctl can't delegate this, and there's no maximum turn length
+here either, because a long gate is legitimate work. `watch-agents` bounds
+progress instead, in Rust only, over its ordinary lanes and the designated
+coordinator that episodes skip
+(`rs/agentctl/src/agent_watch/selfheal.rs`). Progress is an event-log turn,
+message, tool or approval event, a tool counter that moved, or a declared
+progress metric that moved. A turn that stands still across rechecks, with
+owner work waiting past `--owner-stuck-minutes`, escalates one step at a time
+with a cooldown between steps: a notice past the stuck agent, an interrupt of
+that exact turn with a note queued first, a wrapper restart that keeps the
+session and the queue, and a replacement coordinator only when four rechecks,
+both earlier steps and a `--self-heal-replace-profile` can all be named. Workers
+get `--self-heal-minutes` (300) and the coordinator
+`--self-heal-coordinator-minutes` (60), while a denied approval whose call
+never completed, that call the only one open and no tool running, starts the
+same ladder after `--self-heal-denied-minutes` (5) whatever waits behind it,
+with the note telling the next turn not to retry the refused call. Every step
+lands in `self-heal.jsonl` beside the watcher state, an exhausted episode
+waits six hours, `--no-self-heal NAME` opts an agent out, and `0` turns the
+sweep off. Notices and the bridge-down alarm name the exact
+`systemctl --user restart …` command unit discovery found, or say plainly that
+no unit names it.
+
+- **Claude Code, Muse, Pi (headless)**: supported. The sweep reads the
+  wrapper's typed event log, which every adapter writes, and each step
+  rechecks the exact turn and its last progress under the lifecycle lock. A
+  Muse interrupt names the turn the harness reported started; Claude's
+  control request and Pi's abort have no turn name to give, so the recheck is
+  what keeps them off a successor.
+- **Headless (Codex, and the exec relays)**: partial, for a reason worth
+  knowing before you rely on it. Their wrapper writes the same log and a
+  silent turn qualifies the same way, but a relay takes no mid-turn input and
+  its interrupt ends the turn's process group, so the interrupt step is
+  blunter than a harness that answers a control request. Codex also takes no
+  approvals, so the denied fast path can't arise for it.
+- **Interactive panes, unknown TUIs, cloud**: none here. A pane keeps the
+  screen-based auto-interrupt and recovery ladder it already had, and this
+  sweep never types into one. Nothing the watcher can't know qualifies in any
+  column: an unreadable log, an unsamplable harness, work in a scope it can't
+  name, an approval waiting for a person, a coordinator with any call open (it may be waiting on internal subagents), or a worker call with no local process to judge. A denied call with a sibling open stays out of the fast path, though the silent bound can still reach a worker whose local counters stand still.
 
 ### Forms / questions (`prompts`, `answer`)
 
