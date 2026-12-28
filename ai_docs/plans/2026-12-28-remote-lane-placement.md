@@ -502,7 +502,7 @@ The reaper runs the teardown (section 5). In order:
        lane, owner,       // owner identity that survives the machine
        slot_root, commit, // the commit the lane produced, read after quiesce
        rescue: Required,  // present, or proven empty (below)
-       deadline,          // per attempt: attempt start + export budget; the operation id is stable
+       deadline,          // per attempt: attempt start + export budget; not part of the frame below
    }) -> ExportAnswer
    enum ExportAnswer {
        Exported { objects: [{ name, sha256, destination, expiry }], left_behind: [..] },
@@ -526,8 +526,12 @@ The reaper runs the teardown (section 5). In order:
    the evidence bound, so a lane that filled its evidence quota cannot lose commits to
    arithmetic. Other undeclared bytes stay behind, named with sizes in `left_behind`, and die
    with the slot. A crash mid-export leaves an incomplete receipt, and the retry reuses
-   `operation_id`, so no object lands twice. Teardown happens once per incarnation, so the id
-   needs no lease revision, and a renewal cannot straddle a retry: renewals are refused once
+   `operation_id`, so no object lands twice. The id is **framed**: the channel binds it to the
+   lane, owner, slot root and commit of its first request and refuses a different request under
+   the same id (`operation-frame-mismatch`), even when the first attempt landed nothing. The
+   deadline and the rescue content are not part of the frame, so a retry can always supply the
+   bundle or the proof of an empty rescue that the earlier attempt lacked. Teardown happens once per incarnation,
+   so the id needs no lease revision, and a renewal cannot straddle a retry: renewals are refused once
    teardown has begun.
 
    There is no `Lost` answer: a synchronous call on a vanished node returns nothing. When the
@@ -835,7 +839,7 @@ succeed, so faults are not in the meta-test.
 | Boundary | `lane_cannot_write_the_contract_under_other_uid`, `accident_boundary_flags_tamper_against_the_anchor`, `contract_files_are_preallocated_and_a_full_pool_cannot_block_receipts` |
 | Quiesce | `quiesce_freezes_the_lane_cgroup_and_accepts_frozen_holders`, `escaped_writer_blocks_export_and_is_named`, `halt_never_precedes_export`, `unreachable_node_stop_does_not_halt` |
 | Lease | `lease_arithmetic_properties` (`effective <= min(O,G) - M`; phases fit inside `H`), `timeline_matches_the_worked_example` (the only test that may hard-code policy numbers) |
-| Outputs | `export_three_answers`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
+| Outputs | `export_three_answers`, `retry_may_supply_the_rescue_the_first_attempt_lacked`, `different_request_under_a_used_operation_id_is_refused`, `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
 | Teardown and stop | `stop_outcomes_are_typed_and_never_claim_release`, `delete_unverified_names_the_holder` |
 | Gone and doubt | `confirm_gone_needs_positive_evidence_at_any_time`, `observation_error_is_unknown`, `platform_held_node_unreachable_has_two_answers`, `doubt_becomes_one_ask`, `gone_is_a_tombstone`, `tombstone_with_remaining_is_not_pruned` |
 | Census | `reflinked_fake_charges_the_larger_figure`, `released_allocation_counts_zero`, `contract_counts_until_the_row_is_gone`, `a_gap_never_reads_as_zero`, `intent_row_counts_face_before_any_pool_exists`, `stale_reading_is_a_gap`, `axes_coexist`, `two_occupancies_are_separate`, `unattributed_tree_gets_its_own_row_keyed_without_boot`, `stale_node_revision_is_refused`, `census_row_loads_fail_closed`, `incarnation_isolation`, `reaper_refuses_foreign_incarnation` |
