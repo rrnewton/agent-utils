@@ -250,6 +250,16 @@ def _fake_muse_catalogue(tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
 
 
 @pytest.fixture(autouse=True)
+def _own_working_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test ends in the directory it began in.
+
+    ``agentctl -C DIR`` changes directory, also when a test calls it in this process. The tests
+    after it then ran elsewhere, and ``python -m dagrun`` found no module there (#700).
+    """
+    monkeypatch.chdir(os.getcwd())
+
+
+@pytest.fixture(autouse=True)
 def _private_local_validate_ledger(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests driving validate.main mustn't append fake local runs."""
     monkeypatch.setenv(

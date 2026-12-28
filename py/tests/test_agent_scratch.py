@@ -681,8 +681,10 @@ def test_config_locations_chain_and_links(h: Harness) -> None:
     check_directory_chain(Path("/etc"), owner=0)
     with pytest.raises(ScratchError):
         check_directory_chain(h.tmp, owner=0)
-    if Path("/usr/bin/sudo").is_file():
-        check_file_ancestry(Path("/usr/bin/sudo"), owner=0)
+    # A system program that is a plain file: Ubuntu 26.04 makes /usr/bin/sudo a link (#700).
+    program = Path("/usr/bin/sudo").resolve()
+    if program.is_file():
+        check_file_ancestry(program, owner=0)
     with pytest.raises(ScratchError):
         check_file_ancestry(real, owner=0)
 

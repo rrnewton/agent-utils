@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -556,6 +557,18 @@ def attempts_of(document: dict[str, object]) -> list[dict[str, object]]:
     return attempts
 
 
+def _short_cluster_words() -> str:
+    """What this Python's argparse says to "-hx": the wording changed between versions (#700)."""
+
+    said: list[str] = []
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("-h", action="store_true")
+    parser.error = said.append  # type: ignore[assignment,method-assign]
+    parser.parse_args(["-hx"])
+    assert "x" in said[0]
+    return said[0]
+
+
 def refused(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1080,7 +1093,7 @@ def test_the_delta_residuals(
         (["x", "quickstart", "--json"], "unrecognized arguments: x quickstart", None),
         (["--timeout", "5", "quickstart", "--json"],
          "quickstart takes no arguments", "quickstart"),
-        (["-hx", "--json"], "unrecognized arguments: -x", "help"),
+        (["-hx", "--json"], _short_cluster_words(), "help"),
         (["-h=x", "--json"], "ignored explicit argument", "help"),
     ):
         refused(tmp_path, capsys, args, needle, command=command)

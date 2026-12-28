@@ -10,6 +10,7 @@ import errno
 import fcntl
 import json
 import os
+import struct
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -75,9 +76,19 @@ def test_the_opening_matches_the_rust_drain() -> None:
     assert prompt_time.opening("yesterday", at(MORNING)) == ""
 
 
-def test_the_stamp_uses_calendar_arithmetic_under_a_leap_second_zone(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TZ", "right/UTC")
+def test_the_stamp_uses_calendar_arithmetic_under_a_leap_second_zone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A zone file of our own, UTC with one leap second in 1972: not every system has "right/UTC",
+    # and without it the C library silently uses plain UTC under the name "right" (#700).
+    zone = tmp_path / "leap-utc"
+    zone.write_bytes(
+        b"TZif" + bytes(16) + struct.pack(">6l", 0, 0, 1, 0, 1, 4)
+        + struct.pack(">lbB", 0, 0, 0) + b"UTC\0" + struct.pack(">ll", 78_796_800, 1))
+    monkeypatch.setenv("TZ", str(zone))
     time.tzset()
+    # The zone is in force: the local clock is one second behind the calendar.
+    assert time.localtime(1_483_228_800)[:6] == (2016, 12, 31, 23, 59, 59)
     assert prompt_time.opening("2017-01-01T00:00:00Z", at(1_483_228_800)) == "Sent 2017.01.01:00:00 UTC. "
 
 

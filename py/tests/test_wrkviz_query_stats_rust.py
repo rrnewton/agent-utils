@@ -294,6 +294,11 @@ def test_stats_help_and_errors_match_python(corpus: Path) -> None:
                   "--start-time", "2026-01-02T00:00:00Z",
                   "--end-time", "2026-01-01T00:00:00Z"]):
         oracle = _cli(args, rust=False)
+        if args[-1] == "-hx" and "ignored explicit argument 'x'" in oracle.stderr:
+            # Python 3.10 refuses "-hx"; newer versions print the help, and so does the
+            # Rust edition on every host (#700).
+            oracle = _cli([*args[:-1], "-h"], rust=False)
+            assert oracle.returncode == 0 and oracle.stdout, oracle.stderr
         result = _cli(args, rust=True)
         assert result.returncode == oracle.returncode, (args, result.stderr, oracle.stderr)
         assert result.stdout == oracle.stdout, args

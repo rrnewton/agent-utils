@@ -153,7 +153,8 @@ def test_mark_expression_still_asks_for_the_marked_cases() -> None:
     assert result.returncode == 0, out
     collected = _collected(out)
     assert sorted(collected) == sorted(_EXPIRED + _FUTURE + _MARKED + (_EXPIRED_STAND_IN,))
-    assert _summary(out, "quarantined:") == []
+    # On a host where the stand-in can't start, its sample is quarantined too, as above.
+    assert [nodeid for nodeid in _summary(out, "quarantined:") if nodeid not in _HOST_DEPENDENT] == []
     # Expired cases are tracked however they were kept, so this session
     # names them too rather than leaving a rogue removal green.
     assert sorted(line.split(" (")[0] for line in _summary(out, "expired:")) == sorted(

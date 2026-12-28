@@ -4019,8 +4019,13 @@ def test_adv_in_a_tail_a_value_or_a_directory_never_transforms(
     # A -- in command position ends the scan, so the parser answers for
     # what follows: a registered command still runs, and adv, which the
     # parser doesn't register, is its invalid choice.
-    code, out, _err = _run_cli(capsys, ["--", "list", "--json",
+    code, out, err = _run_cli(capsys, ["--", "list", "--json",
                                        "--registry", str(project / ".agentctl")])
+    if "invalid choice: '--'" in err:
+        # Older Pythons (3.10, 3.12.3) take the -- itself as the command and refuse it (#700).
+        assert (code, out) == (2, "")
+        assert _run_cli(capsys, ["--", "adv", "ops", "watch"])[:2] == (2, "")
+        return
     assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
     code, out, err = _run_cli(capsys, ["--", "adv", "ops", "watch"])
     assert (code, out) == (2, "") and "invalid choice: 'adv'" in err
