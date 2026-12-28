@@ -8,6 +8,8 @@
 //! Treat every managed archive as potentially carrying private model
 //! weights. Only workers approved locally for a trusted owner may receive
 //! offers, downloads or jobs, even when a worker reports a cached digest.
+//! The exception is an image the operator has named public ([`set_public`]):
+//! every registered worker may have it.
 
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +20,7 @@ pub const FARM_IMAGE: &str = "localhost/farm-image";
 pub use shared::IMAGE_CHUNK_MAX;
 const IMAGE_SCHEMA: &str = "farmd/image/v1";
 const TRUSTED: &str = "trusted-owners.json";
+const PUBLIC: &str = "public-images.json";
 
 /// One image on the shelf.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,10 +124,39 @@ pub fn set_trusted(state: &Path, owner: &str, workers: &BTreeSet<String>) -> Res
     )
 }
 
-fn may_have(state: &Path, worker: &str) -> Result<bool, String> {
+/// Digests every registered worker may have. An unreadable list is an error,
+/// never an empty or a longer one.
+pub fn public(state: &Path) -> Result<BTreeSet<String>, String> {
+    match std::fs::read(shelf(state).join(PUBLIC)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "bad-public-images".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(format!("public images: {e}")),
+    }
+}
+
+/// Let every registered worker have this image, or take that back.
+pub fn set_public(state: &Path, digest: &str, on: bool) -> Result<(), String> {
+    let _lock = server::txn_lock(state)?;
+    let mut all = public(state)?;
+    if on {
+        find(state, digest)?.ok_or("no-such-image")?;
+        all.insert(digest.to_owned());
+    } else if !all.remove(digest) {
+        return Err("not-a-public-image".into());
+    }
+    atomic_write(
+        &shelf(state).join(PUBLIC),
+        serde_json::to_string_pretty(&all).unwrap().as_bytes(),
+    )
+}
+
+fn may_have(state: &Path, worker: &str, digest: &str) -> Result<bool, String> {
     let Some(key) = worker_key(state, worker) else {
         return Ok(false);
     };
+    if public(state)?.contains(digest) {
+        return Ok(true);
+    }
     Ok(grants(state)?
         .values()
         .any(|ids| ids.get(worker) == Some(&key)))
@@ -140,7 +172,7 @@ pub(crate) fn may_run(state: &Path, worker: &str, image: &str) -> bool {
         Ok(None) => image
             .split_once('@')
             .is_none_or(|(repo, _)| repo != FARM_IMAGE),
-        Ok(Some(_)) => may_have(state, worker).unwrap_or(false),
+        Ok(Some(_)) => may_have(state, worker, digest).unwrap_or(false),
         Err(e) => {
             eprintln!("farmd serve: {e}");
             false
@@ -150,8 +182,10 @@ pub(crate) fn may_run(state: &Path, worker: &str, image: &str) -> bool {
 
 /// The offer for `image`, when it is on the shelf and `worker` may have it.
 pub(crate) fn offer(state: &Path, worker: &str, image: &str) -> Option<ImageOffer> {
-    let found = find(state, oci_image_digest(image)?).ok().flatten()?;
-    (found.offer.image == image && may_have(state, worker).unwrap_or(false)).then_some(found.offer)
+    let digest = oci_image_digest(image)?;
+    let found = find(state, digest).ok().flatten()?;
+    (found.offer.image == image && may_have(state, worker, digest).unwrap_or(false))
+        .then_some(found.offer)
 }
 
 /// Open one piece of an image for `worker`. An image kept back and an image
@@ -165,7 +199,7 @@ pub(crate) fn open_piece(
 ) -> Result<(std::fs::File, u64), String> {
     let found = find(state, digest)?;
     let image = match found {
-        Some(i) if may_have(state, worker)? => i,
+        Some(i) if may_have(state, worker, digest)? => i,
         _ => return Err("no-such-image".into()),
     };
     if len == 0 || len > IMAGE_CHUNK_MAX || offset >= image.offer.bytes {
@@ -283,6 +317,10 @@ pub fn remove(state: &Path, digest: &str) -> Result<(), String> {
     if find(state, digest)?.is_none() {
         return Err("no-such-image".into());
     }
+    // The approval was for this image's life on the shelf, not for a later return.
+    if public(state)?.contains(digest) {
+        set_public(state, digest, false)?;
+    }
     std::fs::remove_file(record_path(state, digest)).map_err(|e| format!("image record: {e}"))?;
     std::fs::remove_file(archive_path(state, digest)).map_err(|e| format!("image archive: {e}"))
 }
@@ -378,6 +416,39 @@ pub(crate) mod tests {
         set_trusted(&state, "local", &BTreeSet::from(["ours".to_string()])).unwrap();
         std::fs::write(record_path(&state, &digest), "not json").unwrap();
         assert!(!may_run(&state, "ours", &image));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_public_image_goes_to_every_registered_worker_and_no_other_image_does() {
+        let dir = scratch("image-public");
+        let state = dir.join("state");
+        let (open, kept) = ("a".repeat(64), "b".repeat(64));
+        let shelve = |digest: &str| {
+            let tar = archive(&dir, "localhost/farm-image:x", digest);
+            add(&state, &tar, 9).unwrap().offer.image
+        };
+        let (image, private) = (shelve(&open), shelve(&kept));
+        server::mint(&state, "guest", "worker").unwrap();
+        server::mint(&state, "asker", "submitter").unwrap();
+        assert!(!may_run(&state, "guest", &image));
+        set_public(&state, &open, true).unwrap();
+        assert!(may_run(&state, "guest", &image) && offer(&state, "guest", &image).is_some());
+        assert!(open_piece(&state, "guest", &open, 0, 10).is_ok());
+        for w in ["asker", "nobody"] {
+            assert!(!may_run(&state, w, &image), "{w}");
+        }
+        assert!(!may_run(&state, "guest", &private));
+        assert!(open_piece(&state, "guest", &kept, 0, 10).is_err());
+        assert!(set_public(&state, &"c".repeat(64), true).is_err());
+        // An unreadable list opens nothing, and leaving the shelf ends the approval.
+        let list = std::fs::read(shelf(&state).join(PUBLIC)).unwrap();
+        std::fs::write(shelf(&state).join(PUBLIC), "not json").unwrap();
+        assert!(!may_run(&state, "guest", &image));
+        std::fs::write(shelf(&state).join(PUBLIC), list).unwrap();
+        remove(&state, &open).unwrap();
+        shelve(&open);
+        assert!(!may_run(&state, "guest", &image));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
