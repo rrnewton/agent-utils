@@ -36,7 +36,8 @@ def _checker() -> ModuleType:
 
 def _team(tmp_path: Path, check: ModuleType, monkeypatch: pytest.MonkeyPatch,
           config: str, *, local: str | None = None,
-          profiles: str | None = '{"profiles":{"w":{"write_sandbox":true}}}',
+          profiles: str | None = ('{"profiles":{"w":{"harness":"muse",'
+                                  '"mode":"interactive","write_sandbox":true}}}'),
           backing: str | None = None, device: str = "loop2") -> Path:
     monkeypatch.delenv("WRKSLOTS_MACHINE", raising=False)
     root = tmp_path / "team"
@@ -856,3 +857,84 @@ def test_the_merge_judges_the_tracked_side_and_lets_leaves_be_null(
         "min_wrkslots_version: " + "9" * 5000 + ".0.0\n" + scoped, encoding="utf-8")
     report = check.team("team", str(root), dict(CACHE))
     assert any("min_wrkslots_version" in g for g in report["gaps"]), report
+
+
+def test_a_write_sandbox_profile_is_judged_against_the_configured_isolation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3490: the flag alone doesn't box a lane on a cgroup project."""
+    check = _checker()
+    profiles = json.dumps({"profiles": {
+        "muse-lane": {"harness": "muse", "mode": "interactive",
+                      "write_sandbox": True},
+        "muse-headless": {"harness": "muse", "mode": "headless",
+                          "write_sandbox": True},
+        "claude-lane": {"harness": "claude", "mode": "interactive",
+                        "write_sandbox": True},
+        "eden-lane": {"harness": "muse", "mode": "interactive",
+                      "write_sandbox": True, "slot_isolation": "cgroup"},
+        "plain": {"harness": "muse", "mode": "interactive"},
+        "lead": {"harness": "muse", "role": "coordinator"},
+    }})
+    root = _team(tmp_path, check, monkeypatch,
+                 "worktrees_dir: worktrees/slots\n"
+                 "sandbox:\n  isolation: cgroup\n",
+                 profiles=profiles)
+    report = check.team("team", str(root), {})
+    lanes = report["checks"]["lane_profiles"]
+    # Both Muse forms coerce to the userns view, headless included,
+    # so the stale #3328 gap doesn't come back with them.
+    assert lanes == {"boxed": 2, "unboxed": 1, "headless": 1,
+                     "cgroup_exceptions": 1, "refused": 1}, report
+    assert report["checks"]["sandbox_isolation"] == "cgroup"
+    assert any("profile claude-lane asks for write_sandbox" in g
+               and "refuses that launch" in g for g in report["gaps"]), report
+    assert any("profile eden-lane spells cgroup" in g for g in report["gaps"])
+    assert not any("can't take a slot" in g for g in report["gaps"]), report
+
+    # The same Claude profile is boxed where the relayed view is
+    # what the project configures, and refused under userns, which
+    # its launcher can't enter.
+    for isolation, boxed, refused in (("root", 1, 0), ("userns", 0, 1)):
+        root = _team(tmp_path, check, monkeypatch,
+                     "worktrees_dir: worktrees/slots\n"
+                     f"sandbox: {{isolation: {isolation}}}\n",
+                     profiles=json.dumps({"profiles": {"c": {
+                         "harness": "claude", "mode": "interactive",
+                         "write_sandbox": True}}}))
+        lanes = check.team("team", str(root), {})["checks"]["lane_profiles"]
+        assert (lanes["boxed"], lanes["refused"]) == (boxed, refused), isolation
+
+    # A word wrkslots wouldn't accept is a named gap, and no profile
+    # gets counted boxed on a configuration nobody could judge.
+    root = _team(tmp_path, check, monkeypatch,
+                 "worktrees_dir: worktrees/slots\nsandbox: {isolation: namespace}\n",
+                 profiles=json.dumps({"profiles": {"m": {
+                     "harness": "muse", "mode": "interactive",
+                     "write_sandbox": True}}}))
+    report = check.team("team", str(root), {})
+    assert report["checks"]["lane_profiles"]["boxed"] == 0, report
+    assert any("sandbox.isolation must be" in g for g in report["gaps"]), report
+
+
+def test_an_unloadable_profile_isnt_boxed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3490: the loader comes before the table, in the checker too."""
+    check = _checker()
+    profiles = json.dumps({"profiles": {
+        "cloud": {"harness": "agentcloud", "mode": "interactive",
+                  "write_sandbox": True},
+        "bogus": {"harness": "bogus", "mode": "interactive",
+                  "write_sandbox": True},
+        "nameless": {"write_sandbox": True},
+        "headless-claude": {"harness": "claude", "mode": "headless",
+                            "write_sandbox": True, "slot_isolation": "cgroup"},
+        "real": {"harness": "muse", "mode": "interactive",
+                 "write_sandbox": True},
+    }})
+    root = _team(tmp_path, check, monkeypatch,
+                 "worktrees_dir: worktrees/slots\nsandbox: {isolation: userns}\n",
+                 profiles=profiles)
+    report = check.team("team", str(root), {})
+    lanes = report["checks"]["lane_profiles"]
+    assert lanes["boxed"] == 1 and lanes["refused"] == 4, report
+    assert lanes["cgroup_exceptions"] == 0, report

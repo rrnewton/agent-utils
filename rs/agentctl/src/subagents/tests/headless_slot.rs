@@ -288,25 +288,145 @@ fn a_write_sandbox_headless_launch_configured_for_root_runs_under_userns() {
 #[test]
 fn headless_isolation_policy_names_each_harness_form() {
     use crate::subagents::resolve_headless_box_isolation as resolve;
-    assert_eq!(resolve("muse", "userns", false, false).unwrap(), "userns");
-    assert_eq!(resolve("claude", "cgroup", false, false).unwrap(), "cgroup");
-    assert_eq!(resolve("pi", "cgroup", false, false).unwrap(), "cgroup");
+    assert_eq!(
+        resolve("muse", "userns", None, false, false).unwrap(),
+        "userns"
+    );
+    assert_eq!(
+        resolve("claude", "cgroup", None, false, false).unwrap(),
+        "cgroup"
+    );
+    assert_eq!(
+        resolve("pi", "cgroup", None, false, false).unwrap(),
+        "cgroup"
+    );
     // Write-sandbox coercion needs the opt-in and no explicit root.
-    assert_eq!(resolve("muse", "root", false, true).unwrap(), "userns");
-    assert!(resolve("muse", "root", true, true).is_err());
-    assert!(resolve("muse", "root", false, false).is_err());
-    assert!(resolve("claude", "root", false, true).is_err());
-    assert!(resolve("claude", "userns", false, true).is_err());
+    assert_eq!(
+        resolve("muse", "root", None, true, false).unwrap(),
+        "userns"
+    );
+    assert!(resolve("muse", "root", Some("root"), true, false).is_err());
+    assert!(resolve("muse", "root", None, false, false).is_err());
+    assert!(resolve("claude", "root", None, true, false).is_err());
+    assert!(resolve("claude", "userns", None, true, false).is_err());
     // Pi is cgroup-only: userns refuses by name however it was
     // reached, and write-sandbox coercion from root is Muse's alone.
-    let pi_userns = resolve("pi", "userns", false, false)
+    let pi_userns = resolve("pi", "userns", None, false, false)
         .unwrap_err()
         .to_string();
     assert!(pi_userns.contains("~/.pi"), "{pi_userns}");
     assert!(pi_userns.contains("--slot-isolation cgroup"), "{pi_userns}");
-    let pi_root = resolve("pi", "root", false, true).unwrap_err().to_string();
+    let pi_root = resolve("pi", "root", None, true, false)
+        .unwrap_err()
+        .to_string();
     assert!(pi_root.contains("--slot-isolation cgroup"), "{pi_root}");
     assert!(!pi_root.contains("userns for the confined"), "{pi_root}");
+    // #3490: a configured cgroup isn't a write sandbox. Muse
+    // coerces to the view it proved, a form with no view refuses
+    // by name, and a spelled cgroup is the named exception in
+    // every case. Eden refuses the coercion itself, since userns
+    // masks the store Sapling locks.
+    assert_eq!(
+        resolve("muse", "cgroup", None, true, false).unwrap(),
+        "userns"
+    );
+    assert_eq!(
+        resolve("muse", "cgroup", Some("cgroup"), true, false).unwrap(),
+        "cgroup"
+    );
+    assert_eq!(
+        resolve("muse", "cgroup", None, false, false).unwrap(),
+        "cgroup"
+    );
+    for harness in ["claude", "codex", "pi", "agy"] {
+        let error = resolve(harness, "cgroup", None, true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("limits only"), "{harness}: {error}");
+        assert!(error.contains("named exception"), "{harness}: {error}");
+        assert_eq!(
+            resolve(harness, "cgroup", Some("cgroup"), true, false).unwrap(),
+            "cgroup",
+            "{harness}"
+        );
+    }
+    let eden = resolve("muse", "cgroup", None, true, true)
+        .unwrap_err()
+        .to_string();
+    assert!(eden.contains("Eden slot"), "{eden}");
+    assert!(
+        eden.contains("named exception") || eden.contains("exception with"),
+        "{eden}"
+    );
+}
+
+#[test]
+fn a_write_sandbox_headless_launch_configured_for_cgroup_runs_under_userns() {
+    // #3490 at the real start path, not just the table: the project
+    // configures limits only, the profile asked for a write
+    // sandbox, and the record has to name the view. The manager is
+    // asked again under the coerced isolation, so the boxed argv
+    // the wrapper replays can't carry the cgroup line.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let manager = fixture.manager();
+    let mut launch = project.launch();
+    launch.write_sandbox = true;
+    manager
+        .start_headless(
+            "lead",
+            &project.slot_path,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                slot: Some(launch),
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        manager.load("lead").unwrap().slot_isolation.as_deref(),
+        Some("userns")
+    );
+    let calls = project.calls_named("shell-command");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls[1]
+            .windows(2)
+            .any(|pair| pair == ["--isolation", "userns"]),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_write_sandbox_headless_claude_launch_refuses_a_configured_cgroup() {
+    // The refusal half at the same path: no record stands, and the
+    // message names the spelled exception rather than leaving the
+    // lane limits-only under a sandbox profile.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let manager = fixture.manager();
+    let mut launch = project.launch();
+    launch.write_sandbox = true;
+    let error = manager
+        .start_headless(
+            "lead",
+            &project.slot_path,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                slot: Some(launch),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("limits only"), "{error}");
+    assert!(error.contains("named exception"), "{error}");
+    assert!(manager.load("lead").is_err());
 }
 
 /// A fake Claude that records where it ran, then answers one turn in the

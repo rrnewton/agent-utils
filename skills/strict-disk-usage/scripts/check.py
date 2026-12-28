@@ -523,9 +523,11 @@ def _entry_value(entry: tuple[str | None, list[_Line], int], path: Path,
 
 class _Config:
     def __init__(self, worktrees: Path, layout: str, machine: str,
-                 image: dict[str, object] | None, build_cache: str | None) -> None:
+                 image: dict[str, object] | None, build_cache: str | None,
+                 isolation: str = "userns") -> None:
         self.worktrees, self.layout, self.machine = worktrees, layout, machine
         self.image, self.build_cache = image, build_cache
+        self.isolation = isolation
 
 
 def _image_section(entry: tuple[str | None, list[_Line], int] | None,
@@ -714,9 +716,22 @@ def _configuration(root: Path) -> _Config:
     cache = document.get("build_cache_root")
     if cache is not None and not isinstance(cache, str):
         raise ConfigError("build_cache_root must be a string")
+    # The configured isolation decides what a write_sandbox profile
+    # actually gets (#3490), so the checker reads the isolation the
+    # way wrkslots reads it -- userns when nothing says otherwise, and
+    # a gap for a word wrkslots wouldn't accept -- without judging
+    # the rest of the section, as everywhere else here.
+    sandbox = document.get("sandbox")
+    if sandbox is not None and not isinstance(sandbox, dict):
+        raise ConfigError("sandbox must be a mapping")
+    isolation = sandbox.get("isolation", "userns") if isinstance(sandbox, dict) else "userns"
+    if isolation not in ("userns", "cgroup", "root"):
+        raise ConfigError(
+            f"sandbox.isolation must be 'userns', 'cgroup' or 'root', not {isolation!r}")
     return _Config(root / lexical, str(layout), machine,
                    image if isinstance(image, dict) else None,
-                   cache if isinstance(cache, str) else None)
+                   cache if isinstance(cache, str) else None,
+                   str(isolation))
 
 
 def _control_dir(config: _Config) -> Path:
@@ -771,9 +786,59 @@ def _directory_problem(root: Path, path: Path, label: str) -> str | None:
 # --- one team ----------------------------------------------------------------
 
 
-def _profiles(root: Path, gaps: list[str]) -> dict[str, object]:
+def _profile_view(harness: object, mode: object, explicit: object,
+                  configured: str) -> str:
+    """What agentctl gives one write_sandbox profile (#3490).
+
+    The table mirrors agentctl's resolver, because a checker that
+    counts the flag alone calls a limits-only lane boxed. A
+    configured cgroup coerces to userns where that view stands
+    and refuses where it doesn't, a spelled cgroup is the named
+    exception, and a view the harness can't enter refuses by
+    name. Eden isn't judged here: only the slot manager knows
+    whether a slot holds one, and agentctl refuses that coercion
+    at launch.
+    """
+    # The profile loader comes first: a profile nobody can start
+    # isn't boxed, however its flag reads. Headless profiles exist
+    # only for codex, agy and muse -- a headless Claude or Pi lane
+    # comes from --mode on an interactive profile, which this
+    # checker judges as declared -- and write_sandbox doesn't
+    # apply to agentcloud at all.
+    if harness not in ("codex", "claude", "muse", "agy", "pi", "agentcloud"):
+        return "refused"
+    if mode not in ("interactive", "headless"):
+        return "refused"
+    if mode == "headless" and harness not in ("codex", "agy", "muse"):
+        return "refused"
+    if harness == "agentcloud":
+        return "refused"
+    if explicit is not None and explicit not in ("userns", "cgroup", "root"):
+        return "refused"
+    effective = explicit if isinstance(explicit, str) else configured
+    headless = mode == "headless"
+    if effective == "cgroup":
+        if explicit == "cgroup":
+            return "exception"
+        if harness == "muse" or (harness == "agy" and not headless):
+            return "boxed"
+        return "refused"
+    if effective == "userns":
+        return "refused" if harness in ("claude", "codex", "pi") else "boxed"
+    # Root: a pane relays claude, codex and muse, and an opt-in
+    # launch of another harness coerces to userns unless root was
+    # spelled or the harness is Pi. Headless, only Muse coerces.
+    if headless:
+        return "boxed" if harness == "muse" and explicit != "root" else "refused"
+    if harness in ("claude", "codex", "muse"):
+        return "boxed"
+    return "refused" if explicit == "root" or harness == "pi" else "boxed"
+
+
+def _profiles(root: Path, gaps: list[str],
+              configured: str | None) -> dict[str, object]:
     path = root / ".agentctl/profiles.json"
-    boxed = unboxed = headless = 0
+    boxed = unboxed = headless = exceptions = refused = 0
     if not path.exists() and not path.is_symlink():
         gaps.append("no .agentctl/profiles.json, so no lane profile can be boxed")
     else:
@@ -791,20 +856,40 @@ def _profiles(root: Path, gaps: list[str]) -> dict[str, object]:
                     continue
                 if value.get("mode") == "headless":
                     headless += 1
-                if value.get("write_sandbox") is True:
-                    boxed += 1
-                else:
+                if value.get("write_sandbox") is not True:
                     unboxed += 1
-            if profiles and not boxed and not unboxed:
+                elif configured is None:
+                    refused += 1
+                    gaps.append(
+                        f"profile {name} asks for write_sandbox, but the wrkslots "
+                        "configuration couldn't be judged, so nobody can say "
+                        "whether it gets a view")
+                else:
+                    view = _profile_view(value.get("harness"), value.get("mode"),
+                                         value.get("slot_isolation"), configured)
+                    if view == "boxed":
+                        boxed += 1
+                    elif view == "exception":
+                        exceptions += 1
+                        gaps.append(
+                            f"profile {name} spells cgroup beside write_sandbox, "
+                            "so it's a named limits-only exception rather than "
+                            "a boxed lane")
+                    else:
+                        refused += 1
+                        gaps.append(
+                            f"profile {name} asks for write_sandbox, but agentctl "
+                            f"refuses that launch on a {configured} project "
+                            "(#3490 writable-set-confinement); the launch needs "
+                            "a view that stands or a spelled cgroup exception")
+            if profiles and not (boxed or unboxed or exceptions or refused):
                 gaps.append("profiles.json names no lane profiles, so no lane can be boxed")
         except ConfigError as error:
             gaps.append(f"profiles unreadable: {error}")
     if unboxed:
         gaps.append(f"{unboxed} lane profiles without write_sandbox")
-    if headless:
-        gaps.append(f"{headless} headless profiles; headless can't take a slot yet (#3328)")
-    return {"boxed": boxed, "unboxed": unboxed, "headless": headless}
-
+    return {"boxed": boxed, "unboxed": unboxed, "headless": headless,
+            "cgroup_exceptions": exceptions, "refused": refused}
 
 def team(name: str, root_text: str, mnt: dict[str, Mount]) -> dict[str, object]:
     # The real root, always: a relative or symlinked spelling names the
@@ -815,12 +900,14 @@ def team(name: str, root_text: str, mnt: dict[str, Mount]) -> dict[str, object]:
     if not (root / ".wrkslots.yml").exists() and not (root / ".wrkslots.yml").is_symlink():
         return {"team": name, "status": "not started",
                 "gaps": ["no .wrkslots.yml"], "checks": checks}
-    checks["lane_profiles"] = _profiles(root, gaps)
     try:
         config = _configuration(root)
     except ConfigError as error:
+        checks["lane_profiles"] = _profiles(root, gaps, None)
         gaps.append(f"wrkslots configuration couldn't be judged: {error}")
         return {"team": name, "status": "partial", "gaps": gaps, "checks": checks}
+    checks["lane_profiles"] = _profiles(root, gaps, config.isolation)
+    checks["sandbox_isolation"] = config.isolation
     checks["machine"] = config.machine
     checks["worktrees_dir"] = str(config.worktrees)
     checks["layout"] = config.layout

@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-29
+
+### Changed
+
+- A profile's `write_sandbox` means a confined view or a refusal, where it used to pass a project configured for `cgroup` straight through and leave the lane limits-only without a warning. A configured cgroup now coerces to userns for Muse in either mode and for an interactive Antigravity lane, refuses Claude Code and Codex panes with the root relay named rather than inventing a sudo launch, and refuses a form with no view — headless Claude, Codex, Pi and Antigravity, and Pi in a pane. An Eden slot on a cgroup project refuses too, since cgroup is the monorepo form and a default shouldn't move that lane into a view that masks the store Sapling locks; the older root-to-userns coercion for Eden stands. Spelling cgroup stays the named exception everywhere, a recorded isolation counts as spelled so revive and restore don't move a lane that already stands (a self-heal replacement is a fresh start, so a recorded userns Claude lane under a sandbox profile refuses instead of standing back up into a form that died on every spawn), a coordinator project box isn't a lane and keeps its --box-isolation, and launches without the opt-in keep their old behaviour, which is what holds the editions together since Python refuses the key outright. The strict-disk checker reads the configured isolation with the same table, so it can't call a limits-only lane boxed, and it drops the stale claim that headless lanes can't take a slot (#3490 writable-set-confinement).
+
 ## [0.56.5] - 2026-12-29
 
 ### Fixed

@@ -108,11 +108,16 @@ See [wrkslots](../wrkslots/SKILL.md) for slot lifecycle and
 ### Enforcement limits worth stating
 
 Coordinators aren't slot lanes, so their profiles keep an exemption and the
-checker doesn't count them. Headless lanes can't take a slot yet (#3328), which
-means a team with headless lane profiles is partial however tidy its images look.
-Claude and Codex need the root helper, and that helper must trust the configured
-build cache root before their profiles turn on. Watcher integration, including
-scheduled I/O sampling and violation delivery, is #3330.
+checker doesn't count them. A `write_sandbox` profile counts as boxed only
+when agentctl would give it a view on this project's configured isolation
+(#3490 writable-set-confinement): a configured cgroup coerces Muse to
+userns and refuses a form with no view, while a spelled cgroup is a named
+limits-only exception the report keeps separate. Headless lanes take slots
+since #3328, with Muse in the full view and Claude, Codex and Pi in cgroup,
+so their profiles say so explicitly. Claude and Codex panes need the root
+helper, and that helper must trust the configured build cache root before
+their profiles turn on. Watcher integration, including scheduled I/O
+sampling and violation delivery, is #3330.
 
 ### How violations reach the coordinator
 

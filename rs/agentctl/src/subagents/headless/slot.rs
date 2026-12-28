@@ -310,7 +310,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // Judged before the slot manager is asked, so a hand-edited or
         // newer record naming root gets the reason rather than whatever
         // wrkslots says about a box agentctl won't enter.
-        resolve_headless_box_isolation(&record.harness, &isolation, true, false)?;
+        // A recorded isolation is a spelled one, and the record
+        // carries no write_sandbox opt-in, so #3490's coercion
+        // can't move a lane that already stands.
+        resolve_headless_box_isolation(
+            &record.harness,
+            &isolation,
+            Some(&isolation),
+            false,
+            false,
+        )?;
         let project = PathBuf::from(
             record
                 .slot_project

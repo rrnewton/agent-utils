@@ -134,13 +134,16 @@ Ask as one or two batches:
    removal deletes one file); otherwise plain directories. Images are sparse, so the size ceiling
    is not a reservation.
 8. **File-system sandbox for subagents.** Default: off, which means each slot still gets its own
-   systemd resource limits (`cgroup` isolation) and the agent manages its own slot ownership,
-   handoff, and release. On (`userns`, or `root` for harnesses whose launcher needs a setuid step)
-   gives every agent a view in which only its slot, its Git directories, and named paths are
-   writable. It is an accident boundary, not a security boundary. With it on, a subagent cannot
-   write the wrkslots registry, so the coordinator reclaims its slot after `agentctl stop` once
-   the slot's time-to-live has passed, using `bin/agent-liveness`. A harness may need extra
-   writable paths inside the box (see phase 6). It can be turned on later by asking.
+   systemd resource limits (`cgroup` isolation) and no file-system view. On gives a lane a view in
+   which only its slot, its Git directories, and named paths are writable; it is an accident
+   boundary, not a security boundary. The switch is per profile (`"write_sandbox": true`), because
+   the views differ by harness: Muse runs under `userns`, Claude Code and Codex panes need the
+   `root` relay, and headless Claude, Codex and Pi have no view, so their profiles spell `cgroup`
+   as the named exception. A profile that asks for a sandbox the project can't give it refuses by
+   name rather than launching limits-only (#3490 writable-set-confinement). Ownership, handoff and
+   release still work inside the box through the host relay, so convenience isn't a reason to leave
+   it off. A harness may need extra writable paths inside the box (see phase 6). It can be turned on
+   later by asking.
 9. **Build caches.** Directories that are regenerable build output (for example `target`,
    `node_modules`, `.venv`, `build`), so wrkslots can reclaim them. Propose a list from the
    project's `.gitignore` and build files; ask the owner to confirm.

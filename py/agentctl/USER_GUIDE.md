@@ -8012,6 +8012,29 @@ refuses unless the manager keeps that slot at the very directory the name was
 read from. An explicit `--slot` names a slot rather than a directory, so it
 isn't judged that way.
 
+The flag also has to mean a view (#3490 writable-set-confinement). A project
+configured for `cgroup` gives limits only, and the opt-in used to pass that
+straight through, so a lane could carry a sandbox profile and still write the
+whole home directory without a warning. Now a configured cgroup coerces to
+userns where that view stands — Muse in either mode, and an interactive
+Antigravity lane, which already coerced from root — and refuses by name where
+it doesn't. Claude Code and Codex panes meet that refusal with the root relay
+named, since agentctl won't invent a sudo launch nobody asked for; headless
+Claude, Codex, Pi and Antigravity, and Pi in a pane, have no view a
+default should move them into. Spelling cgroup, with `--slot-isolation cgroup` or `slot_isolation` in
+the profile, stays the named exception in every case, and it's how an Eden
+monorepo lane says so. Only the slot manager knows whether a slot holds an
+Eden checkout, so a cgroup default refuses there rather than moving the lane
+out of the form where Sapling can take its store lock; the older coercions
+stand, and a root project still coerces an Eden lane to userns, where the
+view exists and only store-reading Sapling commands don't work. A coordinator
+project box isn't a lane, so none of this reaches it: its isolation comes
+from `--box-isolation` alone. A write-sandbox lane whose harness can't enter the view it was
+given refuses at launch too, instead of dying on every spawn. Launches
+without the opt-in keep their old behaviour, a recorded isolation is a spelled
+one so revive and restore don't move a lane that already stands, and the
+Python edition still refuses `write_sandbox` outright.
+
 An **Eden slot** works in its checkout, not its slot directory (#3195
 agentctl-eden-slot-launch). Wrkslots names the mount and the landing
 directory in its `shell-command` reply, in both editions and with the Rust

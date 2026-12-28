@@ -3046,7 +3046,14 @@ isolation in `rs/agentctl/src/subagents.rs`, boxed form per adapter in
 `rs/agentctl/src/harness/mod.rs`). Inside a user-namespace box every
 harness launcher's own sandbox entry fails (it sets its effective UID
 to root; the box maps no inner root), so a boxed launch must run the
-harness without that step — the box is the sandbox.
+harness without that step — the box is the sandbox. A profile's
+`write_sandbox` has to mean a view (#3490 writable-set-confinement): a
+project configured for cgroup coerces Muse, and an interactive
+Antigravity lane, to userns, refuses a form with no view by name, and
+keeps a spelled cgroup as the named exception, and won't move an Eden
+lane out of cgroup, though the older root-to-userns coercion for Eden
+stands. A coordinator project box isn't a lane and keeps its
+`--box-isolation`. Launches without the opt-in keep their old behaviour.
 
 - **Muse**: supported (#1583 boxed-muse-lane-identity). The adapter's
   boxed form runs the runtime beside the launcher with its shell
@@ -3058,14 +3065,31 @@ harness without that step — the box is the sandbox.
   Verified live: start, send, read, stop in a user-namespace box.
 - **Claude Code**: none under userns — its native binary performs the
   failing step itself, and its sandbox-disable flag refuses inside
-  the box view. Limits-only `cgroup` boxing works (no mount view).
-  Mount-sandboxed Claude Code uses root isolation (the relay below).
+  the box view. A `write_sandbox` launch given userns, or a project
+  configured for cgroup, refuses by name at launch (#3490) rather
+  than dying on every spawn or running limits-only; the refusal
+  names the root relay and the spelled cgroup exception.
+  Limits-only `cgroup` boxing still works for an ordinary slotted
+  start, and under the opt-in when it's spelled (no mount view either
+  way), and mount-sandboxed Claude Code uses root isolation (the
+  relay below).
 - **Codex**: none under userns — same launcher failure, since the
   launcher sets its effective uid to root. A runtime
   beside its launcher exists, but Codex launches through the terminal
   host, not a pane command agentctl owns; root-relay boxing is the
   current mount-sandboxed route for a pane. A headless lane owns its
   child and still doesn't get userns, for the reason the next row gives.
+  A `write_sandbox` Codex pane given userns, or a project configured
+  for cgroup, refuses by name (#3490), with the root relay and the
+  spelled cgroup exception in the message.
+- **Pi**: none in a pane either. The box doesn't share `~/.pi`, so a
+  `write_sandbox` launch refuses userns and a configured cgroup, root
+  has no Pi relay, and a spelled cgroup is the named limits-only
+  exception (#3490). Nobody has run it live in a slot yet.
+- **Antigravity**: partial and unproven live in a slot. An interactive
+  `write_sandbox` lane coerces a configured cgroup to userns, as it
+  already did from root, but nobody has drilled the serial stream
+  inside that view, so don't read the coercion as a drill.
 - **Root isolation (all three known TUIs)**: supported as a relay —
   the boxed harness line runs in the pane directly behind the slot's
   root launcher, and agentctl owns its lifecycle state
@@ -3142,7 +3166,8 @@ None of these guards changes a cell below.
   and the exec relay runs inside the box too, starting each `muse exec`
   with the same posture. An opt-in `write_sandbox` launch configured for
   root coerces to userns here, unlike a pane, because no relay stands in
-  front of a wrapper. Verified live by `scripts/headless-slot-drill.py`:
+  front of a wrapper, and one configured for cgroup coerces the same way
+  (#3490), unless the slot holds an Eden checkout or cgroup was spelled. Verified live by `scripts/headless-slot-drill.py`:
   in a disposable project the agent's own probe wrote its slot, the
   project output, its build cache and its handoffs directory, while the
   sibling slot, the primary checkout, the wrkslots control directory, the
@@ -3156,8 +3181,10 @@ None of these guards changes a cell below.
 - **Claude Code**: partial — cgroup, meaning a real slot, an owner,
   per-slot limits and its build cache, with no file-system view. Its
   binary can't enter a user namespace, so userns refuses by name at start
-  rather than dying on every spawn the way a pane launch does, and a
-  project configuring cgroup loses nothing. Takeover boxes its
+  rather than dying on every spawn. A `write_sandbox` profile on a
+  project configuring cgroup refuses too (#3490), since no view stands
+  for this form; spelling cgroup in the profile is the named exception,
+  and an ordinary slotted start loses nothing. Takeover boxes its
   interactive child on the same terms, so a human driving the session
   gets the lane's boundary rather than the host's, and an unprovable slot
   refuses the session instead of falling back.
@@ -3181,10 +3208,12 @@ None of these guards changes a cell below.
   private home layer the wrapper outside the box can't read, and resume
   and delivery recovery both read those sessions. The write-sandbox
   coercion from root is Muse's alone for the same reason.
-- **Antigravity**: partial and unproven live in a slot. It takes the
-  generic resolver, so cgroup and userns aren't refused by harness name
-  and root is, but nobody has run the serial stream inside either view;
-  don't read the absence of a refusal as a drill.
+- **Antigravity**: partial and unproven live in a slot. An ordinary
+  slotted start takes the generic resolver, so cgroup and userns aren't
+  refused by harness name and root is. A `write_sandbox` profile on a
+  cgroup project refuses (#3490), because the headless coercion is
+  Muse's alone and nobody has run the serial stream inside either
+  view; don't read the absence of a drill as one.
 - **Root isolation**: none, for every headless lane, refusing by name.
   Sudo would stay the wrapper's child with the harness below a monitor,
   and the wrapper's identity pin, process-group stop, previous-harness

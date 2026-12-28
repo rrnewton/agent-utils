@@ -9261,26 +9261,134 @@ pub(crate) fn slot_from_cwd(cwd: &Path) -> Option<(String, PathBuf)> {
     None
 }
 
+/// Why a `write_sandbox` launch can't take the cgroup form its
+/// project configured (#3490 writable-set-confinement), or `None`
+/// when a confined view stands for it and the caller should coerce
+/// to that view. `explicit` is the isolation the caller or profile
+/// spelled; a spelled `cgroup` is the named exception and never
+/// reaches here as a refusal.
+///
+/// The table is per harness because the views are. Muse has a
+/// verified userns form in both modes, and an interactive
+/// Antigravity lane already coerced from root to userns before
+/// this check existed, so cgroup coerces the same way for it in a
+/// pane. Claude Code and Codex can't enter a user namespace, Pi
+/// needs `~/.pi` shared, and a headless lane has no root relay,
+/// so no view stands for those forms; inventing a sudo launch for
+/// a Claude or Codex pane would be a worse surprise than a
+/// refusal, since root needs a trusted helper nobody asked for.
+/// An Eden slot is its own case in either mode. Cgroup is the
+/// monorepo form, since Sapling can take its store lock there, so
+/// a project default shouldn't move a lane out of it into a view
+/// that masks that store. The older coercions stand: a root
+/// project still coerces an Eden lane to userns, where the view
+/// exists and only store-reading Sapling commands don't work.
+fn write_sandbox_cgroup_refusal(harness: &str, headless: bool, eden: bool) -> Option<String> {
+    if eden {
+        return Some(
+            "the slot is an Eden slot, and cgroup is the monorepo form: a \
+             project default shouldn't move that lane into userns, which masks \
+             the backing store Sapling locks. Spell the exception with \
+             --slot-isolation cgroup (or slot_isolation in the profile) for \
+             monorepo work, spell userns for the confined view, or drop \
+             write_sandbox for that lane"
+                .to_owned(),
+        );
+    }
+    match harness {
+        "muse" => None,
+        "agy" if !headless => None,
+        "agy" => Some(
+            "nobody has drilled a headless Antigravity lane inside a view, and \
+             the headless coercion is Muse's alone. Spell --slot-isolation \
+             cgroup (or slot_isolation in the profile) as the named exception, \
+             or spell userns and drill it deliberately"
+                .to_owned(),
+        ),
+        "claude" | "codex" if !headless => Some(format!(
+            "{harness} can't enter a user namespace, since its launcher sets its \
+             effective uid to root, and agentctl won't invent a sudo launch nobody \
+             asked for. Use --slot-isolation root (or slot_isolation in the \
+             profile) for the relayed view, or spell --slot-isolation cgroup as \
+             the named exception"
+        )),
+        _ => Some(format!(
+            "no confined view stands for a {} {harness} lane, so there is nothing \
+             to coerce to. Spell --slot-isolation cgroup (or slot_isolation in \
+             the profile) as the named exception if the slot and its limits are \
+             what you want, or drop write_sandbox for that lane",
+            if headless { "headless" } else { "interactive" }
+        )),
+    }
+}
+
 /// The isolation a boxed launch may use, given the effective isolation the slot
 /// manager reported. A harness with no root relay — every harness outside
 /// [`RELAY_HARNESSES`], and Muse is inside it — can't run behind sudo, so an
 /// opt-in `write_sandbox` launch whose project config says `root` runs under
 /// `userns` instead; an explicit root request for one is still refused, as
 /// before, and a relay harness keeps root either way.
+///
+/// `write_sandbox` also has to mean a view (#3490
+/// writable-set-confinement). It used to pass a configured
+/// `cgroup` straight through, so a profile that declared it
+/// wanted a write sandbox, in a project configured for limits
+/// only, got no file-system view and no warning. Now a configured
+/// cgroup coerces to userns where that view stands and refuses by
+/// name where it doesn't, while a spelled cgroup — on the command
+/// line or in the profile — stays the named exception. A
+/// write-sandbox lane whose harness can't enter the view it was
+/// given refuses here too, rather than dying on every spawn;
+/// launches without the opt-in keep their old behaviour, since an
+/// explicit `--slot` says what it means.
 pub(crate) fn resolve_box_isolation(
     harness: &str,
     effective: &str,
-    explicit_root: bool,
+    explicit: Option<&str>,
     write_sandbox: bool,
+    eden: bool,
 ) -> Result<String> {
+    if write_sandbox && effective == "userns" && matches!(harness, "claude" | "codex" | "pi") {
+        return Err(fail(format!(
+            "a write_sandbox {harness} lane can't run under userns slot isolation \
+             (#3490 writable-set-confinement): {}",
+            if harness == "pi" {
+                "the box doesn't share ~/.pi, so Pi's sessions would be read-only \
+                 or land in a private home layer the host can't read, and Pi has \
+                 no root relay either. Spell --slot-isolation cgroup as the \
+                 named exception"
+            } else {
+                "its launcher sets its effective uid to root, which a user \
+                 namespace refuses, so the harness would die on every spawn. \
+                 Use --slot-isolation root for the relayed view, or spell \
+                 --slot-isolation cgroup as the named exception"
+            }
+        )));
+    }
     if effective == "root" && !RELAY_HARNESSES.contains(&harness) {
-        if write_sandbox && !explicit_root {
+        if write_sandbox && explicit != Some("root") && harness != "pi" {
             return Ok("userns".to_owned());
         }
         return Err(fail(format!(
-            "--slot with root isolation supports {}, not {harness:?}",
-            RELAY_HARNESSES.join(", ")
+            "--slot with root isolation supports {}, not {harness:?}{}",
+            RELAY_HARNESSES.join(", "),
+            if write_sandbox && harness == "pi" {
+                "; Pi has no view in either mode, so spell --slot-isolation \
+                 cgroup as the named exception"
+            } else {
+                ""
+            }
         )));
+    }
+    if write_sandbox && effective == "cgroup" && explicit != Some("cgroup") {
+        return match write_sandbox_cgroup_refusal(harness, false, eden) {
+            None => Ok("userns".to_owned()),
+            Some(reason) => Err(fail(format!(
+                "a write_sandbox profile met a project configured for cgroup \
+                 isolation, which is limits only and no file-system view (#3490 \
+                 writable-set-confinement), and {reason}"
+            ))),
+        };
     }
     Ok(effective.to_owned())
 }
@@ -9841,11 +9949,20 @@ pub(crate) fn slot_shell_command_request(
 /// launcher failure (#1233 headless-codex), and its relay would hide it
 /// better than either: the relay runs fine in a namespace, so the
 /// wrapper would bind the owner and look alive while every turn died.
+///
+/// A configured cgroup under `write_sandbox` follows the pane
+/// rule (#3490 writable-set-confinement): Muse coerces to the
+/// userns view it already proved, a form with no view refuses by
+/// name, and a spelled cgroup stays the named exception. Cgroup
+/// is still those lanes' headless form; what changed is that a
+/// profile asking for a write sandbox has to spell it, rather
+/// than getting limits only from a project default.
 pub(crate) fn resolve_headless_box_isolation(
     harness: &str,
     effective: &str,
-    explicit_root: bool,
+    explicit: Option<&str>,
     write_sandbox: bool,
+    eden: bool,
 ) -> Result<String> {
     if effective == "userns" && harness == "claude" {
         return Err(fail(
@@ -9873,10 +9990,20 @@ pub(crate) fn resolve_headless_box_isolation(
              the slot, its limits and its build cache with no file-system view",
         ));
     }
+    if write_sandbox && effective == "cgroup" && explicit != Some("cgroup") {
+        return match write_sandbox_cgroup_refusal(harness, true, eden) {
+            None => Ok("userns".to_owned()),
+            Some(reason) => Err(fail(format!(
+                "a write_sandbox profile met a project configured for cgroup \
+                 isolation, which is limits only and no file-system view (#3490 \
+                 writable-set-confinement), and {reason}"
+            ))),
+        };
+    }
     if effective != "root" {
         return Ok(effective.to_owned());
     }
-    if write_sandbox && !explicit_root && harness == "muse" {
+    if write_sandbox && explicit != Some("root") && harness == "muse" {
         return Ok("userns".to_owned());
     }
     Err(fail(format!(
@@ -9973,11 +10100,23 @@ pub(crate) fn resolve_slot_launch(
     // root relay, whose project config says root, runs under
     // userns. A relay harness such as Muse keeps root in a pane;
     // headless, where no relay stands, it coerces too (#3328).
-    let explicit_root = launch.isolation.as_deref() == Some("root");
+    // #3490: a configured cgroup coerces or refuses the same way,
+    // with the Eden checkout the manager just named deciding the
+    // monorepo case, since only the manager knows the slot holds
+    // one. A spelled isolation is the caller's or profile's own
+    // word and isn't second-guessed beyond the view checks.
+    let eden = shell.eden_checkout.is_some();
+    let explicit = launch.isolation.as_deref();
+    // A coordinator project box isn't a lane: it writes every slot
+    // by design, its isolation comes from --box-isolation alone,
+    // and nothing launches a harness's boxed form in one, so the
+    // lane teeth would coerce a working box into a form that dies
+    // and refuse it in flags the caller can't pass (#3490).
+    let write_sandbox = launch.write_sandbox && !launch.project_box;
     let resolved = if headless {
-        resolve_headless_box_isolation(harness, &isolation, explicit_root, launch.write_sandbox)
+        resolve_headless_box_isolation(harness, &isolation, explicit, write_sandbox, eden)
     } else {
-        resolve_box_isolation(harness, &isolation, explicit_root, launch.write_sandbox)
+        resolve_box_isolation(harness, &isolation, explicit, write_sandbox, eden)
     }?;
     let (shell, isolation) = if resolved != isolation {
         let mut coerced = launch.clone();
@@ -34175,6 +34314,13 @@ pub(crate) mod tests {
         };
         let body = match behaviour {
             "ok" => slot_reply(""),
+            // A project configured for limits only (#3490): the reply
+            // carries cgroup unless the call spelled an isolation, as
+            // wrkslots does, so a coercion's second call is visible.
+            "cgroup-config" => format!(
+                "mode=cgroup; previous=; for a in \"$@\"; do [ \"$previous\" = --isolation ] && mode=$a; previous=$a; done; case \" $* \" in *\" --box \"*) printf '{{\"command\": \"exec boxed-shell\", \"argv\": [\"boxed-shell\"], \"slot_path\": \"{0}\", \"isolation\": \"%s\"}}\n' \"$mode\" ;; *) printf '{{\"command\": \"exec boxed-shell\", \"argv\": [\"boxed-shell\"], \"slot_path\": \"{0}\", \"slot_type\": \"agent\", \"cwd\": \"{0}\", \"isolation\": \"%s\"}}\n' \"$mode\" ;; esac",
+                slot_path.display()
+            ),
             "fail" => "echo 'unknown slot s9' >&2; exit 3".to_owned(),
             "root" => slot_reply(", \"isolation\": \"root\""),
             "validate" => format!(
@@ -35196,6 +35342,38 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     }
 
     #[test]
+    fn a_write_sandbox_profile_doesnt_move_a_coordinator_project_box() {
+        // #3490's teeth are for slot lanes. A project box writes
+        // every slot by design, its isolation comes from
+        // --box-isolation alone, and nothing launches a harness's
+        // boxed form in one, so coercing a working Muse box on a
+        // cgroup project to userns would run the ordinary launcher
+        // inside a user namespace and kill it.
+        for harness in ["muse", "claude", "pi"] {
+            let fixture = Fixture::new();
+            let executable = fake_wrkslots(&fixture.root, &fixture.root, "cgroup-config");
+            let resolved = resolve_slot_launch(
+                &fixture.root.join("registry"),
+                &SlotLaunch {
+                    slot: "planner".to_owned(),
+                    project: Some(fixture.root.clone()),
+                    executable: Some(executable),
+                    project_box: true,
+                    box_cwd: Some(fixture.root.clone()),
+                    write_sandbox: true,
+                    ..SlotLaunch::default()
+                },
+                &fixture.root,
+                harness,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{harness} box refused: {error}"));
+            assert_eq!(resolved.isolation, "cgroup", "{harness}");
+            assert_eq!(resolved.shell.isolation, "cgroup", "{harness}");
+        }
+    }
+
+    #[test]
     fn root_project_box_runs_the_harness_behind_the_relay() {
         let fixture = Fixture::new();
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "root");
@@ -35348,33 +35526,186 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
         assert_eq!(slot_from_cwd(&lane.join("a-file")), None);
         // Muse is a relay harness (#1583): root stays root for it too.
         assert_eq!(
-            resolve_box_isolation("muse", "root", false, true).unwrap(),
+            resolve_box_isolation("muse", "root", None, true, false).unwrap(),
             "root"
         );
         assert_eq!(
-            resolve_box_isolation("muse", "root", true, true).unwrap(),
+            resolve_box_isolation("muse", "root", Some("root"), true, false).unwrap(),
             "root"
         );
         assert_eq!(
-            resolve_box_isolation("muse", "root", false, false).unwrap(),
+            resolve_box_isolation("muse", "root", None, false, false).unwrap(),
             "root"
         );
         assert_eq!(
-            resolve_box_isolation("claude", "root", false, true).unwrap(),
+            resolve_box_isolation("claude", "root", None, true, false).unwrap(),
             "root"
         );
         assert_eq!(
-            resolve_box_isolation("muse", "userns", false, false).unwrap(),
+            resolve_box_isolation("muse", "userns", None, false, false).unwrap(),
             "userns"
         );
         // A harness with no relay is the one that coerces, and only
         // when root came from the project's config rather than the caller.
         assert_eq!(
-            resolve_box_isolation("agy", "root", false, true).unwrap(),
+            resolve_box_isolation("agy", "root", None, true, false).unwrap(),
             "userns"
         );
-        assert!(resolve_box_isolation("agy", "root", true, true).is_err());
-        assert!(resolve_box_isolation("agy", "root", false, false).is_err());
+        assert!(resolve_box_isolation("agy", "root", Some("root"), true, false).is_err());
+        assert!(resolve_box_isolation("agy", "root", None, false, false).is_err());
+    }
+
+    #[test]
+    fn a_write_sandbox_means_a_view_or_a_refusal_in_a_pane() {
+        // #3490 writable-set-confinement. The flag used to pass a
+        // configured cgroup straight through, so a profile that
+        // declared a write sandbox got limits only and no warning.
+        use resolve_box_isolation as resolve;
+        // Muse and interactive Antigravity have a userns form, so a
+        // configured cgroup coerces; without the opt-in, and with a
+        // spelled cgroup, limits only is what the caller asked for.
+        for harness in ["muse", "agy"] {
+            assert_eq!(
+                resolve(harness, "cgroup", None, true, false).unwrap(),
+                "userns"
+            );
+            assert_eq!(
+                resolve(harness, "cgroup", Some("cgroup"), true, false).unwrap(),
+                "cgroup"
+            );
+            assert_eq!(
+                resolve(harness, "cgroup", None, false, false).unwrap(),
+                "cgroup"
+            );
+        }
+        // Claude Code and Codex have a relayed view, but agentctl
+        // won't invent a sudo launch: the refusal names root and
+        // the spelled exception. Pi and an unknown harness have no
+        // view to name.
+        for harness in ["claude", "codex"] {
+            let error = resolve(harness, "cgroup", None, true, false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("limits only"), "{harness}: {error}");
+            assert!(
+                error.contains("--slot-isolation root"),
+                "{harness}: {error}"
+            );
+            assert!(error.contains("named exception"), "{harness}: {error}");
+            assert_eq!(
+                resolve(harness, "cgroup", Some("cgroup"), true, false).unwrap(),
+                "cgroup"
+            );
+            assert_eq!(resolve(harness, "root", None, true, false).unwrap(), "root");
+        }
+        for harness in ["pi", "unknown"] {
+            let error = resolve(harness, "cgroup", None, true, false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("no confined view"), "{harness}: {error}");
+            assert_eq!(
+                resolve(harness, "cgroup", Some("cgroup"), true, false).unwrap(),
+                "cgroup"
+            );
+        }
+        // A view the harness can't enter refuses by name under the
+        // opt-in, rather than dying on every spawn. Pi no longer
+        // coerces from root into that view either.
+        for harness in ["claude", "codex", "pi"] {
+            let error = resolve(harness, "userns", None, true, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("can't run under userns"),
+                "{harness}: {error}"
+            );
+            // Without the opt-in an explicit slot keeps its old
+            // behaviour, which is what holds the editions together.
+            assert_eq!(
+                resolve(harness, "userns", None, false, false).unwrap(),
+                "userns"
+            );
+        }
+        let pi_root = resolve("pi", "root", None, true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(pi_root.contains("named exception"), "{pi_root}");
+        let pi_userns = resolve("pi", "userns", None, true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(!pi_userns.contains("relayed view"), "{pi_userns}");
+        // Eden refuses the coercion itself, in the harness that
+        // would otherwise coerce.
+        let eden = resolve("muse", "cgroup", None, true, true)
+            .unwrap_err()
+            .to_string();
+        assert!(eden.contains("Eden slot"), "{eden}");
+        assert!(eden.contains("Sapling"), "{eden}");
+        assert_eq!(
+            resolve("muse", "cgroup", Some("cgroup"), true, true).unwrap(),
+            "cgroup"
+        );
+    }
+
+    #[test]
+    fn a_write_sandbox_muse_lane_coerces_a_cgroup_project_and_eden_refuses() {
+        // #3490 at the launch path. The manager is asked again under
+        // userns, so the line the pane execs and the record's
+        // isolation can't disagree.
+        let fixture = Fixture::new();
+        let project = fixture.root.join("project");
+        let slot_path = project.join("worktrees/slots/lane1");
+        fs::create_dir_all(&slot_path).unwrap();
+        let executable = fake_wrkslots(&fixture.root, &slot_path, "cgroup-config");
+        let launch = SlotLaunch {
+            slot: "lane1".to_owned(),
+            project: Some(project.clone()),
+            executable: Some(executable),
+            write_sandbox: true,
+            ..SlotLaunch::default()
+        };
+        let resolved = resolve_slot_launch(
+            &fixture.root.join("registry"),
+            &launch,
+            &slot_path,
+            "muse",
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.isolation, "userns");
+        assert_eq!(resolved.shell.isolation, "userns");
+        let argv = fs::read_to_string(fixture.root.join("argv-cgroup-config")).unwrap();
+        assert!(argv.contains("--isolation"), "{argv}");
+        assert!(argv.lines().any(|line| line == "userns"), "{argv}");
+
+        // The same profile on an Eden slot refuses before a record,
+        // because only the manager knows the slot holds one.
+        let fixture = Fixture::new();
+        let eden = EdenSlot::new(&fixture, "cgroup");
+        let error = resolve_slot_launch(
+            &fixture.root.join("registry"),
+            &eden.launch(None, false, true),
+            &eden.mount,
+            "muse",
+            false,
+        )
+        .err()
+        .expect("an Eden write-sandbox launch refused")
+        .to_string();
+        assert!(error.contains("Eden slot"), "{error}");
+        assert!(error.contains("exception with"), "{error}");
+        assert_eq!(eden.shell_calls().len(), 1, "no coerced second call");
+        // Spelling cgroup is the exception, and it launches.
+        let resolved = resolve_slot_launch(
+            &fixture.root.join("registry"),
+            &eden.launch(Some("cgroup"), false, true),
+            &eden.mount,
+            "muse",
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.isolation, "cgroup");
+        assert_eq!(resolved.cwd, fs::canonicalize(&eden.mount).unwrap());
     }
 
     #[test]
@@ -35382,6 +35713,8 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
         // A checkout can imitate the `slots` convention inside itself,
         // and a name alone would box the lane to the project's real slot
         // of that name — one nobody was standing in.
+        // Muse runs it, since a write-sandbox Codex lane can't enter
+        // the userns view the fake manager names (#3490).
         let fixture = Fixture::new();
         let project = fixture.root.join("project");
         let real = project.join("worktrees/slots/other");
@@ -35404,7 +35737,7 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
             &registry,
             &launch(Some(directory)),
             &inner.join("sub"),
-            "codex",
+            "muse",
             false,
         )
         .err()
@@ -35431,7 +35764,7 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
             &registry,
             &launch(Some(directory)),
             &real.join("sub"),
-            "codex",
+            "muse",
             false,
         )
         .unwrap();
@@ -35440,7 +35773,7 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
         // An explicit --slot names a slot rather than a directory, so
         // the same working directory launches into it.
         let resolved =
-            resolve_slot_launch(&registry, &launch(None), &inner.join("sub"), "codex", false)
+            resolve_slot_launch(&registry, &launch(None), &inner.join("sub"), "muse", false)
                 .unwrap();
         assert_eq!(resolved.slot_path, fs::canonicalize(&real).unwrap());
         assert_eq!(resolved.cwd, fs::canonicalize(&real).unwrap());
