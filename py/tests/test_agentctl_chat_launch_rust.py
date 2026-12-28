@@ -1097,6 +1097,9 @@ def test_outer_fixture_sleeps(tmp_path):
 
 def test_killing_outer_pytest_leaves_no_chat_run(tmp_path: Path) -> None:
     """SIGKILL of the outer pytest must take the whole fixture tree down (#857)."""
+    # Built here, before the 300 s below begin: the inner run is a new process, and as the first
+    # user on a cold host it spent them all compiling (#700).
+    _binaries()
     helper = tmp_path / "test_outer_kill_helper.py"
     helper.write_text(_OUTER_KILL_HELPER)
     marker = tmp_path / "marker.json"
@@ -1104,6 +1107,7 @@ def test_killing_outer_pytest_leaves_no_chat_run(tmp_path: Path) -> None:
     env["CHAT_LAUNCH_MODULE"] = str(Path(__file__).resolve())
     env["CHAT_LAUNCH_MARKER"] = str(marker)
     env["PYTHONPATH"] = str(AU_ROOT / "py") + os.pathsep + env.get("PYTHONPATH", "")
+    said = tmp_path / "outer.log"
     outer = subprocess.Popen(
         # The inner run's temporary tree goes under this test's, so every process it starts
         # names this test's tree and `survivors` below can find it.
@@ -1111,7 +1115,7 @@ def test_killing_outer_pytest_leaves_no_chat_run(tmp_path: Path) -> None:
          "--basetemp", str(tmp_path / "inner")],
         cwd=tmp_path,
         env=env,
-        stdout=subprocess.PIPE,
+        stdout=said.open("w"),
         stderr=subprocess.STDOUT,
         text=True,
         start_new_session=True,
@@ -1157,7 +1161,9 @@ def test_killing_outer_pytest_leaves_no_chat_run(tmp_path: Path) -> None:
         return found
 
     try:
-        assert _wait_for(lambda: marker.exists(), 300), "outer pytest never launched its fixture"
+        assert _wait_for(lambda: marker.exists(), 300), (
+            f"outer pytest never launched its fixture: {said.read_text()[-2000:]}"
+        )
         record = json.loads(marker.read_text())
         outer.kill()  # SIGKILL to the pytest process only, as a killed gate step does.
         outer.wait(timeout=300)
