@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import importlib.util
 import json
@@ -3987,6 +3988,9 @@ def test_every_graph_script_runs_its_consumers(
                     for m in re.findall(r"[\w./-]+", str(s.get("cmd")))
                     if "/" in m and (REPO_ROOT / m.removeprefix("../")).is_file()})
     assert len(paths) > 30
+    # One plan per script: parse every script once, not once per plan.
+    monkeypatch.setattr(validate, "_script_references",
+                        functools.lru_cache(maxsize=None)(validate._script_references))
     for path in paths:
         monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
         monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
