@@ -562,7 +562,7 @@ def _short_cluster_words() -> str:
 
     said: list[str] = []
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("-h", action="store_true")
+    parser.add_argument("-h", "--help", action="store_true")
     parser.error = said.append  # type: ignore[assignment,method-assign]
     parser.parse_args(["-hx"])
     assert "x" in said[0]
