@@ -12,7 +12,7 @@ pub const VENDOR_MIN_SPEED: f64 = 0.7;
 pub const VENDOR_MAX_SPEED: f64 = 1.2;
 
 /// The paces read-aloud can be delivered at with [`Stretch`] making up what the vendor refuses.
-/// Measured, not guessed: see the table in `README.md` (Reading pace).
+/// Measured, not guessed: see the table under "Reading pace" in the guide.
 pub const PACING: crate::speech::Pacing =
     crate::speech::Pacing::percent(50, 200).sped_up_above(120);
 
