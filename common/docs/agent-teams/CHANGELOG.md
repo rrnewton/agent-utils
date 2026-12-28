@@ -5,6 +5,30 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.9.1] - 2026-12-28
+
+### Fixed
+
+After two security reviews, for a cloud machine that was taken over:
+
+- An uplink refuses a message whose reply would go to anybody but its sender,
+  header fields that are not single words, `hold` and `resume`, bodies that are
+  not text, lifetimes over 7 days, and IDs that belong to another host. The
+  header line now starts with the machine it came from.
+- The hourly limit also counts messages the coordinator could not take.
+- `use_user_ssh_config` cannot be combined with `uplink`.
+- `machine remove` leaves a host alone that is reached by another route, and
+  `machine add` stops before any change when the name is taken.
+- The machine record, which may name a login, is private.
+- One exchange with another host ends after `answer_timeout_seconds` (default
+  120), its answer is bounded, and at most 20 lines of ssh's messages are
+  logged for each session.
+
+### Changed
+
+- Topics, supersedes and rates count for each sending team and host, no longer
+  for the team on all its hosts together.
+
 ## [0.9.0] - 2026-12-28
 
 ### Added

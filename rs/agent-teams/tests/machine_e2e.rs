@@ -52,9 +52,11 @@ const SYSTEMCTL: &str = r#"#!/bin/sh
 # Fake systemctl --user: runs the unit's ExecStart with its Environment.
 root=@ROOT@; shift; verb=$1; shift
 echo "$verb $*" >> "$root/systemctl.log"
+# Only the shell that started the service signals it: this asks and waits.
 stop() {
-  [ -s "$root/unit.pid" ] && kill -TERM "$(cat "$root/unit.pid")" 2>/dev/null
-  : > "$root/unit.pid"
+  [ -e "$root/unit.on" ] || return 0
+  : > "$root/unit.stop"
+  while [ -e "$root/unit.on" ]; do sleep 0.05; done
 }
 case "$verb" in
   restart) stop
@@ -62,10 +64,20 @@ case "$verb" in
     run=$(sed -n 's/^ExecStart=//p' "$unit")
     sed -n 's/^Environment="\(.*\)"$/\1/p' "$unit" > "$root/unit.env"
     while IFS= read -r pair; do export "$pair"; done < "$root/unit.env"
-    $run >> "$root/unit.log" 2>&1 &
-    echo $! > "$root/unit.pid";;
+    : > "$root/unit.on"
+    (
+      $run & service=$!
+      while [ -d "$root" ] && [ ! -e "$root/unit.stop" ] && kill -0 "$service"; do
+        sleep 0.05
+      done
+      kill -TERM "$service"
+      wait "$service"
+      # The request first: it must not reach the next service.
+      [ -e "$root/unit.stop" ] && mv "$root/unit.stop" "$root/unit.stopped"
+      mv "$root/unit.on" "$root/unit.off"
+    ) >> "$root/unit.log" 2>&1 &;;
   disable) stop;;
-  is-active) [ -s "$root/unit.pid" ] && kill -0 "$(cat "$root/unit.pid")" 2>/dev/null;;
+  is-active) [ -e "$root/unit.on" ];;
 esac
 "#;
 
@@ -192,14 +204,12 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         // The fake service of this test, when it still runs.
-        if let Some(pid) = self
-            .read("unit.pid")
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|pid| *pid > 1)
-        {
-            let _ = Command::new("kill").args(["--", &pid.to_string()]).status();
+        if self.exists("unit.on") {
+            let _ = std::fs::write(self.root.join("unit.stop"), "");
+            let asked = Instant::now();
+            while self.exists("unit.on") && asked.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -328,7 +338,7 @@ fn a_plan_changes_nothing_and_apply_connects_both_ways() {
     assert!(world.json(CLOUD_TEAMS)["hosts"]["home"].is_null());
     assert!(world.json(HOME_TEAMS)["hosts"]["cloud-1"].is_null());
     assert_eq!(world.json(HOME_DECLARATION)["accepts_from"], json!([]));
-    assert_eq!(world.read("unit.pid"), "", "the service is stopped");
+    assert!(!world.exists("unit.on"), "the service is stopped");
 }
 
 #[test]
@@ -433,4 +443,43 @@ fn an_outage_is_noticed_and_the_log_names_no_address() {
     });
     let log = world.read("unit.log");
     assert!(!log.contains("cloud.example.net"), "{log}");
+}
+
+/// Review point 1: a host already known by another route is left alone by a
+/// refused `add` and by the `remove` after it, on either side.
+#[test]
+fn an_older_host_of_the_same_name_survives() {
+    let older = |host: &str| {
+        json!({"schema": "agent-teams-teams/v1",
+            "hosts": {host: {"routes": ["older"]}},
+            "teams": {"crew": {"primary": host,
+                "entries": [{"host": host, "contacts": [{"kind": "host"}]}]}}})
+        .to_string()
+    };
+    let world = World::new();
+    std::fs::create_dir_all(world.root.join("home/.config/agent-teams")).expect("config");
+    world.write(HOME_TEAMS, &older("cloud-1"));
+    let before = world.files();
+    let (code, out) = world.add(&APPLY);
+    assert_eq!(code, 2, "{out}");
+    assert_eq!(world.files(), before, "{out}");
+
+    let world = World::new();
+    std::fs::create_dir_all(world.root.join("cloud/.config/agent-teams")).expect("config");
+    world.write(CLOUD_TEAMS, &older("home"));
+    let (code, out) = world.add(&APPLY);
+    assert_eq!(code, 2, "{out}");
+    let (code, out) = world.run(&["machine", "remove", "cloud-1", "--apply"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(world.read(CLOUD_TEAMS), older("home"));
+    assert_eq!(world.read(KEYS), THEIRS);
+}
+
+/// Review point 4: the owner's login on the machine is nobody else's to read.
+#[test]
+fn the_record_is_private() {
+    let world = World::new();
+    let (code, out) = world.add(&APPLY);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(world.mode(RECORD), 0o600);
 }

@@ -13,7 +13,7 @@
 //! refuses, and answers with states only, never with this host's paths.
 
 use crate::jsonfile::{DataError, DataResult};
-use crate::ledger::{list_entries, read_entry, PeerAuth};
+use crate::ledger::{read_entry, PeerAuth};
 use crate::route::{AttemptOutcome, Route};
 use crate::timeutil::{now_unix_ms, parse_rfc3339_ms};
 use serde_json::{json, Value};
@@ -34,6 +34,13 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 16_384;
 const MAX_ENVELOPE_OVERHEAD_BYTES: usize = 4_096;
 /// Longest body a route may configure.
 const MAX_BODY_BYTES_LIMIT: usize = 65_536;
+/// What a machine may send: reports, questions and answers. `hold` and
+/// `resume` direct another team's work, whatever an accept rule allows.
+pub const KINDS: [&str; 3] = ["info", "request", "reply"];
+/// Longest lifetime accepted; an hour is left for unequal clocks.
+const MAX_LIFETIME_MS: i64 = (7 * 24 + 1) * 3_600_000;
+/// Hand-overs an hour for each allowed message: a waiting one tries again.
+const TRIES_PER_MESSAGE: u64 = 20;
 /// Requests answered per minute; above it home stops reading for a while.
 const FRAMES_PER_MINUTE: usize = 120;
 /// How long the machine waits for one answer.
@@ -68,6 +75,14 @@ impl UplinkPolicy {
             return Ok(None);
         };
         let bad = |what: &str| DataError::new("route", format!("route {name:?}: uplink {what}"));
+        // The owner's ssh settings may forward an agent or a port, and
+        // the machine at the other end is not trusted.
+        if raw
+            .get("use_user_ssh_config")
+            .is_some_and(|value| value != &json!(false))
+        {
+            return Err(bad("cannot be combined with use_user_ssh_config"));
+        }
         let object = uplink.as_object().ok_or_else(|| bad("must be an object"))?;
         if let Some(key) = object.keys().find(|key| {
             !["teams", "per_hour", "max_body_bytes", "comment", "notes"].contains(&key.as_str())
@@ -151,7 +166,10 @@ pub fn read_frame_bounded(
 }
 
 /// One line of at most `max` bytes, without its newline.
-fn read_line_bounded(reader: &mut impl BufRead, max: usize) -> std::io::Result<Option<String>> {
+pub(crate) fn read_line_bounded(
+    reader: &mut impl BufRead,
+    max: usize,
+) -> std::io::Result<Option<String>> {
     let mut bytes = Vec::new();
     let read = reader
         .by_ref()
@@ -242,34 +260,27 @@ impl Gate<'_> {
         if !self.senders.contains(&sender) {
             return refused("this host's teams file has no such team on that machine");
         }
-        if crate::envelope::to_agent(envelope).is_some() {
-            return refused("an uplink reaches the coordinator only, not a named agent");
-        }
         if envelope.get("relay_trace").is_some_and(|trace| {
             !(trace.is_null() || trace.as_array().is_some_and(|list| list.is_empty()))
         }) {
             return refused("an uplink carries only the machine's own messages");
         }
-        let body = envelope["body"].as_str().unwrap_or_default();
-        if body.len() > self.policy.max_body_bytes {
-            return refused(&format!(
-                "the body has {} bytes, the limit is {}",
-                body.len(),
-                self.policy.max_body_bytes
-            ));
-        }
-        let mut header = envelope.clone();
-        header["body"] = json!("");
-        if header.to_string().len() > MAX_ENVELOPE_OVERHEAD_BYTES {
-            return refused("the message header is too long");
-        }
         let now_ms = now_unix_ms();
-        match envelope["not_after"].as_str().and_then(parse_rfc3339_ms) {
-            None => return refused("the message has no usable not_after"),
-            Some(not_after) if past_replay_horizon(not_after, now_ms) => {
-                return refused("the message is more than 30 days past its not_after");
-            }
-            Some(_) => {}
+        if let Err(why) = check_content(envelope, self.policy.max_body_bytes, now_ms) {
+            return refused(&why);
+        }
+        // The ID is a digest over the sender, its host and its key, so this
+        // machine cannot take one that belongs to the same team elsewhere.
+        let expected = crate::envelope::message_id_with_agents(
+            &sender,
+            self.peer,
+            &format!("{team}@{}", self.this_host),
+            envelope["key"].as_str().unwrap_or_default(),
+            crate::envelope::from_agent(envelope),
+            None,
+        );
+        if id != expected {
+            return refused("the message ID does not belong to this message");
         }
         // Policy before the ledger, which records every refusal it makes:
         // a machine must not be able to fill this host's state with them.
@@ -282,11 +293,20 @@ impl Gate<'_> {
         if !accepted {
             return refused("the receiving team does not accept this sender or kind");
         }
-        let recorded = read_entry(self.state, team, id);
-        if recorded.as_ref().is_some_and(|entry| !self.owns(entry)) {
-            return refused("this message ID belongs to another machine");
+        match read_entry(self.state, team, id) {
+            Some(entry) if !self.owns(&entry) => {
+                return refused("this message ID belongs to another machine");
+            }
+            // A claim cut off half way is the only one that needs a hand-over.
+            Some(entry) if crate::ledger::entry_state(&entry) != "claimed" => {
+                if entry["body_sha256"] != envelope["body_sha256"] {
+                    return refused("this message ID was used for another text");
+                }
+                return json!({"outcome": "known", "state": entry["state"], "detail": ""});
+            }
+            _ => {}
         }
-        if recorded.is_none() && self.over_rate(team, &sender, id, now_ms) {
+        if !self.within_rate(team, &sender, id, now_ms) {
             return json!({
                 "outcome": "undeliverable", "state": "deferred",
                 "detail": format!(
@@ -332,45 +352,145 @@ impl Gate<'_> {
         json!({"outcome": answer["outcome"], "state": answer["state"], "detail": detail})
     }
 
-    /// Whether this machine used up its hour. Counted on the durable
-    /// ledger, so a reconnect or restart does not start a new allowance.
-    fn over_rate(&self, team: &str, sender: &str, id: &str, now_ms: i64) -> bool {
-        let via = self.via();
+    /// Whether message `id` may be handed over now. Every ID handed over is
+    /// written down first, delivered or not, so neither an unavailable
+    /// coordinator nor a new session lifts the limit.
+    fn within_rate(&self, team: &str, sender: &str, id: &str, now_ms: i64) -> bool {
+        let path = self
+            .state
+            .join("uplinks")
+            .join(format!("{}.json", self.peer));
+        let mut usage: Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null);
         let since = now_ms - 3_600_000;
-        let recent: usize = self
-            .policy
-            .teams
-            .iter()
-            .map(|team| {
-                list_entries(self.state, team)
-                    .iter()
-                    .filter(|entry| {
-                        entry["via"].as_str() == Some(via.as_str())
-                            && entry["recorded_at"]
-                                .as_str()
-                                .and_then(parse_rfc3339_ms)
-                                .is_some_and(|at| at >= since)
-                    })
-                    .count()
-            })
-            .sum();
-        if (recent as u64) < self.policy.per_hour {
-            return false;
+        let recent_at = |at: &Value| at.as_i64().is_some_and(|at| (since..=now_ms).contains(&at));
+        let mut recent = usage["recent"].as_object().cloned().unwrap_or_default();
+        recent.retain(|_, at| recent_at(at));
+        let mut tries = usage["tries"].as_u64().unwrap_or(0);
+        let mut tries_since = usage["tries_since"].clone();
+        if !recent_at(&tries_since) {
+            tries = 0;
+            tries_since = json!(now_ms);
         }
-        // One notice per sender and day, told by the watcher.
-        crate::ledger::note_rate_paced(
-            self.state,
-            team,
-            &format!("{sender}@{}", self.peer),
-            id,
-            &format!(
-                "paced: {recent} messages from machine {} in the last hour, limit {}; the machine keeps the rest and tries again",
-                self.peer, self.policy.per_hour
-            ),
-            now_ms,
-        );
-        true
+        let known = recent.contains_key(id);
+        let within = (known || (recent.len() as u64) < self.policy.per_hour)
+            && tries < self.policy.per_hour.saturating_mul(TRIES_PER_MESSAGE);
+        let mut noted = usage["noted"].clone();
+        if within {
+            tries += 1;
+            if !known {
+                recent.insert(id.to_string(), json!(now_ms));
+            }
+        } else if recent_at(&noted) {
+            return false;
+        } else {
+            noted = json!(now_ms);
+            // The notice itself comes once a day for each sender.
+            crate::ledger::note_rate_paced(
+                self.state,
+                team,
+                &format!("{sender}@{}", self.peer),
+                id,
+                &format!(
+                    "paced: machine {} used up its {} messages an hour; it keeps the rest and tries again",
+                    self.peer, self.policy.per_hour
+                ),
+                now_ms,
+            );
+        }
+        usage =
+            json!({"recent": recent, "tries": tries, "tries_since": tries_since, "noted": noted});
+        // What cannot be counted is not handed over.
+        crate::machine::write_file(&path, usage.to_string().as_bytes(), 0o600).is_ok() && within
     }
+}
+
+/// Everything home asks of a message's content. `send` on the machine asks
+/// the same first, so nothing is queued that home would refuse for good.
+pub fn check_content(envelope: &Value, max_body_bytes: usize, now_ms: i64) -> Result<(), String> {
+    if crate::envelope::to_agent(envelope).is_some() {
+        return Err("an uplink reaches the coordinator only, not a named agent".to_string());
+    }
+    plain_header(envelope)?;
+    let Some(body) = envelope["body"].as_str() else {
+        return Err("the body is not text".to_string());
+    };
+    if body.len() > max_body_bytes {
+        return Err(format!(
+            "the body has {} bytes, the limit is {max_body_bytes}; send a shorter text that points at a file or commit",
+            body.len()
+        ));
+    }
+    let mut header = envelope.clone();
+    header["body"] = json!("");
+    if header.to_string().len() > MAX_ENVELOPE_OVERHEAD_BYTES {
+        return Err("the message header is too long".to_string());
+    }
+    match envelope["not_after"].as_str().and_then(parse_rfc3339_ms) {
+        None => Err("the message has no usable not_after".to_string()),
+        Some(not_after) if past_replay_horizon(not_after, now_ms) => {
+            Err("the message is more than 30 days past its not_after".to_string())
+        }
+        Some(not_after) if not_after > now_ms + MAX_LIFETIME_MS => {
+            Err("the message lives longer than 7 days".to_string())
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// Check every field the machine controls that a reader sees or that steers
+/// an answer. Words only, so none can read as a further field.
+fn plain_header(envelope: &Value) -> Result<(), &'static str> {
+    let word = |value: &Value, max: usize| {
+        value.as_str().is_some_and(|text| {
+            (1..=max).contains(&text.len())
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    };
+    let from = &envelope["from"];
+    let reply_to = &envelope["reply_to"];
+    if !envelope["kind"]
+        .as_str()
+        .is_some_and(|kind| KINDS.contains(&kind))
+    {
+        return Err("a machine may send info, request and reply only");
+    }
+    if !envelope["topic"].is_null() && !word(&envelope["topic"], 64) {
+        return Err("a topic is one word of letters, digits, '.', '_' and '-', at most 64");
+    }
+    if !envelope["not_after"].as_str().is_some_and(|text| {
+        text.len() <= 40
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b"TZ:.+-".contains(&b))
+    }) {
+        return Err("the message has no usable not_after");
+    }
+    let named = !from["agent"].is_null();
+    let role = if named { "team-speaker" } else { "coordinator" };
+    if (named && !word(&from["agent"], 64)) || from["role"].as_str() != Some(role) {
+        return Err("the message names its agent in an unusual way");
+    }
+    // `reply` goes where this says: back to the sender, nowhere else.
+    if reply_to["team"] != from["team"]
+        || reply_to["host"] != from["host"]
+        || reply_to["agent"] != from["agent"]
+    {
+        return Err("a reply to this message would not go back to its sender");
+    }
+    let link = &reply_to["in_reply_to"];
+    if !link.is_null()
+        && !link
+            .as_str()
+            .is_some_and(crate::envelope::peer_id_is_renderable)
+    {
+        return Err("the message answers an unusable message ID");
+    }
+    Ok(())
 }
 
 fn refused(detail: &str) -> Value {

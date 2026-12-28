@@ -647,6 +647,7 @@ fn write_terminal(
         "state": entry_state_name,
         "body_sha256": envelope.get("body_sha256"),
         "sender": envelope_sender(envelope),
+        "from_host": envelope["from"]["host"],
         "key": envelope.get("key"),
         "not_after": envelope.get("not_after"),
         "created_at": envelope.get("created_at"),
@@ -1273,7 +1274,7 @@ fn accept_checked_with(
         let recent = list_entries(ctx.state, team)
             .iter()
             .filter(|entry| {
-                entry.get("sender").and_then(Value::as_str) == Some(sender.as_str())
+                same_origin(entry, &sender, from_host)
                     && entry
                         .get("recorded_at")
                         .and_then(Value::as_str)
@@ -1316,7 +1317,8 @@ fn accept_checked_with(
     // topic started `superseded` and was never delivered (#2420 R7). It is delivered, the
     // warning first: "superseded by <newer id>: reconfirm before acting".
     if let Some(topic) = envelope["topic"].as_str() {
-        if let Some((newer, newer_id)) = newest_on_topic(ctx.state, team, &sender, topic) {
+        if let Some((newer, newer_id)) = newest_on_topic(ctx.state, team, &sender, from_host, topic)
+        {
             let order = (created_ms, envelope["from"]["seq"].as_i64().unwrap_or(0));
             if order < newer {
                 warnings.head.push(superseded_warning(&newer_id));
@@ -1546,6 +1548,7 @@ fn newest_on_topic(
     state: &Path,
     team: &str,
     sender: &str,
+    host: &str,
     topic: &str,
 ) -> Option<((i64, i64), String)> {
     let dir = ledger_dir(state, team);
@@ -1566,7 +1569,7 @@ fn newest_on_topic(
             "claimed" | "accepted" | "typing" | "presented" | "delivered"
         );
         if !taken
-            || value.get("sender").and_then(Value::as_str) != Some(sender)
+            || !same_origin(&value, sender, host)
             || value.get("topic").and_then(Value::as_str) != Some(topic)
         {
             continue;
@@ -1592,11 +1595,24 @@ fn newest_on_topic(
     newest
 }
 
+/// Whether a ledger entry came from `sender` on `host`. One team may have
+/// agents on several hosts; topics, supersedes and rates count for each
+/// host alone, so a cloud machine has no say over the team's other mail.
+/// An entry of an older build may not name its host; it matches any.
+fn same_origin(entry: &Value, sender: &str, host: &str) -> bool {
+    entry["sender"].as_str() == Some(sender)
+        && entry["envelope"]["from"]["host"]
+            .as_str()
+            .or_else(|| entry["from_host"].as_str())
+            .is_none_or(|known| known == host)
+}
+
 /// Mark older undelivered messages this one supersedes with `superseded_by` (sections 12.1,
 /// 12.2); they are still delivered, with that warning first (#2420 R7).
 fn apply_supersede(ctx: &AcceptContext<'_>, envelope: &Value) -> DataResult<()> {
     let team = &ctx.declaration.team;
     let sender = envelope_sender(envelope);
+    let host = envelope["from"]["host"].as_str().unwrap_or_default();
     let topic = envelope["topic"].as_str();
     let supersedes: Vec<String> = envelope["supersedes"]
         .as_array()
@@ -1632,14 +1648,14 @@ fn apply_supersede(ctx: &AcceptContext<'_>, envelope: &Value) -> DataResult<()> 
         }
         let same_topic = topic.is_some()
             && other.get("topic").and_then(Value::as_str) == topic
-            && other.get("sender").and_then(Value::as_str) == Some(sender.as_str())
+            && same_origin(&other, &sender, host)
             && other
                 .get("created_at")
                 .and_then(Value::as_str)
                 .and_then(parse_rfc3339_ms)
                 .unwrap_or(0)
                 < my_created;
-        let named = other.get("sender").and_then(Value::as_str) == Some(sender.as_str())
+        let named = same_origin(&other, &sender, host)
             && other
                 .get("key")
                 .and_then(Value::as_str)

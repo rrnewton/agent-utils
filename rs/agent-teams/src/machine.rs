@@ -20,9 +20,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Kinds a machine may send home: reports, questions and answers, but no
-/// `hold` or `resume`, which direct another team's work.
-const KINDS_HOME: [&str; 3] = ["info", "request", "reply"];
 /// Kinds home may send to the machine.
 const KINDS_MACHINE: [&str; 5] = ["info", "request", "hold", "resume", "reply"];
 /// Where the machine's route to home lives, under its `routes.d`.
@@ -153,7 +150,8 @@ impl Admin<'_> {
         command.args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]);
         command.args(["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15"]);
         // The machine is not trusted: it gets no agent and no port of ours.
-        command.args(["-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes"]);
+        command.args(["-o", "ForwardAgent=no", "-o", "ForwardX11=no"]);
+        command.args(["-o", "ClearAllForwardings=yes"]);
         command
     }
 
@@ -399,7 +397,7 @@ fn look(admin: &Admin<'_>, registry: &str) -> DataResult<Seen> {
 const PROGRAM: &str = ".local/share/agent-teams/bin/agent-teams";
 
 /// Create or replace a file through a temporary one beside it.
-fn write_file(path: &Path, bytes: &[u8], mode: u32) -> DataResult<()> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8], mode: u32) -> DataResult<()> {
     let dir = path.parent().unwrap_or(Path::new("/"));
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -492,21 +490,21 @@ fn join_teams(place: &Place, home: &str, team: &str, other: &str, host: Value) -
     Ok(())
 }
 
-/// Take `other` out of `teams.json` again.
-fn leave_teams(place: &Place, team: &str, other: &str) -> DataResult<bool> {
+/// Take `other` out of `teams.json` again, if it is there by `route`, which
+/// only this setup writes. A host reached another way is not ours to remove.
+fn leave_teams(place: &Place, team: &str, other: &str, route: &str) -> DataResult<bool> {
     if !place.teams_file.exists() {
         return Ok(false);
     }
     let mut raw = read_json(&place.teams_file)?;
-    let before = raw.clone();
+    if raw["hosts"][other]["routes"] != json!([route]) {
+        return Ok(false);
+    }
     if let Some(hosts) = raw["hosts"].as_object_mut() {
         hosts.shift_remove(other);
     }
     if let Some(list) = raw["teams"][team]["entries"].as_array_mut() {
         list.retain(|entry| entry["host"].as_str() != Some(other));
-    }
-    if raw == before {
-        return Ok(false);
     }
     write_json_atomic(&place.teams_file, &raw)?;
     Ok(true)
@@ -671,11 +669,9 @@ pub fn side(place: &Place, verb: &str, request: &Value) -> DataResult<Value> {
             if remove_file(&place.config.join("routes.d").join(HOME_ROUTE_FILE))? {
                 done.push("route to home deleted");
             }
-            if leave_teams(place, &team, &home)? {
+            if leave_teams(place, &team, &home, HOME_ROUTE)? {
                 done.push("home taken out of teams.json");
-            }
-            if refuse(place, &team, &format!("{team}@{home}"))? {
-                done.push("home's mail no longer accepted");
+                refuse(place, &team, &format!("{team}@{home}"))?;
             }
             Ok(json!({"done": done}))
         }
@@ -876,6 +872,14 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
             record["team"]
         )));
     }
+    if place.teams_file.exists() {
+        let known = &read_json(&place.teams_file)?["hosts"][name];
+        if !known.is_null() && known["routes"] != json!([route_name(name)]) {
+            return Err(stop(format!(
+                "teams.json already reaches a host {name} by another route; choose another name"
+            )));
+        }
+    }
     let declaration_path = place.declaration(&request.team);
     let mut declaration = match (&request.home_registry, declaration_path.exists()) {
         (_, true) => read_json(&declaration_path)?,
@@ -893,7 +897,7 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
     accept(
         &mut declaration,
         &format!("{}@{name}", request.team),
-        &KINDS_HOME,
+        &crate::uplink::KINDS,
     )?;
     crate::model::parse_declaration(declaration.clone())?;
     let admin = Admin {
@@ -952,11 +956,10 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
     }
 
     // The record first: `remove` can then clean up after any failure.
-    write_json_atomic(
-        &record_path,
-        &json!({"schema": "agent-teams-machine/v1", "name": name, "team": request.team,
-            "ssh": request.ssh, "ssh_config": request.ssh_config, "program": program}),
-    )?;
+    // Private, for it may name the owner's login there.
+    let record = json!({"schema": "agent-teams-machine/v1", "name": name, "team": request.team,
+        "ssh": request.ssh, "ssh_config": request.ssh_config, "program": program});
+    write_file(&record_path, format!("{record:#}\n").as_bytes(), 0o600)?;
     if named.is_some() {
         write_file(
             &place.config.join("host"),
@@ -1156,8 +1159,9 @@ pub fn remove(place: &Place, name: &str, apply: bool) -> DataResult<i32> {
             left.push(format!("here: {}: {e}", path.display()));
         }
     }
-    leave_teams(place, team, name)?;
-    refuse(place, team, &format!("{team}@{name}"))?;
+    if leave_teams(place, team, name, &route_name(name))? {
+        refuse(place, team, &format!("{team}@{name}"))?;
+    }
     if left.is_empty() {
         remove_file(&place.record(name))?;
         println!("Removed.");
@@ -1287,12 +1291,12 @@ pub fn check(place: &Place, name: Option<&str>, as_json: bool) -> DataResult<i32
             config: record["ssh_config"].as_str(),
         };
         let request = json!({"name": name, "home": place.host, "team": record["team"]});
-        match ask_side(
-            &admin,
-            record["program"].as_str().unwrap_or_default(),
-            "check",
-            &request,
-        ) {
+        let program = record["program"].as_str().unwrap_or_default();
+        if !plain_path(program) {
+            row("the record is usable", false, "`machine add` again");
+            continue;
+        }
+        match ask_side(&admin, program, "check", &request) {
             Err(e) => row("the owner's ssh access works", false, &e),
             Ok(there) => {
                 row(

@@ -2272,19 +2272,9 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     } else {
         default_ttl
     };
-    // Home refuses a longer body for good, so say it before queueing.
-    if !route_defs.is_empty() && route_defs.iter().all(|def| def.driver == "uplink") {
-        let limit = crate::uplink::body_limit(&route_defs);
-        if body.len() > limit {
-            return Err(err(
-                "too-large",
-                format!(
-                    "the message has {} bytes, {to_host} accepts {limit}; nothing was queued: send a shorter text that points at a file or commit",
-                    body.len()
-                ),
-            ));
-        }
-    }
+    let uplink_body_limit = (!route_defs.is_empty()
+        && route_defs.iter().all(|def| def.driver == "uplink"))
+    .then(|| crate::uplink::body_limit(&route_defs));
     // Replies get at least 24 hours by default (#770): the messages that
     // expired in the relay-fallback incident were mostly replies waiting
     // out a down route, and a relayed reply must also survive the
@@ -2355,6 +2345,14 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     // one-bot-per-team mapping (the documented weaker mode).
     if crate::relay::own_public_key(&globals.state, &from_team, &globals.host).is_some() {
         let _ = crate::relay::sign_envelope(&globals.state, &mut envelope);
+    }
+    if let Some(limit) = uplink_body_limit {
+        if let Err(why) = crate::uplink::check_content(&envelope, limit, now_ms) {
+            return Err(err(
+                "refused",
+                format!("{to_host} would refuse this, so nothing was queued: {why}"),
+            ));
+        }
     }
     let mut proof = json!({
         "sender": sender, "proof": proof_kind, "host": globals.host,
@@ -5203,12 +5201,12 @@ fn uplink_run(
         .map(|(name, _)| name)
         .collect();
     let peer = match hosts.as_slice() {
-        [one] if **one != globals.host => (*one).clone(),
+        [one] if **one != globals.host && crate::model::valid_host_name(one) => (*one).clone(),
         _ => {
             return Err(err(
                 "usage",
                 format!(
-                    "route {:?} has an uplink, so exactly one other host in teams.json must list it",
+                    "route {:?} has an uplink, so exactly one other host with a plain name in teams.json must list it",
                     route.name
                 ),
             ));
@@ -5364,6 +5362,9 @@ fn open_uplink(route: &crate::route::SshRoute, peer: &str) -> Result<OpenUplink,
     Err(failed)
 }
 
+/// Lines of ssh's messages kept from one session.
+const SSH_LOG_LINES: usize = 20;
+
 /// Pass on what ssh says, without the machine's address: this ends in a
 /// service's log.
 fn log_without_address(stderr: impl std::io::Read, address: &str) {
@@ -5374,9 +5375,9 @@ fn log_without_address(stderr: impl std::io::Read, address: &str) {
         .map_or(address, |(host, _)| host)
         .trim_matches(['[', ']']);
     let mut reader = BufReader::new(stderr);
-    loop {
+    for _ in 0..SSH_LOG_LINES {
         let mut line = Vec::new();
-        match (&mut reader).take(4_096).read_until(b'\n', &mut line) {
+        match (&mut reader).take(300).read_until(b'\n', &mut line) {
             Ok(n) if n > 0 => {
                 let text = String::from_utf8_lossy(&line);
                 let text = if bare.is_empty() {
@@ -5384,11 +5385,24 @@ fn log_without_address(stderr: impl std::io::Read, address: &str) {
                 } else {
                     text.replace(bare, "<address>")
                 };
+                let is_address = |word: &str| {
+                    word.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != ':')
+                        .parse::<std::net::IpAddr>()
+                        .is_ok()
+                };
+                let text: Vec<&str> = text
+                    .split_whitespace()
+                    .map(|word| if is_address(word) { "<address>" } else { word })
+                    .collect();
+                let text = text.join(" ");
                 eprintln!("ssh: {}", crate::envelope::escape_field(text.trim_end()));
             }
             _ => return,
         }
     }
+    eprintln!("ssh: more lines left out");
+    // Keep reading, or a full pipe would stall the session.
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
 }
 
 /// Retry this host's deferred mail once, beside the session that just

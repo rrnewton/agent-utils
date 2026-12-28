@@ -382,7 +382,8 @@ string.
   and `--to-agent` isn't honoured until that host is upgraded. Replies
   from that old build still reach the lieutenant here, by the reply link.
 - Topics, supersede, rate limits, backpressure and stranded-mail
-  notices stay team-wide. A lieutenant's topic can supersede the
+  notices stay team-wide on each sending host. A lieutenant's topic can
+  supersede the
   coordinator's, both share one rate and one outbox count, and notices
   go to the team, which means the coordinator reads them.
 
@@ -500,7 +501,8 @@ Drivers are built in (`local`, `ssh`, `command`, `uplink`); routes are data.
 
 - `local` — built in; `serve` as a child process on this host.
 - `ssh` — fields: `target`, `user`, `identity`, `known_hosts`,
-  `connect_timeout_seconds` (default 10), `use_user_ssh_config`,
+  `connect_timeout_seconds` (default 10), `answer_timeout_seconds` (default
+  120, for one whole exchange), `use_user_ssh_config`,
   `link.mode` (`none` default, `on-demand`, `persistent`; with
   `use_user_ssh_config` the owner's own master and `Control*` settings
   apply and are never overridden — agent-teams' managed socket is only for
@@ -588,21 +590,30 @@ What home lets the machine do, whatever the machine claims:
 - three requests: `ping`, `accept` and `receipt`. No `probe` and no `fence`;
 - mail to the coordinators of the listed `teams` only, never to a named
   agent, another host, or a third host's mail passed on;
+- `info`, `request` and `reply`, never `hold` or `resume`, whatever an accept
+  rule allows. Topics and agent names are single words;
+- answers that go back to the sender: a message whose reply address is
+  anybody else is refused;
 - mail from teams that home's `teams.json` places on that machine, and that
   the receiving declaration accepts. `link run` reads the files at its start:
   restart it after a change;
 - receipts of its own messages, as a state only;
-- `per_hour` messages (default 30), counted on the ledger, so a restart does
-  not reset it. The rest waits at the sender and the coordinator gets one
+- `per_hour` messages (default 30), counted in a file, delivered or not, so
+  neither a restart nor an absent coordinator lifts it. The rest waits at the sender and the coordinator gets one
   notice a day for each sender;
-- bodies up to `max_body_bytes` (default 16384, at most 65536). A longer one is
-  refused by `send` on the machine, before it is queued. Keep the two routes'
-  numbers equal.
+- text bodies up to `max_body_bytes` (default 16384, at most 65536) and a
+  lifetime up to 7 days. Keep the two routes' numbers equal.
 
-A refusal writes nothing on home. A delivered message says `report from an
-agent on machine cloud-1, not from the owner or a user`, so a reader never
-takes it for an instruction by a person. An unusable `uplink` value is an
-error, never a default.
+`send` on the machine checks the same and queues nothing home would refuse.
+
+A refusal writes nothing on home. The header line of a delivered message starts
+with `report from an agent on machine cloud-1, not from the owner or a user`.
+The body is still free text and may claim anything: read it as a report. The
+machine may share home's team name; topics, supersedes and rates count for each
+host alone. An unusable `uplink` value is an error, never a default, and
+`use_user_ssh_config` cannot be combined with it, because your ssh settings may
+forward keys. A machine that stops reading can delay `link down`; stopping the
+service always ends the session.
 
 ### Adding and removing a cloud machine
 
@@ -638,13 +649,15 @@ ping, which wakes nobody. For the service to survive a logout, the account needs
 `loginctl enable-linger`.
 
 It stops, before changing anything, when the host key is unknown or differs from
-the pinned one, when the alias uses a jump host, or when `agentctl` or the
-registry is missing there. Running `add` again repairs a setup, moves unnamed
+the pinned one, when the alias uses a jump host, when `teams.json` already knows
+another host of that name, or when `agentctl` or the registry is missing there. Running `add` again repairs a setup, moves unnamed
 mail to another `--agent`, or brings this host's version to the machine.
 
 `machine remove` stops the service, deletes key, route and pinned host key, and
-takes out exactly its own line and settings on both sides. Agents keep running
-and message history stays. When the machine does not answer, it does the part
+takes out exactly its own key line, host entry and accept rule on both sides. A
+host of that name reached by another route is left alone. On the machine the
+program, its name for itself and the team's declaration stay, as do message
+history and running agents. When the machine does not answer, it does the part
 here, names what is left there, and exits 1; without the deleted key that line
 opens nothing. `machine list` asks no machine. The machine never holds a key or
 an address of this host.

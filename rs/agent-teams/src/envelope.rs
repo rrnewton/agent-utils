@@ -487,7 +487,13 @@ fn render_plain(
         .and_then(Value::as_str)
         .unwrap_or("?");
     let id = envelope.get("id").and_then(Value::as_str).unwrap_or("?");
-    let mut meta = format!("kind {}; ", escape_field(kind));
+    // Over an uplink the origin comes before anything the machine wrote.
+    let from_machine = via.starts_with("uplink:");
+    let mut meta = String::new();
+    if from_machine {
+        meta.push_str(&format!("{}; ", escape_field(proof_note)));
+    }
+    meta.push_str(&format!("kind {}; ", escape_field(kind)));
     // The speaker's name belongs here, on the line the receiver
     // renders, and never in the tag: relay admission compares a post's
     // tag against the receiver's own tag for the envelope. A signed
@@ -503,12 +509,11 @@ fn render_plain(
     }
     // Every interpolated field is peer-supplied: escaped, so none can
     // break the line or forge a header inside it (#2566 review).
-    meta.push_str(&format!(
-        "expires {}; {}; via {}",
-        escape_field(not_after),
-        escape_field(proof_note),
-        escape_field(via)
-    ));
+    meta.push_str(&format!("expires {}; ", escape_field(not_after)));
+    if !from_machine {
+        meta.push_str(&format!("{}; ", escape_field(proof_note)));
+    }
+    meta.push_str(&format!("via {}", escape_field(via)));
     let body = envelope.get("body").and_then(Value::as_str).unwrap_or("");
     let (rendered_body, escape) = escape_body_lines(body);
     let escaped_line = if escape.is_clean() {

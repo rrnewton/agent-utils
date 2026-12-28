@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 /// How one attempt over a host route ended (design section 10.2).
 #[derive(Debug, Clone)]
@@ -81,14 +83,17 @@ pub fn banner(host: &str) -> String {
 /// Read the banner line from a serve child; `None` ends the attempt as
 /// not-delivered.
 fn read_banner(reader: &mut impl BufRead) -> Option<String> {
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(n) if n > 0 && line.starts_with("agent-teams-serve/1 ready ") => {
-            Some(line.trim().to_string())
-        }
-        _ => None,
-    }
+    let line = crate::uplink::read_line_bounded(reader, 1_024).ok()??;
+    line.starts_with("agent-teams-serve/1 ready ")
+        .then_some(line)
 }
+
+/// Longest answer read from another host.
+const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+/// How long a child may still run after its answer.
+const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Default `answer_timeout_seconds`: how long one exchange may take.
+pub const DEFAULT_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Write one length-prefixed frame: `<verb>\n<len>\n<payload>`.
 fn write_frame(writer: &mut impl Write, verb: &str, payload: &Value) -> std::io::Result<()> {
@@ -118,33 +123,79 @@ pub fn read_frame(reader: &mut impl BufRead) -> Option<(String, Value)> {
     Some((verb.trim().to_string(), payload))
 }
 
-fn run_child_verb(mut child: Child, verb: &str, payload: &Value) -> AttemptOutcome {
-    let Some(stdout) = child.stdout.take() else {
+/// Where an exchange with a deadline stands.
+const WAITING: u8 = 0;
+const SENDING: u8 = 1;
+const GIVEN_UP: u8 = 2;
+
+/// [`exchange`] with a deadline: the other host may be broken or hostile.
+/// The exchange has its own thread, because a process the child started can
+/// hold the pipes open after the child itself is killed.
+fn run_child_verb(
+    mut child: Child,
+    verb: &str,
+    payload: &Value,
+    limit: std::time::Duration,
+) -> AttemptOutcome {
+    let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
         let _ = child.kill();
-        return AttemptOutcome::NotDelivered("serve child has no stdout".to_string());
+        let _ = child.wait();
+        return AttemptOutcome::NotDelivered("serve child has no pipes".to_string());
     };
+    let stage = Arc::new(AtomicU8::new(WAITING));
+    let (sender, outcome) = std::sync::mpsc::channel();
+    let (verb, payload, shared) = (verb.to_string(), payload.clone(), Arc::clone(&stage));
+    std::thread::spawn(move || {
+        let _ = sender.send(exchange(stdout, stdin, &verb, &payload, &shared));
+    });
+    let outcome = outcome.recv_timeout(limit).unwrap_or_else(|_| {
+        // Whoever moves the stage first decides whether anything was sent.
+        match stage.compare_exchange(WAITING, GIVEN_UP, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => AttemptOutcome::NotDelivered(
+                "no serve banner in time; envelope never sent".to_string(),
+            ),
+            Err(_) => AttemptOutcome::Ambiguous("no answer in time".to_string()),
+        }
+    });
+    if matches!(outcome, AttemptOutcome::Answered(_)) {
+        // Let it end by itself, but not for ever.
+        let answered = std::time::Instant::now();
+        while answered.elapsed() < limit.min(EXIT_GRACE) {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    outcome
+}
+
+fn exchange(
+    stdout: std::process::ChildStdout,
+    mut stdin: std::process::ChildStdin,
+    verb: &str,
+    payload: &Value,
+    stage: &AtomicU8,
+) -> AttemptOutcome {
     let mut reader = BufReader::new(stdout);
     if read_banner(&mut reader).is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
         return AttemptOutcome::NotDelivered("no serve banner; envelope never sent".to_string());
     }
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        return AttemptOutcome::Ambiguous("serve child has no stdin".to_string());
-    };
+    if stage
+        .compare_exchange(WAITING, SENDING, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return AttemptOutcome::NotDelivered("given up before sending".to_string());
+    }
     if write_frame(&mut stdin, verb, payload).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
         return AttemptOutcome::Ambiguous("frame write failed after the banner".to_string());
     }
     drop(stdin);
-    let mut answer = String::new();
-    if reader.read_line(&mut answer).unwrap_or(0) == 0 {
-        let _ = child.wait();
+    let Ok(Some(answer)) = crate::uplink::read_line_bounded(&mut reader, MAX_ANSWER_BYTES) else {
         return AttemptOutcome::Ambiguous("no answer after the envelope was sent".to_string());
-    }
-    let _ = child.wait();
+    };
     match serde_json::from_str::<Value>(answer.trim()) {
         Ok(value) => AttemptOutcome::Answered(value),
         Err(e) => AttemptOutcome::Ambiguous(format!("unreadable answer: {e}")),
@@ -190,7 +241,7 @@ impl Route for LocalRoute {
             .stderr(Stdio::null())
             .spawn();
         match child {
-            Ok(child) => run_child_verb(child, verb, payload),
+            Ok(child) => run_child_verb(child, verb, payload, DEFAULT_ANSWER_TIMEOUT),
             Err(e) => AttemptOutcome::NotDelivered(format!("local serve failed to start: {e}")),
         }
     }
@@ -291,6 +342,8 @@ pub struct SshRoute {
     /// Failures before the link reads down (`link.down_after_failures`,
     /// default 3); fewer read degraded.
     pub link_down_after_failures: u32,
+    /// How long one exchange may take (`answer_timeout_seconds`).
+    pub answer_timeout: std::time::Duration,
     /// Maximum envelope bytes this route accepts.
     pub max_envelope_bytes: Option<usize>,
 }
@@ -365,6 +418,11 @@ impl SshRoute {
                 .filter(|n| (1..=100).contains(n))
                 .unwrap_or(u64::from(DEFAULT_LINK_DOWN_AFTER_FAILURES))
                 as u32,
+            answer_timeout: raw
+                .get("answer_timeout_seconds")
+                .and_then(Value::as_u64)
+                .filter(|n| (1..=3_600).contains(n))
+                .map_or(DEFAULT_ANSWER_TIMEOUT, std::time::Duration::from_secs),
             max_envelope_bytes: raw
                 .get("capabilities")
                 .and_then(|c| c.get("max_envelope_bytes"))
@@ -457,10 +515,11 @@ impl Route for SshRoute {
             .args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            // Never read, so never a pipe that can fill up and stall ssh.
+            .stderr(Stdio::null())
             .spawn();
         match child {
-            Ok(child) => run_child_verb(child, verb, payload),
+            Ok(child) => run_child_verb(child, verb, payload, self.answer_timeout),
             Err(e) => AttemptOutcome::NotDelivered(format!("ssh failed to start: {e}")),
         }
     }
@@ -584,7 +643,7 @@ impl Route for CommandRoute {
                 Err(e) => AttemptOutcome::Ambiguous(format!("command route failed: {e}")),
             };
         }
-        run_child_verb(child, verb, payload)
+        run_child_verb(child, verb, payload, DEFAULT_ANSWER_TIMEOUT)
     }
 }
 
