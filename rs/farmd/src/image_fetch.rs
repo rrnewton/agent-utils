@@ -360,7 +360,7 @@ impl ImageFetcher {
         let _ = std::fs::remove_file(&path);
         loaded?;
         if !store.present()?.contains(digest) {
-            return Err("The image isn't the one the job names, so it isn't used.".into());
+            return Err("The image isn't the one the job names, so it isn't used. If this computer already holds the same image in another packing, remove that copy with `podman rmi`.".into());
         }
         eprintln!("farmd worker: image {} is ready", &digest[..12]);
         Ok(())

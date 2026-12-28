@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.68.0] - 2026-12-29
+
+### Added
+
+- Each computer says whether the drive with the farm's data is encrypted: yes, no or unknown. The fleet page shows it. On a Windows PC without encryption the worker says how to turn it on and to save the recovery key first. farmd changes nothing itself. The Windows part asks Explorer, because Microsoft's documented way needs an administrator; anything but a clear yes is not counted as one.
+- A laptop whose drive is not encrypted takes no jobs, as if its owner had paused it, and says why. "Unknown" only shows a warning.
+- New computers can wait for approval: `adv token mint` and `mint-pairing` take `--waiting`. Such a computer can only `ping`; it gets no job, image or file until `adv token approve --id ID`. The server log and the fleet page name those that wait. Computers registered earlier stay as they are.
+- `reserved-labels.json` in the server's state directory maps a label to the worker ids that may carry it, so no computer can name itself, say, a build machine. The server drops the label from all others.
+- A job that no owner allows says "waits: no machine takes this team's jobs".
+- The server log names a request that kept the farm waiting for more than a second.
+
+### Fixed
+
+- Requests the server was too busy for are also counted when they come over the web address, and an absent web address counts as `backend-unreachable`.
+- When a computer already holds a job's image in another packing, the worker says so and what to do.
+
 ## [0.67.6] - 2026-12-28
 
 - The Windows program builds again: 0.67.4 and 0.67.5 had a server-only type that Windows never uses. Nothing else changed.

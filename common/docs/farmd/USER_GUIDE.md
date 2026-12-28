@@ -2084,6 +2084,27 @@ measurement and the farm-specific identifier shared by workers on this
 Linux installation. The worker hashes the machine ID (or boot ID when
 unavailable) with the server key. No process or file names are sent.
 
+The fleet page also shows whether the drive with the farm's data is encrypted,
+so that a thief can't read it. farmd looks once an hour and changes nothing.
+On Windows it reads the state of the drive that holds the WSL disk file; WSL
+itself doesn't encrypt that file. "Unknown" means Windows gave no clear answer.
+A suspended BitLocker counts as "No".
+A laptop with "No" takes no new jobs until the drive is encrypted; with
+"Unknown" it goes on and only warns.
+
+### New computers wait for approval
+
+With `farmd adv token mint-pairing --waiting ...` (or `mint --waiting`) the
+operator hands out a code whose computer can only answer `ping`. It gets no
+job, image or file. The server log says `NEW COMPUTER REGISTERED`, and the
+fleet page lists it. `farmd adv token approve --state DIR --id ID` lets it in,
+`token revoke` turns it away. A known computer that registers again keeps
+working with its old token until the new one is approved.
+
+`reserved-labels.json` in the state directory names the labels only the
+operator gives, for example `{"build": ["build-box"]}`. A list that can't be
+read lets nobody carry any label.
+
 CPU percentages cover all Linux cores. Under WSL they cover the Linux
 virtual machine. CPU spent in the worker's idle job cgroups counts as
 background. The rest of busy time counts as foreground. Short-lived scopes

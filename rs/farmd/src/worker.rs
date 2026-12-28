@@ -2803,6 +2803,10 @@ pub fn run_with_token_file(
         ad.cached_oci_digests = probes.cached_oci_digests.clone();
         ctx.fetcher.hide_withheld(&mut ad.cached_oci_digests);
         ad.self_report = probes.self_report.clone();
+        if let Some(why) = ad.self_report.as_ref().and_then(SelfReport::at_risk) {
+            // As if paused: what runs goes on, nothing new is taken.
+            (ad.vetoed, ad.can_claim, ad.pause_note) = (true, false, Some(why.into()));
+        }
         if let Some(report) = &ad.self_report {
             if saved_report.as_ref() != Some(report) {
                 match report.save(&ctx.cfg.state_dir) {

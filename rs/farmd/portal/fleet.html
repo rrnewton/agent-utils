@@ -477,7 +477,7 @@
         tile("GPU TFLOPS", l.gpu_workers_with_tflops ? figure(l.gpu_tflops) : "—",
           l.gpu_workers_with_tflops ? `${figure(l.gpu_tflops_allocated)} in use by jobs`
             : l.gpu_workers ? "not declared by any worker" : "no GPU workers online"),
-        tile("Jobs running", figure(l.jobs_running), `${figure(l.jobs_queued)} queued`));
+        tile("Jobs running", figure(l.jobs_running), `${figure(l.jobs_queued)} queued${l.jobs_held ? `, ${figure(l.jobs_held)} held back` : ""}`));
       $("gpu-note").textContent = missing > 0
         ? `GPU TFLOPS covers ${l.gpu_workers_with_tflops} of ${l.gpu_workers} online GPU workers: the others don't declare gpu_tflops in their worker config.`
         : "";
@@ -488,6 +488,7 @@
           text: w.online ? "Online" : `Offline, seen ${span(data.now_ms - w.last_seen_ms)} ago` })],
         ["farmd version", false, (w) => w.self_report ? w.self_report.version : "—"],
         ["Updates", false, updates],
+        ["Drive encrypted", false, (w) => ({ yes: "Yes", no: "No" }[w.self_report && w.self_report.disk_encrypted] || "Unknown")],
         ["Activity", false, (w) => !w.online ? "—" : w.working ? `Working (${w.jobs_running})` : w.paused ? "Paused" : "Idle"],
         ["CPU cores", true, (w) => figure(w.cpu_millicores / 1000, 1)],
         ["RAM", true, (w) => figure(gib(w.memory_bytes), 1) + " GB"],
@@ -496,7 +497,9 @@
         ["Runs", false, jobs],
         ["Labels", false, (w) => w.labels.join(", ") || "—"],
       ], data.workers, "No workers registered yet.");
-      const notes = data.workers.flatMap(attention);
+      const notes = (data.waiting_for_approval || []).map((id) => el("li", {}, el("code", { text: id }),
+        " is new and waits for approval by the farm's operator. Until then it gets no jobs."))
+        .concat(data.workers.flatMap(attention));
       $("attention").replaceChildren(...notes);
       $("attention").hidden = !notes.length;
       const first = (data.page - 1) * data.page_size;
