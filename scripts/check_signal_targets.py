@@ -452,7 +452,9 @@ class _PythonScanner:
         for index, line_text in enumerate(text.splitlines()):
             if not re.search(r"(^|\s|[;&|(])kill\b|::kill(?:pg)?\(|process\.kill\(|os\.kill\(", line_text):
                 continue
-            for kind in _line_violations(line_text, self.path, guarded=False):
+            for kind in _line_violations(
+                line_text, guarded=False, test_or_script=is_test_or_script(self.path)
+            ):
                 self.violations.append(
                     Violation(self.path, offset + index + 1, kind, line_text.strip()[:160])
                 )
@@ -639,15 +641,19 @@ _EXTERNAL_ASSIGN = re.compile(
 )
 
 
-def _line_violations(line: str, path: str, *, guarded: bool) -> list[str]:
+def _line_violations(line: str, *, guarded: bool, test_or_script: bool) -> list[str]:
     # Constant-target patterns run on the line with quoted strings removed,
     # so a message naming `kill(0, SIGTERM)` is not read as a send. Parent
     # patterns also run on the raw line, so an embedded snippet in a string
     # (`os.kill(os.getppid(), ...)`) is still refused.
-    code_line = _QUOTED.sub('""', line)
     kinds: list[str] = []
+    # Every pattern in _LINE_PATTERNS spells `kill` (the self-test holds them
+    # to it), so a line without the word is not tried against each of them.
+    if "kill" not in line:
+        return [KIND_BROADCAST] if _UNSEPARATED_GROUP.search(line) else kinds
+    code_line = _QUOTED.sub('""', line)
     for kind, pattern in _LINE_PATTERNS:
-        if kind == KIND_EXTERNAL and not is_test_or_script(path):
+        if kind == KIND_EXTERNAL and not test_or_script:
             continue
         if kind in (KIND_PARENT, KIND_BROADCAST) and guarded:
             continue
@@ -667,6 +673,7 @@ def scan_lines_text(text: str, path: str) -> list[Violation]:
     guard_indent: int | None = None
     external_names: set[str] = set()
     compared_names: set[str] = set()
+    test_or_script = is_test_or_script(path)
     for index, raw_line in enumerate(text.splitlines(), start=1):
         stripped = raw_line.strip()
         if stripped.startswith(("//", "#", "*", "/*")):
@@ -683,9 +690,9 @@ def scan_lines_text(text: str, path: str) -> list[Violation]:
         assign = _EXTERNAL_ASSIGN.search(line)
         if assign:
             external_names.add(assign.group(1))
-        for kind in _line_violations(line, path, guarded=guarded):
+        for kind in _line_violations(line, guarded=guarded, test_or_script=test_or_script):
             violations.append(Violation(path, index, kind, stripped[:160]))
-        if is_test_or_script(path):
+        if test_or_script and "kill" in line:
             for name in sorted(external_names):
                 if name in compared_names:
                     continue
@@ -1141,6 +1148,13 @@ def self_test() -> int:
     remaining, stale = apply_allowlist(violations, entries)
     if not remaining or not stale:
         print("self-test FAIL: allowlist leaked to another file or hid staleness", file=sys.stderr)
+        return 1
+
+    # Lines without the word are skipped, so a pattern that does not need it
+    # would never be tried there.
+    wordless = [pattern.pattern for _, pattern in _LINE_PATTERNS if "kill" not in pattern.pattern]
+    if wordless:
+        print(f"self-test FAIL: line patterns without the word kill: {wordless}", file=sys.stderr)
         return 1
 
     print("check-signal-targets --self-test: PASSED")
