@@ -1952,6 +1952,10 @@ fn unanswered(e: &str) -> bool {
         "busy",
         "transaction-lock-timeout",
         "https-error",
+        "https-unavailable",
+        "overall deadline",
+        "timed out reading",
+        "https-protocol: truncated",
     ]
     .iter()
     .any(|start| e.starts_with(start))
@@ -6266,9 +6270,12 @@ fn execute(
             } else {
                 None
             };
+            // One end for all outputs together, or a silent farm would hold the place once for each.
+            let upload_end = Instant::now() + patience;
             for (out, bytes) in got {
                 artifact_bytes = Some(artifact_bytes.unwrap_or(0) + bytes.len() as u64);
-                if let Err(e) = until_answered(patience, "upload", || {
+                let left = upload_end.saturating_duration_since(Instant::now());
+                if let Err(e) = until_answered(left, "upload", || {
                     ctx.call(
                         "upload",
                         json!({"job_id": job.id, "generation": generation, "path": out}),
@@ -6357,7 +6364,13 @@ mod tests {
         });
         assert_eq!((answer, asked), (Ok("there"), 3));
 
-        for refusal in ["artifact-cap: too much", "stale-generation: 2", "bad-x: y"] {
+        for refusal in [
+            "artifact-cap: too much",
+            "stale-generation: 2",
+            "bad-x: y",
+            "server-auth: pinned server_key mismatch",
+            "unauthorized: /wire answered HTTP 403",
+        ] {
             let mut asked = 0;
             let answer: Result<(), _> = until_answered(long, "test", || {
                 asked += 1;
@@ -6372,6 +6385,91 @@ mod tests {
         });
         assert!(answer.unwrap_err().starts_with("transaction-lock-timeout"));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The farm's web address during a restart: the proxy answers 502 while the
+    /// server is away, and the server may leave between the two steps of a request.
+    #[test]
+    fn a_worker_on_the_web_address_asks_again_during_a_restart() {
+        use base64::Engine;
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let id = crate::https_wire::hex_lower(key.verifying_key().as_bytes());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/farm-api/v1", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let mut seen = vec![];
+            // What each connection gets: away, away, challenge, away, slow, challenge, answer.
+            for step in ["502", "503", "ok", "504", "late", "ok", "ok"] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut raw = vec![];
+                let mut buf = [0u8; 4096];
+                let (head, body) = loop {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let want: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if n == 0 || body.len() >= want {
+                        break (head.to_string(), body.to_string());
+                    }
+                };
+                let wire = head.lines().next().unwrap().contains("/wire");
+                seen.push((step, wire));
+                let (status, answer) = match step {
+                    "late" => {
+                        std::thread::sleep(Duration::from_millis(1500));
+                        continue;
+                    }
+                    "ok" if wire => (
+                        200,
+                        json!({"ok": true, "body": {"there": 1}, "blob_b64": base64::engine::general_purpose::STANDARD.encode("bytes")}).to_string(),
+                    ),
+                    "ok" => {
+                        let asked: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let msg =
+                            format!("farmd/https-challenge/v1\n{}", asked["challenge"].as_str().unwrap());
+                        let sig = crate::https_wire::hex_lower(&key.sign(msg.as_bytes()).to_bytes());
+                        (200, json!({"server_key": id, "domain_signature": sig}).to_string())
+                    }
+                    away => (away.parse().unwrap(), "<html>Bad Gateway</html>".into()),
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+            seen
+        });
+        let id = crate::https_wire::hex_lower(
+            SigningKey::from_bytes(&[7; 32]).verifying_key().as_bytes(),
+        );
+        let ask = |server_key: &str| {
+            crate::https_wire::https_request(
+                &url,
+                server_key,
+                Some("t"),
+                "upload",
+                json!({}),
+                b"out",
+                Duration::from_secs(1),
+            )
+        };
+        let (body, blob) = until_answered(Duration::from_secs(60), "test", || ask(&id)).unwrap();
+        assert_eq!((body, blob), (json!({"there": 1}), b"bytes".to_vec()));
+        let seen = served.join().unwrap();
+        assert_eq!(seen[3], ("504", true), "{seen:?}");
+        assert_eq!(seen[6], ("ok", true), "{seen:?}");
     }
 
     #[test]

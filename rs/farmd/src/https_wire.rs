@@ -585,6 +585,17 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// The web server in front of the farm answers in its place while the farm
+/// server restarts. That is no answer from the farm, and it is worth asking again.
+fn answered_by_farm(status: u16, endpoint: &str) -> Result<(), String> {
+    if matches!(status, 502..=504) {
+        return Err(format!(
+            "https-unavailable: {endpoint} answered HTTP {status}, the farm server is away"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_server_challenge(
     base_url: &str,
     server_key: &str,
@@ -603,6 +614,7 @@ pub(crate) fn verify_server_challenge(
         deadline,
         16 * 1024,
     )?;
+    answered_by_farm(status, "/challenge")?;
     if status != 200 {
         return Err(format!("server-auth: /challenge answered HTTP {status}"));
     }
@@ -678,8 +690,12 @@ pub(crate) fn https_request(
         left,
         8 * 1024 * 1024,
     )?;
-    let v: Value = serde_json::from_slice(&resp_bytes)
-        .map_err(|e| format!("https-protocol: HTTP {status} invalid JSON from /wire: {e}"))?;
+    let v: Value = serde_json::from_slice(&resp_bytes).map_err(|e| {
+        // The farm's own 503 is JSON and says why.
+        answered_by_farm(status, "/wire").err().unwrap_or_else(|| {
+            format!("https-protocol: HTTP {status} invalid JSON from /wire: {e}")
+        })
+    })?;
     if v["ok"].as_bool() != Some(true) {
         let err = v["error"]
             .as_str()
@@ -743,7 +759,7 @@ fn random_fill(buf: &mut [u8]) -> Result<(), String> {
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
