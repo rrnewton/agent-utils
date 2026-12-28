@@ -5,6 +5,10 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.67.6] - 2026-12-28
+
+- The Windows program builds again: 0.67.4 and 0.67.5 had a server-only type that Windows never uses. Nothing else changed.
+
 ## [0.67.5] - 2026-12-28
 
 - A worker that reaches the farm over its web address also asks again while the server is away: when the web server in front answers 502, 503 or 504, when an answer takes too long, and when it breaks off. In 0.67.4 only workers on a direct connection did. A wrong server key is still refused at once.
