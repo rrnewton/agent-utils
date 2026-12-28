@@ -51,6 +51,9 @@ teardown, disk pressure on a local host cannot shed work to fresh machines.
   disk or its clean bill (section 7).
 - **I10, the fake is the contract.** A real backend may add verbs. It may not
   weaken a refusal the fake proves.
+- **I11, count before you ask.** A row naming the establish operation exists
+  before the backend reserve call, so there is no window in which bytes exist
+  that nobody counts.
 
 ## 3. The adapter surface
 
@@ -80,8 +83,8 @@ identity is the owner's question, not a lane's to probe (section 9).
 
 ```rust
 pub enum Step {
-    Egress, Reserve, Ready, PinBuild, WriteDeclaration, WriteLease,
-    StartReaper, CreateSlot, DeliverBrief,           // establish, in order
+    Egress, Intent, Reserve, Ready, PinBuild, WriteDeclaration,
+    WriteLease, StartReaper, CreateSlot, DeliverBrief,   // establish, in order
     Export, Delete, Verify, ConfirmGone,             // teardown, in order
 }
 
@@ -110,6 +113,14 @@ pub trait Backend {
 }
 ```
 
+Admission-type refusals at `ready` and `create_slot` are the admission design's,
+not remote synonyms: `reservation-budget-exceeded` (pool and class, arithmetic with
+every encumbrance class, largest admissible request, holders) and its pause-by-doubt
+refusal, which names the evidence that is missing instead of reporting a budget
+problem nobody proved. Only conditions with no local analogue (`IdentityDenied`,
+`LeaseTooShort`, `NotReady`, `BuildMismatch`, `ReaperAbsent`, `PublicRepoNoEgress`,
+`RowWriteFailed` and the outputs-stranded outcome) carry new names.
+
 `Refusal { step, reason, detail }` always carries the step, so the user reads
 "refused at create_slot: unbacked reservation, pool cache needs 40 GiB, node can
 back 31 GiB; left behind: declaration and lease files (deleted), reservation
@@ -118,13 +129,18 @@ held until 09:00 ET". `reason` is a closed enum; tests match it, not text.
 ### Declaration
 
 ```text
-Declaration { incarnation, lane, owner, slot_bytes, state_bytes, cache_bytes,
-              outputs_bytes, eden_bytes (0 if unused),
-              enforcement: Quota | Image | ObserveOnly{reason, expires} }
+Declaration { incarnation, owner, purpose, allocations: [Allocation] }
+Allocation  { category: slot | state | cache | outputs | eden,
+              pool_id, requested_bytes,
+              enforcement: Quota | Image | ObserveOnly{reason, expires},
+              backing: { class judged at admission, image identity } }
 ```
 
-`ObserveOnly` without a recorded reason and expiry is refused. A lane is never
-recorded with a writable set the node cannot enforce.
+Enforcement and backing belong to each allocation: one lane can hold a quota'd
+slot beside an observe-only cache, and a quota on a sparse image is still
+ledger-only backing. Categories may share one pool, so nothing may sum them as
+if each were a filesystem. `ObserveOnly` without a recorded reason and expiry is
+refused. A lane is never recorded with a writable set the node cannot enforce.
 
 ## 4. The sequence, and one deliberate reordering
 
@@ -142,16 +158,26 @@ slot yet" as normal. The cold reviewer should judge this reordering.
 | Step | What proves it | Refusal reasons | Unwind if a later step fails |
 |---|---|---|---|
 | Egress | the egress plan (section 8), decided before anything is reserved | `PublicRepoNoEgress` | nothing |
-| Reserve | a Reservation with a platform expiry; the census row is written here | `IdentityDenied`, `LeaseTooShort`, `OverCap` | none possible: row `unwound-held-unreleased` until the platform expiry |
-| Ready | a Node with id, boot id, clock offset and measured free bytes | `NotReady` (a session id is not a machine), `EvidenceMissing` | same |
+| Intent | the intent row, carrying the establish operation id, is durable on disk before the backend is called | `RowWriteFailed` (nothing reserved, so nothing to count) | tombstone the row |
+| Reserve | a Reservation with a platform id and expiry; the row moves from intent to reserved | `IdentityDenied`, `LeaseTooShort`, `OverCap` (definitive: the row is tombstoned); an ambiguous outcome (timeout, disconnect after the call left) leaves the row standing as `reservation: unknown` | none possible: the reservation stays held until the platform expiry |
+| Ready | a Node with id, boot id, clock offset and measured free bytes | `NotReady` (a session id is not a machine), `pause-by-doubt` | same |
 | PinBuild | the node reports the pinned build id | `BuildMismatch` (names expected and actual) | same |
 | WriteDeclaration, WriteLease | files exist on the node and read back, incarnation matches | `NodeWriteFailed` | delete the files, verify |
 | StartReaper | the node timer exists and its next fire is before the lease end | `ReaperAbsent` | delete the files, verify |
-| CreateSlot | node admission: summed declaration against backed bytes; a creation manifest is written before the first directory | `UnbackedReservation` (names the pool arithmetic), `EvidenceMissing` | delete by manifest, verify |
+| CreateSlot | node admission: summed declaration against backed bytes; a creation manifest is written before the first directory | `reservation-budget-exceeded` (names the pool arithmetic), `pause-by-doubt` | delete by manifest, verify |
 | DeliverBrief | only after all of the above | `DeliveryFailed` (ambiguous: record, never resend blind) | lane stays; lease runs |
 
 An unwind never claims what it cannot do: past Reserve the reservation stays
 held, and both the row and the refusal text say so.
+
+**The backend may not honour our operation id.** The establish operation id makes
+our own retries idempotent (the row and the node files carry it), but nothing
+known about the cloud create verb says it accepts an idempotency key, so a
+retried create after an ambiguous outcome could provision a second machine. The
+adapter therefore never retries a create blind. It records `reservation:
+unknown`, looks for the incarnation id in the session title (a start can already
+set the title template, so the title can carry it), adopts a match, and
+otherwise raises one ask. That lookup is unverified against the real tool.
 
 ## 5. Lease arithmetic, and where each number comes from
 
@@ -253,39 +279,120 @@ stopped: reservation state unknown; census row kept
 
 ## 7. The census row, and incarnation
 
-One JSON file per incarnation under `.agentctl/placement/census/<lane>/`
-(`<incarnation>.json`; a collection that grows gets its own directory),
-schema `agentctl-remote-disk-census/v1`:
+The coordinator's record of a placed lane is a mirror of node facts plus
+observations. It is not the ledger (the node's own sidecars stay authoritative
+for node admission) and not the census (which derives its rows from this
+record). Three objects stay apart inside it: the placement lifecycle, one
+allocation entry per node sidecar, and the observations that say how each number
+was judged.
+
+One file per incarnation at `.agentctl/placement/census/<incarnation>.json`: a
+flat directory of its own, with no lane name in the path, since a lane name there
+only invites reuse confusion. Exact keys, strict types and fail-closed loading, as
+the sidecar has them. The only place an unknown key may live is an opaque
+`extensions` object, because counting depends on every other key.
 
 ```text
-{ incarnation, lane, owner, backend, machine, boot_id, state, enforcement,
-  lease: { ours, platform, effective },
-  pools: [{ name, declared_bytes, exclusive_bytes, apparent_bytes,
-            charge_basis: "exclusive", attribution: provable|inferred|unattributed }],
-  left_behind, remaining, receipts, operation_id, node_reported_at,
-  doubt_since, recorded_at }
-state: reserved -> live -> salvaging -> deleted-unverified -> deleted-verified
-       -> held-unreleased{until} -> gone
-       (failure branches: unwound-held-unreleased, outputs-stranded, unknown)
+{ schema: "agentctl-remote-lane-row/v1", rule_version,
+  incarnation, establish_op_id,
+  owner: { kind, registry, agent, slot, run_id },   // the admission design's exact-key record
+  purpose: "#3484 remote-lane-placement",
+  backend, platform: { reservation_id, session_id, machine_id, boot_id },
+
+  // four axes, so no single enum erases history
+  placement:   { phase: intent | reserved | ready | declared | live | salvaging
+                        | torn-down | refused, delivered_at },
+  reservation: { state: held | gone | unknown, held_until, last_inspect, doubt_since },
+  export:      { state: none | exported | refused | partial | stranded, operation_id,
+                 receipts: [{ ref, sha256 }],
+                 left_behind: [{ path, bytes }], remaining: [{ path, bytes, reason }] },
+  teardown:    { disk: not-started | pending-delete | deleted-unverified
+                       | deleted-verified, proof },
+
+  lease:  { ours, platform, effective, revision,
+            margin: { salvage, delete, verify, skew }, renewal_rule },
+  policy: { path, digest },
+  plans:  { egress: EgressPlan, build_pin, base_commit, dirty },
+
+  allocations: [{
+      reservation_id, pool_id, kind, category, path,       // pool_id is the node-local pool
+      identity: { device, fs_uuid, inode, mount_id, subvolume_id },  // where they exist
+      state: reserved | live | pending-delete,             // as the node sidecar has it
+      face_bytes, ceiling_bytes, limit_bytes,              // Bytes | Gap
+      allocated, referenced, exclusive,                    // Bytes | Gap
+      enforcement, backing: { class, image },
+      attribution: provable | inferred | unattributed }],
+
+  observation: { node_revision, node_reported_at, observed_at },
+  recorded_at, tombstoned_at, extensions: {} }
 ```
 
-The row is created at Reserve, before any slot exists, so a crash leaves bytes
-counted. It is removed only by `confirm_gone == Yes`. It reports exclusive and
-apparent bytes separately and says which one a charge uses. `owner` is the
-identity the ledger owner record defines, carried so bytes stay attributed after
-the node is gone; until that shape is agreed it is an opaque string.
+Rules the row keeps:
 
-**Incarnation.** The incarnation id is generated at `establish` and written to
-the reservation, declaration, lease, creation manifest, node files and the row. The node
-reaper refuses to act on a lease whose incarnation differs from its declaration's.
-A node is identified by machine id plus boot id: a reused machine id with a new
-boot id is a new machine and inherits nothing. A row's `deleted-verified` is
-true of its incarnation only, so a reused lane name never borrows a clean bill. A
-reservation is single-use: it is bound to one incarnation and a second start
+- **What is counted.** There is no stored total. A reader derives counted bytes
+  per allocation under the named `rule_version`: `max(face, referenced, limit)`,
+  the admission design's rule (a sidecar counts at face value as a floor, more when
+  its qgroup references or allows more). Exclusive is kept, labelled the predicted
+  return of a deletion, and is never charged: charging it would re-sell shared and
+  reflinked bytes, the failure admission exists to prevent. There is no
+  `apparent_bytes`.
+- **A gap is not zero.** Every measured figure is `Bytes(n)` or `Gap(reason)`:
+  unreachable node, no qgroup, unreadable tree, inspect error, or unreadable
+  holders (counted the way the cleaner counts them). An unreachable node keeps
+  counting at `max(face, last known)` with the gap showing. This covers
+  `ObserveOnly` too, where `limit` is null and the pool is never backed.
+- **Live** keeps the admission design's meaning: the subvolume is present, its id
+  matches, and its limit equals the sidecar's. `delivered_at` records the brief
+  separately, because a slot can be live on disk while no lane ever started.
+- **Axes coexist.** A reservation is `held` from the moment it exists, so `held`
+  plus `deleted-verified` plus an unknown inspect is an ordinary row. `stranded` is
+  an export outcome that sits beside `held`. `unknown` describes an inspect, never
+  the disk.
+- **Intent first.** The row is written, carrying the establish operation id,
+  before the backend reserve call. A definitive refusal tombstones it; an
+  ambiguous outcome leaves it standing with `reservation.state = unknown`. The
+  census counts active rows only.
+- **Gone is a tombstone.** `reservation.state = gone` needs the positive evidence
+  of section 6. The row gets `tombstoned_at` and the census stops counting it, but
+  the file stays: receipts and the loss report outlive the machine.
+- **Attribution** keeps antlir's meanings and gains evidence. Provable needs the
+  declaration and creation manifest read back with the target identity matching.
+  Inferred is a likely owner. Unattributed names a path and a pool only. Undeclared
+  bytes found on a node get their own row, keyed by machine, boot and path, and are
+  never filed inside a lane's incarnation, which would attribute them by filing
+  them. The reaper deletes only what its manifest proves, so inferred and
+  unattributed trees are never cleaned. `left_behind` is a different thing: bytes
+  under a slot the lane owns that its outputs did not declare. They die with the
+  slot and are listed with sizes.
+- **Identity.** `owner` is the exact-key record the admission and outputs designs
+  are agreeing, and `purpose` lets a refusal name holders in words. The establish
+  operation id doubles as the bundle id across pools; the export operation id is
+  separate, stable per incarnation and lease, so the two cannot collide in recovery.
+  The platform reservation and session ids are recorded outright, since a machine
+  id is a substitute for neither.
+- **Observations are ordered by revision, not by clock.** `node_revision` is
+  monotonic on the node. An observation is accepted only with a revision greater
+  than the stored one, so a skewed clock or a replayed report cannot win.
+  Timestamps are advisory.
+- **Provenance.** The row records how its numbers were judged: the lease margin
+  budgets, skew, renewal rule and lease revision, and the policy file's path and
+  digest, so a changed policy does not silently re-read an old lease. It also holds
+  the egress plan, the build pin and the base commit.
+- **Receipts** hold references and digests into the outputs channel, never bodies.
+  `left_behind` and `remaining` name bytes beside path and reason, since a loss
+  report without a size is not one.
+
+**Incarnation.** The incarnation id is generated at `establish` and written to the
+reservation, declaration, lease, creation manifest, node files and the row. The
+node reaper refuses to act on a lease whose incarnation differs from its
+declaration's. A node is identified by machine id plus boot id: a reused machine id
+with a new boot id is a new machine and inherits nothing. A row's `deleted-verified`
+is true of its incarnation only, so a reused lane name never borrows a clean bill.
+A reservation is single-use: it is bound to one incarnation, and a second start
 needs a fresh reservation.
 
-The census owner consumes this file. The adapter writes whatever schema the
-census design agrees; the adapter never invents a second report.
+The census derives its rows from this record. The adapter writes the schema the
+census design accepts and never invents a second report.
 
 ## 8. Egress by repo, and what proves it before provisioning
 
@@ -327,7 +434,9 @@ For each case: what counts the bytes, who may retry, what a human sees.
 
 | Case | Bytes are counted by | Who may retry | A human sees |
 |---|---|---|---|
-| Provisioning never becomes ready | the row from Reserve (declared pools as reserved-remote) until `P` | only a new start (new incarnation); the cap may refuse it | "refused at ready: machine not ready after the ready budget; reservation held until P" |
+| Crash after the backend reserved, before the row recorded it | the intent row written first, carrying the establish operation id | recovery, not the lane: it inspects for that incarnation | row `reservation: unknown`, then adopted or one ask |
+| Reserve outcome ambiguous (timeout) | the intent row, standing | nobody retries blind (section 4) | `reservation: unknown`; one ask if no match is found |
+| Provisioning never becomes ready | the row from intent, then the allocations as reserved (declared bytes at face) until `P` | only a new start (new incarnation); the cap may refuse it | "refused at ready: machine not ready after the ready budget; reservation held until P" |
 | Machine ready after the coordinator gave up | same row; a census pass records `late-ready`; the machine holds nothing of ours | nobody reuses it: the reservation is single-use | row note `late-ready`, never briefed |
 | Slot creation fails halfway | the row, plus the node's creation manifest | the node timer deletes by manifest; verify decides | "refused at create_slot ... left behind: <paths>"; `deleted-unverified` if verify cannot prove zero |
 | Reaper will not start | the row; no slot exists yet | new start | "refused at start_reaper; declaration and lease deleted" |
@@ -353,7 +462,7 @@ each red run before the fix. A refusal never shown red is not proven.
 
 | Test | Proves |
 |---|---|
-| `refuses_when_identity_denied` | Reserve refuses, nothing created, no row |
+| `refuses_when_identity_denied` | Reserve refuses, nothing created, no active row (the intent row is tombstoned) |
 | `refuses_short_platform_lease` | `LeaseTooShort` names `O`, `P`, `M` |
 | `refuses_when_never_ready` | `NotReady`, row held until `P`, no brief |
 | `refuses_unbacked_reservation_with_arithmetic` | pool sum against backed bytes; missing evidence is never zero |
@@ -374,7 +483,15 @@ each red run before the fix. A refusal never shown red is not proven.
 | `incarnation_isolation` | reusing a lane name and a node id with a new boot id inherits no row, no clean bill, no lease |
 | `reaper_refuses_foreign_incarnation` | lease and declaration with different incarnations: no action |
 | `stop_never_says_released` | every stop output string, with `can_release = false`, lacks "released" |
-| `census_row_round_trips_unknown_keys` | a newer writer's keys survive a rewrite, as the cloud record does |
+| `crash_during_reserve_leaves_intent_row_counted` | crash after the backend call, before the row update: the intent row still counts and recovery adopts or asks |
+| `reflinked_fake_charges_the_larger_figure` | referenced exceeds exclusive; counted is `max(face, referenced, limit)` under the named rule version, and exclusive is reported as predicted return only |
+| `a_gap_never_reads_as_zero` | unreachable node, no qgroup, unreadable tree or inspect error is a named gap; the row keeps counting at `max(face, last known)` |
+| `axes_coexist` | reservation held, teardown deleted-verified and an unknown inspect, each on its own axis |
+| `sparse_quota_pool_is_ledger_only` | a quota on a sparse image reports its backing class as ledger-only |
+| `unattributed_tree_gets_its_own_row` | undeclared bytes on the node never join a lane's incarnation; the reaper deletes only what its manifest proves |
+| `stale_node_revision_is_refused` | an observation with a later timestamp but an equal or lower node revision is refused |
+| `gone_is_a_tombstone` | `gone` stops counting but keeps receipts and the loss report on disk |
+| `census_row_loads_fail_closed` | an unknown top-level key is refused, since counting depends on the row; an opaque `extensions` object round-trips |
 
 The fake cannot prove kernel quota enforcement, the platform's real behavior under
 our identity, readiness timing on a real node, or that node exec and file verbs
@@ -396,17 +513,31 @@ small text.
 - **Admission (#3485 backed-production-admission).** Reserve, commit, release
   and expire follow its sidecar lifecycle: the reservation is written before the
   allocation may exist, a retry with the same operation id returns the existing
-  one, and expiry is not deletion. The node-local slot admits against the node's
-  pool; the coordinator's census row counts remote disk until confirmed gone, so a
-  disconnected coordinator cannot re-sell a cloud lane's bytes locally. Open
-  point: whether `remote` is a pool or an attribute; the fake keeps it an
-  attribute.
+  one, and expiry is not deletion. The node's own sidecars stay authoritative for
+  node admission; the coordinator's row mirrors them and adds observations, and
+  the census derives its rows from it. Remote is an attribute of the reservation,
+  not a pool. Bytes spend on a concrete node-local pool: each node filesystem or
+  image that sells reservations gets its own `pool_id` and ledger (backed only if
+  bounded and provable, otherwise ledger-only), and every reservation carries
+  `pool_id` and `incarnation_id`. Local admission excludes these rows: node bytes
+  were never local bytes, and a local pool that subtracted them would refuse work
+  against disk that exists. The coordinator-side census reports remote disk
+  without spending a local budget; an aggregate cap on remote lanes, if the owner
+  wants one, is a ledger-only pool with its own sidecars. Node-local slot
+  admission refuses by the admission design's own names and fields (pool and
+  class, arithmetic with every encumbrance class, largest admissible request,
+  holders), with placement, node and incarnation as extra fields. This design
+  invents no remote synonyms and uses a new name only for a genuinely new
+  condition, such as `outputs-stranded`.
 - **Exported outputs (#3486 exported-output-channel).** The interface this design
   needs is the one call in section 6. The quota it charges and the surviving owner
   identity belong to the ledger owner record. The fake needs neither shape (an
   opaque owner string and a `QuotaExceeded` reason suffice); slice 2 needs both.
 - **Census (#3487 antlir-output-routing and the census it builds on).** The row in
-  section 7 is a proposal for the census owner to accept or reshape.
+  section 7 was reshaped by the census owner's review (counting rule, gap shape,
+  axes, allocations, attribution, intent row). It keeps antlir's provable,
+  inferred and unattributed meanings and its allocated, referenced and exclusive
+  numbers.
 
 ## 13. Slices and versions
 
@@ -428,8 +559,8 @@ This design settles the contract and the fake that enforces it. It does not know
 the platform's real lease lengths, cap, or readiness latency; it does not know
 whether node exec and file verbs are open to our identity; it proposes the 20, 10,
 5 and 5 minute budgets and the 6 h doubt window without measurement; and
-slice 2's `owner` shape and pool-versus-attribute choice wait on the admission
-and outputs designs.
+the owner record's exact keys follow the admission design's v2 sidecar and are
+still being agreed with the outputs design.
 
 ## 15. Non-goals
 
