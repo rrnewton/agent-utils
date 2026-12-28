@@ -3688,12 +3688,10 @@ async fn a_side_read_answers_from_the_copy_and_its_refresh_waits_out_a_short_rat
     // A hurried behind read retries nothing itself; the next side read
     // starts it again once the failure back-off has passed. Age the
     // schedule past each back-off the failures set.
+    // The landed answer goes to the first read that asks, and the next refresh is then an hour
+    // away, so each read here is looked at: one that threw the clean answer away would wait on.
     let deadline = std::time::Instant::now() + WAIT;
-    while fake.calls("conversations.history") < history + 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the refresh never sent again after the Retry-After"
-        );
+    loop {
         settled(&state).await;
         clock.advance(61_000);
         state.refresh_schedule.age(Duration::from_secs(61));
@@ -3702,11 +3700,19 @@ async fn a_side_read_answers_from_the_copy_and_its_refresh_waits_out_a_short_rat
         tokio::time::resume();
         let body = ok(&state, &list, WRITE_TOKEN).await;
         assert_eq!(thread_ids(&body).len(), 2, "{body}");
+        if body.get("refresh_failed").is_none() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no clean answer after the Retry-After: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    settled(&state).await;
-    let body = ok(&state, &list, WRITE_TOKEN).await;
-    assert_eq!(thread_ids(&body).len(), 2, "{body}");
-    assert!(body.get("refresh_failed").is_none(), "{body}");
+    assert!(
+        fake.calls("conversations.history") >= history + 2,
+        "the refresh was sent again after the limit"
+    );
 }
 
 // --- `#617 cold-load-first-paint` ---------------------------------------------------------------
