@@ -185,10 +185,18 @@ fn identify_ring_on_subscribed_posts_reconnect_resumes_with_the_session() {
                 "MESSAGE_CREATE",
                 &json!({"channel_id": OTHER_CHANNEL.to_string(), "id": "10"}),
             );
-            // A heartbeat carries the last sequence number.
-            let heartbeat = read_json(&mut socket);
-            seen_tx.send(heartbeat).expect("seen");
+            // A heartbeat carries the last sequence number. One the client sent before it had
+            // read all three events carries an earlier one, so wait for the one after them.
+            let mut heartbeat = read_json(&mut socket);
             send(&mut socket, &json!({"op": 11}));
+            for _ in 0..20 {
+                if heartbeat["op"] != json!(1) || heartbeat["d"] == json!(3) {
+                    break;
+                }
+                heartbeat = read_json(&mut socket);
+                send(&mut socket, &json!({"op": 11}));
+            }
+            seen_tx.send(heartbeat).expect("seen");
             // Ask the client to reconnect.
             send(&mut socket, &json!({"op": 7, "d": null}));
             let _ = read_json(&mut socket);

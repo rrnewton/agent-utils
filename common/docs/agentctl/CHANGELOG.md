@@ -17,6 +17,13 @@ again.
 
 ## [Unreleased]
 
+## [0.54.3] - 2026-12-27
+
+### Fixed
+
+- The Python edition loads on Python 3.10 and 3.11 again: one message in `revive.py` used
+  a string form that only Python 3.12 can read.
+
 ## [0.54.2] - 2026-12-27
 
 ### Changed

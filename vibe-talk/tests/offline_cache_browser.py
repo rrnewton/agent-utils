@@ -4129,13 +4129,14 @@ def coalesce_walk(chromium: BrowserType, args: argparse.Namespace, label: str, w
             # 216's arrow's, and they gather the conversation 216 is in under its head, 210, which 215
             # answers.
             pressing = "tap" if mobile else "click"
+            status_text = "() => document.getElementById('status').textContent"
             for kind, row_id, parent, whose, over in adjacent_heads(mobile):
                 x, y = head(kind, row_id, parent, over, f"before a {pressing} on its head, {whose}")
                 page.evaluate(LANDING_LATCH_JS, parent)
                 press(x, y)
                 wait_until(f"() => window.__landedOn === {json.dumps(parent)}",
                            f"a {pressing} on {row_id}'s head did not jump to {parent}; the status line says"
-                           f" {page.evaluate('() => document.getElementById(\"status\").textContent')!r}")
+                           f" {page.evaluate(status_text)!r}")
             x, y = head("side", "216", "215", True, f"before two {pressing}s on its head")
             page.evaluate(ARROW_PRESS_LATCH_JS)
             press(x, y, twice=True)

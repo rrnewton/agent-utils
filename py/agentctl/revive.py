@@ -3432,10 +3432,11 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         _rejudge_orientation(manager._directory(name) / "queue",
                              cast(dict[str, object], orientation), new.paused)
         if orientation.get("delivered") is not True:
+            untaken = "the pane wouldn't take it yet"
             notes.append(
                 f"the fresh conversation's orientation ({orientation.get('message_id')}) is "
                 f"{orientation.get('state')}, not delivered "
-                f"({orientation.get('reason') or orientation.get('detail') or "the pane wouldn't take it yet"}); "
+                f"({orientation.get('reason') or orientation.get('detail') or untaken}); "
                 + ("its barrier keeps everything behind it from typing first until a "
                    "drain lands it or an operator answers it"
                    if _barrier_holds(manager._directory(name) / "queue",
