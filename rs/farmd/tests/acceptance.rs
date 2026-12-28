@@ -529,7 +529,13 @@ fn veto_blocks_claims_mid_run_and_drain_leaves_the_other() {
     let mut f = Farm::new("veto", &["--lease-ms", "5000"]);
     let slow = f.script(
         "slow.sh",
-        "echo slow-$1; sleep 3; printf 'worker=%s\\n' \"$1\" > \"$2/out.txt\"",
+        &format!(
+            r#"echo slow-$1
+touch "{0}/started"
+while [ ! -e "{0}/release" ]; do sleep 0.05; done
+printf 'worker=%s\n' "$1" > "$2/out.txt""#,
+            f.dir.display()
+        ),
     );
     let quick = f.script("q.sh", QUICK);
     let veto = f.dir.join("w1.veto");
@@ -547,11 +553,18 @@ fn veto_blocks_claims_mid_run_and_drain_leaves_the_other() {
     assert_eq!(seen["job"]["state"], "queued");
     std::fs::remove_file(&veto).unwrap();
     f.wait_state(&j1, &["running"]);
+    // A running lease includes setup. Wait for the actual command, or
+    // the worker can correctly refuse the grant before it starts.
+    wait_until("veto test command started", || {
+        f.dir.join("started").exists().then_some(())
+    });
     std::fs::write(&veto, "").unwrap(); // arrives mid-run
     let j2 = f.submit(spec("j2", "check"), &[])["job"]["id"]
         .as_str()
         .unwrap()
         .to_string();
+    assert_eq!(f.status(&j1)["job"]["state"], "running");
+    std::fs::write(f.dir.join("release"), "").unwrap();
     let done = f.wait_state(&j1, &["succeeded", "failed"]);
     assert_eq!(
         done["job"]["state"], "succeeded",
