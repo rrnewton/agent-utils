@@ -1,4 +1,4 @@
-"""Partition the whole contract by step namespace (#3244).
+"""Partition a contract by step namespace (#3244).
 
 Groups overlap by design, so group shards run 534 step-runs for 409
 steps. Namespaces don't: every step belongs to exactly one, and only
@@ -11,6 +11,10 @@ holds 247 of the 409 steps in one shard and the cold Rust launcher build
 repeats in five. Each shard does say whether its own closure needs a
 browser, though, so eight of the ten don't install Chromium and its
 system libraries for work that never opens one.
+
+`--change` splits the plan of one push or pull request the same way (#700):
+as a single job that contract was cut off at 90 minutes with steps unrun,
+while the ten nightly shards end within an hour.
 """
 from __future__ import annotations
 
@@ -34,6 +38,30 @@ def partition(plan: dict[str, object]) -> list[dict[str, str]]:
             or options.get("include_disabled") is not False \
             or not isinstance(graph, dict):
         raise SystemExit("nightly_partition: want an --all --cross-all --json plan")
+    return _shards(phases, graph)
+
+
+def partition_change(plan: dict[str, object]) -> dict[str, str]:
+    """The shards of a push's or pull request's own plan, and the base it was judged against.
+
+    A shard runs with `--base BASE --steps ...`: the steps that read the change's commits take
+    them from that base, and with any other they would check nothing and still pass."""
+    phases, options, graph = plan.get("phases"), plan.get("options"), plan.get("graph")
+    base = plan.get("base")
+    # --steps can't ask for the opt-ins, so a plan that used one can't be split faithfully.
+    if not isinstance(phases, dict) or set(phases) != {"main", "gate_exclusive"} \
+            or plan.get("mode") not in ("range", "all") \
+            or not isinstance(options, dict) \
+            or options.get("cross_differentials") is not False \
+            or options.get("include_disabled") is not False \
+            or phases["gate_exclusive"] != [] \
+            or not isinstance(base, str) or not base or base != base.strip() \
+            or not isinstance(graph, dict):
+        raise SystemExit("nightly_partition: want a `range` or --all --json plan without opt-ins")
+    return {"validate_base": base, "validate_shards": json.dumps(_shards(phases, graph))}
+
+
+def _shards(phases: dict[str, object], graph: dict[str, object]) -> list[dict[str, str]]:
     named: list[str] = []
     for key in ("main", "gate_exclusive"):
         phase = phases[key]
@@ -104,12 +132,17 @@ def partition(plan: dict[str, object]) -> list[dict[str, str]]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 1:
-        raise SystemExit("usage: nightly_partition.py PLAN.json")
-    plan = json.loads(Path(argv[0]).read_text())
+    change = argv[:1] == ["--change"]
+    if len(argv) != 1 + change:
+        raise SystemExit("usage: nightly_partition.py [--change] PLAN.json")
+    plan = json.loads(Path(argv[-1]).read_text())
     if not isinstance(plan, dict):
         raise SystemExit("nightly_partition: the plan isn't a JSON object")
-    print(json.dumps(partition(plan)))
+    if change:
+        for key, value in partition_change(plan).items():
+            print(f"{key}={value}")
+    else:
+        print(json.dumps(partition(plan)))
     return 0
 
 

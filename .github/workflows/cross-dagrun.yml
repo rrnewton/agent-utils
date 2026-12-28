@@ -25,12 +25,11 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      validate_args: ${{ steps.select.outputs.validate_args }}
-      browser: ${{ steps.select.outputs.browser }}
       python: ${{ steps.select.outputs.python }}
       rust: ${{ steps.select.outputs.rust }}
       msrv_shards: ${{ steps.select.outputs.msrv_shards }}
-      userns: ${{ steps.select.outputs.userns }}
+      validate_base: ${{ steps.select.outputs.validate_base }}
+      validate_shards: ${{ steps.select.outputs.validate_shards }}
     steps:
       # Every job tests the pull request's head, not GitHub's merge commit.
       # That means a pull request passing alone can still break once main's
@@ -62,7 +61,6 @@ jobs:
           else
             args="--all"
           fi
-          echo "validate_args=$args" >> "$GITHUB_OUTPUT"
           # The structured plan, not group names grepped from prose (#3243).
           # Groups aren't the question: a documentation change whose
           # component steps include Rust tests used to report rust=false,
@@ -70,6 +68,8 @@ jobs:
           python3 scripts/validate.py $args --json > /tmp/validation-plan.json
           python3 scripts/ci_plan.py /tmp/validation-plan.json | tee /tmp/ci-plan.txt
           cat /tmp/ci-plan.txt >> "$GITHUB_OUTPUT"
+          python3 scripts/nightly_partition.py --change /tmp/validation-plan.json > /tmp/validate-shards.txt
+          cat /tmp/validate-shards.txt >> "$GITHUB_OUTPUT"
   rust-msrv:
     needs: plan
     if: needs.plan.outputs.rust == 'true'
@@ -127,10 +127,19 @@ jobs:
     # The same selector and the same flattened graph as `make validate` locally. Compatibility
     # jobs below use older language versions; they are not a second definition of this contract.
     needs: plan
+    # One job per step namespace, side by side, cut by the nightly's own partitioner. As one job
+    # the complete graph no longer fitted into 90 minutes: on 2026-12-28 two runs were cut off
+    # with steps unrun, the second after 182 steps and 20900 step-seconds on four cores (#700).
+    # The nightly's longest shard of the complete graph took 52 minutes the day before.
+    strategy:
+      # A red shard mustn't stop the others: each one names its own failures.
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.validate_shards) }}
+    name: validate (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
-    # The nightly's budget. A workflow edit selects the complete graph, and the graph now keeps
-    # going past a failure (validate.py --keep-going), so a red run lasts as long as a green one;
-    # the complete graph alone has taken about fifty minutes on a hosted runner.
+    # The nightly's budget. The graph keeps going past a failure (validate.py --keep-going), so a
+    # red shard lasts as long as a green one. Split the longest namespace before raising this.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -151,7 +160,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: rustfmt, clippy
       - name: install validation dependencies
@@ -163,7 +172,7 @@ jobs:
         run: cargo fetch --locked --manifest-path rs/Cargo.toml
       # No contract-tools install here: the graph brings and stamps them.
       - name: install Chromium only when the selected graph needs it
-        if: needs.plan.outputs.browser == 'true'
+        if: matrix.shard.browser == 'true'
         working-directory: py/tests/js/browser
         run: |
           npm install --no-package-lock --no-audit --no-fund
@@ -171,12 +180,12 @@ jobs:
       # A step that needs the namespace shape of a runner that allows unprivileged user
       # namespaces carries the needs-user-namespace label: the standalone wrkslots check and
       # the wrkslotsd library tests refuse without one, and the namespace shards fall back to
-      # the host shape until #2685 slice 2 removes that. ci_plan.py reads the label into
-      # `userns`, and only a job whose graph chooses one reaches this step. The script changes
+      # the host shape until #2685 slice 2 removes that. nightly_partition.py reads the label into
+      # `userns`, and only a shard that runs one reaches this step. The script changes
       # one kernel setting and nothing else, and fails the job when it can't: see
       # scripts/ci_runner_userns.py (#3460).
       - name: allow unprivileged user namespaces for the steps that need them
-        if: needs.plan.outputs.userns == 'true'
+        if: matrix.shard.userns == 'true'
         run: python3 scripts/ci_runner_userns.py
       - name: run the selected flattened validation graph
         env:
@@ -208,16 +217,19 @@ jobs:
           # then); a probe timeout is a no-result failure in the harness, so the allowance
           # cannot hide a hang.
           AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,pid-namespace
-          VALIDATE_ARGS: ${{ needs.plan.outputs.validate_args }}
+          # The base the plan was judged against: the steps that read this push's own commits
+          # find them only from there.
+          BASE: ${{ needs.plan.outputs.validate_base }}
+          STEPS: ${{ matrix.shard.steps }}
         # --keep-going: one failed step no longer aborts the independent ones, so a run names
         # every failure instead of the first and "N not launched". Steps that depend on a failed
         # step are still skipped.
-        run: python3 scripts/validate.py $VALIDATE_ARGS --keep-going
+        run: python3 scripts/validate.py --base "$BASE" --steps "$STEPS" --keep-going
       - name: keep selected browser benchmark measurements
-        if: always() && needs.plan.outputs.browser == 'true'
+        if: always() && matrix.shard.browser == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: timeline-redraw-benchmark-${{ github.sha }}
+          name: timeline-redraw-benchmark-${{ matrix.shard.name }}-${{ github.sha }}
           path: |
             py/tests/js/browser/benchmark-report.txt
             py/tests/js/browser/test-results/

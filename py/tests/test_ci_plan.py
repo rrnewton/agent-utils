@@ -77,7 +77,7 @@ def test_a_pull_request_names_its_own_range() -> None:
             x["with"]["ref"] == "${{ github.event.pull_request.head.sha }}"
             for x in checkouts), name
     assert "npm install --no-package-lock" in workflow
-    assert "validate.py $VALIDATE_ARGS --keep-going" in workflow
+    assert "validate.py $args --json > /tmp/validation-plan.json" in workflow
     assert "--base $PULL_BASE" not in workflow
 
 
@@ -226,11 +226,11 @@ def test_workflow_wiring_cannot_skip_lanes() -> None:
     import yaml
     root = Path(__file__).resolve().parents[2]
     jobs = yaml.safe_load((root/".github/workflows/cross-dagrun.yml").read_text())["jobs"]
-    for n in ("validate_args", "browser", "python", "rust", "msrv_shards"):
+    for n in ("python", "rust", "msrv_shards", "validate_base", "validate_shards"):
         assert jobs["plan"]["outputs"][n] == f"${{{{ steps.select.outputs.{n} }}}}"
     select = next(s for s in jobs["plan"]["steps"] if s.get("id") == "select")
     assert select["env"] == {"PULL_BASE": "${{ github.event.pull_request.base.sha }}", "PULL_HEAD": "${{ github.event.pull_request.head.sha }}", "PUSH_BASE": "${{ github.event.before }}"}
-    for line in ('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then', 'elif [[ "$GITHUB_EVENT_NAME" == push', 'args="range $PULL_BASE...$PULL_HEAD"', 'args="range $PUSH_BASE..$GITHUB_SHA"', 'args="--all"', 'echo "validate_args=$args" >> "$GITHUB_OUTPUT"', "python3 scripts/validate.py $args --json > /tmp/validation-plan.json", "scripts/ci_plan.py /tmp/validation-plan.json", 'cat /tmp/ci-plan.txt >> "$GITHUB_OUTPUT"'):
+    for line in ('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then', 'elif [[ "$GITHUB_EVENT_NAME" == push', 'args="range $PULL_BASE...$PULL_HEAD"', 'args="range $PUSH_BASE..$GITHUB_SHA"', 'args="--all"', "python3 scripts/validate.py $args --json > /tmp/validation-plan.json", "scripts/ci_plan.py /tmp/validation-plan.json", 'cat /tmp/ci-plan.txt >> "$GITHUB_OUTPUT"', "python3 scripts/nightly_partition.py --change /tmp/validation-plan.json > /tmp/validate-shards.txt", 'cat /tmp/validate-shards.txt >> "$GITHUB_OUTPUT"'):
         assert line in select["run"], line
     assert jobs["rust-msrv"]["needs"] == "plan"
     assert jobs["rust-msrv"]["if"] == "needs.plan.outputs.rust == 'true'"
@@ -241,11 +241,13 @@ def test_workflow_wiring_cannot_skip_lanes() -> None:
     assert jobs["validate"]["needs"] == "plan" and "if" not in jobs["validate"]
     steps = jobs["validate"]["steps"]
     cond = {s.get("name"): s.get("if") for s in steps}
-    assert cond["install Chromium only when the selected graph needs it"] == "needs.plan.outputs.browser == 'true'"
+    assert cond["install Chromium only when the selected graph needs it"] == "matrix.shard.browser == 'true'"
+    assert jobs["validate"]["strategy"] == {"fail-fast": False, "matrix": {"shard": "${{ fromJSON(needs.plan.outputs.validate_shards) }}"}}
     assert not any("npm ci --prefix vibe-talk/contract" in str(s.get("run", "")) for s in steps)
     run = next(s for s in steps if s.get("name") == "run the selected flattened validation graph")
-    assert run["env"]["VALIDATE_ARGS"] == "${{ needs.plan.outputs.validate_args }}"
-    assert run["run"] == "python3 scripts/validate.py $VALIDATE_ARGS --keep-going"
+    assert run["env"]["BASE"] == "${{ needs.plan.outputs.validate_base }}"
+    assert run["env"]["STEPS"] == "${{ matrix.shard.steps }}"
+    assert run["run"] == 'python3 scripts/validate.py --base "$BASE" --steps "$STEPS" --keep-going'
     for job, cmd in (("rust-msrv", "cargo check --locked --workspace --all-targets --manifest-path rs/Cargo.toml"), ("rust-msrv-tests", "cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml")):
         [s] = [x for x in jobs[job]["steps"] if x.get("run") == cmd]
         assert "if" not in s and "continue-on-error" not in s
@@ -570,12 +572,11 @@ def test_the_runner_setup_runs_only_where_the_plan_asks_for_it() -> None:
     import yaml
     root = Path(__file__).resolve().parents[2]
     flow = yaml.safe_load((root/".github/workflows/cross-dagrun.yml").read_text())["jobs"]
-    assert flow["plan"]["outputs"]["userns"] == "${{ steps.select.outputs.userns }}"
     steps = flow["validate"]["steps"]
     names = [s.get("name") for s in steps]
     [setup] = [s for s in steps if "ci_runner_userns.py" in str(s.get("run", ""))]
     assert setup["run"] == "python3 scripts/ci_runner_userns.py"
-    assert setup["if"] == "needs.plan.outputs.userns == 'true'"
+    assert setup["if"] == "matrix.shard.userns == 'true'"
     assert "continue-on-error" not in setup and "env" not in setup
     # Before the graph, after the checkout and Python it runs on.
     graph = names.index("run the selected flattened validation graph")

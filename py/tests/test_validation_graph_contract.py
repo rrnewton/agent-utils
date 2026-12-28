@@ -2559,10 +2559,8 @@ def _runs(job: dict[str, object]) -> list[str]:
 
 def test_ci_runs_the_whole_graph_past_a_failure() -> None:
     validate_job = _job(_workflow("cross-dagrun.yml"), "validate")
-    # The verb comes first (#3242): $VALIDATE_ARGS can open with `range`,
-    # and validate.py only accepts a verb in the first position.
-    assert any("python3 scripts/validate.py $VALIDATE_ARGS --keep-going" in run
-               for run in _runs(validate_job))
+    assert 'python3 scripts/validate.py --base "$BASE" --steps "$STEPS" --keep-going' in \
+        _runs(validate_job)
     nightly = _job(_workflow("nightly-all.yml"), "contract")
     assert 'python3 scripts/validate.py --steps "$STEPS" --keep-going' in _runs(nightly)
 
@@ -2693,6 +2691,69 @@ def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixt
     # Exact flags only, because gate.py sniffs this command.
     with pytest.raises(SystemExit):
         validate.main(["--st", "rust.farmd.test", "--list"])
+
+
+def _partitioner() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "nightly_partition", SCRIPTS / "nightly_partition.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_change_runs_as_shards_that_drop_no_step(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#700: as one job the contract of a push was cut off at 90 minutes."""
+    validate, module = _validate_module(), _partitioner()
+    assert validate.main(["--all", "--json"]) == 0
+    real = json.loads(capsys.readouterr().out)
+    whole = set(real["phases"]["main"]) | set(real["phases"]["gate_exclusive"])
+    parent = subprocess.run(["git", "rev-parse", "HEAD~1"], cwd=REPO_ROOT, check=True,
+                            capture_output=True, text=True).stdout.strip()
+    # What a push plan carries: its own mode, and the commit before it.
+    pushed = {**real, "mode": "range", "base": parent}
+    out = module.partition_change(pushed)
+    assert set(out) == {"validate_base", "validate_shards"} and out["validate_base"] == parent
+    shards = json.loads(out["validate_shards"])
+    named = [step for shard in shards for step in shard["steps"].split(",")]
+    assert len(named) == len(set(named)) and set(named) == whole
+    # Each shard through the real planner: it takes the base beside the steps and keeps them all.
+    for shard in shards:
+        assert validate.main(["--base", parent, "--steps", shard["steps"], "--json"]) == 0
+        plan = json.loads(capsys.readouterr().out)
+        final = set(plan["phases"]["main"]) | set(plan["phases"]["gate_exclusive"])
+        assert plan["base"] == parent and set(shard["steps"].split(",")) <= final <= whole
+        assert shard["browser"] == str(plan["needs"]["browser"]).lower(), shard["name"]
+    # The workflow reads the lines this prints.
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(pushed))
+    assert module.main(["--change", str(path)]) == 0
+    assert capsys.readouterr().out == "".join(f"{key}={value}\n" for key, value in out.items())
+    # A plan --steps couldn't repeat refuses, rather than leaving something out.
+    for wrong in ({**pushed, "mode": "steps"}, {**pushed, "base": None}, {**pushed, "base": ""},
+                  {**pushed, "options": {**real["options"], "include_disabled": True}},
+                  {**pushed, "options": {**real["options"], "cross_differentials": True}},
+                  {**pushed, "phases": {"main": real["phases"]["main"][1:],
+                                        "gate_exclusive": real["phases"]["main"][:1]}},
+                  {**pushed, "graph": {}}):
+        with pytest.raises(SystemExit):
+            module.partition_change(wrong)
+
+
+def test_no_workflow_takes_whatever_rust_is_newest() -> None:
+    """#700: Rust 1.101 brought stricter lints, and clippy went red overnight on untouched code.
+    One version for every current-toolchain job, raised on purpose; 1.85.0 is the declared floor."""
+    used = {
+        str(step["uses"]).partition("@")[2]
+        for path in sorted((REPO_ROOT / ".github/workflows").glob("*.yml"))
+        for job in _workflow(path.name)["jobs"].values()  # type: ignore[attr-defined]
+        for step in job.get("steps", [])
+        if str(step.get("uses", "")).startswith("dtolnay/rust-toolchain@")
+    }
+    assert "1.85.0" in used and len(used) == 2, used
+    assert all(re.fullmatch(r"1\.\d+\.\d+", version) for version in used), used
 
 
 def test_the_nightly_notifier_survives_a_job_timeout() -> None:
