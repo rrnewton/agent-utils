@@ -1396,6 +1396,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // locks and hands off under the name the record and lineage use, so
         // a later canonical command finds the same turnover.
         let name = self.load(agent_name)?.name;
+        // An abort starts nothing that did not run before, so it stays allowed.
+        if !options.abort {
+            self.refuse_beside_solo(&name, "turnover")?;
+        }
         let _turnover = self.turnover_lock(&name)?;
         let record = self.load(&name)?;
         if record.name != name {

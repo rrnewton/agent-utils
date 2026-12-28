@@ -172,6 +172,7 @@ pub(crate) const SUBCOMMANDS: &[&str] = &[
     "set-model",
     "shutdown",
     "skill",
+    "solo",
     "start",
     "start-recovery",
     "status",

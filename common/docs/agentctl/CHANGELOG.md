@@ -17,6 +17,14 @@ again.
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-12-28
+
+### Added
+
+- `agentctl solo set NAME`: this login runs one agent. Both editions refuse to start, adopt,
+  attach, revive, restart, replace, restore, take over, hand back or turn over any other, in every
+  registry, before they stop or create anything. `agentctl solo` names other agents that still run; `agentctl solo clear` ends it.
+
 ## [0.55.1] - 2026-12-28
 
 ### Fixed

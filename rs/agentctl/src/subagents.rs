@@ -13189,6 +13189,70 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }))
     }
 
+    /// The solo setting beside the running agents it does not cover.
+    ///
+    /// # Errors
+    ///
+    /// When the setting stands and is unusable, or the registry cannot be read.
+    pub fn solo_report(&self) -> Result<Value> {
+        let solo = crate::solo::load().map_err(refused)?;
+        let mut others = Vec::new();
+        for name in registered_names_at(&self.registry)? {
+            let covered = solo
+                .as_ref()
+                .is_some_and(|solo| crate::solo::covers(solo, &self.registry, &name));
+            // A record nobody can read may be a running agent: name it.
+            if !covered
+                && self
+                    .read_record(&name)
+                    .map_or(true, |record| record.lifecycle == "running")
+            {
+                others.push(name);
+            }
+        }
+        Ok(json!({
+            "solo": solo.map(|solo| json!({"agent": solo.agent, "registry": solo.registry})),
+            "other_running_agents": others,
+        }))
+    }
+
+    /// Make `agent_name` of this registry the login's one agent, or with
+    /// `None` allow any again. Stops nobody.
+    ///
+    /// # Errors
+    ///
+    /// When the name is no agent name or the setting cannot be written.
+    pub fn set_solo(&self, agent_name: Option<&str>) -> Result<Value> {
+        let solo = match agent_name {
+            Some(agent) => {
+                name(agent)?;
+                Some(crate::solo::Solo {
+                    agent: agent.to_owned(),
+                    registry: fs::canonicalize(&self.registry)
+                        .unwrap_or_else(|_| self.registry.clone()),
+                })
+            }
+            None => None,
+        };
+        let file = crate::solo::store(solo.as_ref()).map_err(refused)?;
+        let mut report = if self.registry.exists() {
+            self.solo_report()?
+        } else {
+            json!({"solo": solo.map(|solo| json!({"agent": solo.agent, "registry": solo.registry})),
+                "other_running_agents": []})
+        };
+        report["file"] = json!(file);
+        Ok(report)
+    }
+
+    /// Refuse bringing up any agent but the one a solo login runs. Every
+    /// creation asks through [`Self::refuse_reserved_name`]; a revive, and
+    /// with it restart and restore, asks in `revive_once`.
+    fn refuse_beside_solo(&self, name: &str, what: &str) -> Result<()> {
+        crate::solo::refusal(&self.registry, name, what)
+            .map_or(Ok(()), |reason| Err(refused(reason)))
+    }
+
     /// Refuse creating `name` while a journal reserves it, before
     /// any side effect. A replace's `new_name`, a rename's new
     /// name, and a revive journal's name are all names a standing
@@ -13205,6 +13269,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// first save would refuse them anyway, so naming them now
     /// costs no pane. Both editions refuse here.
     fn refuse_reserved_name(&self, name: &str, what: &str) -> Result<()> {
+        self.refuse_beside_solo(name, what)?;
         match self.record_write_pin(name, "")? {
             Some(reason) => Err(refused(format!(
                 "{what} refused: the name is reserved, because {reason}; \
@@ -43741,6 +43806,8 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     mod session_follow;
     /// Interactive-to-headless conversion beside a lingering session writer (#3194).
     mod session_writers;
+    /// A solo login brings up its one agent and no other.
+    mod solo;
     /// Drafts Muse left unsent: agentctl's own submitted, anyone else's refused (#720).
     mod stale_draft;
     /// Trusted stop refusals and generation-bound recovery advice.

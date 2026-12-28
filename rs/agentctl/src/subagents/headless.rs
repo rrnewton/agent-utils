@@ -2783,6 +2783,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         caller_box: Option<crate::relay::BoxKind>,
     ) -> Result<i32> {
         let mut record = self.load(agent_name)?;
+        self.refuse_beside_solo(&record.name, "run-headless")?;
         // Before anything is written or asked (#3328 review): a wrapper
         // run by hand inside a mount view keeps that view, so a cgroup
         // lane would run with every slot writable while a userns one
@@ -3909,6 +3910,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Relaunch a headless agent's wrapper with its rendered arguments.
     pub fn relaunch_headless(&self, agent_name: &str) -> Result<Value> {
         let record = self.load(agent_name)?;
+        self.refuse_beside_solo(&record.name, "relaunch")?;
         if !record.is_headless() {
             return Err(fail(format!(
                 "relaunch applies to headless agents; {agent_name:?} has adapter {:?}",

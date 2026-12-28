@@ -593,7 +593,7 @@ def test_promote_without_a_report_keeps_a_sole_observed_session(
 
 @pytest.mark.parametrize(
     "command",
-    ["restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "set", "tree",
+    ["restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "set", "solo", "tree",
      "progress", "services", "team"])
 def test_rust_only_restore_commands_are_refused_by_this_edition(
     command: str, capsys: pytest.CaptureFixture[str],

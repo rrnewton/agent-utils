@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, TypeVar, cast
 
-from agentctl import __version__, _chat_skill_links, agent, launch_spec, orientation, registry_layout
+from agentctl import __version__, _chat_skill_links, agent, launch_spec, orientation, registry_layout, solo
 from agentctl.client import (
     AgentPaneInfo,
     CustomProcessIdentity,
@@ -7928,6 +7928,11 @@ class ManagedAgents:
             len(earlier) == 1
             and self._handoff_pair_proved(name, handoffs[0], earlier[0]))
 
+    def _refuse_beside_solo(self, name: str, what: str) -> None:
+        """Refuse bringing up any agent but the one a solo login runs."""
+        if (reason := solo.refusal(self.registry, name, what)) is not None:
+            raise AgentRefused(reason)
+
     def _refuse_reserved_name(self, name: str, what: str) -> None:
         """Refuse creating `name` while a journal reserves it, before
         any side effect. A replace's new name, a rename's new name,
@@ -7938,6 +7943,9 @@ class ManagedAgents:
         writes an edge and identity claims into a tree nobody can
         judge while a corrupt marker stands, and the refusal names
         the operator action that clears it."""
+        # A rename starts nobody, so a solo login may do it.
+        if what != "rename":
+            self._refuse_beside_solo(name, what)
         if (reason := self._record_write_pin(name, "")) is not None:
             raise AgentRefused(
                 f"{what} refused: the name is reserved, because {reason}; "
@@ -8536,6 +8544,8 @@ class ManagedAgents:
         from agentctl.revive import restart
         _name(name)
         name = self._resolve_alias(name)
+        # Before the exit: a refusal in the revive would come too late.
+        self._refuse_beside_solo(name, "restart")
         with self._operation_lock(name, "the restart"):
             return restart(self, name, when_idle=when_idle, wait_timeout=wait_timeout,
                            startup_timeout=startup_timeout,

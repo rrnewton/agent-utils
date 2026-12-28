@@ -64,6 +64,7 @@ pub mod screen_heuristics;
 pub mod sender_header;
 pub mod services;
 pub(crate) mod skill_install;
+pub mod solo;
 pub mod stale_composer;
 pub(crate) mod stale_draft;
 pub mod status_requests;

@@ -3712,6 +3712,32 @@ checks its health, and rolls it back if the check fails. Neither `refresh` nor
 file whose move needs one is skipped and named. `agentctl adv ops services
 userguide` documents the whole flow.
 
+### One agent for this login: `agentctl solo` (both editions refuse, the Rust edition sets it)
+
+On a small cloud machine you may want exactly one agent, whose helpers live
+inside its own session. Say so once:
+
+```bash
+agentctl --registry ~/work/.agentctl solo set cl-build   # may be set before cl-build exists
+agentctl solo                                            # the setting, and other agents that run
+agentctl solo clear
+```
+
+From then on `agentctl` refuses every operation that would bring up another
+agent: start (terminal, headless, agentcloud), adopt, attach-self, revive,
+restart, relaunch, replace, restore, takeover, handback, turnover, and a headless
+unit's `run-headless`. It refuses before it stops or creates anything, with exit 1, names the one agent,
+and says to use subagents inside that session. `cl-build` itself starts and
+restarts as usual, only from its own registry.
+
+The setting is one file for the whole login, `~/.config/agentctl/machine.json`,
+so another registry is no way around it. When the file cannot be used, every
+start is refused. Setting it stops nobody.
+
+What it cannot do: it binds `agentctl`, not the login. A program that starts
+`claude` or `codex` by itself, an older `agentctl`, a changed `HOME`, or
+somebody who edits the file is not stopped.
+
 ### The coordinator, the control tree, and the direct-report cap
 
 The direct-report cap is in both editions, because a start that ignored it
