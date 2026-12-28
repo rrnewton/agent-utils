@@ -42,11 +42,9 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_")
+    }));
     let output = command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -77,11 +75,9 @@ fn git_ssh(
         proxy.apply_args(&mut command);
     }
     command.arg("-C").arg(repo).args(args).env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") && !crate::finish_write::is_caller_proxy_env(&key) {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_") && !crate::finish_write::is_caller_proxy_env(key)
+    }));
     command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -125,11 +121,9 @@ fn git_output(repo: &Path, args: &[&str]) -> (bool, String, String) {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_")
+    }));
     match command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")

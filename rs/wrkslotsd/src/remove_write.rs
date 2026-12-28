@@ -297,11 +297,9 @@ fn git_unchecked(repo: &Path, args: &[&str]) -> Result<(Option<i32>, String, Str
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_")
+    }));
     command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -3896,11 +3894,9 @@ fn peel_to_commits_batch(
         .arg(repo)
         .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_")
+    }));
     command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -4134,11 +4130,9 @@ fn submodule_private_history(
             .arg(sub_path)
             .args(args)
             .env_clear();
-        for (key, value) in std::env::vars() {
-            if !key.starts_with("GIT_") {
-                command.env(key, value);
-            }
-        }
+        command.envs(crate::caller_env::caller_env(|key| {
+            !key.starts_with("GIT_")
+        }));
         command
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -4272,11 +4266,9 @@ fn submodule_private_history(
             .arg(sub_path)
             .args(["log", "--no-walk=unsorted", "--stdin", "--format=%H %ce"])
             .env_clear();
-        for (key, value) in std::env::vars() {
-            if !key.starts_with("GIT_") {
-                command.env(key, value);
-            }
-        }
+        command.envs(crate::caller_env::caller_env(|key| {
+            !key.starts_with("GIT_")
+        }));
         command
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -5925,11 +5917,7 @@ fn run_pre_remove_hooks(
             }
             let mut command = Command::new("/bin/sh");
             command.args(["-c", hook]).current_dir(&path).env_clear();
-            for (key, value) in std::env::vars() {
-                if !CLEARED.contains(&key.as_str()) {
-                    command.env(key, value);
-                }
-            }
+            command.envs(crate::caller_env::caller_env(|key| !CLEARED.contains(&key)));
             command
                 .env("WRKSLOTS_PROJECT_ROOT", &cfg.root)
                 .env("WRKSLOTS_SLOT", slot)

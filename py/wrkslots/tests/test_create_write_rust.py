@@ -716,6 +716,27 @@ def test_create_hooks_see_the_slot_type_in_both_editions(tmp_path: Path) -> None
         assert (root / "worktrees" / "slot-b" / "repo" / "slot-type").read_text() == "agent"
 
 
+def test_create_hands_on_a_variable_that_is_not_text_in_both_editions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#705: a value or a name that isn't UTF-8 stops neither edition, and a hook gets the value unchanged."""
+
+    monkeypatch.setitem(os.environb, b"X", b"\xffback")
+    monkeypatch.setitem(os.environb, b"\xffname", b"text")
+    roots = {edition: _empty_fixture(tmp_path / edition) for edition in ("rust", "python")}
+    for root in roots.values():
+        config = root / ".wrkslots.yml"
+        config.write_text(
+            config.read_text() + "post_provision_hooks:\n  - 'printf %s \"$X\" > value'\n"
+        )
+    assert _python_create(roots["python"]) == 0
+    result = _rust_create(roots["rust"])
+    assert result.returncode == 0, result.stderr
+    assert _active_doc(roots["rust"]) == _active_doc(roots["python"])
+    for root in roots.values():
+        assert (root / "worktrees" / "slot-b" / "repo" / "value").read_bytes() == b"\xffback"
+
+
 def test_create_hook_ignores_the_callers_git_directory_in_both_editions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

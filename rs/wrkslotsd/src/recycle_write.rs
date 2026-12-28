@@ -3632,11 +3632,9 @@ fn instead_of_diagnosis(checkout: &Path, output: &str) -> Option<String> {
     let probe = |arguments: &[&str]| -> Option<String> {
         let mut command = Command::new("git");
         command.arg("-C").arg(checkout).args(arguments).env_clear();
-        for (key, value) in std::env::vars() {
-            if !key.starts_with("GIT_") || key.starts_with("GIT_CONFIG") {
-                command.env(key, value);
-            }
-        }
+        command.envs(crate::caller_env::caller_env(|key| {
+            !key.starts_with("GIT_") || key.starts_with("GIT_CONFIG")
+        }));
         let done = command
             .env("LC_ALL", "C")
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -3883,11 +3881,7 @@ fn run_hooks(
             .args(["-c", command_text])
             .current_dir(&path)
             .env_clear();
-        for (key, value) in std::env::vars() {
-            if !cleared.contains(&key.as_str()) {
-                command.env(key, value);
-            }
-        }
+        command.envs(crate::caller_env::caller_env(|key| !cleared.contains(&key)));
         command
             .env("WRKSLOTS_PROJECT_ROOT", &ctx.cfg.root)
             .env("WRKSLOTS_SLOT", &slot_name)
