@@ -1,0 +1,262 @@
+//! The files of a node's contract directory: declaration, lease, manifest, the node's row and
+//! the inbox. Their shapes are what the reaper trusts, so each loads fail-closed.
+
+use super::census::{Allocation, DiskState, ExportSection, Identity, Machine, NodeSections, Owner};
+use super::lease::Lease;
+use super::store::NodeStore;
+use super::types::Secs;
+use serde::{Deserialize, Serialize};
+
+pub(crate) const DECLARATION: &str = "declaration.json";
+pub(crate) const LEASE: &str = "lease.json";
+pub(crate) const MANIFEST: &str = "manifest.json";
+pub(crate) const ROW: &str = "row.json";
+pub(crate) const CREDENTIAL: &str = "credential.json";
+pub(crate) const INBOX: &str = "inbox";
+pub(crate) const REJECTED: &str = "inbox/rejected";
+
+/// What a lane may write and what each allocation is.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Declaration {
+    /// The incarnation this contract belongs to.
+    pub(crate) incarnation: String,
+    /// Who holds the bytes.
+    pub(crate) owner: Owner,
+    /// The issue, in words.
+    pub(crate) purpose: String,
+    /// Applied to the adopted checkout at `CreateSlot`.
+    pub(crate) git_identity: String,
+    /// Where the lane's slot root is.
+    pub(crate) slot_root: String,
+    /// Declared output paths under the slot root; only these are exported.
+    pub(crate) declared_outputs: Vec<String>,
+    /// Where `EXPIRING` is written.
+    pub(crate) handoff_path: String,
+    /// How long exported objects are kept; fixed here so every export attempt sends one value.
+    pub(crate) retention_expires: Secs,
+    /// One per allocation, with a path each.
+    pub(crate) allocations: Vec<Allocation>,
+}
+
+/// One lane root the reaper may delete.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManifestEntry {
+    /// The node path.
+    pub(crate) path: String,
+    /// The platform's checkout, adopted rather than created.
+    pub(crate) adopted: bool,
+    /// Its identity, so deleting a path proves it is the one named.
+    pub(crate) identity: Identity,
+}
+
+/// The lane roots creation intends, written before the first directory exists. The contract
+/// directory and the node row are never in it, so deleting by manifest cannot delete the proof.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    /// Lane roots.
+    pub(crate) entries: Vec<ManifestEntry>,
+}
+
+/// The narrow per-incarnation outputs credential: write-only export, expiring.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Credential {
+    /// The incarnation it is scoped to.
+    pub(crate) incarnation: String,
+    /// When it stops working, in the node clock.
+    pub(crate) expires: Secs,
+}
+
+/// A request from the coordinator, applied and acknowledged by the node.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InboxRequest {
+    /// Start teardown now.
+    Stop,
+    /// Extend `O`.
+    Renew {
+        /// The new `O`.
+        new_ours: Secs,
+    },
+    /// Abandon a half-built slot.
+    Refuse,
+    /// Delivery may begin; ends sweep eligibility.
+    Begin,
+    /// A lease revision for a clock step.
+    Revise {
+        /// The new skew term.
+        skew: Secs,
+    },
+}
+
+/// What the reaper keeps between fires, besides the node-owned sections.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NodeRow {
+    /// The node-owned sections the coordinator merges.
+    pub(crate) sections: NodeSections,
+    /// When the contract was written, in the node clock.
+    pub(crate) contract_written_at: Secs,
+    /// Set when delivery may begin; ends sweep eligibility for good.
+    pub(crate) begun_at: Option<Secs>,
+    /// Terminal: the incarnation was swept, and late establish verbs refuse.
+    pub(crate) swept: bool,
+    /// The coordinator asked to abandon the slot.
+    pub(crate) refused: bool,
+    /// `T0` once teardown has begun.
+    pub(crate) teardown_start: Option<Secs>,
+    /// The lane was warned.
+    pub(crate) warned: bool,
+    /// Reaper bookkeeping.
+    pub(crate) reaper: ReaperState,
+    /// The chain head over the contract files, for tamper evidence.
+    pub(crate) chain_head: String,
+    /// The digest of the declaration and manifest as the node last read them.
+    pub(crate) contract_digest: String,
+    /// The last typed outcome a waiting `stop` can read.
+    pub(crate) last_outcome: Option<String>,
+}
+
+/// The reaper's own state.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReaperState {
+    /// The scheduler entry exists.
+    pub(crate) armed: bool,
+    /// When the scheduler's period fires next.
+    pub(crate) period: Secs,
+    /// The last fire.
+    pub(crate) last_fire: Secs,
+    /// The next fire the last tick asked for.
+    pub(crate) next_fire: Secs,
+}
+
+impl NodeRow {
+    /// A row for a contract written at `now`, before the reaper has ever fired.
+    pub(crate) fn fresh(now: Secs, sections: NodeSections) -> Self {
+        Self {
+            sections,
+            contract_written_at: now,
+            begun_at: None,
+            swept: false,
+            refused: false,
+            teardown_start: None,
+            warned: false,
+            reaper: ReaperState {
+                armed: false,
+                period: 0,
+                last_fire: 0,
+                next_fire: 0,
+            },
+            chain_head: String::new(),
+            contract_digest: String::new(),
+            last_outcome: None,
+        }
+    }
+
+    /// Sections with nothing observed yet.
+    pub(crate) fn empty_sections(
+        allocations: Vec<Allocation>,
+        lease: Option<Lease>,
+    ) -> NodeSections {
+        NodeSections {
+            lease,
+            teardown_phase: super::census::TeardownPhase::None,
+            export: ExportSection {
+                state: super::census::ExportState::None,
+                operation_id: None,
+                receipts: Vec::new(),
+                rescue: super::census::RescueState::Missing,
+                left_behind: Vec::new(),
+                remaining: Vec::new(),
+            },
+            teardown_disk: DiskState::NotStarted,
+            allocations,
+            machine: Machine::default(),
+            observation: super::census::Observation::default(),
+        }
+    }
+}
+
+/// A digest over text parts, so tamper shows against an anchor.
+pub(crate) fn digest(parts: &[Option<String>]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_deref().unwrap_or("").as_bytes());
+        hasher.update([0]);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The digest of the two immutable contract files, as the coordinator wrote them. The node
+/// recomputes it from the files every tick; a difference is tamper.
+pub(crate) fn contract_digest_of(declaration: &Declaration, manifest: &Manifest) -> String {
+    let pretty = |value: &dyn erased_pretty::Pretty| Some(value.pretty());
+    digest(&[pretty(declaration), pretty(manifest)])
+}
+
+mod erased_pretty {
+    use serde::Serialize;
+    pub(super) trait Pretty {
+        fn pretty(&self) -> String;
+    }
+    impl<T: Serialize> Pretty for T {
+        fn pretty(&self) -> String {
+            serde_json::to_string_pretty(self).expect("a node file serializes")
+        }
+    }
+}
+
+/// Read and parse a node file, fail-closed.
+pub(crate) fn load<T: for<'de> Deserialize<'de>>(store: &dyn NodeStore, rel: &str) -> Option<T> {
+    serde_json::from_str(&store.read(rel)?).ok()
+}
+
+/// Serialize and write a node file.
+pub(crate) fn save<T: Serialize>(
+    store: &mut dyn NodeStore,
+    rel: &str,
+    value: &T,
+) -> Result<(), String> {
+    store.write(
+        rel,
+        &serde_json::to_string_pretty(value).expect("a node file serializes"),
+    )
+}
+
+/// Queue a request for the node. The name carries a sequence so requests apply in order; the
+/// file is created exclusively, so a number another process already took is skipped and none is
+/// ever reused.
+pub(crate) fn push_request(
+    store: &mut dyn NodeStore,
+    request: &InboxRequest,
+) -> Result<(), String> {
+    let mut next = store
+        .list(INBOX)
+        .iter()
+        .filter_map(|name| name.split('-').next()?.parse::<u64>().ok())
+        .max()
+        .map_or(1, |last| last + 1);
+    let kind = match request {
+        InboxRequest::Stop => "stop",
+        InboxRequest::Renew { .. } => "renew",
+        InboxRequest::Refuse => "refuse",
+        InboxRequest::Begin => "begin",
+        InboxRequest::Revise { .. } => "revise",
+    };
+    let text = serde_json::to_string_pretty(request).expect("a node file serializes");
+    loop {
+        if store.create_new(&format!("{INBOX}/{next:08}-{kind}.json"), &text)? {
+            return Ok(());
+        }
+        next += 1;
+    }
+}

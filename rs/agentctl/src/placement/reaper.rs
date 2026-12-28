@@ -1,0 +1,633 @@
+//! The node-side reaper: a state machine over the node's own files (design section 5).
+//!
+//! One `tick` reads the contract, applies the inbox, and does at most the work the lease and the
+//! requests make due: warn, sweep a never-delivered slot, or run teardown (quiesce, export,
+//! delete, verify). It is the only teardown executor. It never deletes the contract or the node
+//! row, never disarms, and returns the `next_fire` it wants.
+
+use super::census::{
+    AllocState, Category, DiskState, ExportState, Measured, RescueState, Sized, TeardownPhase,
+};
+use super::clock::Clock;
+use super::host::NodeHost;
+use super::lease::Lease;
+use super::nodefiles::{
+    digest, load, save, Credential, Declaration, InboxRequest, Manifest, NodeRow, CREDENTIAL,
+    DECLARATION, INBOX, LEASE, MANIFEST, REJECTED, ROW,
+};
+use super::outputs::{ExportAnswer, ExportRequest, OutputsChannel, RescueRecord};
+use super::policy::PlacementPolicy;
+use super::store::NodeStore;
+use super::types::{Reason, Secs};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Everything one tick needs.
+pub(crate) struct TickCtx<'a> {
+    /// The node's contract files.
+    pub(crate) store: &'a mut dyn NodeStore,
+    /// The node's processes and lane roots.
+    pub(crate) host: &'a mut dyn NodeHost,
+    /// The outputs channel, reached with the narrow credential.
+    pub(crate) channel: &'a mut dyn OutputsChannel,
+    /// The node clock, read at the start of the tick.
+    pub(crate) now: Secs,
+    /// The node clock itself, read again whenever work has taken time.
+    pub(crate) clock: &'a dyn Clock,
+    /// The incarnation this reaper serves (`--incarnation ID`); a contract for another one is
+    /// never acted on.
+    pub(crate) incarnation: &'a str,
+    /// The policy.
+    pub(crate) policy: &'a PlacementPolicy,
+}
+
+/// What a tick did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Action {
+    /// An inbox request was applied.
+    Applied(String),
+    /// An inbox request was rejected, with the reason.
+    Rejected(String, String),
+    /// The lane was warned.
+    Warned,
+    /// A never-delivered slot was swept.
+    Swept,
+    /// A refusal was executed.
+    Refused,
+    /// The lane was frozen and its holders verified.
+    Quiesced,
+    /// An export attempt ran.
+    ExportAttempt(ExportState),
+    /// The lane roots were deleted.
+    Deleted,
+    /// Zero bytes were proven.
+    Verified,
+    /// The node rebooted since the last fire.
+    Rebooted,
+    /// Another run holds the incarnation lock, so this fire did nothing.
+    LockBusy,
+}
+
+/// Why a tick could not finish its phase.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Blocked {
+    /// Writers outside the lane cgroup hold files under the slot.
+    Escaped(Vec<u32>),
+    /// The export is not `Exported`.
+    ExportIncomplete(ExportState),
+    /// A delete left bytes or holders.
+    Unverified(Vec<String>),
+}
+
+/// The result of one tick.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TickReport {
+    /// When the reaper wants to fire next.
+    pub(crate) next_fire: Secs,
+    /// The next instant at which a fire would do anything on its own, with no request pending.
+    /// A scheduler may skip idle periodic fires up to it, which changes nothing a fire would see.
+    pub(crate) idle_until: Secs,
+    /// What it did.
+    pub(crate) actions: Vec<Action>,
+    /// Why it stopped short, if it did.
+    pub(crate) blocked: Option<Blocked>,
+}
+
+/// A rejected request and why, kept in `inbox/rejected/` for the coordinator to read back.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Rejection {
+    /// The request.
+    pub(crate) request: InboxRequest,
+    /// The typed reason (`swept`, `refused`, or a lease reason).
+    pub(crate) reason: String,
+}
+
+/// The chain head over the contract files, so tamper shows against the coordinator's anchor.
+pub(crate) fn chain_head(store: &dyn NodeStore, lease: &Lease) -> String {
+    digest(&[
+        store.read(DECLARATION),
+        store.read(MANIFEST),
+        Some(serde_json::to_string(lease).expect("a lease serializes")),
+    ])
+}
+
+fn reject(
+    store: &mut dyn NodeStore,
+    name: &str,
+    request: InboxRequest,
+    reason: &str,
+    report: &mut TickReport,
+) {
+    let _ = save(
+        store,
+        &format!("{REJECTED}/{name}"),
+        &Rejection {
+            request,
+            reason: reason.to_owned(),
+        },
+    );
+    report
+        .actions
+        .push(Action::Rejected(name.to_owned(), reason.to_owned()));
+}
+
+/// The holder name a tick takes the incarnation lock under.
+pub(crate) const TICK_HOLDER: &str = "reaper-tick";
+
+/// Run one fire of the reaper. A tick is single-flight: it holds the incarnation lock for its
+/// whole run, and a fire that finds the lock held does nothing but ask to fire again.
+pub(crate) fn tick(ctx: &mut TickCtx<'_>) -> TickReport {
+    if !ctx.store.try_lock(TICK_HOLDER) {
+        return TickReport {
+            next_fire: ctx.now + ctx.policy.poll_interval,
+            idle_until: ctx.now,
+            actions: vec![Action::LockBusy],
+            blocked: None,
+        };
+    }
+    let report = tick_locked(ctx);
+    ctx.store.unlock(TICK_HOLDER);
+    report
+}
+
+fn tick_locked(ctx: &mut TickCtx<'_>) -> TickReport {
+    let mut report = TickReport::default();
+    let now = ctx.now;
+    let policy = ctx.policy;
+    let (Some(mut row), Some(declaration)) = (
+        load::<NodeRow>(ctx.store, ROW),
+        load::<Declaration>(ctx.store, DECLARATION),
+    ) else {
+        // Fail closed: a contract the reaper cannot read is never acted on. If the row is there,
+        // record what the files hash to, so the coordinator's anchor shows the difference.
+        if let Some(mut row) = load::<NodeRow>(ctx.store, ROW) {
+            row.contract_digest = digest(&[ctx.store.read(DECLARATION), ctx.store.read(MANIFEST)]);
+            row.last_outcome = Some("contract_unreadable".to_owned());
+            row.sections.observation.node_revision += 1;
+            row.sections.observation.node_reported_at = now;
+            let _ = save(ctx.store, ROW, &row);
+        }
+        report.next_fire = now + policy.poll_interval;
+        report.idle_until = report.next_fire;
+        return report;
+    };
+    let Some(mut lease) = load::<Lease>(ctx.store, LEASE).or(row.sections.lease) else {
+        report.next_fire = now + policy.poll_interval;
+        return report;
+    };
+    let foreign = declaration.incarnation != ctx.incarnation
+        || load::<Credential>(ctx.store, CREDENTIAL)
+            .is_some_and(|c| c.incarnation != ctx.incarnation);
+    if foreign {
+        row.last_outcome = Some("foreign_incarnation".to_owned());
+        row.sections.observation.node_revision += 1;
+        let _ = save(ctx.store, ROW, &row);
+        report.next_fire = now + policy.poll_interval;
+        report.idle_until = report.next_fire;
+        return report;
+    }
+    let manifest = load::<Manifest>(ctx.store, MANIFEST).unwrap_or_default();
+    let before = serde_json::to_string(&(&row, &lease)).expect("a row serializes");
+
+    row.reaper.armed = true;
+    row.reaper.last_fire = now;
+    let boot = ctx.host.boot_id();
+    match row.sections.machine.boot_id.as_deref() {
+        Some(known) if known != boot => {
+            row.sections.machine.reboots += 1;
+            row.sections.machine.boot_id = Some(boot);
+            report.actions.push(Action::Rebooted);
+        }
+        None => row.sections.machine.boot_id = Some(boot),
+        _ => {}
+    }
+
+    apply_inbox(ctx, &mut row, &mut lease, &mut report);
+    read_allocations(ctx, &mut row);
+    drive(ctx, &mut row, &declaration, &manifest, &lease, &mut report);
+
+    row.sections.lease = Some(lease);
+    row.chain_head = chain_head(ctx.store, &lease);
+    row.contract_digest = digest(&[ctx.store.read(DECLARATION), ctx.store.read(MANIFEST)]);
+    let end = ctx.clock.now().max(now);
+    report.next_fire = next_fire(&row, &lease, policy, end);
+    report.idle_until = if report.actions.is_empty() && report.blocked.is_none() {
+        idle_until(&row, &lease, policy, end)
+    } else {
+        report.next_fire
+    };
+    row.reaper.next_fire = report.next_fire;
+    if serde_json::to_string(&(&row, &lease)).expect("a row serializes") != before {
+        row.sections.observation.node_revision += 1;
+        row.sections.observation.node_reported_at = now;
+    }
+    let _ = save(ctx.store, LEASE, &lease);
+    let _ = save(ctx.store, ROW, &row);
+    report
+}
+
+fn apply_inbox(
+    ctx: &mut TickCtx<'_>,
+    row: &mut NodeRow,
+    lease: &mut Lease,
+    report: &mut TickReport,
+) {
+    let mut names = ctx.store.list(INBOX);
+    // Requests apply in the order of the sequence their file name carries, not directory order.
+    names.sort_by_key(|name| {
+        let sequence = name
+            .split('-')
+            .next()
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        (sequence, name.clone())
+    });
+    for name in names {
+        let path = format!("{INBOX}/{name}");
+        let Some(request) = load::<InboxRequest>(ctx.store, &path) else {
+            ctx.store.remove(&path);
+            continue;
+        };
+        let now = ctx.now;
+        let outcome: Result<(), String> = match &request {
+            InboxRequest::Begin => {
+                if row.swept {
+                    Err("swept".to_owned())
+                } else if row.refused {
+                    Err("refused".to_owned())
+                } else if row.teardown_start.is_some() || now >= lease.effective {
+                    Err("teardown_due".to_owned())
+                } else {
+                    row.begun_at.get_or_insert(now);
+                    Ok(())
+                }
+            }
+            InboxRequest::Refuse => {
+                if row.swept {
+                    Err("swept".to_owned())
+                } else if row.begun_at.is_some() {
+                    Err("already begun".to_owned())
+                } else {
+                    row.refused = true;
+                    Ok(())
+                }
+            }
+            InboxRequest::Stop => {
+                if row.swept || row.refused {
+                    Err("nothing to stop".to_owned())
+                } else if row.begun_at.is_none() {
+                    row.refused = true; // never delivered a lane: nothing to quiesce or export
+                    Ok(())
+                } else {
+                    row.teardown_start.get_or_insert(now);
+                    Ok(())
+                }
+            }
+            InboxRequest::Renew { .. } if row.teardown_start.is_some() => {
+                Err(Reason::RenewalAfterTeardown.to_string())
+            }
+            InboxRequest::Renew { new_ours } => lease
+                .renew(now, *new_ours, ctx.policy)
+                .map(|renewed| *lease = renewed)
+                .map_err(|reason| reason.to_string()),
+            InboxRequest::Revise { skew } => lease
+                .with_skew(now, *skew, ctx.policy)
+                .map(|revised| *lease = revised)
+                .map_err(|reason| reason.to_string()),
+        };
+        match outcome {
+            Ok(()) => report.actions.push(Action::Applied(name.clone())),
+            Err(reason) => reject(ctx.store, &name, request, &reason, report),
+        }
+        ctx.store.remove(&path);
+    }
+}
+
+fn read_allocations(ctx: &mut TickCtx<'_>, row: &mut NodeRow) {
+    for allocation in &mut row.sections.allocations {
+        if allocation.state != AllocState::Live || allocation.category == Category::Contract {
+            continue;
+        }
+        let Some(path) = allocation.path.clone() else {
+            continue;
+        };
+        match ctx.host.measure(&path) {
+            Ok(bytes) => {
+                allocation.referenced = Measured::Bytes(bytes);
+                allocation.allocated = Measured::Bytes(bytes);
+                allocation.last_known_referenced = Some(bytes);
+            }
+            Err(error) => {
+                allocation.referenced = Measured::Gap(error.clone());
+                allocation.allocated = Measured::Gap(error);
+            }
+        }
+    }
+}
+
+fn drive(
+    ctx: &mut TickCtx<'_>,
+    row: &mut NodeRow,
+    declaration: &Declaration,
+    manifest: &Manifest,
+    lease: &Lease,
+    report: &mut TickReport,
+) {
+    let now = ctx.now;
+    if row.swept || row.refused {
+        clean_up(ctx, row, manifest, report);
+        return;
+    }
+    if row.begun_at.is_none() {
+        if now >= row.contract_written_at + ctx.policy.sweep_after {
+            row.swept = true; // terminal, and recorded before anything is deleted
+            let _ = save(ctx.store, ROW, row);
+            report.actions.push(Action::Swept);
+            clean_up(ctx, row, manifest, report);
+        }
+        return;
+    }
+    if row.teardown_start.is_none() && now >= lease.effective {
+        row.teardown_start = Some(lease.effective);
+    }
+    if row.teardown_start.is_none() {
+        let warn_at = lease.effective - ctx.policy.warn_lead;
+        if !row.warned && now >= warn_at {
+            ctx.host.write_marker(&declaration.handoff_path, "EXPIRING");
+            row.warned = true;
+            report.actions.push(Action::Warned);
+        }
+        return;
+    }
+    teardown(ctx, row, declaration, manifest, lease, report);
+}
+
+fn lane_roots(manifest: &Manifest) -> Vec<String> {
+    manifest
+        .entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+fn teardown(
+    ctx: &mut TickCtx<'_>,
+    row: &mut NodeRow,
+    declaration: &Declaration,
+    manifest: &Manifest,
+    lease: &Lease,
+    report: &mut TickReport,
+) {
+    let roots = lane_roots(manifest);
+    if row.sections.teardown_phase == TeardownPhase::None {
+        row.sections.teardown_phase = TeardownPhase::Quiescing;
+    }
+    if row.sections.teardown_phase == TeardownPhase::Quiescing {
+        if let Err(error) = ctx.host.freeze_lane() {
+            report.blocked = Some(Blocked::Unverified(vec![error]));
+            return;
+        }
+        let lane = ctx.host.lane_pids();
+        let escaped: BTreeSet<u32> = roots
+            .iter()
+            .flat_map(|root| ctx.host.holders(root))
+            .filter(|pid| !lane.contains(pid))
+            .collect();
+        if !escaped.is_empty() {
+            row.last_outcome = Some("escaped_writer".to_owned());
+            report.blocked = Some(Blocked::Escaped(escaped.into_iter().collect()));
+            return;
+        }
+        row.sections.teardown_phase = TeardownPhase::Exporting;
+        report.actions.push(Action::Quiesced);
+    }
+    if row.sections.teardown_phase == TeardownPhase::Exporting {
+        if row.sections.export.state != ExportState::Exported {
+            run_export(ctx, row, declaration, lease, report);
+        }
+        if row.sections.export.state == ExportState::Exported {
+            row.sections.teardown_phase = TeardownPhase::Deleting;
+        } else {
+            row.last_outcome = Some("export_incomplete".to_owned());
+            report.blocked = Some(Blocked::ExportIncomplete(row.sections.export.state));
+            return;
+        }
+    }
+    delete_and_verify(ctx, row, &roots, report, true);
+}
+
+fn run_export(
+    ctx: &mut TickCtx<'_>,
+    row: &mut NodeRow,
+    declaration: &Declaration,
+    lease: &Lease,
+    report: &mut TickReport,
+) {
+    let now = ctx.clock.now();
+    let credential = load::<Credential>(ctx.store, CREDENTIAL);
+    let rescue = ctx.host.make_rescue(&declaration.slot_root).ok();
+    let objects = ctx
+        .host
+        .read_declared(&declaration.slot_root, &declaration.declared_outputs);
+    row.sections.export.left_behind = ctx
+        .host
+        .left_behind(&declaration.slot_root, &declaration.declared_outputs);
+    let operation_id = format!("export:{}", declaration.incarnation);
+    row.sections.export.operation_id = Some(operation_id.clone());
+    row.sections.export.rescue = match &rescue {
+        Some(RescueRecord::Bundle { .. }) => RescueState::Present,
+        Some(RescueRecord::Empty { .. }) => RescueState::Empty,
+        None => RescueState::Missing,
+    };
+    let request = ExportRequest {
+        operation_id,
+        owner: declaration.owner.clone(),
+        commit: ctx.host.lane_commit(&declaration.slot_root),
+        slot_root: declaration.slot_root.clone(),
+        retention_expires: declaration.retention_expires,
+        deadline: now + ctx.policy.export,
+        node_now: now,
+        credential_expires: credential.map_or(i64::MIN, |credential| credential.expires),
+        objects,
+        rescue,
+    };
+    let previous = row.sections.export.state;
+    let (mut state, remaining, receipts) = match ctx.channel.export_and_verify(&request) {
+        ExportAnswer::Exported { objects } => (
+            ExportState::Exported,
+            Vec::new(),
+            objects
+                .into_iter()
+                .map(|r| format!("{}@{}", r.name, r.sha256))
+                .collect(),
+        ),
+        ExportAnswer::Refused { reason, objects } => (
+            ExportState::Refused,
+            reason
+                .map(|reason| ("(request)".to_owned(), reason))
+                .into_iter()
+                .chain(objects)
+                .map(|(path, reason)| Sized {
+                    path,
+                    bytes: 0,
+                    reason: Some(reason),
+                })
+                .collect(),
+            Vec::new(),
+        ),
+        ExportAnswer::Partial {
+            exported,
+            remaining,
+        } => (
+            ExportState::Partial,
+            remaining
+                .into_iter()
+                .map(|(path, reason)| Sized {
+                    path,
+                    bytes: 0,
+                    reason: Some(reason),
+                })
+                .collect(),
+            exported
+                .into_iter()
+                .map(|r| format!("{}@{}", r.name, r.sha256))
+                .collect(),
+        ),
+    };
+    // The label changes once, at the horizon; the retries do not stop.
+    let end = ctx.clock.now();
+    if state != ExportState::Exported
+        && (previous == ExportState::Stranded || end >= lease.horizon())
+    {
+        state = ExportState::Stranded;
+    }
+    row.sections.export.state = state;
+    row.sections.export.remaining = remaining;
+    row.sections.export.receipts = receipts;
+    report.actions.push(Action::ExportAttempt(state));
+}
+
+fn delete_and_verify(
+    ctx: &mut TickCtx<'_>,
+    row: &mut NodeRow,
+    roots: &[String],
+    report: &mut TickReport,
+    track_phase: bool,
+) {
+    if row.sections.teardown_disk == DiskState::NotStarted
+        || row.sections.teardown_disk == DiskState::PendingDelete
+    {
+        for allocation in &mut row.sections.allocations {
+            if allocation.category != Category::Contract && allocation.state != AllocState::Released
+            {
+                allocation.state = AllocState::PendingDelete;
+            }
+        }
+        row.sections.teardown_disk = DiskState::PendingDelete;
+        // Frozen holders keep their descriptors, so the lane is killed before its files go.
+        let _ = ctx.host.kill_lane();
+        for root in roots {
+            let _ = ctx.host.remove_tree(root);
+        }
+        row.sections.teardown_disk = DiskState::DeletedUnverified;
+        if track_phase {
+            row.sections.teardown_phase = TeardownPhase::Verifying;
+        }
+        report.actions.push(Action::Deleted);
+    }
+    // Verify, or retry the delete of whatever is left.
+    let mut left: Vec<String> = Vec::new();
+    for root in roots {
+        let bytes = ctx.host.measure(root).unwrap_or(u64::MAX);
+        let holders = ctx.host.holders(root);
+        if bytes != 0 || !holders.is_empty() {
+            left.push(format!("{root}: {bytes} B, holders {holders:?}"));
+            let _ = ctx.host.remove_tree(root);
+        }
+    }
+    if left.is_empty() {
+        let first = row.sections.teardown_disk != DiskState::DeletedVerified;
+        for allocation in &mut row.sections.allocations {
+            if allocation.category != Category::Contract {
+                allocation.state = AllocState::Released;
+            }
+        }
+        row.sections.teardown_disk = DiskState::DeletedVerified;
+        if track_phase {
+            row.sections.teardown_phase = TeardownPhase::TornDown;
+        }
+        row.last_outcome = Some("deleted_verified".to_owned());
+        if first {
+            report.actions.push(Action::Verified);
+        }
+    } else {
+        row.sections.teardown_disk = DiskState::DeletedUnverified;
+        row.last_outcome = Some("delete_unverified".to_owned());
+        report.blocked = Some(Blocked::Unverified(left));
+    }
+}
+
+fn clean_up(
+    ctx: &mut TickCtx<'_>,
+    row: &mut NodeRow,
+    manifest: &Manifest,
+    report: &mut TickReport,
+) {
+    // A swept or refused incarnation keeps converging to verified zero on every later fire: a
+    // verb that somehow finished after the sweep cannot leave bytes behind a finished timer.
+    let roots = lane_roots(manifest);
+    if row.refused && row.sections.teardown_disk != DiskState::DeletedVerified {
+        report.actions.push(Action::Refused);
+    }
+    delete_and_verify(ctx, row, &roots, report, false);
+    if row.sections.teardown_disk == DiskState::DeletedVerified {
+        row.last_outcome = Some(if row.swept { "swept" } else { "refused" }.to_owned());
+    }
+}
+
+fn idle_until(row: &NodeRow, lease: &Lease, policy: &PlacementPolicy, now: Secs) -> Secs {
+    let far = now + 1_000_000_000;
+    if row.swept || row.refused {
+        return now; // convergence re-verifies on every fire
+    }
+    if finished(row) {
+        return far;
+    }
+    let mut next = far;
+    if row.begun_at.is_none() && !row.swept && !row.refused {
+        next = next.min(row.contract_written_at + policy.sweep_after);
+    } else if row.teardown_start.is_none() {
+        next = next.min(lease.effective);
+        if !row.warned {
+            next = next.min(lease.effective - policy.warn_lead);
+        }
+    } else {
+        next = now; // teardown is under way: every fire matters
+    }
+    next.max(now)
+}
+
+fn finished(row: &NodeRow) -> bool {
+    row.sections.teardown_disk == DiskState::DeletedVerified
+}
+
+fn next_fire(row: &NodeRow, lease: &Lease, policy: &PlacementPolicy, end: Secs) -> Secs {
+    // Future by construction: the tick's end plus one poll interval, brought earlier only by a
+    // phase boundary that lies strictly after the end.
+    let mut next = end + policy.poll_interval;
+    if !finished(row) {
+        if row.begun_at.is_none() && !row.swept && !row.refused {
+            let due = row.contract_written_at + policy.sweep_after;
+            if due > end {
+                next = next.min(due);
+            }
+        } else if row.teardown_start.is_none() {
+            for boundary in [lease.effective - policy.warn_lead, lease.effective] {
+                if boundary > end {
+                    next = next.min(boundary);
+                }
+            }
+        }
+    }
+    next
+}

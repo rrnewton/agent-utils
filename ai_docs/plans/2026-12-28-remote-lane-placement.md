@@ -285,7 +285,7 @@ waits for the next fire is a named blocked retry: a partial or refused export, a
 an unverified delete, and the next convergence of a swept incarnation. A tick computes
 `next_fire` from the node clock at its end, after the work, as the formula above says, so it is
 future by construction: a blocked retry, a boundary already passed and an export stranded after `H`
-(no boundary left) all wait exactly one `poll_interval`. The lock
+(no boundary left) all wait at most one `poll_interval`. The lock
 does delay an inbox request, for as long as its holder runs (an export attempt is bounded by its
 own deadline), so how long a request waits is the holder's run and not one poll interval;
 `begin_wait` and `stop_wait` are the typed timeouts that handle that.
@@ -323,8 +323,9 @@ apply; a rejected request is moved to `inbox/rejected/` with its reason, and the
 coordinator reads that back.
 
 **A tick's order is fixed.** (1) Read the contract and the lease. (2) Apply the inbox, requests in
-the order of the sequence number their file name carries (the coordinator assigns it; directory
-order is not the contract), each rechecked at apply: `begin` sets `begun_at` unless the incarnation
+the order of the sequence number their file name carries (the request path assigns it with an
+exclusive create, so a number another process already took is skipped and none is reused;
+directory order is not the contract), each rechecked at apply: `begin` sets `begun_at` unless the incarnation
 is swept or refused, a teardown has started (an earlier `stop` in the same inbox included) or
 expiry is already due, in which case it is rejected; a renewal or a revision replaces the lease;
 `stop` sets the teardown start, except that a `stop` for an incarnation that never began is a
@@ -337,7 +338,7 @@ verify). (6) Write the row and lease and compute `next_fire`. So a live coordina
 applied by the first fire past `sweep_after`, wins over a sweep that has not recorded `swept`
 yet; an expired renewal still cannot win over `E`, because it is rechecked at apply; a renewal
 applied in step 2 governs that same tick's expiry decision and `next_fire`; and a `begin` is
-never acknowledged in the tick that also starts a teardown.
+never accepted for delivery in the tick that also starts a teardown.
 A `begin` rejected at apply goes into `inbox/rejected/` with a typed reason: `Swept`, `Refused`
 or `TeardownDue`. The coordinator reads rejections back on every poll of its `begin_wait`, and
 `establish` ends at once with that reason and no input sent, not after the full wait as
@@ -578,7 +579,8 @@ The reaper runs the teardown (section 5). In order:
    and records in `export_reconciliation` what the channel actually holds (all of it,
    some, or nothing). That row field is coordinator-written; the node's `export` section stays
    the node's.
-3. **Delete,** only on `Exported`: the lane roots (slot, including an adopted checkout, state,
+3. **Delete,** only on `Exported`: first kill what is left in the frozen lane cgroup, because a frozen
+   process keeps its descriptors and a process holding a deleted file keeps its bytes; then the lane roots (slot, including an adopted checkout, state,
    cache, outputs, eden) with bytes before and after. The contract directory and the node row are exempt: they survive until the node is gone.
 4. **Verify.** Bytes under the lane roots are zero; anything left names its path and holder. A
    verify that cannot prove zero is `deleted-unverified`, never verified.
@@ -875,13 +877,13 @@ succeed, so faults are not in the meta-test.
 | Single driver | `stop_writes_a_request_and_waits_a_bounded_time`, `coordinator_never_writes_node_sections`, `teardown_starts_once_when_timer_and_stop_race`, `unwind_after_arming_is_the_reapers_work`, `contract_and_node_row_survive_until_gone` |
 | Sweep and begin | `begin_marker_ends_sweep_eligibility`, `sweep_is_terminal_against_late_establish_verbs`, `crash_between_a_landed_brief_and_any_mark_is_not_swept`, `slow_coordinator_crossing_sweep_after_sees_refusal_not_orphan_bytes` |
 | Cadence and credential | `scheduler_fires_up_to_a_poll_interval_late_inside_the_margin`, `skew_includes_one_poll_interval_and_a_margin_without_it_is_refused`, `ticks_are_single_flight_and_a_crashed_holder_does_not_wedge_the_next`, `node_verbs_hold_the_incarnation_lock_for_their_whole_run`, `sweep_interleaved_inside_create_slot_cannot_leave_bytes`, `begin_without_acknowledgement_sends_no_input_and_the_lease_runs`, `begin_retry_is_idempotent`, `swept_incarnation_keeps_converging_to_zero`, `credential_outlives_the_horizon_and_the_fake_enforces_its_expiry`, `export_attempt_deadline_is_per_attempt_with_a_stable_id`, `not_sent_is_never_retried_before_its_prerequisite`, `goal_landed_orientation_failed_is_a_live_lane`, `worst_case_lateness_step_and_full_budgets_end_by_the_horizon`, `a_tick_does_every_due_phase_before_it_releases_the_lock`, `next_fire_is_always_in_the_future` (hard cases: a blocked export that ends past the next boundary, and a stranded export after `H` with no boundary left), `swept_or_refused_runs_only_manifest_convergence`, `stop_for_a_never_begun_incarnation_is_a_refuse`, `begin_beside_a_due_teardown_is_rejected_with_teardown_due`, `begin_then_stop_in_one_inbox_is_not_accepted_for_delivery`, `inbox_applies_in_sequence_order_not_directory_order`, `warning_is_written_in_the_phase_step`, `begin_applied_before_the_sweep_decision_saves_the_lane`, `begin_after_swept_is_rejected_with_a_typed_reason_and_ends_establish_at_once`, `renewal_applied_in_a_tick_governs_that_ticks_expiry_decision` |
-| Boundary | `lane_cannot_write_the_contract_under_other_uid`, `accident_boundary_flags_tamper_against_the_anchor`, `contract_files_are_preallocated_and_a_full_pool_cannot_block_receipts` |
+| Boundary | `lane_cannot_write_the_contract_under_other_uid`, `accident_boundary_flags_tamper_against_the_anchor`, `a_full_lane_pool_cannot_block_the_reapers_writes` (the fake bounds the lane pool and shows the node's own writes still land; preallocation itself is not modelled) |
 | Quiesce | `quiesce_freezes_the_lane_cgroup_and_accepts_frozen_holders`, `escaped_writer_blocks_export_and_is_named`, `halt_never_precedes_export`, `unreachable_node_stop_does_not_halt` |
 | Lease | `lease_arithmetic_properties` (`effective <= min(O,G) - M`; phases fit inside `H`), `timeline_matches_the_worked_example` (the only test that may hard-code policy numbers) |
 | Outputs | `export_three_answers`, `retry_may_supply_the_rescue_the_first_attempt_lacked`, `different_request_under_a_used_operation_id_is_refused` (also asserts `status(operation_id)` still answers for the original request), `rescue_object_is_required_or_proven_empty`, `rescue_touches_no_branch`, `clean_lane_exports_an_empty_rescue_record`, `undeclared_bytes_stay_behind`, `partial_export_retries_until_the_horizon_then_strands`, `stranded_outputs_are_not_deleted` |
 | Teardown and stop | `stop_outcomes_are_typed_and_never_claim_release`, `delete_unverified_names_the_holder` |
-| Gone and doubt | `confirm_gone_needs_positive_evidence_at_any_time`, `observation_error_is_unknown`, `platform_held_node_unreachable_has_two_answers`, `doubt_becomes_one_ask`, `gone_is_a_tombstone`, `tombstone_with_remaining_is_not_pruned` |
-| Census | `reflinked_fake_charges_the_larger_figure`, `released_allocation_counts_zero`, `contract_counts_until_the_row_is_gone`, `a_gap_never_reads_as_zero`, `intent_row_counts_face_before_any_pool_exists`, `stale_reading_is_a_gap`, `axes_coexist`, `two_occupancies_are_separate`, `unattributed_tree_gets_its_own_row_keyed_without_boot`, `stale_node_revision_is_refused`, `census_row_loads_fail_closed`, `incarnation_isolation`, `reaper_refuses_foreign_incarnation` |
+| Gone and doubt | `confirm_gone_needs_positive_evidence_at_any_time`, `observation_error_is_unknown`, `platform_held_node_unreachable_has_two_answers`, `doubt_becomes_one_ask`, `gone_is_a_tombstone`, `gone_is_a_tombstone_and_a_loss_report_is_never_pruned` |
+| Census | `reflinked_fake_charges_the_larger_figure`, `released_allocation_counts_zero_and_contract_counts_until_the_row_is_gone`, `contract_counts_until_the_row_is_gone`, `a_gap_never_reads_as_zero`, `intent_row_counts_face_before_any_pool_exists`, `stale_reading_is_a_gap`, `axes_coexist`, `two_occupancies_are_separate`, `unattributed_tree_gets_its_own_row_keyed_without_boot`, `stale_node_revision_is_refused`, `census_row_loads_fail_closed`, `incarnation_isolation`, `reaper_refuses_foreign_incarnation` |
 
 The fake cannot prove kernel quota enforcement, the platform's real behaviour under our identity,
 readiness timing on a real node, whether node exec and file verbs work for a provisioned node, that a

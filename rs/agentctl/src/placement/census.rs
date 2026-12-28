@@ -1,0 +1,1061 @@
+//! The census row for a placed lane (design section 9).
+//!
+//! The row mirrors node facts and adds observations. It is not the ledger and not the census.
+//! Counted bytes are never stored: a reader derives them from the inputs under a named rule
+//! version. A measured figure is bytes or a named gap, never zero. Every section has one writer:
+//! the coordinator writes its sections, and node-owned sections arrive only through
+//! [`Row::merge_node`], which refuses a stale revision.
+
+use super::lease::Lease;
+use super::policy::PlacementPolicy;
+use super::types::Secs;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The row schema name.
+pub(crate) const SCHEMA: &str = "agentctl-remote-lane-row/v1";
+
+/// The counting rule this code implements: `max(face, referenced, limit)` over present figures.
+pub(crate) const RULE_VERSION: u32 = 1;
+
+/// A measured figure: bytes, or a named gap. A gap is never zero.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Measured {
+    /// A reading.
+    Bytes(u64),
+    /// Why there is no reading.
+    Gap(String),
+}
+
+impl Measured {
+    /// The bytes, when there is a reading.
+    pub(crate) fn bytes(&self) -> Option<u64> {
+        match self {
+            Measured::Bytes(bytes) => Some(*bytes),
+            Measured::Gap(_) => None,
+        }
+    }
+}
+
+/// What an allocation is for. Categories may share one pool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Category {
+    /// The checkout.
+    Slot,
+    /// Lane state.
+    State,
+    /// The lane's build cache.
+    Cache,
+    /// Declared outputs.
+    Outputs,
+    /// Eden backing.
+    Eden,
+    /// The contract files, on a bounded pool; counts until the row is gone.
+    Contract,
+}
+
+/// The node sidecar's state for an allocation, plus `Released` once its deletion was verified.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AllocState {
+    /// Reserved, nothing proven on disk.
+    Reserved,
+    /// Subvolume present, id matching, limit equal to the sidecar's.
+    Live,
+    /// Teardown marked it for deletion.
+    PendingDelete,
+    /// Deletion verified: counts nothing.
+    Released,
+}
+
+/// How an allocation is held to its size.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Enforcement {
+    /// A subvolume quota.
+    Quota,
+    /// An allocated image.
+    Image,
+    /// Observed only; the reason and expiry are required to load the row at all.
+    ObserveOnly {
+        /// Why enforcement is not possible.
+        reason: String,
+        /// When the exception lapses into an ask.
+        expires: Secs,
+    },
+}
+
+/// What the ledger judged an allocation's backing to be.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BackingClass {
+    /// Bounded and provable.
+    Backed,
+    /// Counted but not backed (a sparse image, or observe-only).
+    LedgerOnly,
+}
+
+/// Backing as judged at admission plus the image identity.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Backing {
+    /// Backed or ledger-only.
+    pub(crate) class: BackingClass,
+    /// The image the judgement was about, where one exists.
+    pub(crate) image: Option<String>,
+}
+
+/// How surely an owner is known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Attribution {
+    /// Declaration and manifest read back with the target identity matching.
+    Provable,
+    /// A likely owner.
+    Inferred,
+    /// Path and pool only.
+    Unattributed,
+}
+
+/// Identity of a node-local target, where each part exists.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Identity {
+    /// Device.
+    pub(crate) device: Option<u64>,
+    /// Filesystem UUID.
+    pub(crate) fs_uuid: Option<String>,
+    /// Inode.
+    pub(crate) inode: Option<u64>,
+    /// Mount id.
+    pub(crate) mount_id: Option<u64>,
+    /// Subvolume id.
+    pub(crate) subvolume_id: Option<u64>,
+}
+
+/// One allocation, mirroring one node sidecar.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Allocation {
+    /// What it is for.
+    pub(crate) category: Category,
+    /// The node-local path; absent only before the declaration names one.
+    pub(crate) path: Option<String>,
+    /// The node-local pool; absent at intent, before any node admission.
+    pub(crate) pool_id: Option<String>,
+    /// Identity, where it exists.
+    pub(crate) identity: Identity,
+    /// Sidecar state.
+    pub(crate) state: AllocState,
+    /// The requested bytes, always present: the floor of what is counted.
+    pub(crate) face_bytes: u64,
+    /// The ceiling, when the sidecar has one.
+    pub(crate) ceiling_bytes: Option<u64>,
+    /// The quota limit; null when uncapped.
+    pub(crate) limit_bytes: Option<u64>,
+    /// Allocated blocks.
+    pub(crate) allocated: Measured,
+    /// Referenced bytes.
+    pub(crate) referenced: Measured,
+    /// The last real referenced reading, kept so a gap does not forget it.
+    pub(crate) last_known_referenced: Option<u64>,
+    /// Exclusive bytes: the predicted return of a deletion, never charged.
+    pub(crate) exclusive: Measured,
+    /// The platform's checkout, adopted rather than created.
+    pub(crate) adopted: bool,
+    /// How the size is held.
+    pub(crate) enforcement: Enforcement,
+    /// Backing class.
+    pub(crate) backing: Backing,
+    /// How surely it is attributed.
+    pub(crate) attribution: Attribution,
+}
+
+impl Allocation {
+    /// An allocation as it stands at intent: only what was requested exists.
+    pub(crate) fn at_intent(category: Category, requested: u64) -> Self {
+        Self {
+            category,
+            path: None,
+            pool_id: None,
+            identity: Identity::default(),
+            state: AllocState::Reserved,
+            face_bytes: requested,
+            ceiling_bytes: None,
+            limit_bytes: None,
+            allocated: Measured::Gap("not read yet".to_owned()),
+            referenced: Measured::Gap("not read yet".to_owned()),
+            last_known_referenced: None,
+            exclusive: Measured::Gap("not read yet".to_owned()),
+            adopted: false,
+            enforcement: Enforcement::Quota,
+            backing: Backing {
+                class: BackingClass::LedgerOnly,
+                image: None,
+            },
+            attribution: Attribution::Provable,
+        }
+    }
+
+    /// Counted bytes under rule version 1: nothing once released; otherwise the largest present
+    /// figure of face, referenced (or its last known value when a reading is a gap or stale) and
+    /// limit. Face is the floor, so a gap never reads as zero.
+    pub(crate) fn counted(&self, stale: bool) -> u64 {
+        if self.state == AllocState::Released {
+            return 0;
+        }
+        let referenced = if stale {
+            self.last_known_referenced
+        } else {
+            self.referenced.bytes().or(self.last_known_referenced)
+        };
+        [Some(self.face_bytes), referenced, self.limit_bytes]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(self.face_bytes)
+    }
+}
+
+/// Who holds the bytes: the admission design's exact-key record.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Owner {
+    /// lane, run, gate, cache, outputs or salvage.
+    pub(crate) kind: String,
+    /// The registry.
+    pub(crate) registry: String,
+    /// The agent.
+    pub(crate) agent: String,
+    /// The slot, where one applies.
+    pub(crate) slot: Option<String>,
+    /// The run id, for a gate.
+    pub(crate) run_id: Option<String>,
+}
+
+/// The platform's answer about a reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReservationState {
+    /// Held.
+    Held,
+    /// Positively gone.
+    Gone,
+    /// Not known: an error, a timeout or an ambiguous answer.
+    Unknown,
+}
+
+/// The coordinator's reading of the node's reachability, a separate answer from the platform's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Reachable {
+    /// Answered.
+    Yes,
+    /// Did not answer.
+    No,
+    /// Not yet tried.
+    Unknown,
+}
+
+/// Where establishing got to, written by the coordinator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Establish {
+    /// The intent row exists.
+    Intent,
+    /// The backend reserved.
+    Reserved,
+    /// A machine is proven.
+    Ready,
+    /// The timer is armed.
+    Armed,
+    /// The slot exists.
+    Slotted,
+    /// The delivery plan landed.
+    Live,
+    /// A step refused.
+    Refused,
+}
+
+/// Where teardown got to, written by the node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TeardownPhase {
+    /// Not begun.
+    None,
+    /// Freezing the lane.
+    Quiescing,
+    /// Exporting.
+    Exporting,
+    /// Deleting.
+    Deleting,
+    /// Verifying.
+    Verifying,
+    /// Finished.
+    TornDown,
+}
+
+/// The export outcome the node records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExportState {
+    /// Not attempted.
+    None,
+    /// Everything declared is in the channel.
+    Exported,
+    /// The channel refused.
+    Refused,
+    /// Some objects remain.
+    Partial,
+    /// Still not exported at the horizon.
+    Stranded,
+}
+
+/// The rescue's status in the receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RescueState {
+    /// A bundle was exported.
+    Present,
+    /// Proven empty: nothing unpushed, clean status after quiesce.
+    Empty,
+    /// Neither.
+    Missing,
+}
+
+/// A named object with a size, for loss reports.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Sized {
+    /// Where it was.
+    pub(crate) path: String,
+    /// How big.
+    pub(crate) bytes: u64,
+    /// Why it was not exported, for `remaining`.
+    pub(crate) reason: Option<String>,
+}
+
+/// The node-owned export section.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExportSection {
+    /// The outcome.
+    pub(crate) state: ExportState,
+    /// One per incarnation.
+    pub(crate) operation_id: Option<String>,
+    /// References and digests, never bodies.
+    pub(crate) receipts: Vec<String>,
+    /// The rescue's status.
+    pub(crate) rescue: RescueState,
+    /// Undeclared bytes under the slot, which die with it.
+    pub(crate) left_behind: Vec<Sized>,
+    /// Declared objects the channel does not hold.
+    pub(crate) remaining: Vec<Sized>,
+}
+
+/// The disk state of teardown, node-owned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DiskState {
+    /// Not begun.
+    NotStarted,
+    /// Marked for deletion.
+    PendingDelete,
+    /// Deleted but zero bytes not proven.
+    DeletedUnverified,
+    /// Zero bytes proven.
+    DeletedVerified,
+}
+
+/// What the coordinator learned from the channel after the node was gone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ChannelHolds {
+    /// Every declared object.
+    All,
+    /// Some of them.
+    Some,
+    /// None.
+    Nothing,
+}
+
+/// Observations about the machine, node-written.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Machine {
+    /// The current boot id.
+    pub(crate) boot_id: Option<String>,
+    /// Reboots seen.
+    pub(crate) reboots: u32,
+    /// Node clock minus coordinator clock at the last observation.
+    pub(crate) clock_offset: Secs,
+}
+
+/// Ordering of node observations: by revision, never by clock.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Observation {
+    /// Monotonic on the node.
+    pub(crate) node_revision: u64,
+    /// The node's clock at the report; advisory.
+    pub(crate) node_reported_at: Secs,
+    /// The coordinator's clock when it read the report.
+    pub(crate) observed_at: Secs,
+}
+
+/// The node-owned sections, as the node writes them and the coordinator merges them.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NodeSections {
+    /// The current lease revision.
+    pub(crate) lease: Option<Lease>,
+    /// Teardown progress.
+    pub(crate) teardown_phase: TeardownPhase,
+    /// Export outcome.
+    pub(crate) export: ExportSection,
+    /// Disk state.
+    pub(crate) teardown_disk: DiskState,
+    /// Allocation readings, matched by category.
+    pub(crate) allocations: Vec<Allocation>,
+    /// Machine observations.
+    pub(crate) machine: Machine,
+    /// Revision and node time of this report.
+    pub(crate) observation: Observation,
+}
+
+/// The coordinator's census row for one incarnation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Row {
+    /// The schema name.
+    pub(crate) schema: String,
+    /// The counting rule used.
+    pub(crate) rule_version: u32,
+    /// One per establish.
+    pub(crate) incarnation: String,
+    /// The establish operation id, also the bundle id across pools.
+    pub(crate) establish_op_id: String,
+    /// The exact-key owner record.
+    pub(crate) owner: Owner,
+    /// The issue, in words a refusal can use.
+    pub(crate) purpose: String,
+    /// The backend that placed it.
+    pub(crate) backend: String,
+    /// Platform reservation id.
+    pub(crate) reservation_id: Option<String>,
+    /// Platform session id.
+    pub(crate) session_id: Option<String>,
+    /// Machine id.
+    pub(crate) machine_id: Option<String>,
+    /// The platform's reservation answer.
+    pub(crate) reservation: ReservationState,
+    /// When the first unknown answer began a doubt clock.
+    pub(crate) doubt_since: Option<Secs>,
+    /// The node's reachability.
+    pub(crate) node: Reachable,
+    /// Establish progress, coordinator-written.
+    pub(crate) establish: Establish,
+    /// When the delivery plan landed.
+    pub(crate) delivered_at: Option<Secs>,
+    /// A machine that became ready after the coordinator gave up.
+    pub(crate) late_ready: bool,
+    /// Node-owned: teardown progress.
+    pub(crate) teardown_phase: TeardownPhase,
+    /// Node-owned: export outcome.
+    pub(crate) export: ExportSection,
+    /// Coordinator-owned: what the channel holds after the node vanished.
+    pub(crate) export_reconciliation: Option<ChannelHolds>,
+    /// Node-owned: disk state of teardown.
+    pub(crate) teardown_disk: DiskState,
+    /// Node-owned: the current lease revision.
+    pub(crate) lease: Option<Lease>,
+    /// The policy that judged the numbers, by digest.
+    pub(crate) policy_digest: String,
+    /// Allocations.
+    pub(crate) allocations: Vec<Allocation>,
+    /// Node-owned: machine observations.
+    pub(crate) machine: Machine,
+    /// Revision-ordered observation bookkeeping.
+    pub(crate) observation: Observation,
+    /// When the row was last written.
+    pub(crate) recorded_at: Secs,
+    /// Set when the reservation is positively gone or nothing was ever reserved.
+    pub(crate) tombstoned_at: Option<Secs>,
+    /// The only place an unknown key may live.
+    #[serde(default)]
+    pub(crate) extensions: BTreeMap<String, serde_json::Value>,
+}
+
+/// An ask raised for a human: one, re-raised daily, never auto-closed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Ask {
+    /// The incarnation concerned.
+    pub(crate) incarnation: String,
+    /// Why a human is needed.
+    pub(crate) because: String,
+}
+
+/// A node report refused because its revision was not newer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StaleRevision {
+    /// What the row already has.
+    pub(crate) stored: u64,
+    /// What the report carried.
+    pub(crate) offered: u64,
+}
+
+impl Row {
+    /// The row as written before the backend is called: what was asked for, nothing observed.
+    pub(crate) fn intent(
+        incarnation: &str,
+        owner: Owner,
+        backend: &str,
+        requested: &[(Category, u64)],
+        policy: &PlacementPolicy,
+        now: Secs,
+    ) -> Self {
+        Self {
+            schema: SCHEMA.to_owned(),
+            rule_version: RULE_VERSION,
+            incarnation: incarnation.to_owned(),
+            establish_op_id: format!("establish:{incarnation}"),
+            owner,
+            purpose: "#3484 remote-lane-placement".to_owned(),
+            backend: backend.to_owned(),
+            reservation_id: None,
+            session_id: None,
+            machine_id: None,
+            reservation: ReservationState::Unknown,
+            doubt_since: None,
+            node: Reachable::Unknown,
+            establish: Establish::Intent,
+            delivered_at: None,
+            late_ready: false,
+            teardown_phase: TeardownPhase::None,
+            export: ExportSection {
+                state: ExportState::None,
+                operation_id: None,
+                receipts: Vec::new(),
+                rescue: RescueState::Missing,
+                left_behind: Vec::new(),
+                remaining: Vec::new(),
+            },
+            export_reconciliation: None,
+            teardown_disk: DiskState::NotStarted,
+            lease: None,
+            policy_digest: policy.digest(),
+            allocations: requested
+                .iter()
+                .map(|(category, bytes)| Allocation::at_intent(*category, *bytes))
+                .collect(),
+            machine: Machine::default(),
+            observation: Observation::default(),
+            recorded_at: now,
+            tombstoned_at: None,
+            extensions: BTreeMap::new(),
+        }
+    }
+
+    /// A row for bytes found on a node that no declaration claims. It is keyed by pool and path,
+    /// never by boot id, so the same tree read after a reboot is the same row.
+    pub(crate) fn unattributed(
+        pool_id: &str,
+        path: &str,
+        observed: u64,
+        policy: &PlacementPolicy,
+        now: Secs,
+    ) -> Self {
+        let owner = Owner {
+            kind: "unattributed".to_owned(),
+            registry: String::new(),
+            agent: String::new(),
+            slot: None,
+            run_id: None,
+        };
+        let mut row = Self::intent(
+            &format!("unattributed:{pool_id}:{path}"),
+            owner,
+            "census",
+            &[],
+            policy,
+            now,
+        );
+        let mut allocation = Allocation::at_intent(Category::Slot, observed);
+        allocation.path = Some(path.to_owned());
+        allocation.pool_id = Some(pool_id.to_owned());
+        allocation.state = AllocState::Live;
+        allocation.attribution = Attribution::Unattributed;
+        allocation.referenced = Measured::Bytes(observed);
+        allocation.last_known_referenced = Some(observed);
+        row.allocations.push(allocation);
+        row.reservation = ReservationState::Held;
+        row.establish = Establish::Live;
+        row
+    }
+
+    /// Serialize, for the row file.
+    pub(crate) fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("a row serializes")
+    }
+
+    /// Load fail-closed: counting depends on every key, so an unknown one is refused, and an
+    /// observe-only allocation without a reason does not parse.
+    pub(crate) fn from_json(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|error| error.to_string())
+    }
+
+    /// Whether the census still counts this row.
+    pub(crate) fn active(&self) -> bool {
+        self.tombstoned_at.is_none()
+    }
+
+    fn stale(&self, now: Secs, policy: &PlacementPolicy) -> bool {
+        self.observation.observed_at != 0 && now - self.observation.observed_at > policy.age_limit
+    }
+
+    /// Disk occupancy: counted bytes summed over allocations. Zero once tombstoned. Readings older
+    /// than `age_limit` are gaps, counted at their last known value.
+    pub(crate) fn disk_occupancy(&self, now: Secs, policy: &PlacementPolicy) -> u64 {
+        if !self.active() {
+            return 0;
+        }
+        let stale = self.stale(now, policy);
+        self.allocations
+            .iter()
+            .map(|allocation| allocation.counted(stale))
+            .sum()
+    }
+
+    /// Reservation occupancy: one cap slot while the platform reservation is held or unknown,
+    /// whatever the disk reads.
+    pub(crate) fn reservation_occupancy(&self) -> u32 {
+        match (self.active(), self.reservation) {
+            (true, ReservationState::Held | ReservationState::Unknown) => 1,
+            _ => 0,
+        }
+    }
+
+    /// Merge the node-owned sections, refusing a report whose revision is not newer than the
+    /// stored one. A later timestamp never wins over a lower revision.
+    pub(crate) fn merge_node(
+        &mut self,
+        report: NodeSections,
+        now: Secs,
+    ) -> Result<(), StaleRevision> {
+        if report.observation.node_revision <= self.observation.node_revision {
+            return Err(StaleRevision {
+                stored: self.observation.node_revision,
+                offered: report.observation.node_revision,
+            });
+        }
+        self.lease = report.lease;
+        self.teardown_phase = report.teardown_phase;
+        self.export = report.export;
+        self.teardown_disk = report.teardown_disk;
+        self.machine = report.machine;
+        for reading in report.allocations {
+            let kept = reading.referenced.bytes().or(reading.last_known_referenced);
+            if let Some(slot) = self
+                .allocations
+                .iter_mut()
+                .find(|allocation| allocation.category == reading.category)
+            {
+                let face = slot.face_bytes;
+                let last = kept.or(slot.last_known_referenced);
+                *slot = Allocation {
+                    face_bytes: face,
+                    last_known_referenced: last,
+                    ..reading
+                };
+            } else {
+                self.allocations.push(Allocation {
+                    last_known_referenced: kept,
+                    ..reading
+                });
+            }
+        }
+        self.observation = Observation {
+            observed_at: now,
+            ..report.observation
+        };
+        self.node = Reachable::Yes;
+        self.recorded_at = now;
+        Ok(())
+    }
+
+    /// Record the platform's answer. A positive "gone" tombstones the row; an unknown starts the
+    /// doubt clock; anything else clears it.
+    pub(crate) fn record_platform(&mut self, state: ReservationState, now: Secs) {
+        self.reservation = state;
+        match state {
+            ReservationState::Unknown => {
+                // Before `G` (or `C`, where one was reported) an unknown costs nothing, since the
+                // bytes are counted anyway; with no lease known the clock starts at once.
+                let floor = self.lease.map(|lease| {
+                    lease.not_later_than.unwrap_or(lease.guaranteed_until)
+                        - self.machine.clock_offset
+                });
+                if floor.is_none_or(|floor| now >= floor) {
+                    self.doubt_since.get_or_insert(now);
+                }
+            }
+            ReservationState::Held => self.doubt_since = None,
+            ReservationState::Gone => {
+                self.doubt_since = None;
+                self.tombstoned_at = Some(now);
+            }
+        }
+        self.recorded_at = now;
+    }
+
+    /// An unknown answer past the doubt budget becomes one ask for a human.
+    pub(crate) fn ask(&self, now: Secs, policy: &PlacementPolicy) -> Option<Ask> {
+        let since = self.doubt_since?;
+        (self.active()
+            && self.reservation == ReservationState::Unknown
+            && now - since >= policy.doubt_budget)
+            .then(|| Ask {
+                incarnation: self.incarnation.clone(),
+                because: format!(
+                    "the platform has not answered for {} s; still counted: {} B",
+                    now - since,
+                    self.disk_occupancy(now, policy)
+                ),
+            })
+    }
+
+    /// A tombstone may be pruned only when no loss report depends on it.
+    pub(crate) fn prunable(&self) -> bool {
+        !self.active()
+            && self.export.remaining.is_empty()
+            && self.export_reconciliation != Some(ChannelHolds::Some)
+            && self.export_reconciliation != Some(ChannelHolds::Nothing)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    fn owner() -> Owner {
+        Owner {
+            kind: "lane".to_owned(),
+            registry: "registry".to_owned(),
+            agent: "lane-a".to_owned(),
+            slot: Some("slot-a".to_owned()),
+            run_id: None,
+        }
+    }
+
+    fn row() -> Row {
+        Row::intent(
+            "inc-1",
+            owner(),
+            "fake",
+            &[
+                (Category::Slot, 10 * GIB),
+                (Category::Cache, 4 * GIB),
+                (Category::Contract, 1 << 20),
+            ],
+            &PlacementPolicy::proposal(),
+            100,
+        )
+    }
+
+    fn report(revision: u64, node_time: Secs) -> NodeSections {
+        NodeSections {
+            lease: None,
+            teardown_phase: TeardownPhase::None,
+            export: row().export,
+            teardown_disk: DiskState::NotStarted,
+            allocations: Vec::new(),
+            machine: Machine::default(),
+            observation: Observation {
+                node_revision: revision,
+                node_reported_at: node_time,
+                observed_at: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn intent_row_counts_face_before_any_pool_exists() {
+        let policy = PlacementPolicy::proposal();
+        let row = row();
+        assert!(row
+            .allocations
+            .iter()
+            .all(|a| a.pool_id.is_none() && a.identity == Identity::default()));
+        assert_eq!(
+            row.disk_occupancy(100, &policy),
+            10 * GIB + 4 * GIB + (1 << 20)
+        );
+        assert_eq!(
+            row.reservation_occupancy(),
+            1,
+            "an unknown reservation holds a cap slot"
+        );
+    }
+
+    #[test]
+    fn reflinked_fake_charges_the_larger_figure() {
+        let policy = PlacementPolicy::proposal();
+        let mut row = row();
+        let slot = &mut row.allocations[0];
+        slot.referenced = Measured::Bytes(12 * GIB); // references more than the sidecar's face
+        slot.exclusive = Measured::Bytes(GIB); // exclusive is the predicted return, not the charge
+        slot.limit_bytes = Some(11 * GIB);
+        row.observation.observed_at = 100;
+        assert_eq!(
+            row.allocations[0].counted(false),
+            12 * GIB,
+            "max(face, referenced, limit)"
+        );
+        assert_eq!(
+            row.disk_occupancy(100, &policy),
+            12 * GIB + 4 * GIB + (1 << 20)
+        );
+        // A limit above both counts too.
+        row.allocations[0].limit_bytes = Some(20 * GIB);
+        assert_eq!(row.allocations[0].counted(false), 20 * GIB);
+    }
+
+    #[test]
+    fn a_gap_never_reads_as_zero() {
+        let mut row = row();
+        let slot = &mut row.allocations[0];
+        slot.referenced = Measured::Gap("node unreachable".to_owned());
+        assert_eq!(
+            slot.counted(false),
+            10 * GIB,
+            "no reading ever: counts at face"
+        );
+        slot.last_known_referenced = Some(13 * GIB);
+        assert_eq!(
+            slot.counted(false),
+            13 * GIB,
+            "a gap keeps its last known figure"
+        );
+        slot.exclusive = Measured::Gap("no qgroup".to_owned());
+        assert_eq!(slot.exclusive.bytes(), None);
+        assert_ne!(slot.counted(false), 0);
+    }
+
+    #[test]
+    fn stale_reading_is_a_gap() {
+        let policy = PlacementPolicy::proposal();
+        let mut row = row();
+        row.allocations[0].referenced = Measured::Bytes(30 * GIB);
+        row.allocations[0].last_known_referenced = Some(12 * GIB);
+        row.observation.observed_at = 1_000;
+        let fresh = row.disk_occupancy(1_000 + policy.age_limit, &policy);
+        let stale = row.disk_occupancy(1_000 + policy.age_limit + 1, &policy);
+        assert_eq!(fresh, 30 * GIB + 4 * GIB + (1 << 20));
+        assert_eq!(
+            stale,
+            12 * GIB + 4 * GIB + (1 << 20),
+            "stale: its last known value, not the old reading"
+        );
+    }
+
+    #[test]
+    fn released_allocation_counts_zero_and_contract_counts_until_the_row_is_gone() {
+        let policy = PlacementPolicy::proposal();
+        let mut row = row();
+        for allocation in &mut row.allocations {
+            if allocation.category != Category::Contract {
+                allocation.state = AllocState::Released;
+            }
+        }
+        assert_eq!(
+            row.disk_occupancy(100, &policy),
+            1 << 20,
+            "only the contract still counts"
+        );
+        assert_eq!(
+            row.reservation_occupancy(),
+            1,
+            "the reservation stays counted after a verified delete"
+        );
+        row.record_platform(ReservationState::Gone, 200);
+        assert_eq!(
+            row.disk_occupancy(200, &policy),
+            0,
+            "a tombstone counts nothing"
+        );
+        assert_eq!(row.reservation_occupancy(), 0);
+    }
+
+    #[test]
+    fn two_occupancies_are_separate() {
+        let policy = PlacementPolicy::proposal();
+        let mut row = row();
+        row.record_platform(ReservationState::Held, 110);
+        for allocation in &mut row.allocations {
+            allocation.state = AllocState::Released;
+        }
+        assert_eq!(row.disk_occupancy(110, &policy), 0);
+        assert_eq!(row.reservation_occupancy(), 1);
+    }
+
+    #[test]
+    fn axes_coexist() {
+        let mut row = row();
+        row.record_platform(ReservationState::Held, 110);
+        row.teardown_disk = DiskState::DeletedVerified;
+        row.node = Reachable::No;
+        row.export.state = ExportState::Stranded;
+        assert_eq!(row.reservation, ReservationState::Held);
+        assert_eq!(row.teardown_disk, DiskState::DeletedVerified);
+        assert_eq!(row.node, Reachable::No);
+        assert_eq!(
+            row.export.state,
+            ExportState::Stranded,
+            "stranded sits beside held"
+        );
+        let again = Row::from_json(&row.to_json()).unwrap();
+        assert_eq!(again, row, "every axis survives a round trip");
+    }
+
+    #[test]
+    fn platform_held_node_unreachable_has_two_answers() {
+        let mut row = row();
+        row.record_platform(ReservationState::Held, 110);
+        row.node = Reachable::No;
+        assert_eq!(
+            row.doubt_since, None,
+            "an unreachable node never poisons the platform axis"
+        );
+        row.record_platform(ReservationState::Unknown, 120);
+        assert_eq!(row.node, Reachable::No);
+        assert_eq!(row.doubt_since, Some(120));
+    }
+
+    #[test]
+    fn stale_node_revision_is_refused() {
+        let mut row = row();
+        row.merge_node(report(5, 10_000), 200).unwrap();
+        // A later timestamp with an equal or lower revision is a replay or a skewed clock.
+        let replay = row.merge_node(report(5, 99_999), 300).unwrap_err();
+        assert_eq!(
+            replay,
+            StaleRevision {
+                stored: 5,
+                offered: 5
+            }
+        );
+        let older = row.merge_node(report(4, 99_999), 300).unwrap_err();
+        assert_eq!(older.offered, 4);
+        assert_eq!(
+            row.observation.node_reported_at, 10_000,
+            "the refused report changed nothing"
+        );
+        row.merge_node(report(6, 1), 400).unwrap();
+        assert_eq!(row.observation.node_revision, 6);
+        assert_eq!(row.node, Reachable::Yes);
+    }
+
+    #[test]
+    fn merging_node_sections_never_touches_coordinator_sections() {
+        let mut row = row();
+        let before = (
+            row.owner.clone(),
+            row.purpose.clone(),
+            row.establish,
+            row.policy_digest.clone(),
+            row.delivered_at,
+        );
+        let mut node = report(1, 1);
+        node.teardown_phase = TeardownPhase::Quiescing;
+        row.merge_node(node, 150).unwrap();
+        assert_eq!(row.teardown_phase, TeardownPhase::Quiescing);
+        let after = (
+            row.owner.clone(),
+            row.purpose.clone(),
+            row.establish,
+            row.policy_digest.clone(),
+            row.delivered_at,
+        );
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn census_row_loads_fail_closed() {
+        let row = row();
+        let mut value: serde_json::Value = serde_json::from_str(&row.to_json()).unwrap();
+        // An unknown top-level key is refused: counting depends on the row.
+        value["surprise"] = serde_json::json!(1);
+        assert!(Row::from_json(&value.to_string()).is_err());
+        // An opaque extensions object round-trips.
+        let mut with_extensions = row.clone();
+        with_extensions
+            .extensions
+            .insert("newer-writer".to_owned(), serde_json::json!({"k": [1, 2]}));
+        assert_eq!(
+            Row::from_json(&with_extensions.to_json()).unwrap(),
+            with_extensions
+        );
+        // An unknown key inside an allocation is refused too.
+        let mut value: serde_json::Value = serde_json::from_str(&row.to_json()).unwrap();
+        value["allocations"][0]["extra"] = serde_json::json!(true);
+        assert!(Row::from_json(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn observe_only_without_a_reason_fails_to_load() {
+        let mut row = row();
+        row.allocations[1].enforcement = Enforcement::ObserveOnly {
+            reason: "no quota on this node".to_owned(),
+            expires: 5_000,
+        };
+        assert_eq!(Row::from_json(&row.to_json()).unwrap(), row);
+        let mut value: serde_json::Value = serde_json::from_str(&row.to_json()).unwrap();
+        value["allocations"][1]["enforcement"]["observe_only"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reason");
+        assert!(Row::from_json(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn doubt_becomes_one_ask_and_never_closes_itself() {
+        let policy = PlacementPolicy::proposal();
+        let mut row = row();
+        row.record_platform(ReservationState::Unknown, 1_000);
+        assert!(row.ask(1_000 + policy.doubt_budget - 1, &policy).is_none());
+        let ask = row.ask(1_000 + policy.doubt_budget, &policy).unwrap();
+        assert_eq!(ask.incarnation, "inc-1");
+        // A repeated unknown keeps the original clock, so asking does not reset it.
+        row.record_platform(ReservationState::Unknown, 1_000 + policy.doubt_budget);
+        assert_eq!(row.doubt_since, Some(1_000));
+        assert!(row.ask(1_000 + 5 * policy.doubt_budget, &policy).is_some());
+        assert!(row.active(), "silence never closes a row");
+    }
+
+    #[test]
+    fn gone_is_a_tombstone_and_a_loss_report_is_never_pruned() {
+        let mut row = row();
+        row.export.remaining.push(Sized {
+            path: "evidence/trace.bin".to_owned(),
+            bytes: 7,
+            reason: Some("quota".to_owned()),
+        });
+        row.record_platform(ReservationState::Gone, 500);
+        assert!(!row.active());
+        assert_eq!(row.tombstoned_at, Some(500));
+        assert!(!row.prunable(), "remaining objects are the loss report");
+        row.export.remaining.clear();
+        assert!(row.prunable());
+        row.export_reconciliation = Some(ChannelHolds::Some);
+        assert!(
+            !row.prunable(),
+            "a channel holding less than declared is a loss report too"
+        );
+        row.export_reconciliation = Some(ChannelHolds::All);
+        assert!(row.prunable());
+    }
+}

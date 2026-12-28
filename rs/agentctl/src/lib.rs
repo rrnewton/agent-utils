@@ -49,6 +49,10 @@ pub(crate) mod orientation;
 pub mod pacing;
 pub mod pane_admission;
 pub(crate) mod paste_backstop;
+// Remote-lane placement (#3484 remote-lane-placement): a fake-backend proof, compiled only into
+// tests. Nothing in it is reachable from a shipped binary.
+#[cfg(test)]
+mod placement;
 pub mod plugins;
 pub(crate) mod profiles;
 pub mod progress_metric;

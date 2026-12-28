@@ -1,0 +1,347 @@
+//! The fake node's machine: a directory tree under a test root, with its processes, boot id and
+//! lane freeze kept in one file, so it too is rebuilt from disk before every tick. A node path
+//! such as `/lane/slot` lives at `<root>/world/lane/slot`. Nothing here spawns a process or
+//! touches the network.
+
+use super::census::Sized;
+use super::host::NodeHost;
+use super::outputs::{ExportObject, RescueRecord};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const STATE: &str = "host.json";
+/// Synthetic git state of a checkout: what a real node would read with `git`.
+const GIT_STATE: &str = ".fake-git.json";
+
+/// One process on the fake node.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FakeProc {
+    /// Its id.
+    pub(crate) pid: u32,
+    /// Whether it is in the lane cgroup.
+    pub(crate) in_lane: bool,
+    /// Node paths it holds open.
+    pub(crate) holds: Vec<String>,
+}
+
+/// Synthetic git state of the slot's checkout.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GitState {
+    /// HEAD.
+    pub(crate) head: String,
+    /// The upstream compared against.
+    pub(crate) upstream: String,
+    /// Commits not on the upstream.
+    pub(crate) unpushed: u32,
+    /// Uncommitted tracked changes.
+    pub(crate) dirty: bool,
+    /// Untracked bytes.
+    pub(crate) untracked_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct HostFile {
+    boot: u32,
+    frozen: bool,
+    procs: Vec<FakeProc>,
+    /// Paths whose delete leaves bytes behind (a held mount, a busy file).
+    stuck: Vec<String>,
+    /// A cap on bytes under the lane roots, when the pool is bounded.
+    pool_cap: Option<u64>,
+    /// How many rescues were made.
+    rescue_made: u32,
+}
+
+/// The fake node.
+#[derive(Clone, Debug)]
+pub(crate) struct FakeHost {
+    root: PathBuf,
+}
+
+impl FakeHost {
+    /// A fresh node under `root`.
+    pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
+        let host = Self { root: root.into() };
+        fs::create_dir_all(host.root.join("world")).expect("the test root is writable");
+        if !host.root.join(STATE).exists() {
+            host.save(&HostFile::default());
+        }
+        host
+    }
+
+    /// The directory holding the node's contract files, kept apart from lane roots.
+    pub(crate) fn contract_dir(&self) -> PathBuf {
+        self.root.join("contract")
+    }
+
+    /// Where a node path lives on the test disk.
+    pub(crate) fn disk(&self, node_path: &str) -> PathBuf {
+        self.root
+            .join("world")
+            .join(node_path.trim_start_matches('/'))
+    }
+
+    fn load(&self) -> HostFile {
+        fs::read_to_string(self.root.join(STATE))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, file: &HostFile) {
+        let text = serde_json::to_string(file).expect("host state serializes");
+        fs::write(self.root.join(STATE), text).expect("the test root is writable");
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut HostFile)) {
+        let mut file = self.load();
+        change(&mut file);
+        self.save(&file);
+    }
+
+    /// Start a process.
+    pub(crate) fn spawn(&self, pid: u32, in_lane: bool, holds: &[&str]) {
+        self.edit(|file| {
+            file.procs.push(FakeProc {
+                pid,
+                in_lane,
+                holds: holds.iter().map(|path| (*path).to_owned()).collect(),
+            });
+        });
+    }
+
+    /// End a process.
+    pub(crate) fn kill(&self, pid: u32) {
+        self.edit(|file| file.procs.retain(|proc| proc.pid != pid));
+    }
+
+    /// Reboot: a new boot id, the lane unfrozen, the process table empty.
+    pub(crate) fn reboot(&self) {
+        self.edit(|file| {
+            file.boot += 1;
+            file.frozen = false;
+            file.procs.clear();
+        });
+    }
+
+    /// Make a delete of `path` leave its bytes behind.
+    pub(crate) fn make_delete_stick(&self, path: &str) {
+        self.edit(|file| file.stuck.push(path.to_owned()));
+    }
+
+    /// Whether the lane is frozen.
+    pub(crate) fn frozen(&self) -> bool {
+        self.load().frozen
+    }
+
+    /// Bound the lane pool: writes that would take it past `bytes` fail, as on a full disk.
+    pub(crate) fn set_pool_cap(&self, bytes: u64) {
+        self.edit(|file| file.pool_cap = Some(bytes));
+    }
+
+    /// Write a file under a node path, as the lane (or an escaped process) would.
+    pub(crate) fn try_write_file(&self, node_path: &str, bytes: usize) -> Result<(), String> {
+        if let Some(cap) = self.load().pool_cap {
+            if dir_bytes(&self.root.join("world")) + bytes as u64 > cap {
+                return Err("no space left on the pool".to_owned());
+            }
+        }
+        let path = self.disk(node_path);
+        fs::create_dir_all(path.parent().expect("a file has a parent"))
+            .map_err(|e| e.to_string())?;
+        fs::write(path, vec![b'x'; bytes]).map_err(|e| e.to_string())
+    }
+
+    /// Write a file that must succeed.
+    pub(crate) fn write_file(&self, node_path: &str, bytes: usize) {
+        self.try_write_file(node_path, bytes).expect("writable");
+    }
+
+    /// Set the checkout's synthetic git state.
+    pub(crate) fn set_git(&self, slot_root: &str, state: &GitState) {
+        let path = self.disk(slot_root).join(GIT_STATE);
+        fs::create_dir_all(path.parent().expect("a file has a parent")).expect("writable");
+        fs::write(path, serde_json::to_string(state).expect("serializes")).expect("writable");
+    }
+
+    fn git(&self, slot_root: &str) -> Option<GitState> {
+        let text = fs::read_to_string(self.disk(slot_root).join(GIT_STATE)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// How many rescues were made.
+    pub(crate) fn rescues_made(&self) -> u32 {
+        self.load().rescue_made
+    }
+}
+
+fn dir_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| dir_bytes(&entry.path()))
+        .sum()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn digest_tree(path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    fn walk(path: &Path, hasher: &mut Sha256) {
+        if path.is_file() {
+            hasher.update(
+                path.file_name()
+                    .map(|n| n.as_encoded_bytes())
+                    .unwrap_or_default(),
+            );
+            hasher.update(fs::read(path).unwrap_or_default());
+        } else {
+            let mut entries: Vec<PathBuf> = fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+            entries.sort();
+            for entry in entries {
+                walk(&entry, hasher);
+            }
+        }
+    }
+    walk(path, &mut hasher);
+    hex(&hasher.finalize())
+}
+
+impl NodeHost for FakeHost {
+    fn boot_id(&self) -> String {
+        format!("boot-{}", self.load().boot)
+    }
+
+    fn lane_pids(&self) -> BTreeSet<u32> {
+        self.load()
+            .procs
+            .iter()
+            .filter(|proc| proc.in_lane)
+            .map(|proc| proc.pid)
+            .collect()
+    }
+
+    fn freeze_lane(&mut self) -> Result<(), String> {
+        self.edit(|file| file.frozen = true);
+        Ok(())
+    }
+
+    fn kill_lane(&mut self) -> Result<(), String> {
+        self.edit(|file| file.procs.retain(|proc| !proc.in_lane));
+        Ok(())
+    }
+
+    fn holders(&self, root: &str) -> BTreeSet<u32> {
+        self.load()
+            .procs
+            .iter()
+            .filter(|proc| proc.holds.iter().any(|held| held.starts_with(root)))
+            .map(|proc| proc.pid)
+            .collect()
+    }
+
+    fn measure(&self, path: &str) -> Result<u64, String> {
+        Ok(dir_bytes(&self.disk(path)))
+    }
+
+    fn remove_tree(&mut self, path: &str) -> Result<(), String> {
+        if self.load().stuck.iter().any(|stuck| stuck == path) {
+            return Ok(()); // the delete "succeeded" and left bytes: verify must catch it
+        }
+        let disk = self.disk(path);
+        if disk.exists() {
+            fs::remove_dir_all(&disk).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn read_declared(&self, slot_root: &str, declared: &[String]) -> Vec<ExportObject> {
+        declared
+            .iter()
+            .filter_map(|name| {
+                let path = self.disk(slot_root).join(name);
+                path.exists().then(|| ExportObject {
+                    name: name.clone(),
+                    bytes: dir_bytes(&path),
+                    sha256: digest_tree(&path),
+                })
+            })
+            .collect()
+    }
+
+    fn left_behind(&self, slot_root: &str, declared: &[String]) -> Vec<Sized> {
+        let mut left = Vec::new();
+        let Ok(entries) = fs::read_dir(self.disk(slot_root)) else {
+            return left;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let covered = declared
+                .iter()
+                .any(|declared| declared == &name || declared.starts_with(&format!("{name}/")));
+            if name == GIT_STATE || covered {
+                continue;
+            }
+            left.push(Sized {
+                path: name,
+                bytes: dir_bytes(&entry.path()),
+                reason: None,
+            });
+        }
+        left
+    }
+
+    fn lane_commit(&self, slot_root: &str) -> String {
+        self.git(slot_root)
+            .map_or_else(|| "no-checkout".to_owned(), |state| state.head)
+    }
+
+    fn make_rescue(&mut self, slot_root: &str) -> Result<RescueRecord, String> {
+        let Some(state) = self.git(slot_root) else {
+            return Err("no checkout under the slot root".to_owned());
+        };
+        self.edit(|file| file.rescue_made += 1);
+        if state.unpushed == 0 && !state.dirty && state.untracked_bytes == 0 {
+            return Ok(RescueRecord::Empty {
+                head: state.head,
+                upstream: state.upstream,
+            });
+        }
+        let bytes = u64::from(state.unpushed) * 1024
+            + if state.dirty { 512 } else { 0 }
+            + state.untracked_bytes;
+        let name = format!("rescue-{}", state.head);
+        Ok(RescueRecord::Bundle {
+            sha256: hex(&Sha256::digest(format!("{name}:{bytes}").as_bytes())),
+            name,
+            bytes,
+        })
+    }
+
+    fn write_marker(&mut self, path: &str, content: &str) {
+        let disk = self.disk(path);
+        if let Some(parent) = disk.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(disk, content);
+    }
+}

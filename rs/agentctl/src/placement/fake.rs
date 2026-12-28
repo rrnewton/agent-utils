@@ -1,0 +1,1027 @@
+//! The fake backend (design section 13): a node that is a directory tree under a test root, with
+//! its own clock, programmable faults and crash points inside every verb. The reaper it runs is
+//! the real `placement::reaper` state machine, over a store and host rebuilt from the node's
+//! files before every tick. Nothing here spawns a process or opens a connection.
+
+use super::backend::{
+    Armed, Backend, Bound, Boundary, BuildPin, Capabilities, CheckoutFacts, Contract, DeliveryPlan,
+    EgressPlan, InputKind, InputOutcome, Node, NodeObservation, NodeSlot, PlatformState,
+    Reservation, ReserveRequest, Unreadable,
+};
+use super::census::{
+    AllocState, Backing, BackingClass, Category, ChannelHolds, ExportState, Identity,
+    ReservationState,
+};
+use super::clock::{Clock, ManualClock};
+use super::fakehost::{FakeHost, GitState};
+use super::host::NodeHost;
+use super::lease::{Expiry, ExpiryKind};
+use super::nodefiles::{
+    load, push_request, save, Declaration, InboxRequest, Manifest, NodeRow, CREDENTIAL,
+    DECLARATION, LEASE, MANIFEST, REJECTED, ROW,
+};
+use super::outputs::{FakeChannel, OutputsChannel};
+use super::policy::PlacementPolicy;
+use super::reaper::{chain_head, tick, Rejection, TickCtx, TickReport};
+use super::store::{FsStore, NodeStore};
+use super::types::{Reason, Refusal, Secs, Step};
+use std::path::PathBuf;
+
+/// The holder name node-side verbs take the incarnation lock under.
+pub(crate) const VERB_HOLDER: &str = "node-verb";
+
+/// Where inside a verb a crash lands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Point {
+    /// Before any effect.
+    Before,
+    /// Part-way through a multi-part effect.
+    Mid,
+    /// After the effect, before the acknowledgement.
+    After,
+}
+
+/// What the backend does that the adapter can only handle. Each field is a programmed fault.
+#[derive(Clone, Debug)]
+pub(crate) struct Faults {
+    /// The platform refuses the caller.
+    pub(crate) identity_denied: bool,
+    /// The cap is reached.
+    pub(crate) over_cap: bool,
+    /// `create` exits 0 with no session id, though a session now exists.
+    pub(crate) create_ambiguous: bool,
+    /// `list` is a lagged projection: it cannot see a fresh session.
+    pub(crate) list_lagged: bool,
+    /// The expiry the platform reports; `None` is the default guarantee.
+    pub(crate) expiry: Option<Expiry>,
+    /// A session exists but no machine does.
+    pub(crate) not_ready: bool,
+    /// The build the node runs.
+    pub(crate) build_id: String,
+    /// The platform's adopted checkout.
+    pub(crate) checkout: Option<CheckoutFacts>,
+    /// The probe's egress promise does not hold.
+    pub(crate) egress_broken: bool,
+    /// Free bytes the node reports at ready.
+    pub(crate) free_bytes: u64,
+    /// What the node's pool can prove it backs; `None` is unproven.
+    pub(crate) pool_backed_bytes: Option<u64>,
+    /// Contract files do not write.
+    pub(crate) node_write_fails: bool,
+    /// The scheduler cannot be armed.
+    pub(crate) reaper_absent: bool,
+    /// The scheduler's period, when it is not `poll_interval`.
+    pub(crate) scheduler_period: Option<Secs>,
+    /// Each periodic fire runs this late.
+    pub(crate) lateness: Secs,
+    /// The slot cannot be created.
+    pub(crate) create_slot_fails: bool,
+    /// The harness starts in another directory.
+    pub(crate) bind_wrong_dir: bool,
+    /// One-shot outcomes forced on delivered inputs, by kind.
+    pub(crate) input_outcomes: Vec<(InputKind, InputOutcome)>,
+    /// The reaper never fires (its scheduler is dead).
+    pub(crate) reaper_dead: bool,
+    /// The node does not answer.
+    pub(crate) node_unreachable: bool,
+    /// The platform's answer cannot be read.
+    pub(crate) platform_unreadable: bool,
+    /// Run this much node time during the named verb, between its parts: a tick fires inside it.
+    pub(crate) time_passes_inside: Option<(String, Secs)>,
+    /// Run this much node time just before the named verb or request starts.
+    pub(crate) time_passes_before: Option<(String, Secs)>,
+    /// After a `begin` request lands, another process also queues this request.
+    pub(crate) also_push_after_begin: Option<InboxRequest>,
+    /// How long freezing the lane takes on the node's clocks.
+    pub(crate) quiesce_takes: Secs,
+    /// How long each lane-root delete takes on the node's clocks.
+    pub(crate) delete_takes: Secs,
+}
+
+impl Faults {
+    /// A node that works.
+    pub(crate) fn good(policy: &PlacementPolicy) -> Self {
+        let spec = policy
+            .envspecs
+            .values()
+            .next()
+            .expect("the proposal has an envspec");
+        Self {
+            identity_denied: false,
+            over_cap: false,
+            create_ambiguous: false,
+            list_lagged: false,
+            expiry: None,
+            not_ready: false,
+            build_id: "pin-1".to_owned(),
+            checkout: Some(CheckoutFacts {
+                root: spec.checkout_root.clone(),
+                repo: spec.repo.clone(),
+                base: spec.base.clone(),
+                clean: true,
+                bytes: 2 * 1024 * 1024,
+            }),
+            egress_broken: false,
+            free_bytes: 500 * 1024 * 1024 * 1024,
+            pool_backed_bytes: Some(400 * 1024 * 1024 * 1024),
+            node_write_fails: false,
+            reaper_absent: false,
+            scheduler_period: None,
+            lateness: 0,
+            create_slot_fails: false,
+            bind_wrong_dir: false,
+            input_outcomes: Vec::new(),
+            reaper_dead: false,
+            node_unreachable: false,
+            platform_unreadable: false,
+            time_passes_inside: None,
+            time_passes_before: None,
+            also_push_after_begin: None,
+            quiesce_takes: 0,
+            delete_takes: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Held {
+    reservation: Reservation,
+    title: String,
+    platform: ReservationState,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sched {
+    armed_at: Secs,
+    period: Secs,
+    last: Secs,
+    idle_until: Secs,
+}
+
+/// The fake backend.
+pub(crate) struct FakeBackend {
+    root: PathBuf,
+    /// The coordinator's clock.
+    pub(crate) coord: ManualClock,
+    /// The node's clock, with its own offset and steps.
+    pub(crate) node_clock: ManualClock,
+    /// What the backend reports it can do.
+    pub(crate) caps: Capabilities,
+    /// Programmed faults.
+    pub(crate) faults: Faults,
+    /// The outputs channel the reaper reaches with its narrow credential.
+    pub(crate) channel: FakeChannel,
+    policy: PlacementPolicy,
+    /// Every backend verb, in the order the adapter called it.
+    pub(crate) log: Vec<String>,
+    /// Inputs that landed in the session, as (key, text), in order.
+    pub(crate) delivered: Vec<(String, String)>,
+    /// The prompt each session was created with.
+    pub(crate) session_prompts: Vec<Option<String>>,
+    /// The export state the node showed at each halt.
+    pub(crate) halts: Vec<ExportState>,
+    held: Vec<Held>,
+    incarnation: String,
+    goal: Option<String>,
+    crash: Option<(String, Point)>,
+    sched: Option<Sched>,
+    inbox_dirty: bool,
+    next_id: u32,
+    /// How many reaper fires ran.
+    pub(crate) ticks: u32,
+    /// The last fire's report.
+    pub(crate) last_tick: Option<TickReport>,
+    /// Every fire's report, in order, with the node clock at its start.
+    pub(crate) reports: Vec<(Secs, TickReport)>,
+    /// The node clock at the end of each fire, parallel to `reports`.
+    pub(crate) ends: Vec<Secs>,
+}
+
+impl FakeBackend {
+    /// A fresh node under `root`, with the coordinator's clock at `coord_start` and the node's
+    /// `offset` ahead of it.
+    pub(crate) fn new(
+        root: impl Into<PathBuf>,
+        policy: &PlacementPolicy,
+        coord_start: Secs,
+        offset: Secs,
+    ) -> Self {
+        let root = root.into();
+        let host = FakeHost::new(&root);
+        let faults = Faults::good(policy);
+        if let Some(checkout) = &faults.checkout {
+            host.write_file(
+                &format!("{}/src/main.rs", checkout.root),
+                checkout.bytes as usize,
+            );
+            host.set_git(
+                &checkout.root,
+                &GitState {
+                    head: "head-1".to_owned(),
+                    upstream: "origin/main".to_owned(),
+                    unpushed: 0,
+                    dirty: false,
+                    untracked_bytes: 0,
+                },
+            );
+        }
+        let coord = ManualClock::at(coord_start);
+        let node_clock = ManualClock::at(coord_start + offset);
+        let mut channel = FakeChannel::default();
+        channel.clocks = vec![coord.clone(), node_clock.clone()];
+        Self {
+            root,
+            coord,
+            node_clock,
+            caps: Capabilities::good(),
+            faults,
+            channel,
+            policy: policy.clone(),
+            log: Vec::new(),
+            delivered: Vec::new(),
+            session_prompts: Vec::new(),
+            halts: Vec::new(),
+            held: Vec::new(),
+            incarnation: String::new(),
+            goal: None,
+            crash: None,
+            sched: None,
+            inbox_dirty: false,
+            next_id: 0,
+            ticks: 0,
+            last_tick: None,
+            reports: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    /// The node's machine, rebuilt from its files.
+    pub(crate) fn host(&self) -> FakeHost {
+        FakeHost::new(&self.root)
+    }
+
+    /// The node's contract files, rebuilt from the directory.
+    pub(crate) fn store(&self) -> FsStore {
+        FsStore::new(self.host().contract_dir())
+    }
+
+    /// Crash the coordinator at `point` inside `verb`, once.
+    pub(crate) fn crash_at(&mut self, verb: &str, point: Point) {
+        self.crash = Some((verb.to_owned(), point));
+    }
+
+    fn crash_hit(&mut self, verb: &str, point: Point) -> bool {
+        if self
+            .crash
+            .as_ref()
+            .is_some_and(|(v, p)| v == verb && *p == point)
+        {
+            self.crash = None;
+            return true;
+        }
+        false
+    }
+
+    fn crashed(step: Step, verb: &str, point: Point) -> Refusal {
+        Refusal::new(step, Reason::Crashed, format!("crash {point:?} {verb}"))
+    }
+
+    /// Time passes inside a verb, between its parts, when a test asks: a tick fires while the
+    /// verb holds the incarnation lock.
+    fn mid_point(&mut self, step: Step, verb: &str) -> Result<(), Refusal> {
+        if self.crash_hit(verb, Point::Mid) {
+            return Err(Self::crashed(step, verb, Point::Mid));
+        }
+        if let Some((name, secs)) = self.faults.time_passes_inside.clone() {
+            if name == verb {
+                self.faults.time_passes_inside = None;
+                self.advance(secs);
+            }
+        }
+        Ok(())
+    }
+
+    fn pass_time_before(&mut self, verb: &str) {
+        if let Some((name, secs)) = self.faults.time_passes_before.clone() {
+            if name == verb {
+                self.faults.time_passes_before = None;
+                self.advance(secs);
+            }
+        }
+    }
+
+    fn take_lock(&self, step: Step) -> Result<FsStore, Refusal> {
+        let mut store = self.store();
+        if store.try_lock(VERB_HOLDER) {
+            Ok(store)
+        } else {
+            Err(Refusal::new(
+                step,
+                Reason::NodeWriteFailed,
+                "the incarnation lock is busy",
+            ))
+        }
+    }
+
+    fn release<T>(store: &mut FsStore, out: &Result<T, Refusal>) {
+        if matches!(out, Err(refusal) if refusal.reason == Reason::Crashed) {
+            store.release_dead(); // the kernel releases an flock when its holder dies
+        } else {
+            store.unlock(VERB_HOLDER);
+        }
+    }
+
+    // ---- the node's clock and its scheduler ----
+
+    /// Let `secs` pass on both clocks, running the reaper at every periodic fire that falls in
+    /// the window. A fire skipped because it would find nothing to do changes nothing a fire
+    /// would see, so the loop jumps to the first fire that matters.
+    pub(crate) fn advance(&mut self, secs: Secs) {
+        let target = self.node_clock.now() + secs;
+        while let Some(fire_at) = self.next_fire_at(target) {
+            let delta = fire_at - self.node_clock.now();
+            if delta > 0 {
+                self.coord.advance(delta);
+                self.node_clock.advance(delta);
+            }
+            self.tick_now();
+        }
+        let rest = target - self.node_clock.now();
+        if rest > 0 {
+            self.coord.advance(rest);
+            self.node_clock.advance(rest);
+        }
+    }
+
+    fn next_fire_at(&self, target: Secs) -> Option<Secs> {
+        let sched = self.sched?;
+        if self.faults.reaper_dead {
+            return None;
+        }
+        let want = if self.inbox_dirty {
+            sched.last + 1
+        } else {
+            sched.idle_until.max(sched.last + 1)
+        };
+        let lateness = self.faults.lateness;
+        let k = ((want - lateness - sched.armed_at + sched.period - 1) / sched.period).max(1);
+        let at = sched.armed_at + k * sched.period + lateness;
+        (at <= target).then_some(at)
+    }
+
+    /// Fire the reaper once, now, from files rebuilt for the purpose.
+    pub(crate) fn tick_now(&mut self) -> TickReport {
+        let mut store = self.store();
+        let mut host = TimedHost {
+            inner: self.host(),
+            clocks: vec![self.coord.clone(), self.node_clock.clone()],
+            freeze_takes: self.faults.quiesce_takes,
+            delete_takes: self.faults.delete_takes,
+        };
+        let now = self.node_clock.now();
+        let report = {
+            let mut ctx = TickCtx {
+                store: &mut store,
+                host: &mut host,
+                channel: &mut self.channel,
+                now,
+                clock: &self.node_clock,
+                incarnation: &self.incarnation,
+                policy: &self.policy,
+            };
+            tick(&mut ctx)
+        };
+        if let Some(sched) = self.sched.as_mut() {
+            sched.last = now;
+            sched.idle_until = report.idle_until;
+        }
+        self.inbox_dirty = false;
+        self.ticks += 1;
+        self.last_tick = Some(report.clone());
+        self.reports.push((now, report.clone()));
+        self.ends.push(self.node_clock.now());
+        report
+    }
+
+    /// The lane tries to write a file in the node's contract directory. A boundary that can stop
+    /// it (another uid, a read-only bind) does; an accident-only boundary does not.
+    pub(crate) fn lane_writes_contract_file(&self, name: &str, text: &str) -> Result<(), String> {
+        match self.caps.contract_boundary {
+            Boundary::OtherUid | Boundary::ReadOnlyBind => Err("permission denied".to_owned()),
+            Boundary::AccidentOnly => {
+                let mut store = self.store();
+                store.write(name, text)
+            }
+        }
+    }
+
+    /// The reaper's own row, read from the node's files.
+    pub(crate) fn node_row(&self) -> Option<NodeRow> {
+        load(&self.store(), ROW)
+    }
+
+    /// Reboot the node: a new boot id, an empty process table, and the scheduler gone unless the
+    /// backend's scheduler survives a reboot.
+    pub(crate) fn reboot(&mut self) {
+        self.host().reboot();
+        self.inbox_dirty = true; // the next periodic fire reads the new boot
+        if !self.caps.reaper_survives_reboot {
+            self.sched = None;
+        }
+    }
+
+    /// The platform reports the reservation gone: the machine and its disk went with it.
+    pub(crate) fn platform_expires(&mut self) {
+        for held in &mut self.held {
+            held.platform = ReservationState::Gone;
+        }
+        self.faults.reaper_dead = true;
+        self.faults.node_unreachable = true;
+    }
+
+    /// How many platform reservations are held or unknown.
+    pub(crate) fn held_count(&self) -> usize {
+        self.held
+            .iter()
+            .filter(|held| held.platform != ReservationState::Gone)
+            .count()
+    }
+
+    fn unreachable(&self) -> bool {
+        self.faults.node_unreachable
+    }
+}
+
+impl Backend for FakeBackend {
+    fn capabilities(&self) -> Capabilities {
+        self.caps
+    }
+
+    fn now(&self) -> Secs {
+        self.coord.now()
+    }
+
+    fn wait(&mut self, secs: Secs) {
+        self.advance(secs);
+    }
+
+    fn reserve(&mut self, request: &ReserveRequest) -> Result<Reservation, Refusal> {
+        self.log.push("reserve".to_owned());
+        if self.crash_hit("reserve", Point::Before) {
+            return Err(Self::crashed(Step::Reserve, "reserve", Point::Before));
+        }
+        if self.faults.identity_denied {
+            return Err(Refusal::new(
+                Step::Reserve,
+                Reason::IdentityDenied,
+                "the platform refused the caller",
+            ));
+        }
+        if self.faults.over_cap {
+            return Err(Refusal::new(
+                Step::Reserve,
+                Reason::OverCap,
+                "the cap on reservations is reached",
+            ));
+        }
+        self.session_prompts.push(request.prompt.clone());
+        self.next_id += 1;
+        let expiry = self.faults.expiry.unwrap_or(Expiry {
+            kind: ExpiryKind::Guaranteed,
+            guaranteed_until: Some(self.coord.now() + self.policy.lane_lease),
+            not_later_than: None,
+        });
+        let reservation = Reservation {
+            id: format!("res-{}", self.next_id),
+            session_id: format!("session-{}", self.next_id),
+            expiry,
+            workspace: request.workspace.clone(),
+        };
+        self.held.push(Held {
+            reservation: reservation.clone(),
+            title: request.incarnation.clone(),
+            platform: ReservationState::Held,
+        });
+        if self.crash_hit("reserve", Point::After) {
+            return Err(Self::crashed(Step::Reserve, "reserve", Point::After));
+        }
+        if self.faults.create_ambiguous {
+            return Err(Refusal::new(
+                Step::Reserve,
+                Reason::PauseByDoubt,
+                "create exited 0 with no session id; a session may exist",
+            ));
+        }
+        Ok(reservation)
+    }
+
+    fn find_by_title(&mut self, incarnation: &str) -> Result<Vec<Reservation>, Unreadable> {
+        self.log.push("find_by_title".to_owned());
+        if self.faults.platform_unreadable {
+            return Err(Unreadable("list failed".to_owned()));
+        }
+        if self.faults.list_lagged {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .held
+            .iter()
+            .filter(|held| held.title == incarnation)
+            .map(|held| held.reservation.clone())
+            .collect())
+    }
+
+    fn ready(&mut self, reservation: &Reservation) -> Result<Node, Refusal> {
+        self.log.push("ready".to_owned());
+        if self.faults.not_ready {
+            return Err(Refusal::new(
+                Step::Ready,
+                Reason::NotReady,
+                "a session id is not a machine",
+            ));
+        }
+        Ok(Node {
+            id: format!("node-{}", reservation.id),
+            boot_id: NodeHost::boot_id(&self.host()),
+            clock_offset: self.node_clock.now() - self.coord.now(),
+            free_bytes: self.faults.free_bytes,
+            pool_backed_bytes: self.faults.pool_backed_bytes,
+            build_id: self.faults.build_id.clone(),
+            checkout: self.faults.checkout.clone(),
+        })
+    }
+
+    fn pin_build(&mut self, node: &Node, _pin: &BuildPin) -> Result<String, Refusal> {
+        self.log.push("pin_build".to_owned());
+        Ok(node.build_id.clone())
+    }
+
+    fn probe(&mut self, node: &Node, _plan: &EgressPlan) -> Result<CheckoutFacts, Refusal> {
+        self.log.push("probe".to_owned());
+        if self.faults.egress_broken {
+            return Err(Refusal::new(
+                Step::Probe,
+                Reason::EgressPlanWrong,
+                "the node cannot reach what the plan promised",
+            ));
+        }
+        node.checkout.clone().ok_or_else(|| {
+            Refusal::new(
+                Step::Probe,
+                Reason::EgressPlanWrong,
+                "no adopted checkout on the node",
+            )
+        })
+    }
+
+    fn write_contract(&mut self, _node: &Node, contract: &Contract) -> Result<(), Refusal> {
+        self.log.push("write_contract".to_owned());
+        let mut store = self.take_lock(Step::WriteContract)?;
+        let out = self.write_contract_locked(&mut store, contract);
+        Self::release(&mut store, &out);
+        out
+    }
+
+    fn start_reaper(&mut self, _node: &Node) -> Result<Armed, Refusal> {
+        self.log.push("start_reaper".to_owned());
+        if self.crash_hit("start_reaper", Point::Before) {
+            return Err(Self::crashed(
+                Step::StartReaper,
+                "start_reaper",
+                Point::Before,
+            ));
+        }
+        if self.faults.reaper_absent {
+            return Err(Refusal::new(
+                Step::StartReaper,
+                Reason::ReaperAbsent,
+                "the scheduler entry did not arm",
+            ));
+        }
+        let period = self
+            .faults
+            .scheduler_period
+            .unwrap_or(self.policy.poll_interval);
+        let now = self.node_clock.now();
+        self.sched = Some(Sched {
+            armed_at: now,
+            period,
+            last: now,
+            idle_until: now,
+        });
+        if self.crash_hit("start_reaper", Point::After) {
+            return Err(Self::crashed(
+                Step::StartReaper,
+                "start_reaper",
+                Point::After,
+            ));
+        }
+        Ok(Armed { period })
+    }
+
+    fn create_slot(
+        &mut self,
+        _node: &Node,
+        declaration: &Declaration,
+    ) -> Result<NodeSlot, Refusal> {
+        self.log.push("create_slot".to_owned());
+        self.pass_time_before("create_slot");
+        let mut store = self.take_lock(Step::CreateSlot)?;
+        let out = self.create_slot_locked(&mut store, declaration);
+        Self::release(&mut store, &out);
+        out
+    }
+
+    fn bind(
+        &mut self,
+        _node: &Node,
+        slot: &NodeSlot,
+        _reservation: &Reservation,
+    ) -> Result<Bound, Refusal> {
+        self.log.push("bind".to_owned());
+        self.pass_time_before("bind");
+        let mut store = self.take_lock(Step::Bind)?;
+        let out = self.bind_locked(&store, slot);
+        Self::release(&mut store, &out);
+        out
+    }
+
+    fn deliver(&mut self, _reservation: &Reservation, plan: &DeliveryPlan) -> Vec<InputOutcome> {
+        let mut outcomes: Vec<InputOutcome> = Vec::new();
+        for (index, input) in plan.inputs.iter().enumerate() {
+            if index == 1 && self.crash_hit("deliver", Point::Mid) {
+                outcomes.push(InputOutcome::Failed);
+                break;
+            }
+            if let Some(after) = input.after {
+                if outcomes.get(after).copied() != Some(InputOutcome::Landed) {
+                    outcomes.push(InputOutcome::NotSent);
+                    continue;
+                }
+            }
+            let forced = self
+                .faults
+                .input_outcomes
+                .iter()
+                .position(|(kind, _)| *kind == input.kind)
+                .map(|at| self.faults.input_outcomes.remove(at).1);
+            let already = self.delivered.iter().any(|(key, _)| key == &input.key);
+            self.log.push(format!("deliver:{}", input.key));
+            if !input.journaled {
+                // A leading `/goal` is consumed by ingress: it changes the session's goal state
+                // and leaves nothing in the history.
+                if forced != Some(InputOutcome::Failed) {
+                    self.goal = Some(input.text.trim_start_matches("/goal ").to_owned());
+                }
+                outcomes.push(forced.unwrap_or(InputOutcome::Landed));
+                continue;
+            }
+            let outcome = match forced {
+                Some(InputOutcome::Failed) => InputOutcome::Failed,
+                Some(InputOutcome::Ambiguous) => {
+                    if !already {
+                        self.delivered.push((input.key.clone(), input.text.clone()));
+                    }
+                    InputOutcome::Ambiguous
+                }
+                _ => {
+                    if !already {
+                        self.delivered.push((input.key.clone(), input.text.clone()));
+                    }
+                    InputOutcome::Landed
+                }
+            };
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
+    fn request(&mut self, _node: &Node, request: &InboxRequest) -> Result<(), Unreadable> {
+        let verb = format!("request:{request:?}")
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        self.log.push(verb.clone());
+        self.pass_time_before(&verb);
+        if self.unreachable() {
+            return Err(Unreadable("the node does not answer".to_owned()));
+        }
+        let mut store = self.store();
+        push_request(&mut store, request).map_err(Unreadable)?;
+        if matches!(request, InboxRequest::Begin) {
+            if let Some(other) = self.faults.also_push_after_begin.take() {
+                push_request(&mut store, &other).map_err(Unreadable)?;
+            }
+        }
+        self.inbox_dirty = true;
+        Ok(())
+    }
+
+    fn halt(&mut self, _reservation: &Reservation) -> Result<(), Refusal> {
+        self.log.push("halt".to_owned());
+        let state = self
+            .node_row()
+            .map_or(ExportState::None, |row| row.sections.export.state);
+        self.halts.push(state);
+        if state != ExportState::Exported && !self.unreachable() {
+            return Err(Refusal::new(
+                Step::ConfirmGone,
+                Reason::HaltBeforeExport,
+                "the export has not finished",
+            ));
+        }
+        Ok(())
+    }
+
+    fn observe_platform(&mut self, reservation: &Reservation) -> Result<PlatformState, Unreadable> {
+        if self.faults.platform_unreadable {
+            return Err(Unreadable("inspect failed".to_owned()));
+        }
+        self.held
+            .iter()
+            .find(|held| held.reservation.id == reservation.id)
+            .map(|held| held.platform)
+            .ok_or_else(|| Unreadable("no such reservation".to_owned()))
+    }
+
+    fn observe_node(&mut self, _reservation: &Reservation) -> Result<NodeObservation, Unreadable> {
+        if self.unreachable() {
+            return Err(Unreadable("the node does not answer".to_owned()));
+        }
+        let store = self.store();
+        let (Some(row), Some(lease)) = (load::<NodeRow>(&store, ROW), load(&store, LEASE)) else {
+            return Err(Unreadable("no node row".to_owned()));
+        };
+        let mut sections = row.sections.clone();
+        sections.lease = Some(lease);
+        let rejected = store
+            .list(REJECTED)
+            .iter()
+            .filter_map(|name| load::<Rejection>(&store, &format!("{REJECTED}/{name}")))
+            .map(|rejection| rejection.reason)
+            .collect();
+        Ok(NodeObservation {
+            sections,
+            begun: row.begun_at.is_some(),
+            swept: row.swept,
+            refused: row.refused,
+            last_outcome: row.last_outcome.clone(),
+            rejected,
+            contract_digest: row.contract_digest.clone(),
+            next_fire: row.reaper.next_fire,
+            node_now: self.node_clock.now(),
+        })
+    }
+
+    fn session_goal(&mut self, _reservation: &Reservation) -> Option<String> {
+        self.goal.clone()
+    }
+
+    fn channel_status(&self, operation_id: &str) -> ChannelHolds {
+        self.channel.status(operation_id)
+    }
+}
+
+impl FakeBackend {
+    fn write_contract_locked(
+        &mut self,
+        store: &mut FsStore,
+        contract: &Contract,
+    ) -> Result<(), Refusal> {
+        let step = Step::WriteContract;
+        if self.crash_hit("write_contract", Point::Before) {
+            return Err(Self::crashed(step, "write_contract", Point::Before));
+        }
+        if self.faults.node_write_fails {
+            return Err(Refusal::new(
+                step,
+                Reason::NodeWriteFailed,
+                "a contract file did not write",
+            ));
+        }
+        let write =
+            |store: &mut FsStore, rel: &str, value: &dyn erased::Save| -> Result<(), Refusal> {
+                value
+                    .save(store, rel)
+                    .map_err(|error| Refusal::new(step, Reason::NodeWriteFailed, error))
+            };
+        self.incarnation = contract.declaration.incarnation.clone();
+        write(store, DECLARATION, &contract.declaration)?;
+        self.mid_point(step, "write_contract")?;
+        write(store, MANIFEST, &contract.manifest)?;
+        write(store, CREDENTIAL, &contract.credential)?;
+        write(store, LEASE, &contract.lease)?;
+        let now = self.node_clock.now();
+        let sections = NodeRow::empty_sections(contract.allocations.clone(), Some(contract.lease));
+        let mut row = NodeRow::fresh(now, sections);
+        row.chain_head = chain_head(store, &contract.lease);
+        write(store, ROW, &row)?;
+        let read_back: Option<Declaration> = load(store, DECLARATION);
+        if read_back.as_ref() != Some(&contract.declaration) {
+            return Err(Refusal::new(
+                step,
+                Reason::NodeWriteFailed,
+                "the declaration did not read back",
+            ));
+        }
+        if self.crash_hit("write_contract", Point::After) {
+            return Err(Self::crashed(step, "write_contract", Point::After));
+        }
+        Ok(())
+    }
+
+    fn live_row(&self, store: &FsStore, step: Step) -> Result<NodeRow, Refusal> {
+        let row: NodeRow = load(store, ROW).ok_or_else(|| {
+            Refusal::new(
+                step,
+                Reason::NodeWriteFailed,
+                "no node row: the contract is not there",
+            )
+        })?;
+        if row.swept {
+            return Err(Refusal::new(step, Reason::NodeWriteFailed, "swept"));
+        }
+        if row.refused {
+            return Err(Refusal::new(step, Reason::NodeWriteFailed, "refused"));
+        }
+        Ok(row)
+    }
+
+    fn create_slot_locked(
+        &mut self,
+        store: &mut FsStore,
+        declaration: &Declaration,
+    ) -> Result<NodeSlot, Refusal> {
+        let step = Step::CreateSlot;
+        if self.crash_hit("create_slot", Point::Before) {
+            return Err(Self::crashed(step, "create_slot", Point::Before));
+        }
+        let mut row = self.live_row(store, step)?;
+        let manifest: Manifest = load(store, MANIFEST).unwrap_or_default();
+        for allocation in declaration
+            .allocations
+            .iter()
+            .filter(|a| a.category != Category::Contract)
+        {
+            let path = allocation.path.clone().unwrap_or_default();
+            if !manifest.entries.iter().any(|entry| entry.path == path) {
+                return Err(Refusal::new(
+                    step,
+                    Reason::NodeWriteFailed,
+                    format!("the manifest does not list {path} before its directory"),
+                ));
+            }
+        }
+        if self.faults.create_slot_fails {
+            return Err(Refusal::new(
+                step,
+                Reason::NodeWriteFailed,
+                "the slot did not create",
+            ));
+        }
+        let host = self.host();
+        let mut made = 0;
+        for allocation in declaration
+            .allocations
+            .iter()
+            .filter(|a| a.category != Category::Contract && !a.adopted)
+        {
+            host.write_file(
+                &format!("{}/.keep", allocation.path.clone().unwrap_or_default()),
+                16,
+            );
+            made += 1;
+            if made == 1 {
+                self.mid_point(step, "create_slot")?;
+            }
+        }
+        let ledger_only = self.faults.pool_backed_bytes.is_none();
+        for (inode, allocation) in (1_u64..).zip(row.sections.allocations.iter_mut()) {
+            if allocation.category == Category::Contract {
+                continue;
+            }
+            allocation.state = AllocState::Live;
+            allocation.pool_id = Some("pool-0".to_owned());
+            allocation.identity = Identity {
+                inode: Some(inode),
+                ..Identity::default()
+            };
+            allocation.limit_bytes = Some(allocation.face_bytes);
+            allocation.backing = Backing {
+                class: if ledger_only {
+                    BackingClass::LedgerOnly
+                } else {
+                    BackingClass::Backed
+                },
+                image: None,
+            };
+        }
+        row.sections.observation.node_revision += 1;
+        row.sections.observation.node_reported_at = self.node_clock.now();
+        save(store, ROW, &row)
+            .map_err(|error| Refusal::new(step, Reason::NodeWriteFailed, error))?;
+        if self.crash_hit("create_slot", Point::After) {
+            return Err(Self::crashed(step, "create_slot", Point::After));
+        }
+        Ok(NodeSlot {
+            root: declaration.slot_root.clone(),
+        })
+    }
+
+    fn bind_locked(&mut self, store: &FsStore, slot: &NodeSlot) -> Result<Bound, Refusal> {
+        let step = Step::Bind;
+        if self.crash_hit("bind", Point::Before) {
+            return Err(Self::crashed(step, "bind", Point::Before));
+        }
+        self.live_row(store, step)?;
+        let declaration: Declaration = load(store, DECLARATION)
+            .ok_or_else(|| Refusal::new(step, Reason::NodeWriteFailed, "no declaration"))?;
+        Ok(Bound {
+            cwd: if self.faults.bind_wrong_dir {
+                "/home/other".to_owned()
+            } else {
+                slot.root.clone()
+            },
+            cgroup: format!("lane-{}", declaration.incarnation),
+        })
+    }
+}
+
+/// The fake host with durations: freezing the lane and deleting a root take time on the node's
+/// clocks, so a test can spend the budgets the margin pays for.
+struct TimedHost {
+    inner: FakeHost,
+    clocks: Vec<ManualClock>,
+    freeze_takes: Secs,
+    delete_takes: Secs,
+}
+
+impl TimedHost {
+    fn spend(&self, secs: Secs) {
+        for clock in &self.clocks {
+            clock.advance(secs);
+        }
+    }
+}
+
+impl NodeHost for TimedHost {
+    fn boot_id(&self) -> String {
+        self.inner.boot_id()
+    }
+    fn lane_pids(&self) -> std::collections::BTreeSet<u32> {
+        self.inner.lane_pids()
+    }
+    fn freeze_lane(&mut self) -> Result<(), String> {
+        self.spend(self.freeze_takes);
+        self.inner.freeze_lane()
+    }
+    fn kill_lane(&mut self) -> Result<(), String> {
+        self.inner.kill_lane()
+    }
+    fn holders(&self, root: &str) -> std::collections::BTreeSet<u32> {
+        self.inner.holders(root)
+    }
+    fn measure(&self, path: &str) -> Result<u64, String> {
+        self.inner.measure(path)
+    }
+    fn remove_tree(&mut self, path: &str) -> Result<(), String> {
+        self.spend(self.delete_takes);
+        self.inner.remove_tree(path)
+    }
+    fn read_declared(
+        &self,
+        slot_root: &str,
+        declared: &[String],
+    ) -> Vec<super::outputs::ExportObject> {
+        self.inner.read_declared(slot_root, declared)
+    }
+    fn left_behind(&self, slot_root: &str, declared: &[String]) -> Vec<super::census::Sized> {
+        self.inner.left_behind(slot_root, declared)
+    }
+    fn lane_commit(&self, slot_root: &str) -> String {
+        self.inner.lane_commit(slot_root)
+    }
+    fn make_rescue(&mut self, slot_root: &str) -> Result<super::outputs::RescueRecord, String> {
+        self.inner.make_rescue(slot_root)
+    }
+    fn write_marker(&mut self, path: &str, content: &str) {
+        self.inner.write_marker(path, content);
+    }
+}
+
+/// A tiny object-safe wrapper so the contract writer can name one closure for every file type.
+mod erased {
+    use super::{save, NodeStore};
+    use serde::Serialize;
+
+    pub(super) trait Save {
+        fn save(&self, store: &mut dyn NodeStore, rel: &str) -> Result<(), String>;
+    }
+
+    impl<T: Serialize> Save for T {
+        fn save(&self, store: &mut dyn NodeStore, rel: &str) -> Result<(), String> {
+            save(store, rel, self)
+        }
+    }
+}
