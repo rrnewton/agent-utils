@@ -1120,28 +1120,32 @@ pub struct Job {
 
 /// A job as the server holds it between requests: shared until something
 /// changes it, and only then copied. A thousand finished jobs cost nothing.
+#[cfg(not(windows))]
 #[derive(Clone, Debug)]
 pub(crate) struct Record(std::sync::Arc<Job>);
 
+#[cfg(not(windows))]
 impl Serialize for Record {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(s)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 impl<'de> Deserialize<'de> for Record {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Job::deserialize(d).map(Self::from)
     }
 }
 
+#[cfg(not(windows))]
 impl From<Job> for Record {
     fn from(j: Job) -> Self {
         Self(std::sync::Arc::new(j))
     }
 }
 
+#[cfg(not(windows))]
 impl std::ops::Deref for Record {
     type Target = Job;
     fn deref(&self) -> &Job {
@@ -1149,6 +1153,7 @@ impl std::ops::Deref for Record {
     }
 }
 
+#[cfg(not(windows))]
 impl std::ops::DerefMut for Record {
     fn deref_mut(&mut self) -> &mut Job {
         std::sync::Arc::make_mut(&mut self.0)
