@@ -14,6 +14,7 @@ import type { Message } from "../../contract/index.ts";
 import { THREAD_ORDERS, bindingKey, isNoise, renderedHtmlOf, rawTextOf } from "../../present/rows/index.ts";
 import type { CardBinding } from "../../present/rows/index.ts";
 import { createCardsDrawn } from "./cardsdrawn.ts";
+import { isSystemThread, systemKind } from "../../core/channels/index.ts";
 import type { CardsDrawn } from "./cardsdrawn.ts";
 
 /** A thread as its card reads it. */
@@ -27,6 +28,8 @@ export interface SideChoice {
     unread_count?: number | null;
     unread_exact?: boolean;
     root_done?: boolean | null;
+    // `#3469`: the stamp a rootless card has, which the runtime summary always carried.
+    system?: unknown;
   } | null;
   at?: number;
   started?: number;
@@ -198,6 +201,14 @@ export function createSideCards(deps: SideCardsDependencies): SideCards {
    * the root or any reply, makes the whole thread unread, packed under its card or unpacked.
    */
   function threadIsRead(choice: SideChoice, unread: string): boolean {
+    // `#3469 system-messages-page`: infrastructure is not read, and this is
+    // asked before the unread words, `root_done` and the root because the
+    // server leaves every one of those absent for it — absent reads as
+    // "unknown, so infer it" below, and the inference would fold the card
+    // and dim it. Its card carries `data-system` beside this answer, since
+    // a card's consumers have no message to ask: an unread card is one that
+    // is neither system nor thread-read.
+    if (isSystemThread(choice)) return false;
     // `#1986`: the server's word on the root's Done state, when a record carries it (a
     // threads page's roots are not among its messages, so the page's own marks may not say).
     // Slice 2: the root's own record first, then its summary.
@@ -296,7 +307,10 @@ export function createSideCards(deps: SideCardsDependencies): SideCards {
     // cut, and the root's body the card draws. The highlight is painted on a kept card in place.
     const parts = { card: JSON.stringify([choice.id, view.mode, text, summarized, root, state, deps.threadName(choice, Infinity),
       view.cut ? [view.cut.head, view.cut.whole] : null, choice.root ? renderedHtmlOf(choice.root) || rawTextOf(choice.root) : ""]),
-      counts: JSON.stringify([age, replies, unread, read, size.messages, size.exact, bindingKey(choice.binding || null)]), block: "", read: "", fold: "" };
+      // `#3469`: the kind among the counts, so a classification change repaints
+      // the mark and `data-system` in place (`countSideCard`) rather than
+      // keeping a card that says what the thread used to be.
+      counts: JSON.stringify([age, replies, unread, read, size.messages, size.exact, bindingKey(choice.binding || null), systemKind(choice)]), block: "", read: "", fold: "" };
     if (!["unpacked", "lastk", "unreads"].includes(state)) return parts;
     const held = deps.unpackHeldMessages(deps.channelCanon(), choice, deps.channelCanon().channel === String(deps.selectedChannelId()));
     return { ...parts, block: deps.unpackSignature(choice, held), read: deps.unpackReadSignature(held, deps.channelCanon().dismissed, deps.unpackFilter()),

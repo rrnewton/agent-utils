@@ -6,6 +6,9 @@
 import type { Message } from "../../contract/index.ts";
 import { anchorOfMessage } from "../../core/annotations/index.ts";
 import { childByClass } from "../dom/index.ts";
+// The system chip is a DOM primitive now (`#3469` review: a transcript day wears the
+// same words); re-exported here so the channel surfaces keep naming the rows owner.
+export { dressSystemMark, systemChip } from "../dom/index.ts";
 
 /** A row the legacy script drew, carrying the messages it stands for (set as it draws the row). */
 type RowElement = Element & { messages?: Message[] };

@@ -121,6 +121,9 @@ export function createWatchAll<A extends Abortable>(deps: WatchAllDependencies<A
     const resumed = Boolean(watchAllLastEventId);
     const abort = deps.abortable();
     watchAllAbort = abort;
+    // `#3469`: deliberately never flagged with `include_system`, whatever the toggle says.
+    // This stream draws nothing — it relays other channels' news into a call and nothing else —
+    // so flagging it would only feed infrastructure to a call the reader never asked to hear it in.
     const response = await deps.open("/api/v1/live/stream", headers, abort);
     if (generation !== watchAllGeneration.current()) return "ended";
     if (response.status === 404) {

@@ -4,17 +4,24 @@
 // core/navigation's (`createUiState`), made in the script and handed in. Words, order and the
 // place a reopen lands on are as they were in the script.
 
-import { threadOf } from "../../core/channels/index.ts";
+import { isSystemThread, threadOf } from "../../core/channels/index.ts";
 import type { ChannelCanon } from "../../core/channels/index.ts";
 import { is } from "../../contract/index.ts";
 import type { ThreadSummary } from "../../contract/index.ts";
+
+/** One channel's chosen view in the record (`ChosenView`), as far as writing it reads one. */
+export interface ChosenEntry {
+  readonly channel: string;
+  readonly channelView: string;
+  readonly thread: { readonly id: string; readonly origin: string; readonly summary: ThreadSummary | null } | null;
+}
 
 /** The saved record of what was on screen, as this owner uses it (core/navigation `UiState`). */
 export interface OpeningRecord {
   chosenView(channel: string): { channelView: string; thread: { id: unknown; origin: string; summary: ThreadSummary | null } | null } | undefined;
   forgetChosen(keep: (id: string) => boolean): void;
-  chosenViewsHeld(): { channel: string }[];
-  setChosen(channels: { channel: string }[]): void;
+  chosenViewsHeld(): ChosenEntry[];
+  setChosen(channels: ChosenEntry[]): void;
   remember(shown: unknown): void;
   heldPlace(): { key: string; place: { view: string; atNewest: boolean; anchor: string | null; offset: number } } | null;
   holdPlace(held: { key: string; place: { view: string; atNewest: boolean; anchor: string | null; offset: number } }): void;
@@ -368,7 +375,17 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
       read: deps.readModes().mode(),
       channel,
       place: held && held.key === placeKey() ? held.place : null,
-      channels: deps.uiState().chosenViewsHeld(),
+      // A system thread's summary never enters the record (`#3469` review), root and
+      // all, in either copy. Stripped here rather than purged on a hide, because this
+      // is the one write every choice passes and purging later would leave "never
+      // enter" false for as long as the switch stood on; `setChosen` below brings the
+      // in-memory choices along. The id and its origin stay: while this page's store
+      // still knows the thread, a layout round trip should come back to it and the
+      // heading reads from the store, and after a reload the clean cache makes
+      // `threadStillKnown` fail and the choice goes, as it did before. An id isn't a row.
+      channels: deps.uiState().chosenViewsHeld().map((entry) =>
+        entry.thread && isSystemThread(entry.thread.summary)
+          ? { ...entry, thread: { ...entry.thread, summary: null } } : entry),
       transcript: deps.transcriptPlace ? deps.transcriptPlace() : null,
     };
     // Inside its bound by giving up the choices of the channels least recently on screen — never the

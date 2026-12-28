@@ -38,6 +38,7 @@ export interface ClientConfigLike {
     tail_restarts?: number; tail_last_error?: string | null; tail_conversations?: number } | null;
   upstream_read_mark_supported?: unknown;
   thread_names_supported?: boolean;
+  system_messages_supported?: boolean;
   discuss_available?: boolean;
   glossary_available?: boolean;
   providers?: unknown;
@@ -142,6 +143,12 @@ export interface ClientConfigDependencies {
   keyHints: { render(): void };
   /** Redraw the mode selector after the scope lands (`#3359`): its Shell row is the scope's. */
   syncModeSelector?(): void;
+  /**
+   * Whether this server understands system messages, as config just said (`#3469`). The feature
+   * records the fact, draws the switch, and treats a capability that arrives late as the toggle
+   * moving, because every read before it went unflagged whatever the switch said.
+   */
+  noteSystemMessagesSupported?(on: boolean): void;
 }
 
 /** What applying client-config is, to the page. */
@@ -304,6 +311,11 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     deps.channelDirectory.setCapability("broadcast", deps.providerFacts.broadcastSupported());
     // `#528 thread-card-markdown-and-cap`: whether a long first message's summary may be on its way.
     deps.serverFacts.setThreadNames(config.thread_names_supported === true);
+    // `#3469`: before the channel list, the provider and the stream below, so the stream this
+    // config starts already carries the flag and the read sign-in owes is the flagged one.
+    if (deps.noteSystemMessagesSupported) {
+      deps.noteSystemMessagesSupported(config.system_messages_supported === true);
+    }
     // `catchup-side-agent`: whether Discuss has a direct LLM summarizer to ask.
     deps.serverFacts.setDiscussAvailable(config.discuss_available === true);
     deps.serverFacts.setGlossaryAvailable(config.glossary_available === true);

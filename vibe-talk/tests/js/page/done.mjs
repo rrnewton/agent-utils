@@ -1436,7 +1436,7 @@ test("`#245 done-feedback`: a SENT reply's Done draws its moment on the row it a
   assert.equal(sideRow(two, "201").hasAttribute("data-done-flash"), false, "the thread's root was drawn as marked");
 
   // THE CONTROL: the reply's Done handed no row, as it was, marks the message and draws no moment.
-  const control = await run(await brokenModule([{ file: "src/view/channel/sentread.ts", find: "deps.toggleArchived(ids, found ? found.row : null)", replace: "deps.toggleArchived(ids)" }]));
+  const control = await run(await brokenModule([{ file: "src/view/channel/sentread.ts", find: "deps.toggleArchived(ids, found ? found.row : null, { answered: true })", replace: "deps.toggleArchived(ids, null, { answered: true })" }]));
   await replyAndSend(control, target, "answering the open one");
   assert.equal(rowWithId(control, target).getAttribute("data-archived"), "true", "the control made no Done");
   assert.equal(rowWithId(control, target).hasAttribute("data-done-flash"), false,
@@ -2438,7 +2438,7 @@ const UNDO_OUTSIDE_TRY = "    // `#229 desktop-two-column`. Put back in the othe
  */
 const DONE_CATCH = "      if (deps.statusSays(saidAtOnce)) deps.dismissStatus();\n      // Only what the server did not take is taken back: the batches before the one that failed are\n";
 const DONE_SLIP_UNTAKEN = [DONE_CATCH, `${DONE_CATCH}      if (error.message === "a slip in the page") throw error;\n`];
-const DONE_SAVED = "      saved();\n    }\n    settleInboxWrite(requested, true, new Set(requested));\n";
+const DONE_SAVED = "      saved();\n    }\n    const stored = (payload.messages || requested).map(String);\n";
 const DONE_SLIP_UNSAVED = [DONE_SAVED, DONE_SAVED.replace("      saved();", "      if (globalThis.slipReached !== 1) saved();")];
 /** The ledger settled for a slip too, in each act's `catch`: for negative controls, left out for a slip only. */
 const DONE_SLIP_SETTLES = ["      const stands = settleInboxWrite(requested, true, kept, sent);\n",

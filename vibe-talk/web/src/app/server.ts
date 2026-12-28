@@ -7,7 +7,7 @@
 import { createWebPorts } from "../platform/web/index.ts";
 import type { WebPorts } from "../platform/web/index.ts";
 import { createApi } from "../core/api/index.ts";
-import type { ApiRequestOptions, ServerApi } from "../core/api/index.ts";
+import type { ApiRequestOptions, ServerApi, SystemReadsState } from "../core/api/index.ts";
 import { createCredentials, createDeviceSettings } from "../core/settings/index.ts";
 import type { Credentials, DeviceSettings } from "../core/settings/index.ts";
 import { sentenceStart } from "../foundation/index.ts";
@@ -23,6 +23,8 @@ export interface ServerAccessDependencies {
   noteReachable?(): void;
   /** A request never reached the server (`#2730` observed connectivity). */
   noteUnreachable?(): void;
+  /** The system-messages toggle as it stands (`#3469`), for the central client. */
+  systemReads?(): SystemReadsState;
 }
 
 /** The browser's ports, the page's storages and settings, and its requests. */
@@ -154,6 +156,7 @@ export function createServerAccess(deps: ServerAccessDependencies): ServerAccess
         },
         noteReachable: () => deps.noteReachable?.(),
         noteUnreachable: () => deps.noteUnreachable?.(),
+        ...(deps.systemReads ? { systemReads: () => (deps.systemReads as () => SystemReadsState)() } : {}),
       });
     }
     return serverApi;

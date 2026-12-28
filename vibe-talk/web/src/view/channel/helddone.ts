@@ -105,8 +105,13 @@ export function createHeldDone(deps: HeldDoneDependencies): HeldDone {
     for (let start = 0; start < ids.length; start += DISMISS_BATCH) {
       const batch = ids.slice(start, start + DISMISS_BATCH);
       const part = await deps.inboxPost(route, { messages: batch });
-      landed.push(...batch);
-      stored.push(...((part && part.messages) || batch).map(String));
+      // `#3469`: what landed is what the server says it stored, not the batch
+      // it was sent. A later batch failing would otherwise leave an id the
+      // server dropped — infrastructure it could class and this page couldn't
+      // — standing Done here, because the catch takes back only what didn't land.
+      const kept = ((part && part.messages) || batch).map(String);
+      landed.push(...kept);
+      stored.push(...kept);
     }
     return stored;
   }

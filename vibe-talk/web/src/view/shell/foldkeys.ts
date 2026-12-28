@@ -95,7 +95,10 @@ export interface FoldKeys<Pane> {
    *
    * Folding a message away marks it Done when it was not already, as `e` marks it: the line says
    * "read messages", and a message the reader has closed up as dealt with is read. A message
-   * already Done is not marked again. On a run's own line the key steps above it and folds that
+   * already Done is not marked again, and neither is infrastructure (`#3469`): Fold read
+   * leaves system traffic alone, but the reader's own hand shouldn't be refused, on the same
+   * reasoning as manual read-aloud and Last K. The run's line counts it as neither, since
+   * `readRunPlan` counts what is still to do message by message. On a run's own line the key steps above it and folds that
    * message, so spamming it keeps going up. A card is packed by its own control, not folded here.
    */
   foldOneFromKeyboard(target: HTMLElement): boolean;
@@ -151,7 +154,7 @@ export function createFoldKeys<Pane extends FoldedPane, Entry, Message, Column>(
       // unpacked block redraws the side column instead and is left alone:
       // its tools are that column's, asked for by its own draw.
       const act = () => {
-        if (!ids.every((id) => deps.isDone(id))) deps.markDone(ids, folding);
+        if (folding.getAttribute("data-system") !== "true" && !ids.every((id) => deps.isDone(id))) deps.markDone(ids, folding);
         if (unpack !== null) {
           deps.renderSideColumn();
         } else {

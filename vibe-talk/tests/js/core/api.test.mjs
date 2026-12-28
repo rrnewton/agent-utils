@@ -90,3 +90,493 @@ test("`#2730 vibe-talk-navigator-online-not-trusted`: observed connectivity star
   assert.deepEqual(events, ["unreachable", "reachable", "reachable"],
     "an HTTP error marked the page offline, or a success did not mark it online");
 });
+
+test("`#3469 system-messages-page`: the flagged routes are matched whole, and an explicit ask is never one", () => {
+  const { isSystemReadPath } = SERVER_API;
+  // Every read the page displays, in the shapes it really builds them: an encoded channel,
+  // a query, and the bare list routes, which are the ones a query turns up on first.
+  const flagged = [
+    "/api/v1/search?q=kestrel",
+    "/api/v1/channels/c%20one/timeline?view=flat&limit=50",
+    "/api/v1/channels/c/page?limit=50",
+    "/api/v1/channels/c/search?q=kestrel&below=1",
+    "/api/v1/channels/c/layout?view=main",
+    "/api/v1/channels/c/threads/t%2Fone/layout",
+    "/api/v1/channels/c/pins",
+    "/api/v1/channels/c/pinned-threads?limit=50",
+    "/api/v1/channels/c/message-labels",
+    "/api/v1/transcripts/c/2026-12-21?limit=50",
+  ];
+  assert.deepStrictEqual(flagged.filter((path) => !isSystemReadPath(path)), [],
+    "a read the page displays wouldn't carry the flag");
+  // The rest, and the reasons differ. An explicit ask names a message the reader chose, so
+  // speaking it, preparing it, summarising it or resolving its short reference has no flag
+  // to read. Catchup, Documents, the labels tally, the transcripts index and the thread-pin
+  // records exclude infrastructure always. The all-channel stream draws nothing. Lists are
+  // named without their members, so a write's neighbour can't slip in, and whole-route
+  // matching is what keeps a lookalike out.
+  const never = [
+    "/api/v1/channels/c/messages/m",
+    "/api/v1/channels/c/messages/m/summary",
+    "/api/v1/channels/c/messages/m/summary?with=n",
+    "/api/v1/speech/prepare",
+    "/api/v1/speech/ticket-for-m?selection=tap",
+    "/api/v1/channels/c/short-refs/resolve?q=12",
+    "/api/v1/channels/c/catchup/preview",
+    "/api/v1/documents/search?q=kestrel",
+    "/api/v1/documents?limit=100",
+    "/api/v1/labels",
+    "/api/v1/channels/c/labels",
+    "/api/v1/transcripts",
+    "/api/v1/channels/c/thread-pins",
+    "/api/v1/channels/c/thread-pins/t",
+    "/api/v1/channels/c/pins/m",
+    "/api/v1/channels/c/message-labels/m",
+    "/api/v1/channels/c/stream",
+    "/api/v1/live/stream",
+    "/api/v1/channels/c/messages",
+    "/api/v1/channels/c/recap",
+    "/api/v1/channels/c/todo?limit=50",
+    "/api/v1/channels/c/timelinex?view=flat",
+    "/api/v1/searchx?q=kestrel",
+    "/api/v1/channels/c/pinsx",
+    "/api/v1/transcripts/c/2026-12-21/extra",
+    "/api/v1/channels/c/threads/t/layoutx",
+    "/api/v1/client-settings",
+  ];
+  assert.deepStrictEqual(never.filter((path) => isSystemReadPath(path)), [],
+    "a route that must stay clear of the toggle would carry its flag");
+});
+
+/**
+ * A client on a scripted server, for the epoch tests: each step answers, and may move the
+ * toggle while the request is on the wire, which is the whole of what the epoch is for.
+ */
+function systemClient(script, state) {
+  const { createApi } = SERVER_API;
+  const seen = [];
+  const api = createApi({
+    http: { fetch: async (path, init) => {
+      seen.push({ path, method: init.method });
+      const step = script.shift();
+      assert.ok(step, `the client sent a request the script didn't expect: ${path}`);
+      if (step.flip) Object.assign(state, step.flip);
+      if (step.abort) step.abort.aborted = true;
+      if (step.throws) throw new TypeError("Failed to fetch");
+      return step.response;
+    } },
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null },
+  }, { token: () => "tok", readRefused: () => {},
+    ...(state === null ? {} : { systemReads: () => ({ ...state }) }) });
+  return { api, seen };
+}
+const ok = (body) => ({ ok: true, status: 200, text: async () => JSON.stringify(body) });
+const refused = () => ({ ok: false, status: 502,
+  text: async () => JSON.stringify({ error: "chat_error", detail: "the provider is down" }) });
+
+test("`#3469 system-messages-page`: the client flags a read only while traffic is shown, and the toggle is the one thing that decides it", async () => {
+  const state = { shown: true, epoch: 0 };
+  const { api, seen } = systemClient([
+    { response: ok({ n: 1 }) }, { response: ok({ n: 2 }) }, { response: ok({ n: 3 }) },
+    { response: ok({ n: 4 }) }, { response: ok({ n: 5 }) }, { response: ok({ n: 6 }) },
+  ], state);
+  await api.request("/api/v1/channels/c/timeline?view=flat&limit=50");
+  // A caller's own copy goes either way, in whatever spelling: the server settles on
+  // `include_system=true`, never `=1`, and two copies would let a stale caller win.
+  await api.request("/api/v1/channels/c/page?limit=1&include_system=1");
+  // Documents' search for a discussion root displays nothing it reads, so it opts out.
+  await api.request("/api/v1/channels/c/page?limit=100", { applySystemToggle: false });
+  // A write to a flagged list isn't a read of it.
+  await api.request("/api/v1/channels/c/pins", { method: "PUT", body: {} });
+  // An explicit ask, while traffic is shown: the reader named that message.
+  await api.request("/api/v1/channels/c/messages/m/summary");
+  state.shown = false;
+  await api.request("/api/v1/channels/c/timeline?view=flat&include_system=true&limit=50");
+  assert.deepStrictEqual(seen.map((one) => one.path), [
+    "/api/v1/channels/c/timeline?view=flat&limit=50&include_system=true",
+    "/api/v1/channels/c/page?limit=1&include_system=true",
+    "/api/v1/channels/c/page?limit=100",
+    "/api/v1/channels/c/pins",
+    "/api/v1/channels/c/messages/m/summary",
+    "/api/v1/channels/c/timeline?view=flat&limit=50",
+  ], "the flag wasn't the toggle's alone to decide");
+
+  // No toggle wired at all — a double, a tool — means no flag and no discard.
+  const bare = systemClient([{ response: ok({ n: 1 }) }], null);
+  assert.deepStrictEqual(await bare.api.request("/api/v1/channels/c/pins"), { n: 1 });
+  assert.deepStrictEqual(bare.seen.map((one) => one.path), ["/api/v1/channels/c/pins"]);
+});
+
+test("`#3469 system-messages-page`: an answer from the other state is discarded, success and failure alike, for as long as the toggle keeps moving", async () => {
+  // A success overtaken: its rows would rebuild a cover the toggle just dropped.
+  const state = { shown: true, epoch: 0 };
+  const success = systemClient([
+    { response: ok({ n: "stale" }), flip: { shown: false, epoch: 1 } },
+    { response: ok({ n: "fresh" }) },
+  ], state);
+  assert.deepStrictEqual(await success.api.request("/api/v1/channels/c/timeline?view=flat"),
+    { n: "fresh" }, "the caller got the other state's rows");
+  assert.deepStrictEqual(success.seen.map((one) => one.path), [
+    "/api/v1/channels/c/timeline?view=flat&include_system=true",
+    "/api/v1/channels/c/timeline?view=flat",
+  ], "the same request didn't go again under the epoch now standing");
+
+  // A failure overtaken says nothing about this state either, so it goes again rather
+  // than surfacing as this read's error.
+  const failure = systemClient([
+    { response: refused(), flip: { shown: true, epoch: 2 } },
+    { response: ok({ n: "fresh" }) },
+  ], state);
+  assert.deepStrictEqual(await failure.api.request("/api/v1/channels/c/pins"), { n: "fresh" },
+    "a refusal from the other state was handed to the caller");
+  // And a network failure is a failure like any other.
+  const down = systemClient([
+    { throws: true, flip: { shown: false, epoch: 3 } },
+    { response: ok({ n: "fresh" }) },
+  ], state);
+  assert.deepStrictEqual(await down.api.request("/api/v1/channels/c/pins"), { n: "fresh" });
+
+  // The reader moving it twice while one read travels: only the last state counts.
+  const twice = systemClient([
+    { response: ok({ n: 1 }), flip: { shown: true, epoch: 4 } },
+    { response: ok({ n: 2 }), flip: { shown: false, epoch: 5 } },
+    { response: ok({ n: 3 }) },
+  ], state);
+  assert.deepStrictEqual(await twice.api.request("/api/v1/channels/c/pins"), { n: 3 });
+  assert.equal(twice.seen.length, 3);
+
+  // A failure in the state still standing is the caller's, unchanged.
+  const standing = systemClient([{ response: refused() }], state);
+  await assert.rejects(standing.api.request("/api/v1/channels/c/pins"), /502/);
+  assert.equal(standing.seen.length, 1, "an answer nobody overtook was asked for again");
+});
+
+test("`#3469 system-messages-page`: a caller that aborted keeps what stopping gave it", async () => {
+  // The one exception to the discard. A preempted read asked to stop, and re-issuing it
+  // would resurrect work the page has already replaced.
+  const state = { shown: true, epoch: 0 };
+  const signal = { aborted: false };
+  const answered = systemClient([
+    { response: ok({ n: "stopped" }), flip: { shown: false, epoch: 1 }, abort: signal },
+  ], state);
+  assert.deepStrictEqual(await answered.api.request("/api/v1/channels/c/timeline?view=flat",
+    { signal }), { n: "stopped" });
+  assert.equal(answered.seen.length, 1, "an aborted read was sent again");
+
+  const stopped = { aborted: false };
+  const failed = systemClient([
+    { throws: true, flip: { shown: true, epoch: 2 }, abort: stopped },
+  ], state);
+  await assert.rejects(
+    failed.api.request("/api/v1/channels/c/timeline?view=flat", { signal: stopped }),
+    (error) => error.name === "AbortError",
+    "an aborted read didn't leave quietly as an abort");
+  assert.equal(failed.seen.length, 1);
+});
+
+/**
+ * A client on a hand-driven clock and a wire whose answers land when the test
+ * says (`#3469` review). Time only moves through `advance`, which fires the
+ * timers due by then in order, so a bound is tested at its exact edge on a
+ * machine of any temperature. The trace names the page's `asking`, a caller's
+ * own where a test puts one there, and each request as it reaches the wire.
+ */
+function boundedClient(state, { cancellable = true } = {}) {
+  const { createApi } = SERVER_API;
+  const wire = [];
+  const trace = [];
+  const controllers = [];
+  let now = 0;
+  let nextTimer = 1;
+  const timers = new Map();
+  const clock = {
+    setTimeout: (run, ms) => {
+      const handle = nextTimer++;
+      timers.set(handle, { at: now + ms, run });
+      return handle;
+    },
+    clearTimeout: (handle) => { timers.delete(handle); },
+  };
+  const api = createApi({
+    http: { fetch: (path, init) => {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      wire.push({ path, init, at: now, resolve, reject });
+      trace.push(`wire ${path}`);
+      return promise;
+    } },
+    clock,
+    cancellation: { create: () => {
+      if (!cancellable) return null;
+      const controller = { signal: { aborted: false },
+        abort() { controller.signal.aborted = true; } };
+      controllers.push(controller);
+      return controller;
+    } },
+  }, { token: () => "tok", readRefused: () => {},
+    asking: (type) => trace.push(`page ${type}`),
+    systemReads: () => ({ ...state }) });
+  return {
+    api, wire, trace, controllers,
+    now: () => now,
+    /** The timers still standing, as the instants they fire at. */
+    due: () => [...timers.values()].map((timer) => timer.at).sort((a, b) => a - b),
+    advance(ms) {
+      const until = now + ms;
+      for (;;) {
+        const next = [...timers.entries()].filter(([, timer]) => timer.at <= until)
+          .sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) break;
+        timers.delete(next[0]);
+        now = next[1].at;
+        next[1].run();
+      }
+      now = until;
+    },
+  };
+}
+const settleClient = async () => { for (let i = 0; i < 20; i += 1) await Promise.resolve(); };
+/** Whether `promise` has settled, without waiting for it. */
+function watched(promise) {
+  const state = { settled: false, value: null, error: null };
+  promise.then((value) => { state.settled = true; state.value = value; },
+    (error) => { state.settled = true; state.error = error; });
+  return state;
+}
+
+test("`#3469` review: a replacement sent before the page gives up gets the whole bound again", async () => {
+  const state = { shown: true, epoch: 0 };
+  const client = boundedClient(state);
+  const askedAt = [];
+  const waiting = watched(client.api.within(20_000, (signal) =>
+    client.api.request("/api/v1/channels/c/timeline?view=flat",
+      { signal, asking: () => askedAt.push(client.now()) })));
+  assert.deepStrictEqual([client.wire.length, client.due(), askedAt], [1, [20_000], [0]]);
+
+  // Nineteen seconds in, the answer lands in the other state. What was
+  // left of the overtaken request's wait isn't the replacement's bound:
+  // the reader moving a switch shouldn't manufacture a timeout.
+  client.advance(19_000);
+  Object.assign(state, { shown: false, epoch: 1 });
+  client.wire[0].resolve(ok({ n: "stale" }));
+  await settleClient();
+  assert.equal(client.wire.length, 2, "the overtaken read didn't go again");
+  assert.deepStrictEqual(client.due(), [39_000],
+    "the replacement inherited what was left of the old timer");
+  assert.deepStrictEqual(askedAt, [0, 19_000],
+    "the caller's asking didn't hear of the physical replacement");
+
+  // Past where the first bound would have fired, and one second short of
+  // the replacement's own: nobody has given up, and nothing is aborted.
+  client.advance(19_000);
+  await settleClient();
+  assert.deepStrictEqual([waiting.settled, client.controllers[0].signal.aborted], [false, false],
+    "the old bound fired over the replacement");
+
+  // The toggle moves again while that one travels, so the third attempt
+  // proves this is per attempt rather than one extra allowance.
+  Object.assign(state, { shown: true, epoch: 2 });
+  client.wire[1].resolve(ok({ n: "stale too" }));
+  await settleClient();
+  assert.deepStrictEqual([client.wire.length, client.due(), askedAt],
+    [3, [58_000], [0, 19_000, 38_000]]);
+  assert.ok(client.wire[2].path.includes("include_system=true"));
+  client.advance(19_999);
+  client.wire[2].resolve(ok({ n: "fresh" }));
+  await settleClient();
+  assert.deepStrictEqual([waiting.value, waiting.error, client.due()],
+    [{ n: "fresh" }, null, []], "a replacement inside its own bound didn't land cleanly");
+
+  // The other edge, on a fresh client: the rearmed timer is a bound and
+  // not just a cleared one, and it aborts the attempt it was armed for.
+  const slow = { shown: true, epoch: 0 };
+  const ending = boundedClient(slow);
+  const given = watched(ending.api.within(20_000, (signal) =>
+    ending.api.request("/api/v1/channels/c/pins", { signal })));
+  ending.advance(19_000);
+  Object.assign(slow, { shown: false, epoch: 1 });
+  ending.wire[0].resolve(ok({ n: "stale" }));
+  await settleClient();
+  ending.advance(19_999);
+  await settleClient();
+  assert.deepStrictEqual([given.settled, ending.controllers[0].signal.aborted], [false, false]);
+  ending.advance(1);
+  await settleClient();
+  assert.equal(given.error.timedOut, true, "the replacement's own bound never fired");
+  assert.match(given.error.message, /did not answer within 20 seconds/);
+  assert.equal(ending.controllers[0].signal.aborted, true,
+    "nobody kept this answer, yet the wire wasn't stopped");
+  assert.equal(ending.wire[1].init.signal.aborted, true);
+});
+
+test("`#3469` review: a replacement sent after the page gave up ends at a hard bound, aborted", async () => {
+  const state = { shown: true, epoch: 0 };
+  const client = boundedClient(state);
+  const askedAt = [];
+  let kept = null;
+  const waiting = watched(client.api.within(20_000, (signal) =>
+    client.api.request("/api/v1/channels/c/timeline?view=flat",
+      { signal, asking: () => askedAt.push(client.now()) }),
+    (answer) => { kept = watched(answer); }));
+
+  client.advance(20_000);
+  await settleClient();
+  assert.equal(waiting.error.timedOut, true);
+  assert.ok(kept, "the abandoned handler never got the read still on the wire");
+  assert.equal(client.controllers[0].signal.aborted, false,
+    "the timeout aborted the attempt whose late answer somebody kept");
+
+  // The late answer describes the other state, so the client asks again
+  // with nobody waiting who could be told. That replacement doesn't
+  // escape a bound altogether: the toggle's own reset read is the one
+  // that matters by now, and this one mayn't spend another of the
+  // server's bounds beside the poll its hold keeps away.
+  client.advance(5_000);
+  Object.assign(state, { shown: false, epoch: 1 });
+  client.wire[0].resolve(ok({ n: "stale late" }));
+  await settleClient();
+  assert.deepStrictEqual([client.wire.length, client.wire[1].at, client.due(), askedAt],
+    [2, 25_000, [45_000], [0, 25_000]],
+    "the abandoned replacement went out unbounded, or unreported");
+  assert.equal(client.controllers[0].signal.aborted, false);
+
+  client.advance(19_999);
+  await settleClient();
+  assert.deepStrictEqual([kept.settled, client.controllers[0].signal.aborted], [false, false],
+    "the hard bound fired early");
+  client.advance(1);
+  // Moved again in the same breath: an aborted replacement is stopped,
+  // and stopping doesn't turn into yet another attempt.
+  Object.assign(state, { shown: true, epoch: 2 });
+  await settleClient();
+  assert.equal(client.controllers[0].signal.aborted, true,
+    "the hard bound didn't stop the wire");
+  assert.equal(kept.error.timedOut, true,
+    "the kept answer didn't end as the timeout it was");
+  assert.deepStrictEqual([client.wire.length, client.due(), askedAt], [2, [], [0, 25_000]],
+    "an aborted replacement was sent again");
+
+  // Inside the bound it lands as an ordinary late answer does, each
+  // attempt bounded in its own turn where the toggle keeps moving.
+  const late = { shown: true, epoch: 0 };
+  const landing = boundedClient(late);
+  let answer = null;
+  const first = watched(landing.api.within(20_000, (signal) =>
+    landing.api.request("/api/v1/channels/c/pins", { signal }),
+    (keptAnswer) => { answer = watched(keptAnswer); }));
+  landing.advance(20_000);
+  await settleClient();
+  assert.equal(first.error.timedOut, true);
+  Object.assign(late, { shown: false, epoch: 1 });
+  landing.wire[0].resolve(ok({ n: "stale" }));
+  await settleClient();
+  assert.deepStrictEqual(landing.due(), [40_000]);
+  landing.advance(19_000);
+  Object.assign(late, { shown: true, epoch: 2 });
+  landing.wire[1].resolve(ok({ n: "stale too" }));
+  await settleClient();
+  assert.deepStrictEqual([landing.wire.length, landing.due()], [3, [59_000]],
+    "the second abandoned replacement inherited the first one's bound");
+  landing.advance(19_999);
+  landing.wire[2].resolve(ok({ n: "fresh late" }));
+  await settleClient();
+  assert.deepStrictEqual([answer.value, answer.error, landing.controllers[0].signal.aborted,
+    landing.due()], [{ n: "fresh late" }, null, false, []],
+    "a late replacement inside its bound was cut off, or left its timer standing");
+});
+
+test("`#3469` review: a platform that can't cancel still bounds every attempt", async () => {
+  // The signal is how a request finds its bound, so `within` makes one
+  // even where the platform hasn't got a controller. It stays off the
+  // wire, where nothing would know what it was.
+  const state = { shown: true, epoch: 0 };
+  const client = boundedClient(state, { cancellable: false });
+  let kept = null;
+  const waiting = watched(client.api.within(20_000, (signal) => {
+    assert.deepStrictEqual(signal, { aborted: false },
+      "the read got no bound to find, because nothing could cancel it");
+    return client.api.request("/api/v1/channels/c/timeline?view=flat", { signal });
+  }, (answer) => { kept = watched(answer); }));
+  assert.equal(client.wire[0].init.signal, undefined,
+    "a signal the platform doesn't know reached the transport");
+  client.advance(19_000);
+  Object.assign(state, { shown: false, epoch: 1 });
+  client.wire[0].resolve(ok({ n: "stale" }));
+  await settleClient();
+  assert.deepStrictEqual([client.wire.length, client.due()], [2, [39_000]],
+    "the replacement wasn't armed again");
+  assert.equal(client.wire[1].init.signal, undefined);
+  client.advance(20_000);
+  await settleClient();
+  assert.equal(waiting.error.timedOut, true);
+  assert.ok(kept);
+
+  // After the give-up the hard bound ends the kept answer on its own,
+  // since there's no abort for it to lean on.
+  Object.assign(state, { shown: true, epoch: 2 });
+  client.wire[1].resolve(ok({ n: "stale late" }));
+  await settleClient();
+  assert.deepStrictEqual([client.wire.length, client.due()], [3, [59_000]]);
+  client.advance(20_000);
+  await settleClient();
+  assert.equal(kept.error.timedOut, true,
+    "an uncancellable replacement ran on past every bound");
+  assert.deepStrictEqual(client.due(), []);
+});
+
+test("`#3469` review: both askings hear of every physical attempt, the page's count first", async () => {
+  const state = { shown: true, epoch: 0 };
+  const client = boundedClient(state);
+  const pins = (revision) => ({
+    channel: { added: false, alias: null, id: "c", label: "c", writable: true },
+    limit: 50, pins: [], pins_notice: "ours", revision,
+    untrusted_content_notice: "channel content",
+  });
+  const waiting = watched(client.api.decoded("PinsResponse", "/api/v1/channels/c/pins",
+    { asking: () => client.trace.push("caller") }));
+  assert.deepStrictEqual(client.trace,
+    ["page PinsResponse", "caller", "wire /api/v1/channels/c/pins?include_system=true"],
+    "an asking landed after the wire, where the count it reads is somebody else's");
+
+  Object.assign(state, { shown: false, epoch: 1 });
+  client.wire[0].resolve(ok(pins(1)));
+  await settleClient();
+  // The re-issue is a read on the wire like any other. Counting only the
+  // first would leave the read order describing a request whose answer
+  // nobody used, and the page's count moves before the caller's asking
+  // so the caller can take that attempt's number from it.
+  assert.deepStrictEqual(client.trace, [
+    "page PinsResponse", "caller", "wire /api/v1/channels/c/pins?include_system=true",
+    "page PinsResponse", "caller", "wire /api/v1/channels/c/pins",
+  ], "the replacement wasn't counted, or was counted after the caller looked");
+  client.wire[1].resolve(ok(pins(2)));
+  await settleClient();
+  assert.deepStrictEqual([waiting.value.revision, waiting.error], [2, null]);
+
+  // A failure overtaken goes again the same way, and an explicit ask
+  // that follows no toggle is one attempt however it's asked for.
+  const refusedRead = watched(client.api.decoded("PinsResponse", "/api/v1/channels/c/pins",
+    { asking: () => client.trace.push("caller") }));
+  Object.assign(state, { shown: true, epoch: 2 });
+  client.wire[2].resolve(refused());
+  await settleClient();
+  assert.equal(client.wire.length, 4, "a refusal from the other state ended the read");
+  assert.deepStrictEqual(client.trace.slice(6), [
+    "page PinsResponse", "caller", "wire /api/v1/channels/c/pins",
+    "page PinsResponse", "caller", "wire /api/v1/channels/c/pins?include_system=true",
+  ]);
+  client.wire[3].resolve(ok(pins(3)));
+  await settleClient();
+  assert.equal(refusedRead.value.revision, 3);
+
+  const explicit = watched(client.api.request("/api/v1/channels/c/messages/m/summary",
+    { asking: () => client.trace.push("caller") }));
+  Object.assign(state, { shown: false, epoch: 3 });
+  client.wire[4].resolve(ok({ n: "named" }));
+  await settleClient();
+  assert.deepStrictEqual([explicit.value, client.wire.length], [{ n: "named" }, 5],
+    "a read the toggle doesn't govern was sent again");
+  assert.deepStrictEqual(client.trace.slice(12),
+    ["caller", "wire /api/v1/channels/c/messages/m/summary"]);
+});

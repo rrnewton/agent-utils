@@ -8,6 +8,8 @@ import { createSerialQueue } from "../../foundation/index.ts";
 import { createArming } from "./arming.ts";
 import { DISMISS_BATCH } from "./channelrows.ts";
 import type { ClockPort } from "../../ports/index.ts";
+import { isSystemMessage, isSystemThread, systemThreadIds, threadOf } from "../../core/channels/index.ts";
+import type { SystemMark } from "../../core/channels/index.ts";
 
 /** A column's record of what it shows as Done. */
 export interface DoneState { archived: Set<string> }
@@ -40,6 +42,26 @@ export interface DonePayload { dismissed?: unknown[]; messages?: unknown[]; upst
 
 /** What a dismissal asks for: named messages, or through a message. */
 export interface DismissBody { messages?: readonly unknown[]; through?: unknown; [key: string]: unknown }
+
+/**
+ * How a Done is being made, where that changes what it may name.
+ *
+ * `answered` is the one explicit bypass of the system filter (`#3469`), and
+ * only a confirmed send's Done of what it answered passes it. The order is
+ * what makes it safe rather than hopeful: the server surfaces the thread a
+ * landed post joined before it answers that post
+ * (`surface_joined_thread`, ahead of own-read settling), and this page marks
+ * the answered message only once that answer confirms the send, in the same
+ * turn that appends the reply. No refetch has landed in between, so the
+ * stamp this page holds is stale by construction and a filter keyed on held
+ * copies would drop a Done the server is ready to take. Where the post
+ * didn't join the thread after all — to Main, by edge only — or the
+ * surfacing write failed, the server drops the id from what it stores and
+ * the reconciliation in `dismissMessages` takes the local Done back. The
+ * bypass therefore can't grey infrastructure the server still classes as
+ * its own; it only stops a stale stamp from deciding.
+ */
+export interface DoneOptions { answered?: boolean }
 
 type Row = Element;
 type Ids = readonly string[];
@@ -111,7 +133,7 @@ export interface DoneActDependencies {
   undoName(text: string): string;
   voiceTranscript(): { CLEAR_ARMED_MS: number };
   writeInBatches(route: string, ids: string[], landed: string[]): Promise<string[]>;
-  channelStore(): { current(): { channel: string; dismissed: Set<string> } };
+  channelStore(): { current(): { channel: string; dismissed: Set<string>; messages?: unknown[]; threads?: unknown[] } };
   providerFacts: { threading(): boolean };
   columnWork(): { active(): { done: DoneState }; side(): boolean };
   columns(): { side: { mode: string } };
@@ -142,8 +164,8 @@ export interface DoneAct {
   backlogIsArmed(): boolean;
   disarmBacklog(): void;
   armBacklog(): void;
-  toggleArchived(ids: Ids, row?: Row | null): Promise<void>;
-  markRowDone(ids: Ids, row?: Row | null): Promise<void>;
+  toggleArchived(ids: Ids, row?: Row | null, options?: DoneOptions): Promise<void>;
+  markRowDone(ids: Ids, row?: Row | null, options?: DoneOptions): Promise<void>;
   forgetDoneFlash(ids: Ids): boolean;
   drawDoneFlash(row: Row): void;
   drawDoneFlashes(): void;
@@ -161,7 +183,7 @@ export interface DoneAct {
   settleInboxWrite(ids: Ids, done: boolean, saved: Set<string>, sent?: boolean): Set<string>;
   noteDoneSaving(ids: Ids): () => void;
   doneSaved(ids: Ids, done?: () => boolean): Promise<boolean>;
-  dismissMessages(body: DismissBody, bump?: { channel: unknown; to: unknown } | null): Promise<void>;
+  dismissMessages(body: DismissBody, bump?: { channel: unknown; to: unknown } | null, options?: DoneOptions): Promise<void>;
   dealtWithWords(count: number): string;
   markReadUpstream(messageId: unknown): Promise<void>;
   restoreMessages(ids: Ids): Promise<void>;
@@ -378,12 +400,50 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
 
 
   /**
+   * The system ids this page can class for itself (`#3469`): the store's
+   * messages and thread roots, what's listed, and the rows drawn in the
+   * channel and Pinned lists — a pin snapshot and a far search hit stand in
+   * those lists without standing in the store. A reply whose own copy lost
+   * its stamp goes with its thread, as `withoutSystem` takes it.
+   *
+   * Known is the operative word. Discuss can name an id nothing here holds,
+   * and an older pin may carry no stamp, so this filter is the first of two
+   * layers and the reconciliation against what the server stored is the
+   * second. Neither is enough alone: the first keeps a shown envelope from
+   * greying for a round trip, and the second is what the server actually did.
+   */
+  function knownSystemIds(): Set<string> {
+    const canon = deps.providerFacts.threading() &&
+      deps.channelStore().current().channel === String(deps.selectedChannelId())
+      ? deps.channelStore().current() : null;
+    const drawn = [...deps.el("discord-log").children, ...deps.el("pinned-log").children]
+      .flatMap((row) => deps.rowMessages(row));
+    const messages = [...(canon?.messages ?? []), ...deps.listedMessages(), ...drawn] as Array<SystemMark & { id?: unknown }>;
+    const summaries = (canon?.threads ?? []) as Array<SystemMark & { id?: unknown; root?: { id?: unknown } | null }>;
+    const dropped = systemThreadIds(messages as never, summaries as never);
+    const ids = new Set<string>();
+    for (const message of messages) {
+      const thread = threadOf(message as never);
+      if (isSystemMessage(message) || (thread !== null && dropped.has(thread))) ids.add(String(message.id));
+    }
+    for (const summary of summaries) {
+      if (isSystemThread(summary) && summary.root) ids.add(String(summary.root.id));
+    }
+    return ids;
+  }
+
+  /**
    * Archive or unarchive ONE row, whichever it is asking for.
    *
    * Both the swipe and the row's button come through here, so the two cannot drift into two notions
    * of what the gesture means.
    */
-  async function toggleArchived(ids: Ids, row: Row | null = null) {
+  async function toggleArchived(ids: Ids, row: Row | null = null, options: DoneOptions = {}) {
+    // `#3469`: the button is hidden in the dress pass, and this is what keeps
+    // `e` and a swipe from disagreeing with it. A swipe right out of a thread
+    // still closes it, because that check comes first where the gesture lands.
+    // A confirmed reply's Done is the one bypass (`DoneOptions`).
+    if (!options.answered && row && row.getAttribute("data-system") === "true") return;
     const all = ids.map(String);
     // The row's own reading of itself, and it has to be the SAME `every` the row is drawn with:
     // a half-archived row shows as unread, so the act it offers is Done, and Done must archive the
@@ -409,7 +469,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
     if (!marking) {
       await restoreMessages(all);
     } else {
-      await markRowDone(all, row);
+      await markRowDone(all, row, options);
     }
   }
 
@@ -420,7 +480,8 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
    * in. The chat service's own read marker is not this function's: Shift+E asks for it after this has
    * taken (`markReadInService`), as a sent reply does; `e` and the Done button leave it.
    */
-  async function markRowDone(ids: Ids, row: Row | null = null) {
+  async function markRowDone(ids: Ids, row: Row | null = null, options: DoneOptions = {}) {
+    if (!options.answered && row && row.getAttribute("data-system") === "true") return;
     // `#245 done-feedback`. BEFORE the dismissal redraws the row as read, so the change is one the
     // browser can animate rather than a jump; taken back if the Done did not take.
     flashDone(row);
@@ -433,15 +494,15 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       // it (the next unread) keeps its immediate landing.
       const shrinkHeld = row && (deps.readModes().mode() === "fold" || deps.readModes().hiding());
       if (shrinkHeld && deps.preservingShrinkAsync) {
-        await deps.preservingShrinkAsync(row, () => dismissMessages({ messages: ids }));
+        await deps.preservingShrinkAsync(row, () => dismissMessages({ messages: ids }, undefined, options));
       } else if (shrinkHeld && deps.preservingShrink) {
         let act: Promise<void> | undefined;
         deps.preservingShrink(row, () => {
-          act = dismissMessages({ messages: ids });
+          act = dismissMessages({ messages: ids }, undefined, options);
         });
         await act;
       } else {
-        await dismissMessages({ messages: ids });
+        await dismissMessages({ messages: ids }, undefined, options);
       }
     } catch (error) {
       unflashDone(row);
@@ -969,18 +1030,32 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
    * decided before anything changes. It is drawn with the Done, written after it, taken back with it
    * when it fails, and remembered with it for Undo.
    */
-  async function dismissMessages(body: DismissBody, bump: { channel: unknown; to: unknown } | null = body.messages ? deps.singleDoneBump(body.messages) : null) {
+  async function dismissMessages(body: DismissBody, bump?: { channel: unknown; to: unknown } | null, options: DoneOptions = {}) {
     const channel = deps.selectedChannelId();
     // In time order, as the server resolves `through`: gathered replies (`#215 reply-coalesce`) are
     // above rows older than they are, and are not "before" them.
     const visible = deps.listedMessages().map((message) => String(message.id));
     const boundary = body.through === undefined ? -1 : visible.indexOf(String(body.through));
-    const requested = body.messages
+    const named = body.messages
       ? body.messages.map(String)
       : boundary >= 0
         ? visible.slice(0, boundary + 1)
         : [];
+    // `#3469 system-messages-page`: infrastructure isn't dismissed, whoever
+    // named it — a Done button, `e`, a swipe, Shift+E, Through here, Discuss,
+    // or the ending of a read-aloud the reader asked for by hand, which still
+    // speaks it and then archives nothing. Filtered here, centrally, before
+    // the optimistic change, the Undo offer, the bookmark's slide and the
+    // ledger, so no caller can forget and no local set ever holds a Done the
+    // server wouldn't take. A `through` boundary keeps its place in the body
+    // sent: the server accepts a system boundary and skips the traffic, and
+    // only this page's own account of the stretch leaves it out.
+    const system = options.answered ? new Set<string>() : knownSystemIds();
+    const requested = named.filter((id) => !system.has(id));
     if (requested.length === 0) return;
+    // Decided after the filter, or a system row under the bookmark line would
+    // slide it for a Done nobody made.
+    const move0 = bump === undefined ? (body.messages ? deps.singleDoneBump(requested) : null) : bump;
     // Exactly what this changes, to put back if the write fails: never a copy of the whole set, which
     // would undo what reads folded meanwhile (`#222 unread-replies`).
     const added = requested.filter((id: string) => !doneState().archived.has(id));
@@ -994,7 +1069,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
     const act = Symbol("done");
     const at = deps.nextUndoAt();
     const saidAtOnce = dealtWithWords(requested.length);
-    deps.lastDismissal().set({ channel, messages: requested, bump, name, act, at });
+    deps.lastDismissal().set({ channel, messages: requested, bump: move0, name, act, at });
     const offered = () => deps.lastDismissal().current() !== null && deps.lastDismissal().current()!.act === act;
     // Before anything here changes, so that what the server holds is known if it refuses (`#326`).
     noteInboxWrite(requested);
@@ -1026,6 +1101,13 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
     let move: unknown = null;
     /** Whether the Done's write was queued, and the move's behind it (`settleInboxWrite`). */
     let sent = false;
+    /**
+     * Whether the bookmark's staged slide may go, decided once the server has said what
+     * it stored (`#3469` review). A deferred verdict rather than the write's own success,
+     * because the slide is queued before that answer is known.
+     */
+    let slide: (ok: boolean) => void = () => {};
+    const slideOk = new Promise<boolean>((resolve) => { slide = resolve; });
     // `#327 done-races-remaining`. Under Hide read without threads the rows this takes off the list are
     // held nowhere else: kept as they stood, for a refusal to put back (`putBackRowsOff`).
     /** @type {Element[] | null} */
@@ -1042,7 +1124,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       deps.followDoneEverywhere(requested, column);
       // Before the redraw, so the line moves with the row it was over; and in the other column, whose own
       // redraw (`mirrorArchived`) came before it, or never came, when it draws none of these messages.
-      const staged = bump ? deps.stageBookmark(bump.channel, bump.to) : null;
+      const staged = move0 ? deps.stageBookmark(move0.channel, move0.to) : null;
       move = staged;
       if (staged) deps.inOtherColumn(deps.renderScrollTools);
       listed = deps.readModes().hiding() && !deps.providerFacts.threading() ? [...deps.el("discord-log").children] : null;
@@ -1051,23 +1133,30 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       deps.setStatus(saidAtOnce);
       await refreshAfterInboxChange(requested);
       renderTodoControls();
-      kept = deps.inboxLedger().add("dismiss", channel, body.messages ? body.messages.map(String) : requested, inboxWriteOwner());
+      kept = deps.inboxLedger().add("dismiss", channel, requested, inboxWriteOwner());
       const writing = queueInboxWrite(async () => {
         const route = `/api/v1/channels/${encodeURIComponent(channel)}/dismiss`;
-        if (!body.messages || body.messages.length <= DISMISS_BATCH) {
-          return inboxPost(route, body);
+        if (!body.messages || requested.length <= DISMISS_BATCH) {
+          // The filtered ids, never the caller's own list; a `through` body
+          // goes as it stands, boundary and all.
+          return inboxPost(route, body.messages ? { ...body, messages: requested } : body);
         }
         // `#202 read-through-here`: "through here" over a long list names more ids than one request
         // may carry, so it goes in batches, and the undo covers all of them.
-        return { messages: await deps.writeInBatches(route, body.messages.map(String), landed) };
+        return { messages: await deps.writeInBatches(route, requested, landed) };
       });
       sent = true;
-      // Queued straight behind the Done, and sent only once it is saved.
+      // Queued straight behind the Done, and sent only where the Done stands: the write
+      // succeeding isn't that any more, since the server may store nothing for an id it
+      // classes as its own (`slideOk`, decided in the reconciliation below).
       if (staged) {
-        deps.guardQuietly(() => deps.sendBookmark(staged, { conditional: true, after: writing.then(() => true, () => false) }))();
+        deps.guardQuietly(() => deps.sendBookmark(staged, { conditional: true, after: slideOk }))();
       }
       payload = (await writing) as DonePayload;
     } catch (error) {
+      // First, whatever else the refusal does: the bookmark task holds the serial inbox
+      // queue while it waits for this verdict.
+      slide(false);
       // `#892 voice-page-optimistic-done`. What was said at once is taken back, if nothing was said since.
       if (deps.statusSays(saidAtOnce)) deps.dismissStatus();
       // Only what the server did not take is taken back: the batches before the one that failed are
@@ -1114,13 +1203,63 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
       // back. It runs after the lines below, which leave the Done as it is.
       saved();
     }
-    settleInboxWrite(requested, true, new Set(requested));
-    if (held) deps.settleHeldDone(held, true);
     const stored = (payload.messages || requested).map(String);
+    // `#3469`: what the server stored is the truth, and an id it didn't store
+    // comes back here. The known-system filter above can't class an id nothing
+    // on this page holds — Discuss naming one, a pin snapshot from before the
+    // stamp — and without this the row would grey, fold under Fold read and
+    // offer Unarchive until a later read happened to speak for it. It's worth
+    // having on its own, too: bankruptcy already answered with less than it
+    // was asked for, and this page went on holding the difference as Done.
+    //
+    // `settleInboxWrite` says which of the missing ones stand all the same
+    // (`#326`): one a later act still on its way drew, and one the server
+    // already held Done, which is exactly how bankruptcy leaves an
+    // already-dealt-with message out of its answer. Noise isn't either, so a
+    // placeholder a sweep named stops being held Done here as well — a
+    // dismissal outlives the rule that read it, which is why the server never
+    // wrote one.
+    const storedIds = new Set(stored);
+    const stands = settleInboxWrite(requested, true, storedIds);
+    const back = new Set(requested.filter((id: string) => !storedIds.has(id) && !stands.has(id)));
+    // The slide's verdict, before any redraw that could throw with the bookmark task
+    // still holding the queue (`#3469` review). A named dismissal the server answered
+    // short cancels it, and the write owner already knows how to put the line back —
+    // no PUT goes out, and the token check leaves a newer choice of the reader's alone.
+    // Without this a bookmark above an answered system row whose post didn't join its
+    // thread slid past work nobody dealt with, with no Undo offer left to return it.
+    // A `through` body keeps its slide: bankruptcy legitimately leaves noise out of its
+    // answer, so a non-empty `back` is routine there and the destination was computed
+    // past rows that were never to do. The named rule is conservative where a batch
+    // mixes an unknown system id far from the line with the row under it; staying put
+    // is the safe direction for a reading place.
+    slide(!body.messages || back.size === 0);
+    if (held) {
+      const standing = requested.filter((id: string) => !back.has(id));
+      if (back.size === 0) deps.settleHeldDone(held, true);
+      else {
+        if (standing.length > 0) deps.settleHeldDone(deps.heldDonePart(held, standing), true);
+        deps.settleHeldDone(standing.length > 0 ? deps.heldDonePart(held, [...back]) : held, false);
+      }
+    }
+    if (back.size > 0) {
+      deps.inColumn(column, () => {
+        for (const id of added) if (back.has(id)) doneState().archived.delete(id);
+        mirrorArchived(mirrored.filter((id: string) => back.has(id)), false);
+        if (listed && deps.readModes().hiding() && !deps.providerFacts.threading() && String(deps.selectedChannelId()) === String(channel)) {
+          putBackRowsOff(listed, back);
+        }
+        deps.guardQuietly(() => refreshAfterInboxChange([...back]))();
+      });
+      deps.followDoneEverywhere(requested, column);
+      deps.onReadStateChanged?.([...back]);
+    }
     // What the server stored, less what was put back from its row meanwhile.
+    // Nothing stored is no offer at all, rather than an Undo of nothing.
     if (offered()) {
       const still = new Set(deps.lastDismissal().current()!.messages);
-      deps.lastDismissal().set({ channel, messages: stored.filter((id: string) => still.has(id) || !requested.includes(id)), bump, name, act, at });
+      const undo = stored.filter((id: string) => still.has(id) || !requested.includes(id));
+      deps.lastDismissal().set(undo.length > 0 ? { channel, messages: undo, bump: move0, name, act, at } : previousDismissal);
     }
     // Said again only where the server stored another count than was said, and nothing was said since.
     if (stored.length !== requested.length && deps.statusSays(saidAtOnce)) deps.setStatus(dealtWithWords(stored.length));

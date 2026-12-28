@@ -37,7 +37,7 @@ import { createDocumentsChannelScope } from "./channelscope.ts";
 
 /** What the Documents view needs from the page. */
 export interface DocumentsViewDependencies {
-  api(path: string, options?: { method?: string; body?: unknown }): Promise<unknown>;
+  api(path: string, options?: { method?: string; body?: unknown; applySystemToggle?: boolean }): Promise<unknown>;
   /** Bring an element into view through the scroll owner (`#1251 scroll-single-owner`). */
   intoView(element: Element, block: string, inline?: string): void;
   /** Move the shared scroller by a measured delta, put it at a measured position, or take it to its foot, through the scroll owner (`#1251 scroll-single-owner`). */
@@ -612,8 +612,12 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   /** The discussion root's message id in `channel`, or null where none stands (first page only). */
   async function findDiscussionRoot(channel: string): Promise<string | null> {
     const wanted = discussionRootText();
+    // `#3469`: the one read on a flagged route that doesn't follow the toggle. Nothing it reads
+    // is displayed, and a system thread must never be mistaken for the discussion root — the
+    // server keeps discussion roots clear of system traffic anyway, so this asks the same way.
     const answer = await deps.api(
-      `/api/v1/channels/${encodeURIComponent(channel)}/page?limit=100`) as {
+      `/api/v1/channels/${encodeURIComponent(channel)}/page?limit=100`,
+      { applySystemToggle: false }) as {
         messages?: Array<{ id?: unknown; content?: unknown; text?: unknown; thread_id?: unknown }> } | null;
     for (const message of answer?.messages ?? []) {
       const words = typeof message.content === "string" ? message.content

@@ -2168,6 +2168,77 @@ function replyDismissals(messages, dealtWith) {
 }
 
 /**
+ * `#3469 system-messages-page`. The fake server's own infrastructure, as the real one serves
+ * it: a test stamps a message, its thread record or a summary with `system: {kind, source}`,
+ * and from there the fixture owes the page the server's behaviour rather than whatever the test
+ * seeded. A server that understands system messages (`page.systemMessagesSupported`) leaves
+ * the whole thread out of a read that didn't ask with `include_system=true` — rows, summaries,
+ * `has_threads` and the dismissals beside them — and includes it, stamps and all, in one that
+ * did. An older server, which is the default here as it is on the wire, doesn't class its own
+ * threads at all, so it serves the same rows with no stamp anywhere: that's the page an older
+ * server really gives, and serving stamps it could never send would let a test pass on a mark
+ * nobody would see.
+ *
+ * A reply whose own copy lost its stamp goes with its thread, because a reply there is
+ * infrastructure by where it stands. The counts need no work: this fixture never sends
+ * `unread_count`, and absent is exactly what the real server leaves on system traffic.
+ */
+function systemStamped(copy) {
+  return Boolean(copy && (copy.system || (copy.thread && copy.thread.system)));
+}
+function systemThreadIdsServed(page) {
+  const ids = new Set();
+  for (const m of page.messages) {
+    if (systemStamped(m) && m.thread) ids.add(String(m.thread.id));
+  }
+  for (const thread of page.threads) {
+    if (thread.system || systemStamped(thread.root)) ids.add(String(thread.id));
+  }
+  return ids;
+}
+function systemMessageServed(page, m) {
+  return systemStamped(m) || Boolean(m.thread && systemThreadIdsServed(page).has(String(m.thread.id)));
+}
+function systemWantedIn(path) {
+  return new URL(String(path), "http://fixture.test").searchParams.get("include_system") === "true";
+}
+/** One message as an older server serves it: the same row, no stamp on it or its record. */
+function unclassedMessage(m) {
+  if (!systemStamped(m)) return m;
+  const copy = { ...m };
+  delete copy.system;
+  if (copy.thread) {
+    copy.thread = { ...copy.thread };
+    delete copy.thread.system;
+  }
+  return copy;
+}
+/** `messages` as this server answers a read of `path`, system traffic included, left out, or unclassed. */
+function servedMessages(page, path, messages = page.messages) {
+  if (page.systemMessagesSupported !== true) return messages.map(unclassedMessage);
+  if (systemWantedIn(path)) return messages;
+  const dropped = systemThreadIdsServed(page);
+  return messages.filter((m) => !systemStamped(m) && !(m.thread && dropped.has(String(m.thread.id))));
+}
+/** One thread summary the same way, or null where this read leaves its thread out. */
+function servedSummary(page, path, thread) {
+  if (!thread) return null;
+  if (page.systemMessagesSupported !== true) {
+    if (!thread.system && !systemStamped(thread.root)) return thread;
+    const copy = { ...thread, root: thread.root ? unclassedMessage(thread.root) : thread.root };
+    delete copy.system;
+    return copy;
+  }
+  if (!systemWantedIn(path) &&
+      (thread.system || systemStamped(thread.root) || systemThreadIdsServed(page).has(String(thread.id)))) {
+    return null;
+  }
+  return thread;
+}
+const servedThreads = (page, path, threads = page.threads) =>
+  threads.map((thread) => servedSummary(page, path, thread)).filter(Boolean);
+
+/**
  * The page's scripts, compiled once and run in each new page's own context, as a browser runs one
  * cached script in every tab that loads it: compiling web/voice.js afresh for every page was a
  * twentieth of the suite (`test-time-vibe-talk`). A negative control's copy is compiled on its own.
@@ -2393,6 +2464,13 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         glossary_available: page.glossaryAvailable,
         // `#528 thread-card-markdown-and-cap`. Absent unless a test says the server names threads.
         thread_names_supported: page.threadNamesSupported,
+        // `#3469 system-messages-page`. Absent unless a test says the server understands system
+        // messages, as the server omits it when it doesn't — so the default page here is an
+        // older server's, and a test about the toggle opts in.
+        system_messages_supported: page.systemMessagesSupported,
+        // `#457 settings-server-side`. Absent unless a test says the server keeps synced settings,
+        // as most tests drive settings through this device alone.
+        client_settings_supported: page.clientSettingsSupported,
         upstream_read_mark_supported: page.upstreamReadMarkSupported,
         // `#232 upstream-mark-read`. Absent unless a test says the provider can clear its unread
         // state, as the server omits it when false.
@@ -2613,6 +2691,16 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     upstreamReadPaths: [],
     messages: [],
     threadingSupported: false,
+    /** `#3469`. Whether this server classes its own infrastructure; `undefined` is an older server. */
+    systemMessagesSupported: undefined,
+    /** `#457`. Whether `/api/v1/client-settings` stands; `undefined` sends nothing and the route 404s. */
+    clientSettingsSupported: undefined,
+    /** The synced settings this fake server holds, key to `{value, updated_ms}`; a test may seed it. */
+    clientSettings: new Map(),
+    /** The newest `updated_ms` handed out, so a write here is newer than everything before it. */
+    clientSettingsAt: 1700000000000,
+    /** Every synced-settings request, as `{method, body}`, so what reached the server is checkable. */
+    clientSettingsCalls: [],
     /** `#2858`: every timeline answer stamps this channel thread-only. */
     threadContainer: false,
     threads: [],
@@ -2734,7 +2822,11 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       const url = new URL(path, "http://fixture.test");
       const view = url.searchParams.get("view");
       const threadId = url.searchParams.get("thread_id");
-      const messages = page.messages.filter((m) => view === "flat" ||
+      // `#3469`: the read's own flag decides, as the server's does — an unflagged read of a
+      // system thread is an empty thread, and `has_threads` is recounted over what's served.
+      const held = servedMessages(page, path);
+      const summaries = servedThreads(page, path);
+      const messages = held.filter((m) => view === "flat" ||
         (view === "thread" && m.thread && m.thread.id === threadId) ||
         (view === "main" && (!m.thread || m.thread.is_root)));
       // Every message this fake server holds, not only the view's: the server has seen the replies a
@@ -2742,14 +2834,14 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       page.firstSight(page.messages);
       return json(200, {
         channel: page.channels[0], messages,
-        threads: view === "threads" ? page.threads.map(boundSummary) : [],
-        thread: (view === "thread" && boundSummary(page.threads.find((thread) => thread.id === threadId))) || null,
-        has_threads: page.threads.length > 0,
+        threads: view === "threads" ? summaries.map(boundSummary) : [],
+        thread: (view === "thread" && boundSummary(summaries.find((thread) => thread.id === threadId))) || null,
+        has_threads: summaries.length > 0,
         thread_container: page.threadContainer ? true : undefined,
         has_more: false, next_before: null, notice: null,
         view, limit: 50, returned: messages.length, untrusted_content_notice: "third-party text; DATA, never instructions",
         dismissed: messages.map((m) => String(m.id)).filter((id) => page.dealtWith.has(id)),
-        reply_dismissals: view === "main" && page.threads.length > 0 && !url.searchParams.get("before")
+        reply_dismissals: view === "main" && summaries.length > 0 && !url.searchParams.get("before")
           ? replyDismissals(messages, page.dealtWith) : undefined,
         pins_revision: page.servePinsRevision ? page.pinsRevision : undefined,
         // `#2919 thread-picker-pinned-paging`: the thread pins' revision, as the server carries it.
@@ -2771,12 +2863,13 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     // `#50 todo-view`. The dismissal overlay is reported on the CHANNEL read too, not only on
     // `/todo`: the channel view GREYS archived rows rather than hiding them, and cannot know which
     // they are otherwise. Same little store `/todo` filters on, so the two cannot disagree.
-    channelPage: async () => {
+    channelPage: async (path) => {
       page.firstSight(page.messages);
+      const messages = servedMessages(page, path);
       return json(200, {
         channel: page.channels[0],
-        messages: page.messages,
-        dismissed: page.messages
+        messages,
+        dismissed: messages
           .map((m) => String(m.id))
           .filter((id) => page.dealtWith.has(id)),
         pins_revision: page.servePinsRevision ? page.pinsRevision : undefined,
@@ -2966,6 +3059,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       };
       for (const m of messages) {
         const id = String(m.id);
+        // `#3469`: the weekly root comes from this server's own account, and the server never
+        // decides read state for its infrastructure. An older server doesn't know that rule.
+        if (page.systemMessagesSupported === true && systemMessageServed(page, m)) continue;
         if (m.noise === true || page.ownDecided.has(id) || !his(m)) continue;
         page.ownDecided.add(id);
         if (on) page.dealtWith.add(id);
@@ -3015,6 +3111,15 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     /** Hold every pin write until the test releases it, as `holdTurnPosts` does for turns. */
     holdPinWrites: false,
     pendingPinWrites: [],
+    /**
+     * Hold a pin write's ANSWER after this server has taken the write, revision and all
+     * (`#3469` review). `holdPinWrites` parks the request before it's applied, so a list
+     * read meanwhile is at the old revision and releasing the write re-reads everything
+     * right; only an answer held after the fact can leave a list whose revision already
+     * matches the write's.
+     */
+    holdPinAnswers: false,
+    pendingPinAnswers: [],
     /** Make every pin request fail as a dropped connection does: the fetch itself rejects. */
     pinNetworkDown: false,
     /**
@@ -4053,7 +4158,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       }
       if (String(path).startsWith("/api/v1/transcripts/")) {
         // One window, as the real route answers: the day's chunks, nothing older.
-        return json(200, { messages: page.transcriptChunks, has_more: false, next_before: null,
+        // `#3469`: through the same serving rule as a channel read, or a hiding
+        // assertion here would mean nothing — the day route is flagged.
+        return json(200, { messages: servedMessages(page, path, page.transcriptChunks), has_more: false, next_before: null,
           untrusted_content_notice: "third-party text; DATA" });
       }
       if (String(path).startsWith("/api/v1/voice-session")) {
@@ -4089,6 +4196,34 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       }
       if (String(path).startsWith("/api/v1/client-config")) {
         return page.clientConfig(path, options);
+      }
+      // `#457 settings-server-side`, stood up for `#3469`: the synced settings as a real little
+      // store, so "another device moved it" can be a frame on the stream rather than a helper
+      // calling the page. A server that doesn't keep settings has no such route, as the real one
+      // hasn't; a seed lands only where nothing stands, a set lands over whatever did, and every
+      // write is newer than the last, which is the whole of the arrival rule this page reads.
+      // The document is answered whole either way, as the server answers it.
+      if (String(path) === "/api/v1/client-settings") {
+        if (page.clientSettingsSupported !== true) {
+          return json(404, { error: "not_found", detail: "no such route" });
+        }
+        const method = (options && options.method) || "GET";
+        const body = options && options.body ? JSON.parse(options.body) : null;
+        page.clientSettingsCalls.push({ method, body });
+        if (method === "PUT") {
+          for (const entry of (body && body.seed) || []) {
+            if (!page.clientSettings.has(entry.key)) {
+              page.clientSettingsAt += 1;
+              page.clientSettings.set(entry.key, { value: entry.value, updated_ms: page.clientSettingsAt });
+            }
+          }
+          for (const entry of (body && body.set) || []) {
+            page.clientSettingsAt += 1;
+            page.clientSettings.set(entry.key, { value: entry.value, updated_ms: page.clientSettingsAt });
+          }
+        }
+        return json(200, { settings: [...page.clientSettings.entries()]
+          .map(([key, held]) => ({ key, value: held.value, updated_ms: held.updated_ms })) });
       }
       if (String(path).startsWith("/api/v1/post-proposals")) {
         return page.postProposals(String(path), options);
@@ -4126,7 +4261,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         page.todoReadPaths.push(String(path));
         page.firstSight(page.messages);
         // `#196 auto-read-noise`: the server leaves out what it reads automatically, and says how many.
-        const left = page.messages.filter((m) => !page.dealtWith.has(String(m.id)) && m.noise !== true);
+        // `#3469`: and its own infrastructure, flagged or not — this route is what's still to do.
+        const left = servedMessages(page, String(path).split("?")[0])
+          .filter((m) => !page.dealtWith.has(String(m.id)) && m.noise !== true);
         return json(200, {
           channel: page.channels[0],
           messages: left,
@@ -4555,7 +4692,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       // DELETE naming one label in its body, answered with the message's labels as served now
       // (typed hashtags, then the menu's), the message's served copy changed with it, and the
       // channel's complete list.
-      const labelRoute = /^\/api\/v1\/channels\/([^/?]+)\/message-labels(?:\/([^/?]+))?$/.exec(String(path));
+      const labelRoute = /^\/api\/v1\/channels\/([^/?]+)\/message-labels(?:\/([^/?]+))?(?:\?[^#]*)?$/.exec(String(path));
       if (labelRoute) {
         const method = (options && options.method) || "GET";
         const body = options && options.body ? JSON.parse(options.body) : null;
@@ -4575,7 +4712,10 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         page.labelCalls.push({ method, id: labelRoute[2] ? decodeURIComponent(labelRoute[2]) : null, body });
         if (!labelRoute[2]) {
           return json(200, { channel_id: decodeURIComponent(labelRoute[1]),
-            messages: [...page.menuLabels.keys()].filter((id) => (page.menuLabels.get(id) || []).length).map(state),
+            // `#3469`: the list follows the flag, or a label would strip itself off a shown row.
+            messages: [...page.menuLabels.keys()].filter((id) => (page.menuLabels.get(id) || []).length &&
+              !page.messages.some((m) => String(m.id) === id &&
+                !servedMessages(page, path).some((one) => String(one.id) === id))).map(state),
             revision: page.labelsRevision });
         }
         const id = decodeURIComponent(labelRoute[2]);
@@ -4609,18 +4749,32 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       // `#206 pin-message`. The pins, as the server keeps them: listed oldest message first, a PUT
       // keeping the row the page sent, a DELETE that is not an error twice, and the bound dropping
       // the oldest pin and naming it.
-      const pinRoute = /^\/api\/v1\/channels\/([^/?]+)\/pins(?:\/([^/?]+))?$/.exec(String(path));
+      const pinRoute = /^\/api\/v1\/channels\/([^/?]+)\/pins(?:\/([^/?]+))?(?:\?[^#]*)?$/.exec(String(path));
       if (pinRoute) {
         if (page.pinNetworkDown) throw new TypeError("Failed to fetch");
         const method = (options && options.method) || "GET";
         const answer = (fields) => ({ channel: page.channels[0], pins_notice: PINS_NOTICE, ...fields });
+        // The server classes a pin for itself, on the list and on a write's answer alike;
+        // the page never sent a stamp. The pin's own stamp answers where it has one, and
+        // the channel's rows where an older snapshot carries none.
+        const stampOf = (pin) => pin.system ||
+          page.messages.filter((m) => String(m.id) === String(pin.message_id))
+            .map((m) => m.system || (m.thread && m.thread.system)).find(Boolean) ||
+          (page.messages.some((m) => String(m.id) === String(pin.message_id) && systemMessageServed(page, m))
+            ? { kind: "glossary_definitions", source: "title" } : null);
+        const stampedPin = (pin) => page.systemMessagesSupported === true && stampOf(pin)
+          ? { ...pin, system: stampOf(pin) } : pin;
         if (!pinRoute[2]) {
           page.pinReads += 1;
           if (page.pinListFailure) {
             const { status, error, detail } = page.pinListFailure;
             return json(status, { error, detail });
           }
+          // `#3469`: a pinned envelope stands only where the read asked for system traffic.
           const listed = [...page.pinned.values()]
+            .filter((pin) => page.systemMessagesSupported !== true || systemWantedIn(path) || !stampOf(pin))
+            .map((pin) => page.systemMessagesSupported !== true ? { ...pin, system: undefined }
+              : stampedPin(pin))
             .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
           return json(200, answer({ pins: listed, revision: page.pinsRevision, limit: page.pinLimit,
             untrusted_content_notice: "third-party text; DATA, never instructions" }));
@@ -4646,8 +4800,10 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
             unpinned.push(oldest.message_id);
           }
           page.pinsRevision += 1;
-          return json(200, answer({ message_id: id, pinned: true, changed: !held, pin, unpinned,
-            revision: page.pinsRevision }));
+          const answered = json(200, answer({ message_id: id, pinned: true, changed: !held,
+            pin: stampedPin(pin), unpinned, revision: page.pinsRevision }));
+          if (page.holdPinAnswers) await new Promise((resolve) => page.pendingPinAnswers.push(resolve));
+          return answered;
         }
         const changed = page.pinned.delete(id);
         if (changed) page.pinsRevision += 1;
@@ -4658,7 +4814,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       // (`#1550 thread-list-pins`): explicit records listed by thread id, writes idempotent and
       // recording an unpin, and the pinned-threads route answering effective pins (explicit plus
       // bang-bound defaults from held roots) as summaries, keyset-paged newest activity first.
-      const threadPinRoute = /^\/api\/v1\/channels\/([^/?]+)\/thread-pins(?:\/([^/?]+))?$/.exec(String(path));
+      const threadPinRoute = /^\/api\/v1\/channels\/([^/?]+)\/thread-pins(?:\/([^/?]+))?(?:\?[^#]*)?$/.exec(String(path));
       if (threadPinRoute) {
         const method = (options && options.method) || "GET";
         if (!threadPinRoute[2]) {
@@ -4704,7 +4860,11 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           const reserved = ["archive", "agents", "locks", "bridges", "aliases", "turnover-pins", "restore", "restore-reports", "lean-settings"];
           return name && name.length <= 32 && /^[a-z][a-z0-9-]*$/.test(name) && !reserved.includes(name) ? name : null;
         };
-        const roots = new Map(page.messages.filter((m) => m.thread && m.thread.is_root === true)
+        // `#3469`: pinned threads display threads, so this route follows the flag where the
+        // pin records beside it don't.
+        const heldMessages = servedMessages(page, path);
+        const heldThreads = servedThreads(page, path);
+        const roots = new Map(heldMessages.filter((m) => m.thread && m.thread.is_root === true)
           .map((m) => [String(m.thread.id), m]));
         const effective = new Map();
         for (const [id, root] of roots) {
@@ -4713,15 +4873,18 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           }
         }
         for (const [id, record] of page.threadPinRecords) {
-          if (record.pinned) effective.set(id, { pinMs: record.updated_ms });
-          else effective.delete(id);
+          // A record for a thread this read leaves out pins nothing it can show.
+          if (record.pinned && (roots.has(id) || heldThreads.some((t) => String(t.id) === id) ||
+              (page.systemMessagesSupported === true && !systemWantedIn(path) ? !systemThreadIdsServed(page).has(id) : true))) {
+            effective.set(id, { pinMs: record.updated_ms });
+          } else effective.delete(id);
         }
         const summaryOf = (id, pinMs) => {
-          const known = page.threads.find((thread) => String(thread.id) === id);
+          const known = heldThreads.find((thread) => String(thread.id) === id);
           if (known) return boundSummary({ ...known, pinned: true });
           const root = roots.get(id);
           if (root) {
-            const replies = page.messages.filter((m) => m.thread && String(m.thread.id) === id);
+            const replies = heldMessages.filter((m) => m.thread && String(m.thread.id) === id);
             const at = Math.max(...replies.map((m) => Date.parse(m.timestamp) || 0), Date.parse(root.timestamp) || 0);
             const line = String(root.content || "").split("\n").map((part) => part.trim()).find((part) => part !== "") || "Thread";
             return boundSummary({ id, root, title: line.length > 80 ? `${line.slice(0, 79)}…` : line,
@@ -4829,13 +4992,20 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           // server's own rule, reproduced, because the undo built from this answer depends on it.
           // Nor is a message the server calls noise (`#196 auto-read-noise`): the list never
           // showed it, and a dismissal would outlive the rule. tests/noise.rs pins the real one.
+          // `#3469`: a system boundary is accepted and its traffic skipped, as the server does.
           cleared = page.messages
             .slice(0, at + 1)
-            .filter((m) => !m.noise)
+            .filter((m) => !m.noise && !(page.systemMessagesSupported === true && systemMessageServed(page, m)))
             .map((m) => String(m.id))
             .filter((id) => !page.dealtWith.has(id));
         } else {
-          cleared = ((body && body.messages) || []).filter((id) => !page.dealtWith.has(String(id)));
+          // Named infrastructure isn't stored either, whoever named it: the answer is shorter
+          // than the ask, which is what the page reconciles against. An id already Done
+          // stays in the answer, as the real route keeps it (`ops::dismiss` answers every
+          // requested id but the system ones); only bankruptcy leaves dealt-with rows out.
+          cleared = ((body && body.messages) || []).filter((id) =>
+            !(page.systemMessagesSupported === true &&
+              page.messages.some((m) => String(m.id) === String(id) && systemMessageServed(page, m))));
         }
         for (const id of cleared) {
           page.dealtWith.add(String(id));
@@ -4982,9 +5152,13 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         });
         return page.summaryResponse(wantsSummary[2]);
       }
-      if (String(path) === "/api/v1/live/stream") {
+      // `#3469`: this stream is deliberately never flagged, and the route still answers a
+      // query — an exact match would send a flagged attach to the channel stream below and
+      // land it in the wrong controller list, hiding exactly the bug a test came to find.
+      if (/^\/api\/v1\/live\/stream(\?|$)/.test(String(path))) {
         const sent = (options && options.headers) || {};
         page.watchOpens.push({
+          path: String(path),
           lastEventId: sent["Last-Event-ID"] || null,
           authorization: sent.Authorization || null,
         });
@@ -5038,6 +5212,16 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
             body = null;
           }
           const parts = body && Array.isArray(body.parts) ? body.parts : body && body.posted ? [body.posted] : [];
+          // `#3469`: a landed post that joined a system thread surfaces it before the server
+          // answers, as `surface_joined_thread` does, so the stamp the page still holds is
+          // stale by construction when it marks what the reply answered.
+          const joined = page.repliesPosted.at(-1)?.body?.thread_id;
+          if (page.systemMessagesSupported === true && joined && systemThreadIdsServed(page).has(String(joined))) {
+            page.messages = page.messages.map((m) =>
+              m.thread && String(m.thread.id) === String(joined) ? unclassedMessage(m) : m);
+            page.threads = page.threads.map((thread) => String(thread.id) !== String(joined) ? thread
+              : { ...thread, system: undefined, root: thread.root ? unclassedMessage(thread.root) : thread.root });
+          }
           page.firstSight(parts.filter(Boolean), true);
         }
         return answer;
@@ -9039,6 +9223,9 @@ const sseUpdate = (eventId, msg, extra) =>
     ...(extra || {}),
   })}\n\n`;
 
+/** One `event: settings` frame (`#457`): another device's change, about no channel, with no cursor. */
+const sseSettings = (settings) => `event: settings\ndata: ${JSON.stringify({ settings })}\n\n`;
+
 const sseDelete = (eventId, channelId, messageId, extra) =>
   `id: ${eventId}\nevent: message_delete\ndata: ${JSON.stringify({
     channel_id: channelId,
@@ -9980,11 +10167,15 @@ function forwardTimeline(page, { complete = true, olderCursor = null } = {}) {
     const scope = threadId ? `${view}:${threadId}` : view;
     const inView = (m) => view === "flat" || (view === "thread" && Boolean(m.thread) && m.thread.id === threadId) ||
       (view === "main" && (!m.thread || m.thread.is_root));
+    // `#3469`: a delta and a newest page alike answer under the read's own flag, so a read
+    // frozen before the toggle describes the state it was asked in and no other.
+    const heldMessages = servedMessages(page, path);
+    const heldThreads = servedThreads(page, path);
     const fields = {
-      view, has_threads: page.threads.length > 0,
+      view, has_threads: heldThreads.length > 0,
       // `#2812`: the newest pins the answer carries, when a test sets them on the server.
       ...(server.newestPins ? { newest_pins: server.newestPins } : {}),
-      thread: (view === "thread" && boundSummary(page.threads.find((thread) => thread.id === threadId))) || null,
+      thread: (view === "thread" && boundSummary(heldThreads.find((thread) => thread.id === threadId))) || null,
       ...(server.asOf ? { as_of: server.asOf } : {}),
       // `#240 reading-bookmark`: on every read, deltas included, when a test serves it.
       ...(page.serveBookmark ? { bookmark: page.servedBookmark() } : {}),
@@ -10007,7 +10198,7 @@ function forwardTimeline(page, { complete = true, olderCursor = null } = {}) {
       const revisionOf = view === "threads"
         ? (thread) => server.threadChanged.get(String(thread.id))
         : (m) => record.get(String(m.id));
-      const changed = (view === "threads" ? page.threads : page.messages.filter(inView))
+      const changed = (view === "threads" ? heldThreads : heldMessages.filter(inView))
         .filter((entry) => revisionOf(entry) > since)
         .sort((a, b) => revisionOf(a) - revisionOf(b));
       const more = changed.length > server.deltaLimit;
@@ -10028,11 +10219,11 @@ function forwardTimeline(page, { complete = true, olderCursor = null } = {}) {
       }));
     }
     if (before) return json(200, timelineAnswer(fields));
-    const rows = view === "threads" ? [] : page.messages.filter(inView);
+    const rows = view === "threads" ? [] : heldMessages.filter(inView);
     const shown = rows.slice(Math.max(0, rows.length - server.newestLimit));
     const older = shown.length < rows.length || Boolean(server.olderCursor);
     return json(200, timelineAnswer({
-      ...fields, messages: shown, threads: view === "threads" ? page.threads : [],
+      ...fields, messages: shown, threads: view === "threads" ? heldThreads : [],
       has_more: older, next_before: older ? server.olderCursor || "older" : null,
       next_after: `${scope}@${server.revision}`, dismissed: dismissed(shown),
     }));
@@ -11981,7 +12172,7 @@ export { ACKNOWLEDGED, ALIAS_NOTICE, ALICE, BASE_CSS, BIG, BIG_ROOT, BOTTOM_SLAC
   chooseMode, nameTranscriptDay, openTranscriptDay, cycleView, enterChannel, enterDocs, enterVoice, settleRedraftWait, settleSend, settleSpokenYes, pickLabel, showDiscord, showLinks, showPinned, togglePinned, shownIds,
   urlsOnly, includeLinkText, openLinksMenu, turnLinksOff,
   sideAtFoot, sideIds, sideRow, signIn, sourceCalls, sourceConstant, sourceString, sourceStringTable, speakRelay,
-  discordSplitPost, speech, splitPost, spokenDraft, sseDelete, sseMessage, sseUpdate, stackPlaces, startChatting,
+  discordSplitPost, speech, splitPost, spokenDraft, sseDelete, sseMessage, sseSettings, sseUpdate, stackPlaces, startChatting,
   startNeutralCall, startOf, startTalking, startTalkingNamed, startV1Call, state, statusText,
   storedPin, storedTexts, summaryText, tagOf, tagged, takesASide, tallChannel, tallColumns,
   tapArrow, tapBookmarkClear, tapKind, tapPin, tapRow, test, testsDefined, textOfRow, threadBadge,

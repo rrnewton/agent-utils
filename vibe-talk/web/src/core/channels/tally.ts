@@ -6,6 +6,7 @@ import type { Message, MessageThread, ThreadSummary } from "../../contract/index
 import type { ChannelCanon } from "./canon.ts";
 import { threadOf } from "./canon.ts";
 import { exactCount } from "./fold.ts";
+import { isSystemMessage, isSystemThread } from "./system.ts";
 
 /** What the store holds of every thread's replies. */
 export interface ReplyTally {
@@ -88,6 +89,9 @@ export function tallyRecord(message: Message, tally: ReplyTally): MessageThread 
     last_reply_author_id: summary.last_reply_author_id, last_reply_excerpt: summary.last_reply_excerpt,
     participants: summary.participants, participants_more: summary.participants_more,
     pinned: summary.pinned, root_done: summary.root_done, replies_done: summary.replies_done,
+    // `#3469`: the stamp, or a record built from a summary alone would
+    // pass infrastructure off as a thread whose counts are merely unknown.
+    ...(summary.system ? { system: summary.system } : {}),
   } as MessageThread : null;
 }
 
@@ -144,6 +148,20 @@ export function threadUnreadOf(
   const heldUnread = entry ? entry.unread : 0;
   const record = message ? tallyRecord(message, tally) : null;
   const counted = tally.summaries.get(id);
+  // `#3469 system-messages-page`: infrastructure carries no read state, so
+  // it has no unread to fold. The server leaves its counts absent rather
+  // than zero, and absent means "unknown, so infer it" everywhere below —
+  // the unseen half especially, where an exact reply count less what's
+  // held would print "2 new" on a card nobody owes anything. This is the
+  // one guard, because Main's chip, both cards, the header, the picker
+  // badge and autoplay's reported work all read this fold. The physical
+  // questions stay physical: `unseenRepliesIn` still says how many replies
+  // the store is missing, which sizes the pending boxes and decides
+  // whether entering the thread owes a read.
+  if (isSystemMessage(message) || isSystemThread(record) || isSystemThread(counted) ||
+      isSystemThread(summary)) {
+    return { unread: 0, unseen: 0, serverExact: null };
+  }
   const server = record && typeof record.unread_count === "number"
     ? { count: record.unread_count, exact: record.unread_exact !== false }
     : counted && typeof counted.unread_count === "number"

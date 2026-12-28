@@ -36,6 +36,8 @@ export { serverVersions } from "./versions.ts";
 export type { ServerVersions } from "./versions.ts";
 export { coverViewOf, projectionOf } from "./views.ts";
 export { restoreCanon, savedTimelineOf } from "./saved.ts";
+export { isSystemMessage, isSystemThread, newestNewsId, newsRows, purgeSystem, systemKind, systemThreadIds, withoutSystem } from "./system.ts";
+export type { SystemMark } from "./system.ts";
 export { applyDiscard, planResidency } from "./residency.ts";
 export type { DiscardFacts, DiscardResult, DiscardedSpan, HeldRow, PageBoundary, PinReason, ResidencyBudgetShape, ResidencyInput, ResidencyPlan } from "./residency.ts";
 export { MESSAGE_CACHE_CHARS, MESSAGE_CACHE_KEY, MESSAGE_CACHE_ROWS, MESSAGE_CACHE_SCOPES, MESSAGE_CACHE_VERSION, createMessageCache, tokenFingerprint } from "./cache.ts";
@@ -99,6 +101,7 @@ export {
   ISLAND_ROWS_PHONE,
   GAP_BLANK_MIN_PX,
   GAP_COUNT_FLOOR_PLUS,
+  channelLayoutFlags,
   countClosesGap,
   gapActualAt,
   gapBlankPx,

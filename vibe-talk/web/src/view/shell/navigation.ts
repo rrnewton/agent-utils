@@ -1381,6 +1381,37 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         deps.setStatus("That link's view cannot be shown here; showing the channel instead.");
       }
       syncDeepLinkAddress();
+      // A thread the server positively said holds nothing here (`#3469` review): the
+      // reader goes to the channel instead of standing in an empty thread. This can't
+      // be decided before the read, because a hidden weekly thread, a deleted one and
+      // an ordinary one this device has never cached all look the same until the page
+      // asks — gating on what's known would break the common case to fix the rare one,
+      // which is what "not yet known is not gone" above refuses. The cover is what makes
+      // it honest afterwards: a fresh empty answer makes one, while a dated empty
+      // answer and a hard failure make none, so only a server that said "nothing here"
+      // moves anybody. Hidden, deleted and nonexistent stay indistinguishable in that
+      // answer, and the words below don't claim to tell them apart. The two-columns
+      // side thread needs none of this, since its place has to be known to be showable.
+      if (place && place.view === "thread" && place.thread &&
+          deps.selection().view === "thread" && String(deps.selection().threadId) === place.thread) {
+        const moves = deepLinks.readerMoves();
+        await waitForDeepLink(() => String(deps.selectedChannelId()) !== channel ||
+          (deps.viewsHas(deps.viewKey()) && !deps.readsBusy()));
+        if (epoch !== deepLinks.epoch() || String(deps.selectedChannelId()) !== channel ||
+            deepLinks.readerMoves() !== moves) return;
+        if (deps.viewsHas(deps.viewKey()) && deps.selection().view === "thread" &&
+            String(deps.selection().threadId) === place.thread &&
+            deps.timelineRows().messages.length === 0 &&
+            !deps.threadsOfChannel().some((held) => String(deps.threadIdOf(held)) === place.thread)) {
+          deps.chooseView(deps.defaultChannelView() as "main" | "flat");
+          syncDeepLinkAddress();
+          // A message link gets the persistent error its seek would have produced,
+          // rather than a Load older offer for a thread that isn't open any more.
+          if (wanted.message) deps.showError("That message couldn't be found in this channel.", { stay: true });
+          else deps.setStatus("That link's thread isn't available here; showing the channel instead.");
+          return;
+        }
+      }
       if (wanted.view === "voice") {
         deps.setStatus("Links never start a call.");
       }

@@ -9,7 +9,7 @@ import { DROP_RECONNECT_DEADLINE_MS, DROP_RECONNECT_STABLE_MS, LOST_TURN, RECONN
 import { childByClass } from "../../view/dom/index.ts";
 import { CUT_OFF_MARK, answerWords, classifySpokenAnswer, closeReason, mergeHypothesis, shownSpoken, spokenText } from "../../present/call/index.ts";
 import { serviceEndedSentence } from "../../present/notices/index.ts";
-import { isNoise } from "../../present/rows/index.ts";
+import { isNoise, isSystemMessage } from "../../present/rows/index.ts";
 import { convertMentions } from "../../foundation/index.ts";
 import type { MentionPick } from "../../foundation/index.ts";
 
@@ -5427,7 +5427,14 @@ function relayToAgent(message: VibeTalk.Message, selfPosted: boolean, replayed: 
   // placeholder announced into a live call is the agent saying "a new message: Working…" while he
   // drives. The server already decided it is read; the call is not told otherwise.
   // `#386 hide-empty-messages`: nor is an empty message, which has nothing to announce.
-  if (selfPosted || isNoise(message) || deps.hiddenEmpty(message) || deps.relayMode() === "off" || !callReachable()) {
+  // `#3469 system-messages-page`: infrastructure is the sixth, in both toggle states.
+  // The stream of every channel is never flagged, so it can't bring a system frame at
+  // all; the channel on screen is flagged while the reader shows system messages, and
+  // without this a weekly definition request would be read out into a live call simply
+  // because they had the toggle on to look at one. Showing a record where it stands
+  // isn't asking to be told about the next one, and the relay's one door is here, so
+  // a replayed frame, a resumed tail and a hidden page's stream all stop at it.
+  if (selfPosted || isNoise(message) || isSystemMessage(message) || deps.hiddenEmpty(message) || deps.relayMode() === "off" || !callReachable()) {
     return false;
   }
   if (replayed && !missedDuringCall(message, arrival)) return false;

@@ -157,7 +157,7 @@ import {createAbandonedReads, createTimelineReader} from "../core/sync/index.ts"
 import {DISCORD_PAGE_LIMIT, OLDER_TRIGGER_PX} from "../core/channels/index.ts";
 import {isThreadRoot, readLook, unpackHeldMessages, unpackMessages, unpackReadSignature} from "../core/channels/index.ts";
 import {staleWords} from "../present/rows/index.ts";
-import {tokenFingerprint} from "../core/channels/index.ts";
+import {isSystemMessage, isSystemThread, purgeSystem, systemThreadIds, tokenFingerprint, withoutSystem} from "../core/channels/index.ts";
 import {createDocumentsView, createViewSelector, DOC_BOOKMARKS_KEY, DOC_STATES_KEY} from "../view/documents/index.ts";
 import {createDiscussView} from "../view/catchup/index.ts";
 import {createGlossaryView, GLOSSARY_HIDDEN_KEY} from "../view/channel/index.ts";
@@ -288,6 +288,7 @@ const READ_SPEED_KEY = DEVICE_SETTINGS.readSpeed.key;
 const MARK_OWN_KEY = DEVICE_SETTINGS.markOwnRead.key;
 const COMBINE_KEY = DEVICE_SETTINGS.combineMessages.key;
 const HIDE_EMPTY_KEY = DEVICE_SETTINGS.hideEmptyMessages.key;
+const SHOW_SYSTEM_KEY = DEVICE_SETTINGS.showSystemMessages.key;
 const RICH_HEADERS_KEY = DEVICE_SETTINGS.richHeaders.key;
 const IN_APP_LINKS_KEY = DEVICE_SETTINGS.inAppLinks.key;
 /** `#580 open-in-chat-jump`. The view a sent card's Open in channel lands in: "flat" (All) or "main". */
@@ -389,12 +390,21 @@ const geometry = createGeometry({
  * (`navigator.onLine`) is never read for this: it can say offline while the server answers.
  */
 const connectivity = createConnectivity();
+/**
+ * `#3469 system-messages-page`. How many times system traffic has effectively come or gone in
+ * this page: the epoch the central client judges every flagged answer by. It moves before
+ * anything is dropped, so a read already on the wire can only come back describing a state
+ * nobody holds any more, and the client discards it and asks again. Made this early because
+ * the client below is; whether traffic is shown is `systemShown`, beside the switch.
+ */
+let systemEpoch = 0;
 const serverAccess = createServerAccess({
   readRefused: () => messageCache.dropMessageCache(),
   noteAsked: () => readOrder.noteAsked(),
   chatServiceOf: (channel) => chatServiceOf(channel),
   noteReachable: () => connectivity.noteOnline(),
   noteUnreachable: () => connectivity.noteOffline(),
+  systemReads: () => ({ shown: systemShown(), epoch: systemEpoch }),
 });
 const { browserPorts, deviceStorage, deviceStorageOnUse, clockOnUse, windowStorage, deviceSettings, credentialStore, token, signedOutByRename, theServer, api, apiDecoded, within, actorFor } = serverAccess;
 
@@ -1500,6 +1510,9 @@ const messagePreferences = mountMessagePreferences({
         guardQuietly(() => timelineView.loadDiscord({ keepPosition: true, ownAct: true, readAs: "mutation" }))();
       }
   },
+  chooseShowSystemMessages: (on) => chooseShowSystemMessages(on),
+  systemMessagesWanted: () => showSystemSwitch.on(),
+  systemMessagesSupported: () => serverFacts.systemMessages(),
   applyCombineMessages: (on) => combineSwitch.apply(on),
   regroupChannelRows: () => eachColumn(regroupChannelRows),
   chooseOpenInView: (view) => chooseOpenInView(view),
@@ -2873,7 +2886,7 @@ const sentRead = createSentRead({
   inboxWriteOwner: () => inboxWriteOwner(),
   queueInboxWrite: (act) => queueInboxWrite(act),
   inboxPost: (path, body) => inboxPost(path, /** @type {any} */ (body)),
-  toggleArchived: (ids, row) => toggleArchived(ids, row),
+  toggleArchived: (ids, row, options) => toggleArchived(ids, row, options),
   bookmarkAnchor: (channel) => bookmarkAnchor(channel),
   setStatus: (text) => setStatus(text),
   doneSavingHas: (id) => doneSaving.has(id),
@@ -2972,6 +2985,7 @@ const threadEntry = createThreadEntry({
   openThreadRootId: () => openThreadRootId(),
   isOpenThreadRoot: (row, id) => isOpenThreadRoot(row, id),
   rowIsRead: (row) => rowIsRead(row),
+  rowIsUnread: (row) => rowIsUnread(row),
   toFoot: (area) => toFoot(area),
   nudge: (area, delta) => scrollKeeping.nudge(area, delta),
   toPosition: (area, top) => scrollKeeping.toPosition(area, top),
@@ -3447,7 +3461,7 @@ const folding = createFolding({
   renderBookmarkUndo: () => renderBookmarkUndo(),
   channelOnScreen: (...args) => channelOnScreen(...args),
   channelInSight: () => channelInSight(),
-  rowIsRead: (row) => rowIsRead(row),
+  rowIsUnread: (row) => rowIsUnread(row),
   markedRow: (pane, mark) => markedRow(/** @type {any} */ (pane), /** @type {any} */ (mark)),
   markOf: (pane) => markOf(/** @type {any} */ (pane)),
   rowInView: (pane, row) => rowInView(/** @type {any} */ (pane), row),
@@ -4327,7 +4341,7 @@ const keyboard = createKeyboardComposition({
   entryLandingHolds: () => entryLandingHolds(),
   entryLandingFirst: () => entryState().landing.first,
   setStatus: (text) => setStatus(text),
-  rowIsRead: (row) => rowIsRead(row),
+  rowIsUnread: (row) => rowIsUnread(row),
   isDone: (id) => doneState().archived.has(id),
   toggleArchived: (ids, row) => toggleArchived(ids, row),
   guardQuietly: (run) => guardQuietly(run),
@@ -5616,6 +5630,7 @@ const channelScope = createChannelScope({
   uiState: () => uiState, readableChannelFailure: (error) => readableChannelFailure(error), isSlowFailure: (error) => isSlowFailure(/** @type {any} */ (error)),
   channelContextKey: () => channelContextKey(), threadPresence,
   voiceCall: () => voiceCall(), renderColumns: () => renderColumns(), saveUiState: () => saveUiState(),
+  systemMessagesWanted: () => showSystemSwitch.on(),
 });
 const { syncCanonDismissed, saveChannelScope: saveChannelScopePass, hydrateChannelScope, hydrateFromCache, clearChannelScreen, screenBelongsToToken, forgetMessages, noteChannelReadFailure, reconcileChannelSnapshot } = channelScope;
 // Saving the channel's rows to the device, as the client debug mode's span (`#2276`, `#2282` section 6).
@@ -5724,8 +5739,9 @@ const reopenReadOwed = createReopenRead();
 //
 // So entering a thread puts its first unread message on screen, under the floating line, and opens
 // its fold — with the thread's root above it at the head of the list when both fit, since the root
-// is what the reply answers. UNREAD is what both read modes call unread (`rowIsRead`): not Done, not
-// the reader's own words, not a placeholder read automatically. A thread with nothing unread opens
+// is what the reply answers. UNREAD is what both read modes call unread (`rowIsUnread`): not Done, not
+// the reader's own words, not a placeholder read automatically, and not infrastructure, which is
+// neither read nor unread (`#3469`). A thread with nothing unread opens
 // as it always has: on its newest message, folded.
 //
 // ONCE, ON ENTRY. The fold is opened through `setFolded`, so the message stays open across every
@@ -5767,21 +5783,13 @@ function createThreadList(deps) {
     }),
     // `#2919 thread-picker-pinned-paging`: one page of pinned threads from the
     // server's copy. A failure carries the server's own words for the pane.
+    // `#3469`: through the central client, unlike the pin records either side of it. A pinned
+    // page displays threads, so it follows the system-messages toggle and its epoch; the
+    // records exclude system traffic always and have nothing to inherit.
     readPinnedThreads: deps.readPinnedThreads ?? (async (channel, before, limit) => {
       const query = new URLSearchParams({ limit: String(limit) });
       if (before) query.set("before", before);
-      const response = await ports.http.fetch(
-        `/api/v1/channels/${encodeURIComponent(channel)}/pinned-threads?${query}`,
-        { method: "GET", headers: { authorization: `Bearer ${keptToken()}` } },
-      );
-      if (!response.ok) {
-        let detail = "";
-        try {
-          detail = String(JSON.parse(await response.text()).detail || "");
-        } catch (_error) { /* the status alone still says it failed */ }
-        throw Object.assign(new Error(detail || `pinned threads: ${response.status}`), { detail });
-      }
-      return JSON.parse(await response.text());
+      return api(`/api/v1/channels/${encodeURIComponent(channel)}/pinned-threads?${query}`);
     }),
     setThreadPin: deps.setThreadPin ?? (async (channel, threadId, pinned) => {
       const response = await ports.http.fetch(
@@ -6889,6 +6897,228 @@ const hideEmptySwitch = createKeptSwitch({
 });
 
 /**
+ * Is this server's own infrastructure shown where it stands? OFF unless the reader has turned it
+ * on (`#3469 system-messages-page`), and synced in Messages, so another device can move it. The
+ * kept choice is this switch's; whether it's in force is `systemShown` below, because a server
+ * too old to class its own threads can't act on it however it stands.
+ *
+ * @type {import("../core/settings/index.ts").KeptSwitch}
+ */
+const showSystemSwitch = createKeptSwitch({
+  setting: DEVICE_SETTINGS.showSystemMessages,
+  deviceSettings: () => deviceSettings(),
+  initial: false,
+  render: () => messagePreferences.showSystem.render(),
+});
+
+/** Whether system traffic is effectively shown: the kept switch on, on a server that understands it. */
+function systemShown() {
+  return showSystemSwitch.on() && serverFacts.systemMessages();
+}
+
+/**
+ * `#3469`: system traffic has just come, or just gone, and the page reads itself again.
+ *
+ * This is the one switch in Messages that no redraw can answer. Hidden, the server never sent
+ * the rows, so there's nothing here to unhide; shown, every cover was drawn over them, so hiding
+ * them by filtering the list would leave the page claiming stretches it no longer holds. Both
+ * directions therefore drop everything a read proved and read the channel again from no cover,
+ * which is what makes the toggle a real refetch rather than a display filter that happens to
+ * ask. Ordinary rows stay in the store throughout — they're the same rows in either state, and
+ * the read that follows walks back to the reader's message over them.
+ *
+ * Three callers reach here, and only when the effective state moved: the reader's own change, a
+ * synced arrival from another device, and a capability arriving late. A forgotten or garbled
+ * key reads as off, and an incapable server holds the state at hidden whatever the switch says,
+ * so neither can make this run for nothing. `read` is false only for the capability: the note
+ * runs inside client-config, before the channel list and the provider are settled, so reading
+ * here would ask with unfinished facts and start the stream a second time. It owes the read
+ * through the reopen owner instead, which sign-in pays once the config has landed.
+ *
+ * @param {boolean} read whether this act owes the reads itself
+ */
+function applySystemToggle(read) {
+  // The epoch first, before anything is dropped: a read already on the wire is then answering
+  // for a state nobody holds, and the central client discards it and asks again.
+  systemEpoch += 1;
+  hiddenStream.takeResume();
+  const shown = systemShown();
+  const channel = String(selectedChannelId() || "");
+  const canon = channelStore.current();
+  // Where the reader stands is decided before the purge, while the store can still say which
+  // threads are system traffic. A selection may name one the store has let go of, so its own
+  // summary answers for it too.
+  const dropped = shown ? new Set() : systemThreadIds(canon.messages, canon.threads);
+  if (!shown) {
+    for (const column of [columns.main, columns.side]) {
+      if (column.selection.threadId && isSystemThread(column.selection.thread)) {
+        dropped.add(String(column.selection.threadId));
+      }
+    }
+    const side = sideThreads.get(channel);
+    if (side && isSystemThread(side.summary)) dropped.add(String(side.id));
+    // Every other channel's side choice too (`#3469` review), as the picker pages already
+    // were: returning to a channel re-selects whatever the map holds for it, and an
+    // unflagged thread read can't support a weekly thread it never sent. A choice with no
+    // summary goes as well, since only this channel's canon is in memory to prove one
+    // ordinary — the current channel keeps its better-informed handling through `dropped`.
+    for (const [heldChannel, held] of sideThreads) {
+      if (heldChannel !== channel && (!held.summary || isSystemThread(held.summary))) {
+        sideThreads.delete(heldChannel);
+      }
+    }
+  }
+  const gone = new Set(canon.messages
+    .filter((message) => !shown && (isSystemMessage(message) || dropped.has(threadOf(message))))
+    .map((message) => String(message.id)));
+  const leftInSystem = columns.main.selection.view === "thread" && dropped.has(String(columns.main.selection.threadId));
+  const leftOrigin = columns.main.selection.origin;
+  const sideChosen = sideThreads.get(channel);
+  const sideInSystem = dropped.has(String(columns.side.selection.threadId)) ||
+    Boolean(sideChosen && dropped.has(String(sideChosen.id)));
+  if (!shown) purgeSystem(canon);
+  // Thread presence isn't symmetric across the toggle (`#3469` review). Showing can't turn
+  // a proven true false, since the shown set contains the hidden one, while hiding can only
+  // turn true into unknown — and only where nothing held still proves an ordinary thread.
+  // Both owners already say unknown as false, so this claims no more than opening a channel
+  // does; what's at stake is search wording, where All went on describing top-level messages
+  // with replies behind them in a channel whose only thread had just gone, because a dated
+  // answer's `has_threads: false` is deliberately not believed. The scope doesn't count: a
+  // channel that is one conversation has no child threads. Not in `purgeSystem`, which the
+  // fold's scrub calls on every hidden answer and which would clear a proven true for
+  // threads nobody has read yet.
+  if (!shown && !canon.threads.some((summary) => String(summary.id) !== canon.scope) &&
+      !canon.messages.some((message) => {
+        const thread = threadOf(message);
+        return thread !== null && thread !== canon.scope;
+      })) {
+    canon.hasThreads = false;
+    threadPresence.forget();
+  }
+  // Everything a read proved, in the owners that hold it. Held contexts go whole: a context is
+  // a view's rows, cursor and place as one, and there's no part of it a new flag leaves true.
+  channelContexts.clear();
+  timelineView.forgetReadState();
+  threadList.forgetReadState();
+  unpackReadQueue.forget();
+  unpackWatch.stop();
+  cardsDrawn.forget();
+  postFactoLabelsRef?.forgetRevisions();
+  channelReads.payCursor();
+  for (const column of [columns.main, columns.side]) {
+    column.older = freshOlderPages();
+    column.entry = freshEntryState();
+    for (const id of gone) column.done.archived.delete(id);
+    const kept = withoutSystem(column.rows.messages, column.rows.threads);
+    column.rows.messages = shown ? column.rows.messages : kept.messages;
+    column.rows.threads = shown ? column.rows.threads : kept.threads;
+    inColumn(column, () => {
+      pendingReplies.forget();
+      putRepliesBack();
+      dropReplyArrowTap();
+      forgetPins();
+      el("pinned-log").replaceChildren();
+    });
+  }
+  // The search ends its walks and asks an open one again; an open transcript day is read again
+  // whole. Discuss, Documents, the labels tally and the transcripts index aren't flagged and
+  // don't move, and neither do drafts, the outbox, bookmarks, hues or summaries of rows that stay.
+  olderWalks.forgetSearchState();
+  transcriptsView.rereadDay();
+  if (leftInSystem) {
+    // Back to the list the thread was opened from, where that's a list this column can show,
+    // and otherwise to the channel's default. The rows go with it: they were that thread's.
+    columns.main.selection = freshSelection(
+      leftOrigin === "main" || leftOrigin === "flat" ? leftOrigin : defaultChannelView());
+    columns.main.rows = freshTimelineRows();
+    inColumn(columns.main, () => el("discord-log").replaceChildren());
+  }
+  if (sideInSystem) {
+    sideThreads.delete(channel);
+    resetSideColumn();
+  }
+  if (providerFacts.threading()) {
+    eachColumn(renderCachedTimeline);
+    eachColumn(() => {
+      if (selection().view === "threads") el("thread-list").replaceChildren(...threadCards(timelineRows().threads));
+    });
+    renderSideColumn();
+  } else {
+    // A channel without threads has no cover to keep its rows honest under: the newest page
+    // keeps every row older than it and leaves the cursor where the walk left it, so rows left
+    // standing here are exactly the ones the new flag can't account for.
+    eachColumn(() => {
+      el("discord-log").replaceChildren();
+      el("thread-list").replaceChildren();
+      el("channel-summary").replaceChildren();
+      listState().newestId = null;
+    });
+  }
+  renderChannelNavigation();
+  renderThreadSelect();
+  syncUnreadReplies();
+  if (leftInSystem) {
+    restoreChannelComposer();
+    scheduleBackSync();
+  }
+  saveUiState();
+  // Pins either way: the read below may carry no revision to ask from, and a pins read
+  // for a channel client-config then replaces is dropped on return by its own check.
+  if (channel) ensurePins();
+  if (!read || !channel) {
+    // A late capability owes the channel its read itself (`#3469` review). Sign-in
+    // doesn't always: an offline reopen may already have spent its read, after which
+    // `oweChannelRead` refuses, and a manual Save-token retry would leave the page
+    // blank until the next poll: a load with the switch on clears the restored covers a
+    // threaded channel drew from, and a plain channel whose rows this cleared can sit
+    // the same way once any timeline read has gone out in the session. Owing again replaces any older
+    // debt with the count standing now, so a spent read can't invalidate it and an
+    // untouched debt stays the one read it was; `payReopenRead` reads the entered
+    // channel and its side column, and the poll sees the ledger move rather than
+    // reading Main twice. Covers are already gone, so the reason can't make it a delta.
+    if (!read && channel) reopenReadOwed.owe(replayLedger.started());
+    return;
+  }
+  // A fresh stream, with no cursor: a cursor the server drew under one flag can't be resumed
+  // under the other, and the replay it would send is the old state's news.
+  startChannelStream(channel);
+  guardQuietly(async () => {
+    await timelineView.loadDiscord({ keepPosition: true, reason: "reset" });
+    await readSideColumn("reset");
+  })();
+}
+
+/** The reader moved the switch here (`#3469`); Settings says what it did. */
+function chooseShowSystemMessages(on) {
+  const was = systemShown();
+  showSystemSwitch.apply(on);
+  if (systemShown() !== was) applySystemToggle(true);
+}
+
+/**
+ * Another device moved it (`#3469`). The same reaction, and no status line: the reader here
+ * didn't ask, and the list changing under them is report enough.
+ */
+function syncedShowSystemMessages() {
+  const was = systemShown();
+  showSystemSwitch.apply(showSystemSwitch.stored());
+  if (systemShown() !== was) applySystemToggle(true);
+}
+
+/**
+ * Client-config said whether this server understands system messages (`#3469`). A capability
+ * arriving late is the toggle moving: every read before it went unflagged whatever the switch
+ * said, including a poll's, so what's held was read in the other state. On an ordinary sign-in
+ * there's nothing to drop and this costs nothing.
+ */
+function noteSystemMessagesSupported(on) {
+  const was = systemShown();
+  serverFacts.setSystemMessages(on);
+  messagePreferences.showSystem.render();
+  if (systemShown() !== was) applySystemToggle(false);
+}
+
+/**
  * Is the combining on? ON unless the reader has turned it off. One owner in
  * web/src/core/settings/switches.ts (`#624 voice-page-modularity`).
  *
@@ -7413,7 +7643,7 @@ const { renderPull, clearPullOffer, pullStart, pullMove, pullEnd, pullCancel } =
 // A step back that `maybeLoadOlder` refused because a finger was down, and owes the reader: a
 // column's `olderPages().deferred`.
 
-// The id of the newest message the channel list is currently showing, or null. Kept per column: `listState().newestId` (`freshListState`, `#624 voice-page-modularity`).
+// The arrival baseline: the newest row the channel list shows that can be news (`#3469`), or null. Kept per column: `listState().newestId` (`freshListState`, `#624 voice-page-modularity`).
 
 /**
  * Settle the reader's position and the jump-newest chip after a read that replaced the list.
@@ -7706,6 +7936,7 @@ const pinnedMessagesOwner = createPinnedMessages({
   settlePendingFilterPlace,
   currentStoreChannel: () => channelStore.current().channel,
   reactionsDrawn,
+  systemShown: () => systemShown(),
 });
 const {
   pinStore, pinsView, isPinnedId, forgetPins, notePinsRevision, ensurePins, reloadPins,
@@ -9007,8 +9238,11 @@ const timelineView = createTimelineView({
   residency: () => residencyBudget(deviceSettings(), document.documentElement.clientWidth < 900),
   // `#2862`: how close to the top the next older page is read, and how far out a seam fills (Message loading).
   loading: () => loadingProfile(messageLoading.stored(), document.documentElement.clientWidth < 900),
+  systemShown: () => systemShown(),
+  systemEpoch: () => systemEpoch,
+  systemMessagesWanted: () => showSystemSwitch.on(),
 });
-const { loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows, rowsAsDrawn, applyTimelinePage: applyTimelinePagePass, renderCachedTimeline, mutationAwaitsRead, loadTimeline, foldLateTimelinePage, loadOlderTimeline, foldLiveMessage: foldLiveMessagePass, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta: foldTimelineDeltaPass, loadOlder, maybeLoadOlder, takeDeferredOlder, appendChannelRow: appendChannelRowPass, appendToColumns, applyReadRuns, readRunPlan, readRunRows, cycleReadMode, readRunsSuspended, rowIsRead, openReadRun, openPinnedRun, peelReadRun, renderReadModeControl, applyNewestPage, channelReadPosition: channelReadPositionPass, settleAfterRead: settleAfterReadPass, landedReadPosition } = timelineView;
+const { loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows, rowsAsDrawn, applyTimelinePage: applyTimelinePagePass, renderCachedTimeline, mutationAwaitsRead, loadTimeline, foldLateTimelinePage, loadOlderTimeline, foldLiveMessage: foldLiveMessagePass, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta: foldTimelineDeltaPass, loadOlder, maybeLoadOlder, takeDeferredOlder, appendChannelRow: appendChannelRowPass, appendToColumns, applyReadRuns, readRunPlan, readRunRows, cycleReadMode, readRunsSuspended, rowIsRead, rowIsUnread, openReadRun, openPinnedRun, peelReadRun, renderReadModeControl, applyNewestPage, channelReadPosition: channelReadPositionPass, settleAfterRead: settleAfterReadPass, landedReadPosition } = timelineView;
 // A read's page landing, a live arrival and a poll's delta, as the client debug mode's spans (`#2276`).
 const applyTimelinePage = clientDebug.spanned("timeline-page", applyTimelinePagePass);
 const foldLiveMessage = clientDebug.spanned("live-arrival", foldLiveMessagePass);
@@ -9068,6 +9302,7 @@ const olderWalks = mountOlderWalks({
   guardQuietly: (fn) => guardQuietly(fn), renderJumpNewest, applySearch, refreshSearchCount: () => refreshSearchCount(), preservingScroll, inputStamp: () => scrollKeeping.inputStamp(), beginUserChange: () => scrollKeeping.beginUserChange(), toPosition: (area, top) => scrollKeeping.toPosition(area, top), nudge: (area, delta) => scrollKeeping.nudge(area, delta), intoView: (element, block) => scrollKeeping.intoView(element, block), setStatus,
   columnWork, columns, sideShowing, inColumn, columnSteps: () => /** @type {any} */ (columnSteps()), filterChanges,
   replyJumpCurrent: () => replyJumpTicket.current(), idsOf, rowMessages, plainReach, replyTally, chatServiceOf: (channel) => chatServiceOf(channel),
+  systemShown: () => systemShown(),
 });
 const { renderOlderControl, olderControlPressed, searchOlder, searchOlderFromField, searchReplies, searchOffered, searchKey, endSearchWalks, endSearchWalk, stopSearchWalk, renderSearchOlderNote, historyReach, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, renderServerSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory } = olderWalks;
 // `#1608`: the Transcripts view's own search and way back to its index.
@@ -9306,11 +9541,13 @@ const liveFollow = createChannelFollow({
   changed: () => renderLiveState(),
   dropped: (why) => addDetail(`live stream dropped: ${why}`),
   guard: (run) => guardQuietly(run)(),
+  systemShown: () => systemShown(),
 });
 
 const liveState = createLiveState({
   deviceStorage: () => deviceStorage(), el, setStatus, renderChannelFreshness,
   connectionLive: () => connectionReadouts.live(), liveFollow,
+  noteStreamStarted: () => { if (document.hidden) hiddenStream.hide(); },
 });
 const { RELAY_MAX_CHARS, RELAY_PREAMBLE, RELAY_FENCE_OPEN, RELAY_FENCE_CLOSE, RELAY_MODES, RELAY_COALESCE_MS, RELAY_KEY, relayMode, renderReadNew, chooseReadNew, renderLiveState, stopChannelStream, startChannelStream } = liveState;
 
@@ -9974,6 +10211,7 @@ const { apply: applyClientConfig, applySummarizerWarning, renderPushDelivery } =
   saveUiState: () => saveUiState(),
   keyHints,
   syncModeSelector: () => documentsSelector.sync(),
+  noteSystemMessagesSupported: (on) => noteSystemMessagesSupported(on),
 });
 summariesHealthRef = (event) => {
   applySummarizerWarning(
@@ -10160,6 +10398,7 @@ const settingsSyncGlue = createSettingsSyncGlue({
       get READ_MODE_KEY() { return READ_MODE_KEY; },
       get MARK_OWN_KEY() { return MARK_OWN_KEY; },
       get HIDE_EMPTY_KEY() { return HIDE_EMPTY_KEY; },
+      get SHOW_SYSTEM_KEY() { return SHOW_SYSTEM_KEY; },
       get COMBINE_KEY() { return COMBINE_KEY; },
       get RICH_HEADERS_KEY() { return RICH_HEADERS_KEY; },
       get SUMMARIZE_COLLAPSED_KEY() { return SUMMARIZE_COLLAPSED_KEY; },
@@ -10210,6 +10449,9 @@ const settingsSyncGlue = createSettingsSyncGlue({
     },
     hideEmptyMessages: () => {
       hideEmptySwitch.apply(hideEmptySwitch.stored());
+    },
+    showSystemMessages: () => {
+      syncedShowSystemMessages();
     },
     combineMessages: () => {
       combineSwitch.apply(combineSwitch.stored());
@@ -10549,6 +10791,7 @@ restoreStoredSettings({
   ownRead: () => ownReadSwitch.apply(ownReadSwitch.stored()),
   combine: () => combineSwitch.apply(combineSwitch.stored()),
   hideEmpty: () => hideEmptySwitch.apply(hideEmptySwitch.stored()),
+  showSystem: () => showSystemSwitch.apply(showSystemSwitch.stored()),
   richHeaders: () => applyRichHeaders(storedRichHeaders()),
   inAppLinks: () => inAppLinks.apply(inAppLinks.stored()),
   openInView: () => renderOpenInView(),
@@ -10724,6 +10967,7 @@ application.track(mountPreferenceSwitches({
   undoOwnRead: guardQuietly(ownReadApply.undo),
   markOwnReadChanged: messagePreferences.markOwnRead.changed,
   hideEmptyChanged: messagePreferences.hideEmpty.changed,
+  showSystemChanged: messagePreferences.showSystem.changed,
   combineChanged: messagePreferences.combine.changed,
   richHeadersChanged: messagePreferences.richHeaders.changed,
   inAppLinksChanged: messagePreferences.inAppLinks.changed,

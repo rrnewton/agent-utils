@@ -51,6 +51,68 @@ export interface ApiRequestOptions {
   method?: string;
   body?: unknown;
   signal?: CancelSignal | undefined;
+  /**
+   * Whether this request follows the reader's system-messages toggle (`#3469`). Absent: it
+   * does, where the route is one the page flags. False is for a read that displays nothing
+   * it reads and must stay clear of system traffic in both states — Documents' search for a
+   * discussion root, which the server keeps clear of it anyway.
+   */
+  applySystemToggle?: boolean;
+  /**
+   * A physical request is about to go out (`#3469` review). Called once per attempt,
+   * synchronously before the wire, so a caller keeping read order or a poll hold can
+   * describe the request that actually produced the answer rather than the first one
+   * the toggle overtook. Ordinary callers don't need it: `decoded` already reports
+   * every attempt through the page's own `asking`.
+   */
+  asking?: () => void;
+}
+
+/**
+ * The system-messages toggle as the page holds it (`#3469`): whether system traffic is
+ * effectively shown — the kept switch on, on a server that understands it — and an epoch
+ * that moves with every effective change, before anything is dropped or read again.
+ */
+export interface SystemReadsState {
+  readonly shown: boolean;
+  readonly epoch: number;
+}
+
+/**
+ * The routes the page flags with `include_system=true` while system messages are shown
+ * (`#3469`), matched whole so nothing beside them can slip in. The server declares the flag
+ * on more routes than these, and the rest are deliberately not here: agents and tools read
+ * the messages, recap, count, digest, activity and resolve routes and the page never calls
+ * them, and the all-channel stream draws nothing, so flagging it would only feed
+ * infrastructure to a call. Explicit asks have no field to read the flag from — speaking a
+ * message, preparing speech, a summary, a short reference, a message by id — and catchup,
+ * documents, the labels tally, the transcripts index and the thread-pin records exclude
+ * system traffic always. Lists are named without their member routes, so a pin or a label
+ * write's neighbour can't match either.
+ */
+const SYSTEM_READ_ROUTES: readonly RegExp[] = [
+  /^\/api\/v1\/search(?:[?#]|$)/,
+  /^\/api\/v1\/channels\/[^/?#]+\/(?:timeline|page|search|layout|pins|pinned-threads|message-labels)(?:[?#]|$)/,
+  /^\/api\/v1\/channels\/[^/?#]+\/threads\/[^/?#]+\/layout(?:[?#]|$)/,
+  /^\/api\/v1\/transcripts\/[^/?#]+\/[^/?#]+(?:[?#]|$)/,
+];
+
+/** Whether `path` is one of the reads the system-messages toggle flags (`#3469`). */
+export function isSystemReadPath(path: string): boolean {
+  return SYSTEM_READ_ROUTES.some((route) => route.test(path));
+}
+
+/**
+ * `path` carrying the flag, or not. Shown spells it `include_system=true` — the server
+ * settles on that spelling, never `=1` — and hidden omits it altogether, any copy a caller
+ * wrote included, so the toggle is the one thing that decides it.
+ */
+function withSystemFlag(path: string, shown: boolean): string {
+  const [head, ...rest] = path.split("?");
+  const query = rest.join("?").split("&").filter((part) =>
+    part !== "" && part.split("=")[0] !== "include_system");
+  if (shown) query.push("include_system=true");
+  return query.length ? `${head}?${query.join("&")}` : head as string;
 }
 
 /** The ports a {@link ServerApi} runs on. */
@@ -72,6 +134,11 @@ export interface ApiDependencies {
   noteReachable?(): void;
   /** A request never reached the server (`#2730`). */
   noteUnreachable?(): void;
+  /**
+   * The system-messages toggle as it stands now (`#3469`). Absent: no read is flagged and
+   * no answer is ever discarded, which is what a double or a tool without the toggle wants.
+   */
+  systemReads?(): SystemReadsState;
 }
 
 /** The server, as the page asks it. */
@@ -91,16 +158,92 @@ export interface ServerApi {
 /** A {@link ServerApi} on `ports`, asking `deps` for what only the page knows. */
 export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
   /**
+   * The bound `within` gave one request, keyed by the signal it handed the request
+   * (`#3469` review). The toggle's re-issue happens inside `request`, where the timer
+   * around the whole logical read isn't in reach, and the signal is the one thing both
+   * halves already share — every bounded caller wraps exactly one request and passes
+   * that signal to it. Naming the bound in the options instead would have put an opaque
+   * token through a dozen dependency shapes that may not name this package, for callers
+   * who'd only ever pass it back here.
+   */
+  const bounds = new WeakMap<CancelSignal, {
+    attempt(reissued: boolean, run: () => Promise<unknown>): Promise<unknown>;
+  }>();
+  /** Signals that are only a bound's key, where the platform can't cancel a request. */
+  const boundOnly = new WeakSet<CancelSignal>();
+  /**
    * The server answers with a real taxonomy — 503 `elevenlabs_not_configured` names the exact
    * setting that is missing, 502 `elevenlabs_error` carries the vendor's status and message,
    * including things only the vendor knows, such as an API key that lacks the `convai_write`
    * permission. Flattening that to "could not start" would throw away the only sentence that says
    * what to fix, so all of it is passed through.
    */
+  /**
+   * One request, with the system-messages toggle applied here and nowhere else (`#3469`).
+   *
+   * A flagged read carries `include_system=true` only while system traffic is shown, and
+   * its answer counts only for the epoch it was sent in. The toggle moves the epoch before
+   * it drops anything, so a read that was already on the wire comes back describing the
+   * other state: its rows would rebuild a cover the toggle just dropped, claim history the
+   * shown view doesn't hold, or strip the labels off rows it brought. No existing guard
+   * catches that, because a toggle changes neither the channel nor the context key, and a
+   * read for the same view queues behind the one on the wire rather than preempting it. So
+   * the answer is discarded — a failure as much as a success, since a failure from the other
+   * state says nothing about this one — and the same request goes again under the epoch now
+   * standing, for as long as the reader keeps moving the toggle. A caller that aborted is
+   * the one exception: it asked to stop, and it gets what stopping gave it.
+   *
+   * Central on purpose. The page builds these paths in a dozen places, and a helper each
+   * caller had to remember is a helper one of them would forget; the epoch would have
+   * needed a check at every landing besides.
+   */
   async function request(path: string, options?: ApiRequestOptions): Promise<unknown> {
+    return requestAttempts(path, options, () => options?.asking?.());
+  }
+
+  /**
+   * {@link request}, reporting each physical attempt through `asking` as it goes out.
+   * Each attempt also runs under its own share of the caller's bound (`bounds`): a
+   * replacement isn't the overtaken request with a new flag, so it doesn't inherit
+   * whatever was left of that request's wait, and one sent after the page gave up
+   * doesn't escape a bound altogether.
+   */
+  async function requestAttempts(
+    path: string,
+    options: ApiRequestOptions | undefined,
+    asking: () => void,
+  ): Promise<unknown> {
+    const flagged = ((options && options.method) || "GET") === "GET" &&
+      (!options || options.applySystemToggle !== false) && deps.systemReads !== undefined &&
+      isSystemReadPath(path);
+    if (!flagged) {
+      asking();
+      return requestOnce(path, options);
+    }
+    const systemReads = deps.systemReads as () => SystemReadsState;
+    const bound = options?.signal ? bounds.get(options.signal) : undefined;
+    let reissued = false;
+    for (;;) {
+      const sent = systemReads();
+      const stale = (): boolean =>
+        systemReads().epoch !== sent.epoch && !(options && options.signal && options.signal.aborted);
+      asking();
+      const attempt = (): Promise<unknown> => requestOnce(withSystemFlag(path, sent.shown), options);
+      try {
+        const payload = await (bound ? bound.attempt(reissued, attempt) : attempt());
+        if (!stale()) return payload;
+      } catch (error) {
+        if (!stale()) throw error;
+      }
+      reissued = true;
+    }
+  }
+
+  async function requestOnce(path: string, options?: ApiRequestOptions): Promise<unknown> {
     const headers: Record<string, string> = { Authorization: `Bearer ${deps.token()}` };
     const init: HttpRequestInit = { method: (options && options.method) || "GET", headers };
-    if (options && options.signal) init.signal = options.signal;
+    // A bound-only signal never reaches the transport: it isn't one the platform knows.
+    if (options && options.signal && !boundOnly.has(options.signal)) init.signal = options.signal;
     // Only when there IS one. A GET with a Content-Type and no body is a request that says it is
     // carrying JSON and is not, which some proxies treat as a malformed request rather than as a
     // harmless extra header.
@@ -204,9 +347,14 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     options?: ApiRequestOptions,
   ): Promise<Contract[K]> {
     // `remote-ops-audit` W7. Every timeline read the page sends passes here, and is told to the
-    // page as it is sent, so a read given up on can tell whether any was sent after it.
-    deps.asking(type);
-    const payload = await request(path, options);
+    // page as it is sent, so a read given up on can tell whether any was sent after it. Every
+    // attempt, since `#3469`: a re-issue the toggle caused is a timeline read on the wire like
+    // any other, and counting only the first would leave the order describing a request whose
+    // answer nobody used. The page's count moves first, so a caller's own `asking` can read it.
+    const payload = await requestAttempts(path, options, () => {
+      deps.asking(type);
+      options?.asking?.();
+    });
     try {
       return decode(type, payload);
     } catch (cause) {
@@ -232,6 +380,17 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
    * the request is then not aborted: its answer, if it comes, is the caller's to use or drop.
    * Without it the request is aborted, as it always was.
    *
+   * The bound is per physical attempt, not per logical read (`#3469` review). A toggle that
+   * overtakes a read nineteen seconds in used to leave its replacement one second, which
+   * manufactured a timeout out of the reader moving a switch; the timer is armed again whole
+   * as the replacement goes out instead. Where the page has already given up — only an
+   * abandoned read can be re-issued then, since the other kind was aborted — nobody is
+   * waiting who could be told, so the replacement gets a hard bound of the same length and
+   * is aborted at it. Keeping that one late would buy nothing: the toggle's own reset read
+   * is the read that matters by then, and an unbounded replacement could spend another of
+   * the server's bounds beside the poll its hold was meant to keep away. The hold itself
+   * moves too, through the caller's `asking`.
+   *
    * `#3471 provider-name-from-backend`: `actor` is who the timeout names, and it defaults to
    * vibe-talk, because vibe-talk is the only thing every request here actually asked. A caller
    * whose request really is one channel's read passes that channel's service, captured as the
@@ -253,7 +412,13 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     // `#3207`: a caller signal (a search walk's Stop) is combined, never used as the
     // controller: its abort reaches the wire at once, and the timeout aborts only this
     // request's own controller, so a timed-out step is a failure, not a silent Stop.
-    const controller = cancellation || (!abandoned || caller ? ports.cancellation.create() : null);
+    // A controller even where the answer may be kept late: the signal is how the request
+    // finds this bound when the toggle re-issues it, and a replacement sent after the page
+    // gave up has to be abortable at its own bound. The timeout below still doesn't abort
+    // the attempt it gave up on.
+    const controller = cancellation || ports.cancellation.create();
+    const signal: CancelSignal = controller ? controller.signal : { aborted: false };
+    if (!controller) boundOnly.add(signal);
     const stopWire = (): void => { controller?.abort(); };
     if (caller && controller) {
       if (caller.aborted) controller.abort();
@@ -261,19 +426,45 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     }
     let timer: TimerHandle | null = null;
     let gaveUp = false;
-    const late = new Promise<never>((_resolve, reject) => {
+    const timedOut = (): ApiRequestError => {
+      const error: ApiRequestError = new Error(
+        `${actor} did not answer within ` +
+          `${Math.round(ms / 1000)} seconds.`
+      );
+      error.timedOut = true;
+      return error;
+    };
+    let refuse: (error: ApiRequestError) => void = () => {};
+    const late = new Promise<never>((_resolve, reject) => { refuse = reject; });
+    const arm = (): void => {
       timer = ports.clock.setTimeout(() => {
         gaveUp = true;
         if (controller && !abandoned) controller.abort();
-        const error: ApiRequestError = new Error(
-          `${actor} did not answer within ` +
-            `${Math.round(ms / 1000)} seconds.`
-        );
-        error.timedOut = true;
-        reject(error);
+        refuse(timedOut());
       }, ms);
+    };
+    arm();
+    bounds.set(signal, {
+      attempt(reissued, run) {
+        if (!reissued) return run();
+        if (!gaveUp) {
+          if (timer !== null) ports.clock.clearTimeout(timer);
+          arm();
+          return run();
+        }
+        let boundTimer: TimerHandle | null = null;
+        const tooLate = new Promise<never>((_resolve, reject) => {
+          boundTimer = ports.clock.setTimeout(() => {
+            controller?.abort();
+            reject(timedOut());
+          }, ms);
+        });
+        return Promise.race([run(), tooLate]).finally(() => {
+          if (boundTimer !== null) ports.clock.clearTimeout(boundTimer);
+        });
+      },
     });
-    const asked = request(controller ? controller.signal : undefined);
+    const asked = request(signal);
     try {
       return await Promise.race([asked, late]);
     } catch (error) {

@@ -6,7 +6,7 @@
 // cards. What the read modes are is only ever read here, never chosen. Words, order and timing
 // are as they were in the script.
 
-import { inTimeOrder, threadOf } from "../../core/channels/index.ts";
+import { inTimeOrder, isSystemMessage, threadOf } from "../../core/channels/index.ts";
 import type { ReplyTally } from "../../core/channels/index.ts";
 import { THREAD_ORDERS, THREAD_ORDER_NAMES, createThreadOrder, threadOrderAfter } from "../../present/rows/index.ts";
 import type { ThreadOrderChoice } from "../../present/rows/index.ts";
@@ -209,7 +209,8 @@ export function createMainCards(deps: MainCardsDependencies): MainCards {
       if (!deps.inView(message, "main", null) || deps.storeRemoved().has(String(message.id)) || deps.hiddenEmpty(message)) return false;
       const thread = threadOf(message as never);
       if (thread !== null && message.thread && message.thread.is_root === true && carded.has(thread)) return false;
-      return !deps.hidingRead() || deps.stillToDo(message, deps.storeDismissed()) || deps.sentFromThisPage(message);
+      // `#3469`: as `readFilterKeeps` keeps it — no read state for a hiding mode to act on.
+      return !deps.hidingRead() || isSystemMessage(message) || deps.stillToDo(message, deps.storeDismissed()) || deps.sentFromThisPage(message);
     });
     return inTimeOrder(messages as never, "timestamp") as MainCardsMessage[];
   }

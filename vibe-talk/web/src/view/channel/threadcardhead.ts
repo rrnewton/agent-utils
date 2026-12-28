@@ -8,6 +8,8 @@
 import { childByClass, nodeWithin } from "../dom/index.ts";
 import type { ReplyTally } from "../../core/channels/index.ts";
 import { bindingKey } from "../../present/rows/index.ts";
+import { systemKind } from "../../core/channels/index.ts";
+import { dressSystemMark, systemChip } from "./rows.ts";
 import type { CardBinding, ThreadChoice } from "../../present/rows/index.ts";
 
 /** The fold choice, as this owner uses it (core/settings `createKeptSwitch`). */
@@ -118,7 +120,7 @@ export function createThreadCardHead(deps: ThreadCardHeadDependencies): ThreadCa
     const summarized = deps.cardIsSummarized(choice);
     // `#528 thread-card-markdown-and-cap`. Waiting for its summary, it reads the Threads list again soon.
     deps.watchPendingSummaries([choice], card.id);
-    const signature = JSON.stringify([choice.id, view.mode, text, summarized, age, replies, unread, unanswered, bindingKey(choice.binding)]);
+    const signature = JSON.stringify([choice.id, view.mode, text, summarized, age, replies, unread, unanswered, bindingKey(choice.binding), systemKind(choice)]);
     if (threadCardsDrawn.get(card.id) === signature) return;
     threadCardsDrawn.set(card.id, signature);
     if (card.getAttribute("data-thread") !== choice.id) card.setAttribute("data-thread", choice.id);
@@ -151,6 +153,15 @@ export function createThreadCardHead(deps: ThreadCardHeadDependencies): ThreadCa
     }
     if (button.getAttribute("title") !== text) button.setAttribute("title", text);
     deps.setTextIfChanged(deps.leftById(`${card.id}-age`), age);
+    // `#3469`: the mark at the top of the Weekly Glossary Thread, in the age's
+    // facts line, since the shell's grid has no column of its own for it.
+    // Made again where writing the age took it out, and dressed from the
+    // choice every paint: this card has no read attribute, but it's what the
+    // reader sees first, and a thread their reply just surfaced mustn't keep
+    // saying System over ordinary work.
+    const facts = deps.leftById(`${card.id}-age`);
+    if (!childByClass(facts, "system-chip")) facts.append(systemChip());
+    dressSystemMark(card, systemKind(choice));
     // `#479 message-time-full-date`. Hovering the open thread's age says the day it last moved, whole.
     const cardLastMoved = Number.isFinite(choice.at) ? choice.at : choice.started;
     const ageNode = deps.leftById(`${card.id}-age`);

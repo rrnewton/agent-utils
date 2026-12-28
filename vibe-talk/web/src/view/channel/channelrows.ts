@@ -16,8 +16,9 @@ import { editedTitle, messageDate, messageTimeLabel, shortLocalTime } from "../.
 import { createRowMenus } from "./rowmenu.ts";
 import type { RowMenus } from "./rowmenu.ts";
 import { renderedText } from "./text.ts";
-import { isPlacedHit, patchRows, rowMessages } from "./rows.ts";
+import { isPlacedHit, patchRows, rowMessages, systemChip } from "./rows.ts";
 import type { DressPass } from "./rowdress.ts";
+import { isSystemMessage } from "../../core/channels/index.ts";
 import type { ReplyTally } from "../../core/channels/index.ts";
 import { EDITED_MARK, timeNode } from "./time.ts";
 
@@ -234,7 +235,11 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
   }
 
   function hiddenEmpty(message: Message): boolean {
-    return deps.hideEmptyOn() && emptyMessage(message);
+    // `#3469`: a blank envelope is still the record the reader asked to
+    // see. The server already clears its layout blank bit, but blankness
+    // is worked out again here from the words, so the stamp is asked here
+    // too — Hide empty shouldn't make shown infrastructure vanish.
+    return !isSystemMessage(message) && deps.hideEmptyOn() && emptyMessage(message);
   }
 
   function glom(messages: Message[]): Message[][] {
@@ -306,7 +311,9 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
     pinChip.hidden = true;
     pinChip.textContent = "Pinned";
     const edited = editedMark(messages);
-    meta.append(author, stamp, ...(edited ? [edited] : []), pinChip);
+    // `#3469`: System beside Pinned, before the labels. Hidden until the
+    // dress says so, as Pinned is.
+    meta.append(author, stamp, ...(edited ? [edited] : []), systemChip(), pinChip);
     // `#1825 vibe-talk-hashtag-labels`: the row's labels as chips in the meta
     // line, styled like Pinned (gold stays Pinned-only). The labels are the
     // server's derivation, served with the message; clicking one filters.
@@ -997,11 +1004,20 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
       .filter((one) => (main ? one.hasAttribute("data-main-row") : thread === null || one.getAttribute("data-unpack-thread") === thread));
     const at = rows.indexOf(row);
     if (at < 0) return;
-    const covered = rows.slice(0, at + 1).flatMap((one) => deps.idsOf(one));
+    // `#3469`: infrastructure in the stretch, the boundary itself included,
+    // isn't covered. The act still works with a system row as its boundary —
+    // the server's bankruptcy accepts one and skips the system ids — but the
+    // covered set, the count this says and what it waits for all have to
+    // leave them out, or `doneHeldHere` answers false for a Done nobody
+    // could make and the upstream half is refused with a confusing message.
+    const systemIds = new Set(rows.slice(0, at + 1)
+      .flatMap((one) => rowMessages(one)).filter(isSystemMessage).map((message) => String(message.id)));
+    const covered = rows.slice(0, at + 1).flatMap((one) => deps.idsOf(one))
+      .filter((id) => !systemIds.has(id));
     const ids = covered.filter((id) => !deps.archived().has(id));
     const channel = String(deps.selectedChannelId());
     const onTheirWay = [...deps.onTheirWay()];
-    const waitingFor = [...new Set([...covered, ...onTheirWay])];
+    const waitingFor = [...new Set([...covered, ...onTheirWay.filter((id) => !systemIds.has(id))])];
     if (ids.length) {
       deps.flashDone(row);
       try {

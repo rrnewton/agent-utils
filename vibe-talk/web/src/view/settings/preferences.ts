@@ -17,6 +17,7 @@ import {
 import type { DeviceSettings } from "../../core/settings/index.ts";
 import {
   MESSAGE_PREFERENCE_WORDS,
+  SYSTEM_MESSAGES_UNAVAILABLE_WORDS,
   cardMaxLinesSavedWords,
   collapsedLinesSavedWords,
   connectionDetailWords,
@@ -53,6 +54,15 @@ export interface MessagePreferencesDependencies {
   applyHideEmptyMessages(on: boolean): void;
   /** Existing hide-empty redraw/read algorithm, run after its value is applied and before its status. */
   redrawHiddenEmptyMessages(): void;
+  /**
+   * The reader chose about system messages here (`#3469`): the feature keeps the choice and
+   * reads the page again, because no redraw of what's held can answer it either way.
+   */
+  chooseShowSystemMessages(on: boolean): void;
+  /** The kept choice, whether or not this server can act on it. */
+  systemMessagesWanted(): boolean;
+  /** Whether client-config said this server understands system messages. */
+  systemMessagesSupported(): boolean;
   applyCombineMessages(on: boolean): void;
   regroupChannelRows(): void;
   chooseOpenInView(view: string): void;
@@ -106,6 +116,8 @@ export interface MessagePreferences {
   readonly richHeaders: BooleanPreferenceView;
   readonly markOwnRead: BooleanPreferenceView;
   readonly hideEmpty: BooleanPreferenceView;
+  /** Drawn from the kept choice and the server together, so its render takes nothing. */
+  readonly showSystem: { render(): void; changed(): void };
   readonly combine: BooleanPreferenceView;
   readonly openInView: { render(): void; changed(): void };
   readonly afterDone: { render(): void; changed(): void };
@@ -334,6 +346,22 @@ export function mountMessagePreferences(deps: MessagePreferencesDependencies): M
     markReadLongWordsChanged((longWordsShown ?? 0) + direction * 10);
   }
 
+  // `#3469`, copied from Resuming below: live only where this server understands system
+  // messages, and otherwise disabled, unticked, with its reason beside it. Unticked while
+  // disabled, so it never shows a choice that isn't in force; the choice itself is kept, and
+  // comes back where the server can act on it. One difference is what makes this worth
+  // saying out loud: an older server's reads don't class its own threads at all, so a live
+  // checkbox here wouldn't just do nothing, it would promise the feed was clear.
+  function renderShowSystem(): void {
+    const toggle = deps.lookup("show-system-messages") as HTMLInputElement;
+    const why = deps.lookup("system-messages-unavailable");
+    const supported = deps.systemMessagesSupported();
+    toggle.disabled = !supported;
+    toggle.checked = supported && deps.systemMessagesWanted();
+    why.hidden = supported;
+    why.textContent = supported ? "" : SYSTEM_MESSAGES_UNAVAILABLE_WORDS;
+  }
+
   return {
     collapsedLines: { render: renderCollapsedLines, saved: sayCollapsedLinesSaved, step: stepCollapsedLines },
     cardMaxLines: { render: renderCardMaxLines, saved: sayCardMaxLinesSaved, step: stepCardMaxLines },
@@ -387,6 +415,20 @@ export function mountMessagePreferences(deps: MessagePreferencesDependencies): M
         deps.applyHideEmptyMessages((deps.lookup("hide-empty-messages") as HTMLInputElement).checked);
         deps.redrawHiddenEmptyMessages();
         deps.status(MESSAGE_PREFERENCE_WORDS.hideEmpty((deps.lookup("hide-empty-messages") as HTMLInputElement).checked));
+      },
+    },
+    showSystem: {
+      render: renderShowSystem,
+      changed() {
+        // A disabled box can't be ticked, so this is for a change that arrived some other way:
+        // it puts the switch back as it stands and claims nothing.
+        if (!deps.systemMessagesSupported()) {
+          renderShowSystem();
+          return;
+        }
+        const on = (deps.lookup("show-system-messages") as HTMLInputElement).checked;
+        deps.chooseShowSystemMessages(on);
+        deps.status(MESSAGE_PREFERENCE_WORDS.showSystem(on));
       },
     },
     combine: {

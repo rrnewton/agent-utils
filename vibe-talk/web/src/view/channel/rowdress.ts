@@ -4,7 +4,8 @@
 // row and its body are channelrows.ts's and body.ts's; this owner only dresses a built row.
 
 import type { Message } from "../../contract/index.ts";
-import { authorLabel } from "./rows.ts";
+import { authorLabel, dressSystemMark } from "./rows.ts";
+import { isSystemMessage, systemKind } from "../../core/channels/index.ts";
 import { doneButtonOf } from "./rows.ts";
 import { childByClass, setAttributeIfChanged, setClassNameIfChanged, setHiddenIfChanged, setTextIfChanged } from "../dom/index.ts";
 import type { ReplyTally } from "../../core/channels/index.ts";
@@ -122,10 +123,26 @@ function dressChannelRow(row: HTMLElement, { tally, answered, viewing, inMain, i
   // might be incomplete — but a channel view that removed the row would leave the reader no way
   // to see what they had archived, and no way to change their mind about it.
   const who = row.getAttribute("data-who");
-  drawUnclassifiedBanner(row, who, viewing);
+  const held = rowMessages(row);
+  // `#3469 system-messages-page`: infrastructure by EVERY constituent, as
+  // noise and archived go (`joinsGroup` keeps a system message out of an
+  // ordinary row, so a mixed one isn't a row the reader should be told is
+  // system, and its ordinary half still wants a Done button). Marked in
+  // words and left at full strength, since dimming already means read.
+  const systemRow = held.length > 0 && held.every(isSystemMessage);
+  dressSystemMark(row, systemRow ? systemKind(held[0]) : null);
+  // The page knows exactly what this bot's thread is, so it doesn't ask the
+  // reader to classify the account on infrastructure's own row.
+  drawUnclassifiedBanner(row, systemRow ? null : who, viewing);
   // EVERY constituent, or not at all. A row half of whose messages have been archived shows as
   // UNREAD: the other reading files an unseen message away behind one the reader has dealt with,
   // and the whole point of the archive is that it says what is left.
+  // A system row in the set all the same is one real thing: the message a
+  // confirmed reply answered, whose Done the server took because the reply
+  // surfaced its thread before it answered the send, while this page's stamp
+  // waits for the next read (`markAnsweredDone`). That Done greys as any
+  // other; every other path keeps infrastructure out of the sets, and a
+  // dismissal the server refused is reconciled where it was written.
   const isArchived = ids.length > 0 && ids.every((one) => doneState().archived.has(one));
   setAttributeIfChanged(row, "data-archived", isArchived ? "true" : "false");
   // `#245 done-feedback`. The moment of a Done, on whichever row now stands for the message.
@@ -135,8 +152,7 @@ function dressChannelRow(row: HTMLElement, { tally, answered, viewing, inMain, i
   // `joinsGroup` keeps a placeholder out of a real message's row, so a mixed row is not one the
   // reader should be told is noise. Dimmed, never hidden, here: hiding is Hide read's job, and
   // a row that vanished could not be rescued from a rule that caught it by mistake.
-  const held = rowMessages(row);
-  const isNoiseRow = held.length > 0 && held.every(isNoise);
+  const isNoiseRow = !systemRow && held.length > 0 && held.every(isNoise);
   setAttributeIfChanged(row, "data-noise", !isArchived && isNoiseRow ? "true" : "false");
   const rescue = notNoiseButtonOf(row);
   if (rescue) setHiddenIfChanged(rescue, !isNoiseRow);
@@ -205,6 +221,14 @@ function dressChannelRow(row: HTMLElement, { tally, answered, viewing, inMain, i
   readAloudOwner().markReadingBlock(row);
   const done = doneButtonOf(row);
   if (done) {
+    // `#3469`: no Done on infrastructure, because there's nothing to be
+    // done with. The acts are built once in `discordNode`, so the dress
+    // revisits the button — a row kept across a classification change gets
+    // the button its stamp now calls for. The "Mark read" group stays whole
+    // beside it: "Through here" still marks the ordinary messages above a
+    // system boundary, and "In Slack only" is the owner's explicit upstream
+    // mark on any message, which the server deliberately allows.
+    setHiddenIfChanged(done, systemRow);
     // Written every time, unlike the rest of this dress (`#532 shift-o-latency`): with this text too left
     // alone where unchanged, a reply's Send moved its row down the list by the box it closed
     // (tests/reply_continuity_browser.py). The place the Done keeps (`markRowDone`) depends on it.

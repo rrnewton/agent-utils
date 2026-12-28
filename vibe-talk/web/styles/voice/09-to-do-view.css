@@ -158,6 +158,31 @@
 }
 
 /*
+ * `#3469 system-messages-page`. Infrastructure says so in words in its meta
+ * line, at the pin chip's geometry, and that's the whole treatment: there's
+ * no system opacity rule anywhere, because dimming already means read and
+ * this traffic carries no read state. A dashed edge in the muted ink rather
+ * than a colour of its own — gold is Pinned's, the thread hue is a label's,
+ * and a record the server keeps for itself shouldn't borrow either meaning.
+ * The row, both cards, the header card and the picker row all wear this one
+ * chip (`systemChip`).
+ */
+.system-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 0.05rem 0.45rem;
+  border: 1px dashed var(--muted);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+/*
  * `#1825 vibe-talk-hashtag-labels`, `#3231`. A message's labels beside Pinned
  * in the meta line: the pin chip's geometry and a tint of their own, so a label
  * doesn't read as quieter than Pinned beside it. The tint is the thread's

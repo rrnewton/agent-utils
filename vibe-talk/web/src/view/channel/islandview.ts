@@ -97,6 +97,8 @@ export interface IslandView {
   onScroll(): void;
   /** The current view's gaps. */
   gaps(): readonly ViewGap[];
+  /** Forget every seam, count and measure (`#3469`): the gaps themselves went with their covers. */
+  forget(): void;
 }
 
 const GAP_ATTR = "data-island-gap";
@@ -113,6 +115,8 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     return typeof chosen === "number" && Number.isFinite(chosen) && chosen >= 0 ? chosen : GAP_FILL_MARGIN_PX;
   };
   const filling = new Set<string>();
+  /** Moved by `forget`, so a fill or a measure asked before it lands nothing. */
+  let generation = 0;
   /** When a seam's last fill failed or brought nothing, by key: scrolling waits GAP_RETRY_MS after it. */
   const stalled = new Map<string, number>();
   /** Seams whose last fill failed (an error, or no around answer): they say "· tap to load" (liaison 1126). */
@@ -384,6 +388,7 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     const stalledAt = stalled.get(key);
     if (!asked && stalledAt !== undefined && deps.now() - stalledAt < GAP_RETRY_MS) return;
     filling.add(key);
+    const askedIn = generation;
     placeGaps();
     let payload: TimelineResponse | null = null;
     const view = deps.viewKey();
@@ -393,10 +398,10 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
         ? await deps.readAround(anchor, 0, GAP_FILL_PAGE)
         : await deps.readAround(anchor, GAP_FILL_PAGE, 0);
     } finally {
-      filling.delete(key);
+      if (askedIn === generation) filling.delete(key);
     }
     // The reader moved to another view or channel while it was out: nothing to land here.
-    if (deps.viewKey() !== view) return;
+    if (askedIn !== generation || deps.viewKey() !== view) return;
     const standing = gapsNow().find((one) => keyOf(one) === key);
     // Only an around answer narrows a gap: a server without the read answers its newest page, which
     // says nothing about this stretch (and would look like the far edge, closing the gap on a hole).
@@ -494,11 +499,13 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       if (medium === null) medium = mediumPx();
       const basePx = medium;
       counts.set(asked, "asking");
+      const askedIn = generation;
       deps.measureBetween(gap.olderId, gap.newerId, basePx, basePx).then((answer) => {
+        if (askedIn !== generation) return;
         const measured: Measure | null = answer ? { ...answer, basePx } : null;
         counts.set(asked, measured);
         if (measured) applyMeasure(view, key as string, measured);
-      }, () => counts.set(asked, null));
+      }, () => { if (askedIn === generation) counts.set(asked, null); });
     }
   }
 
@@ -555,5 +562,16 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     }
   }
 
-  return { placeGaps, maybeBreakOff, onScroll, gaps: gapsNow };
+  function forget(): void {
+    generation += 1;
+    filling.clear();
+    stalled.clear();
+    failed.clear();
+    counts.clear();
+    bases.clear();
+    blanks.clear();
+    seams.clear();
+  }
+
+  return { placeGaps, maybeBreakOff, onScroll, gaps: gapsNow, forget };
 }

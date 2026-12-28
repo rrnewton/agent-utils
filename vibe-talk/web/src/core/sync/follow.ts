@@ -40,6 +40,8 @@ export interface ChannelFollowDependencies {
   dropped(why: string): void;
   /** Run the read loop, its failures caught quietly (`guardQuietly`). */
   guard(run: () => Promise<void>): void;
+  /** Whether system messages are shown (`#3469`). Absent: hidden, and no attach is flagged. */
+  systemShown?(): boolean;
 }
 
 /** The followed stream's commands and questions. */
@@ -82,6 +84,12 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
   let liveAttached = false;
   /** Whether the channel stream's attach now open resumed from a cursor. `#337 voice-relay-silent`. */
   let liveAttachResumed = false;
+  /**
+   * Whether this generation's attaches ask for system traffic (`#3469`), taken when the stream
+   * starts. A reconnect resumes from a cursor the server drew under one flag, so it has to carry
+   * that flag and not whatever the toggle says by then; the toggle starts a fresh stream instead.
+   */
+  let liveSystemShown = false;
 
   function stopChannelStream(): void {
     liveGeneration.bump();
@@ -137,7 +145,9 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
       // `event: reset` instead of as a silent gap.
       headers["Last-Event-ID"] = liveLastEventId;
     }
-    const response = await deps.open(`/api/v1/channels/${encodeURIComponent(channelId)}/stream`, headers);
+    const response = await deps.open(
+      `/api/v1/channels/${encodeURIComponent(channelId)}/stream${liveSystemShown ? "?include_system=true" : ""}`,
+      headers);
     if (!response.ok) {
       throw new Error(`the live stream was refused (HTTP ${response.status})`);
     }
@@ -186,6 +196,7 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
         return;
       }
       liveChannel = channelId;
+      liveSystemShown = deps.systemShown ? deps.systemShown() : false;
       const generation = liveGeneration.current();
       deps.guard(() => followChannel(channelId, generation));
     },

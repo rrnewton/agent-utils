@@ -76,6 +76,13 @@ export interface PostFactoLabels {
   onLabelsEvent(event: ServedLabelState): void;
   /** A landed timeline read: notes its `labels_revision`, catching up when it moved. */
   noteRead(payload: unknown): void;
+  /**
+   * Forget which revision each channel was caught up to, and shut the picker (`#3469`). The
+   * revision itself doesn't move with the toggle, but the list it stands for does: shown, it
+   * names system rows too, and hidden it would strip the menu labels off every held row it
+   * doesn't name. The applied states stay — a label is a label in either state.
+   */
+  forgetRevisions(): void;
   /** A pointer down anywhere: closes the picker when it is outside it. */
   closeOutside(event: { target?: unknown } | null): void;
 }
@@ -218,6 +225,10 @@ export function mountPostFactoLabels(deps: PostFactoLabelsDependencies): PostFac
     open: (messages, row, anchor) => picker.open(messages, row, anchor),
     onLabelsEvent: (event) => apply(event),
     noteRead,
+    forgetRevisions() {
+      revisions.clear();
+      picker.close();
+    },
     closeOutside(event) {
       if (!picker.isOpen()) return;
       const root = deps.byId("label-picker");

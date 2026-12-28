@@ -378,16 +378,22 @@ test("`#624 voice-page-modularity`: a request given up on by `within` times out 
     "a channel read's own actor wasn't the one named");
   assert.equal(signal.aborted, true, "the request given up on was not aborted");
   assert.deepStrictEqual(record.cleared, [1], "the timer was not cleared");
-  // Kept: no cancellation at all, and the request still on the wire handed back.
+  // Kept: the request still on the wire handed back, and the attempt given up on not
+  // aborted. It does carry a signal since `#3469`, because the signal is how a request
+  // the toggle re-issues finds the bound it was given, and a replacement sent after the
+  // page gave up has to be abortable at its own.
   const kept = apiOnPorts();
   const still = new Promise(() => {});
   let handed = null;
-  const keptWait = kept.server.within(1_500, (s) => { assert.equal(s, undefined); return still; }, (answer) => { handed = answer; })
+  let keptSignal = null;
+  const keptWait = kept.server.within(1_500, (s) => { keptSignal = s; return still; }, (answer) => { handed = answer; })
     .catch((e) => e);
   kept.record.timers[0].run();
   assert.match((await keptWait).message, /within 2 seconds/);
   assert.equal(handed, still, "the request still on the wire was not handed to the caller");
-  assert.equal(kept.record.cancellations.length, 0, "a request the caller keeps was given a cancellation");
+  assert.equal(keptSignal, kept.record.cancellations[0].signal,
+    "a kept request wasn't handed the signal its bound is keyed by");
+  assert.equal(keptSignal.aborted, false, "the attempt the caller keeps was aborted at the limit");
   // Answered in time: the answer, and the timer cleared.
   const quick = apiOnPorts();
   assert.equal(await quick.server.within(5_000, async () => "ok"), "ok");

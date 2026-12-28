@@ -4,7 +4,7 @@
 // the script. The store, the cache and the directory are core/channels', made in the script
 // and handed in; how old the rows look (the freshness pill) stays in the script for now.
 
-import { MESSAGE_CACHE_ROWS, savedTimelineOf, tokenFingerprint, withoutStaleHtml } from "../../core/channels/index.ts";
+import { MESSAGE_CACHE_ROWS, isSystemMessage, savedTimelineOf, tokenFingerprint, withoutStaleHtml } from "../../core/channels/index.ts";
 import type { CacheEntry, ChannelDirectory, ChannelStore, MessageCache, MessageCacheEnvelope, ProviderFacts } from "../../core/channels/index.ts";
 import type { Message, ProviderDescription } from "../../contract/index.ts";
 
@@ -82,6 +82,8 @@ export interface ChannelScopeDependencies {
   voiceCall(): { renderControls(): void };
   renderColumns(): void;
   saveUiState(): void;
+  /** The kept system-messages choice (`#3469`), before the server has said anything. */
+  systemMessagesWanted?(): boolean;
 }
 
 /** Saving, drawing back and clearing a channel's scope. */
@@ -140,8 +142,11 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
       // In time order, gathered replies or not (`#215 reply-coalesce`): a reload draws these as they
       // are saved, and nothing it draws is gathered.
       const render = deps.flatRender(key);
+      // `#3469`: a system row isn't saved here either, so showing them again is a refetch and
+      // not an unhiding. What's left is truthful hidden — the gap below may only be careful.
       // `#3510`: as a timeline entry, a row a moved stamp left behind keeps its words alone.
-      const messages = deps.listedMessages().map((message) => withoutStaleHtml(message, render.stale));
+      const messages = deps.listedMessages().filter((message) => !isSystemMessage(message))
+        .map((message) => withoutStaleHtml(message, render.stale));
       const shown = new Set(messages.map((message) => String(message.id)));
       entry = {
         mode: "page",
@@ -180,13 +185,21 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
     const key = String(channel);
     const entry = cache ? cache.scopes[key] : undefined;
     if (!entry || entry.mode !== "page") return false;
+    // `#3469`: with the switch on the saved page isn't drawn at all. A channel with threads can
+    // keep its rows and drop its covers, but this one has no cover to drop — the read that follows
+    // keeps every row older than the newest page and leaves the cursor where the walk left it, so
+    // system rows further back would never arrive and the list would claim a stretch it lacks.
+    // The price is only the saved rows on screen until the first read lands; the bookmark comes
+    // back with that read.
+    if (deps.systemMessagesWanted && deps.systemMessagesWanted()) return false;
     entry.usedAt = Date.now();
     deps.messageCache.writeMessageCache(cache as MessageCacheEnvelope, key);
     deps.restoreSavedBookmark(key, entry.bookmark);
     deps.noteFlatRender(key, entry.renderStamp);
+    const standing = entry.messages.filter((message) => !isSystemMessage(message));
     const payload = {
       channel: deps.knownChannel(channel),
-      messages: entry.messages,
+      messages: standing,
       has_more: entry.more,
       next_before: entry.cursor || null,
       dismissed: entry.dismissed,
@@ -201,7 +214,7 @@ export function createChannelScope(deps: ChannelScopeDependencies): ChannelScope
       deps.messageCache.forgetChannelScopes((id) => id === key);
       return false;
     }
-    const rows = entry.messages;
+    const rows = standing;
     deps.listState().newestId = rows.length > 0 ? String(rows[rows.length - 1]!.id) : null;
     deps.loadState().freshAt = entry.savedAt;
     deps.setChannelFreshness("saved");

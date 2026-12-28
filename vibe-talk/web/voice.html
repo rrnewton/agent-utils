@@ -2510,6 +2510,33 @@
                   </section>
 
                   <section class="settings-group">
+                    <div class="settings-inline" data-single-setting="system-messages"><button class="help-link" id="help-link-system-messages" type="button" data-help="system-messages" aria-label="About system messages" title="This server's own infrastructure, hidden unless you ask for it.">?</button>
+                      <!--
+                        `#3469 system-messages-page`. OFF by default, the opposite of its neighbours
+                        here, because hidden is the feature: the first definition request a deployment
+                        makes has to already be invisible (`#3453`). The server classes its own
+                        infrastructure threads and leaves them out of rows and counts alike; this
+                        switch only asks for them back with `include_system=true`, so showing them is
+                        a real refetch rather than an unhiding of rows the page carried all along.
+                        Synced in Messages rather than kept per device, since it decides how messages
+                        are shown.
+
+                        Shipped disabled and unticked, as Resuming is (`#331 resume-on-websocket`):
+                        it's live only once client-config says this server understands system
+                        messages, and until then its reason stands right under it, read with it by a
+                        screen reader (`aria-describedby`). An older server would otherwise leave a
+                        live checkbox here that silently does nothing. The kept choice survives
+                        either way, and comes back on a server that can act on it.
+                      -->
+                      <label class="toggle">
+                        <input id="show-system-messages" type="checkbox" aria-describedby="system-messages-unavailable" disabled />
+                        Show system messages
+                      </label>
+                      <p id="system-messages-unavailable" class="toggle-why" hidden></p>
+                  </div>
+                  </section>
+
+                  <section class="settings-group">
                     <div class="settings-inline" data-single-setting="combining"><button class="help-link" id="help-link-combining" type="button" data-help="combining" aria-label="About combining messages" title="Same author, within five seconds. Turn it off to see the raw rows.">?</button>
                       <!--
                         ON by default. An agent writing past Discord's length limit has its post split in
@@ -4093,6 +4120,27 @@
                 whatever the chat service had attached to it. Turn this off to see every empty message
                 again. It is this browser's own choice, and changes nothing on the server or in the
                 source chat service.
+              </p>
+            </details>
+
+            <details id="help-system-messages" class="help-entry">
+              <summary><h2>System messages</h2></summary>
+              <p class="hint">
+                This app sometimes talks in a channel on its own business — a weekly thread asking
+                what a term means here, and the answers that come back. That isn't news, so the
+                server leaves the whole thread out: no row in any view, no thread card, and nothing
+                in the unread counts beside them. Search leaves it out too, and so do Discuss and
+                the Daily summary, which say how much they left out instead.
+              </p>
+              <p class="hint">
+                Turn this on to see the thread <strong>where it stands</strong>, marked as system.
+                Nothing was archived or dismissed in the meantime, so a week later the whole
+                exchange is there. A system message carries <strong>no read state</strong>: it
+                isn't unread, it doesn't fold away with the read messages around it, and autoplay
+                steps over it. You can still tap one to hear it, and replying in such a thread
+                surfaces it as ordinary work, because then it's yours. The choice is kept on the
+                server and shared by every device you use. On a server too old to understand
+                system messages the switch can't be used, and it says so where it stands.
               </p>
             </details>
 

@@ -234,7 +234,7 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
    * A column's own record of what its list has drawn (`#624 voice-page-modularity`, plan step 15, as
    * `freshOlderPages`), each said where it was declared: `rowsGathered`, whether the channel's rows are
    * drawn gathered now; `outgoingKey`, `outgoingReplyKey` as it stood when the Reply counts were last
-   * drawn; `newestId`, the id of the newest message the channel list is showing; `runRows`, how many rows
+   * drawn; `newestId`, the arrival baseline — the id of the newest row the list shows that can be news, infrastructure never counted (`#3469`); `runRows`, how many rows
    * the last pass left in collapsed runs; `backlog`, how many the backlog control is about to clear.
    *
    * @returns {{rowsGathered: boolean, outgoingKey: string, newestId: string | null, runRows: number, backlog: number}}

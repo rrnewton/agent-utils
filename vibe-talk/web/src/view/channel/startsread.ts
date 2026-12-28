@@ -4,6 +4,7 @@
 // are core's and the store's, made in the script and handed in.
 
 import { isNoise } from "../../present/rows/index.ts";
+import { isSystemMessage } from "../../core/channels/index.ts";
 import type { ChannelStore } from "../../core/channels/index.ts";
 import type { ReadLedger } from "../../core/annotations/index.ts";
 import type { Message } from "../../contract/index.ts";
@@ -50,7 +51,12 @@ export function createStartsRead(deps: StartsReadDependencies): StartsRead {
    * server's would draw an agent's message read that the server leaves unread. `#549 own-read-stored`.
    */
   function ownsMessage(message: Message | null | undefined): boolean {
-    if (!message || isNoise(message)) return false;
+    // `#3469 system-messages-page`: infrastructure is nobody's own words,
+    // whatever account posted it, and this is asked before authorship
+    // because the weekly root comes from vibe-talk's own account. Without
+    // it `noteStartsRead` would seed that root into the local read sets on
+    // arrival, and the row would grey itself with no mark behind it.
+    if (!message || isNoise(message) || isSystemMessage(message)) return false;
     const id = String(message.author_id || "");
     if (!id) return false;
     const chosen = deps.whoIsWho().choiceOf(id);
@@ -91,7 +97,9 @@ export function createStartsRead(deps: StartsReadDependencies): StartsRead {
    * Does this message belong in the list behind Hide read?
    *
    * ONE definition, for both places the threaded view filters. Not archived, not read automatically,
-   * and not the reader's own words when they have said those are read. And for what Fold read
+   * not this server's own infrastructure (`#3469`, which carries no read state at all, so it
+   * is neither to do nor read — a caller that wants the second asks after the stamp too), and
+   * not the reader's own words when they have said those are read. And for what Fold read
    * collapses and what entering a thread lands on (`#221 read-modes`, `rowIsRead`): a refinement of
    * what counts as unread belongs here, and reaches every read mode at once.
    *
@@ -99,7 +107,7 @@ export function createStartsRead(deps: StartsReadDependencies): StartsRead {
    * a reply Main does not draw (`#222 unread-replies`, `replyTally`).
    */
   function stillToDo(message: Message, done: ReadonlySet<string> = deps.doneState().archived): boolean {
-    return !done.has(String(message.id)) && !isNoise(message) && !deps.hiddenEmpty(message);
+    return !isSystemMessage(message) && !done.has(String(message.id)) && !isNoise(message) && !deps.hiddenEmpty(message);
   }
 
   return { startsRead, ownsMessage, noteStartsRead, stillToDo };

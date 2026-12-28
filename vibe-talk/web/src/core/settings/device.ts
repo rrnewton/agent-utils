@@ -167,6 +167,14 @@ export const DEVICE_SETTINGS = Object.freeze({
   markOwnRead: onUnlessOff("vibe-talk.voice.mark-own-read"),
   /** Whether messages with nothing to read are hidden. */
   hideEmptyMessages: onUnlessOff("vibe-talk.voice.hide-empty"),
+  /**
+   * `#3469 system-messages-page`. Whether this server's own infrastructure is shown where it
+   * stands. Off unless it says "1" — the opposite default to its Messages neighbours, because
+   * hidden is the feature: a forgotten key, "0", anything else kept there and a refused read
+   * all mean off. Synced in Messages rather than kept per device, since it decides how
+   * messages are shown, and the key was reserved in both synced lists before anything read it.
+   */
+  showSystemMessages: offUnlessOn("vibe-talk.voice.show-system-messages", false),
   /** Whether messages are combined. */
   combineMessages: onUnlessOff("vibe-talk.voice.combine"),
   /**

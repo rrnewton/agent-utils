@@ -8,6 +8,7 @@
 import type { Message } from "../../contract/index.ts";
 import type { ChannelCanon } from "./canon.ts";
 import { inTimeOrder, threadOf } from "./canon.ts";
+import { isSystemMessage } from "./system.ts";
 
 /** A thread as unpacking names it: its id, and its root where the page holds it. */
 export interface UnpackChoice {
@@ -86,11 +87,13 @@ export function unpackReadSignature(
 
 /**
  * How a message's row draws its read state, as a signature: Done or not in the store, and still
- * to do or not — two answers, since a message read by a rule (noise, or the reader's own under
- * Mark own read) is not to do whether it is Done or not, and its row says which. `#532`.
+ * to do or not, and whether it carries no read state at all — three answers, since a message
+ * read by a rule (noise, or the reader's own under Mark own read) is not to do whether it is
+ * Done or not, and its row says which, while infrastructure (`#3469`) is not to do and not
+ * read either, which the first two answers between them can't say. `#532`.
  * The store arrives as its read set (`canon.dismissed`), the rule as `filter.toDo` — callers
  * pass the store's live set, so a pass over `held` reads the same set throughout, as today.
  */
 export function readLook(message: Message, dismissed: ReadonlySet<string>, filter: UnpackFilter): string {
-  return `${dismissed.has(String(message.id)) ? "d" : "-"}${filter.toDo(message, dismissed) ? "1" : "0"}`;
+  return `${dismissed.has(String(message.id)) ? "d" : "-"}${filter.toDo(message, dismissed) ? "1" : "0"}${isSystemMessage(message) ? "s" : "-"}`;
 }

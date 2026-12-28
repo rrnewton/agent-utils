@@ -42,7 +42,7 @@ export interface SentReadDependencies {
   inboxWriteOwner(): unknown;
   queueInboxWrite(act: () => Promise<unknown>): Promise<unknown>;
   inboxPost(path: string, body: unknown): Promise<unknown>;
-  toggleArchived(ids: readonly string[], row: HTMLElement | null): Promise<void>;
+  toggleArchived(ids: readonly string[], row: HTMLElement | null, options?: { answered?: boolean }): Promise<void>;
   bookmarkAnchor(channel: string): unknown;
   setStatus(text: string): void;
   doneSavingHas(id: string): boolean;
@@ -212,12 +212,24 @@ export function createSentRead(deps: SentReadDependencies): SentRead {
     if (channel !== String(deps.selectedChannelId())) {
       // Kept until answered, and sent again while unheard, as every Done is (`#892 voice-page-optimistic-done`).
       const kept = deps.inboxLedger().add("dismiss", channel, [String(id)], deps.inboxWriteOwner());
+      let payload: { messages?: unknown[] } | null;
       try {
-        await deps.queueInboxWrite(() => deps.inboxPost(`/api/v1/channels/${encodeURIComponent(channel)}/dismiss`, { messages: [id] }));
+        payload = await deps.queueInboxWrite(() => deps.inboxPost(`/api/v1/channels/${encodeURIComponent(channel)}/dismiss`, { messages: [id] })) as { messages?: unknown[] } | null;
       } finally {
         deps.inboxLedger().settle(kept);
       }
-      return true;
+      // `#3469` review: what the server stored, as the same-channel path reconciles it.
+      // A reply whose post didn't join the weekly thread, or whose surfacing failed,
+      // stores nothing for this id, and answering true anyway would ask the chat service
+      // to move its marker for a Done nobody saved — the one thing this function's
+      // contract exists to prevent. The server's own marker guard would usually refuse
+      // too, but a thread surfacing between the two requests slips past that one, and
+      // this page shouldn't lean on a second guard for its own promise. Membership is
+      // exact for a named dismissal (an id already Done stays in the answer, unlike
+      // bankruptcy), and an answer naming no messages counts as storing what was asked,
+      // as the reconciliation has it.
+      const stored = payload?.messages;
+      return stored === undefined || stored.map(String).includes(String(id));
     }
     const found = answeredRow(id);
     const ids = found ? idsOf(found.row) : [id];
@@ -227,7 +239,19 @@ export function createSentRead(deps: SentReadDependencies): SentRead {
       if (!ids.some((one) => deps.doneSavingHas(String(one)))) return true;
       return deps.doneSaved(ids, () => String(deps.selectedChannelId()) === channel && doneHeldHere(ids));
     }
-    await deps.inColumn(found ? found.column : deps.mainColumn(), () => deps.toggleArchived(ids, found ? found.row : null));
+    // `#3469 system-messages-page`: the one bypass of the system filter, and
+    // the reasoning is `DoneOptions`'. In short, the server surfaces the
+    // thread a landed post joined before it answers the post, this runs in
+    // the turn that answer confirms the send, and no refetch has landed in
+    // between — so a stamp this page still holds is stale by construction.
+    // A blanket filter would lose exactly this Done. Where the post didn't
+    // join the thread or the surfacing failed, the server stores nothing for
+    // the id, the dismissal reconciles it back out of the local sets, and the
+    // `doneSaved` below then answers false, so the chat service's marker
+    // isn't asked either. The next read restamps the row either way; nothing
+    // here classes it locally, since the server owns the classification.
+    await deps.inColumn(found ? found.column : deps.mainColumn(),
+      () => deps.toggleArchived(ids, found ? found.row : null, { answered: true }));
     // `#240 reading-bookmark`. Send said where the way back is, and the Done's own words took the line.
     if (deps.bookmarkAnchor(channel)) deps.setStatus("b goes back to your bookmark.");
     // `#327 done-races-remaining`. Its own Done is saved, but Undo may have been pressed while it was:

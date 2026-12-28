@@ -6,11 +6,11 @@
 // unanswered-thread group stays with the page until the reply-counts move.
 
 import type { Message } from "../../contract/index.ts";
-import { namedRecord, threadOf } from "../../core/channels/index.ts";
+import { namedRecord, systemKind, threadOf } from "../../core/channels/index.ts";
 import { bindingKey, filedThreadSlug, firstLineOf, snippetLineOf, threadChoice, threadFacts, withoutSpeakerTag } from "../../present/rows/index.ts";
 import type { ThreadChoice } from "../../present/rows/index.ts";
 import { nodeWithin, replyRowOf } from "../../view/dom/index.ts";
-import { noteRowBuilt } from "./rows.ts";
+import { dressSystemMark, noteRowBuilt, systemChip } from "./rows.ts";
 import { OLDER_EMPTY_RECHECK_MS, OLDER_RECHECK_ATTACHED_MS, OLDER_RECHECK_UNATTACHED_MS, emptyOlderRetry } from "./readcore.ts";
 import type { ClockPort } from "../../ports/index.ts";
 
@@ -170,6 +170,13 @@ export interface ThreadList {
   readonly directoryReadAt: Map<string, number>;
   threadListLandedAt(channel: string): number | undefined;
   forgetDirectoryRead(channel: string): void;
+  /**
+   * Forget everything the list was read into (`#3469`): each channel's throttle, the walk's
+   * cursor and every channel's picker pages. Only the reader's Pinned choice survives, since
+   * that's theirs and not the server's answer. The thread-pin records stay too — that route
+   * excludes system traffic always, so they didn't change.
+   */
+  forgetReadState(): void;
 }
 
 /** No thread list read, no walk back under way. */
@@ -187,6 +194,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       isFor: (channel: string): boolean => current === channel,
       begin: (channel: string): void => { current = channel; },
       end: (channel: string): void => { if (current === channel) current = ""; },
+      clear: (): void => { current = ""; },
     };
   })();
   const threadListFailures = new Map<string, string>();
@@ -203,6 +211,9 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
    * answers them all; it is forgotten as the turn ends, never across one.
    */
   let indexThisTurn: { canon: unknown; byId: Map<string, ThreadChoice> } | null = null;
+  /** Moved by `forgetReadState`, so a directory read asked before it neither lands nor blocks
+   * the read that replaces it (`#3469`). */
+  let directoryGeneration = 0;
 
   function noteThreadListLanded(channel: string): void {
     threadListFailures.delete(channel);
@@ -276,7 +287,10 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     // `#2812`: at most the agent's name joins the visible label — the state sentence is
     // for title/aria only, never the select's or picker's text.
     const bound = choice.binding ? `@${choice.binding.agent}` : "";
-    return [threadFacts(choice as never) as string, bound, name].filter((part) => part !== "").join(" · ");
+    // `#3469`: the native select can't hold a chip, so the word itself joins
+    // the label — which is also what the pop-up row's aria says, beside its chip.
+    const system = systemKind(choice) === null ? "" : "System";
+    return [threadFacts(choice as never) as string, system, bound, name].filter((part) => part !== "").join(" · ");
   }
 
   // Thread pins (`#1550 thread-list-pins`). The server's store is the truth:
@@ -843,7 +857,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     pickerFixedBar.style.setProperty("--fixed-count", String(fixed.length));
     // Derive the thread rows once: the signature below and the build under
     // it read the same values, so a pin or an unread change still redraws.
-    interface DrawnChoice { choice: ThreadChoice; pinned: boolean; unread: string; read: boolean; facts: string; slug: string; title: string; hue: string; label: string }
+    interface DrawnChoice { choice: ThreadChoice; pinned: boolean; unread: string; read: boolean; system: string | null; facts: string; slug: string; title: string; hue: string; label: string }
     const drawn: DrawnChoice[] = [];
     const state = pickerState();
     const view = pickerPageView(state);
@@ -865,7 +879,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         const unread = deps.sideCardUnread(choice, tally);
         const serverHue = (choice.summary as { hue?: unknown } | null)?.hue;
         drawn.push({ choice, pinned: threadIsPinned(choice), unread,
-          read: deps.threadIsRead(choice, unread), facts: threadFacts(choice as never) as string,
+          read: deps.threadIsRead(choice, unread), system: systemKind(choice), facts: threadFacts(choice as never) as string,
           slug: threadSlug(choice), title: threadTitle(choice),
           hue: typeof serverHue === "number" ? String(serverHue) : deps.threadHue(choice.id),
           label: threadLabel(choice, Infinity) });
@@ -874,7 +888,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const signature = JSON.stringify([current, fixed, state.pinnedOnly, view.label, view.canBack,
       view.canForward, view.showPager, view.loading, view.failure, view.emptyText,
       typeof deps.readPinnedThreads === "function", drawn.map((d) =>
-      [d.choice.id, d.pinned, d.unread, d.read, d.facts, d.slug, d.title, d.hue, d.label])]);
+      [d.choice.id, d.pinned, d.unread, d.read, d.system, d.facts, d.slug, d.title, d.hue, d.label])]);
     if (signature === pickerDrawnSignature && pickerThreadsPane.childElementCount > 0) return;
     pickerDrawnSignature = signature;
     pickerFixedBar.replaceChildren(...fixed.map(([value, label]) => {
@@ -945,7 +959,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         heading.append(pager);
       }
       rows.push(heading);
-      for (const { choice, pinned, unread, read, facts, slug, title, hue, label } of drawn) {
+      for (const { choice, pinned, unread, read, system, facts, slug, title, hue, label } of drawn) {
         const row = document.createElement("div");
         row.className = "thread-picker-row thread-picker-thread";
         row.setAttribute("role", "option");
@@ -982,9 +996,14 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         titleEl.className = "thread-picker-title";
         titleEl.textContent = title || (slug ? "" : "Thread");
         openButton.append(titleEl);
+        // `#3469`: marked in the picker too, and `data-read` above is what
+        // dims a row to 0.6 — `threadIsRead` never sets it for infrastructure.
+        openButton.append(document.createTextNode(" "), systemChip());
         openButton.setAttribute("aria-label", unread ? `${label}, ${unread}` : label);
         openButton.addEventListener("click", () => choosePickerValue(select, `thread:${choice.id}`));
         row.append(pinButton(choice, unread), openButton);
+        // After the append, where the dress can find the chip in the row.
+        dressSystemMark(row, system);
         if (unread) {
           const badge = document.createElement("span");
           badge.className = "thread-picker-unread";
@@ -1215,6 +1234,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     if (threadDirectoryInFlight.isFor(channel)) return;
     if (Date.now() - (threadDirectoryReadAt.get(channel) || 0) < THREAD_DIRECTORY_REFRESH_MS) return;
     threadDirectoryInFlight.begin(channel);
+    const generation = directoryGeneration;
     threadDirectoryReadAt.set(channel, Date.now());
     const base = `/api/v1/channels/${encodeURIComponent(channel)}/timeline?view=threads&limit=${deps.pageLimit}` +
       "&reason=side";
@@ -1246,7 +1266,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
           if (attempt >= 1 || (error as { timedOut?: boolean }).timedOut) throw error;
         }
       }
-      if (String(deps.selectedChannelId()) !== channel) return;
+      if (generation !== directoryGeneration || String(deps.selectedChannelId()) !== channel) return;
       // `#1986`: envelope facts on the same answer: a moved thread-pin revision re-reads the
       // pin records; the channel summary feeds the picker's Thread list label below.
       const revision = (payload as { thread_pins_revision?: unknown }).thread_pins_revision;
@@ -1283,13 +1303,16 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       if (deps.renderChannelRows) deps.renderChannelRows();
       deps.syncUnreadReplies();
     } catch (_error) {
+      if (generation !== directoryGeneration) return;
       threadDirectoryReadAt.delete(channel);
       if (String(deps.selectedChannelId()) === channel) {
         threadListFailures.set(channel, (_error as { network?: boolean })?.network ? "offline" : "failed");
         deps.renderSideFreshness();
       }
     } finally {
-      threadDirectoryInFlight.end(channel);
+      // Only this generation's read may clear the mark: a forgotten one would otherwise let
+      // a second read of the same channel start beside the read that replaced it.
+      if (generation === directoryGeneration) threadDirectoryInFlight.end(channel);
     }
   }
 
@@ -1498,6 +1521,30 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     deps.drawThreadsPage?.(payload);
   }
 
+  function forgetReadState(): void {
+    directoryGeneration += 1;
+    threadDirectoryInFlight.clear();
+    threadDirectoryReadAt.clear();
+    threadListFailures.clear();
+    listNotices.clear();
+    threadListLandedAt.clear();
+    channelSummarySeen = null;
+    // This turn's index was built from a store the toggle has just purged or is about to refill.
+    indexThisTurn = null;
+    Object.assign(threadPages, { channel: "", cursor: null, loading: false, failed: false, error: "",
+      pendingAt: null, walkEndedAt: null, walkEndedOk: false, emptyAt: null, emptySteps: 0 });
+    threadPages.generation += 1;
+    pickerScrollIntent = null;
+    pickerDrawnSignature = "";
+    // Every channel, not only the open one: a pinned page fetched under the old flag would
+    // otherwise stand for a channel the reader comes back to. Fresh state objects, so a page
+    // still on the wire fills the one nobody holds any more.
+    for (const [channel, state] of pickerStates) {
+      pickerStates.set(channel, { pinnedOnly: state.pinnedOnly, pageAll: 1, pagePinned: 1,
+        pinnedPages: new Map(), pinnedById: new Map(), pinnedTotal: null, loading: "", failure: "" });
+    }
+  }
+
   function olderThreadsFailure(): string {
     if (threadPages.channel !== String(deps.selectedChannelId()) || !threadPages.failed) return "";
     return `Could not load older threads: ${threadPages.error.replace(/[.\s]+$/, "")}.`;
@@ -1590,8 +1637,12 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         deps.toggleLitCard(id, row);
       });
     }
-    foot.append(open);
+    // `#3469`: in the foot beside the replies chip, where this card's facts
+    // stand. The card's stamp stringifies the whole summary, so a
+    // classification change already builds it again.
+    foot.append(systemChip(), open);
     row.append(button, foot);
+    dressSystemMark(row, systemKind(choice));
     const size = deps.cardMessageCount(choice, tally);
     (row as { cardMessages?: number }).cardMessages = size.messages;
     (row as { cardMessagesExact?: boolean }).cardMessagesExact = size.exact;
@@ -1678,5 +1729,6 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     threadListFailure: (channel: string) => threadListFailures.get(channel) || "",
     threadListNotice: () => listNotices.get(String(deps.selectedChannelId())) || "",
     threadListLandedAt: (channel: string) => threadListLandedAt.get(channel),
+    forgetReadState,
   };
 }

@@ -166,7 +166,7 @@ export interface KeyboardCompositionDependencies<
   entryLandingHolds(): boolean;
   entryLandingFirst(): HTMLElement | null;
   setStatus(text: string): void;
-  rowIsRead(row: HTMLElement): boolean;
+  rowIsUnread(row: HTMLElement): boolean;
   isDone(id: string): boolean;
   toggleArchived(ids: string[], row: HTMLElement): unknown;
   guardQuietly(run: () => unknown): () => unknown;
@@ -604,7 +604,7 @@ export function createKeyboardComposition<
     rowForAct: (target, runLine, stay) => rowForAct(target, runLine, stay),
     paneRows: (pane) => paneRows(pane),
     rowInView: (pane, row) => rowInView(pane, row),
-    rowIsRead: (row) => deps.rowIsRead(row),
+    rowIsUnread: (row) => deps.rowIsUnread(row),
     selectRow: (pane, row) => selectRow(pane, row),
     setStatus: (text) => deps.setStatus(text),
     paneRowFor: (pane, id, card) => paneRowFor(pane, id, card),

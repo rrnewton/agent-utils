@@ -134,7 +134,7 @@ export interface FoldingDependencies {
   channelOnScreen(): boolean;
   /** Whether the reader can see the channel in the column being worked on (`#3359`). */
   channelInSight(): boolean;
-  rowIsRead(li: Element): boolean;
+  rowIsUnread(li: Element): boolean;
   markedRow(pane: unknown, mark: unknown): HTMLElement | null;
   markOf(pane: unknown): unknown;
   rowInView(pane: unknown, row: HTMLElement): boolean;
@@ -629,7 +629,9 @@ export function createFolding(deps: FoldingDependencies): Folding {
 
   /**
    * `#1167 jump-to-unread-chip`, held as `#1057` holds its count: the newest unread row above
-   * the screen, as last measured — which list, scroll position and rows it was measured
+   * the screen, as last measured — the key signs each row's UNREAD answer (`#3469`:
+   * "not read" would let a held measure made before infrastructure was its own
+   * state outlive it) — which list, scroll position and rows it was measured
    * for, and the row's index and id there. A redraw that changed none of that reads no
    * row's layout again, and no frame is ever asked for: the measure is lazy, made once in
    * the pass that first needs it, and a hidden page is not measured at all (`#226`).
@@ -638,12 +640,14 @@ export function createFolding(deps: FoldingDependencies): Folding {
 
   function unreadKey(rows: HTMLElement[], pane: FoldPane): string {
     const area = pane.scroller();
-    return `${deps.activeName()}|${deps.view()}|${pane.context()}|${area.scrollTop}|${area.clientHeight}|${rows.map((row) => `${row.getAttribute("data-id") || ""}:${deps.rowIsRead(row) ? 1 : 0}:${row.hidden ? 1 : 0}:${row.getAttribute("data-collapsed") || ""}:${row.getAttribute("class") || ""}`).join(",")}`;
+    return `${deps.activeName()}|${deps.view()}|${pane.context()}|${area.scrollTop}|${area.clientHeight}|${rows.map((row) => `${row.getAttribute("data-id") || ""}:${deps.rowIsUnread(row) ? 1 : 0}:${row.hidden ? 1 : 0}:${row.getAttribute("data-collapsed") || ""}:${row.getAttribute("class") || ""}`).join(",")}`;
   }
 
   /**
    * Measure the newest unread row above the screen, or null: the offer is only for a reader
-   * whose whole screen is already read, with unread waiting above it. Row tops do not
+   * whose whole screen wants nothing — read, or infrastructure, which neither
+   * suppresses the chip by standing on screen nor becomes its target above it
+   * (`#3469`) — with unread waiting above it. Row tops do not
    * decrease, so a binary search finds the first row still on screen and only the rows on
    * screen are measured after it; the rows above are asked only whether they are read,
    * which is no layout at all. Every rectangle is read before the chip is written.
@@ -665,11 +669,11 @@ export function createFolding(deps: FoldingDependencies): Folding {
       if (box.top >= foot) break;
       if (box.bottom <= head) continue;
       if (firstVisible < 0) firstVisible = at;
-      if (!deps.rowIsRead(rows[at] as HTMLElement)) return null;
+      if (deps.rowIsUnread(rows[at] as HTMLElement)) return null;
     }
     if (firstVisible < 0) return null;
     for (let at = firstVisible - 1; at >= 0; at -= 1) {
-      if (!deps.rowIsRead(rows[at] as HTMLElement)) return rows[at] as HTMLElement;
+      if (deps.rowIsUnread(rows[at] as HTMLElement)) return rows[at] as HTMLElement;
     }
     return null;
   }
@@ -858,7 +862,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   const openAtStep = (step: string, entry: FoldEntry): boolean =>
-    step === "expand" || (step === "unread" && !deps.rowIsRead(entry.li));
+    step === "expand" || (step === "unread" && deps.rowIsUnread(entry.li));
   const stepChangesAny = (step: string, folds: FoldEntry[]): boolean =>
     folds.some((entry) => isFolded(entry) === openAtStep(step, entry));
 

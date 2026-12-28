@@ -38,7 +38,8 @@ export interface UnpackReads {
   owed(choice: UnpackedThread, replies: number, cover: { readonly more?: unknown } | undefined): boolean;
   /** Queue thread `id`'s newest page for its block, `UNPACK_READS_AT_ONCE` at a time. */
   queue(id: string | null | undefined): void;
-  /** Forget every read: they were the last channel's. Reads on the wire still end. */
+  /** Forget every read: they were the last channel's, or the last toggle state's (`#3469`).
+   * A read still on the wire ends, but lands nothing and records nothing. */
   forget(): void;
   /** Where thread `id`'s read stands: "queued", "reading", "done", "failed", or undefined with none. */
   state(id: string): string | undefined;
@@ -60,6 +61,11 @@ export function createUnpackReads(deps: UnpackReadsDependencies): UnpackReads {
   /** Reads under way for unpacked blocks: `UNPACK_READS_AT_ONCE` at most. */
   let unpackReadsRunning = 0;
 
+  /** Moved by `forget`, so a read asked before it can't put a cover or a done back (`#3469`:
+   * the central client re-issues its request under the new flag, but the thread it was asked
+   * for may be one the reader just hid). */
+  let unpackGeneration = 0;
+
   /** Start queued unpack reads while fewer than `UNPACK_READS_AT_ONCE` are on the wire. */
   function pumpUnpackReads(): void {
     for (const [id, state] of unpackReads) {
@@ -73,8 +79,10 @@ export function createUnpackReads(deps: UnpackReadsDependencies): UnpackReads {
 
   /** One thread's newest page, folded into the store, its block drawn again from what it brought. */
   async function readUnpackThread(id: string): Promise<void> {
+    const generation = unpackGeneration;
     try {
       const fetched = await deps.fetch(id);
+      if (generation !== unpackGeneration) return;
       if (!deps.land(id, fetched)) {
         unpackReads.delete(id);
         unpackReadCounts.delete(id);
@@ -82,7 +90,7 @@ export function createUnpackReads(deps: UnpackReadsDependencies): UnpackReads {
       }
       unpackReads.set(id, "done");
     } catch (_error) {
-      unpackReads.set(id, "failed");
+      if (generation === unpackGeneration) unpackReads.set(id, "failed");
     } finally {
       unpackReadsRunning -= 1;
       deps.ended(id);
@@ -116,6 +124,7 @@ export function createUnpackReads(deps: UnpackReadsDependencies): UnpackReads {
       pumpUnpackReads();
     },
     forget() {
+      unpackGeneration += 1;
       unpackReads.clear();
       unpackReadCounts.clear();
     },

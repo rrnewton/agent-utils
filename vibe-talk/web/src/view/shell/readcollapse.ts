@@ -110,6 +110,18 @@ export function createReadCollapse<Pane, Mark>(deps: ReadCollapseDependencies<Pa
     // row or its cards in the first place.
     const threadId = deps.threadOfRow(row, id);
     const folded = deps.foldForRead(pane, row);
+    // `#3469 system-messages-page`: Shift+E folds infrastructure and stops
+    // there, in its own words. The reader's hand isn't refused the room back,
+    // but there's no Done to save and no automatic upstream mark to ask for —
+    // and letting the central filter decide would leave `doneSaved` answering
+    // false, so the key would silently unsay a collapse it had just made.
+    // "In Slack only" in the ⋯ menu stays, since that's an explicit mark.
+    if (row.getAttribute("data-system") === "true") {
+      deps.setStatus(folded
+        ? "Collapsed. System messages carry no read state, so nothing was marked."
+        : "System messages carry no read state, so nothing was marked.");
+      return;
+    }
     const wasDone = ids.every((id) => deps.isDone(id));
     // Marked Done here and drawn so before this returns; only its write is still on its way.
     const marking = wasDone ? null : deps.markRowDone(ids, row);

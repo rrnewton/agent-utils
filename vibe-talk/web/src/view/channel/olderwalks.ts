@@ -8,12 +8,12 @@
 
 import type { ScrollCause } from "./scrollkeep.ts";
 import type { Message, SearchScope } from "../../contract/index.ts";
-import { DISCORD_PAGE_LIMIT, exactReplyCount, gapActualAt, gapBlankPx, gapCountWords, pendingReplyPx, threadOf } from "../../core/channels/index.ts";
+import { DISCORD_PAGE_LIMIT, exactReplyCount, gapActualAt, gapBlankPx, gapCountWords, pendingReplyPx, systemKind, threadOf } from "../../core/channels/index.ts";
 import type { ChannelStore, ReplyTally } from "../../core/channels/index.ts";
 import { failureWords, searchMomentWords, searchWalkProgress, searchWalkWords } from "../../present/notices/index.ts";
 import { classWords, setClassWord, setTextIfChanged } from "../dom/index.ts";
 import { GAP_FILL_MARGIN_PX } from "./islandview.ts";
-import { HIT_SEAM_MARK, SERVER_HIT_AT, SERVER_HIT_MARK, insertPlacedHits, isMessageRow, rowSentMs, rowShown } from "./rows.ts";
+import { HIT_SEAM_MARK, SERVER_HIT_AT, SERVER_HIT_MARK, dressSystemMark, insertPlacedHits, isMessageRow, rowSentMs, rowShown, systemChip } from "./rows.ts";
 import type { TimelineColumn, TimelineColumnSteps, TimelineOlderPages, TimelineSelection } from "./readcore.ts";
 import type { CancelSignal } from "../../ports/index.ts";
 
@@ -198,6 +198,8 @@ export interface OlderWalksDependencies {
   screensScreen(): string;
   lastPaneCurrent(): unknown;
   channelName(channel: string): string;
+  /** Whether system messages are shown (`#3469`); part of every search's key. */
+  systemShown?(): boolean;
 }
 
 /** The older walks' commands: the legacy names, unchanged. */
@@ -253,6 +255,12 @@ export interface OlderWalks {
   toggleServerHits(): void;
   /** `#1797`. A bucket chip tapped: interleave its hits in the timeline, or put them away. */
   toggleBucket(id: string): void;
+  /**
+   * End every walk and forget the server search whole (`#3469`): its hits, the rows placed
+   * from them, the seams and their measures, and the fold's counts. An open search is asked
+   * again under the new flag, since its key carries the toggle.
+   */
+  forgetSearchState(): void;
   dispose(): void;
 }
 
@@ -386,9 +394,14 @@ export function mountOlderWalks(deps: OlderWalksDependencies): OlderWalks {
   let disposed = false;
   void disposed;
 
+// `#3469`: the toggle is in every search key — the columns', the server's and the cards'
+// replies walk alike — so a walk or a growth started under one flag is no longer the
+// search on screen under the other, and the server is asked again rather than standing
+// on an answer that examined a different set of messages.
+const systemShown = () => (deps.systemShown ? deps.systemShown() : false);
 const searchKey = () => JSON.stringify([filterKey(), searchField.open() ? searchIdentity(searchField.query()) : null, searchField.open() && searchField.links(),
   searchField.linksUrlsOnly?.() || false, searchField.linksIncludeText?.() || false,
-  [...linkKinds.hidden()], authorChoosing(), Boolean(deps.unreadOnly?.()), readModes.mode()]);
+  [...linkKinds.hidden()], authorChoosing(), Boolean(deps.unreadOnly?.()), readModes.mode(), systemShown()]);
 
 /**
  * Whether the step back of the column being worked on offers to search further back: a filter choosing
@@ -916,7 +929,7 @@ function serverSearchKeyNow() {
   // `serverAskBelowMs`), so its search is another ask; entering or leaving a
   // thread asks once. Moving between threads keeps the one answer.
   return JSON.stringify([serverSearchOwner.allChannels() ? "*" : channel, searchIdentity(searchField.query()),
-    ...(threadScoped() ? ["thread"] : [])]);
+    systemShown(), ...(threadScoped() ? ["thread"] : [])]);
 }
 
 /** `#2251 vibe-talk-search-current-view-scope`: whether the search is scoped
@@ -1284,6 +1297,12 @@ function serverHitNode(hit: Message): HTMLElement {
     reply.textContent = slug ? `in thread ${slug}` : "in a thread";
     meta.append(reply);
   }
+  // `#3469`: a quoted hit says what it is where it stands, another
+  // channel's included, and at full strength — a hit carries no Done act of
+  // its own, so the mark is the whole of what this surface owes. In this
+  // channel a hit draws as a real card instead, which the dress pass marks
+  // and whose Done button it hides.
+  meta.append(systemChip());
   const show = document.createElement("button");
   show.className = "chip server-hit-show";
   show.setAttribute("type", "button");
@@ -1299,6 +1318,7 @@ function serverHitNode(hit: Message): HTMLElement {
   body.className = "body";
   body.append(messageBody(hit));
   li.append(meta, body, show);
+  dressSystemMark(li, systemKind(hit));
   markSearchHits(li, searchParsed(searchField.query()).terms);
   return li;
 }
@@ -1700,7 +1720,10 @@ const placedNodes = new Map<string, HTMLElement>();
 
 /** A hit's placed row in this channel (a result card) for bucket `bucket`, built once and reused. */
 function placedCard(hit: Message, bucket: string): HTMLElement {
-  const nodeKey = `${hit.id}|${bucket}|card`;
+  // `#3469`: the kind in the key, since these rows outlive the answer that
+  // built them and a hit doesn't stand in the store for a dress pass to
+  // restamp. A thread the owner's reply surfaced builds its card again.
+  const nodeKey = `${hit.id}|${bucket}|card|${systemKind(hit) ?? ""}`;
   let node = placedNodes.get(nodeKey);
   if (!node) {
     node = deps.serverCardNode ? deps.serverCardNode(hit) : serverHitNode(hit);
@@ -1711,7 +1734,7 @@ function placedCard(hit: Message, bucket: string): HTMLElement {
 
 /** Another channel's hit as placed (a quote, a pointer to it) for bucket `bucket`, built once and reused. */
 function placedQuote(hit: Message, bucket: string): HTMLElement {
-  const nodeKey = `${hit.id}|${bucket}|quote`;
+  const nodeKey = `${hit.id}|${bucket}|quote|${systemKind(hit) ?? ""}`;
   let node = placedNodes.get(nodeKey);
   if (!node) {
     node = serverHitNode(hit);
@@ -2598,9 +2621,15 @@ function chooseSearchAllChannels(on: boolean): void {
 // The cards' walk under way and what the last one found, and the walk itself: one owner in
 // web/src/core/search/replies.ts (`#624 voice-page-modularity`), made below where its parts are.
 
-/** Everything the cards' walk depends on: a change in either ends it, and clears its note. */
+/**
+ * Everything the cards' walk depends on: a change in any of it ends the walk, and clears
+ * its note. The system-messages toggle is one of them (`#3469` review — this was the third
+ * key, and the one that didn't carry it): a note saying how much a shown-state walk
+ * examined described a different search once the reader hid that traffic, and
+ * `noteFor` drops a note whose key no longer matches where the cards redraw.
+ */
 
-const repliesKey = () => JSON.stringify([String(selectedChannelId()), searchField.open() ? searchIdentity(searchField.query()) : null]);
+const repliesKey = () => JSON.stringify([String(selectedChannelId()), searchField.open() ? searchIdentity(searchField.query()) : null, systemShown()]);
 
 /** All's cover in the selected channel's store, or null where no page of All has covered it. */
 
@@ -2830,8 +2859,34 @@ function renderOlderControl() {
     new ResizeObserver(() => noteBucketRows()).observe(el("search-bucket-row"));
   }
 
+
+  function forgetSearchState(): void {
+    // The walks end first: each one reads older pages from a cursor the toggle is dropping,
+    // and the filter's own walk back is no different.
+    endSearchWalks();
+    endFilterWalk();
+    for (const column of [columns.main, columns.side]) {
+      column.searchNote = null;
+      inColumn(column, clearServerHits);
+    }
+    serverSearchOwner.forget();
+    placedNodes.clear();
+    placedFor = "";
+    placedNow = [];
+    placedScopeKey = "";
+    seamNodes.clear();
+    farMeasures.clear();
+    foldCache = null;
+    identityCache = null;
+    threadSearchStart = null;
+    // An open search asks again: its key carries the toggle, so this is a new question and
+    // not a re-ask of one already answered. A shut one schedules nothing.
+    scheduleServerSearch();
+  }
+
   return {
     measureFarSeams, holdingHeadChange,
+    forgetSearchState,
     renderOlderControl, olderControlPressed, searchOlder, searchOlderFromField,
     searchReplies, searchOffered, searchKey, endSearchWalks, endSearchWalk, stopSearchWalk,
     renderSearchOlderNote, historyReach, renderServerSearch, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory, foldsOnClear,

@@ -9,7 +9,7 @@ import type { Message } from "../../contract/index.ts";
 import { isTranscriptMessage } from "../../core/transcripts/index.ts";
 import { isNoise } from "../../present/rows/index.ts";
 import type { ChannelStore } from "../../core/channels/index.ts";
-import { changedIdsSince, clockOf } from "../../core/channels/index.ts";
+import { changedIdsSince, clockOf, isSystemMessage } from "../../core/channels/index.ts";
 import type { TimelineReadOptions } from "./readcore.ts";
 
 /** One decoded stream frame. */
@@ -494,10 +494,12 @@ function receiveLiveMessage(message: Message, selfPosted: boolean, replayed: boo
   // A replayed older message stands in time order above newer rows: it is not the
   // newest, and no jump to the foot is offered for it.
   const atFoot = appendChannelRow(message, true);
-  if (atFoot) listState().newestId = id;
+  // `#3469` review: a system row at the foot neither moves the arrival baseline nor
+  // raises the chip below, as a transcript arrival and a placeholder already didn't.
+  if (atFoot && !isSystemMessage(message)) listState().newestId = id;
   if (atFoot && followsOwn) {
     scrollToNewest();
-  } else if (atFoot && !own && !isNoise(message) && !hiddenEmpty(message)) {
+  } else if (atFoot && !own && !isSystemMessage(message) && !isNoise(message) && !hiddenEmpty(message)) {
     // Wherever the reader is, or looking at the call. Offer the jump; never take it.
     // Never for a placeholder the server reads automatically (`#196 auto-read-noise`): an offer to
     // go and look at "Working…" is the interruption the owner asked to be rid of.
@@ -684,7 +686,9 @@ function settleReplays(read: unknown, page: unknown): void {
  * or one this page recorded as its own (the outbox's, a confirmed card's).
  */
 function ownSend(message: Message, selfPosted: boolean): boolean {
-  return selfPosted || deps.ownSend?.(String(message.id)) === true;
+  // The weekly root comes from this server's own account, so `selfPosted` alone would
+  // have a reader at the foot follow infrastructure as their own send (`#3469` review).
+  return !isSystemMessage(message) && (selfPosted || deps.ownSend?.(String(message.id)) === true);
 }
 
 /**

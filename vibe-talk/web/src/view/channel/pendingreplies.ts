@@ -84,6 +84,12 @@ export interface PendingReplies {
   isBox(node: Element | null | undefined): boolean;
   /** The message id of the last row drawn above the boxes: where the first reply the read brings lands after. */
   heldBefore(): string | null;
+  /**
+   * Forget the layout, what was asked, and the boxes in the working column (`#3469`): a layout
+   * is drawn under one toggle state, and a shortfall remembered from it would keep boxes
+   * standing for replies the reader just hid. Call it in each column; the state goes once.
+   */
+  forget(): void;
 }
 
 /** Make the boxes' owner. */
@@ -225,6 +231,8 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
   let layoutAsked: string | null = null;
   /** How many of the layout's entries were held when it landed (`#2846`): bodies landing since move it. */
   let layoutHeld = 0;
+  /** Moved by `forget`, so a layout asked before it prices nothing. */
+  let layoutGeneration = 0;
 
   /** The box set for `thread`'s `missing` replies: priced one per reply when its layout has landed. */
   function planFor(thread: string, missing: number, readComing: boolean): PendingRepliesPlan | null {
@@ -260,9 +268,11 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
     const key = `${thread}|${missing}`;
     if (!deps.readLayout || layoutAsked === key) return;
     layoutAsked = key;
+    const generation = layoutGeneration;
     let answered: PendingRepliesLayout | null = null;
     // In the column that asked: the answer lands in a later task, which starts in the left one.
     const landed = (): void => {
+      if (generation !== layoutGeneration) return;
       if (!answered || !Array.isArray(answered.entries) || !answered.entries.length) return;
       layout = { thread, entries: answered.entries };
       layoutHeld = deps.heldIds ? answered.entries.filter((entry) => deps.heldIds!().has(String(entry.id))).length : 0;
@@ -366,5 +376,15 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
     return null;
   }
 
-  return { sync, firstBox, isBox, heldBefore };
+  function forget(): void {
+    layoutGeneration += 1;
+    layout = null;
+    layoutAsked = null;
+    layoutHeld = 0;
+    asked = null;
+    const box = container();
+    if (box) clear(box);
+  }
+
+  return { sync, firstBox, isBox, heldBefore, forget };
 }

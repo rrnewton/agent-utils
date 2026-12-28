@@ -5,7 +5,7 @@ import { spokenSentenceLength } from "../../foundation/index.ts";
 import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, clampReadSteerWidth, nearestPace, readPace } from "../../core/settings/index.ts";
 import { cardRootOf, idsOf, rowMessages, rowSeen, REPLY_LANDING_GAP_PX } from "../../view/channel/index.ts";
 import { browserSpeechFailure } from "../../present/notices/index.ts";
-import { isNoise } from "../../present/rows/index.ts";
+import { isNoise, isSystemMessage } from "../../present/rows/index.ts";
 import { childByClass } from "../../view/dom/index.ts";
 import { createFollowPause, createStartScrollWatch, followBand, followBehavior, followDelta, inFollowBand, inTallPort, SCROLL_KEYS, tallFollowDelta, topAlignDelta } from "./followscroll.ts";
 import type { Message } from "../../contract/index.ts";
@@ -1438,6 +1438,10 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       const card = li.hasAttribute("data-card") ? cardRootOf(li) : null;
       // `#196 auto-read-noise`. A placeholder is not prepared: preparing warms a vendor lookup for a
       // message nobody is going to ask to hear. A tap on one still reads it, preparing it then.
+      // `#3469`: infrastructure the same way, a system card's root included. Autoplay
+      // steps over it, so the background batch would only ever warm a lookup for a
+      // row nobody asked about; a tap still prepares its own row (`prepareSpeechFor`,
+      // which asks by id and filters nothing), because the owner asked for that message.
       const held = card ? [card] : rowMessages(li);
       let visible = true;
       try {
@@ -1447,7 +1451,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         // Nothing laid out to ask: screen order alone.
       }
       (card ? [String(card.id)] : idsOf(li)).forEach((id, index) => {
-        if (id && !preparedEntry(id) && !isNoise(held[index]!) && !seen.includes(id) && !beyond.includes(id)) {
+        if (id && !preparedEntry(id) && !isNoise(held[index]!) && !isSystemMessage(held[index]!) && !seen.includes(id) && !beyond.includes(id)) {
           (visible ? seen : beyond).push(id);
         }
       });
@@ -4681,6 +4685,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   /**
    * `#886 voice-page-autoplay`. After a read heard to its end and its archive (`archived`): autoplay's next read,
    * or, where none started, the media keys and the audio output given back as an ordinary stop gives them.
+   *
+   * `#3469`: reading infrastructure by hand works exactly as it always has — a tap, a
+   * card press and the read key hand ids straight to `readAloud`, and both server
+   * routes are explicit by-id lookups — and only the ending differs. Every ending
+   * (the cloud finish, the device finish, Next on the last part either way) archives
+   * through `dismissMessages`, whose central filter leaves system ids out, so a
+   * weekly envelope heard whole isn't greyed, folded or offered an Undo. What reads
+   * next is found before that archive either way, so the sweep still advances.
    */
   function goOnAfterRead(next: ((archived: Promise<unknown>) => boolean | Promise<boolean>) | null, archived: Promise<unknown>, finishedParts?: readonly string[]) {
     if (next === null) return;

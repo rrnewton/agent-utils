@@ -118,6 +118,8 @@ test("`#624 voice-page-modularity`: each device setting reads, keeps and refuses
     onOff("richHeaders", "vibe-talk.voice.rich-headers", true, true),
     onOff("markOwnRead", "vibe-talk.voice.mark-own-read", true, THROWN),
     onOff("hideEmptyMessages", "vibe-talk.voice.hide-empty", true, THROWN),
+    // `#3469`: off unless it says "1", a refused read included — hidden is the feature.
+    onOff("showSystemMessages", "vibe-talk.voice.show-system-messages", false, false),
     onOff("combineMessages", "vibe-talk.voice.combine", true, THROWN),
     ["openInView", "vibe-talk.voice.open-in-view", "flat", [["main", "main"], ["flat", "flat"]], THROWN],
     ["afterDone", "vibe-talk.voice.after-done", "stay", [["next", "next"], ["unread", "unread"], ["stay", "stay"]], "stay"],

@@ -500,8 +500,13 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
    * on its way, and a waiting card, which holds no messages of its own —
    * has no read state to fail: `rowIsRead` already answers that it isn't
    * read, so this doesn't walk the row's messages a second time to learn
-   * the same thing. The call's own list isn't the channel's, so the toggle
-   * (which only stands over the channel) never empties a transcript it was
+   * the same thing. Shown infrastructure is the one exception (`#3469`):
+   * it isn't read either, but not-read isn't unread any more, so a system
+   * row or card doesn't stand or count here — the far hits already answer
+   * that way through `stillToDo`, and the two halves of one search have to
+   * agree. Asking `rowIsUnread` instead would lose the rows that stand for
+   * no message, which this keeps on purpose. The call's own list isn't the
+   * channel's, so the toggle (which only stands over the channel) never empties a transcript it was
    * left on over.
    *
    * A keystroke pays this only for a row the words already matched
@@ -512,6 +517,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
    */
   function rowUnread(row: Element, id: string): boolean {
     if (id === "transcript") return true;
+    if (row.getAttribute("data-system") === "true") return false;
     if (row.hasAttribute("data-thread-read")) return false;
     return !deps.rowIsRead || !deps.rowIsRead(row);
   }

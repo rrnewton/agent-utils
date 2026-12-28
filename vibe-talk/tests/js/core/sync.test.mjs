@@ -833,3 +833,167 @@ test("`#3205`: preemption queues the successor first, aborts the holder, and req
   assert.equal(other.release([main, side]).column, main);
   assert.equal(other.queued(main), false, "a superseded victim was requeued");
 });
+
+test("`#3469` review: a timeline payload carries the epoch and number of the attempt that produced it", async () => {
+  const { createTimelineReader, createReadOrder } = SYNC;
+  const order = createReadOrder();
+  order.noteAsked();
+  order.noteAsked();
+  let epoch = 5;
+  const epochs = new WeakMap();
+  const ledger = { epoch: () => epoch,
+    noteSent: (payload, sent) => epochs.set(payload, sent),
+    sentEpochOf: (payload) => epochs.get(payload) ?? epoch };
+  // The client's own contract, as `decoded` keeps it: each physical
+  // attempt is counted before it reaches the wire, and the reader's
+  // asking is called after that count. The gates let the test move the
+  // epoch and send other reads between one attempt and the next.
+  const gates = [];
+  const wire = [];
+  const reader = createTimelineReader({
+    decoded: async (path, wireOptions) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        order.noteAsked();
+        wireOptions.asking();
+        wire.push({ path, signal: wireOptions.signal, number: order.asked() });
+        let release;
+        await new Promise((resolve) => { release = resolve; gates.push(release); });
+      }
+      return { messages: [{ id: "fresh" }], threads: [], dismissed: [] };
+    },
+    ledger, order, pageLimit: 50,
+    channelId: () => "c", view: () => "flat", threadId: () => null,
+    withThreadQuery: (path) => path, searchWalkActive: () => false,
+    storeChannel: () => "c", selectedChannel: () => "c",
+    cover: () => undefined, complete: () => null, mutationAwaits: () => false,
+    refreshFailed: () => false, now: () => 100000,
+  });
+  const signal = { aborted: false };
+  const callerSaw = [];
+  const reading = reader.readTimeline("/api/v1/channels/c/timeline?view=flat",
+    { signal, asking: () => callerSaw.push([order.asked(), epoch]) });
+  assert.deepStrictEqual([wire.map((one) => one.number), callerSaw], [[3], [[3, 5]]]);
+
+  // While the first attempt travels, a bookmark settles and another
+  // timeline read goes out. The toggle then overtakes this one, so its
+  // replacement is read number five at epoch nine — a bookmark settled
+  // between the two speaks over the first and not over the second.
+  epoch = 9;
+  order.noteAsked();
+  gates[0]();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepStrictEqual([wire.map((one) => one.number), callerSaw],
+    [[3, 5], [[3, 5], [5, 9]]],
+    "the caller's asking didn't run per attempt, after the number was taken");
+  assert.ok(wire.every((one) => one.signal === signal),
+    "the reader dropped the caller's cancellation on the way through");
+
+  // Reading either figure when the answer lands wouldn't do either:
+  // another read and another write get in first, and both belong to
+  // work that happened after the producing request went out.
+  epoch = 12;
+  order.noteAsked();
+  gates[1]();
+  const payload = await reading;
+  assert.equal(order.sentNumberOf(payload), 5,
+    "the payload stands where the overtaken read went out, or where it landed");
+  assert.equal(ledger.sentEpochOf(payload), 9,
+    "the payload carries an epoch no request of its own was sent at");
+  assert.deepStrictEqual([order.asked(), epoch], [6, 12]);
+});
+
+test("`#3469` review: a re-issue redraws an abandoned read's hold and doesn't move its number", async () => {
+  const { createAbandonedReads, createLiveEvents, createReadHolds, SERVER_READ_BOUND_MS } = SYNC;
+  let now = 1000;
+  const page = { threading: true, hiding: false, context: '["c","main",null]',
+    selected: "c", store: { channel: "c" }, asked: 7, generation: 3 };
+  const live = createLiveEvents();
+  const holds = createReadHolds({ now: () => now });
+  const reads = createAbandonedReads({ holds, live,
+    threading: () => page.threading, hiding: () => page.hiding,
+    contextKey: () => page.context, selectedChannel: () => page.selected,
+    currentStore: () => page.store, asked: () => page.asked, generation: () => page.generation });
+  const settle = async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); };
+  const deferred = () => { let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject }; };
+  const read = (over = {}) => ({ key: reads.holdKey(), channel: "c", sentAt: now,
+    live: live.seen("c"), news: live.news("c"), canon: page.store, number: page.asked,
+    generation: page.generation, ...over });
+  const pollHeld = (key = page.context) => reads.held(key, { reason: "poll" });
+
+  // Given up on, then re-issued by the toggle. The client counted the
+  // replacement as the newer timeline read it is before the caller's
+  // asking ran, which is what `page.asked` says here.
+  const held = read();
+  const answer = deferred();
+  const landed = [];
+  const settled = [];
+  reads.abandon(answer.promise, held, (payload) => landed.push(payload),
+    (ok, unused) => settled.push([ok, unused]));
+  assert.equal(pollHeld(), true);
+  page.asked = 8;
+  reads.askedAgain(held, 41_000);
+  assert.deepStrictEqual([held.sentAt, held.number], [41_000, 7],
+    "the read didn't say when the attempt now out was sent, or its number moved with it");
+  assert.equal(reads.stands(held), false,
+    "the abandoned read still stood, so its late answer could land over the toggle's reset");
+  // The old hold runs out at 51,000, well inside what the replacement
+  // may still spend at the server. Standing exactly there is the point.
+  now = 1000 + SERVER_READ_BOUND_MS;
+  assert.equal(pollHeld(), true,
+    "the hold ran out while the replacement may still have been running");
+  now = 41_000 + SERVER_READ_BOUND_MS - 1;
+  assert.equal(pollHeld(), true);
+  // Settling takes away the redrawn hold, not the one abandonment set:
+  // a release closed over the first would leave the poll waiting here.
+  answer.resolve("replacement page");
+  await settle();
+  assert.equal(pollHeld(), false, "the redrawn hold outlived the answer that set it");
+  assert.deepStrictEqual([landed, settled], [[], [[true, "replacement page"]]],
+    "a read something newer replaced landed anyway");
+
+  // Its own bound still ends it where nothing settles, drawn from the
+  // replacement rather than stretched for ever.
+  now = 100_000;
+  const expiring = read();
+  reads.abandon(new Promise(() => {}), expiring, () => assert.fail("nothing landed"));
+  page.asked = 9;
+  reads.askedAgain(expiring, 140_000);
+  now = 140_000 + SERVER_READ_BOUND_MS - 1;
+  assert.equal(pollHeld(), true);
+  now += 1;
+  assert.equal(pollHeld(), false, "the redrawn hold had no bound of its own");
+
+  // Nobody has given up on this one yet. A re-issue needs nothing
+  // beyond the date, and the hold a later timeout sets reads it then.
+  now = 200_000;
+  page.asked = 10;
+  const early = read();
+  page.asked = 11;
+  reads.askedAgain(early, 219_000);
+  assert.deepStrictEqual([early.sentAt, early.number, pollHeld()], [219_000, 10, false],
+    "a read still being waited for held its view's poll");
+  const earlyAnswer = deferred();
+  reads.abandon(earlyAnswer.promise, early, () => assert.fail("something newer replaced it"));
+  now = 200_000 + SERVER_READ_BOUND_MS;
+  assert.equal(pollHeld(), true,
+    "the timeout's hold was drawn from the attempt the toggle overtook");
+  earlyAnswer.reject(new Error("slow"));
+  await settle();
+  assert.equal(pollHeld(), false);
+
+  // Live news kept this one unheld at abandonment, since the service
+  // was answering. A re-issue doesn't invent a hold the news refused.
+  now = 300_000;
+  page.asked = 12;
+  const answering = read();
+  live.noteNews("c");
+  reads.abandon(new Promise(() => {}), answering, () => {});
+  assert.equal(pollHeld(), false);
+  page.asked = 13;
+  reads.askedAgain(answering, 320_000);
+  assert.deepStrictEqual([answering.sentAt, answering.number, pollHeld()],
+    [320_000, 12, false], "a re-issue held a view live news had left unheld");
+});

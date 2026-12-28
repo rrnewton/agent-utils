@@ -266,7 +266,7 @@ test("`#624 voice-page-modularity`: a new thread's colour stands clear of its ne
   assert.deepStrictEqual(Object.keys(newestThreadHues([["a", [1, 10]], ["b", [2, 30]], ["c", [3, 20]]], 2)), ["b", "c"]);
   assert.deepStrictEqual([rawTextOf({ content: null }), rawTextOf({ content: "x" }), renderedHtmlOf({}), renderedHtmlOf({ content_html: "<p>x</p>" })],
     ["", "x", "", "<p>x</p>"]);
-  assert.equal(messageLook({ id: 9, content: "abc", content_html: "<p>abc</p>" }), "9|3:10||null");
+  assert.equal(messageLook({ id: 9, content: "abc", content_html: "<p>abc</p>" }), "9|3:10||null|");
   assert.ok(BLANK_TEXT.test(" ​\n") && !BLANK_TEXT.test(" x "));
 });
 

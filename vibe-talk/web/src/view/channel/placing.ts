@@ -3,7 +3,7 @@
 // Words, order and timing are as they were in the script. The arrival count and the placing
 // read's flight record are core/sync owners made in the script and handed in.
 
-import { answerUnplaced, createRemovals, heldAsSent, heldNow, newerPage, placeFromPageIn, refreshFailed, timeOf, unplacedToAsk } from "../../core/channels/index.ts";
+import { answerUnplaced, createRemovals, heldAsSent, heldNow, isSystemMessage, newerPage, placeFromPageIn, refreshFailed, timeOf, unplacedToAsk } from "../../core/channels/index.ts";
 import type { ChannelCanon, CopyOrder, Removals } from "../../core/channels/index.ts";
 import { DISCORD_PAGE_LIMIT } from "../../core/channels/index.ts";
 import type { Message } from "../../contract/index.ts";
@@ -27,7 +27,7 @@ export interface PlacingDependencies {
   readOrder(): { asked(): number };
   readHolds(): { channelWaits(channel: string): boolean };
   liveEvents(): { seen(channel: string): unknown; news(channel: string): unknown; removals(channel: string): unknown };
-  abandonedReads(): { holdKey(): string; abandon(answer: unknown, read: unknown, land: (late: unknown) => void, settled: (landed: unknown, unused: unknown) => void): unknown };
+  abandonedReads(): { holdKey(): string; abandon(answer: unknown, read: unknown, land: (late: unknown) => void, settled: (landed: unknown, unused: unknown) => void): unknown; askedAgain?(read: unknown, sentAt: number): void };
   channelReads(): { busy(): boolean };
   copyLedger(): CopyOrder;
   timelineReader(): { readTimeline(path: string, opts: unknown): Promise<unknown> };
@@ -247,7 +247,8 @@ export function createPlacing(deps: PlacingDependencies): Placing {
         try {
           // A late answer that lands asks again for what it could not answer; a failure does not. One
           // that something newer has replaced still places what it carries (`placeFromAnswer`).
-          const asked = deps.within(deps.readTimeoutMs(), (signal) => deps.timelineReader().readTimeline(path, { signal }),
+          const asked = deps.within(deps.readTimeoutMs(), (signal) => deps.timelineReader().readTimeline(path,
+            { signal, asking: () => deps.abandonedReads().askedAgain?.(read, Date.now()) }),
             (answer) => deps.abandonedReads().abandon(answer, read, (late) => landPlacingRead(late as PlacingPayload, read), (landed, unused) => {
               if (unused) placeFromAnswer(unused as PlacingPayload, read);
               if (landed) queuePlaceUnplaced();
@@ -404,7 +405,9 @@ export function createPlacing(deps: PlacingDependencies): Placing {
       deps.settleAfterRead(shown, { keepPosition: true, area, ...position, ownAct: !newer });
       // What left from under the newest line was counted on the jump as it arrived: it is not there now.
       const kept = new Set(projected.map((message) => String(message.id)));
-      const gone = drawn.filter((message) => !kept.has(String(message.id)) &&
+      // System rows were never counted on the jump, so one leaving can't eat a real
+      // arrival out of the count (`#3469` review).
+      const gone = drawn.filter((message) => !isSystemMessage(message) && !kept.has(String(message.id)) &&
         !(timeOf(message, "timestamp") <= newestNow)).length;
       const counted = deps.jumpNewestWanted().discord;
       if (!newer && gone > 0 && typeof counted === "number") {
