@@ -260,7 +260,13 @@ impl Gate<'_> {
             return refused("the message claims another machine as its origin");
         }
         let sender = crate::envelope::envelope_sender(envelope);
-        if !self.senders.contains(&sender) {
+        // The machine's watcher speaks for one of these teams, and says which.
+        let team_there = if sender == WATCHER {
+            envelope["reply_to"]["team"].as_str().unwrap_or_default()
+        } else {
+            &sender
+        };
+        if !self.senders.iter().any(|known| known == team_there) {
             return refused("this host's teams file has no such team on that machine");
         }
         if envelope.get("relay_trace").is_some_and(|trace| {
@@ -329,8 +335,13 @@ impl Gate<'_> {
                 word.len() <= 32 && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             })
             .unwrap_or("unnamed");
+        let author = if sender == WATCHER {
+            "automatic report of the watcher"
+        } else {
+            "report from an agent"
+        };
         let note = format!(
-            "report from an agent on machine {}, not from the owner or a user; sender proved there ({proof})",
+            "{author} on machine {}, not from the owner or a user; sender proved there ({proof})",
             self.peer
         );
         let answer = crate::serve::accept_arrival(
@@ -519,8 +530,17 @@ fn plain_header(envelope: &Value) -> Result<(), &'static str> {
     if (named && !word(&from["agent"], 64)) || from["role"].as_str() != Some(role) {
         return Err("the message names its agent in an unusual way");
     }
-    // `reply` goes where this says: back to the sender, nowhere else.
-    if reply_to["team"] != from["team"]
+    // `reply` goes where this says: back to the sender, nowhere else. The
+    // watcher has no inbox; its team there answers for it.
+    let watcher = crate::envelope::envelope_sender(envelope) == WATCHER;
+    if watcher && !word(&reply_to["team"], 64) {
+        return Err("the watcher names no team to answer to");
+    }
+    // It only reports, also where a rule for the home's own watcher allows more.
+    if watcher && envelope["kind"] != "info" {
+        return Err("the watcher of a machine may send only info");
+    }
+    if (!watcher && reply_to["team"] != from["team"])
         || reply_to["host"] != from["host"]
         || reply_to["agent"] != from["agent"]
     {
@@ -536,6 +556,10 @@ fn plain_header(envelope: &Value) -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// The one service whose mail an uplink carries: `agentctl watch-agents
+/// --notify-team` on the machine.
+pub const WATCHER: &str = "service:agentctl-watch";
 
 fn refused(detail: &str) -> Value {
     json!({"outcome": "refused", "state": "refused", "detail": detail})

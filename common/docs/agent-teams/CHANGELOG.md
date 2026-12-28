@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.10.0] - 2026-12-28
+
+### Added
+
+- `machine add --solo NAME`: also sets `agentctl solo` on the machine, so that
+  its agentctl (0.56.0 or newer) brings up no agent but NAME.
+- Guide: "From an empty machine to the first answered message".
+- Alerts from a machine: the uplink carries `info` of the one service
+  `agentctl-watch`, and `machine add` registers it on both sides.
+
 ## [0.9.3] - 2026-12-28
 
 ### Fixed

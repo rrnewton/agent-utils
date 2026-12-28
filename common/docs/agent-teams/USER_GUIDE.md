@@ -511,6 +511,88 @@ that moved to another host cannot supersede what it sent from the old one. An un
 forward keys. A machine that stops reading can delay `link down`; stopping the
 service always ends the session.
 
+### From an empty machine to the first answered message
+
+You start with a Linux machine you can log in to as `agent@cloud-1`, and a team
+`crew` whose coordinator runs here. Commands marked `cloud-1$` run on the machine.
+
+1. **Reach it.** Write an alias into `~/.ssh/config` here, log in once, and
+   compare the host key it shows with the one your provider shows:
+
+   ```sshconfig
+   Host cloud-1
+     HostName ADDRESS
+     User agent
+     IdentitiesOnly yes
+     IdentityFile ~/.ssh/YOUR_KEY
+   ```
+
+2. **Give it an agent's tools.** The harness (say `claude`), logged in; `herdr`;
+   and `agentctl` 0.58 or newer in `~/.local/bin`. Then:
+
+   ```bash
+   cloud-1$ sudo loginctl enable-linger agent     # services survive the logout
+   cloud-1$ mkdir -p ~/work && cd ~/work
+   cloud-1$ herdr                                  # leave it with its detach key
+   cloud-1$ agentctl --registry ~/work/.agentctl start cl-build --harness claude \
+              --cwd ~/work --harness-arg=--dangerously-skip-permissions
+   ```
+
+   With one agent only, run
+   `agentctl --registry ~/work/.agentctl solo set cl-build` before `start`, and
+   below write `--solo cl-build` instead of `--agent cl-build`.
+
+3. **Connect it.** Here, first without `--apply`, and read the plan:
+
+   ```bash
+   agent-teams machine add cloud-1 --ssh cloud-1 --team crew \
+       --registry /home/agent/work/.agentctl --agent cl-build
+   agent-teams machine add cloud-1 --ssh cloud-1 --team crew \
+       --registry /home/agent/work/.agentctl --agent cl-build --apply
+   agent-teams machine check cloud-1
+   ```
+
+4. **Let it report.** Save this on the machine as
+   `~/.config/systemd/user/agent-watch-agents.service`, with the team and host
+   from the last line `machine add` printed for `crew@HOME-HOST`:
+
+   ```ini
+   [Service]
+   Environment=PATH=%h/.local/share/agent-teams/bin:%h/.local/bin:/usr/bin:/bin
+   ExecStart=%h/.local/bin/agentctl --registry %h/work/.agentctl watch-agents --notify-team crew@HOME-HOST
+   Restart=always
+   RestartSec=30
+
+   [Install]
+   WantedBy=default.target
+   ```
+
+   ```bash
+   cloud-1$ systemctl --user daemon-reload
+   cloud-1$ systemctl --user enable --now agent-watch-agents.service
+   ```
+
+5. **Talk.** As the coordinator, here:
+
+   ```bash
+   agent-teams send crew@cloud-1 --kind request --key hello-1 \
+       --text 'Which commit is checked out? Please reply.'
+   agent-teams status ID                    # delivered: the agent has it
+   agentctl --on cloud-1 read cl-build      # its screen, now
+   ```
+
+   The agent gets the text with the line that answers it
+   (`agent-teams reply ID --file FILE`). The answer arrives in your session
+   within seconds, marked as a report from machine cloud-1. If the machine is
+   off, `send` says so with exit 75, and the message goes out when it is back.
+
+6. **Take it down.** `agent-teams machine remove cloud-1 --apply`, before or after
+   the machine is deleted.
+
+If something does not arrive: `agent-teams machine check cloud-1` names the side
+and the direction that fail, and
+`journalctl --user -u agent-teams-link-cloud-1` holds the link's own words.
+
 ### Adding and removing a cloud machine
 
 `machine add` does all of the above in one command. It needs three things:
@@ -549,6 +631,16 @@ It stops, before changing anything, when the host key is unknown or differs from
 the pinned one, when the alias uses a jump host, when `teams.json` already knows
 another host of that name, or when `agentctl` or the registry is missing there. Running `add` again repairs a setup, moves unnamed
 mail to another `--agent`, or brings this host's version to the machine.
+
+`--solo NAME` instead of `--agent NAME` also runs `agentctl solo set NAME`
+there: from then on that agentctl brings up no other agent. Agents that run stay
+and are named; `machine remove` leaves the setting (`agentctl solo clear`).
+
+`add` also prepares alerts: the machine's teams file names the service
+`agentctl-watch` for the unit `agent-watch-agents.service`, and the team here
+accepts `info` from it. Run `agentctl watch-agents --notify-team TEAM@HOME` in
+that unit, and it reports here when an agent there stops, waits or fails. No
+other service passes the uplink.
 
 `machine remove` stops the service, deletes key, route and pinned host key, and
 takes out exactly its own key line, host entry and accept rule on both sides. A
