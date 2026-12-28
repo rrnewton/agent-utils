@@ -556,13 +556,11 @@ fn git_run_env(
         proxy.apply_args(&mut command);
     }
     command.arg("-C").arg(repo).args(args).env_clear();
-    for (key, value) in std::env::vars() {
-        // Private proxy variables count only when this command set
-        // them below; a stale caller variable reaches no child.
-        if !key.starts_with("GIT_") && !is_caller_proxy_env(&key) {
-            command.env(key, value);
-        }
-    }
+    // Private proxy variables count only when this command set
+    // them below; a stale caller variable reaches no child.
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_") && !is_caller_proxy_env(key)
+    }));
     command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1486,11 +1484,9 @@ fn git_stdin_env(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_")
+    }));
     command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1738,11 +1734,9 @@ fn caller_git(checkout: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") || key.starts_with("GIT_CONFIG_") {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_") || key.starts_with("GIT_CONFIG_")
+    }));
     command
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -2424,11 +2418,9 @@ fn fetch_remote_rewrite(
                     .env_clear();
                 // #1609: non-Git variables reach this fetch too;
                 // caller Git config apart from the proxy keys does not.
-                for (key, value) in std::env::vars() {
-                    if !key.starts_with("GIT_") && !is_caller_proxy_env(&key) {
-                        command.env(key, value);
-                    }
-                }
+                command.envs(crate::caller_env::caller_env(|key| {
+                    !key.starts_with("GIT_") && !is_caller_proxy_env(key)
+                }));
                 command
                     .env("LC_ALL", "C")
                     .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -2658,11 +2650,9 @@ fn git_patch_id(path: &Path, input: &str) -> Result<String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_")
+    }));
     command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")

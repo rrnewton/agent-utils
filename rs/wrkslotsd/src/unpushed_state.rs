@@ -37,11 +37,9 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_")
+    }));
     command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -75,11 +73,9 @@ fn git_check(repo: &Path, args: &[&str]) -> Result<(i32, String, String)> {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
-            command.env(key, value);
-        }
-    }
+    command.envs(crate::caller_env::caller_env(|key| {
+        !key.starts_with("GIT_")
+    }));
     command
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")

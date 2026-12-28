@@ -46,6 +46,7 @@ mod adopt_write;
 mod archive_state;
 mod audit_state;
 mod batch_text;
+mod caller_env;
 mod canonical;
 mod classify_journals;
 pub mod cli;
