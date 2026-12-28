@@ -94,6 +94,9 @@ SEAM_GAPS_JS = """() => [...document.querySelectorAll('#discord-log > li.island-
 # Whether every island seam standing says a number (the count asked of the server has landed), with one at least.
 SEAMS_COUNTED_JS = """() => { const seams = [...document.querySelectorAll('#discord-log > li.island-gap')];
   return seams.length > 0 && seams.every((li) => /^\\d+\\+? messages? not loaded$/.test((li.textContent || '').trim())); }"""
+# The same by the count each seam carries, whatever its words: one whose fill is under way says it is loading.
+GAPS_COUNTED_JS = """() => { const seams = [...document.querySelectorAll('#discord-log > li.island-gap')];
+  return seams.length > 0 && seams.every((li) => /^\\d+$/.test(li.getAttribute('data-gap-count') || '')); }"""
 # `#2867`: every island seam's blank — its drawn height, the height it names, its button's height and
 # offset inside it — beside one medium message's height (the median measured height of the held rows
 # standing, the page's own rule: placed cards and seams are not held rows).
@@ -992,9 +995,23 @@ class Walk:
         context, other = self.fresh("large-text")
         try:
             other.add_init_script(f"try {{ localStorage.setItem('vibe-talk.voice.msg-scale', '{MAX_MSG_SCALE}'); }} catch (e) {{}}")
+            held_fills: list[Route] = []
+            fills = {"held": True, "passed": 0}
+
+            def hold_fill(route: Route) -> None:
+                if is_around(route.request.url) and fills["held"] and fills["passed"] >= 1:
+                    held_fills.append(route)
+                    return
+                if is_around(route.request.url):
+                    fills["passed"] += 1
+                route.fallback()
+
+            other.route(TIMELINE, hold_fill)
             self.link_to(self.server.ids[TOTAL // 5], other)
             # As in leg 4, a Main link island's seam is counted only once the reader reaches it:
-            # scroll it to the band's middle so its count is asked.
+            # scroll it to the band's middle so its count is asked, with the fill the same scroll
+            # starts held at the page. A fill answered before the count narrows the gap, and what is
+            # left of it, now far from the reader, rightly waits uncounted until they reach it.
             browser_waits.wait_until(other, "() => document.querySelectorAll('#discord-log > li.island-gap').length > 0",
                                      f"{tag}: large text: no seam stood after the link")
             seam_box = other.evaluate(SEAM_BLANKS_JS)["seams"][0]
@@ -1002,7 +1019,12 @@ class Walk:
             band = float(other.evaluate("() => document.getElementById('scroll-area').clientHeight"))
             other.evaluate(SCROLL_BY_JS, (float(seam_box["top"]) - area_top) - band / 2)
             quiet(other)
-            browser_waits.wait_until(other, SEAMS_COUNTED_JS, f"{tag}: large text: the seam was never counted: {self.seams(other)}")
+            pump(other, lambda: bool(other.evaluate(GAPS_COUNTED_JS)), f"{tag}: large text: the seam was never counted")
+            fills["held"] = False
+            for route in held_fills:
+                route.fallback()
+            quiet(other)
+            browser_waits.wait_until(other, SEAMS_COUNTED_JS, f"{tag}: large text: the count was lost to the fill: {self.seams(other)}")
             quiet(other)
             settle(other)
             other.evaluate("() => { const s = document.querySelector('#discord-log > li.island-gap'); if (s) s.scrollIntoView({block: 'center'}); }")
