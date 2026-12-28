@@ -193,7 +193,7 @@ def check(condition: bool, message: str) -> None:
 
 
 def wait_new_page_target(popup: Page, requests: list[str], what: str) -> None:
-    """Until a page a click opened asked for its target (its aborted request is in `requests`)
+    """Until a page a click opened asked for its target (its request is in `requests`)
     or committed a navigation (its URL left about:blank). A condition wait (#2674): the hang
     backstop only reports a hang, and the failure names what was awaited. It waits through
     Playwright, so the route handler that records the request runs meanwhile; a bare
@@ -992,11 +992,13 @@ def main() -> int:
                 dpage.wait_for_selector("#documents-list .doc-card", timeout=HANG_BACKSTOP_MS)
                 github_requests: list[str] = []
 
-                def abort_github(route: Route) -> None:
+                # Answered, not aborted: a new page whose first load is aborted at once is
+                # sometimes never announced here, though the browser did open it.
+                def answer_github(route: Route) -> None:
                     github_requests.append(route.request.url)
-                    route.abort()
+                    route.fulfill(status=200, body="github stub")
 
-                dctx.route("https://github.com/**", abort_github)
+                dctx.route("https://github.com/**", answer_github)
                 dctx.route("https://example.com/**",
                            lambda route: route.fulfill(status=200, body="example stub"))
                 dpage.locator("#documents-list .doc-card", has_text="guide.md").click()

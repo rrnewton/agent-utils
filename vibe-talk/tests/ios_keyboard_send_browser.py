@@ -283,9 +283,17 @@ def main() -> int:
             }""")
             check(shrunk, "the simulated visual viewport could not be stood in")
             page.evaluate("""() => {
-              document.getElementById('reply-text').focus({ preventScroll: true });
-              document.getElementById('channel-compose-text').focus({ preventScroll: true });
+              // Away and back through no other box: the reply box closes once its reply is posted,
+              // and a closed box takes no focus, so nothing would ask for the measure.
+              const box = document.getElementById('channel-compose-text');
+              box.blur();
+              box.focus({ preventScroll: true });
             }""")
+            # Without this the wait below also passes on a page that never saw a keyboard, wherever
+            # the row's own Send happens to stand high enough.
+            page.wait_for_function(
+                "() => document.documentElement.getAttribute('data-keyboard') === 'open'",
+                timeout=10_000)
             # The promise is that a Send is reachable, not which one: the corner Send at the
             # keyboard's top, or the row's own Send already in the visible part (the corner
             # Send stands down for it, and the fit may bring it there a measure later).

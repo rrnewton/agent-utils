@@ -340,8 +340,9 @@ def walk_through(walk: Walk, url: str) -> None:
     now = walk.state()
     walk.check(now["pane"] == before["pane"] and now["mode"] == "discord" and now["word"] == "Channel",
                f"pressing the button changed the mode before a choice: {now}")
-    walk.check(len(walk.requests) == requests,
-               f"opening the popup asked the server for {walk.requests[requests:]}")
+    # The freeze watch reports a slow machine's long task whenever it ends (`#2066`): not the popup's.
+    asked = [url for url in walk.requests[requests:] if not url.endswith("/api/v1/freeze-report")]
+    walk.check(not asked, f"opening the popup asked the server for {asked}")
     walk.check(now["expanded"] == "true", f"the button does not say its list is up: {now}")
     rows = now["rows"]
     walk.check([row["view"] for row in rows] == ["voice", "discord", "docs", "transcripts", "shell"],
