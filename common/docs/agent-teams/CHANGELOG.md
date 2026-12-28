@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.8.0] - 2026-12-28
+
+### Added
+
+- `init --members` (declaration key `members`): every running agent of the
+  registry may send as itself and be addressed by name, without a grant of its
+  own. Mail that names nobody still goes to the designated coordinator.
+
 ## [0.7.0] - 2026-12-28
 
 ### Added

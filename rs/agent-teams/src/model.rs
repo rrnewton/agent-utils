@@ -628,6 +628,9 @@ pub struct Declaration {
     pub accepts_relay_from: Vec<String>,
     /// Chat relay channels this team receives envelopes through (section 10.6).
     pub relay_channels: Vec<RelayChannel>,
+    /// Every live registered agent of the team may send as itself and be
+    /// addressed by name, without a grant of its own.
+    pub members: bool,
 }
 
 /// Load a declaration file.
@@ -702,6 +705,12 @@ pub fn parse_declaration(raw: Value) -> DataResult<Declaration> {
             });
         }
     }
+    let members = match raw.get("members") {
+        None | Some(Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| DataError::new("parse", "declaration: members must be true or false"))?,
+    };
     let limits = raw.get("limits").cloned().unwrap_or(Value::Null);
     let mut relay_channels = Vec::new();
     if let Some(list) = raw.get("relay_channels").and_then(Value::as_array) {
@@ -765,6 +774,7 @@ pub fn parse_declaration(raw: Value) -> DataResult<Declaration> {
             .unwrap_or(7200),
         accepts_relay_from: string_list(raw.get("accepts_relay_from")),
         relay_channels,
+        members,
     })
 }
 

@@ -71,13 +71,15 @@ READ-ONLY MODEL
                                        One-step team setup: declaration plus teams.json entry.
 
 MESSAGING
-  init FLEET (--registry R | --coordinator-self [--coordinator-pid PID])
+  init FLEET (--registry R [--members] | --coordinator-self [--coordinator-pid PID])
       [--deliver agentctl-queue|hook-inbox|command] [--argv CMD...]
       [--accepts-from SENDER]... [--accepts-relay-from HUB]...
       [--relay ROUTE:CHANNEL:SENDER=FLEET[@HOST][,SENDER=FLEET[@HOST]...]]...
                                        --accepts-from SENDER (init and join) is
                                        fleet, fleet@host or service:NAME[@host];
                                        a bare fleet means that fleet on any host.
+                                       --members lets every running agent of the
+                                       registry send and be addressed by name.
   send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
       [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
       [--kind info|request|hold|resume] [--private] [--from-service NAME]
@@ -1504,6 +1506,15 @@ fn cmd_init(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         "updated_at": format_rfc3339_ms(now_unix_ms()),
         "updated_by": "agent-teams init",
     });
+    if has_flag(args, "--members") {
+        if registry.is_none() || deliver != "agentctl-queue" {
+            return Err(err(
+                "usage",
+                "--members needs --registry R and the agentctl-queue deliverer: only there does each agent have a queue",
+            ));
+        }
+        declaration["members"] = json!(true);
+    }
     let path = declaration_path(globals, &team);
     // Preserve comments and policy of an existing declaration on re-init.
     if let Ok(existing) = load_declaration(&path) {
@@ -1512,6 +1523,9 @@ fn cmd_init(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             .is_some_and(|a| a.is_empty())
         {
             declaration["accepts_from"] = existing.raw["accepts_from"].clone();
+        }
+        if existing.members && registry.is_some() && deliver == "agentctl-queue" {
+            declaration["members"] = json!(true);
         }
         for key in ["comment", "notes", "may_send_to"] {
             if existing.raw.get(key).is_some() && !existing.raw[key].is_null() {

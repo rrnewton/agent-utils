@@ -749,10 +749,7 @@ fn same_host_speaker(ctx: &AcceptContext<'_>, envelope: &Value, sender: &str) ->
     if !crate::proof::speaker_eligible(declaration) {
         return false;
     }
-    let Some(registry) = crate::proof::declaration_registry(declaration) else {
-        return false;
-    };
-    crate::proof::team_speakers(&registry).is_ok_and(|speakers| speakers.current(agent).is_some())
+    crate::proof::team_roster(declaration).is_ok_and(|speakers| speakers.current(agent).is_some())
 }
 
 /// Accept one envelope on this host. Claims the ID in the ledger before any

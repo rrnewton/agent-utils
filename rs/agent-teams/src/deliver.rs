@@ -1029,9 +1029,7 @@ impl EnvelopeRouter<'_> {
                     },
                 );
             }
-            let registry = crate::proof::declaration_registry(declaration)
-                .ok_or_else(|| "this declaration names no registry".to_string())?;
-            crate::proof::team_speakers(&registry)
+            crate::proof::team_roster(declaration)
         })
     }
 

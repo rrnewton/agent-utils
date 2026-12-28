@@ -295,6 +295,48 @@ pub fn declaration_registry(declaration: &Declaration) -> Option<PathBuf> {
         .map(crate::jsonfile::expand_home)
 }
 
+/// Grant ID recorded for a speaker of a team that declares `members`.
+pub const MEMBER_GRANT: &str = "declaration-members";
+
+/// Everyone who speaks for `declaration`'s team beside its coordinator:
+/// with `members` every registered agent that is running, otherwise the
+/// lieutenants agentctl lists.
+pub fn team_roster(declaration: &Declaration) -> Result<TeamSpeakers, String> {
+    team_roster_with(declaration, &agentctl_binary())
+}
+
+fn team_roster_with(declaration: &Declaration, binary: &Path) -> Result<TeamSpeakers, String> {
+    let registry = declaration_registry(declaration)
+        .ok_or_else(|| "this declaration names no registry".to_string())?;
+    if !declaration.members {
+        return team_speakers_with(&registry, binary);
+    }
+    let coordinator = registry_coordinator_name_with(&registry, binary);
+    let speakers = agent_queue::registry::names(&registry)
+        .map_err(|error| format!("registry {} is unreadable: {error}", registry.display()))?
+        .into_iter()
+        .filter(|name| coordinator.as_ref() != Some(name))
+        .map(|name| {
+            let running = match agent_record(&registry, &name) {
+                Some((identity, _)) => identity_alive(&identity),
+                None => cloud_info(&registry, &name).is_some(),
+            };
+            TeamSpeaker {
+                name,
+                grant_id: MEMBER_GRANT.to_string(),
+                granted_by: String::new(),
+                granted_at: 0,
+                current: running,
+                reason: (!running).then(|| "that agent is not running".to_string()),
+            }
+        })
+        .collect();
+    Ok(TeamSpeakers {
+        coordinator,
+        speakers,
+    })
+}
+
 /// Ask agentctl for one registry's resolved speakers:
 /// `agentctl --registry R org speaker list`. The error means no
 /// speakers can be proved — most often an agentctl too old to answer
@@ -981,7 +1023,7 @@ fn sender_standing_with(
             declaration.deliverer_kind
         ));
     }
-    let speakers = match team_speakers_with(registry, binary) {
+    let speakers = match team_roster_with(declaration, binary) {
         Ok(speakers) => speakers,
         Err(reason) => return refused(format!("{who}; {reason}; ask your coordinator")),
     };

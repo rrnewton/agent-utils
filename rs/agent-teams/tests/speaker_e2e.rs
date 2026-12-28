@@ -1086,3 +1086,114 @@ fn the_same_host_default_verifies_a_speaker_in_the_sending_registry() {
     stripped["relay"].as_object_mut().unwrap().remove("sig4");
     assert_eq!(world.accept(&stripped)["outcome"], "refused");
 }
+
+/// `members`: every running registered agent speaks as itself without a
+/// grant, is answered in its own queue, and unnamed mail stays with the
+/// coordinator. An agent that is not running is no address.
+#[test]
+fn in_a_members_team_every_running_agent_speaks_for_itself() {
+    let (world, _lt, mut lt2, mut worker) = setup();
+    let args = |key: &'static str| {
+        [
+            "send",
+            "beta",
+            "--from-team",
+            "alpha",
+            "--text",
+            "Done.",
+            "--key",
+            key,
+            "--json",
+        ]
+    };
+    let (code, _, err) = worker.run(&args("before"));
+    assert_eq!(code, 2, "{err}");
+    let path = world.state.join("teams.d/alpha/declaration.json");
+    let mut declaration: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+    declaration["members"] = serde_json::json!(true);
+    std::fs::write(&path, declaration.to_string()).expect("write");
+    // No grant is asked for: agentctl's list may even be unusable.
+    std::fs::write(world.registry("alpha").join("speakers.json"), "broken").expect("speakers");
+
+    let from_worker = sent(&worker.run(&args("m1")));
+    let from_lt2 = sent(&lt2.run(&args("m1")));
+    assert_ne!(from_worker, from_lt2, "two people, two messages");
+    assert_eq!(
+        world.outbox(&from_worker)["envelope"]["from"]["agent"],
+        "w1"
+    );
+    assert!(world.text("beta", "bcoord", &from_worker).contains("w1"));
+
+    let answer = sent(&world.run(&[
+        "reply",
+        &from_worker,
+        "--from-team",
+        "beta",
+        "--text",
+        "Thanks.",
+        "--json",
+    ]));
+    assert!(world.text("alpha", "w1", &answer).contains("Thanks."));
+    assert!(world.queued("alpha", "coord", &answer).is_none());
+
+    let send = |to_agent: Option<&str>, key: &str| {
+        let mut args = vec![
+            "send",
+            "alpha",
+            "--from-team",
+            "beta",
+            "--text",
+            "Task.",
+            "--key",
+            key,
+            "--json",
+            "--queue-anyway",
+        ];
+        args.extend(to_agent.iter().flat_map(|name| ["--to-agent", *name]));
+        sent(&world.run(&args))
+    };
+    let named = send(Some("lt2"), "named");
+    assert!(world.queued("alpha", "lt2", &named).is_some());
+    let unnamed = send(None, "unnamed");
+    assert!(world.queued("alpha", "coord", &unnamed).is_some());
+    let gone = send(Some("w2"), "gone");
+    assert!(world
+        .text("alpha", "coord", &gone)
+        .contains("that agent is not running"));
+    let nobody = send(Some("../../x"), "nobody");
+    assert!(world.queued("alpha", "coord", &nobody).is_some());
+}
+
+#[test]
+fn init_sets_and_keeps_members_and_a_bad_value_is_refused() {
+    let world = World::new();
+    let registry = world.registry("alpha");
+    let registry = registry.to_str().expect("path");
+    let path = world.state.join("teams.d/alpha/declaration.json");
+    let members = || {
+        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).expect("read"))
+            .expect("json")["members"]
+            .clone()
+    };
+    let (code, _, err) = world.run(&["init", "alpha", "--registry", registry]);
+    assert_eq!(code, 0, "{err}");
+    assert!(members().is_null());
+    let (code, _, err) = world.run(&["init", "alpha", "--registry", registry, "--members"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(members(), true);
+    world.run(&["init", "alpha", "--registry", registry]);
+    assert_eq!(members(), true, "a re-init keeps it");
+    let (code, _, err) = world.run(&[
+        "init",
+        "alpha",
+        "--registry",
+        registry,
+        "--members",
+        "--deliver",
+        "hook-inbox",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    let raw = serde_json::json!({"team": "alpha", "members": "yes"});
+    assert!(agent_teams::model::parse_declaration(raw).is_err());
+}

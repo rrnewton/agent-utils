@@ -121,7 +121,7 @@ explicit rule.
 
 ### Messaging
 
-- `init FLEET (--registry R | --coordinator-self [--coordinator-pid PID])
+- `init FLEET (--registry R [--members] | --coordinator-self [--coordinator-pid PID])
   [--deliver agentctl-queue|hook-inbox|command] [--argv CMD...]
   [--accepts-from SENDER]... [--accepts-relay-from HUB]...` — declares this
   host's team. Re-running `--coordinator-self` from a new session refreshes
@@ -335,6 +335,19 @@ exact text to the root with `agentctl send`, the root sends it through
 agent-teams, and the root forwards replies and receipts back. A
 registered service isn't a workaround for an agent, and nobody should
 rename the lieutenant or edit declarations to get around the gate.
+
+### Teams whose every agent may speak (`members`)
+
+On a machine whose agents work for a coordinator elsewhere, a grant for each
+agent is only in the way. `init FLEET --registry R --members` (declaration key
+`"members": true`) is one standing grant: every running agent registered in R
+sends as itself and can be addressed with `--to-agent NAME`, and a reply goes
+back to the agent who wrote. All rules above stay the same, and the envelope
+looks like any speaker's. Mail that names nobody goes to the registry's
+designated coordinator, and so does, with a warning, mail for an agent that is
+unknown or not running. `accepts_from`, `may_send_to`, rates and the count of
+unsettled messages stay those of the whole team. Leave `members` out where only
+the coordinator should write to other teams.
 
 ### Receiving host (run by routes)
 
