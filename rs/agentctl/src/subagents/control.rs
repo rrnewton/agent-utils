@@ -7857,6 +7857,157 @@ pub fn render_tree(tree: &Value) -> String {
     out
 }
 
+/// The conversation selector (`--session-id`/`--resume` plus its value)
+/// a launch-spec tail carries, so a rewritten tail keeps the recorded
+/// conversation (#2558).
+fn spec_selector(spec: &Value) -> Vec<String> {
+    let Some(items) = spec["argv"].as_array() else {
+        return Vec::new();
+    };
+    let tail: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect();
+    for pair in tail.windows(2) {
+        if pair[0] == "--session-id" || pair[0] == "--resume" {
+            return pair.to_vec();
+        }
+    }
+    Vec::new()
+}
+
+/// `args_change.change` of an entry `agentctl set` logged by changing
+/// the override (#2558).
+const CHANGE_SET: &str = "set";
+/// `args_change.change` of an entry logged by `--clear-args`.
+const CHANGE_CLEAR: &str = "clear";
+/// `args_change` key set-effort adds (#2558 round 13): the operator chose
+/// a level after the last set, so a clear keeps it.
+pub(super) const EFFORT_SET_SINCE: &str = "effort_set_since";
+
+/// The effort a clear of `record`'s override restores (#2558 round-12
+/// MUST), or `None` to leave the effort alone. Only an entry logged by a
+/// SET is a source, and only while no set-effort ran since it and the
+/// record's effort still equals the level that set recorded: a clear's own
+/// entry never is, and a level chosen since is kept. The inner `None` is
+/// "no effort".
+fn effort_a_clear_restores(record: &AgentRecord) -> Option<Option<String>> {
+    record.args_override.as_ref()?;
+    let last = record.args_change.as_ref()?;
+    if last.get("change") != Some(&json!(CHANGE_SET))
+        || last.get(EFFORT_SET_SINCE) == Some(&json!(true))
+    {
+        return None;
+    }
+    if *last.get("reasoning_effort")? != json!(record.reasoning_effort) {
+        return None;
+    }
+    match last.get("effort_before_override")? {
+        Value::Null => Some(None),
+        Value::String(level) => Some(Some(level.clone())),
+        _ => None,
+    }
+}
+
+/// Rewrite a launch spec's tail to `program + selector + composed`,
+/// keeping what ran launchable by the spec replay (#2558).
+fn rewrite_spec_tail(record: &mut AgentRecord, composed: &[String]) {
+    let Some(spec) = record
+        .launch_spec
+        .as_mut()
+        .and_then(|spec| spec.as_object_mut())
+    else {
+        return;
+    };
+    let current = spec.get("argv").cloned().unwrap_or(Value::Null);
+    let selector = spec_selector(&current);
+    let mut argv = Vec::with_capacity(composed.len() + 3);
+    // A program element only when the first element is not a flag: some
+    // specs hold just the argument tail (selector first).
+    if let Some(program) = current
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|item| item.as_str())
+        .filter(|first| !first.starts_with('-'))
+    {
+        argv.push(Value::String(program.to_owned()));
+    }
+    argv.extend(selector.iter().cloned().map(Value::String));
+    argv.extend(
+        composed
+            .iter()
+            .filter(|item| !selector.contains(item))
+            .cloned()
+            .map(Value::String),
+    );
+    spec.insert("argv".to_owned(), Value::Array(argv));
+}
+
+/// One launch-argument change requested by `agentctl set` (#2558).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LaunchArgsChange {
+    /// Replace the whole argument vector.
+    Replace(Vec<String>),
+    /// Append one argument.
+    Add(String),
+    /// Remove one flag (and its value, for a value-taking flag).
+    Remove(String),
+    /// Clear the override, back to the launch profile's arguments.
+    Clear,
+}
+
+/// Flags that take the following token as their value; removing one
+/// removes the value with it so no orphan is left (#2558).
+const VALUE_TAKING_FLAGS: [&str; 8] = [
+    "--mcp-config",
+    "--model",
+    "--settings",
+    "--resume",
+    "--session-id",
+    "--add-dir",
+    "--permission-mode",
+    "--effort",
+];
+
+/// Flags whose value is every following non-flag token (`--mcp-config`
+/// and `--add-dir` accept several files): removing one removes them all.
+const MULTI_VALUE_FLAGS: [&str; 2] = ["--mcp-config", "--add-dir"];
+
+pub(crate) fn remove_launch_arg(argv: &[String], flag: &str) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut items = argv.iter().peekable();
+    let mut removed = false;
+    while let Some(item) = items.next() {
+        if item == flag {
+            removed = true;
+            if MULTI_VALUE_FLAGS.contains(&flag) {
+                // Every following non-flag token is a value of this flag.
+                while items.peek().is_some_and(|next| !next.starts_with('-')) {
+                    items.next();
+                }
+            } else if VALUE_TAKING_FLAGS.contains(&flag) {
+                if items.peek().is_some_and(|next| !next.starts_with('-')) {
+                    items.next();
+                }
+            } else if items.peek().is_some_and(|next| !next.starts_with('-')) {
+                return Err(fail(format!(
+                    "removing {flag:?} would orphan the value after it; rewrite the launch arguments with --args instead"
+                )));
+            }
+            continue;
+        }
+        if item.starts_with(&format!("{flag}=")) {
+            removed = true;
+            continue;
+        }
+        out.push(item.clone());
+    }
+    if !removed {
+        return Err(fail(format!("launch arguments do not contain {flag:?}")));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8327,155 +8478,4 @@ mod tests {
         );
         assert!(gone_path.is_file());
     }
-}
-
-/// The conversation selector (`--session-id`/`--resume` plus its value)
-/// a launch-spec tail carries, so a rewritten tail keeps the recorded
-/// conversation (#2558).
-fn spec_selector(spec: &Value) -> Vec<String> {
-    let Some(items) = spec["argv"].as_array() else {
-        return Vec::new();
-    };
-    let tail: Vec<String> = items
-        .iter()
-        .filter_map(|item| item.as_str().map(str::to_owned))
-        .collect();
-    for pair in tail.windows(2) {
-        if pair[0] == "--session-id" || pair[0] == "--resume" {
-            return pair.to_vec();
-        }
-    }
-    Vec::new()
-}
-
-/// `args_change.change` of an entry `agentctl set` logged by changing
-/// the override (#2558).
-const CHANGE_SET: &str = "set";
-/// `args_change.change` of an entry logged by `--clear-args`.
-const CHANGE_CLEAR: &str = "clear";
-/// `args_change` key set-effort adds (#2558 round 13): the operator chose
-/// a level after the last set, so a clear keeps it.
-pub(super) const EFFORT_SET_SINCE: &str = "effort_set_since";
-
-/// The effort a clear of `record`'s override restores (#2558 round-12
-/// MUST), or `None` to leave the effort alone. Only an entry logged by a
-/// SET is a source, and only while no set-effort ran since it and the
-/// record's effort still equals the level that set recorded: a clear's own
-/// entry never is, and a level chosen since is kept. The inner `None` is
-/// "no effort".
-fn effort_a_clear_restores(record: &AgentRecord) -> Option<Option<String>> {
-    record.args_override.as_ref()?;
-    let last = record.args_change.as_ref()?;
-    if last.get("change") != Some(&json!(CHANGE_SET))
-        || last.get(EFFORT_SET_SINCE) == Some(&json!(true))
-    {
-        return None;
-    }
-    if *last.get("reasoning_effort")? != json!(record.reasoning_effort) {
-        return None;
-    }
-    match last.get("effort_before_override")? {
-        Value::Null => Some(None),
-        Value::String(level) => Some(Some(level.clone())),
-        _ => None,
-    }
-}
-
-/// Rewrite a launch spec's tail to `program + selector + composed`,
-/// keeping what ran launchable by the spec replay (#2558).
-fn rewrite_spec_tail(record: &mut AgentRecord, composed: &[String]) {
-    let Some(spec) = record
-        .launch_spec
-        .as_mut()
-        .and_then(|spec| spec.as_object_mut())
-    else {
-        return;
-    };
-    let current = spec.get("argv").cloned().unwrap_or(Value::Null);
-    let selector = spec_selector(&current);
-    let mut argv = Vec::with_capacity(composed.len() + 3);
-    // A program element only when the first element is not a flag: some
-    // specs hold just the argument tail (selector first).
-    if let Some(program) = current
-        .as_array()
-        .and_then(|items| items.first())
-        .and_then(|item| item.as_str())
-        .filter(|first| !first.starts_with('-'))
-    {
-        argv.push(Value::String(program.to_owned()));
-    }
-    argv.extend(selector.iter().cloned().map(Value::String));
-    argv.extend(
-        composed
-            .iter()
-            .filter(|item| !selector.contains(item))
-            .cloned()
-            .map(Value::String),
-    );
-    spec.insert("argv".to_owned(), Value::Array(argv));
-}
-
-/// One launch-argument change requested by `agentctl set` (#2558).
-#[derive(Clone, Debug, PartialEq)]
-pub enum LaunchArgsChange {
-    /// Replace the whole argument vector.
-    Replace(Vec<String>),
-    /// Append one argument.
-    Add(String),
-    /// Remove one flag (and its value, for a value-taking flag).
-    Remove(String),
-    /// Clear the override, back to the launch profile's arguments.
-    Clear,
-}
-
-/// Flags that take the following token as their value; removing one
-/// removes the value with it so no orphan is left (#2558).
-const VALUE_TAKING_FLAGS: [&str; 8] = [
-    "--mcp-config",
-    "--model",
-    "--settings",
-    "--resume",
-    "--session-id",
-    "--add-dir",
-    "--permission-mode",
-    "--effort",
-];
-
-/// Flags whose value is every following non-flag token (`--mcp-config`
-/// and `--add-dir` accept several files): removing one removes them all.
-const MULTI_VALUE_FLAGS: [&str; 2] = ["--mcp-config", "--add-dir"];
-
-pub(crate) fn remove_launch_arg(argv: &[String], flag: &str) -> Result<Vec<String>> {
-    let mut out = Vec::with_capacity(argv.len());
-    let mut items = argv.iter().peekable();
-    let mut removed = false;
-    while let Some(item) = items.next() {
-        if item == flag {
-            removed = true;
-            if MULTI_VALUE_FLAGS.contains(&flag) {
-                // Every following non-flag token is a value of this flag.
-                while items.peek().is_some_and(|next| !next.starts_with('-')) {
-                    items.next();
-                }
-            } else if VALUE_TAKING_FLAGS.contains(&flag) {
-                if items.peek().is_some_and(|next| !next.starts_with('-')) {
-                    items.next();
-                }
-            } else if items.peek().is_some_and(|next| !next.starts_with('-')) {
-                return Err(fail(format!(
-                    "removing {flag:?} would orphan the value after it; rewrite the launch arguments with --args instead"
-                )));
-            }
-            continue;
-        }
-        if item.starts_with(&format!("{flag}=")) {
-            removed = true;
-            continue;
-        }
-        out.push(item.clone());
-    }
-    if !removed {
-        return Err(fail(format!("launch arguments do not contain {flag:?}")));
-    }
-    Ok(out)
 }

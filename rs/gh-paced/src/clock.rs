@@ -144,7 +144,7 @@ fn read_clock(id: libc::clockid_t) -> Option<f64> {
     };
     // SAFETY: clock_gettime writes one timespec through a valid, exclusive pointer.
     let rc = unsafe { libc::clock_gettime(id, &mut ts) };
-    (rc == 0).then(|| ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9)
+    (rc == 0).then_some(ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9)
 }
 
 /// A deterministic clock for tests: `sleep` advances the time instantly and is recorded.

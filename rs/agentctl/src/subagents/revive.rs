@@ -3821,7 +3821,7 @@ fn restore_queue_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
             shown_custody_error(&error, parent)
         ))
     };
-    agent::create_private_directory(parent, "queue directory", false, false).map_err(&cannot)?;
+    agent::create_private_directory(parent, "queue directory", false, false).map_err(cannot)?;
     let (temporary, mut file) =
         agent_queue::fsio::temporary_file(parent).map_err(|error| cannot(error.into()))?;
     let written = (|| -> io::Result<()> {
@@ -10253,7 +10253,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                             None,
                             true,
                         )
-                        .map_err(&naming)?;
+                        .map_err(naming)?;
                     self.refuse_archived_revive_strangers(agent_name, &exempt)
                         .map_err(|error| {
                             naming(self.named_switch_refusal_exempting(
@@ -10308,7 +10308,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         None,
                         true,
                     )
-                    .map_err(&name_entry)?;
+                    .map_err(name_entry)?;
             }
             self.refuse_archived_revive_strangers(agent_name, &archived_exempt)
                 .map_err(|error| {
@@ -10537,13 +10537,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let mut record = stored.clone();
             let carried = self
                 .rejudge_revive_edge_under_lifecycle(&mut record)
-                .map_err(&naming)?;
+                .map_err(naming)?;
             record.lifecycle = "running".to_owned();
             // The rename, the running mark and the launch all happen
             // under the lock the judgement was made under, and the
             // live revive judges the restored record once more before
             // it launches, so nothing here trusts a stale directory.
-            let destination = self.directory(agent_name).map_err(&naming)?;
+            let destination = self.directory(agent_name).map_err(naming)?;
             self.rename_archived_back(
                 &archived,
                 &destination,
@@ -10551,13 +10551,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &stored_bytes,
                 &record,
             )
-            .map_err(&naming)?;
+            .map_err(naming)?;
             // Reviving an archived record is an explicit start: a stop
             // recorded before the retire that archived it must not make
             // the revived wrapper exit at once (#2695).
             crate::headless::control::clear_stop_marker(&destination)
                 .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))
-                .map_err(&naming)?;
+                .map_err(naming)?;
             drop(binding);
             // No prior set exists on this path, and the result is the
             // caller's own, so the judgement has nowhere to travel.
@@ -10731,11 +10731,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let cell = captured.borrow();
             name_captured_in_error(error, &cell)
         };
-        strict_carry(&captured, &self.registry, &stored.token).map_err(&naming)?;
+        strict_carry(&captured, &self.registry, &stored.token).map_err(naming)?;
         let scope = self.record_switch_scope(&stored);
         let exempt = self
             .retire_loser_journals(&captured, agent_name, &stored.token, &scope, None, false)
-            .map_err(&naming)?;
+            .map_err(naming)?;
         // Both fences under binding and lifecycle, as the dry run
         // asks them (#3437 loser retirement). The stranger fence
         // alone can't see queue custody, since it exempts that
@@ -10781,7 +10781,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // leave its claim nothing to refuse.
             let mut running = stored.clone();
             running.lifecycle = "running".to_owned();
-            let destination = self.directory(agent_name).map_err(&naming)?;
+            let destination = self.directory(agent_name).map_err(naming)?;
             self.rename_archived_back(
                 &archived,
                 &destination,
@@ -10789,7 +10789,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &stored_bytes,
                 &running,
             )
-            .map_err(&naming)?;
+            .map_err(naming)?;
             // Custody's refusal rather than the fence's, read while
             // the locks still stand. The fence's sentence ends
             // "nothing was changed," which the rename has just made
@@ -10813,9 +10813,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut record = stored.clone();
         let carried = self
             .rejudge_revive_edge_under_lifecycle(&mut record)
-            .map_err(&naming)?;
+            .map_err(naming)?;
         record.lifecycle = "running".to_owned();
-        let destination = self.directory(agent_name).map_err(&naming)?;
+        let destination = self.directory(agent_name).map_err(naming)?;
         self.rename_archived_back(
             &archived,
             &destination,
@@ -10823,13 +10823,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &stored_bytes,
             &record,
         )
-        .map_err(&naming)?;
+        .map_err(naming)?;
         // Reviving an archived record is an explicit start: a stop recorded before the
         // retire that archived it must not make the revived wrapper exit at once (#2695).
         if record.is_headless() {
             crate::headless::control::clear_stop_marker(&destination)
                 .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))
-                .map_err(&naming)?;
+                .map_err(naming)?;
         }
         drop(held);
         drop(binding);
@@ -34611,7 +34611,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let registry = self.registry_text();
         let local = |edge: &super::control::Edge| Path::new(&edge.registry) == Path::new(&registry);
-        record.edge(super::control::MANAGED_BY).filter(&local)?;
+        record.edge(super::control::MANAGED_BY).filter(local)?;
         if let Ok(Some((designation, None))) =
             super::control::designated_record_from(&self.registry, readable)
         {
@@ -34623,7 +34623,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let mut seen = BTreeSet::from([record.name.clone()]);
         let mut current = record.clone();
-        while let Some(edge) = current.edge(super::control::MANAGED_BY).filter(&local) {
+        while let Some(edge) = current.edge(super::control::MANAGED_BY).filter(local) {
             let answering: Vec<&AgentRecord> = readable
                 .iter()
                 .filter(|other| other.answers_to(&edge.token))

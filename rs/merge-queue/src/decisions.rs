@@ -1408,7 +1408,7 @@ pub fn stats(decisions: &[Decision], since: DateTime<Utc>, until: DateTime<Utc>)
     }
     for outcomes in stats.success_by_width.values_mut() {
         let verdicts = outcomes.green + outcomes.red;
-        outcomes.success_rate = (verdicts > 0).then(|| outcomes.green as f64 / verdicts as f64);
+        outcomes.success_rate = (verdicts > 0).then_some(outcomes.green as f64 / verdicts as f64);
     }
     if !widths.is_empty() {
         stats.widths = Widths {
@@ -1445,7 +1445,7 @@ pub fn stats(decisions: &[Decision], since: DateTime<Utc>, until: DateTime<Utc>)
         });
     }
     stats.landed_per_validate_hour =
-        (stats.validate_hours > 0.0).then(|| stats.landed as f64 / stats.validate_hours);
+        (stats.validate_hours > 0.0).then_some(stats.landed as f64 / stats.validate_hours);
     latencies.sort_by(f64::total_cmp);
     stats.ready_to_land_s = Latency {
         count: latencies.len(),

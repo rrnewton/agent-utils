@@ -19269,7 +19269,7 @@ esac
         let ticks: u64 = fields.get(11)?.parse().ok()?;
         let ticks: u64 = ticks + fields.get(12)?.parse::<u64>().ok()?;
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        (hz > 0).then(|| ticks as f64 / hz as f64)
+        (hz > 0).then_some(ticks as f64 / hz as f64)
     }
 
     /// What the owner loop's thread is doing right now, from its own task entry: its scheduler
