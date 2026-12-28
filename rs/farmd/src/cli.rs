@@ -131,7 +131,7 @@ const DAEMON: JsonClass =
 const COMMANDS: &[Command] = &[
     row("quickstart", Audience::Learn, "install and run the local demo, limits first", Some("the demo and the Windows client, limits first"), &[], Tier::Top, DOCUMENT),
     row("userguide", Audience::Learn, "detailed rules, defaults, limits, and non-claims", Some("detailed rules, defaults, limits, and non-claims"), &[], Tier::Top, DOCUMENT),
-    row("token", Audience::Operators, "mint|mint-pairing|list|revoke|bind-worker-view tokens (hash stored, shown once)", None, &["mint", "mint-pairing", "list", "revoke", "bind-worker-view"], Tier::Adv, JsonClass::RefusesSome(&[("mint", "a minted token is a secret shown once in plain form, and it doesn't acquire a second machine-readable copy of itself here")])),
+    row("token", Audience::Operators, "mint|mint-pairing|approve|list|revoke|bind-worker-view tokens (hash stored, shown once)", None, &["mint", "mint-pairing", "approve", "list", "revoke", "bind-worker-view"], Tier::Adv, JsonClass::RefusesSome(&[("mint", "a minted token is a secret shown once in plain form, and it doesn't acquire a second machine-readable copy of itself here")])),
     row("image", Audience::Operators, "add|list|remove|trusted|public|private: container images the server hands out", None, &["add", "list", "remove", "trusted", "public", "private"], Tier::Adv, JsonClass::Answers),
     row("identity", Audience::Operators, "print the server public key clients pin (--server-key)", None, &[], Tier::Adv, JsonClass::Answers),
     row("serve", Audience::Operators, "queue server on numeric loopback or unix:/abs/path (+ --http-listen)", None, &[], Tier::Adv, DAEMON),
@@ -667,7 +667,7 @@ fn print_help(cmd: &str, text: &str) {
 /// carry a reading per platform, since what a Windows client can do
 /// with a socket, a unit, or an output name isn't what Linux does.
 const HELP: &[(&str, &str)] = &[
-        ("token", "farmd token bind-worker-view --state DIR --id CLIENT --worker WORKER\n  Give an existing dashboard client access to the running jobs on one\n  registered worker. Example: farmd token bind-worker-view --state state --id desktop --worker w1\nfarmd token mint --state DIR --id ID --role submitter|worker|client|admin\nfarmd token mint-pairing --state DIR --id ID --role ROLE [--ttl-secs 900]\n  Mint-pairing prints one JSON single-use pairing token with its expiry;\n  the installer redeems it once for a long-lived credential.\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n"),
+        ("token", "farmd token bind-worker-view --state DIR --id CLIENT --worker WORKER\n  Give an existing dashboard client access to the running jobs on one\n  registered worker. Example: farmd token bind-worker-view --state state --id desktop --worker w1\nfarmd token mint --state DIR --id ID --role submitter|worker|client|admin\nfarmd token mint-pairing --state DIR --id ID --role ROLE [--ttl-secs 900]\n    [--waiting]\nfarmd token approve --state DIR --id ID\n  With --waiting the computer may register, but gets no job, image or file\n  until you approve it. Look at who registered it before you do.\n  Mint-pairing prints one JSON single-use pairing token with its expiry;\n  the installer redeems it once for a long-lived credential.\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n"),
         ("image", "farmd image add --state DIR --archive FILE --unpacked-bytes N\n  Put a container image where workers can download it. Prepare it with:\n    podman tag IMAGE localhost/farm-image:TAG\n    podman save --format oci-archive -o FILE localhost/farm-image:TAG\n    podman image inspect --format '{{.Size}}' IMAGE   (this is N)\n  Prints the name a job uses as its image. Only registered workers of\n  trusted owners may download images or receive jobs that use them.\nfarmd image list --state DIR\nfarmd image remove --state DIR --digest HEX\nfarmd image trusted --state DIR [--owner LABEL --set NAME,NAME]\n  List current approvals or replace one approved owner's whole set of\n  registered workers. Use a private owner label and --set '' to revoke.\n  A new credential needs new approval. Only the server operator can do this.\nfarmd image public --state DIR --digest HEX\nfarmd image private --state DIR --digest HEX\n  Let every registered worker have this one image, or take that back. Check\n  first that it holds no weights, tokens or private files: a worker keeps\n  what it has downloaded.\n"),
         ("identity", "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n"),
         ("release", "farmd release --job ID [farm connection options]\n  Return the manually held job with ID from farmd queue to admission.\n  Example: farmd release --job job-000042 --backend-config farm.json\n\nfarmd release keygen --out FILE\nfarmd release sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...\n  Offline Ed25519 release signing (separate from the live server's transport\n  identity.key). keygen writes a mode-600 private key to FILE and prints its\n  64-hex public key for pinning in client/worker release_keys and portal\n  --release-key. sign hashes each release binary in DIR and writes a pre-signed\n  DIR/releases.json; farmd serve never signs releases itself.\n"),
@@ -1252,25 +1252,41 @@ fn run(args: &[String], json: bool, via_adv: bool) -> Result<i32, String> {
         "token" => {
             match rest.first().map(|s| s.as_str()) {
                 Some("mint") => {
-                    let o = parse_opts(&rest[1..], &["state", "id", "role"], &[])?;
+                    let o = parse_opts(&rest[1..], &["state", "id", "role"], &["waiting"])?;
                     println!(
                         "{}",
-                        server::mint(Path::new(o.req("state")?), o.req("id")?, o.req("role")?)?
+                        server::mint_token(
+                            Path::new(o.req("state")?),
+                            o.req("id")?,
+                            o.req("role")?,
+                            o.flag("waiting")
+                        )?
                     );
                 }
                 Some("mint-pairing") => {
-                    let o = parse_opts(&rest[1..], &["state", "id", "role", "ttl-secs"], &[])?;
+                    let o = parse_opts(&rest[1..], &["state", "id", "role", "ttl-secs"], &["waiting"])?;
                     let ttl = o.num("ttl-secs", 900)?;
-                    let (pairing_token, expires_ms) = server::mint_pairing(
+                    let (pairing_token, expires_ms) = server::mint_pairing_token(
                         Path::new(o.req("state")?),
                         o.req("id")?,
                         o.req("role")?,
                         ttl,
+                        o.flag("waiting"),
                     )?;
                     println!(
                         "{}",
                         json!({"pairing_token": pairing_token, "expires_ms": expires_ms})
                     );
+                }
+                Some("approve") => {
+                    let o = parse_opts(&rest[1..], &["state", "id"], &[])?;
+                    let id = o.req("id")?;
+                    server::token_approve(Path::new(o.req("state")?), id)?;
+                    if json {
+                        print(&json!({"schema": "farmd/token-approve/v1", "id": id, "approved": true}));
+                    } else {
+                        println!("approved {id}");
+                    }
                 }
                 Some("bind-worker-view") => {
                     let o = parse_opts(&rest[1..], &["state", "id", "worker"], &[])?;
@@ -1501,8 +1517,13 @@ fn run(args: &[String], json: bool, via_adv: bool) -> Result<i32, String> {
             }
             let cfg = worker::load_config(config)?;
             if o.flag("show-report") {
-                let report = crate::self_report::SelfReport::last(&cfg.state_dir)?
+                let mut report = crate::self_report::SelfReport::last(&cfg.state_dir)?
                     .unwrap_or_else(|| crate::self_report::SelfReport::observe(&cfg, Default::default()));
+                if report.disk_encrypted == "unknown" {
+                    // This look may take a few seconds; the worker's own runs beside its work.
+                    let (encrypted, laptop) = crate::self_report::look_at_drive(&cfg.state_dir);
+                    (report.disk_encrypted, report.laptop) = (encrypted.into(), laptop);
+                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -7666,7 +7687,7 @@ mod tests {
         );
         assert_eq!(
             command("token").unwrap().subcommands,
-            &["mint", "mint-pairing", "list", "revoke", "bind-worker-view"][..]
+            &["mint", "mint-pairing", "approve", "list", "revoke", "bind-worker-view"][..]
         );
         assert_eq!(
             command("install").unwrap().subcommands,

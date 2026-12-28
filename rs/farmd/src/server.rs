@@ -24,6 +24,7 @@ pub(crate) fn dirs(state: &Path) -> Result<(), String> {
         "logs",
         "workers",
         "tokens",
+        WAITING,
         "pairings",
         "staging",
         "priorities",
@@ -1029,16 +1030,30 @@ struct PairingRecord {
     id: String,
     role: String,
     expires_ms: u64,
+    /// The computer starts out waiting for the operator's approval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    waiting: bool,
 }
 
-/// Mint a single-use, time-bounded pairing token stored under `pairings/`.
-/// The installer redeems it once over `/farm-api/v1/redeem` for a long-lived
-/// client credential.
+/// [`mint_pairing_token`] for a computer the operator already trusts.
 pub fn mint_pairing(
     state: &Path,
     id: &str,
     role: &str,
     ttl_secs: u64,
+) -> Result<(String, u64), String> {
+    mint_pairing_token(state, id, role, ttl_secs, false)
+}
+
+/// Mint a single-use, time-bounded pairing token stored under `pairings/`.
+/// The installer redeems it once over `/farm-api/v1/redeem` for a long-lived
+/// client credential, which opens nothing before [`token_approve`] if `waiting`.
+pub fn mint_pairing_token(
+    state: &Path,
+    id: &str,
+    role: &str,
+    ttl_secs: u64,
+    waiting: bool,
 ) -> Result<(String, u64), String> {
     if !safe_id(id) {
         return Err(format!("bad-id: {id:?}"));
@@ -1084,6 +1099,7 @@ pub fn mint_pairing(
         id: id.into(),
         role: role.into(),
         expires_ms,
+        waiting,
     };
     let hash = sha256_hex(pairing_token.as_bytes());
     let path = state.join("pairings").join(format!("{hash}.json"));
@@ -1146,15 +1162,29 @@ pub fn redeem_pairing(
         role: rec.role.clone(),
         sha256: sha256_hex(token.as_bytes()),
     };
+    let path = if rec.waiting {
+        state.join(WAITING).join(format!("{}.json", rec.id))
+    } else {
+        tok_path
+    };
+    dirs(state)?;
     atomic_write(
-        &tok_path,
+        &path,
         serde_json::to_string_pretty(&trec).unwrap().as_bytes(),
     )?;
+    if rec.waiting {
+        announce_registration(&rec.id, &rec.role);
+    }
     Ok((token, rec.id, rec.role))
 }
 
 /// Mint a 256-bit token, store only its hash, and return it once.
 pub fn mint(state: &Path, id: &str, role: &str) -> Result<String, String> {
+    mint_token(state, id, role, false)
+}
+
+/// As [`mint`]; a `waiting` token opens nothing before [`token_approve`].
+pub fn mint_token(state: &Path, id: &str, role: &str, waiting: bool) -> Result<String, String> {
     if !safe_id(id) {
         return Err(format!("bad-id: {id:?}"));
     }
@@ -1176,10 +1206,18 @@ pub fn mint(state: &Path, id: &str, role: &str) -> Result<String, String> {
         role: role.into(),
         sha256: sha256_hex(token.as_bytes()),
     };
+    let path = if waiting {
+        state.join(WAITING).join(format!("{id}.json"))
+    } else {
+        path
+    };
     atomic_write(
         &path,
         serde_json::to_string_pretty(&rec).unwrap().as_bytes(),
     )?;
+    if waiting {
+        announce_registration(id, role);
+    }
     Ok(token)
 }
 
@@ -1287,7 +1325,17 @@ pub fn token_revoke(state: &Path, id: &str) -> Result<(), String> {
             }
         }
     }
-    std::fs::remove_file(&path).map_err(|e| format!("token-unknown: {id}: {e}"))?;
+    let waiting = state.join(WAITING).join(format!("{id}.json"));
+    let waited = waiting.exists();
+    if waited {
+        std::fs::remove_file(&waiting).map_err(|e| format!("token-revoke: {id}: {e}"))?;
+        std::fs::File::open(state.join(WAITING))
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("token-revoke-sync: {e}"))?;
+    }
+    if path.exists() || !waited {
+        std::fs::remove_file(&path).map_err(|e| format!("token-unknown: {id}: {e}"))?;
+    }
     // A revoke a crash resurrects is no revoke.
     std::fs::File::open(state.join("tokens"))
         .and_then(|f| f.sync_all())
@@ -1332,8 +1380,101 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Tokens of computers that registered themselves and that the operator has
+/// not approved yet. They are kept apart from `tokens`, so that every request,
+/// also to an older server, refuses them unless it asks for them by name.
+const WAITING: &str = "waiting";
+
+fn waiting_records(state: &Path) -> Result<Vec<TokenRecord>, String> {
+    let dir = state.join(WAITING);
+    if !dir.is_dir() {
+        return Ok(vec![]);
+    }
+    checked(load_dir(&dir)?, |t: &TokenRecord| &t.id, validate_token)
+}
+
+/// Ids that wait for [`token_approve`], sorted.
+pub(crate) fn waiting_ids(state: &Path) -> Result<Vec<String>, String> {
+    let mut ids: Vec<String> = waiting_records(state)?.into_iter().map(|t| t.id).collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// Let a registered computer in. Its token replaces an older one of that id.
+pub fn token_approve(state: &Path, id: &str) -> Result<(), String> {
+    if !safe_id(id) {
+        return Err(format!("bad-id: {id:?}"));
+    }
+    let _lock = txn_lock(state)?;
+    if !waiting_records(state)?.iter().any(|t| t.id == id) {
+        return Err(format!("not-waiting: {id}"));
+    }
+    let file = format!("{id}.json");
+    std::fs::rename(
+        state.join(WAITING).join(&file),
+        state.join("tokens").join(&file),
+    )
+    .map_err(|e| format!("token-approve: {e}"))?;
+    for dir in ["tokens", WAITING] {
+        std::fs::File::open(state.join(dir))
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("token-approve-sync: {e}"))?;
+    }
+    Ok(())
+}
+
+fn announce_registration(id: &str, role: &str) {
+    eprintln!("farmd serve: NEW COMPUTER REGISTERED, waiting for approval: {id} ({role})");
+}
+
+/// Labels that only the operator gives: `<state>/reserved-labels.json` maps a
+/// label to the ids that carry it. Jobs find their machine by label, so a
+/// computer must not name itself, say, a build machine. A list that can't be
+/// read lets nobody carry any label.
+fn granted_labels(state: &Path, id: &str, labels: &mut Vec<String>) {
+    let path = state.join("reserved-labels.json");
+    let reserved = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => Err(e.to_string()),
+        Ok(raw) => serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&raw)
+            .map_err(|e| e.to_string()),
+    };
+    match reserved {
+        Ok(r) => labels.retain(|l| r.get(l).is_none_or(|ids| ids.iter().any(|i| i == id))),
+        Err(e) => {
+            eprintln!("farmd serve: {}: {e}; no labels accepted", path.display());
+            labels.clear();
+        }
+    }
+}
+
+/// The holder of a token that may use the farm.
 /// Identity and role come from the credential, never from a payload field.
 fn authenticate(state: &Path, token: &Option<String>) -> Result<TokenRecord, String> {
+    match identify(state, token)? {
+        (who, false) => Ok(who),
+        (who, true) => Err(format!(
+            "waiting-for-approval: {} is registered, but the farm's operator has not approved it yet",
+            who.id
+        )),
+    }
+}
+
+/// As [`authenticate`], but `ping` also answers a computer that waits, so that
+/// its installer can tell a working connection from a broken one.
+fn authenticate_for(
+    state: &Path,
+    token: &Option<String>,
+    verb: &str,
+) -> Result<TokenRecord, String> {
+    if verb == "ping" {
+        return identify(state, token).map(|(who, _)| who);
+    }
+    authenticate(state, token)
+}
+
+/// Whose token this is, and whether it still waits for approval.
+fn identify(state: &Path, token: &Option<String>) -> Result<(TokenRecord, bool), String> {
     let token = token
         .as_deref()
         .filter(|t| !t.is_empty())
@@ -1342,7 +1483,12 @@ fn authenticate(state: &Path, token: &Option<String>) -> Result<TokenRecord, Str
     let mut found = None;
     for rec in token_records(state)? {
         if ct_eq(&rec.sha256, &hash) {
-            found = Some(rec);
+            found = Some((rec, false));
+        }
+    }
+    for rec in waiting_records(state)? {
+        if found.is_none() && ct_eq(&rec.sha256, &hash) {
+            found = Some((rec, true));
         }
     }
     found.ok_or_else(|| "bad-token: token not recognised".to_string())
@@ -1972,6 +2118,15 @@ fn explain(
         .filter(|w| static_fit(&w.ad, &j.spec, &j.submitter))
         .collect();
     if fitting.is_empty() {
+        // The owners' lists come first: no label or size would help this job.
+        if workers.iter().all(|w| {
+            !w.ad.allowed_submitters.is_empty() && !w.ad.allowed_submitters.contains(&j.submitter)
+        }) {
+            return format!(
+                "waits: no machine takes this team's jobs ({} is on no machine's allowed_submitters)",
+                j.submitter
+            );
+        }
         return format!(
             "no eligible worker: profile {} class {} needs {} cpus ({} millicores) network {} {} memory_bytes {} disk_bytes labels {:?}",
             j.spec.profile, j.spec.class, j.spec.resources.cpus, j.spec.resources.millicores(), j.spec.network, j.spec.resources.memory_bytes, j.spec.resources.disk_bytes, j.spec.requirements
@@ -2572,7 +2727,7 @@ fn handle_htcondor_gateway(
     timeout: Duration,
 ) -> Result<(Value, Outgoing), String> {
     use crate::scheduler::Scheduler as _;
-    let who = authenticate(state, &req.token)?;
+    let who = authenticate_for(state, &req.token, &req.verb)?;
     let sched = crate::htcondor::HtCondorScheduler::new(hc_cfg.clone());
     let scoped_queue = req.verb == "queue" && who.role == "client";
     match req.verb.as_str() {
@@ -2789,10 +2944,11 @@ fn handle(
     if let Some(ref hc_cfg) = cfg.htcondor_backend {
         return handle_htcondor_gateway(hc_cfg, &cfg.state, req, lock_wait);
     }
-    let _lock = txn_lock_wait(&cfg.state, lock_wait)?;
+    let _lock = txn_lock_wait(&cfg.state, lock_wait).map_err(busy)?;
+    let _held = LockHeld(req.verb.clone(), Instant::now());
     // Re-authenticated under the lock: a token revoked while its blob
     // was arriving or staging does not transact.
-    let who = authenticate(&cfg.state, &req.token)?;
+    let who = authenticate_for(&cfg.state, &req.token, &req.verb)?;
     let now = now_ms();
     let mut all = jobs(&cfg.state)?;
     let scoped_queue = req.verb == "queue" && who.role == "client";
@@ -3242,6 +3398,7 @@ fn handle(
             role(&who, "claim", &["worker"])?;
             let ClaimBody { mut ad } = parse(req.body, "claim")?;
             validate_ad(&ad)?;
+            granted_labels(&cfg.state, &who.id, &mut ad.labels);
             // The server's own running attempts bound the advertisement:
             // a restarted or lying worker cannot reclaim capacity it still
             // holds, claim beside its exclusive job, or inflate free space.
@@ -3756,13 +3913,19 @@ fn fleet_view(
         return Err("bad-category: 1 to 64 of a-z A-Z 0-9 . _ -".into());
     }
     match body.view.as_str() {
-        "now" => Ok(crate::fleet::now_view(all, workers, now, |w| {
-            fresh(cfg, w, now)
-        })),
+        "now" => {
+            let mut v = crate::fleet::now_view(all, workers, now, |w| fresh(cfg, w, now));
+            v["waiting_for_approval"] = json!(waiting_ids(&cfg.state)?);
+            Ok(v)
+        }
         "machines" => crate::fleet::machines(&cfg.state, workers, now),
-        "summary" => Ok(crate::fleet::summary(all, workers, now, |w, j| {
-            static_fit(&w.ad, &j.spec, &j.submitter)
-        })),
+        "summary" => {
+            let mut v = crate::fleet::summary(all, workers, now, |w, j| {
+                static_fit(&w.ad, &j.spec, &j.submitter)
+            });
+            v["waiting_for_approval"] = json!(waiting_ids(&cfg.state)?);
+            Ok(v)
+        }
         "load" => crate::fleet::load_view(&cfg.state, now, body.hours),
         "jobs" => {
             crate::fleet::jobs_view(&cfg.state, all, now, body.hours, body.category.as_deref())
@@ -4207,6 +4370,20 @@ fn count_refusal(why: &str) {
         eprintln!("{line}");
     }
 }
+/// Writes to the log which request kept all others waiting for over a second.
+struct LockHeld(String, Instant);
+impl Drop for LockHeld {
+    fn drop(&mut self) {
+        let held = self.1.elapsed();
+        if held > Duration::from_secs(1) {
+            eprintln!(
+                "farmd serve: one {} request kept the farm waiting for {} ms",
+                self.0,
+                held.as_millis()
+            );
+        }
+    }
+}
 fn busy(why: String) -> String {
     count_refusal(&why);
     why
@@ -4309,7 +4486,7 @@ fn connection(
         let (roles, blob_cap) =
             verb_caps(cfg, &h.verb).ok_or_else(|| format!("unknown-verb: {}", h.verb))?;
         // Authenticate, authorise, and cap before body or blob bytes.
-        let who = authenticate(&cfg.state, &h.token)?;
+        let who = authenticate_for(&cfg.state, &h.token, &h.verb)?;
         role(&who, &h.verb, roles)?;
         if h.body_len > REQUEST_BODY_CAP {
             return Err(format!(
@@ -4400,11 +4577,7 @@ fn connection(
                 })?,
             None => Duration::from_millis(phase_ms),
         };
-        let (body, out) = handle(cfg, req, blob, lock_wait).inspect_err(|e| {
-            if e.starts_with("transaction-lock-timeout") {
-                count_refusal(e);
-            }
-        })?;
+        let (body, out) = handle(cfg, req, blob, lock_wait)?;
         Ok((body, out.materialize()?))
     })();
     let (ok, error, body, blob) = match result {
@@ -5133,8 +5306,9 @@ fn handle_http_conn<S: Read + Write>(
         }
         ("POST", "/wire") => {
             let tok = (!bearer_token.is_empty()).then(|| bearer_token.clone());
-            let who = match authenticate(&cfg.state, &tok) {
-                Ok(w) => w,
+            // Here only for the size of the body; `handle` decides by verb.
+            let who = match identify(&cfg.state, &tok) {
+                Ok((w, _)) => w,
                 Err(e) => {
                     let status = if limits.auth_fail.allow(&client_ip) {
                         401
@@ -5521,6 +5695,69 @@ fn handle_http_conn<S: Read + Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_computer_that_registered_itself_gets_nothing_before_approval() {
+        let state = std::env::temp_dir().join(format!("farmd-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let ours = Some(mint(&state, "ours", "worker").unwrap());
+        let direct = Some(mint_token(&state, "new-pc", "worker", true).unwrap());
+        let (code, _) = mint_pairing_token(&state, "laptop", "client", 300, true).unwrap();
+        let (paired, id, role) = redeem_pairing(&state, &code).unwrap();
+        assert_eq!((id.as_str(), role.as_str()), ("laptop", "client"));
+        let paired = Some(paired);
+
+        assert_eq!(authenticate(&state, &ours).unwrap().id, "ours");
+        assert_eq!(waiting_ids(&state).unwrap(), ["laptop", "new-pc"]);
+        for tok in [&direct, &paired] {
+            for verb in [
+                "claim", "queue", "get-blob", "get-image", "releases", "submit", "status",
+            ] {
+                let err = authenticate_for(&state, tok, verb).unwrap_err();
+                assert!(err.starts_with("waiting-for-approval:"), "{verb}: {err}");
+            }
+            authenticate_for(&state, tok, "ping").unwrap();
+        }
+        // Not a token of the farm in the eyes of anything that lists or trusts them.
+        assert_eq!(token_list(&state).unwrap().len(), 1);
+
+        token_approve(&state, "new-pc").unwrap();
+        assert_eq!(authenticate(&state, &direct).unwrap().role, "worker");
+        assert!(token_approve(&state, "new-pc").is_err());
+        assert!(token_approve(&state, "../tokens/ours").is_err());
+
+        // A known id that registers again keeps working until the new token is approved.
+        let (code, _) = mint_pairing_token(&state, "ours", "worker", 300, true).unwrap();
+        let again = Some(redeem_pairing(&state, &code).unwrap().0);
+        authenticate(&state, &ours).unwrap();
+        authenticate(&state, &again).unwrap_err();
+        token_approve(&state, "ours").unwrap();
+        authenticate(&state, &again).unwrap();
+        authenticate(&state, &ours).unwrap_err();
+
+        token_revoke(&state, "laptop").unwrap();
+        assert!(authenticate_for(&state, &paired, "ping").is_err());
+        assert!(token_revoke(&state, "laptop").is_err());
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn a_reserved_label_is_the_operators_to_give() {
+        let state = std::env::temp_dir().join(format!("farmd-labels-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let of = |id: &str| {
+            let mut l = vec!["build".to_string(), "linux".to_string()];
+            granted_labels(&state, id, &mut l);
+            l.join(" ")
+        };
+        assert_eq!(of("anyone"), "build linux");
+        let file = state.join("reserved-labels.json");
+        std::fs::write(&file, r#"{"build": ["ours"]}"#).unwrap();
+        assert_eq!((of("ours"), of("anyone")), ("build linux".into(), "linux".into()));
+        std::fs::write(&file, r#"{"build": "ours"}"#).unwrap();
+        assert_eq!(of("ours"), "");
+        std::fs::remove_dir_all(&state).unwrap();
+    }
 
     #[test]
     fn refusals_are_counted_in_one_line_a_minute() {
@@ -5910,6 +6147,16 @@ mod tests {
         };
         let cold = job("job-cold", 1, "boxed", 0);
         let warm = job("job-warm", 2, "plain", now);
+        // Every owner's list leaves this team out: that comes before any other reason.
+        let mut closed = ad.clone();
+        closed.allowed_submitters = vec!["others".into()];
+        let one = vec![WorkerRecord {
+            id: "w1".into(),
+            last_seen_ms: now,
+            ad: closed,
+        }];
+        let said = explain(&cfg, &warm, std::slice::from_ref(&warm), &one, now);
+        assert!(said.starts_with("waits: no machine takes this team's jobs (me "), "{said}");
         let workers = |ad: Advertisement| {
             vec![WorkerRecord {
                 id: "w1".into(),

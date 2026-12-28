@@ -24,6 +24,13 @@ const UPDATE_OUTCOMES: [&str; 6] = [
     "off",
 ];
 
+/// What [`SelfReport::disk_encrypted`] can say.
+const ENCRYPTED: [&str; 3] = ["yes", "no", "unknown"];
+
+fn unknown() -> String {
+    "unknown".into()
+}
+
 /// The most recent update check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCheck {
@@ -67,6 +74,13 @@ pub struct SelfReport {
     pub podman: bool,
     /// Whether this Linux runs inside Windows.
     pub wsl: bool,
+    /// Whether the drive with the farm's data is encrypted, so that a thief
+    /// cannot read it: `yes | no | unknown`. Older workers don't say.
+    #[serde(default = "unknown")]
+    pub disk_encrypted: String,
+    /// Whether it has a battery, so that it is easily carried away.
+    #[serde(default)]
+    pub laptop: bool,
 }
 
 impl SelfReport {
@@ -102,6 +116,7 @@ impl SelfReport {
             .as_ref()
             .and_then(|o| o.binary.as_deref())
             .unwrap_or("podman");
+        let drive = last_seen_drive(&cfg.state_dir);
         SelfReport {
             version: env!("CARGO_PKG_VERSION").into(),
             update: if cfg.auto_update {
@@ -115,6 +130,8 @@ impl SelfReport {
             release_key: !cfg.release_keys.is_empty(),
             podman: answers(podman, Duration::from_secs(10)),
             wsl: is_wsl(Path::new("/proc/sys/kernel/osrelease")),
+            disk_encrypted: drive.0.into(),
+            laptop: drive.1,
         }
     }
 
@@ -126,12 +143,21 @@ impl SelfReport {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
             && UPDATE_OUTCOMES.contains(&self.update.outcome.as_str())
+            && ENCRYPTED.contains(&self.disk_encrypted.as_str())
     }
 
     /// The step without which this machine runs no container job.
     #[cfg(not(windows))]
     pub(crate) fn blocks_jobs(&self) -> Option<&'static str> {
         (!self.podman).then_some("This computer can't run farm jobs yet, because Podman is missing. Install it with: sudo apt install podman")
+    }
+
+    /// Why this machine takes no job, although it could: a laptop that is
+    /// stolen gives away everything on a drive that is not encrypted.
+    #[cfg(not(windows))]
+    pub(crate) fn at_risk(&self) -> Option<&'static str> {
+        (self.laptop && self.disk_encrypted == "no")
+            .then_some("laptop without drive encryption, so it gets no jobs")
     }
 
     /// What is missing, each with the one step that fixes it.
@@ -141,8 +167,153 @@ impl SelfReport {
         if !self.release_key {
             steps.push("This computer doesn't update itself, because the farm's release key is missing. Open the farm page, get a new connection code and run its setup command again.");
         }
+        if self.wsl && self.disk_encrypted == "no" {
+            steps.push(TURN_ON_ENCRYPTION);
+        } else if self.at_risk().is_some() {
+            steps.push("This laptop gets no farm jobs, because its drive is not encrypted. Linux encrypts a drive when it is set up new (LUKS).");
+        } else if self.laptop && self.disk_encrypted == "unknown" {
+            steps.push("This laptop could not find out whether its drive is encrypted. Please look: in Windows under Settings, Privacy & security, Device encryption; in Linux with lsblk, which then shows a line of type crypt. Without encryption a thief could read everything on it.");
+        }
         steps
     }
+}
+
+#[cfg(not(windows))]
+const TURN_ON_ENCRYPTION: &str = "The Windows drive with the farm's data is not encrypted, so a thief could read everything on it. In Windows, open Settings, Privacy & security, Device encryption, and turn it on (Windows Pro: search for Manage BitLocker). First save the recovery key outside this computer, for example in your Microsoft account or on paper: without it you could lose your files.";
+
+/// The last look at the drive. A new one runs beside the caller, because
+/// Windows can take seconds to answer; until the first ends it is `unknown`.
+#[cfg(not(windows))]
+fn last_seen_drive(state: &Path) -> Drive {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<(Instant, Drive)>> = Mutex::new(None);
+    const FRESH: Duration = Duration::from_secs(3600);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let last = seen.map_or(("unknown", false), |(_, d)| d);
+    if seen.is_none_or(|(at, _)| at.elapsed() >= FRESH) {
+        *seen = Some((Instant::now(), last));
+        let state = state.to_path_buf();
+        std::thread::spawn(move || {
+            let now = look_at_drive(&state);
+            *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), now));
+        });
+    }
+    last
+}
+
+/// Whether the drive is encrypted, and whether the computer has a battery.
+#[cfg(not(windows))]
+type Drive = (&'static str, bool);
+
+/// Whether the drive under `state` is encrypted. Anything unclear is `unknown`,
+/// never `yes`. Changes nothing.
+#[cfg(not(windows))]
+pub(crate) fn look_at_drive(state: &Path) -> Drive {
+    if !is_wsl(Path::new("/proc/sys/kernel/osrelease")) {
+        let state = state.to_string_lossy();
+        let encrypted = said("findmnt", &["-nvo", "SOURCE", "--target", &state], "/")
+            .and_then(|dev| said("lsblk", &["-snro", "TYPE", dev.trim()], "/"))
+            .map_or("unknown", |types| linux_answer(&types));
+        return (encrypted, has_battery(Path::new("/sys/class/power_supply")));
+    }
+    // `\\wsl.localhost\NAME\`: a service has no other way to learn the name.
+    let Some(name) = said("wslpath", &["-w", "/"], "/")
+        .and_then(|p| p.trim().split('\\').nth(3).map(str::to_string))
+        .filter(|n| {
+            !n.is_empty()
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_. ".contains(c))
+        })
+    else {
+        return ("unknown", false);
+    };
+    let ask = WINDOWS_ASK.replace("NAME", &name);
+    let utf16: Vec<u8> = ask.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    use base64::Engine;
+    said(
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-OutputFormat",
+            "Text",
+            "-EncodedCommand",
+            &base64::engine::general_purpose::STANDARD.encode(utf16),
+        ],
+        "/mnt/c/Windows",
+    )
+    .map_or(("unknown", false), |s| windows_answer(&s))
+}
+
+/// A battery of the computer itself, not of a mouse or a headset.
+#[cfg(not(windows))]
+fn has_battery(supplies: &Path) -> bool {
+    let read = |p: &Path, name: &str| std::fs::read_to_string(p.join(name)).unwrap_or_default();
+    std::fs::read_dir(supplies).is_ok_and(|all| {
+        all.flatten().any(|e| {
+            read(&e.path(), "type").trim() == "Battery" && read(&e.path(), "scope").trim() != "Device"
+        })
+    })
+}
+
+/// Asks Explorer about the drive that holds this distribution's disk file.
+/// `Get-BitLockerVolume`, the documented way, needs an administrator.
+#[cfg(not(windows))]
+const WINDOWS_ASK: &str = r#"$ProgressPreference='SilentlyContinue'
+$k = Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss | Where-Object { $_.GetValue('DistributionName') -eq 'NAME' }
+$d = $k.GetValue('BasePath') -replace '^\\\\\?\\',''
+$v = (New-Object -ComObject Shell.Application).NameSpace($d.Substring(0,2) + '\').Self.ExtendedProperty('System.Volume.BitLockerProtection')
+"farm-drive=$v"
+"farm-batteries=$(@(Get-CimInstance Win32_Battery).Count)""#;
+
+/// 1 is on. 2 is off, 3 and 4 are on the way, and 5 is suspended: the key
+/// then lies readable on the drive. No answer and any other number say nothing.
+#[cfg(not(windows))]
+fn windows_answer(text: &str) -> Drive {
+    let of = |name| text.lines().find_map(|l| l.trim().strip_prefix(name));
+    let encrypted = match of("farm-drive=") {
+        Some("1") => "yes",
+        Some("2" | "3" | "4" | "5") => "no",
+        _ => "unknown",
+    };
+    let batteries = of("farm-batteries=").and_then(|n| n.parse::<u32>().ok());
+    (encrypted, batteries.is_some_and(|n| n > 0))
+}
+
+/// `lsblk` names every layer below a file system; one of them must be `crypt`.
+#[cfg(not(windows))]
+fn linux_answer(types: &str) -> &'static str {
+    if types.lines().any(|t| t.trim() == "crypt") {
+        "yes"
+    } else if types.lines().any(|t| t.trim() == "disk") {
+        "no"
+    } else {
+        "unknown"
+    }
+}
+
+/// What a program prints when it succeeds within 30 seconds.
+#[cfg(not(windows))]
+fn said(program: &str, args: &[&str], dir: &str) -> Option<String> {
+    use std::io::Read;
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let ok = succeeds(&mut child, Duration::from_secs(30));
+    let mut text = String::new();
+    // Far below a pipe's size, so nothing waits for this read.
+    child
+        .stdout
+        .take()?
+        .take(4096)
+        .read_to_string(&mut text)
+        .ok()?;
+    ok.then_some(text)
 }
 
 /// Whether `PROGRAM --version` succeeds within `bound`.
@@ -157,6 +328,12 @@ fn answers(program: &str, bound: Duration) -> bool {
     else {
         return false;
     };
+    succeeds(&mut child, bound)
+}
+
+/// Whether the program ends well within `bound`; it is stopped if not.
+#[cfg(not(windows))]
+fn succeeds(child: &mut std::process::Child, bound: Duration) -> bool {
     let deadline = Instant::now() + bound;
     loop {
         match child.try_wait() {
@@ -187,6 +364,8 @@ mod tests {
             release_key,
             podman,
             wsl: false,
+            disk_encrypted: "yes".into(),
+            laptop: false,
         }
     }
 
@@ -195,7 +374,18 @@ mod tests {
         let v = serde_json::to_value(report(true, true)).unwrap();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["podman", "release_key", "update", "version", "wsl"]);
+        assert_eq!(
+            keys,
+            [
+                "disk_encrypted",
+                "laptop",
+                "podman",
+                "release_key",
+                "update",
+                "version",
+                "wsl"
+            ]
+        );
         assert_eq!(v["update"], serde_json::json!({"outcome": "not-checked"}));
     }
 
@@ -224,6 +414,55 @@ mod tests {
         let key = report(true, false).next_steps();
         assert!(key.len() == 1 && key[0].contains("new connection code"));
         assert_eq!(report(false, false).next_steps().len(), 2);
+        let mut open = report(true, true);
+        open.disk_encrypted = "no".into();
+        assert!(open.next_steps().is_empty(), "a server in a data centre");
+        open.wsl = true;
+        assert!(open.next_steps()[0].contains("recovery key"));
+        assert_eq!(open.at_risk(), None, "a desktop computer is only warned");
+        open.laptop = true;
+        assert!(open.at_risk().is_some() && open.next_steps().len() == 1);
+        open.wsl = false;
+        assert!(open.next_steps()[0].contains("LUKS"));
+        open.disk_encrypted = "unknown".into();
+        assert!(open.at_risk().is_none() && open.next_steps()[0].contains("Please look"));
+        open.laptop = false;
+        assert!(open.next_steps().is_empty());
+    }
+
+    #[test]
+    fn only_a_clear_answer_counts_as_encrypted() {
+        for (text, want) in [
+            ("farm-drive=1\r\n", "yes"),
+            ("noise\r\nfarm-drive=2\r\n", "no"),
+            ("farm-drive=5\r\n", "no"),
+            ("farm-drive=0\r\n", "unknown"),
+            ("farm-drive=\r\n", "unknown"),
+            ("farm-drive=11\r\n", "unknown"),
+            ("", "unknown"),
+        ] {
+            assert_eq!(windows_answer(text), (want, false), "{text:?}");
+        }
+        assert_eq!(
+            windows_answer("farm-drive=2\r\nfarm-batteries=1\r\n"),
+            ("no", true)
+        );
+        assert!(!windows_answer("farm-drive=2\r\nfarm-batteries=0\r\n").1);
+        let dir = crate::image_store::tests::scratch("power-supply");
+        assert!(!has_battery(&dir));
+        std::fs::create_dir_all(dir.join("mouse")).unwrap();
+        std::fs::write(dir.join("mouse/type"), "Battery\n").unwrap();
+        std::fs::write(dir.join("mouse/scope"), "Device\n").unwrap();
+        assert!(!has_battery(&dir));
+        std::fs::create_dir_all(dir.join("BAT0")).unwrap();
+        std::fs::write(dir.join("BAT0/type"), "Battery\n").unwrap();
+        assert!(has_battery(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(linux_answer("crypt\npart\ndisk\n"), "yes");
+        assert_eq!(linux_answer("part\ndisk\n"), "no");
+        assert_eq!(linux_answer("loop\n"), "unknown");
+        assert_eq!(said("sh", &["-c", "echo a; exit 1"], "/"), None);
+        assert_eq!(said("sh", &["-c", "echo a"], "/").as_deref(), Some("a\n"));
     }
 
     #[test]
@@ -235,8 +474,12 @@ mod tests {
         r = report(true, true);
         r.version = "0.66.0 on someone's PC".into();
         assert!(!r.valid());
+        r = report(true, true);
+        r.disk_encrypted = "yes, on C:".into();
+        assert!(!r.valid());
         let later = r#"{"version":"0.70.0","update":{"outcome":"current","checked_ms":5,"x":1},"release_key":true,"podman":true,"wsl":true,"added_later":1}"#;
-        assert!(serde_json::from_str::<SelfReport>(later).unwrap().valid());
+        let later = serde_json::from_str::<SelfReport>(later).unwrap();
+        assert!(later.valid() && later.disk_encrypted == "unknown");
     }
 
     #[test]

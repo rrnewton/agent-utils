@@ -900,7 +900,12 @@ pub(crate) fn error_code(e: &str) -> &'static str {
         || e.contains("Timed out")
     {
         "backend-timeout"
-    } else if has(&["connect", "empty connection", "unix-socket"]) {
+    } else if has(&[
+        "connect",
+        "empty connection",
+        "unix-socket",
+        "https-unavailable",
+    ]) {
         "backend-unreachable"
     } else {
         "backend-error"
@@ -1233,6 +1238,10 @@ mod tests {
             ("unknown-verb: health", "backend-health-unsupported"),
             ("busy: connection pool full", "backend-busy"),
             ("transaction-lock-timeout: x", "backend-busy"),
+            (
+                "https-unavailable: /wire answered HTTP 502, the farm server is away",
+                "backend-unreachable",
+            ),
             ("wrong-role: w is worker", "backend-auth"),
             ("token-file-mode: /secret 644", "backend-auth"),
             (

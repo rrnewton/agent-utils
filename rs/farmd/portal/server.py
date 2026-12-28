@@ -164,6 +164,7 @@ def mint_worker_token(farmd_bin: Path, state_dir: Path, worker_name: str) -> str
         worker_name,
         "--role",
         "worker",
+        "--waiting",
     ]
     tmp_dir = Path(tempfile.mkdtemp(prefix="farmd-mint-"))
     os.chmod(tmp_dir, 0o700)
@@ -269,6 +270,7 @@ def mint_pairing_token(
         role,
         "--ttl-secs",
         str(ttl_secs),
+        "--waiting",
     ]
     tmp_dir = Path(tempfile.mkdtemp(prefix="farmd-pair-"))
     os.chmod(tmp_dir, 0o700)

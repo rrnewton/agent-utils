@@ -47,6 +47,9 @@ pub(crate) struct Load {
     /// Rate of the declared GPUs that have a GPU job running.
     pub(crate) gpu_tflops_allocated: u64,
     pub(crate) jobs_queued: u64,
+    /// Held back by request, or waiting for another job; not in `jobs_queued`.
+    #[serde(default)]
+    pub(crate) jobs_held: u64,
     pub(crate) jobs_running: u64,
     #[serde(default)]
     pub(crate) jobs_running_background: u64,
@@ -130,6 +133,7 @@ fn survey(
     let mut load = Load {
         t_ms: now,
         jobs_queued: jobs.iter().filter(|j| j.state == "queued").count() as u64,
+        jobs_held: jobs.iter().filter(|j| j.state == "waiting").count() as u64,
         jobs_running: jobs.iter().filter(|j| j.state == "running").count() as u64,
         ..Load::default()
     };
@@ -588,7 +592,8 @@ pub(crate) fn summary(
     };
     lines.sort_by(|a, b| (rank(&a.verdict), &a.workers).cmp(&(rank(&b.verdict), &b.workers)));
     let queued = jobs.iter().filter(|j| j.state == "queued").count();
-    json!({"schema": "farmd/fleet-summary/v1", "now_ms": now, "jobs_queued": queued,
+    let held = jobs.iter().filter(|j| j.state == "waiting").count();
+    json!({"schema": "farmd/fleet-summary/v1", "now_ms": now, "jobs_queued": queued, "jobs_held": held,
            "machines": lines})
 }
 
@@ -754,6 +759,20 @@ pub(crate) fn summary_text(v: &Value) -> Result<String, String> {
         out.push('\n');
     }
     out.push_str(&format!("{} jobs wait in the farm.\n", v["jobs_queued"]));
+    if let Some(held) = v["jobs_held"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(
+            "{held} more jobs are held back by request or wait for another job.\n"
+        ));
+    }
+    let new: Vec<&str> = v["waiting_for_approval"]
+        .as_array()
+        .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).collect());
+    if !new.is_empty() {
+        out.push_str(&format!(
+            "NEW COMPUTERS wait for approval and get nothing until then: {}. Approve one on the farm server: farmd adv token approve --state DIR --id ID\n",
+            new.join(", ")
+        ));
+    }
     Ok(out)
 }
 
