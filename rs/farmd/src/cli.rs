@@ -7697,7 +7697,14 @@ mod tests {
         );
         assert_eq!(
             command("token").unwrap().subcommands,
-            &["mint", "mint-pairing", "approve", "list", "revoke", "bind-worker-view"][..]
+            &[
+                "mint",
+                "mint-pairing",
+                "approve",
+                "list",
+                "revoke",
+                "bind-worker-view"
+            ][..]
         );
         assert_eq!(
             command("install").unwrap().subcommands,

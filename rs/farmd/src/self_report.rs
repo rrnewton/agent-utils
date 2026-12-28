@@ -281,7 +281,8 @@ fn has_battery(supplies: &Path) -> bool {
     let read = |p: &Path, name: &str| std::fs::read_to_string(p.join(name)).unwrap_or_default();
     std::fs::read_dir(supplies).is_ok_and(|all| {
         all.flatten().any(|e| {
-            read(&e.path(), "type").trim() == "Battery" && read(&e.path(), "scope").trim() != "Device"
+            read(&e.path(), "type").trim() == "Battery"
+                && read(&e.path(), "scope").trim() != "Device"
         })
     })
 }
@@ -512,7 +513,10 @@ mod tests {
             windows_answer("farm-drive=2\r\nfarm-batteries=0\r\n").1,
             Some(false)
         );
-        assert_eq!(windows_answer("farm-drive=2\r\nfarm-batteries=\r\n").1, None);
+        assert_eq!(
+            windows_answer("farm-drive=2\r\nfarm-batteries=\r\n").1,
+            None
+        );
         let dir = crate::image_store::tests::scratch("power-supply");
         assert!(!has_battery(&dir));
         std::fs::create_dir_all(dir.join("mouse")).unwrap();

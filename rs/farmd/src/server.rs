@@ -1456,8 +1456,9 @@ fn granted_labels(state: &Path, id: &str, labels: &mut Vec<String>) {
     let reserved = match std::fs::read(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => Err(e.to_string()),
-        Ok(raw) => serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&raw)
-            .map_err(|e| e.to_string()),
+        Ok(raw) => {
+            serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&raw).map_err(|e| e.to_string())
+        }
     };
     match reserved {
         Ok(r) => labels.retain(|l| r.get(l).is_none_or(|ids| ids.iter().any(|i| i == id))),
@@ -5736,7 +5737,13 @@ mod tests {
         assert_eq!(waiting_ids(&state).unwrap(), ["laptop", "new-pc"]);
         for tok in [&direct, &paired] {
             for verb in [
-                "claim", "queue", "get-blob", "get-image", "releases", "submit", "status",
+                "claim",
+                "queue",
+                "get-blob",
+                "get-image",
+                "releases",
+                "submit",
+                "status",
             ] {
                 let err = authenticate_for(&state, tok, verb).unwrap_err();
                 assert!(err.starts_with("waiting-for-approval:"), "{verb}: {err}");
@@ -5787,7 +5794,10 @@ mod tests {
         assert_eq!(of("anyone"), "build linux");
         let file = state.join("reserved-labels.json");
         std::fs::write(&file, r#"{"build": ["ours"]}"#).unwrap();
-        assert_eq!((of("ours"), of("anyone")), ("build linux".into(), "linux".into()));
+        assert_eq!(
+            (of("ours"), of("anyone")),
+            ("build linux".into(), "linux".into())
+        );
         std::fs::write(&file, r#"{"build": "ours"}"#).unwrap();
         assert_eq!(of("ours"), "");
         std::fs::remove_dir_all(&state).unwrap();
@@ -6190,7 +6200,10 @@ mod tests {
             ad: closed,
         }];
         let said = explain(&cfg, &warm, std::slice::from_ref(&warm), &one, now);
-        assert!(said.starts_with("waits: no machine takes this team's jobs (me "), "{said}");
+        assert!(
+            said.starts_with("waits: no machine takes this team's jobs (me "),
+            "{said}"
+        );
         let workers = |ad: Advertisement| {
             vec![WorkerRecord {
                 id: "w1".into(),
