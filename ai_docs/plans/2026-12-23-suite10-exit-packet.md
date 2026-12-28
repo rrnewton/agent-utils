@@ -497,6 +497,31 @@ actual coverage starts, minus 3.36 hours, with the volume floor unchanged.
 Nothing gets backfilled, and no other team transitions before the exit review
 passes.
 
+## Update, December 28: both adoption decisions are made
+
+The coordinator decided the two items the December 27 update left open,
+and the branch now carries both rather than asking again.
+
+Main's tab timer keeps warning on an ordinary start without systemd. A
+visible degraded state beats promised silence, so this branch doesn't
+suppress the warning; instead the core eval names exactly that line, on
+a start and nowhere else, as accepted behaviour. The same words on
+`list`, `status` or `adopt`, a reworded warning, or a second absent-tool
+line beside the accepted one all stay findings, which is what stops the
+decision from becoming a blanket pass for missing-tool ambience. That
+settles the warning only: Q1's larger question, whether an ordinary
+headless start should install a service where a manager answers, is
+still the owner's.
+
+Typed assignments take a minor bump, since they add a feature. Agentctl
+0.59.0 rides in the commit that earned it, because the version checker
+judges each commit in the range and a bump at the tip wouldn't pass, and
+every version copy moves with it.
+
+Q5 hasn't moved. Coverage logging starts only after this branch lands,
+with nothing backfilled, and the earliest review stays 14 days after
+actual coverage begins, minus 3.36 hours.
+
 ## Distance from main
 
 This section is dated December 24 and names the tips it read. Local main

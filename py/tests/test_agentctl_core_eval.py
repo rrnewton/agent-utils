@@ -196,6 +196,32 @@ def test_missing_tool_ambience_counts_json_and_warnings() -> None:
     assert ev.missing_tool_ambience([_record("list", stdout="[]")]) == []
 
 
+def test_the_tab_timer_warning_is_accepted_on_a_start_and_nowhere_else(
+        ) -> None:
+    warning = ev.ACCEPTED_TAB_TIMER_WARNING + "\n"
+    records = [_record("start worker", stderr=warning),
+               _record("start reviewer", stderr=warning)]
+    assert ev.missing_tool_ambience(records) == []
+    assert len(ev.accepted_tab_timer_warnings(records)) == 2
+    # The same words on another command, a reworded line, and a second
+    # absent-tool line beside the accepted one all stay findings.
+    for record in (_record("status worker", stderr=warning),
+                   _record("adopt worker", stderr=warning),
+                   _record("list", stderr=warning),
+                   _record("start worker", stderr=warning.replace(
+                       "isn't running cleanly", "is off")),
+                   _record("start named", stderr=warning,
+                           ordinary=False)):
+        assert ev.accepted_tab_timer_warnings([record]) == [], record
+    beside = [_record("start worker", stderr=warning + (
+        "agentctl: warning: no Herdr workspace is known\n"))]
+    assert len(ev.accepted_tab_timer_warnings(beside)) == 1
+    ambience = ev.missing_tool_ambience(beside)
+    assert len(ambience) == 1 and "Herdr workspace" in ambience[0]
+    assert ev.missing_tool_ambience(
+        [_record("status worker", stderr=warning)])
+
+
 def test_leftover_processes_excludes_the_eval_and_its_ancestors(
         tmp_path: Path) -> None:
     proc = tmp_path / "proc"
@@ -477,11 +503,13 @@ def test_live_core_eval_against_a_real_agentctl() -> None:
                        "headless pinned: PASS",
                        "plain revive after stop: PASS",
                        "missing backend: PASS",
-                       # Main's automatic tab timer warns on a start
-                       # where no systemctl stands, so ordinary
-                       # silence is a finding now, not a pass.
-                       "FINDING missing-tools-warn:",
+                       # The automatic tab timer warns on a start
+                       # where no systemctl stands, and that visible
+                       # degraded state is accepted by decision;
+                       # anything beyond it would still be a finding.
+                       "tab timer warning: ACCEPTED",
                        "systemctl is not installed",
+                       "missing tools: PASS",
                        "NOT-COVERED fake-terminal-backend:",
                        "old records (0.1.0): PASS",
                        "old records (0.5.2): PASS",
@@ -494,6 +522,7 @@ def test_live_core_eval_against_a_real_agentctl() -> None:
                        "filesystem diff and processes: PASS",
                        "core map:"):
             assert needle in proc.stdout, needle
+        assert "FINDING missing-tools-warn:" not in proc.stdout
         # Interactive core runs where the host has tmux and says why
         # not where it hasn't; either way it isn't silent.
         assert ("interactive (real tmux, fake harness on PATH): PASS"

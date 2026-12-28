@@ -3,7 +3,13 @@
 
 Section 8.3 says core is agentctl being useful on its own: no wrkslots,
 minibeads, GitHub, tick-hub, merge queue or chat, no journal, no hidden
-service, and no warnings about tools that aren't there. This eval walks
+service, and no warnings about tools that aren't there. The one
+amendment somebody decided rather than drifted into is the automatic
+tab timer's warning on an ordinary start where no ``systemctl``
+stands: a visible degraded state beats promised silence, so the eval
+names exactly that line as accepted and still reports any absent-tool
+line beyond it, the same words on another command included.
+This eval walks
 that small product as far as today's binary lets a fake take it, and it
 says plainly where the walk stops. That second half matters as much as
 the first, because a green checkmark over a fake of our own invention
@@ -161,8 +167,6 @@ ABSENT_TOOLS = (
 # question, and neither is a refusal somebody asked for by name.
 AMBIENCE = (
     "cannot run systemctl",
-    # Main's automatic tab timer degrades visibly where no systemctl
-    # stands, in these words rather than the probe failure above.
     "systemctl is not installed",
     "cannot run tmux",
     "herdr executable not found",
@@ -170,6 +174,14 @@ AMBIENCE = (
     "no herdr workspace",
     "systemctl --user disable",
 )
+# The one absent-tool line an ordinary start may carry, by decision
+# rather than by drift (see the header). It matches the whole line on
+# a start and nothing else, so a reworded warning, the same words on
+# list, status or adopt, or a second line beside it all stay findings.
+ACCEPTED_TAB_TIMER_WARNING = (
+    "agentctl: warning: tab gardening isn't running cleanly "
+    "(systemctl is not installed, so no systemd runner can be probed), "
+    "and the automatic timer left the existing runner state alone")
 REGISTRIES = ("work/.agentctl", "default-registry", "refusal-registry",
               "interactive-registry", "old")
 # An old-record fixture as the capture left it and as the eval stages
@@ -632,11 +644,30 @@ def missing_tool_ambience(records: Sequence[CommandRecord]) -> list[str]:
         if not record.ordinary:
             continue
         for line in (record.stderr + "\n" + record.stdout).splitlines():
+            if _accepted_tab_timer(record, line):
+                continue
             lowered = line.lower()
             for phrase in AMBIENCE:
                 if phrase in lowered:
                     seen.setdefault((record.label.split()[0], phrase),
                                     f"{record.label}: {line.strip()}")
+    return [seen[key] for key in sorted(seen)]
+
+
+def _accepted_tab_timer(record: CommandRecord, line: str) -> bool:
+    return (record.ordinary and record.label.split()[0] == "start"
+            and line.strip() == ACCEPTED_TAB_TIMER_WARNING)
+
+
+def accepted_tab_timer_warnings(
+        records: Sequence[CommandRecord]) -> list[str]:
+    """The decided start warning, once per command that carried it."""
+    seen: dict[str, str] = {}
+    for record in records:
+        for line in (record.stderr + "\n" + record.stdout).splitlines():
+            if _accepted_tab_timer(record, line):
+                seen.setdefault(record.label,
+                                f"{record.label}: {line.strip()}")
     return [seen[key] for key in sorted(seen)]
 
 
@@ -2569,6 +2600,12 @@ class CoreEval:
             "That wants a namespace or a deny proxy in validation.")
 
     def ambience(self) -> None:
+        accepted = accepted_tab_timer_warnings(self.records)
+        if accepted:
+            print("tab timer warning: ACCEPTED — a start with no "
+                  "systemctl keeps the automatic timer's visible "
+                  "degraded state, by decision: "
+                  + " | ".join(accepted))
         ambience = missing_tool_ambience(self.records)
         if ambience:
             self.finding(
@@ -2578,7 +2615,8 @@ class CoreEval:
                 "anyway: " + " | ".join(ambience))
         else:
             print("missing tools: PASS — no ordinary command mentioned "
-                  "an absent tool.")
+                  "an absent tool beyond the accepted tab-timer "
+                  "warning above, where one ran.")
 
     def core_tree(self) -> None:
         phase = "filesystem diff and processes"
