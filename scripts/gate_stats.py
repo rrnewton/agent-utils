@@ -385,8 +385,9 @@ def _nums(rows: list[Row], key: str) -> list[float]:
     out: list[float] = []
     for row in rows:
         value = row.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            out.append(float(value))
+        # float(10**400) raises, and ordinary JSON parses it fine.
+        if _is_num(value) and not (type(value) is int and abs(value) >= 2**63):
+            out.append(float(value))  # type: ignore[arg-type]
     return out
 
 
@@ -394,7 +395,8 @@ def _fmt(value: object, suffix: str = "") -> str:
     if value is None:
         return "—"
     if isinstance(value, float):
-        return f"{value:.1f}{suffix}" if abs(value) < 100 else f"{value:.0f}{suffix}"
+        text = f"{value:.1f}" if abs(value) < 100 else f"{value:.0f}"
+        return ("0.0" if "." in text else "0") + suffix if float(text) == 0 else text + suffix
     return f"{value}{suffix}"
 
 
@@ -678,7 +680,9 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         "basis": "admitted rows by queued time, refusals by started time; "
                  "unfinished runs can't appear; concurrency counts "
                  "intervals overlapping the range, so its intervals can "
-                 "exceed records queued in it, and zero-length waits aren't intervals",
+                 "exceed records queued in it, and zero-length waits aren't intervals; "
+                 "target-growth pairs count by the later run, so a predecessor "
+                 "can sit long before the range and the gap says how long",
         "ledger_records": len(ledger), "records_in_range": len(rows),
         "malformed_lines": MALFORMED,
         "populations": {"gates": population(gates),
@@ -729,9 +733,10 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
                 "before_prune_gib": dist([x / 2**30 for x in _nums(chosen, "target_bytes_before")]),
                 "prune_delta_gib": dist([
                     (float(r["target_bytes_after"]) - float(r["target_bytes_before"])) / 2**30  # type: ignore[arg-type]
-                    for r in chosen if isinstance(r.get("target_bytes_before"), (int, float)) and not isinstance(r.get("target_bytes_before"), bool)
-                    and isinstance(r.get("target_bytes_after"), (int, float))]),
+                    for r in chosen if _byte_count(r.get("target_bytes_before"))
+                    and _byte_count(r.get("target_bytes_after"))]),
             } for name, chosen in (("gates", gates), ("exclusive_rerun_kind", exclusive))},
+        "target_growth": _target_growth(ledger, inside),
         "missing": [
             "other gate hosts and the farm keep their own ledgers, so this "
             "report can't name their time",
@@ -739,6 +744,18 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
             "local validate before this recording isn't in its ledger",
             "target bytes measure pruning after the gate, not cache "
             "warmth; older rows haven't got toolchain versions",
+            "target growth into a run includes that run's own payload, "
+            "cargo work or manual deletion between the runs, and a "
+            "checkout recreated at the same path; finished_utc ends the "
+            "payload rather than the prune that measured the target, so "
+            "a short gap doesn't prove measurement order, rows without "
+            "a checkout or usable times can't spoil a named pair, rows "
+            "starting at or after the later finish don't spoil one "
+            "although the prune they can overlap runs past that "
+            "timestamp, the marked-phase exemption trusts the flag and "
+            "the checkout because the ledger records no parent, and "
+            "the ledger's checkout is the working directory while the "
+            "prune measures the gate script's own repository",
             "per-step duration covers only gates that kept a journal",
             "hold wait and passing preflight aren't recorded; defer and "
             "memory waits mix time before enqueue with in-queue rechecks, "
@@ -757,6 +774,128 @@ def timing(ledger: list[Row], first: str, last: str, host: str,
         ],
     }
 
+
+def _byte_count(x: object) -> bool:
+    # float(10**400) raises, and ordinary JSON parses it fine.
+    return (type(x) is int and 0 <= x < 2**63
+            or type(x) is float and math.isfinite(x) and x >= 0)
+
+
+def _gib(values: list[float]) -> dict[str, object]:
+    def clean(x: float | None) -> float | None:
+        return None if x is None else round(x, 3) + 0.0
+    return {"n": len(values), "p50_gib": clean(percentile(values, 0.5)),
+            "p90_gib": clean(percentile(values, 0.9)),
+            "max_gib": clean(max(values) if values else None)}
+
+
+def _span(values: list[float]) -> dict[str, object]:
+    """Percentiles with both extremes, since each end carries a caveat."""
+    return {"n": len(values),
+            "min_s": min(values) if values else None,
+            "p50_s": percentile(values, 0.5), "p90_s": percentile(values, 0.9),
+            "max_s": max(values) if values else None}
+
+
+def _target_growth(ledger: list[Row],
+                   inside: Callable[[Row], bool]) -> dict[str, object]:
+    """How much a checkout's cargo target grew into each run (#3246).
+
+    A run records target bytes around the prune that follows its
+    payload, so the only between-runs number the ledger can prove is
+    this run's before-prune size minus the previous measured run's
+    after-prune size in the same checkout. This run's payload sits
+    inside that difference, beside any cargo work, manual deletion or
+    checkout recreated at the same path between the runs. Nor does
+    finished_utc order the measurements: it's the payload's end, and
+    the prune runs afterwards on a released slot, so a short gap can
+    still hide interleaved pruning.
+
+    A pair is clean only when no other row in the checkout was active
+    between the predecessor's finish and the later finish. That one
+    guard covers what adjacency can't: a third run spanning the pair,
+    an unmeasured --no-prune run the pair would otherwise bridge, and
+    a checkout-bearing refusal whose preflight may have built things.
+    A marked phase wholly inside the later run doesn't spoil it,
+    since the parent measures it on purpose; the exemption trusts the
+    flag and the checkout, because the ledger records no parent, and
+    an unmarked nested run spoils conservatively. Rows that merely
+    touch a boundary don't spoil either, though the prune past
+    finished_utc means that's a payload judgement, not a measurement
+    one. Rows without a checkout
+    or usable times can't spoil a named pair, which the report admits.
+
+    Pairs come from the whole ledger and count by the later run's
+    queued time, so a predecessor can sit long before the range; the
+    gap distribution says how long. The chain runs through reruns,
+    because a rerun prunes the same target, but the summary splits by
+    the later run's kind: pooled, reruns drag the median to zero and
+    a reader learns that targets don't grow.
+    """
+    measured: dict[str, list[tuple[float, float, int, Row]]] = {}
+    intervals: dict[str, list[tuple[float, float, int, bool]]] = {}
+    eligible = unmeasured = nested = 0
+    eligible_checkouts: set[str] = set()
+    for index, row in enumerate(ledger):
+        checkout = row.get("checkout")
+        begin, finish = parse_iso(row.get("started_utc")), parse_iso(row.get("finished_utc"))
+        if isinstance(checkout, str) and checkout and begin is not None and finish is not None:
+            low, high = sorted((begin, finish))  # inverted still spoils
+            intervals.setdefault(checkout, []).append(
+                (low, high, index, row.get("nested_phase") is True))
+        if row.get("kind") not in ("gate", "exclusive-rerun"):
+            continue
+        if row.get("nested_phase") is True:
+            nested += inside(row)
+            continue
+        if (isinstance(checkout, str) and checkout and begin is not None
+                and finish is not None and finish >= begin
+                and row.get("payload_started") is not False
+                and _byte_count(row.get("target_bytes_before"))
+                and _byte_count(row.get("target_bytes_after"))):
+            measured.setdefault(checkout, []).append((finish, begin, index, row))
+            if inside(row):
+                eligible += 1
+                eligible_checkouts.add(checkout)
+        else:
+            unmeasured += inside(row)
+    growth: dict[str, list[float]] = {"gates": [], "exclusive_rerun_kind": []}
+    gaps: list[float] = []
+    paired: Counter[str] = Counter()
+    spoiled = firsts = 0
+    for checkout, chosen in measured.items():
+        chosen.sort(key=lambda x: x[:3])
+        for pos, (finish, begin, index, row) in enumerate(chosen):
+            if not inside(row):
+                continue
+            if pos == 0:
+                firsts += 1
+                continue
+            prev_finish, _pb, prev_index, prev = chosen[pos - 1]
+            def spoils(other: tuple[float, float, int, bool]) -> bool:
+                low, high, at, is_nested = other
+                if at in (index, prev_index) or low >= finish or high <= prev_finish:
+                    return False
+                return not (is_nested and begin <= low and high <= finish)
+            if begin < prev_finish or any(spoils(x) for x in intervals.get(checkout, [])):
+                spoiled += 1
+                continue
+            growth["gates" if row.get("kind") == "gate" else "exclusive_rerun_kind"].append(
+                (float(row["target_bytes_before"])  # type: ignore[arg-type]
+                 - float(prev["target_bytes_after"])) / 2**30)  # type: ignore[arg-type]
+            gaps.append(begin - prev_finish)
+            paired[checkout] += 1
+    return {"by_later_kind": {k: _gib(v) for k, v in growth.items()},
+            "pairs": sum(len(v) for v in growth.values()),
+            "gap_s": _span(gaps),
+            "paired_checkouts": len(paired),
+            "eligible_checkouts": len(eligible_checkouts),
+            "most_pairs_in_one_checkout": max(paired.values(), default=0),
+            "spoiled_pairs": spoiled,
+            "first_runs_in_checkout": firsts,
+            "eligible_runs_in_range": eligible,
+            "unmeasured_runs_in_range": unmeasured,
+            "nested_runs_in_range": nested}
 
 
 def _concurrency(chosen: list[Row], *, queued: bool = False,
@@ -922,6 +1061,28 @@ def render_timing(report: dict[str, object]) -> str:
                           f"{_fmt(values['before_prune_gib']['p50_s'])} GiB "
                           f"(n={values['before_prune_gib']['n']}), prune delta p50 "
                           f"{_fmt(values['prune_delta_gib']['p50_s'])} GiB.", ""]
+    growth = report.get("target_growth")
+    if isinstance(growth, dict):
+        for name, values in growth["by_later_kind"].items():
+            lines += [f"Target growth into a run ({name}, previous after-prune "
+                      f"to this before-prune in one checkout, so this run's "
+                      f"payload and any cargo work or deletion between the "
+                      f"runs sit inside it): p50 {_fmt(values['p50_gib'])} GiB, "
+                      f"p90 {_fmt(values['p90_gib'])} GiB, "
+                      f"max {_fmt(values['max_gib'])} GiB over {values['n']} pairs.", ""]
+        gap = growth["gap_s"]
+        lines += [f"Target growth accounting: {growth['eligible_runs_in_range']} "
+                  f"eligible runs in {growth['eligible_checkouts']} checkouts = "
+                  f"{growth['pairs']} clean pairs in {growth['paired_checkouts']} "
+                  f"checkouts ({growth['most_pairs_in_one_checkout']} in one) + "
+                  f"{growth['spoiled_pairs']} spoiled by another run in the "
+                  f"checkout + {growth['first_runs_in_checkout']} first runs; "
+                  f"{growth['unmeasured_runs_in_range']} unmeasured and "
+                  f"{growth['nested_runs_in_range']} marked phases sit outside "
+                  f"that. Pair gaps span {_fmt(gap['min_s'], 's')} to "
+                  f"{_fmt(gap['max_s'], 's')} (p50 {_fmt(gap['p50_s'], 's')}, "
+                  f"p90 {_fmt(gap['p90_s'], 's')}), and a short gap doesn't "
+                  f"prove pruning order at either end.", ""]
     lines += [f"Gates without toolchain versions: "
               f"{report.get('gates_without_toolchain')}.", ""]
     lines += ["## What this can't see", ""]

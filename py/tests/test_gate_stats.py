@@ -250,3 +250,102 @@ def test_target_bytes_appear_in_markdown() -> None:
     report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")
     assert report["target"]["gates"]["before_prune_gib"]["p50_s"] == 10.0
     assert "before pruning" in gate_stats.render_timing(report)
+
+
+def _pruned(day: str, hour: int, checkout: str | None, before: object,
+            after: object, *, kind: str = "gate", hours: int = 1,
+            **kw: object) -> dict[str, object]:
+    return {"kind": kind, "verdict": "pass", "checkout": checkout, **kw,
+            "queued_utc": _utc(day, hour), "started_utc": _utc(day, hour),
+            "finished_utc": _utc(day, hour + hours),
+            "target_bytes_before": before * 2**30 if type(before) is int else before,
+            "target_bytes_after": after * 2**30 if type(after) is int else after}
+
+
+def test_target_growth_pairs_consecutive_runs_in_one_checkout() -> None:
+    ledger = [
+        # Yesterday's prune is the first in-range run's predecessor, and
+        # the rerun between two gates is a link, not something to skip.
+        # The nested phase sits wholly inside the later gate.
+        _pruned("2026-11-08", 20, "/a", 10, 7),
+        _pruned("2026-11-09", 8, "/a", 9, 9),                       # gate +2
+        _pruned("2026-11-09", 10, "/a", 10, 6, kind="exclusive-rerun"),  # rerun +1
+        _pruned("2026-11-09", 12, "/a", 5, 5, hours=3),             # gate -1
+        _pruned("2026-11-09", 13, "/a", None, None,
+                kind="exclusive-rerun", nested_phase=True),
+        _pruned("2026-11-09", 8, "/b", 30, 30),       # alone: a first run
+        _pruned("2026-11-09", 14, None, 10, 10),      # older rows name no checkout
+        _pruned("2026-11-09", 16, "/d", True, 10),    # a bool isn't a byte count
+        _pruned("2026-08-01", 8, "/e", 10**400, 10),  # nor is this, out of range
+    ]
+    report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")
+    growth = report["target_growth"]
+    # The chain runs through the rerun, but populations stay separate:
+    # pooling them lets reruns hide what gates grow.
+    assert growth["by_later_kind"]["gates"] == {
+        "n": 2, "p50_gib": 0.5, "p90_gib": 2.0, "max_gib": 2.0}
+    assert growth["by_later_kind"]["exclusive_rerun_kind"]["n"] == 1
+    assert growth["pairs"] == 3 and growth["spoiled_pairs"] == 0
+    assert growth["first_runs_in_checkout"] == 1
+    assert growth["eligible_runs_in_range"] == (
+        growth["pairs"] + growth["spoiled_pairs"] + growth["first_runs_in_checkout"])
+    assert growth["unmeasured_runs_in_range"] == 2
+    assert growth["nested_runs_in_range"] == 1
+    assert growth["eligible_checkouts"] == 2 and growth["paired_checkouts"] == 1
+    assert json.loads(json.dumps(report))["target_growth"] == growth
+    lines = [x for x in gate_stats.render_timing(report).splitlines()
+             if x.startswith("Target growth")]
+    assert len(lines) == 3 and "(gates," in lines[0] and "payload" in lines[0]
+    assert "-0.0" not in " ".join(lines)
+
+
+def test_target_growth_spoils_pairs_another_run_touches() -> None:
+    # Adjacency isn't the guard. A third run can span a pair, an
+    # unmeasured run can sit where the pair would bridge, and a
+    # refusal's preflight can build things between two measured runs.
+    cases = {
+        "spanning": [_pruned("2026-11-09", 8, "/a", 30, 30, hours=4),
+                     _pruned("2026-11-09", 9, "/a", 10, 10),
+                     _pruned("2026-11-09", 11, "/a", 14, 14)],
+        "unmeasured bridge": [_pruned("2026-11-09", 6, "/a", 10, 10),
+                              _pruned("2026-11-09", 8, "/a", None, None),
+                              _pruned("2026-11-09", 10, "/a", 25, 25)],
+        "refusal between": [_pruned("2026-11-09", 6, "/a", 10, 10),
+                            _pruned("2026-11-09", 8, "/a", None, None,
+                                    kind="preflight-refused"),
+                            _pruned("2026-11-09", 10, "/a", 25, 25)],
+        "inverted between": [_pruned("2026-11-09", 6, "/a", 10, 10),
+                             _pruned("2026-11-09", 9, "/a", 99, 99, hours=-1),
+                             _pruned("2026-11-09", 10, "/a", 25, 25)],
+    }
+    for name, ledger in cases.items():
+        growth = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")["target_growth"]
+        assert growth["pairs"] == 0, name
+        assert growth["spoiled_pairs"] >= 1, name
+        assert growth["eligible_runs_in_range"] == (
+            growth["pairs"] + growth["spoiled_pairs"]
+            + growth["first_runs_in_checkout"]), name
+
+
+def test_target_growth_gap_span_and_boundary_touchers() -> None:
+    tiny = int(9.96 * 2**30)
+    ledger = [
+        # A direct touch, plus a run starting exactly at the later
+        # finish: clean for payloads, and the caveat names the prune.
+        _pruned("2026-11-09", 6, "/t", 10, 10),
+        {**_pruned("2026-11-09", 7, "/t", 10, 10), "target_bytes_before": tiny},  # gap 0
+        _pruned("2026-11-09", 8, "/t", None, None),
+        _pruned("2026-11-09", 6, "/u", 10, 10),
+        _pruned("2026-11-09", 8, "/u", 12, 12),            # gap 1h
+        _pruned("2026-08-01", 8, "/v", 10, 10),
+        _pruned("2026-11-09", 8, "/v", 12, 12),            # gap ~100 days
+    ]
+    report = gate_stats.timing(ledger, "2026-11-09", "2026-11-09", "h")
+    growth = report["target_growth"]
+    assert growth["pairs"] == 3 and growth["spoiled_pairs"] == 0
+    gap = growth["gap_s"]
+    assert gap["min_s"] == 0 and gap["p50_s"] == 3600 and gap["max_s"] > 90 * 86400
+    assert "sum_s" not in gap
+    # A lone tiny negative would render -0.0 without the formatter fix.
+    lone = gate_stats.timing(ledger[:2], "2026-11-09", "2026-11-09", "h")
+    assert "-0.0" not in gate_stats.render_timing(lone)
