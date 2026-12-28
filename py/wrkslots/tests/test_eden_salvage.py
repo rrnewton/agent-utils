@@ -103,6 +103,15 @@ class _RealSlEdenRunner:
         self.live = True
         self.not_mounted = False
         self.corrupt_bundle = False
+        # Real Eden can leave ``checked_out_revision`` at the base it
+        # checked out while ``working_copy_parent`` follows Sapling's
+        # ``.`` (#3372). Answering both from ``.``, as this fake used
+        # to, is what hid salvage refusing every committed slot.
+        self.checked_out_revision = _run_sl(
+            env, "-R", str(mount), "log", "-r", ".", "-T", "{node}"
+        )
+        self.working_copy_parent: str | None = None
+        self.omit_working_copy_parent = False
 
     def _sl(self, argv: Sequence[str]) -> tuple[int, str, str]:
         sl = shutil.which("sl")
@@ -147,16 +156,15 @@ class _RealSlEdenRunner:
         rest = list(argv[3:] if len(argv) > 2 and argv[1] == "--config-dir" else argv[1:])
         if rest[:1] == ["info"]:
             revision = _run_sl(self.env, "-R", str(self.mount), "log", "-r", ".", "-T", "{node}")
-            return (
-                0,
-                json.dumps({
-                    "mount": str(self.mount),
-                    "state_dir": "/state",
-                    "backing_repo": str(self.backing),
-                    "checked_out_revision": revision,
-                }),
-                "",
-            )
+            info: dict[str, str] = {
+                "mount": str(self.mount),
+                "state_dir": "/state",
+                "backing_repo": str(self.backing),
+                "checked_out_revision": self.checked_out_revision,
+            }
+            if not self.omit_working_copy_parent:
+                info["working_copy_parent"] = self.working_copy_parent or revision
+            return (0, json.dumps(info), "")
         if rest[:2] == ["redirect", "list"]:
             return (0, "[]", "")
         if rest[:1] == ["du"]:
@@ -668,9 +676,8 @@ def test_a_recorded_drafts_predecessor_is_accounted_not_custody(
     # for the ledger's predecessors before it lists anything.
     # That's finish accounting's attribution rule, not a gap
     # custody closes, so the guide mustn't promise an unfiltered
-    # census. Enumeration alone settles it: an amended draft's
-    # patch import carries a residual that predates custody, and
-    # this case isn't the place to charge or clear it.
+    # census. Enumeration alone settles it, while the rebased case
+    # at the end of this file proves a rewritten draft's removal.
     fixture = _Fixture(tmp_path)
     _install_runner(monkeypatch, fixture.runner)
     fixture.make_base_public()
@@ -2937,3 +2944,238 @@ def test_files_verbose_print0_parsing() -> None:
     )) == 2
     with pytest.raises(eden.EdenError):
         eden.parse_files_verbose_print0("        18 t tree\x00")
+
+
+# ------------------------------- the working-copy parent (#3372)
+
+
+def test_info_parser_judges_both_revisions() -> None:
+    base, draft = "a" * 40, "b" * 40
+    raw: dict[str, object] = {
+        "mount": "/m", "state_dir": "/s", "backing_repo": "/r",
+        "checked_out_revision": base, "working_copy_parent": draft,
+    }
+    info = eden.parse_info(json.dumps(raw))
+    assert info.revision == base
+    assert info.working_copy_parent == info.current_revision == draft
+    # An older daemon doesn't report the parent, and the checked-out
+    # revision is all it can offer.
+    del raw["working_copy_parent"]
+    assert eden.parse_info(json.dumps(raw)).current_revision == base
+    # Present but unusable isn't absent: falling back there would
+    # judge a revision that may lag the working copy.
+    for bad in (None, "", "not-a-node", "B" * 40, 7):
+        raw["working_copy_parent"] = bad
+        with pytest.raises(eden.EdenError, match="invalid working_copy_parent"):
+            eden.parse_info(json.dumps(raw))
+    raw["working_copy_parent"] = draft
+    raw["checked_out_revision"] = "not-a-node"
+    with pytest.raises(eden.EdenError, match="invalid checked_out_revision"):
+        eden.parse_info(json.dumps(raw))
+
+
+def _newer_public(fixture: _Fixture) -> str:
+    """One public commit off the base, with the working copy on it."""
+    fixture.sl("goto", fixture.base)
+    (fixture.mount / "pub.txt").write_text("pub\n")
+    fixture.sl("add", "pub.txt")
+    public = fixture.commit("newer public")
+    fixture.sl("phase", "-p", "-r", public)
+    _run_sl(fixture.env, "-R", str(fixture.backing), "phase", "-p", "-r", public)
+    assert fixture.sl("log", "-r", public, "-T", "{phase}") == "public"
+    return public
+
+
+def test_committed_slot_salvages_against_the_working_copy_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A draft on a public base, plus a dirty tracked file. Eden's
+    # checked-out revision is still the public base, which is the
+    # shape that refused by construction, and the dirty file's
+    # parent version has to come from the draft rather than it.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("draft\n")
+    draft = fixture.commit("own draft")
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("dirty\n")
+    assert fixture.runner.checked_out_revision == fixture.base != draft
+    assert fixture.sl("log", "-r", fixture.base, "-T", "{phase}") == "public"
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    assert not fixture.slot_path.exists()
+    receipt_path, receipt = _receipt(fixture)
+    assert receipt["source_revision"] == draft
+    assert receipt["recorded_head"] == fixture.base
+    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [draft]
+    assert (receipt_path.parent / "parent" / "a.txt").read_bytes() == b"draft\n"
+    assert (receipt_path.parent / "files" / "a.txt").read_bytes() == b"dirty\n"
+    assert receipt["result"] == "verified"
+
+
+def test_a_clean_move_to_a_newer_public_revision_salvages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # Nothing is dirty and nothing is draft, so the moved revision
+    # is the whole reason an archive stands. It isn't a hollow
+    # receipt, because its source isn't the recorded head.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.make_base_public()
+    public = _newer_public(fixture)
+    assert fixture.runner.checked_out_revision == fixture.base != public
+    assert fixture.sl("status") == ""
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    assert not fixture.slot_path.exists()
+    _receipt_path, receipt = _receipt(fixture)
+    assert receipt["source_revision"] == public
+    assert _rows(receipt, "drafts") == []
+    assert _rows(receipt, "files") == []
+    assert receipt["result"] == "verified"
+    for name in ("export", "bundle", "clone"):
+        assert _sl_commands(fixture, name) == [], name
+
+
+def test_a_rebased_stack_judged_mid_stack_keeps_its_tip_in_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The current position decides what's owned. After a rebase onto
+    # a newer public commit, a working copy in the middle of the
+    # stack owns the drafts under it; the rebased tip above it was
+    # never captured, so it takes custody and stays in the backing.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("draft\n")
+    first = fixture.commit("first draft")
+    (fixture.mount / "b.txt").write_text("two\n")
+    tip = fixture.commit("second draft")
+    fixture.make_base_public()
+    public = _newer_public(fixture)
+    fixture.sl("goto", tip)
+    fixture.sl("rebase", "-s", first, "-d", public)
+    rebased = fixture.sl("log", "-r", "draft() & ::.", "-T", "{node}\n").split()
+    assert len(rebased) == 2 and rebased != [first, tip]
+    fixture.sl("goto", rebased[0])
+    assert fixture.runner.checked_out_revision == fixture.base
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    assert not fixture.slot_path.exists()
+    _receipt_path, receipt = _receipt(fixture)
+    assert receipt["source_revision"] == rebased[0]
+    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [rebased[0]]
+    assert _obj(receipt, "manifest")["bases"] == [public]
+    assert rebased[1] in [_text(item, "node") for item in _custody(receipt)]
+    # A rebased commit holds extras its patch doesn't carry, so
+    # `import --exact` called this archive damaged until #3372. The
+    # bundle proved the exact node, and nothing needed a clone.
+    assert receipt["result"] == "verified-downgraded"
+    assert _rows(receipt, "drafts")[0]["proof"] == "bundle-only"
+    assert _sl_commands(fixture, "clone") == []
+    assert (_receipt_path.parent / "patches").is_dir()
+    assert _run_sl(
+        fixture.env, "-R", str(fixture.backing), "log", "--hidden",
+        "-r", rebased[1], "-T", "{desc}",
+    ) == "second draft"
+
+
+def test_a_rewritten_draft_with_a_fresh_child_and_dirt_still_clones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The ordinary slot this fix frees isn't clean and mid-stack. It
+    # rebased its stack, committed again on top, and left a tracked
+    # file dirty, and both of those bring the verification clone back
+    # (#3372). That's the composition where `import --exact` used to
+    # abort, so the rewritten draft has to read bundle-only beside a
+    # child that still imports exactly at it, with the dirty file's
+    # parent bytes coming from the child.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("draft\n")
+    first = fixture.commit("first draft")
+    fixture.make_base_public()
+    public = _newer_public(fixture)
+    fixture.sl("goto", first)
+    fixture.sl("rebase", "-s", first, "-d", public)
+    rewritten = fixture.sl("log", "-r", ".", "-T", "{node}")
+    assert rewritten != first
+    assert "mutpred" in fixture.sl(
+        "log", "-r", rewritten, "-T", "{extras % '{key},'}"
+    )
+    (fixture.mount / "a.txt").write_text("child\n")
+    child = fixture.commit("fresh child")
+    assert fixture.sl(
+        "log", "-r", child, "-T", "{extras % '{key},'}"
+    ) == "branch,"
+    (fixture.mount / "a.txt").write_text("dirty\n")
+    assert fixture.runner.checked_out_revision == fixture.base
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    assert not fixture.slot_path.exists()
+    receipt_path, receipt = _receipt(fixture)
+    assert receipt["source_revision"] == child
+    assert _obj(receipt, "manifest")["bases"] == [public]
+    assert {
+        _text(item, "node"): _text(item, "proof")
+        for item in _rows(receipt, "drafts")
+    } == {rewritten: "bundle-only", child: "import-verified"}
+    assert {
+        _text(item, "node"): _text(item, "result")
+        for item in _rows(_obj(receipt, "verification"), "patches")
+    } == {rewritten: "bundle-only", child: "import-verified"}
+    assert _obj(receipt, "working_copy_patch")["proof"] == "verified"
+    assert _obj(receipt, "verification")["working_copy_patch"] == "verified"
+    assert (receipt_path.parent / "parent" / "a.txt").read_bytes() == b"child\n"
+    assert (receipt_path.parent / "files" / "a.txt").read_bytes() == b"dirty\n"
+    assert receipt["result"] == "verified-downgraded"
+    # The child patch and the working-copy patch both need proving in
+    # a clone, so this archive doesn't get the lossy-only skip.
+    assert _sl_commands(fixture, "clone")
+
+
+def test_an_older_daemon_without_the_parent_still_salvages_uncommitted_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    fixture.runner.omit_working_copy_parent = True
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    assert not fixture.slot_path.exists()
+    receipt_path, _receipt_doc = _receipt(fixture)
+    assert (receipt_path.parent / "files" / "notes.txt").read_text() == "work\n"
+
+
+def test_a_genuine_parent_mismatch_refuses_and_keeps_everything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # Both shapes refuse the same way: a daemon naming another node,
+    # and an older daemon whose only revision lags a commit. The
+    # fallback is the safe direction, since it can't prove `.`.
+    fixture = _Fixture(tmp_path)
+    _install_runner(monkeypatch, fixture.runner)
+    (fixture.mount / "a.txt").write_text("draft\n")
+    fixture.commit("own draft")
+    fixture.make_base_public()
+    fixture.runner.working_copy_parent = "c" * 40
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="working copy at"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert fixture.mount.is_dir() and fixture.receipts() == []
+
+    fixture.runner.working_copy_parent = None
+    fixture.runner.omit_working_copy_parent = True
+    with pytest.raises(wrkslots_cli.Refusal, match="working copy at"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert fixture.mount.is_dir() and fixture.receipts() == []

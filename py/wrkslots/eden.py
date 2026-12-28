@@ -110,6 +110,16 @@ class CheckoutInfo:
     state_dir: str
     backing_repo: str
     revision: str
+    # ``working_copy_parent`` is Sapling's ``.``, while
+    # ``checked_out_revision`` (``revision``) can lag it after a
+    # commit. Older daemons may not report the parent at all.
+    working_copy_parent: str | None = None
+
+    @property
+    def current_revision(self) -> str:
+        """The revision Sapling's ``.`` must equal."""
+
+        return self.working_copy_parent or self.revision
 
 
 def config_dirs_from_cmdlines(cmdlines: Sequence[str]) -> tuple[str, ...]:
@@ -450,11 +460,23 @@ def parse_info(stdout: str) -> CheckoutInfo:
         if not isinstance(value, str) or not value:
             raise EdenError(f"eden info is missing {key}")
         fields[key] = value
+    if not _NODE_RE.fullmatch(fields["checked_out_revision"]):
+        raise EdenError("eden info has an invalid checked_out_revision")
+    # Absent is an older daemon, and the checked-out revision is
+    # all it can offer. A parent that's present but null or not a
+    # node is a daemon wrkslots can't judge, so it refuses rather
+    # than falling back to a revision that may lag the working copy.
+    parent = raw.get("working_copy_parent")
+    if "working_copy_parent" in raw and (
+        not isinstance(parent, str) or not _NODE_RE.fullmatch(parent)
+    ):
+        raise EdenError("eden info has an invalid working_copy_parent")
     return CheckoutInfo(
         mount=fields["mount"],
         state_dir=fields["state_dir"],
         backing_repo=fields["backing_repo"],
         revision=fields["checked_out_revision"],
+        working_copy_parent=parent,
     )
 
 
@@ -682,6 +704,44 @@ def draft_parents(
             + ", ".join(missing)
         )
     return found
+
+
+def drafts_with_unexported_extras(
+    runner: Runner, mount: str, nodes: Sequence[str]
+) -> frozenset[str]:
+    """Drafts whose patch can't reproduce their node (#3372).
+
+    A commit's hash covers its extras, and ``sl export --git``
+    carries only the branch among them, so an amended or rebased
+    draft -- one holding ``mutpred`` and its companions -- fails
+    ``import --exact`` as damaged through no fault of the archive.
+    The bundle is lossless and its proof checks the exact node,
+    parents and phase, which is why verification marks these drafts
+    bundle-only and keeps the patch as the readable record. Any
+    extra beyond the branch counts, since naming the rewrite keys
+    Sapling happens to write today would leave the next one refusing.
+    """
+
+    if not nodes:
+        return frozenset()
+    text = _run_log(
+        runner, mount, _present_revset(nodes),
+        "{node} {extras % '{key},'}\\n", hidden=True,
+    )
+    found: dict[str, tuple[str, ...]] = {}
+    for line in text.splitlines():
+        node, _space, keys = line.partition(" ")
+        if _NODE_RE.fullmatch(node):
+            found[node] = tuple(key for key in keys.split(",") if key)
+    missing = [node for node in nodes if node not in found]
+    if missing:
+        raise EdenError(
+            f"Sapling draft(s) not known to the store at {mount}: "
+            + ", ".join(missing)
+        )
+    return frozenset(
+        node for node, keys in found.items() if set(keys) - {"branch"}
+    )
 
 
 def scratch_nodes(runner: Runner, mount: str) -> frozenset[str]:
