@@ -10,8 +10,8 @@ the change that earns it, with every version copy (manifests, runtime constants,
 ### Added
 
 - Each computer says whether the drive with the farm's data is encrypted: yes, no or unknown. The fleet page shows it. On a Windows PC without encryption the worker says how to turn it on and to save the recovery key first. farmd changes nothing itself. The Windows part asks Explorer, because Microsoft's documented way needs an administrator; anything but a clear yes is not counted as one.
-- A laptop whose drive is not encrypted takes no jobs, as if its owner had paused it, and says why. "Unknown" only shows a warning.
-- New computers can wait for approval: `adv token mint` and `mint-pairing` take `--waiting`. Such a computer can only `ping`; it gets no job, image or file until `adv token approve --id ID`. The server log and the fleet page name those that wait. Computers registered earlier stay as they are.
+- A laptop whose drive is not encrypted takes no jobs, as if its owner had paused it, and says why. "Unknown" only shows a warning, and a failed look doesn't undo an earlier clear answer.
+- New computers can wait for approval: `adv token mint` and `mint-pairing` take `--waiting`. Such a computer can only `ping`; it gets no job, image or file until `adv token approve --id ID`; `adv token revoke --waiting` refuses it. The server log and the fleet page name those that wait. Computers registered earlier stay as they are.
 - `reserved-labels.json` in the server's state directory maps a label to the worker ids that may carry it, so no computer can name itself, say, a build machine. The server drops the label from all others.
 - A job that no owner allows says "waits: no machine takes this team's jobs".
 - The server log names a request that kept the farm waiting for more than a second.

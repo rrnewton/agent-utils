@@ -1400,6 +1400,26 @@ pub(crate) fn waiting_ids(state: &Path) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+/// Those of [`waiting_ids`] that already work in the farm and register again.
+fn again_ids(state: &Path) -> Result<Vec<String>, String> {
+    let mut ids = waiting_ids(state)?;
+    ids.retain(|id| state.join("tokens").join(format!("{id}.json")).exists());
+    Ok(ids)
+}
+
+/// Turn away a computer that waits. A token of that id that works stays.
+pub fn token_refuse(state: &Path, id: &str) -> Result<(), String> {
+    if !safe_id(id) {
+        return Err(format!("bad-id: {id:?}"));
+    }
+    let _lock = txn_lock(state)?;
+    std::fs::remove_file(state.join(WAITING).join(format!("{id}.json")))
+        .map_err(|e| format!("not-waiting: {id}: {e}"))?;
+    std::fs::File::open(state.join(WAITING))
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("token-refuse-sync: {e}"))
+}
+
 /// Let a registered computer in. Its token replaces an older one of that id.
 pub fn token_approve(state: &Path, id: &str) -> Result<(), String> {
     if !safe_id(id) {
@@ -1481,14 +1501,15 @@ fn identify(state: &Path, token: &Option<String>) -> Result<(TokenRecord, bool),
         .ok_or("missing-token: no token in header")?;
     let hash = sha256_hex(token.as_bytes());
     let mut found = None;
-    for rec in token_records(state)? {
-        if ct_eq(&rec.sha256, &hash) {
-            found = Some((rec, false));
-        }
-    }
-    for rec in waiting_records(state)? {
-        if found.is_none() && ct_eq(&rec.sha256, &hash) {
-            found = Some((rec, true));
+    // Those that wait first: an approval between the two reads moves a token on.
+    for (records, waits) in [
+        (waiting_records(state)?, true),
+        (token_records(state)?, false),
+    ] {
+        for rec in records {
+            if ct_eq(&rec.sha256, &hash) {
+                found = Some((rec, waits));
+            }
         }
     }
     found.ok_or_else(|| "bad-token: token not recognised".to_string())
@@ -3916,6 +3937,7 @@ fn fleet_view(
         "now" => {
             let mut v = crate::fleet::now_view(all, workers, now, |w| fresh(cfg, w, now));
             v["waiting_for_approval"] = json!(waiting_ids(&cfg.state)?);
+            v["registers_again"] = json!(again_ids(&cfg.state)?);
             Ok(v)
         }
         "machines" => crate::fleet::machines(&cfg.state, workers, now),
@@ -3924,6 +3946,7 @@ fn fleet_view(
                 static_fit(&w.ad, &j.spec, &j.submitter)
             });
             v["waiting_for_approval"] = json!(waiting_ids(&cfg.state)?);
+            v["registers_again"] = json!(again_ids(&cfg.state)?);
             Ok(v)
         }
         "load" => crate::fleet::load_view(&cfg.state, now, body.hours),
@@ -5307,8 +5330,8 @@ fn handle_http_conn<S: Read + Write>(
         ("POST", "/wire") => {
             let tok = (!bearer_token.is_empty()).then(|| bearer_token.clone());
             // Here only for the size of the body; `handle` decides by verb.
-            let who = match identify(&cfg.state, &tok) {
-                Ok((w, _)) => w,
+            let (who, waits) = match identify(&cfg.state, &tok) {
+                Ok(found) => found,
                 Err(e) => {
                     let status = if limits.auth_fail.allow(&client_ip) {
                         401
@@ -5319,7 +5342,9 @@ fn handle_http_conn<S: Read + Write>(
                     return;
                 }
             };
-            let max = if who.role == "submitter" {
+            let max = if waits {
+                16 * 1024
+            } else if who.role == "submitter" {
                 MAX_SUBMIT_BODY
             } else {
                 MAX_WIRE_BODY
@@ -5731,6 +5756,15 @@ mod tests {
         let again = Some(redeem_pairing(&state, &code).unwrap().0);
         authenticate(&state, &ours).unwrap();
         authenticate(&state, &again).unwrap_err();
+        assert_eq!(again_ids(&state).unwrap(), ["ours"]);
+        // Refusing it leaves the working computer alone.
+        token_refuse(&state, "ours").unwrap();
+        assert!(authenticate_for(&state, &again, "ping").is_err());
+        authenticate(&state, &ours).unwrap();
+        assert!(token_refuse(&state, "ours").is_err());
+        assert!(token_refuse(&state, "../tokens/ours").is_err());
+        let (code, _) = mint_pairing_token(&state, "ours", "worker", 300, true).unwrap();
+        let again = Some(redeem_pairing(&state, &code).unwrap().0);
         token_approve(&state, "ours").unwrap();
         authenticate(&state, &again).unwrap();
         authenticate(&state, &ours).unwrap_err();

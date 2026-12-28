@@ -498,7 +498,9 @@
         ["Labels", false, (w) => w.labels.join(", ") || "—"],
       ], data.workers, "No workers registered yet.");
       const notes = (data.waiting_for_approval || []).map((id) => el("li", {}, el("code", { text: id }),
-        " is new and waits for approval by the farm's operator. Until then it gets no jobs."))
+        (data.registers_again || []).includes(id)
+          ? " registers again and waits for approval by the farm's operator. The computer registered before works on until then; approving replaces it."
+          : " is new and waits for approval by the farm's operator. Until then it gets no jobs."))
         .concat(data.workers.flatMap(attention));
       $("attention").replaceChildren(...notes);
       $("attention").hidden = !notes.length;

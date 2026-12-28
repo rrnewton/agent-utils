@@ -764,13 +764,24 @@ pub(crate) fn summary_text(v: &Value) -> Result<String, String> {
             "{held} more jobs are held back by request or wait for another job.\n"
         ));
     }
-    let new: Vec<&str> = v["waiting_for_approval"]
-        .as_array()
-        .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).collect());
+    let names = |key: &str| -> Vec<&str> {
+        v[key]
+            .as_array()
+            .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).collect())
+    };
+    let again = names("registers_again");
+    let mut new = names("waiting_for_approval");
+    new.retain(|id| !again.contains(id));
     if !new.is_empty() {
         out.push_str(&format!(
             "NEW COMPUTERS wait for approval and get nothing until then: {}. Approve one on the farm server: farmd adv token approve --state DIR --id ID\n",
             new.join(", ")
+        ));
+    }
+    if !again.is_empty() {
+        out.push_str(&format!(
+            "REGISTERS AGAIN and waits for approval: {}. The computer registered before works on; approving replaces its key. Refuse on the farm server: farmd adv token revoke --state DIR --id ID --waiting\n",
+            again.join(", ")
         ));
     }
     Ok(out)
