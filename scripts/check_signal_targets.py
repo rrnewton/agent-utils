@@ -433,7 +433,7 @@ class _PythonScanner:
         offset = self.line_offset + int(getattr(node, "lineno", 1)) - 1
         try:
             tree = ast.parse(text)
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             tree = None
         if tree is not None and any(isinstance(n, ast.Call) for n in ast.walk(tree)):
             sub = _PythonScanner(self.path, line_offset=offset)
@@ -470,7 +470,7 @@ class _PythonScanner:
         offset = self.line_offset + int(getattr(node, "lineno", 1)) - 1
         try:
             tree = ast.parse(template)
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             return
         sub = _PythonScanner(self.path, line_offset=offset)
         sub.kill_names = set(self.kill_names)
@@ -578,14 +578,15 @@ class _PythonScanner:
 def scan_python_text(text: str, path: str) -> list[Violation]:
     try:
         tree = ast.parse(text, filename=path)
-    except SyntaxError as error:
+    except (SyntaxError, ValueError) as error:
+        # Python 3.10 and 3.11 report a null byte as a ValueError (#700).
         # Only files that mention kill or pidfd reach here, so a syntax
         # error isn't an innocent template: it's a send the checker
         # couldn't judge, and it used to pass in silence.
         return [Violation(
-            path, error.lineno or 1, KIND_UNPARSEABLE,
+            path, getattr(error, "lineno", None) or 1, KIND_UNPARSEABLE,
             "Python that mentions a signal send doesn't parse, so its "
-            f"sends can't be judged: {error.msg}")]
+            f"sends can't be judged: {getattr(error, 'msg', error)}")]
     scanner = _PythonScanner(path)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "os":
