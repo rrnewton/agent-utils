@@ -390,6 +390,42 @@ fn dir_stamp(dir: &Path) -> ReleaseDirStamp {
     }
 }
 
+/// Computers whose updates the operator holds back: `<state>/update-holds.json`
+/// is a JSON list of token ids. A held id is offered no release, which every
+/// client already treats as "nothing new". A file that exists but can't be read
+/// as such a list holds everybody back: a typing error must never publish.
+fn updates_held(state: &Path, id: &str) -> bool {
+    let path = state.join("update-holds.json");
+    let held = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(e) => Err(e.to_string()),
+        Ok(raw) => serde_json::from_slice::<Vec<String>>(&raw).map_err(|e| e.to_string()),
+    };
+    match held {
+        Ok(ids) => ids.iter().any(|h| h == id),
+        Err(e) => {
+            eprintln!(
+                "farmd serve: {}: {e}; no updates offered to anyone",
+                path.display()
+            );
+            true
+        }
+    }
+}
+
+/// The releases offered to the token `id`.
+fn releases_for(
+    cfg: &ServerConfig,
+    id: &str,
+) -> (self_update::ReleaseManifest, BTreeMap<String, PathBuf>) {
+    let (mut manifest, mut paths) = scan_releases(cfg);
+    if updates_held(&cfg.state, id) {
+        manifest.releases.clear();
+        paths.clear();
+    }
+    (manifest, paths)
+}
+
 /// Scan pre-signed releases declared in `<releases_dir>/releases.json`
 /// (cached by directory stat fingerprint and streaming SHA-256 in 64 KiB
 /// chunks so request handlers never re-read 64 MiB binaries into RAM or hold
@@ -2584,7 +2620,7 @@ fn handle(
             req.verb.as_str(),
             &["client", "submitter", "worker", "admin"],
         )?;
-        let (manifest, paths) = scan_releases(cfg);
+        let (manifest, paths) = releases_for(cfg, &who.id);
         if req.verb == "releases" {
             return Ok((serde_json::to_value(&manifest).unwrap(), no_blob()));
         }
@@ -2688,7 +2724,7 @@ fn handle(
                 "releases",
                 &["client", "submitter", "worker", "admin"],
             )?;
-            let (manifest, _) = scan_releases(cfg);
+            let (manifest, _) = releases_for(cfg, &who.id);
             Ok((serde_json::to_value(&manifest).unwrap(), no_blob()))
         }
         "get-release" => {
@@ -2701,7 +2737,7 @@ fn handle(
                 .as_str()
                 .filter(|p| !p.is_empty() && p.len() <= 64)
                 .ok_or("bad-platform")?;
-            let (manifest, paths) = scan_releases(cfg);
+            let (manifest, paths) = releases_for(cfg, &who.id);
             let entry = manifest
                 .releases
                 .iter()
@@ -5162,7 +5198,8 @@ fn handle_http_conn<S: Read + Write>(
             }
         }
         ("GET", "/releases") => {
-            let (manifest, _) = scan_releases(cfg);
+            let who = preauth_who.as_ref().expect("preauth_who set for releases");
+            let (manifest, _) = releases_for(cfg, &who.id);
             write_http_json(&mut stream, 200, &serde_json::to_value(&manifest).unwrap());
         }
         ("GET", p) if p.starts_with("/images/") => {
@@ -5215,7 +5252,8 @@ fn handle_http_conn<S: Read + Write>(
                 return;
             };
             let platform = p.trim_start_matches("/releases/");
-            let (manifest, paths) = scan_releases(cfg);
+            let who = preauth_who.as_ref().expect("preauth_who set for releases");
+            let (manifest, paths) = releases_for(cfg, &who.id);
             let Some(entry) = manifest.releases.iter().find(|r| r.platform == platform) else {
                 write_http_json(
                     &mut stream,
