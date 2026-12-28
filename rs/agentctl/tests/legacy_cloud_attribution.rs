@@ -24,7 +24,9 @@ case "$1 $2" in
     printf '{"result":{"tab":{"tab_id":"w1:t9"},"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","workspace_id":"w1"}}}\n' ;;
   "pane run")
     executable=${4%% *}
-    setsid "$executable" 60 </dev/null >/dev/null 2>&1 &
+    # The viewer is a copy of the shell and waits for input that never comes.
+    mkfifo "$dir/viewer.in"
+    setsid "$executable" -c 'read _' <>"$dir/viewer.in" >/dev/null 2>&1 &
     pid=$!
     # Return only once the viewer leads its own session: the caller kills this command's
     # process group when it exits, which must not include the viewer.
@@ -123,11 +125,9 @@ fn legacy_start_keeps_the_inherited_session_for_its_goal_brief() {
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     install(&tools.join("herdr"), FAKE_HERDR.as_bytes());
     install(&tools.join("agentcloudctl"), FAKE_AGENTCLOUDCTL.as_bytes());
-    // The viewer must be a real ELF so its identity can be pinned; sleep stands in for it.
-    install(
-        &tools.join("agentterm"),
-        &fs::read("/usr/bin/sleep").unwrap(),
-    );
+    // The viewer must be a real ELF so its identity can be pinned; the shell stands in for it.
+    // Not sleep: Ubuntu 26.04 refuses to run a copy of it under another name (#700).
+    install(&tools.join("agentterm"), &fs::read("/bin/sh").unwrap());
 
     let output = Command::new(env!("CARGO_BIN_EXE_herdr-agent"))
         .args(["start", "worker", "--harness", "agentcloud", "--cwd"])

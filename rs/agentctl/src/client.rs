@@ -6766,6 +6766,42 @@ elif args[:2] == ["pane", "send-keys"]:
         );
     }
 
+    /// Install a real program under any file name, for [`spawn_waiting_process`]. A copy of
+    /// `sleep` does not do: on Ubuntu 26.04 one program holds every such tool and refuses a
+    /// file name it does not know (#700).
+    #[cfg(target_os = "linux")]
+    fn install_waiting_elf(destination: &Path) {
+        install_test_elf("/bin/sh", destination);
+    }
+
+    /// Run a copy made by [`install_waiting_elf`]. It waits for input that never comes, so it
+    /// lives until its guard ends it.
+    #[cfg(target_os = "linux")]
+    fn spawn_waiting_process(executable: &Path) -> ChildGuard {
+        spawn_waiting_process_in_group(executable, 0)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_waiting_process_in_group(executable: &Path, group: i32) -> ChildGuard {
+        for _ in 0..100 {
+            let mut command = Command::new(executable);
+            command
+                .args(["-c", "read _"])
+                .stdin(std::process::Stdio::piped())
+                .process_group(group);
+            match command.spawn() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return ChildGuard(result.expect("start waiting test executable")),
+            }
+        }
+        panic!(
+            "start waiting test executable: {} stayed busy for 2s",
+            executable.display()
+        );
+    }
+
     /// [`spawn_test_process`] with a life no scheduling stall can
     /// outlast: the guard kills the child at the test's end, so its
     /// own expiry must never be what a test observes.
@@ -7945,9 +7981,9 @@ elif args[:2] == ["pane", "send-keys"]:
     fn recorded_custom_identity_survives_atomic_pathname_replacement() {
         let herdr = FakeExecutable::new("{}");
         let harness = herdr.root.join("muse");
-        install_test_elf("/bin/sleep", &harness);
+        install_waiting_elf(&harness);
         let pinned = pin_harness_executable(harness.clone()).unwrap();
-        let process = spawn_test_process(&harness);
+        let process = spawn_waiting_process(&harness);
         let pid = process.0.id();
         herdr.set_response(&process_info_response(pid, &harness));
         let identity = herdr
@@ -7979,8 +8015,8 @@ elif args[:2] == ["pane", "send-keys"]:
         // the custom-pane path and composer proof are Muse's.
         let herdr = FakeExecutable::new("{}");
         let harness = herdr.root.join("harness");
-        install_test_elf("/bin/sleep", &harness);
-        let process = spawn_long_lived_test_process(&harness);
+        install_waiting_elf(&harness);
+        let process = spawn_waiting_process(&harness);
         let pid = process.0.id();
         wait_until_execd(pid, &harness);
         let good = process_info_response(pid, &harness);
@@ -8082,9 +8118,9 @@ elif args[:2] == ["pane", "send-keys"]:
     fn recorded_custom_identity_refuses_replacement_process_and_field_mismatches() {
         let herdr = FakeExecutable::new("{}");
         let harness = herdr.root.join("muse");
-        install_test_elf("/bin/sleep", &harness);
+        install_waiting_elf(&harness);
         let pinned = pin_harness_executable(harness.clone()).unwrap();
-        let mut original = spawn_test_process(&harness);
+        let mut original = spawn_waiting_process(&harness);
         let original_pid = original.0.id();
         herdr.set_response(&process_info_response(original_pid, &harness));
         let identity = herdr
@@ -8136,9 +8172,7 @@ elif args[:2] == ["pane", "send-keys"]:
         // A second live process of the same image in the same group, so the refusal is the
         // ambiguity itself. A guessed PID (the original's plus one) was refused only while
         // nothing lived there, and under parallel tests another test's process often did.
-        let mut sibling = Command::new(&harness);
-        sibling.arg("30").process_group(original_pid as i32);
-        let sibling = ChildGuard(sibling.spawn().expect("start second harness process"));
+        let sibling = spawn_waiting_process_in_group(&harness, original_pid as i32);
         let duplicate = serde_json::json!({
             "result": {
                 "process_info": {
@@ -8187,9 +8221,9 @@ elif args[:2] == ["pane", "send-keys"]:
         original.0.kill().unwrap();
         original.0.wait().unwrap();
         let replacement = herdr.root.join("muse.replacement");
-        install_test_elf("/bin/sleep", &replacement);
+        install_waiting_elf(&replacement);
         fs::rename(&replacement, &harness).unwrap();
-        let replacement = spawn_test_process(&harness);
+        let replacement = spawn_waiting_process(&harness);
         herdr.set_response(&process_info_response(replacement.0.id(), &harness));
         assert!(herdr
             .client()

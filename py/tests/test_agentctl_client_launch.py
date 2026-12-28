@@ -47,6 +47,16 @@ from agentctl.procstat import ProcessStat, parse_process_stat
 import pytest
 
 
+def _start_waiting_copy(executable: Path) -> subprocess.Popen[bytes]:
+    """Run a copy of the shell, under any file name, until it is killed.
+
+    A copy of ``sleep`` does not do: on Ubuntu 26.04 one program holds every such tool and
+    refuses a file name it does not know (#700).
+    """
+    return subprocess.Popen(
+        [str(executable), "-c", "read _"], stdin=subprocess.PIPE, start_new_session=True)
+
+
 class Runner:
     def __init__(self, response: dict[str, object]) -> None:
         self.response = response
@@ -1153,9 +1163,9 @@ def test_custom_muse_launch_rides_out_transient_identity_looks(
     # a failed launch. The bound still ends a launch whose identity
     # never settles, naming that last look rather than the composer.
     executable = tmp_path / "muse"
-    shutil.copyfile("/usr/bin/sleep", executable)
+    shutil.copyfile("/bin/sh", executable)
     executable.chmod(0o700)
-    process = subprocess.Popen([str(executable), "30"], start_new_session=True)
+    process = _start_waiting_copy(executable)
     try:
         while os.readlink(f"/proc/{process.pid}/exe") != str(executable):
             time.sleep(0.01)
@@ -1802,9 +1812,9 @@ def test_suggestion13_unknown_argv_can_verify_only_kernel_generation_or_opened_l
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = tmp_path / "muse"
-    shutil.copyfile("/usr/bin/sleep", executable)
+    shutil.copyfile("/bin/sh", executable)
     executable.chmod(0o700)
-    process = subprocess.Popen([str(executable), "30"], start_new_session=True)
+    process = _start_waiting_copy(executable)
     try:
         foreground: dict[str, object] = {
             "pid": process.pid, "name": "untrusted-name", "cmdline": "untrusted-command", "argv": None,
@@ -2772,10 +2782,10 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
 ) -> None:
     executable = tmp_path / "muse"
     replacement = tmp_path / "muse.new"
-    shutil.copyfile("/bin/sleep", executable)
+    shutil.copyfile("/bin/sh", executable)
     executable.chmod(0o700)
     client = HerdrClient(herdr_bin="fixture-herdr", run=Runner({}))
-    first = subprocess.Popen([str(executable), "60"], start_new_session=True)
+    first = _start_waiting_copy(executable)
     second: subprocess.Popen[bytes] | None = None
     try:
         metadata = executable.stat()
@@ -2790,7 +2800,7 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
         assert isinstance(identity, CustomProcessIdentity)
         assert client._pane_process_identity(first_info, str(executable)) == identity
 
-        shutil.copyfile("/bin/sleep", replacement)
+        shutil.copyfile("/bin/sh", replacement)
         replacement.chmod(0o700)
         os.replace(replacement, executable)
 
@@ -2820,7 +2830,7 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
         )
         assert client._pane_process_identity(duplicated, None, identity) is None
 
-        second = subprocess.Popen([str(executable), "60"], start_new_session=True)
+        second = _start_waiting_copy(executable)
         second_info = ProcessInfo(
             pane_id="p1", shell_pid=1, foreground_pgid=second.pid,
             foreground=((second.pid, "muse", str(executable), str(executable), None),),

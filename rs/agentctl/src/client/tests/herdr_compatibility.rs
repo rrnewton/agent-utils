@@ -148,9 +148,9 @@ fn start_once(herdr: &FakeExecutable, kind: &str, success: bool) {
 fn herdr_093_missing_argv_uses_only_coherent_open_image_or_recorded_generation() {
     let herdr = FakeExecutable::new("{}");
     let harness = herdr.root.join("muse");
-    install_test_elf("/bin/sleep", &harness);
+    install_waiting_elf(&harness);
     let pinned = pin_harness_executable(harness.clone()).unwrap();
-    let process = spawn_test_process(&harness);
+    let process = spawn_waiting_process(&harness);
     let document = process_document(process.0.id(), &harness);
     let identity = live_custom_process(u64::from(process.0.id()))
         .unwrap()
@@ -820,8 +820,8 @@ fn native_codex_group_leader_remains_pinned_with_foreground_helpers() {
     let herdr = FakeExecutable::new("{}");
     for name in ["codex", "launcher"] {
         let executable = herdr.root.join(name);
-        install_test_elf("/bin/sleep", &executable);
-        let process = spawn_test_process(&executable);
+        install_waiting_elf(&executable);
+        let process = spawn_waiting_process(&executable);
         let mut document = process_document(process.0.id(), &executable);
         document["result"]["process_info"]["shell_pid"] = Value::from(1);
         let processes = document["result"]["process_info"]["foreground_processes"]
