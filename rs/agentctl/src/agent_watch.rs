@@ -63,6 +63,8 @@ pub use finished::{ControlFact, ControlFacts, StampOutcome, StampRequest};
 pub use selfheal::SelfHeal;
 #[path = "agent_watch_recovery.rs"]
 mod recovery;
+mod strays;
+pub use strays::Stray;
 #[path = "agent_watch_teams.rs"]
 mod teams;
 use crate::status_requests;
@@ -1394,6 +1396,9 @@ struct WatchState {
     /// the coordinator (#721), so a standing flag is told once, not per pass.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     team_flags_reported: String,
+    /// The strays of a solo login last told, so a standing set is told once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    strays_reported: String,
     /// When the watcher last ran `agent-teams pump` for this host's outbox (#721).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     team_pump_at: Option<f64>,
@@ -2087,6 +2092,11 @@ pub trait Probe {
     /// default sees none.
     fn team_declaration_flags(&mut self) -> Vec<Value> {
         Vec::new()
+    }
+    /// The coding agents beside the one agent of a solo login; `None` when
+    /// this login or registry is not solo.
+    fn strays(&mut self) -> Option<std::result::Result<Vec<Stray>, String>> {
+        None
     }
     /// The registry's designated coordinator as it stands now, which agent-teams notices go
     /// to (#721): after a handover the watcher's configured coordinator is retired. The default
@@ -7861,6 +7871,7 @@ fn watch_agents_once(
     let ladder = run_recovery_ladder(probe, notifier, state, &observations, now, options);
     let mut status_requests =
         report_status_requests(probe, notifier, state, &went_idle, now, options);
+    let strays = strays::report(probe, notifier, state, now, options);
     // Agent-teams health (#721): declaration red flags, undeliverable notices, and the
     // outbox pump. A failed probe pass says nothing about declarations, so their state is
     // left as it was.
@@ -8017,6 +8028,7 @@ fn watch_agents_once(
         "paste_backstop": paste_backstop,
         "ladder": ladder,
         "status_requests": status_requests,
+        "strays": strays,
         "team_declarations": team_flags,
         "team_declarations_notice": team_flags_notice,
         "team_notices": team_notices,
@@ -11474,6 +11486,8 @@ pub struct ManagedProbe<'a, A: ManagedApi + ?Sized> {
     drain_client: &'a A,
     registry: PathBuf,
     coordinator: String,
+    /// Watch the designated coordinator like any agent: its notices leave the host.
+    watch_designated: bool,
     budget: Option<Duration>,
     verbose: bool,
     /// Keep idle agents' screens for the next pass (off for a single pass, which has none).
@@ -11531,6 +11545,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             drain_client,
             registry: registry.to_owned(),
             coordinator: coordinator.to_owned(),
+            watch_designated: false,
             budget: None,
             verbose: false,
             keep_screens: true,
@@ -11573,7 +11588,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
     fn read_designation(&mut self, manager: &ManagedAgents<'_, A>) -> Result<()> {
         match manager.designated_coordinator() {
             Ok(designated) => {
-                self.set_designated(designated);
+                self.set_designated(designated.filter(|_| !self.watch_designated));
                 Ok(())
             }
             Err(error) => {
@@ -11618,6 +11633,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
         self.designated_latest = designated;
     }
 
+    /// Watch the designated coordinator too, for a watcher whose notices go to another host.
+    #[must_use]
+    pub fn watching_designated(mut self, on: bool) -> Self {
+        self.watch_designated = on;
+        self
+    }
+
     /// Read agent-teams declarations, notices and the outbox from `teams_state` instead of the
     /// agent-teams default state directory.
     #[must_use]
@@ -11651,6 +11673,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
     /// it for one notice.
     fn build_control_facts(&self, manager: &ManagedAgents<'_, A>) -> Result<ControlFacts> {
         let (mut nodes, designated, registry) = manager.control_view()?;
+        let designated = designated.filter(|_| !self.watch_designated);
         // Journal pins aren't read here. The stamp transaction
         // and the clear re-read them under their locks and fail
         // closed on a journal nobody can read, so a pass snapshot
@@ -12494,6 +12517,26 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
         crate::subagents::team_declaration_flags(&self.registry, &self.teams_state)
     }
 
+    fn strays(&mut self) -> Option<std::result::Result<Vec<Stray>, String>> {
+        let solo = match crate::solo::load() {
+            Ok(solo) => {
+                solo.filter(|solo| crate::solo::same_place(&solo.registry, &self.registry))?
+            }
+            Err(why) => return Some(Err(why)),
+        };
+        let own = ManagedAgents::new(self.drain_client, &self.registry)
+            .ok()
+            .and_then(|manager| manager.recorded_pid(&solo.agent));
+        // SAFETY: both calls only read process-wide values.
+        let (uid, ticks) = unsafe { (libc::geteuid(), libc::sysconf(libc::_SC_CLK_TCK)) };
+        Some(strays::find(
+            Path::new("/proc"),
+            uid,
+            own,
+            u64::try_from(ticks).unwrap_or(100),
+        ))
+    }
+
     fn terminal_server_unjudged(&mut self) -> bool {
         self.terminal_unjudged_latest
     }
@@ -13215,6 +13258,24 @@ pub struct ManagedNotifier<'a, A: ManagedApi + ?Sized> {
     teams_state: PathBuf,
     /// The chat bridge state directory whose outbound helper posts owner alarms.
     owner_alarm_bridge: Option<PathBuf>,
+    /// The team that gets what the configured coordinator would get.
+    team: Option<String>,
+    /// The program that sends to it.
+    team_program: PathBuf,
+}
+
+/// The service name a watcher sends to another host's team under.
+pub const TEAM_SERVICE: &str = "agentctl-watch";
+/// The longest one `agent-teams send` may take; the message is stored first,
+/// so a later pump finishes one that is cut.
+const TEAM_SEND_DEADLINE: Duration = Duration::from_secs(60);
+/// The longest notice text sent to a team; the rest is read on the machine.
+const TEAM_NOTICE_BYTES: usize = 12_000;
+
+/// The recipient name that stands for `team`. No agent can have it.
+#[must_use]
+pub fn team_sink(team: &str) -> String {
+    format!("team {team}")
 }
 
 impl<'a, A: ManagedApi + ?Sized> ManagedNotifier<'a, A> {
@@ -13225,7 +13286,87 @@ impl<'a, A: ManagedApi + ?Sized> ManagedNotifier<'a, A> {
             registry: registry.to_owned(),
             teams_state: crate::subagents::agent_teams_state_dir(),
             owner_alarm_bridge: None,
+            team: None,
+            team_program: std::env::var_os("AGENT_TEAMS_BIN")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "agent-teams".into())
+                .into(),
         }
+    }
+
+    /// Send with `program` and its state below `state` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_team_program(mut self, program: PathBuf, state: PathBuf) -> Self {
+        self.team_program = program;
+        self.teams_state = state;
+        self
+    }
+
+    /// Send what is meant for [`team_sink`] to `team` (`TEAM@HOST`) with `agent-teams`.
+    #[must_use]
+    pub fn with_team(mut self, team: Option<String>) -> Self {
+        self.team = team;
+        self
+    }
+
+    /// The team behind `recipient`, when it is the sink and no agent.
+    fn team_of(&self, recipient: &str) -> Option<&str> {
+        self.team
+            .as_deref()
+            .filter(|team| team_sink(team) == recipient)
+    }
+
+    /// Hand one notice to `agent-teams`. Its key is the notice's ID, so a
+    /// repeat is the same message; once stored, the bus carries it, also
+    /// after an outage.
+    fn send_to_team(&self, team: &str, text: &str, message_id: &str) -> Result<String> {
+        let mut body = text;
+        if text.len() > TEAM_NOTICE_BYTES {
+            let end = (0..=TEAM_NOTICE_BYTES)
+                .rev()
+                .find(|end| text.is_char_boundary(*end))
+                .unwrap_or(0);
+            body = &text[..end];
+        }
+        let body = if body.len() < text.len() {
+            format!("{body}\n[cut here: {} of {} bytes]", body.len(), text.len())
+        } else {
+            body.to_owned()
+        };
+        let arguments = [
+            "--state-dir",
+            &self.teams_state.to_string_lossy(),
+            "send",
+            team,
+            "--from-service",
+            TEAM_SERVICE,
+            "--kind",
+            "info",
+            "--key",
+            message_id,
+            "--queue-anyway",
+            "--json",
+            "--text",
+            &body,
+        ]
+        .map(str::to_owned);
+        let (code, out, error) =
+            crate::team_shepherd::run_bounded(&self.team_program, &arguments, TEAM_SEND_DEADLINE)?;
+        let answer: Value = serde_json::from_str(&out).unwrap_or_default();
+        match answer["state"].as_str() {
+            Some("refused") => {}
+            Some(state) => return Ok(format!("team:{state}")),
+            // The same notice again, in the same or other words: it is stored.
+            None if code == 0 || error.contains("refused: conflict (key ") => {
+                return Ok("already-queued".to_owned());
+            }
+            None => {}
+        }
+        let why = if error.trim().is_empty() { out } else { error };
+        Err(fail(format!(
+            "agent-teams did not take the notice for {team} (exit {code}): {}",
+            why.trim().chars().take(400).collect::<String>()
+        )))
     }
 
     /// Post owner alarms through the outbound helper of the chat bridge whose state directory
@@ -13641,6 +13782,9 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         entry_count: usize,
         supersede_key: &str,
     ) -> Result<String> {
+        if let Some(team) = self.team_of(recipient) {
+            return self.send_to_team(team, text, message_id);
+        }
         let manager = ManagedAgents::new(self.client, &self.registry)?;
         manager.set_pacing_status(owed_since, entry_count);
         // Queue-only, so no DrainOptions carries the kind here. The
@@ -13709,6 +13853,9 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
     }
 
     fn withdraw(&mut self, recipient: &str, message_id: &str) -> Result<String> {
+        if self.team_of(recipient).is_some() {
+            return Ok("left with the team".to_owned());
+        }
         let result = ManagedAgents::new(self.client, &self.registry)?.cancel_message(
             recipient,
             message_id,
@@ -13720,6 +13867,10 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
     }
 
     fn notice_waiting(&mut self, recipient: &str, message_id: &str) -> Option<bool> {
+        if self.team_of(recipient).is_some() {
+            // Handed over: whether it was read there is not known here.
+            return Some(false);
+        }
         let manager = ManagedAgents::new(self.client, &self.registry).ok()?;
         // The digest may have been requeued after a failed copy, under a
         // suffix of its own id; any copy still pending or in flight is
@@ -13738,6 +13889,10 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
     }
 
     fn notice_rebatchable(&mut self, recipient: &str, message_id: &str) -> Option<bool> {
+        if self.team_of(recipient).is_some() {
+            // Never under other words: the earlier try may have stored it.
+            return Some(false);
+        }
         let manager = ManagedAgents::new(self.client, &self.registry).ok()?;
         // Every requeue suffix a retry may have used, as
         // `notice_waiting` reads them. A failed copy is one a retry
@@ -13986,6 +14141,12 @@ impl<A: ManagedApi + ?Sized> ManagedNotifier<'_, A> {
         ttl: Option<Duration>,
         supersede_key: Option<&str>,
     ) -> Result<(String, String)> {
+        if let Some(team) = self.team_of(coordinator) {
+            return Ok((
+                self.send_to_team(team, text, message_id)?,
+                message_id.to_owned(),
+            ));
+        }
         // One deadline for every attempt in this call: a requeue after a failed
         // copy keeps the original expiry instead of extending it.
         let not_after = ttl.map(|ttl| {

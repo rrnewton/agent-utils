@@ -633,7 +633,7 @@ pub fn proposal_argv(proposal: &Value) -> std::result::Result<Vec<String>, Strin
 /// Run one bounded subprocess, killing it past `timeout`. Stdout and
 /// stderr are returned on success or failure alike; the exit code
 /// rides along.
-fn run_bounded(
+pub(crate) fn run_bounded(
     program: &Path,
     args: &[String],
     timeout: Duration,

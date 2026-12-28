@@ -17,6 +17,17 @@ again.
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-28
+
+### Added
+
+- `watch-agents --notify-team TEAM@HOST`: the coordinator's notices go to a team on another
+  host through `agent-teams`, each once, also after an outage; the registry's own coordinator
+  is then watched too.
+- `watch-agents` tells once when a machine added with `agent-teams machine add` had no contact
+  for five minutes.
+- On a solo login, `watch-agents` tells once which other coding agents run beside the one.
+
 ## [0.56.0] - 2026-12-28
 
 ### Added

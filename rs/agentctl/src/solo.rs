@@ -117,7 +117,8 @@ pub fn load() -> Result<Option<Solo>, String> {
     load_from(&files())
 }
 
-fn same_place(left: &Path, right: &Path) -> bool {
+/// Whether both paths lead to one place.
+pub(crate) fn same_place(left: &Path, right: &Path) -> bool {
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     real(left) == real(right)
 }

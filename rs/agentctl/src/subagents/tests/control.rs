@@ -4582,3 +4582,72 @@ fn launch_args_refuse_a_kept_old_names_journal_and_a_pipe_at_the_lanes_own() {
     );
     assert_eq!(carry_ids(&carry), json!(["old-1"]));
 }
+
+/// A machine whose link is gone for five minutes is told in the same words
+/// until it is back; a link closed on purpose and other teams' are not.
+#[test]
+fn a_machine_out_of_contact_is_a_red_flag() {
+    use crate::subagents::team_declaration_flags;
+    let fixture = Fixture::new();
+    register(&fixture, "coordinator", 89);
+    let manager = fixture.manager();
+    manager
+        .coordinator_set_in("coordinator", &fixture.root.join("none"))
+        .unwrap();
+    let state = fixture.root.join("teams-state-links");
+    write_team_declaration(&state, "tools", &canonical_registry(&fixture), json!({}));
+    fs::create_dir_all(state.join("machines")).unwrap();
+    fs::create_dir_all(state.join("links")).unwrap();
+    let machine = |name: &str, team: &str, link: Value| {
+        fs::write(
+            state.join(format!("machines/{name}.json")),
+            json!({"name": name, "team": team}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.join(format!("links/machine-{name}.json")),
+            link.to_string(),
+        )
+        .unwrap();
+    };
+    let flags = || team_declaration_flags(&registry(&fixture), &state);
+    let long_ago = "2026-01-02T03:04:05.000Z";
+    let soon = "2999-01-02T03:04:05.000Z";
+    machine(
+        "burst-1",
+        "tools",
+        json!({"state": "down", "last_ok": soon}),
+    );
+    machine(
+        "burst-2",
+        "other",
+        json!({"state": "down", "last_ok": long_ago}),
+    );
+    machine(
+        "burst-3",
+        "tools",
+        json!({"state": "down", "manual": true, "last_ok": long_ago}),
+    );
+    assert_eq!(flags(), Vec::<Value>::new());
+    // The state word alone may be as old as the last contact.
+    machine(
+        "burst-1",
+        "tools",
+        json!({"state": "up", "last_ok": long_ago}),
+    );
+    let told = flags();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["kind"], "link-down");
+    assert_eq!(told[0]["severity"], "error");
+    let detail = told[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("burst-1") && detail.contains(long_ago),
+        "{detail}"
+    );
+    machine(
+        "burst-1",
+        "tools",
+        json!({"state": "down", "last_ok": long_ago, "consecutive_failures": 9}),
+    );
+    assert_eq!(flags(), told, "the same words each pass");
+}

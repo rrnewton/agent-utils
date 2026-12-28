@@ -13189,6 +13189,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }))
     }
 
+    /// The process recorded for `agent_name`, alive or not.
+    pub(crate) fn recorded_pid(&self, agent_name: &str) -> Option<i64> {
+        let record = self.read_record(agent_name).ok()?;
+        i64::try_from(Self::liveness_identity(&record)?.pid).ok()
+    }
+
     /// The solo setting beside the running agents it does not cover.
     ///
     /// # Errors
@@ -43812,6 +43818,8 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     mod stale_draft;
     /// Trusted stop refusals and generation-bound recovery advice.
     mod stop_advice;
+    /// A watcher whose notices go to a team on another host.
+    mod team_notices;
     /// Retirement of headless turn-runner records whose runner is provably dead.
     mod turn_runner;
     /// A Muse delivery stopped after its paste is recorded typed; its own paste is never

@@ -6433,6 +6433,41 @@ paths, the registry, and the coordinator's name, then
 `systemctl --user daemon-reload` and
 `systemctl --user enable --now agent-watch-agents.service`.
 
+#### A watcher on another machine
+
+On a machine whose coordinator lives elsewhere, let the watcher report there:
+
+```ini
+ExecStart=/path/to/agentctl --registry /path/to/.agentctl watch-agents --notify-team crew@home
+```
+
+What the coordinator would get then goes to that team as an `info` message of
+the service `agentctl-watch`, through `agent-teams`. Each notice has a fixed
+key: a repeat is the same message, and one written while the link is down
+arrives after it. The registry's own coordinator is watched like any agent,
+because nobody else on the machine would notice that it stopped. Agents with
+another manager on the machine still report to that manager.
+
+`agent-teams machine add` prepares this: it registers the service with the unit
+name `agent-watch-agents.service`, so save the unit under that name, and only a
+process of that unit may send. If `agent-teams` does not take a notice, the pass
+logs why and the next pass tries again. `--coordinator` cannot be combined with
+`--notify-team`.
+
+A dead machine cannot report itself. The watcher beside the coordinator
+therefore tells it, once, when a machine added with `agent-teams machine add`
+had no contact for five minutes (red flag `link-down`). No contact does not
+mean that its agents stopped. A link closed with `agent-teams link down` is not
+reported.
+
+On a solo login (`agentctl solo`) each pass also looks for other coding agents
+of the same user, started by whatever means: `claude`, `codex`, `muse`, `agy`
+or `pi` processes older than a minute that are neither the one agent nor part of
+its process group. The coordinator is told once per set, and the report lists
+them under `strays`. Nothing is stopped. It does not see an agent that ended
+within the minute, renamed itself, or runs under another user or in a cloud
+service, and an empty terminal tab is not an agent and is not listed.
+
 ### Retire a stale registration without stopping its runtime (Rust edition)
 
 When a server restore leaves an old row claiming a missing pane or a different

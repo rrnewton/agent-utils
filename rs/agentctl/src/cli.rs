@@ -2253,6 +2253,9 @@ struct WatchAgents {
     /// Registered name of the coordinator that receives notices about agents with no reachable manager, and is not itself watched (default: the registry's designated coordinator, else coordinator). A notice about an agent goes to the nearest reachable manager up its role-effective parents instead, and this name only overrides the sink where that walk lands on the designated coordinator
     #[arg(long, value_name = "NAME")]
     coordinator: Option<String>,
+    /// Send the notices that would go to the coordinator to a team instead, normally on another host, through `agent-teams` (default: off). The designated coordinator is then watched too, like any agent. Needs the service `agentctl-watch` with this watcher's systemd unit in teams.json; `agent-teams machine add` writes it. A notice the bus did not take is tried again each pass
+    #[arg(long, value_name = "TEAM[@HOST]", conflicts_with = "coordinator")]
+    notify_team: Option<String>,
     /// Seconds between passes, from 10 to 3600 (default: 60)
     #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(10..=3600), value_name = "SECONDS")]
     interval: u64,
@@ -8701,7 +8704,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 );
                 (value.done_markers, None)
             };
-            let coordinator = match value.coordinator.clone() {
+            let named = match &value.notify_team {
+                Some(team) if team.is_empty() || team.starts_with('-') => {
+                    return Err(Failure::Usage("--notify-team needs TEAM[@HOST]".to_owned()));
+                }
+                Some(team) => Some(crate::agent_watch::team_sink(team)),
+                None => value.coordinator.clone(),
+            };
+            let coordinator = match named {
                 Some(coordinator) => coordinator,
                 None => ManagedAgents::new(&client, &args.registry)?
                     .designated_coordinator()?
@@ -8777,8 +8787,10 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 Some(Duration::from_secs(value.pass_budget_seconds)),
                 value.verbose,
             )
-            .keeping_screens(!value.once);
+            .keeping_screens(!value.once)
+            .watching_designated(value.notify_team.is_some());
             let mut notifier = crate::agent_watch::ManagedNotifier::new(&client, &args.registry)
+                .with_team(value.notify_team)
                 .with_owner_alarm_bridge(value.owner_alarm_bridge);
             // SIGTERM sets the termination flag from the start, not only once the first notice
             // goes through an in-process send; the watch loop reads it at every pass boundary
