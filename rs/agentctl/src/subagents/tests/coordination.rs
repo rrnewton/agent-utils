@@ -4159,3 +4159,61 @@ fn an_orphan_move_failure_masks_an_unshaped_token() {
         "{report}"
     );
 }
+
+#[test]
+fn a_torn_restart_journal_masks_its_unshaped_name_everywhere() {
+    // The reader masks where the path is still data, so bare
+    // doctor, the initial refusal and a partial repair's failures
+    // all carry the marker rather than another generation's name.
+    let (fixture, _) = setup(&["gone"]);
+    let restarts = registry(&fixture).join(".restarts");
+    agent::create_private_directory(&restarts, "restart journals", false, false).unwrap();
+    fs::write(restarts.join("other-generation-secret.json"), b"{ torn").unwrap();
+    let manager = fixture.manager();
+    let findings = manager.orphan_restart_journal_findings();
+    assert_eq!(findings[0]["finding"], "restart-journal-unreadable");
+    assert!(
+        !findings[0].to_string().contains("other-generation-secret"),
+        "{findings:?}"
+    );
+    assert!(!manager
+        .repair_orphan_restart_journals()
+        .unwrap_err()
+        .to_string()
+        .contains("other-generation-secret"));
+
+    let (fixture, _) = setup(&["coord", "gone", "also"]);
+    archive_gone(&fixture, "gone-generation", "stopped");
+    let mut also = document(&fixture, "also");
+    also["lifecycle"] = json!("stopped");
+    let archived = registry(&fixture).join("archive/also-also-generation");
+    agent::create_private_directory(&archived, "archived agent", true, true).unwrap();
+    agent::atomic_json(&archived.join("agent.json"), &also).unwrap();
+    fs::remove_dir_all(directory(&fixture, "gone")).unwrap();
+    fs::remove_dir_all(directory(&fixture, "also")).unwrap();
+    ordinary_restart(&fixture, "gone", "gone-generation", "exited");
+    ordinary_restart(&fixture, "also", "also-generation", "exited");
+    let restarts = registry(&fixture).join(".restarts");
+    crate::subagents::revive::act_once("orphan-journal-candidate", move || {
+        fs::write(restarts.join("other-generation-secret.json"), b"{ torn").unwrap();
+    });
+    let report = fixture.manager().repair_orphan_restart_journals().unwrap();
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["failures"].as_array().unwrap().len(), 1, "{report}");
+    assert!(
+        !report.to_string().contains("other-generation-secret"),
+        "{report}"
+    );
+    // Custody keeps its literal name, since that name is the finding.
+    let (fixture, _) = setup(&["gone"]);
+    let restarts = registry(&fixture).join(".restarts");
+    agent::create_private_directory(&restarts, "restart journals", false, false).unwrap();
+    fs::write(restarts.join("custody"), b"{no").unwrap();
+    assert!(fixture
+        .manager()
+        .restart_journals()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("custody"));
+}

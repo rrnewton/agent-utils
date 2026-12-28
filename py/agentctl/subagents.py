@@ -5728,8 +5728,15 @@ class ManagedAgents:
                 continue
 
             def invalid() -> AgentDeliveryError:
+                # A journal file is named for a generation, so it
+                # masks where the path is still data; `custody`
+                # stays literal, since that name is the finding.
+                shown = (agent.display_path(str(path))
+                         if path.name == "custody" else
+                         f"{agent.display_path(str(path.parent))}/"
+                         f"{token_display(path.stem)}{path.suffix}")
                 return AgentDeliveryError(
-                    f"invalid restart journal: {agent.display_path(str(path))}; "
+                    f"invalid restart journal: {shown}; "
                     "nobody can say which record it pins")
             if path.name == "custody":
                 # Saved queue files a replace set aside, in their

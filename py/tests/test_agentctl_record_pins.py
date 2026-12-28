@@ -691,6 +691,19 @@ def test_custody_directory_is_exactly_the_restart_readers_only_exemption(
         with pytest.raises(
                 AgentDeliveryError, match="invalid restart journal"):
             manager._save(record)
+    # A torn journal masks its unshaped generation (#3492), while
+    # a file at the custody name keeps that literal name above.
+    manager = _manager(tmp_path / "torn")
+    registry = manager.registry
+    _record(registry, "worker")
+    restarts = registry / ".restarts"
+    restarts.mkdir(mode=0o700)
+    os.chmod(restarts, 0o700)
+    (restarts / "other-generation-secret.json").write_text(
+        "{ torn", encoding="utf-8")
+    with pytest.raises(AgentDeliveryError) as raised:
+        manager._restart_journals()
+    assert "other-generation-secret" not in str(raised.value)
 
 
 def test_an_owed_exited_switch_blocks_a_dry_revive_and_names_the_rust_rerun(

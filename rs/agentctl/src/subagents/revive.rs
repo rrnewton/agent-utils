@@ -11962,7 +11962,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .ok_or_else(|| {
                     fail(format!(
                         "invalid restart journal: {}; nobody can say which record it pins",
-                        display_token_shapes(&pin.path.display().to_string())
+                        shown_custody_path(&pin.path)
                     ))
                 })?;
             standing.push((pin.clone(), doc));

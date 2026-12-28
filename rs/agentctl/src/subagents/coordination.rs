@@ -4030,7 +4030,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "invalid restart journal: {}; nobody can say which record it pins, \
                      so tree reads and writes stop until the restart it names is finished \
                      or an operator removes it",
-                    display_token_shapes(&path.display().to_string())
+                    // A journal file is named for a generation, so
+                    // it masks where the path is still data; an
+                    // unshaped token isn't one any shape scan can
+                    // see. `custody` stays literal, since that name
+                    // is the finding.
+                    if path.file_name().and_then(|name| name.to_str()) == Some("custody") {
+                        display_token_shapes(&path.display().to_string())
+                    } else {
+                        super::revive::shown_custody_path(&path)
+                    }
                 ))
             };
             let file_name = path
@@ -4393,6 +4402,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         "name": name,
                         "journal": super::revive::shown_custody_path(&path),
                         "phase": "exited",
+                        "operation": "interrupted restart",
                         "reason": error.to_string(),
                     }));
                     continue;
@@ -4428,6 +4438,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         "name": name,
                         "journal": shown,
                         "phase": "exited",
+                        "operation": "interrupted restart",
                         "reason": "the journal no longer stands as judged",
                     })),
                 }

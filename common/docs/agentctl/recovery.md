@@ -177,7 +177,7 @@ proves:
 | Revive refuses "record has no native conversation ID" | The session was never recorded. Before the next outage, run `agentctl --registry "$R" doctor --repair-native-sessions` while lanes are live. |
 | Revive refuses "death unverifiable" or "pane/cwd changed" | `agentctl stop NAME`, then `agentctl start NAME --profile P --resume SESSION`. |
 | A lane came back at a lower effort | `agentctl restart NAME --when-idle` relaunches it from its profile on the same session, at an idle turn boundary. |
-| Restart says "unknown agent", revive --archived says rerun that restart, and grants refuse | An exited restart journal outlived its lane (#3492 orphan-restart-journal). `agentctl --registry "$R" doctor` reports `orphan-restart-journal` when the exact generation is archived stopped and nothing live owns the name; `doctor --repair-orphan-restart-journals` (the Rust edition) retires it whole into `.restarts/custody/retired/`. Anything it can't prove stays standing with its reason, so don't delete a journal by hand to get past it. |
+| Restart says "unknown agent", revive --archived says rerun that restart, and grants refuse | An exited restart journal outlived its lane (#3492 orphan-restart-journal). `agentctl --registry "$R" doctor` reports `orphan-restart-journal` when the exact generation is archived stopped and nothing live owns the name; `doctor --repair-orphan-restart-journals` (the Rust edition) retires it whole into `.restarts/custody/retired/`. Every pinned journal it can't prove stays standing with its reason, so don't delete a journal by hand to get past it. |
 
 ## Killing one stuck process
 
