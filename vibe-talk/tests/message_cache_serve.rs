@@ -107,10 +107,8 @@ async fn settled_event(state: &AppState) {
     }
 }
 
-/// A decoupled fill finished (`#3204`): its behind reads ended and
-/// the writer caught up, and neither a landed page nor a spent refresh
-/// schedule is left behind, as an in-band fill left neither.
-async fn filled(state: &AppState) {
+/// Every read behind an answer has ended.
+async fn behind_reads_ended(state: &AppState) {
     tokio::time::timeout(WAIT, async {
         while state.message_cache.any_refresh_running() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -118,6 +116,13 @@ async fn filled(state: &AppState) {
     })
     .await
     .expect("the behind reads finished");
+}
+
+/// A decoupled fill finished (`#3204`): its behind reads ended and
+/// the writer caught up, and neither a landed page nor a spent refresh
+/// schedule is left behind, as an in-band fill left neither.
+async fn filled(state: &AppState) {
+    behind_reads_ended(state).await;
     settled(state).await;
     state.landed.age(Duration::from_secs(3600));
     state.refresh_schedule.age(Duration::from_secs(3600));
@@ -6837,6 +6842,9 @@ async fn dropped_after_full_history(
     .await;
     assert_eq!(texts(&newest), ["message 4", "message 5"], "{newest}");
     let cursor = served_cursor(&newest);
+    // The poll is answered from the copy and reads Slack behind it. On a loaded host that read
+    // could still be on its way when the caller sets its hold, and would take it from the walk.
+    behind_reads_ended(&state).await;
     clock.advance(SECOND);
     state
         .message_cache
