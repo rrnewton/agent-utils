@@ -680,7 +680,7 @@
           "type": "integer"
         },
         "system_hidden": {
-          "description": "System messages inside the window's bounds, excluded and counted\nhere (`#3453`). Discuss leaves infrastructure out even when the page\nis showing it, so the window says how much it left out rather than\nlooking like a quieter channel than it was. Bounds-aware and counted\nbefore any message limit, unlike `noise_hidden`, which counts the\nwhole walk. This build only defines the count — catchup doesn't\nexclude anything yet, so every window it builds carries zero.\nAbsent when none, and from a saved record an older server wrote.",
+          "description": "System messages inside the window's bounds, excluded and counted\nhere (`#3453`). Discuss leaves infrastructure out even when the page\nis showing it, so the window says how much it left out rather than\nlooking like a quieter channel than it was. Bounds-aware and counted\nbefore any message limit, unlike `noise_hidden`, which counts the\nwhole walk (`#3467` fills it; a delta-only window carries none,\nas it carries no noise count). Absent when none, and from a saved\nrecord an older server wrote.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"

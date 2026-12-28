@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.31.3 — 2026-12-28
+
+The checked-in wire contract catches up with 0.31.0. That change rewrote the Rust doc comment on `CatchupWindow.system_hidden` — catchup fills the count now, and a delta-only window carries none — without regenerating the files the comment feeds, so the schema still said every window carries zero and the contract test rightly called it stale. `make -C vibe-talk contract` regenerates the schema and the two TypeScript declarations, and nothing else moves: the samples and the runtime validators didn't change at all, because no shape did. (#3467 system-derived-exclude)
+
 ## 0.31.2 — 2026-12-28
 
 A delta review of 0.31.1 found the one scope that asks for a thread whole still treating its ceiling as a target it had filled. That reasoning is right for a channel, where the target is the limit somebody asked for, but a thread scope ignores the caller's limit precisely because it was asked for whole: the walk broke as soon as the clean count reached 2,000, before it looked at its own end or bound, and the final cap split the excess off without a word, so a Discuss read could present 2,000 of 2,201 messages — the root among the cut — as the whole thread. The cap names `CacheWalkBound` now where a whole thread's clean messages pass the ceiling, which is the place that catches the cache and a fill together, since an explicit `All` fill that reaches the start rightly clears the walk's reasons before the cap cuts what it brought. The loop keeps the boundary the cap can't see: exactly 2,000 with more standing below names the bound too, because nothing read those rows and nothing knows they're only placeholders, while a thread the copy exhausted at exactly 2,000 earns no reason at all. The fixtures pin all three cache shapes beside the filled one, with a `Step` starting no provider fill past the ceiling in the cache shapes. (#3467 system-derived-exclude)
