@@ -41,6 +41,11 @@ messages are left out unless --include-system asks for them. Times are shown in 
 VIBE_TALK_READ_TOKEN, which wins) and is never printed. The server is reached on the
 configuration's [server] bind address; 0.0.0.0 and [::] are reached on loopback.
 
+The server must report system_messages_supported in its client config. An older
+one ignores include_system, so this command refuses it in both flag states and
+names the version gap rather than counting infrastructure as unread news, or
+printing it as DONE or UNREAD where SYSTEM was asked for.
+
 OPTIONS:
     --config PATH          the server's configuration file, found exactly as the server finds it
                            (default: $VIBE_TALK_CONFIG, else ./vibe-talk.toml; with neither, the
@@ -188,7 +193,9 @@ pub struct RecapResponse {
     pub read_mark: Option<RecapReadMark>,
     /// Done / unread / noise counts over the window.
     pub counts: RecapCounts,
-    /// Whether the window walk hit its bound, so older in-window messages may be missing.
+    /// Whether the window walk hit a bound or couldn't place a thread it
+    /// saw. In-window messages may be missing, and the counts may include
+    /// infrastructure the walk couldn't place, so neither reads as exact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// Whether this answer is the server's held copy while the window is still being
@@ -466,7 +473,9 @@ fn render_channel(response: &RecapResponse, mode: DoneMode) -> String {
         );
     } else if response.truncated {
         out.push_str(
-            "Note: the window walk hit its bound; older in-window messages may be missing.\n",
+            "Note: the window walk hit a bound or couldn't place a thread; in-window \
+             messages may be missing, and the counts may include infrastructure it \
+             couldn't place.\n",
         );
     }
     out.push('\n');
@@ -770,7 +779,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(
 /// # Errors
 ///
 /// The configuration cannot be loaded, the window is unusable, the server cannot be reached,
-/// or it refuses.
+/// it doesn't report `system_messages_supported`, or it refuses.
 pub async fn run(options: Options) -> anyhow::Result<String> {
     let config = Config::discover(options.config.clone(), options.overlays.clone()).context(
         "recap reads the server's configuration for its read token and bind address, as the \
@@ -784,6 +793,18 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
         .build()
         .context("building the HTTP client")?;
     let token = config.auth.read_token.expose().to_owned();
+    // The capability first (`#3468`), before the channel list or a
+    // window, and in this command rather than in a wrapper around it: a
+    // direct caller gets the same refusal a typed one does, from the
+    // configuration and client this run already built.
+    crate::search_cli::require_system_messages_supported(
+        &client,
+        &base,
+        &token,
+        "recap",
+        options.include_system,
+    )
+    .await?;
     let channels: Vec<ChannelInfo> = read_json(
         client
             .get(format!("{base}/api/v1/channels"))

@@ -455,6 +455,178 @@ impl ChatClient for MainOnlyBackend {
     }
 }
 
+/// A backend for the sweep's own bounds (`#3468`): it lists its threads,
+/// records every timeline request, and may answer the list and each
+/// thread in pages far smaller than the limit, as a provider may. Small
+/// pages are what make a fifty-page bound cheap to reach, and the request
+/// log is what tells a sweep that stopped from a final cut that merely
+/// hid the overshoot.
+#[derive(Default)]
+struct SweepBackend {
+    messages: Mutex<Vec<Message>>,
+    requests: Mutex<Vec<String>>,
+    flat_roots_only: bool,
+    no_list: bool,
+    refuse_thread: Option<String>,
+    small_pages: Option<usize>,
+}
+
+#[async_trait::async_trait]
+impl ChatClient for SweepBackend {
+    fn provider_name(&self) -> &str {
+        "Sweep Test"
+    }
+    fn supports_threading(&self) -> bool {
+        true
+    }
+    async fn identity(&self) -> Result<ChatIdentity, ChatError> {
+        Ok(ChatIdentity {
+            id: "7".to_owned(),
+            username: "Reader".to_owned(),
+            workspace: None,
+        })
+    }
+    async fn fetch_page(
+        &self,
+        _channel: &ChannelId,
+        _limit: u16,
+        _before: Option<&MessageId>,
+        _after: Option<&MessageId>,
+    ) -> Result<Vec<Message>, ChatError> {
+        Ok(vec![])
+    }
+    async fn fetch_timeline(
+        &self,
+        _channel: &ChannelId,
+        request: &TimelineRequest,
+    ) -> Result<TimelinePage, ChatError> {
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(match request.view {
+                TimelineView::Thread => {
+                    format!("thread:{}", request.thread_id.as_deref().unwrap_or(""))
+                }
+                view => format!("{view:?}").to_lowercase(),
+            });
+        if request.view == TimelineView::Thread
+            && self.refuse_thread.as_deref() == request.thread_id.as_deref()
+        {
+            return Err(ChatError::Refused("that thread is refused".to_owned()));
+        }
+        let all = self.messages.lock().expect("messages").clone();
+        let limit = usize::from(request.limit.max(1));
+        let paginate = |source: Vec<Message>, limit: usize| {
+            let end = match &request.before {
+                Some(cursor) => source
+                    .iter()
+                    .position(|held| held.id.as_str() == cursor)
+                    .unwrap_or(source.len()),
+                None => source.len(),
+            };
+            let start = end.saturating_sub(limit);
+            let page = source[start..end].to_vec();
+            TimelinePage {
+                messages: page.clone(),
+                has_threads: true,
+                has_more: start > 0,
+                next_before: (start > 0)
+                    .then(|| page.first().map(|held| held.id.as_str().to_owned()))
+                    .flatten(),
+                ..TimelinePage::default()
+            }
+        };
+        match request.view {
+            TimelineView::Flat => Ok(paginate(
+                all.into_iter()
+                    .filter(|held| {
+                        !self.flat_roots_only
+                            || held.thread.as_ref().is_none_or(|thread| thread.is_root)
+                    })
+                    .collect(),
+                limit,
+            )),
+            TimelineView::Thread => {
+                let thread = request.thread_id.as_deref().unwrap_or("");
+                Ok(paginate(
+                    all.into_iter()
+                        .filter(|held| held.thread.as_ref().is_some_and(|held| held.id == thread))
+                        .collect(),
+                    self.small_pages.unwrap_or(limit).min(limit),
+                ))
+            }
+            TimelineView::Threads if !self.no_list => {
+                let mut latest: std::collections::BTreeMap<String, Message> =
+                    std::collections::BTreeMap::new();
+                for held in &all {
+                    if let Some(thread) = &held.thread {
+                        latest
+                            .entry(thread.id.clone())
+                            .and_modify(|kept: &mut Message| {
+                                if held.timestamp > kept.timestamp {
+                                    *kept = held.clone();
+                                }
+                            })
+                            .or_insert_with(|| held.clone());
+                    }
+                }
+                let threads: Vec<_> = latest
+                    .into_iter()
+                    .map(|(id, held)| vibe_talk::threads::ThreadSummary {
+                        class: None,
+                        system: None,
+                        id,
+                        root: None,
+                        title: String::new(),
+                        reply_count: None,
+                        reply_count_exact: false,
+                        updated_at: held.timestamp.clone(),
+                        display_name: None,
+                        summary: None,
+                        hue: None,
+                        unread_count: None,
+                        unread_exact: false,
+                        last_reply_at: None,
+                        last_reply_author: None,
+                        last_reply_author_id: None,
+                        last_reply_excerpt: None,
+                        participants: Vec::new(),
+                        participants_more: 0,
+                        pinned: None,
+                        root_done: None,
+                        replies_done: None,
+                        binding: None,
+                    })
+                    .collect();
+                // The cursor is how many summaries earlier pages returned.
+                let start: usize = request
+                    .before
+                    .as_deref()
+                    .and_then(|cursor| cursor.parse().ok())
+                    .unwrap_or(0);
+                let limit = self.small_pages.unwrap_or(limit).min(limit);
+                let end = (start + limit).min(threads.len());
+                Ok(TimelinePage {
+                    threads: threads[start.min(end)..end].to_vec(),
+                    has_threads: true,
+                    has_more: end < threads.len(),
+                    next_before: (end < threads.len()).then(|| end.to_string()),
+                    ..TimelinePage::default()
+                })
+            }
+            _ => Ok(TimelinePage::default()),
+        }
+    }
+    async fn post_message(
+        &self,
+        _channel: &ChannelId,
+        _content: &str,
+        _reply: Option<&MessageId>,
+    ) -> Result<Message, ChatError> {
+        Err(ChatError::Refused("read-only fixture".to_owned()))
+    }
+}
+
 #[tokio::test]
 async fn recap_returns_in_window_replies_of_a_pre_window_thread() {
     let (mut state, _discord, _store) = testing::state_with_store();
@@ -928,10 +1100,13 @@ async fn hidden_infrastructure_cant_truncate_a_recap_it_isnt_shown_in() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    // The newest 2,000 the recap may carry: the exchange whole, and the
+    // fifty oldest ordinary rows cut, since showing infrastructure makes
+    // it spend the ceiling where it stands.
     assert_eq!(
         body["counts"],
-        json!({ "done": 0, "unread": 1900, "noise": 0, "system": 150 }),
-        "unread doesn't move when the exchange is shown"
+        json!({ "done": 0, "unread": 1850, "noise": 0, "system": 150 }),
+        "one recap carried past its documented ceiling"
     );
     assert_eq!(body["truncated"], json!(true), "the ceiling really bites");
     let weekly = group(&body, WEEKLY).expect("the weekly group");
@@ -1074,4 +1249,529 @@ async fn a_thread_past_the_opening_bound_says_so_even_when_an_opening_hides_anot
     assert!(weekly.get("context_truncated").is_none(), "{weekly}");
     let last = group(&body, &ordinary[24]).expect("the thread past the bound");
     assert_eq!(last["context_truncated"], json!(true), "{last}");
+}
+
+// --- the 2,000 recap cap (`#3468`) ------------------------------------------------------------
+//
+// `MAX_RECAP_MESSAGES` is the most in-window messages one recap carries,
+// `truncated` says when the bound cut the window, and the cap is judged
+// against the rows this reader may see, so hidden infrastructure can't
+// truncate a window it isn't in. None of these fixtures carries a
+// placeholder, so the rows the cap counts and the in-window messages the
+// groups list are the same set.
+
+/// The in-window messages a recap actually carries, context excluded.
+fn carried_messages(body: &Value) -> usize {
+    body["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .map(|group| group["messages"].as_array().expect("messages").len())
+        .sum()
+}
+
+#[tokio::test]
+async fn a_recap_exhausted_at_exactly_the_ceiling_isnt_truncated() {
+    // One pre-window row and exactly 2,000 ordinary in-window ones, nothing
+    // threaded. Pages of 99 from the newest: twenty pages hold 1,980, and
+    // the twenty-first brings the last 20 in-window rows beside the
+    // pre-window one, with `has_more: false`. That page proves the window
+    // whole twice over — the timeline is exhausted and its oldest row
+    // predates `since_ms` — so the bound cut nothing.
+    let (mut state, _discord, _store) = testing::state_with_store();
+    assert!(
+        !state.message_cache.cache_open(),
+        "the upstream walk is what's under test here"
+    );
+    let backend = Arc::new(RecapBackend::default());
+    let mut messages = vec![message(9, 1, "ada", "before the window", None, false)];
+    messages.extend(
+        (0..2_000_u64).map(|i| message(11, i, "ada", &format!("ordinary work {i}"), None, false)),
+    );
+    *backend.messages.lock().expect("messages") = messages;
+    state.replace_chat(backend);
+    let app = vibe_talk::http::router(state);
+
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        carried_messages(&body),
+        2_000,
+        "the whole window stands in the answer"
+    );
+    assert_eq!(body["counts"]["unread"], json!(2_000));
+    assert!(
+        body.get("truncated").is_none(),
+        "a window the provider exhausted at exactly 2,000, pre-window row \
+         included, was reported truncated: counts={} truncated={:?}",
+        body["counts"],
+        body.get("truncated")
+    );
+}
+
+#[tokio::test]
+async fn the_recap_thread_sweep_carries_at_most_the_ceiling() {
+    // Twenty in-window roots with 150 replies each (3,020 in-window rows),
+    // on the backend whose flat timeline carries roots alone and whose
+    // thread list names every active thread. The flat walk holds the 20
+    // roots; each swept thread then adds its replies. The answer may carry
+    // at most the documented 2,000, and it must say the bound cut the
+    // window, since 1,020 in-window rows can't stand in it. Twenty threads
+    // put any overshoot far past one 99-row page, so page granularity isn't
+    // an explanation the arithmetic leaves open. The request log is the
+    // assertion that earns the name, though: the final cut would carry
+    // 2,000 however far the sweep read, so only the threads nobody asked
+    // for prove the sweep itself stopped.
+    let (mut state, _discord, _store) = testing::state_with_store();
+    assert!(
+        !state.message_cache.cache_open(),
+        "the upstream walk is what's under test here"
+    );
+    let backend = Arc::new(SweepBackend {
+        flat_roots_only: true,
+        ..SweepBackend::default()
+    });
+    let threads: Vec<String> = (0..20).map(|i| format!("cap-thread-{i:02}")).collect();
+    let mut messages: Vec<Message> = (0..20_u64)
+        .zip(&threads)
+        .map(|(t, thread)| {
+            message(
+                10,
+                t,
+                "ada",
+                &format!("ordinary root {t}"),
+                Some((thread.as_str(), true)),
+                false,
+            )
+        })
+        .collect();
+    for (t, thread) in (0..20_u64).zip(&threads) {
+        messages.extend((0..150_u64).map(|r| {
+            message(
+                11,
+                t * 1_000 + r,
+                "ada",
+                &format!("ordinary work {t}/{r}"),
+                Some((thread.as_str(), false)),
+                false,
+            )
+        }));
+    }
+    assert_eq!(messages.len(), 3_020);
+    *backend.messages.lock().expect("messages") = messages;
+    state.replace_chat(Arc::clone(&backend) as Arc<dyn ChatClient>);
+    let app = vibe_talk::http::router(state);
+
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    let carried = carried_messages(&body);
+    let per_group: Vec<usize> = body["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .map(|group| group["messages"].as_array().expect("messages").len())
+        .collect();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["counts"]["unread"],
+        json!(carried),
+        "no placeholders or system rows stand between the cap and the groups"
+    );
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "3,020 in-window rows can't all stand in a 2,000 recap"
+    );
+    assert!(
+        carried <= 2_000,
+        "one recap carried {carried} in-window messages, past the documented \
+         most of 2,000 (per_group={per_group:?})"
+    );
+    // Thirteen threads bring the window to 1,970, and the fourteenth's
+    // first page of 99 takes it past the ceiling. Nothing after that
+    // thread may be asked for; every root stands in the window, so no
+    // context opening reads a thread either.
+    let requests = backend.requests.lock().expect("requests").clone();
+    let swept: std::collections::HashSet<&str> = requests
+        .iter()
+        .filter_map(|request| request.strip_prefix("thread:"))
+        .collect();
+    assert_eq!(
+        swept.len(),
+        14,
+        "the sweep read on past the ceiling: {requests:?}"
+    );
+    for thread in &threads[14..] {
+        assert!(
+            !swept.contains(thread.as_str()),
+            "{thread} was read after the ceiling was passed: {requests:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hidden_replies_an_opening_proves_dont_truncate_a_recap_with_room() {
+    // The hidden-infrastructure fixture above, fifty rows further out.
+    // There 1,900 ordinary rows beside 150 weekly replies and the root make
+    // 2,051, so the page that crosses 2,000 is also the page that reaches
+    // the root and teaches the classification before the cap is judged, and
+    // the fixture can't tell whether hidden rows spend the cap. Here 1,950
+    // ordinary rows make 2,101: twenty-one pages of 99 hold 2,079 in-window
+    // rows — the 150 weekly replies newest among them, still unclassed,
+    // because the root stands with the 22 rows no page has reached — and
+    // only the thread's opening proves the root. The walk then keeps going,
+    // because the hidden replies freed room the ordinary rows below them
+    // fit in.
+    let (mut state, _discord, _store) = testing::state_with_store();
+    assert!(
+        !state.message_cache.cache_open(),
+        "the upstream walk is what's under test here"
+    );
+    let backend = Arc::new(RecapBackend::default());
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let mut messages = vec![message(
+        6,
+        1,
+        "vibe-talk",
+        &title,
+        Some((WEEKLY, true)),
+        false,
+    )];
+    messages.extend(
+        (0..1_950_u64).map(|i| message(11, i, "ada", &format!("ordinary work {i}"), None, false)),
+    );
+    messages.extend((0..150_u64).map(|i| {
+        message(
+            12,
+            i,
+            "coding agent",
+            &format!("Definition answer {i}"),
+            Some((WEEKLY, false)),
+            false,
+        )
+    }));
+    assert_eq!(messages.len(), 2_101);
+    *backend.messages.lock().expect("messages") = messages;
+    state.replace_chat(backend);
+    let app = vibe_talk::http::router(state);
+
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    let carried = carried_messages(&body);
+    let contents: std::collections::HashSet<&str> = body["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .flat_map(|group| group["messages"].as_array().expect("messages"))
+        .filter_map(|held| held["content"].as_str())
+        .collect();
+    let missing = (0..1_950_u64)
+        .filter(|i| !contents.contains(format!("ordinary work {i}").as_str()))
+        .count();
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        group(&body, WEEKLY).is_none(),
+        "the opening proved the root, so the exchange isn't in this window"
+    );
+    assert_eq!(
+        carried, 1_950,
+        "hidden replies the opening later removed kept ordinary rows out of \
+         a window with room for all of them (ordinary_missing={missing})"
+    );
+    assert_eq!(body["counts"]["unread"], json!(1_950));
+    assert!(
+        body.get("truncated").is_none(),
+        "hidden infrastructure truncated a window it isn't in: counts={} truncated={:?}",
+        body["counts"],
+        body.get("truncated")
+    );
+}
+
+/// One fresh server over a [`SweepBackend`] holding `messages`.
+fn sweep_app(backend: SweepBackend, messages: Vec<Message>) -> (axum::Router, Arc<SweepBackend>) {
+    let (mut state, _discord, _store) = testing::state_with_store();
+    assert!(
+        !state.message_cache.cache_open(),
+        "the upstream walk is what's under test here"
+    );
+    let backend = Arc::new(backend);
+    *backend.messages.lock().expect("messages") = messages;
+    state.replace_chat(Arc::clone(&backend) as Arc<dyn ChatClient>);
+    (vibe_talk::http::router(state), backend)
+}
+
+#[tokio::test]
+async fn a_threaded_recap_exhausted_at_exactly_the_ceiling_isnt_truncated() {
+    // `#3468`. The flat walk proves this window whole at exactly 2,000 —
+    // 1,850 standalone rows and 150 replies in one thread, its root
+    // before the window — and the sweep that follows must not undo the
+    // proof. The thread's first swept page holds duplicates alone, with
+    // more behind it, so a sweep that stopped on reaching the ceiling
+    // called the answer truncated for rows it already had. Reading on
+    // reaches the root and confirms there's nothing else.
+    let mut messages = vec![message(
+        6,
+        1,
+        "ada",
+        "ordinary root",
+        Some(("ceiling-thread", true)),
+        false,
+    )];
+    messages.extend(
+        (0..1_850_u64).map(|i| message(11, i, "ada", &format!("ordinary work {i}"), None, false)),
+    );
+    messages.extend((0..150_u64).map(|i| {
+        message(
+            12,
+            i,
+            "ada",
+            &format!("threaded work {i}"),
+            Some(("ceiling-thread", false)),
+            false,
+        )
+    }));
+    let (app, backend) = sweep_app(SweepBackend::default(), messages);
+
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(carried_messages(&body), 2_000, "the whole window stands");
+    assert_eq!(body["counts"]["unread"], json!(2_000));
+    assert!(
+        body.get("truncated").is_none(),
+        "duplicates under a full window truncated it: counts={} truncated={:?} requests={:?}",
+        body["counts"],
+        body.get("truncated"),
+        backend.requests.lock().expect("requests")
+    );
+}
+
+#[tokio::test]
+async fn every_sweep_bound_and_refusal_says_the_window_may_be_missing_rows() {
+    // `#3468`, on a flat timeline that carries roots alone, which is where
+    // the sweep is the only read that can find a reply. Each shape ends a
+    // different way, and each used to end silently.
+    let roots_only = |small_pages| SweepBackend {
+        flat_roots_only: true,
+        small_pages,
+        ..SweepBackend::default()
+    };
+
+    // A thread list that spends its fifty pages one summary at a time.
+    // The roots all stand in the window, so nothing is unplaced and the
+    // list's bound is the only thing that can say `truncated` here.
+    let threads: Vec<String> = (0..60).map(|i| format!("listed-{i:02}")).collect();
+    let mut messages: Vec<Message> = (0..60_u64)
+        .zip(&threads)
+        .map(|(t, thread)| {
+            message(
+                11,
+                t,
+                "ada",
+                &format!("root {t}"),
+                Some((thread, true)),
+                false,
+            )
+        })
+        .collect();
+    messages.extend((0..60_u64).zip(&threads).map(|(t, thread)| {
+        message(
+            12,
+            t,
+            "ada",
+            &format!("reply {t}"),
+            Some((thread, false)),
+            false,
+        )
+    }));
+    let (app, _backend) = sweep_app(roots_only(Some(1)), messages);
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        carried_messages(&body),
+        110,
+        "every root, and the replies of the fifty threads the list reached"
+    );
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "a list that spent its page bound answered as though it were whole"
+    );
+
+    // One thread that spends its fifty pages on replies after the
+    // window. Its in-window reply stands below all of them, so the bound
+    // really did lose a row the answer should have named.
+    let mut messages = vec![
+        message(11, 0, "ada", "root", Some(("long-thread", true)), false),
+        message(
+            12,
+            0,
+            "ada",
+            "in-window reply",
+            Some(("long-thread", false)),
+            false,
+        ),
+    ];
+    messages.extend((0..60_u64).map(|i| {
+        message(
+            30,
+            i,
+            "ada",
+            &format!("after the window {i}"),
+            Some(("long-thread", false)),
+            false,
+        )
+    }));
+    let (app, _backend) = sweep_app(roots_only(Some(1)), messages);
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(carried_messages(&body), 1, "{body}");
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "a thread that spent its page bound answered as though it were whole: {body}"
+    );
+
+    // A listed thread the provider refuses, beside the same channel
+    // unrefused, so the refusal is the only difference between them.
+    let messages = vec![
+        message(11, 0, "ada", "root", Some(("refused-thread", true)), false),
+        message(
+            12,
+            0,
+            "ada",
+            "in-window reply",
+            Some(("refused-thread", false)),
+            false,
+        ),
+    ];
+    let (app, _backend) = sweep_app(
+        SweepBackend {
+            refuse_thread: Some("refused-thread".to_owned()),
+            ..roots_only(None)
+        },
+        messages.clone(),
+    );
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(carried_messages(&body), 1, "{body}");
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "a refused thread answered as though its replies didn't exist: {body}"
+    );
+    let (app, _backend) = sweep_app(roots_only(None), messages);
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(carried_messages(&body), 2, "{body}");
+    assert!(body.get("truncated").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn unplaced_replies_dont_stand_in_an_exact_looking_recap() {
+    // `#3468`. The replies stay, because a recap isn't a count, but the
+    // counts beside them may include infrastructure nobody could place.
+    // Both shapes keep every root below the flat walk's only page and list
+    // no threads, so an opening really is the only read that could place
+    // a reply and the sweep can't rescue either answer.
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let mut weekly = vec![message(
+        6,
+        1,
+        "vibe-talk",
+        &title,
+        Some((WEEKLY, true)),
+        false,
+    )];
+    weekly.extend(
+        (0..97_u64).map(|i| message(9, i, "ada", &format!("before the window {i}"), None, false)),
+    );
+    weekly.push(message(
+        11,
+        0,
+        "coding agent",
+        "Definition answer in the window",
+        Some((WEEKLY, false)),
+        false,
+    ));
+    weekly.push(message(12, 0, "ada", "ordinary work", None, false));
+    assert_eq!(weekly.len(), 100);
+    let unlisted = |refuse_thread| SweepBackend {
+        no_list: true,
+        refuse_thread,
+        ..SweepBackend::default()
+    };
+
+    // Refused, the weekly reply counts as unread work. That's the claim
+    // `truncated` has to qualify, where the group's own
+    // `context_truncated` left the top-level counts looking exact.
+    let (app, _backend) = sweep_app(unlisted(Some(WEEKLY.to_owned())), weekly.clone());
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["counts"]["unread"], json!(2), "{body}");
+    assert_eq!(
+        group(&body, WEEKLY).expect("the reply still stands")["context_truncated"],
+        json!(true),
+        "{body}"
+    );
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "a refused weekly thread stood under exact counts: {body}"
+    );
+    // Unrefused, the opening proves the root and the answer is exact
+    // again, which is what keeps the assertion above from passing on a
+    // recap that calls every opening truncated.
+    let (app, _backend) = sweep_app(unlisted(None), weekly);
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["counts"]["unread"], json!(1), "{body}");
+    assert!(group(&body, WEEKLY).is_none(), "{body}");
+    assert!(body.get("truncated").is_none(), "{body}");
+
+    // Twenty-six threads whose roots no flat page reached, against an
+    // opening bound of twenty-five. The last one's reply may be anything.
+    let threads: Vec<String> = (0..26).map(|i| format!("unplaced-{i:02}")).collect();
+    let mut messages: Vec<Message> = (0..26_u64)
+        .zip(&threads)
+        .map(|(t, thread)| {
+            message(
+                6,
+                t,
+                "ada",
+                &format!("ordinary root {t}"),
+                Some((thread, true)),
+                false,
+            )
+        })
+        .collect();
+    messages.extend(
+        (0..73_u64).map(|i| message(9, i, "ada", &format!("before the window {i}"), None, false)),
+    );
+    messages.extend((0..26_u64).zip(&threads).map(|(t, thread)| {
+        message(
+            11,
+            t,
+            "ada",
+            &format!("work in thread {t}"),
+            Some((thread, false)),
+            false,
+        )
+    }));
+    let (app, _backend) = sweep_app(unlisted(None), messages);
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["counts"]["unread"], json!(26), "{body}");
+    assert_eq!(
+        body["groups"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .filter(|group| group["context_truncated"] == json!(true))
+            .count(),
+        1,
+        "{body}"
+    );
+    assert_eq!(
+        body["truncated"],
+        json!(true),
+        "a thread past the opening bound stood under exact counts: {body}"
+    );
 }

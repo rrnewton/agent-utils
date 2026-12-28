@@ -1098,6 +1098,211 @@ async fn the_count_walk_stops_at_its_request_bound_on_pure_infrastructure() {
     assert_eq!(harness.discord.fetch_count() - fetches, 1);
 }
 
+/// `#3468`: hidden weekly replies whose title root the count walk hasn't reached, with nothing
+/// pre-read, so neither the store nor the copy knows the thread either.
+///
+/// The two count tests above don't reach this state. In
+/// `the_count_walk_continues_past_a_batch_of_hidden_infrastructure` the first hundred rows
+/// already carry the root, so the batch classes itself; the pure-infrastructure test reads the
+/// root once while the channel is still short. Here ten ordinary messages and the title root
+/// sit below 150 weekly replies, so the newest batch is replies alone, every one of them
+/// naming the root in `root_message_id`. The walk opens that thread before it judges anything,
+/// whether the cap or the `since` boundary is what would have stopped it.
+#[tokio::test]
+async fn the_count_walk_places_replies_from_their_opening_before_judging_the_cap_or_boundary() {
+    fn at(i: i64) -> i64 {
+        1_787_000_000_000 + i * 1_000
+    }
+    // Ordinary rows at(0..10), the title root at at(10), then 150 replies at at(11..=160).
+    // Seeding writes only to the fake Discord; no route is called before the count itself.
+    let seed = |harness: &Harness| {
+        let channel = ChannelId(WRITE_CHANNEL.to_owned());
+        let ordinary: Vec<_> = (0..10)
+            .map(|i| {
+                harness
+                    .discord
+                    .seed_at(&channel, "ada", &format!("ordinary {i}"), at(i))
+            })
+            .collect();
+        let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+        let root = harness.discord.seed_thread_at(
+            &channel,
+            "vibe-talk-bot",
+            &title,
+            "weekly-definitions",
+            true,
+            None,
+            Some(at(10)),
+        );
+        let replies: Vec<_> = (0..150_i64)
+            .map(|i| {
+                harness.discord.seed_thread_at(
+                    &channel,
+                    "coding agent",
+                    &format!("Definition answer {i}: moonbase is the nightly cache sweep."),
+                    "weekly-definitions",
+                    false,
+                    Some(&root),
+                    Some(at(11 + i)),
+                )
+            })
+            .collect();
+        (ordinary, replies)
+    };
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/count");
+
+    // The cap. The first batch holds replies[50..150] and nothing else, while the ten
+    // ordinary rows wait in the 61-row batch below it, well inside the request bound.
+    let capped = harness();
+    let (ordinary, replies) = seed(&capped);
+    let fetches = capped.discord.fetch_count();
+    let (status, payload) = call(
+        &capped,
+        "GET",
+        &format!("{path}?cap=50"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        payload["counted"], 10,
+        "the hundred hidden replies in the first batch aren't ordinary messages, and they \
+         don't spend the cap, so the walk reaches the ten ordinary rows below them: {payload}"
+    );
+    assert_eq!(payload["noise"], 0, "{payload}");
+    assert_eq!(
+        payload["at_least"], false,
+        "the second batch runs the channel out, so ten is a total rather than a floor: \
+         {payload}"
+    );
+    assert_eq!(payload["oldest_seen"], ordinary[0].as_str());
+    assert_eq!(payload["newest_seen"], replies[149].as_str());
+    assert!(
+        capped.discord.fetch_count() - fetches > 1,
+        "one page fetch means the cap stopped the walk on hidden replies alone"
+    );
+
+    // Shown, the same replies spend the cap where they stand and the walk stops on its first
+    // batch, which is what keeps the hidden answer from passing because the cap never bites.
+    let (status, payload) = call(
+        &capped,
+        "GET",
+        &format!("{path}?cap=50&include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["counted"], 100, "{payload}");
+    assert_eq!(payload["at_least"], true, "{payload}");
+
+    // The `since` boundary, at replies[100] on a fresh harness, so the earlier count can't
+    // have taught the store anything. Fifty replies stand in the span and no ordinary row
+    // does; the root is below the crossing batch, and the cap is far away, so the boundary
+    // alone is what could stop the walk short of it.
+    let since_harness = harness();
+    let (_ordinary, replies) = seed(&since_harness);
+    let since = vibe_talk::clock::iso_from_ms(at(111));
+    let (status, payload) = call(
+        &since_harness,
+        "GET",
+        &format!("{path}?cap=500&since={}", urlencoding(&since)),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        payload["counted"], 0,
+        "the fifty replies inside the span are hidden infrastructure, and no ordinary row \
+         stands there: {payload}"
+    );
+    assert_eq!(payload["noise"], 0, "{payload}");
+    assert_eq!(
+        payload["at_least"], false,
+        "the walk passed the boundary, so the span is known exactly once its rows are \
+         classed: {payload}"
+    );
+    assert_eq!(payload["newest_seen"], replies[149].as_str());
+}
+
+/// `#3468`: a count whose opening bound leaves a thread unplaced says so with `at_least`, and
+/// leaves that thread's replies out rather than posing them as an exact total.
+///
+/// Twenty-six ordinary threads reply inside the span, with every root below the batch that
+/// crosses `since`, so the boundary is the judgment and twenty-five openings are all the walk
+/// may read. The twenty-sixth reply is ordinary work — the control below counts it once the
+/// span reaches its root — which is why this is a floor and not a smaller total.
+#[tokio::test]
+async fn a_count_past_the_opening_bound_is_a_floor_rather_than_a_total() {
+    let harness = harness();
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let at = |i: i64| 1_787_000_000_000 + i * 1_000;
+    let roots: Vec<_> = (0..26_i64)
+        .map(|i| {
+            harness.discord.seed_thread_at(
+                &channel,
+                "ada",
+                &format!("ordinary root {i}"),
+                &format!("thread-{i:02}"),
+                true,
+                None,
+                Some(at(i)),
+            )
+        })
+        .collect();
+    for i in 0..80_i64 {
+        harness
+            .discord
+            .seed_at(&channel, "ada", &format!("before the span {i}"), at(26 + i));
+    }
+    for (i, root) in roots.iter().enumerate() {
+        harness.discord.seed_thread_at(
+            &channel,
+            "ada",
+            &format!("ordinary work {i}"),
+            &format!("thread-{i:02}"),
+            false,
+            Some(root),
+            Some(at(200 + i as i64)),
+        );
+    }
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/count");
+    let since = vibe_talk::clock::iso_from_ms(at(200));
+    let (status, payload) = call(
+        &harness,
+        "GET",
+        &format!("{path}?cap=500&since={}", urlencoding(&since)),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        payload["counted"], 25,
+        "the twenty-five threads whose openings were read: {payload}"
+    );
+    assert_eq!(
+        payload["at_least"], true,
+        "the thread past the bound wasn't classed, so twenty-five is a floor: {payload}"
+    );
+
+    // The whole channel, where the walk reaches every root itself: the twenty-sixth reply is
+    // ordinary, and the count is exact again.
+    let (status, payload) = call(
+        &harness,
+        "GET",
+        &format!("{path}?cap=500"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["counted"], 132, "{payload}");
+    assert_eq!(payload["at_least"], false, "{payload}");
+}
+
 /// Minimal percent-encoding for the two characters an ISO-8601 instant puts in a query string.
 fn urlencoding(value: &str) -> String {
     value.replace('+', "%2B").replace(':', "%3A")

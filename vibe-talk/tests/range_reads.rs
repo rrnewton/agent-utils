@@ -1120,6 +1120,429 @@ async fn a_slack_range_count_reads_past_hidden_roots_instead_of_subtracting_them
     );
 }
 
+/// A provider that reads by time itself and carries replies in Main, as a bridge's pages do.
+/// Its page read refuses, so a count that falls back to the backward walk fails rather than
+/// passing for the range count's answer.
+struct NativeReplies {
+    inner: Arc<FakeDiscord>,
+    ranges: Mutex<usize>,
+}
+
+#[async_trait]
+impl ChatClient for NativeReplies {
+    fn provider_name(&self) -> &str {
+        "Native Replies"
+    }
+
+    fn supports_threading(&self) -> bool {
+        true
+    }
+
+    fn read_caps(&self, _channel: &ChannelId) -> ReadCaps {
+        ReadCaps {
+            range: Support::Native,
+            ..ReadCaps::default()
+        }
+    }
+
+    async fn fetch_range(
+        &self,
+        channel: &ChannelId,
+        _scope: &ReadScope,
+        range: TimeRange,
+        order: RangeOrder,
+        limit: u16,
+        cursor: Option<&str>,
+    ) -> Result<RangeRead, ChatError> {
+        *self.ranges.lock().expect("ranges") += 1;
+        assert_eq!(order, RangeOrder::NewestFirst);
+        let mut all: Vec<Message> = Vec::new();
+        let mut before: Option<MessageId> = None;
+        loop {
+            let batch = self
+                .inner
+                .fetch_page(channel, 100, before.as_ref(), None)
+                .await?;
+            let Some(oldest) = batch.first().map(|message| message.id.clone()) else {
+                break;
+            };
+            let short = batch.len() < 100;
+            all.extend(batch);
+            if short {
+                break;
+            }
+            before = Some(oldest);
+        }
+        all.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
+        all.dedup_by(|next, kept| next.id == kept.id);
+        let window: Vec<Message> = all
+            .into_iter()
+            .filter(|message| message.created_ms().is_some_and(|ms| range.contains(ms)))
+            .collect();
+        // The cursor is how many of the window's newest rows earlier steps returned.
+        let returned: usize = cursor.and_then(|cursor| cursor.parse().ok()).unwrap_or(0);
+        let end = window.len().saturating_sub(returned);
+        let start = end.saturating_sub(usize::from(limit.max(1)));
+        Ok(RangeRead {
+            messages: window[start..end].to_vec(),
+            next: (start > 0).then(|| (window.len() - start).to_string()),
+            exhausted: start == 0,
+            ..RangeRead::default()
+        })
+    }
+
+    async fn fetch_timeline(
+        &self,
+        channel: &ChannelId,
+        request: &vibe_talk::threads::TimelineRequest,
+    ) -> Result<vibe_talk::threads::TimelinePage, ChatError> {
+        self.inner.fetch_timeline(channel, request).await
+    }
+
+    async fn identity(&self) -> Result<ChatIdentity, ChatError> {
+        self.inner.identity().await
+    }
+
+    async fn fetch_page(
+        &self,
+        _: &ChannelId,
+        _: u16,
+        _: Option<&MessageId>,
+        _: Option<&MessageId>,
+    ) -> Result<Vec<Message>, ChatError> {
+        Err(ChatError::Refused(
+            "a range count never pages here".to_owned(),
+        ))
+    }
+
+    async fn post_message(
+        &self,
+        _: &ChannelId,
+        _: &str,
+        _: Option<&MessageId>,
+    ) -> Result<Message, ChatError> {
+        Err(ChatError::Refused("read only".to_owned()))
+    }
+}
+
+/// `#3468`: a native range count places replies from their opening before it judges the cap
+/// or exhaustion, since nothing older than `since` will ever arrive to class them.
+///
+/// Slack's Main carries roots alone, so the test above can't show this; a bridge's carries the
+/// replies. Ten ordinary rows and the weekly title sit at the span's start under 150 replies,
+/// and nothing reads the channel first, so neither the store nor a copy knows the thread.
+#[tokio::test]
+async fn a_range_count_places_replies_from_their_opening_before_judging_the_cap() {
+    let at = |i: i64| BASE_MS + i * 1_000;
+    let seed = |discord: &FakeDiscord| {
+        let channel = ChannelId(READ_CHANNEL.to_owned());
+        let ordinary: Vec<_> = (0..10)
+            .map(|i| discord.seed_at(&channel, "ada", &format!("ordinary {i}"), at(i)))
+            .collect();
+        let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+        let root = discord.seed_thread_at(
+            &channel,
+            "vibe-talk-bot",
+            &title,
+            "weekly-definitions",
+            true,
+            None,
+            Some(at(10)),
+        );
+        let replies: Vec<_> = (0..150_i64)
+            .map(|i| {
+                discord.seed_thread_at(
+                    &channel,
+                    "coding agent",
+                    &format!("Definition answer {i}"),
+                    "weekly-definitions",
+                    false,
+                    Some(&root),
+                    Some(at(11 + i)),
+                )
+            })
+            .collect();
+        (ordinary, replies)
+    };
+    let deployment = |discord: &Arc<FakeDiscord>, state: &mut vibe_talk::state::AppState| {
+        let backend = Arc::new(NativeReplies {
+            inner: Arc::clone(discord),
+            ranges: Mutex::new(0),
+        });
+        state.replace_chat(Arc::clone(&backend) as Arc<dyn ChatClient>);
+        backend
+    };
+    let base = format!("/api/v1/channels/{READ_CHANNEL}/count");
+
+    // The cap: the first step asks for fifty and gets fifty replies, so the opening is the
+    // only thing that can keep the count reading toward the ordinary rows.
+    let (mut state, discord) = vibe_talk::testing::state();
+    let (ordinary, replies) = seed(&discord);
+    let backend = deployment(&discord, &mut state);
+    let router = vibe_talk::http::router(state);
+    let (status, body) = get(&router, &format!("{base}?since={}&cap=50", iso(at(0)))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["counted"], 10,
+        "hidden replies spent a range count's cap: {body}"
+    );
+    assert_eq!(body["noise"], 0, "{body}");
+    assert_eq!(
+        body["at_least"], false,
+        "the provider proved the window whole: {body}"
+    );
+    assert_eq!(body["oldest_seen"], ordinary[0].as_str(), "{body}");
+    assert_eq!(body["newest_seen"], replies[149].as_str(), "{body}");
+    assert!(
+        *backend.ranges.lock().expect("ranges") > 1,
+        "one range read means the cap stopped the count on replies alone"
+    );
+
+    // Exhaustion inside the replies, on a fresh server: fifty replies stand in the span and
+    // no ordinary row does, so the exact total is zero rather than fifty.
+    let (mut state, discord) = vibe_talk::testing::state();
+    let (_ordinary, replies) = seed(&discord);
+    deployment(&discord, &mut state);
+    let router = vibe_talk::http::router(state);
+    let (status, body) = get(&router, &format!("{base}?since={}&cap=500", iso(at(111)))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["counted"], 0,
+        "an exhausted span of weekly replies counted as ordinary work: {body}"
+    );
+    assert_eq!(body["at_least"], false, "{body}");
+    assert_eq!(body["newest_seen"], replies[149].as_str(), "{body}");
+}
+
+/// A provider whose range steps are scripted and whose page may be stuck
+/// (`#3468`), over the fake for everything else. The script's last step
+/// repeats, which is what a cursor that doesn't move looks like.
+struct ScriptedCount {
+    inner: Arc<FakeDiscord>,
+    ranges: Mutex<Vec<RangeRead>>,
+    stuck_page: Option<Vec<Message>>,
+}
+
+#[async_trait]
+impl ChatClient for ScriptedCount {
+    fn provider_name(&self) -> &str {
+        "Scripted Count"
+    }
+
+    fn supports_threading(&self) -> bool {
+        true
+    }
+
+    fn read_caps(&self, _channel: &ChannelId) -> ReadCaps {
+        ReadCaps {
+            range: Support::Native,
+            ..ReadCaps::default()
+        }
+    }
+
+    async fn fetch_range(
+        &self,
+        _channel: &ChannelId,
+        _scope: &ReadScope,
+        _range: TimeRange,
+        _order: RangeOrder,
+        _limit: u16,
+        _cursor: Option<&str>,
+    ) -> Result<RangeRead, ChatError> {
+        let mut ranges = self.ranges.lock().expect("ranges");
+        Ok(if ranges.len() > 1 {
+            ranges.remove(0)
+        } else {
+            ranges[0].clone()
+        })
+    }
+
+    async fn fetch_timeline(
+        &self,
+        channel: &ChannelId,
+        request: &vibe_talk::threads::TimelineRequest,
+    ) -> Result<vibe_talk::threads::TimelinePage, ChatError> {
+        self.inner.fetch_timeline(channel, request).await
+    }
+
+    async fn identity(&self) -> Result<ChatIdentity, ChatError> {
+        self.inner.identity().await
+    }
+
+    async fn fetch_page(
+        &self,
+        channel: &ChannelId,
+        limit: u16,
+        before: Option<&MessageId>,
+        after: Option<&MessageId>,
+    ) -> Result<Vec<Message>, ChatError> {
+        match &self.stuck_page {
+            Some(page) => Ok(page.clone()),
+            None => self.inner.fetch_page(channel, limit, before, after).await,
+        }
+    }
+
+    async fn post_message(
+        &self,
+        _channel: &ChannelId,
+        _content: &str,
+        _reply: Option<&MessageId>,
+    ) -> Result<Message, ChatError> {
+        Err(ChatError::Refused("read only".to_owned()))
+    }
+}
+
+/// `#3468`: a range count that declines doesn't hand the walk behind it a
+/// fresh opening bound, and a cursor that doesn't move can't inflate a
+/// floor on either walk.
+#[tokio::test]
+async fn a_declined_range_count_keeps_its_opening_bound_and_stuck_cursors_count_once() {
+    let at = |i: i64| BASE_MS + i * 1_000;
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let base = format!("/api/v1/channels/{READ_CHANNEL}/count");
+    let deployment = |state: &mut vibe_talk::state::AppState,
+                      discord: &Arc<FakeDiscord>,
+                      ranges: Vec<RangeRead>,
+                      stuck_page: Option<Vec<Message>>| {
+        state.replace_chat(Arc::new(ScriptedCount {
+            inner: Arc::clone(discord),
+            ranges: Mutex::new(ranges),
+            stuck_page,
+        }) as Arc<dyn ChatClient>);
+    };
+
+    // The decline. Twenty-five definition replies meet the cap on the
+    // first range step, so their openings spend the whole bound before
+    // the next step turns out to be emulated. The page walk that takes
+    // over meets every reply beside one ordinary thread's, with every
+    // root below its only batch. That thread stays unplaced only if the
+    // bound survived the decline; a fresh one would open it and answer
+    // an exact one.
+    let (mut state, discord) = vibe_talk::testing::state();
+    let mut weekly_replies = Vec::new();
+    for i in 0..25_i64 {
+        let title =
+            vibe_talk::system_threads::glossary_definition_title(&format!("2025-01-{:02}", i + 1));
+        let thread = format!("weekly-{i:02}");
+        let root = discord.seed_thread_at(
+            &channel,
+            "vibe-talk-bot",
+            &title,
+            &thread,
+            true,
+            None,
+            Some(at(i)),
+        );
+        weekly_replies.push((thread, root));
+    }
+    let ordinary_root = discord.seed_thread_at(
+        &channel,
+        "ada",
+        "ordinary root",
+        "ordinary-thread",
+        true,
+        None,
+        Some(at(25)),
+    );
+    for i in 0..74_i64 {
+        discord.seed_at(&channel, "ada", &format!("before the span {i}"), at(26 + i));
+    }
+    let mut first = Vec::new();
+    for (i, (thread, root)) in weekly_replies.iter().enumerate() {
+        let reply = discord.seed_thread_at(
+            &channel,
+            "coding agent",
+            &format!("Definition answer {i}"),
+            thread,
+            false,
+            Some(root),
+            Some(at(100 + i as i64)),
+        );
+        first.push(discord.message(&reply).expect("the fake holds it"));
+    }
+    discord.seed_thread_at(
+        &channel,
+        "ada",
+        "ordinary work",
+        "ordinary-thread",
+        false,
+        Some(&ordinary_root),
+        Some(at(125)),
+    );
+    deployment(
+        &mut state,
+        &discord,
+        vec![
+            RangeRead {
+                messages: first,
+                next: Some("more".to_owned()),
+                ..RangeRead::default()
+            },
+            RangeRead {
+                emulated: true,
+                ..RangeRead::default()
+            },
+        ],
+        None,
+    );
+    let router = vibe_talk::http::router(state);
+    let (status, body) = get(&router, &format!("{base}?since={}&cap=25", iso(at(100)))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (body["counted"].clone(), body["at_least"].clone()),
+        (json!(0), json!(true)),
+        "the walk behind a declined range count got a fresh opening bound: {body}"
+    );
+
+    // A range cursor that doesn't move. Sixteen steps of the same ten
+    // rows are ten messages and a bound, not a floor of a hundred and
+    // sixty that `at_least` would only make worse.
+    let (mut state, discord) = vibe_talk::testing::state();
+    let rows: Vec<Message> = (0..10_i64)
+        .map(|i| {
+            let id = discord.seed_at(&channel, "ada", &format!("ordinary {i}"), at(i));
+            discord.message(&id).expect("the fake holds it")
+        })
+        .collect();
+    deployment(
+        &mut state,
+        &discord,
+        vec![RangeRead {
+            messages: rows,
+            next: Some("stuck".to_owned()),
+            ..RangeRead::default()
+        }],
+        None,
+    );
+    let router = vibe_talk::http::router(state);
+    let (status, body) = get(&router, &format!("{base}?since={}&cap=500", iso(at(0)))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (body["counted"].clone(), body["at_least"].clone()),
+        (json!(10), json!(true)),
+        "a stuck range cursor inflated the floor: {body}"
+    );
+
+    // The page walk's version: a full batch that comes back however far
+    // back the walk asks. Its step bound ends it, the rows count once.
+    let (mut state, discord) = vibe_talk::testing::state();
+    let page: Vec<Message> = (0..100_i64)
+        .map(|i| {
+            let id = discord.seed_at(&channel, "ada", &format!("ordinary {i}"), at(i));
+            discord.message(&id).expect("the fake holds it")
+        })
+        .collect();
+    deployment(&mut state, &discord, vec![RangeRead::default()], Some(page));
+    let router = vibe_talk::http::router(state);
+    let (status, body) = get(&router, &format!("{base}?cap=500")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (body["counted"].clone(), body["at_least"].clone()),
+        (json!(100), json!(true)),
+        "a stuck page inflated the floor: {body}"
+    );
+}
+
 /// remote-ops-audit W10: `/page` through a span with an end on Slack reads the span, never what
 /// came after it. Before, each step read from `since` to now — up to ten pages and then narrowing
 /// probes — and trimmed the rest away.

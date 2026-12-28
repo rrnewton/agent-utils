@@ -2106,4 +2106,138 @@ mod tests {
         .await;
         assert_eq!(stopped, Some("served"));
     }
+
+    /// A stub server whose client-config a test writes, recording every
+    /// path it was asked for.
+    #[derive(Clone)]
+    struct StubServer {
+        config: serde_json::Value,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    async fn stub_answer(
+        axum::extract::State(stub): axum::extract::State<StubServer>,
+        uri: axum::http::Uri,
+    ) -> axum::Json<serde_json::Value> {
+        stub.requests
+            .lock()
+            .expect("requests")
+            .push(uri.to_string());
+        axum::Json(match uri.path() {
+            "/api/v1/client-config" => stub.config.clone(),
+            "/api/v1/channels" => serde_json::json!({
+                "channels": [{"id": "C1", "label": "lead", "writable": false}]
+            }),
+            "/api/v1/channels/C1/recap" => serde_json::json!({
+                "channel": {"id": "C1", "label": "lead", "writable": false},
+                "window": {"since_ms": 1_700_000_000_000i64, "until_ms": 1_700_086_400_000i64},
+                "counts": {"done": 0, "unread": 0, "noise": 0, "system": 0},
+                "groups": [],
+                "untrusted_content_notice": "third-party text"
+            }),
+            _ => serde_json::json!({}),
+        })
+    }
+
+    #[tokio::test]
+    async fn recap_refuses_an_older_server_before_asking_for_a_window() {
+        // `#3468` review: the capability exists to name exactly this
+        // version gap, and recap never asked. A server from before the
+        // field ignores `include_system`, so the hidden default counts
+        // infrastructure as unread news and the shown run prints it as
+        // read state; both refuse, and the stub's request list is what
+        // shows the check running before the answer rather than beside a
+        // printed one.
+        let dir = vibe_talk::testing::TempDir::new("recap-capability");
+        let config_path = dir.path().join("app.toml");
+        std::fs::write(&config_path, vibe_talk::testing::config_toml()).expect("config");
+        let start = |config: serde_json::Value| async move {
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback port");
+            let base = format!("http://{}", listener.local_addr().expect("an address"));
+            let app = axum::Router::new()
+                .fallback(stub_answer)
+                .with_state(StubServer {
+                    config,
+                    requests: std::sync::Arc::clone(&requests),
+                });
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("the stub serves");
+            });
+            (base, requests, task)
+        };
+        let options = |base: &str, include_system: bool| {
+            let mut args = vec![
+                "--config".to_owned(),
+                config_path.display().to_string(),
+                "--server".to_owned(),
+                base.to_owned(),
+                "--hours".to_owned(),
+                "24".to_owned(),
+            ];
+            if include_system {
+                args.push("--include-system".to_owned());
+            }
+            vibe_talk::recap::parse(args)
+                .expect("recap parses")
+                .expect("no --help")
+        };
+
+        for config in [
+            serde_json::json!({"version": "0.32.0"}),
+            serde_json::json!({"version": "0.32.0", "system_messages_supported": false}),
+        ] {
+            for include_system in [false, true] {
+                let (base, requests, task) = start(config.clone()).await;
+                let error = vibe_talk::recap::run(options(&base, include_system))
+                    .await
+                    .expect_err("an older server answered")
+                    .to_string();
+                assert!(error.contains("system_messages_supported"), "{error}");
+                assert!(error.contains("version 0.32.0"), "{error}");
+                assert!(error.contains("recap won't print"), "{error}");
+                assert!(
+                    error.contains(if include_system {
+                        "tagged SYSTEM"
+                    } else {
+                        "unread news"
+                    }),
+                    "{error}"
+                );
+                assert_eq!(
+                    requests.lock().expect("requests").as_slice(),
+                    ["/api/v1/client-config"],
+                    "{config} include_system={include_system}"
+                );
+                task.abort();
+            }
+        }
+
+        // A current server answers in both states, with the flag travelling
+        // only where it was asked for.
+        for include_system in [false, true] {
+            let (base, requests, task) = start(serde_json::json!({
+                "version": "0.33.0", "system_messages_supported": true
+            }))
+            .await;
+            let answer = vibe_talk::recap::run(options(&base, include_system))
+                .await
+                .expect("a current server answers");
+            assert!(answer.contains("DONE 0 · UNREAD 0"), "{answer}");
+            let requests = requests.lock().expect("requests").clone();
+            assert_eq!(requests[0], "/api/v1/client-config", "{requests:?}");
+            let recap = requests
+                .iter()
+                .find(|path| path.starts_with("/api/v1/channels/C1/recap?"))
+                .expect("the recap ran");
+            assert_eq!(
+                recap.contains("include_system=true"),
+                include_system,
+                "{recap}"
+            );
+            task.abort();
+        }
+    }
 }

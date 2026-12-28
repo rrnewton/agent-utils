@@ -6619,6 +6619,190 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_threadless_hub_stamp_hides_a_forum_root_at_egress() {
+        // `#3468`: the threadless half of the forum-stamp test above. A
+        // behind-page read can class a forum weekly root from the name the
+        // provider holds separately and stamp `Message.system` on its way
+        // into the hub, while the copy still carries no thread record and
+        // its text isn't the title. With no store and no cache that stamp
+        // is the only evidence egress ever gets, and asking for a thread
+        // first threw it away before the stamp pass cleared the mark. The
+        // control keeps the same threadless shape and swaps only the
+        // evidence: an unstamped root whose whole text is the weekly
+        // title, which the view re-derives by its own id.
+        let (mut state, _fake, _store) = crate::testing::state_with_store();
+        state.store = std::sync::Arc::new(crate::store::disabled::DisabledStore);
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let mut stamped =
+            crate::cache::fixtures::message("400", "bot", "what does kvm mean", 1_000);
+        stamped.system = Some(crate::system_threads::SystemThread {
+            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: crate::system_threads::SOURCE_TITLE.to_owned(),
+        });
+        let stamp = stamped.system.clone();
+        let title = crate::system_threads::glossary_definition_title("2026-12-21");
+        state.live.publish(&channel, stamped);
+        state.live.publish(
+            &channel,
+            crate::cache::fixtures::message("500", "bot", &title, 2_000),
+        );
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(tail.len(), 2, "the funnel dropped a threadless root");
+
+        let classification = replay_classification(&state, &channel, tail.iter(), Writes::Store)
+            .await
+            .expect("classes")
+            .expect("evidence");
+        // Every decision first, control ahead of the stamped copy, so a
+        // failure on the stamped copy can't be a broken fixture.
+        let mut decisions: Vec<(
+            &str,
+            &str,
+            bool,
+            Egress,
+            Option<crate::system_threads::SystemThread>,
+        )> = Vec::new();
+        for (name, id) in [("title-control", "500"), ("stamped-threadless", "400")] {
+            let live = tail
+                .iter()
+                .find(|live| live.message.id.as_str() == id)
+                .expect("the published root")
+                .clone();
+            for show_system in [false, true] {
+                let mut replay = live.clone();
+                let decision = egress_classed(
+                    &classification,
+                    &channel,
+                    &mut replay,
+                    show_system,
+                    &mut SuppressedSystem::default(),
+                );
+                decisions.push((name, "replay", show_system, decision, replay.message.system));
+                let mut stream = live.clone();
+                let decision = stream_egress(
+                    &state,
+                    &channel,
+                    &mut stream,
+                    show_system,
+                    Writes::Store,
+                    &mut SuppressedSystem::default(),
+                )
+                .await;
+                decisions.push((name, "stream", show_system, decision, stream.message.system));
+            }
+        }
+        for (name, path, show_system, decision, system) in &decisions {
+            if *show_system {
+                assert_eq!(
+                    *decision,
+                    Egress::Emit,
+                    "{name} didn't reach a shown subscriber by {path}"
+                );
+                assert_eq!(
+                    system, &stamp,
+                    "{name} reached a shown subscriber by {path} without its mark intact"
+                );
+            } else {
+                assert_eq!(
+                    *decision,
+                    Egress::Suppress,
+                    "{name} leaked to a hidden subscriber by {path}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replay_tail_joins_a_stamped_root_to_a_reply_naming_no_root() {
+        // `#3468` review, the replay shape whole: a stamped threadless
+        // forum root beside an unstamped owner reply whose bridge copy
+        // names the thread and no root. Discord's thread id is the
+        // starter's id, so the thread the reply names is the link;
+        // without it egress emitted the reply and suppressed the root
+        // of an exchange the owner had joined. The control keeps the
+        // same copies and swaps only the reply's author, so a root
+        // emitting everywhere can't pass as surfacing.
+        let build = |reply_author: &str| {
+            let text = crate::testing::config_toml() + "\n[owner]\nuser_ids = [\"U0OWNER\"]\n";
+            let (mut state, _fake, _store) = crate::testing::state_with_store_from_toml(&text);
+            state.store = std::sync::Arc::new(crate::store::disabled::DisabledStore);
+            let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+            let mut root =
+                crate::cache::fixtures::message("400", "bot", "what does kvm mean", 1_000);
+            root.system = Some(crate::system_threads::SystemThread {
+                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                source: crate::system_threads::SOURCE_TITLE.to_owned(),
+            });
+            let mut reply = in_thread("401", reply_author, "thank you", "400", false);
+            reply.thread.as_mut().expect("thread").root_message_id = None;
+            reply.timestamp = crate::clock::iso_from_ms(2_000);
+            state.live.publish(&channel, root);
+            state.live.publish_reply(&channel, reply);
+            (state, channel)
+        };
+
+        for (author, joined) in [("agent", false), ("U0OWNER", true)] {
+            let (state, channel) = build(author);
+            let tail = state.live.subscribe(&channel, None).replay;
+            assert_eq!(tail.len(), 2, "{author}: the funnel dropped a copy");
+            let classification =
+                replay_classification(&state, &channel, tail.iter(), Writes::Store)
+                    .await
+                    .expect("classes")
+                    .expect("evidence");
+            for live in &tail {
+                let mut hidden = live.clone();
+                let decision = egress_classed(
+                    &classification,
+                    &channel,
+                    &mut hidden,
+                    false,
+                    &mut SuppressedSystem::default(),
+                );
+                if joined {
+                    assert_eq!(
+                        decision,
+                        Egress::Emit,
+                        "{} stayed hidden after the owner joined its thread",
+                        live.message.id.as_str()
+                    );
+                    assert_eq!(
+                        hidden.message.system,
+                        None,
+                        "{} kept its mark after surfacing",
+                        live.message.id.as_str()
+                    );
+                } else {
+                    // The reply hides with the root now that the two are
+                    // joined, where it emitted as ordinary work before.
+                    assert_eq!(
+                        decision,
+                        Egress::Suppress,
+                        "{} leaked from a thread nobody joined",
+                        live.message.id.as_str()
+                    );
+                    let mut shown = live.clone();
+                    assert_eq!(
+                        egress_classed(
+                            &classification,
+                            &channel,
+                            &mut shown,
+                            true,
+                            &mut SuppressedSystem::default()
+                        ),
+                        Egress::Emit
+                    );
+                    assert!(
+                        shown.message.system.is_some(),
+                        "{} reached a shown subscriber unmarked",
+                        live.message.id.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn older_and_labels_consult_a_thread_only_the_hub_knows() {
         // `#3470`: neither event carries a row of its own, and both used
         // to decide from the store and the copy alone. A walk in a thread

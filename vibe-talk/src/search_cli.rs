@@ -16,7 +16,11 @@
 //! asks for them (`#3468`): the routes already honoured the flag, and this
 //! command was the door that couldn't ask. Shown infrastructure is marked
 //! in the printed line, since a hit nobody can tell from ordinary work
-//! isn't marked in any sense that matters.
+//! isn't marked in any sense that matters. A server too old to report
+//! `system_messages_supported` is refused before anything is asked of it,
+//! here and in `recap` ([`require_system_messages_supported`]), because
+//! the old server ignores a parameter it never declared and the new
+//! client would print infrastructure as unread news.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -49,6 +53,11 @@ which wins); it is never printed. The server is reached on the configuration's [
 bind address; 0.0.0.0 and [::] are reached on loopback. Deep links are built on --base-url,
 else the configuration's [server] public_url, else the address the server was reached at —
 never a hard-coded host.
+
+The server must report system_messages_supported in its client config. An older
+one ignores include_system, so this command refuses it in both flag states and
+names the version gap rather than printing infrastructure as ordinary hits, or
+shown hits without their mark.
 
 Only the cached window is searched: the lines after the hits say how far back each
 channel was searched, name any channel that was not searched and why, and note when the
@@ -395,7 +404,15 @@ fn coverage_lines(answer: &SearchAnswer) -> Vec<String> {
             line.push_str(&format!("; {} hit the text cap", scope.capped));
         }
         if scope.partial > 0 {
-            line.push_str(&format!("; {} snippet-only withheld", scope.partial));
+            // Examined rows held only as a pushed snippet, matched or
+            // not (`cache::search`): the term was tested on the snippet,
+            // so a match past it isn't in this answer. Calling them
+            // withheld claimed they'd matched, which the counter doesn't
+            // know.
+            line.push_str(&format!(
+                "; {} held only as snippets (tested on the snippet)",
+                scope.partial
+            ));
         }
         if scope.stale > 0 {
             // `#1533 vibe-talk-record-completeness`: name the real reason and its time; the
@@ -409,7 +426,15 @@ fn coverage_lines(answer: &SearchAnswer) -> Vec<String> {
             ));
         }
         if scope.withheld > 0 {
-            line.push_str(&format!("; {} withheld (thread in doubt)", scope.withheld));
+            // Matching rows a serve wouldn't hand out, for either of its
+            // two reasons: a snippet-only text, or a reply in a thread in
+            // doubt or being erased. Naming the second alone blamed a
+            // thread for every snippet.
+            line.push_str(&format!(
+                "; {} matching withheld (snippet-only, or a reply in a thread in \
+                 doubt or being erased)",
+                scope.withheld
+            ));
         }
         lines.push(line);
     }
@@ -522,6 +547,88 @@ fn search_params<'a>(
     params
 }
 
+/// What client-config says about system messages, and the version to
+/// name where it says nothing. Absent means false, as the contract has
+/// it: a server claiming the capability sends it, and one from before
+/// the field can't.
+#[derive(Debug, Deserialize)]
+struct SystemMessages {
+    #[serde(default)]
+    system_messages_supported: bool,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// Refuse a server that doesn't report `system_messages_supported`,
+/// before `command` asks it for an answer (`#3468`).
+///
+/// No CLI command checked a `*_supported` capability before this one, so
+/// the pattern follows the page's instead: the capability is read from
+/// client-config, absent means false, and nothing probes the route
+/// behind it to find out. An older server ignores `include_system`
+/// because it never declared the parameter, which makes the answer
+/// wrong in both flag states rather than only in the hidden one. Hidden,
+/// recap counts infrastructure as unread news and search lets it spend
+/// the limit. Shown, the same rows do arrive, but unmarked and counted
+/// as read state, where both commands promise a mark and a count apart.
+/// There's no state worth printing, so both fail closed and name the
+/// version gap; printing one with a warning would still hand an agent
+/// numbers it can't tell from true ones.
+///
+/// # Errors
+///
+/// The server cannot be reached, it refuses the read token, or it
+/// doesn't report the capability.
+pub(crate) async fn require_system_messages_supported(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    command: &str,
+    include_system: bool,
+) -> anyhow::Result<()> {
+    let described: SystemMessages = read_json(
+        client
+            .get(format!("{base}/api/v1/client-config"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .context("could not reach the vibe-talk server; is it running?")?,
+        "reading the server's client config",
+    )
+    .await?;
+    if described.system_messages_supported {
+        return Ok(());
+    }
+    let version = described
+        .version
+        .as_deref()
+        .filter(|version| !version.is_empty())
+        .map_or_else(String::new, |version| {
+            format!(" (it reports version {version})")
+        });
+    let wrong = match (command, include_system) {
+        ("recap", false) => "it would count this server's own system messages as unread news",
+        ("recap", true) => {
+            "it would print this server's own system messages as DONE or UNREAD \
+             rather than tagged SYSTEM and counted apart"
+        }
+        (_, false) => {
+            "it would return this server's own system messages as ordinary hits \
+             and let them spend the limit"
+        }
+        (_, true) => {
+            "it would return this server's own system messages unmarked, where \
+             shown infrastructure carries a mark"
+        }
+    };
+    anyhow::bail!(
+        "the running server doesn't report system_messages_supported{version}, so \
+         it's older than this client and ignores include_system; {command} won't \
+         print an answer it knows is wrong, since {wrong}. Upgrade the server, \
+         then ask again"
+    )
+}
+
 /// Run `vibe-talk search` and return what to print.
 ///
 /// # Errors
@@ -572,6 +679,18 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
         .timeout(Duration::from_secs(120))
         .build()
         .context("building the HTTP client")?;
+    // The capability first (`#3468`), before the channel list or the
+    // search: an older server's answer is wrong in both flag states, and
+    // asking it anyway would leave this command holding hits it then has
+    // to refuse to print.
+    require_system_messages_supported(
+        &client,
+        &base,
+        &token,
+        "search-server",
+        options.include_system,
+    )
+    .await?;
     // The channel list answers --channel and names each hit's provider for its deep link.
     let channels: Vec<ChannelInfo> = read_json(
         client
@@ -1060,5 +1179,174 @@ mod tests {
         .expect("an answer with a transcript bucket parses");
         assert_eq!(answer.hits.len(), 1);
         assert!(answer.hits[0].system.is_some());
+    }
+
+    #[test]
+    fn render_says_what_the_partial_and_withheld_counters_count() {
+        // `#3468` review, and the labels were already wrong before it.
+        // `partial` counts examined rows held only as a snippet, matched
+        // or not, while `withheld` counts matching rows a serve wouldn't
+        // hand out for either of its two reasons. The old lines called
+        // the first withheld and blamed the second on a thread alone.
+        let answer = SearchAnswer {
+            hits: Vec::new(),
+            scopes: vec![ScopeAnswer {
+                channel: channel("C1", Some("slack")),
+                state: "searched".to_owned(),
+                reason: None,
+                searched_back_to_ms: None,
+                held_from_ms: None,
+                whole: true,
+                expanding: false,
+                capped: 0,
+                partial: 4,
+                withheld: 1,
+                stale: 0,
+                dropped_ms: None,
+            }],
+            resume_below_ms: None,
+        };
+        let out = render("https://vibe.example", &answer);
+        assert!(
+            out.contains("4 held only as snippets (tested on the snippet)"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "1 matching withheld (snippet-only, or a reply in a thread in doubt or being erased)"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("snippet-only withheld"), "{out}");
+        assert!(!out.contains("withheld (thread in doubt)"), "{out}");
+    }
+
+    /// A stub server whose client-config a test writes, recording every
+    /// path it was asked for: the smallest thing that can show a check
+    /// running before the answer it guards.
+    #[derive(Clone)]
+    struct Stub {
+        config: serde_json::Value,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    async fn stub_answer(
+        axum::extract::State(stub): axum::extract::State<Stub>,
+        uri: axum::http::Uri,
+    ) -> axum::Json<serde_json::Value> {
+        stub.requests
+            .lock()
+            .expect("requests")
+            .push(uri.to_string());
+        axum::Json(match uri.path() {
+            "/api/v1/client-config" => stub.config.clone(),
+            "/api/v1/channels" => serde_json::json!({
+                "channels": [{"id": "C1", "label": "lead", "writable": false}]
+            }),
+            "/api/v1/search" => serde_json::json!({
+                "hits": [], "scopes": [], "resume_below_ms": null
+            }),
+            _ => serde_json::json!({}),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_older_server_is_refused_before_the_search_in_both_flag_states() {
+        // `#3468` review. Neither this command nor `recap` checked
+        // `system_messages_supported`, so a new client against an older
+        // server printed infrastructure as unread news: the old server
+        // ignores a parameter it never declared. Hidden is the plainer
+        // lie, and shown isn't true either, since the rows arrive
+        // unmarked where this command promises a mark.
+        let dir = crate::testing::TempDir::new("search-cli-capability");
+        let token = dir.path().join("token");
+        std::fs::write(&token, "read-token\n").expect("token");
+        let start = |config: serde_json::Value| async move {
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback port");
+            let base = format!("http://{}", listener.local_addr().expect("an address"));
+            let app = axum::Router::new().fallback(stub_answer).with_state(Stub {
+                config,
+                requests: std::sync::Arc::clone(&requests),
+            });
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("the stub serves");
+            });
+            (base, requests, task)
+        };
+        let options = |base: &str, include_system: bool| Options {
+            query: "gate".to_owned(),
+            server: Some(base.to_owned()),
+            base_url: Some(base.to_owned()),
+            token_file: Some(token.clone()),
+            include_system,
+            ..Options::default()
+        };
+
+        // Absent is what an older server really sends, since the contract
+        // skips the field where it's false; an explicit false stands
+        // beside it so neither spelling can slip through.
+        for config in [
+            serde_json::json!({"version": "0.32.0"}),
+            serde_json::json!({"version": "0.32.0", "system_messages_supported": false}),
+        ] {
+            for include_system in [false, true] {
+                let (base, requests, task) = start(config.clone()).await;
+                let error = run(options(&base, include_system))
+                    .await
+                    .expect_err("an older server answered")
+                    .to_string();
+                assert!(error.contains("system_messages_supported"), "{error}");
+                assert!(error.contains("version 0.32.0"), "{error}");
+                assert!(error.contains("search-server"), "{error}");
+                assert!(
+                    error.contains(if include_system {
+                        "unmarked"
+                    } else {
+                        "ordinary hits"
+                    }),
+                    "{error}"
+                );
+                // Before the search, not after it: client-config is the
+                // only thing this server was ever asked for.
+                assert_eq!(
+                    requests.lock().expect("requests").as_slice(),
+                    ["/api/v1/client-config"],
+                    "{config} include_system={include_system}"
+                );
+                task.abort();
+            }
+        }
+
+        // A server that reports it answers in both states, which is what
+        // makes the refusals above a version gap rather than a command
+        // that stopped working.
+        for include_system in [false, true] {
+            let (base, requests, task) = start(serde_json::json!({
+                "version": "0.33.0", "system_messages_supported": true
+            }))
+            .await;
+            let answer = run(options(&base, include_system))
+                .await
+                .expect("a current server answers");
+            assert!(
+                answer.contains("No hits in the window searched."),
+                "{answer}"
+            );
+            let requests = requests.lock().expect("requests").clone();
+            assert_eq!(requests[0], "/api/v1/client-config", "{requests:?}");
+            let search = requests
+                .iter()
+                .find(|path| path.starts_with("/api/v1/search?"))
+                .expect("the search ran");
+            assert_eq!(
+                search.contains("include_system=true"),
+                include_system,
+                "{search}"
+            );
+            task.abort();
+        }
     }
 }

@@ -2953,18 +2953,31 @@ impl MessageCache {
     /// carry, and the joins for any of them plus the `threads` the caller
     /// already knew from the store.
     ///
-    /// Blocked scopes answer as they do for the candidates alone. A row
-    /// whose home is in doubt goes without discarding the rest, a thread
-    /// whose own scope is blocked contributes no name and no join, and a
-    /// held root in a blocked home leaves its name rootless rather than
-    /// taking the record with it — the name is the thread's, and only the
-    /// root's text is in doubt. A carried class follows the candidate rule
-    /// rather than the held name's, because it's a fact about a row: a
-    /// blocked thread scope takes the trace entries that live there, while
-    /// the trace root standing in Main, which nobody doubted, still classes
-    /// its thread. Its join goes with the blocked thread all the same, and
-    /// layout's own SQL hides that root through the thread its `extra`
-    /// names, so the two surfaces don't come apart over it.
+    /// Blocked scopes take rows, never the records that class them
+    /// (`#3468`). A row whose home is in doubt goes without discarding the
+    /// rest — candidates and carried classes alike, so a blocked thread
+    /// scope takes the trace entries that live there while the trace root
+    /// standing in Main, which nobody doubted, still classes its thread —
+    /// and a held root in a blocked home leaves its name rootless rather
+    /// than taking the record with it. The name and its join stand even
+    /// where the thread's own scope is blocked, though, because serving
+    /// that thread's root as a Main row is deliberate: search withholds
+    /// only the replies in doubt, and dropping the one piece of evidence
+    /// that classes a forum root put it back into unasked search unmarked,
+    /// on the index and the scan alike, while the trace root beside it
+    /// stayed hidden through its carried class. Keeping the name classes
+    /// the root and unblocks nothing. A classification only excludes rows
+    /// and stamps the ones a read already handed it, while the reads that
+    /// guard a thread scope — search's replies, the thread list and pins,
+    /// [`Self::thread_facts`], [`Self::thread`] and
+    /// [`Self::held_root_for_thread`] — check the blocks for themselves
+    /// whatever a view knows, which is also why a blocked thread can't
+    /// surface from a held owner reply here. A blocked forum trace does
+    /// join the Transcripts index, as a trace whose Main root carries its
+    /// class already did; the index names the thread, and opening it still
+    /// goes through the blocked scope's own read. A blocked channel still
+    /// refuses the read whole, erase and suspension included, so this is
+    /// a doubted thread scope alone.
     #[must_use]
     pub fn classification_evidence(
         &self,
@@ -2974,42 +2987,35 @@ impl MessageCache {
         let read = self.read(Some(chan), |connection| {
             reader::classification_evidence(connection, chan, threads)
         });
-        read.map(|raw| {
-            let blocked = self.blocked_threads(chan);
-            CacheClassificationEvidence {
-                candidates: raw
-                    .candidates
-                    .into_iter()
-                    .filter(|(_, home)| !self.scope_blocked(chan, home))
-                    .map(|(row, _)| row)
-                    .collect(),
-                held_names: self.kept_held_names(chan, &blocked, raw.held_names),
-                transcripts: raw
-                    .transcripts
-                    .into_iter()
-                    .filter(|(_, home)| !self.scope_blocked(chan, home))
-                    .map(|(carried, _)| carried)
-                    .collect(),
-                joins: raw
-                    .joins
-                    .into_iter()
-                    .filter(|(thread, _)| !blocked.contains(thread))
-                    .collect(),
-            }
+        read.map(|raw| CacheClassificationEvidence {
+            candidates: raw
+                .candidates
+                .into_iter()
+                .filter(|(_, home)| !self.scope_blocked(chan, home))
+                .map(|(row, _)| row)
+                .collect(),
+            held_names: self.kept_held_names(chan, raw.held_names),
+            transcripts: raw
+                .transcripts
+                .into_iter()
+                .filter(|(_, home)| !self.scope_blocked(chan, home))
+                .map(|(carried, _)| carried)
+                .collect(),
+            joins: raw.joins,
         })
     }
 
-    /// Held-name records with the blocked scopes applied, as
-    /// [`Self::classification_evidence`] states them.
+    /// Held-name records with the blocked scopes applied to their roots
+    /// alone, as [`Self::classification_evidence`] states them: the record
+    /// classes a root Main still serves, while a root whose own home is in
+    /// doubt shouldn't travel with it.
     fn kept_held_names(
         &self,
         chan: &ChanKey,
-        blocked: &HashSet<String>,
         records: Vec<reader::HeldNameRow>,
     ) -> Vec<(ThreadRecord, Option<CachedMessage>)> {
         records
             .into_iter()
-            .filter(|(record, _)| !blocked.contains(&record.thread_id))
             .map(|(record, root)| {
                 let root = root
                     .filter(|(_, home)| !self.scope_blocked(chan, home))
@@ -3033,12 +3039,14 @@ impl MessageCache {
         let read = self.read(Some(chan), |connection| {
             reader::held_name_records(connection, chan, thread)
         });
-        read.map(|records| self.kept_held_names(chan, &self.blocked_threads(chan), records))
+        read.map(|records| self.kept_held_names(chan, records))
     }
 
     /// The `(thread_id, root_id)` joins the records name for `threads` and
-    /// for `roots` ([`reader::thread_joins`], `#3470`). A thread whose
-    /// scope is blocked contributes none.
+    /// for `roots` ([`reader::thread_joins`], `#3470`). Classification
+    /// alone, so a thread whose scope is blocked keeps its join, as
+    /// [`Self::classification_evidence`]'s joins stand: a join places a
+    /// root Main still serves, and it hands out no row of the thread.
     #[must_use]
     pub fn thread_joins(
         &self,
@@ -3046,32 +3054,24 @@ impl MessageCache {
         threads: &[String],
         roots: &[MessageId],
     ) -> Read<Vec<(String, MessageId)>> {
-        let read = self.read(Some(chan), |connection| {
+        self.read(Some(chan), |connection| {
             reader::thread_joins(connection, chan, threads, roots)
-        });
-        read.map(|joins| {
-            let blocked = self.blocked_threads(chan);
-            joins
-                .into_iter()
-                .filter(|(thread, _)| !blocked.contains(thread))
-                .collect()
         })
     }
 
     /// The thread record naming `root` as its root
-    /// ([`reader::thread_by_root`], `#3470`). `None` where that thread's
-    /// scope is blocked, as [`Self::thread`] answers.
+    /// ([`reader::thread_by_root`], `#3470`): what live egress asks for a
+    /// threadless root, and classification alone. A blocked thread scope
+    /// therefore doesn't refuse it, where [`Self::thread`] still does,
+    /// because this record is how egress learns the name that classes a
+    /// root nobody doubted; the replies behind it stay blocked in every
+    /// read that could hand them out. Callers take the thread and root ids
+    /// from it and serve none of it.
     #[must_use]
     pub fn thread_by_root(&self, chan: &ChanKey, root: &MessageId) -> Read<Option<ThreadRecord>> {
-        let read = self.read(Some(chan), |connection| {
+        self.read(Some(chan), |connection| {
             reader::thread_by_root(connection, chan, root)
-        });
-        if let Read::Served(Some(record)) = &read {
-            if self.scope_blocked(chan, &Scope::Thread(record.thread_id.clone()).key()) {
-                return Read::Blocked;
-            }
-        }
-        read
+        })
     }
 
     /// The whole root the file holds for `thread`, where the root row itself

@@ -201,6 +201,115 @@ fn prompts_returns_only_owner_messages_oldest_first_with_thread_replies() {
 }
 
 #[test]
+fn a_bare_owner_root_earns_the_incomplete_note_its_missing_reply_owes() {
+    // `#3468`: selection by author drops no root, but completeness gathered
+    // threads from the column alone. A bare root joined only by its thread
+    // record therefore earned no note, and simply gathering it wouldn't
+    // have been enough here, since the root carries no root flag and an
+    // `is_root = 0` count would let it cover the one reply that's missing.
+    // The extra-only root beside it covers the other placement; neither
+    // row gains a thread in the answer, which keeps displaying the column.
+    let config = config();
+    let (_dir, cache) = fixture_cache();
+    let connection = rusqlite::Connection::open(&cache).expect("reopen cache");
+    let rows = [
+        (
+            101_i64,
+            "m-bare",
+            13_i64,
+            "bare root the owner wrote",
+            serde_json::json!({"timestamp": "2026-09-20T13:00:00Z"}),
+            0_i64,
+        ),
+        (
+            102,
+            "m-extra",
+            14,
+            "extra root the owner wrote",
+            serde_json::json!({
+                "timestamp": "2026-09-20T14:00:00Z",
+                "thread": {
+                    "id": "extra-thread",
+                    "root_message_id": "m-extra",
+                    "is_root": true,
+                    "reply_count": 1,
+                    "reply_count_exact": true,
+                },
+            }),
+            1,
+        ),
+    ];
+    for (row_id, id, hours, content, extra, is_root) in rows {
+        let search_text = vibe_talk::cache::search_text::build(
+            "Owner",
+            &vibe_talk::cache::Rendered {
+                text: content.to_owned(),
+                hrefs: Vec::new(),
+            },
+        );
+        connection
+            .execute(
+                "INSERT INTO message (row_id, chan, message_id, numeric_id, created_ms, \
+                 observed_ms, home_scope, thread_id, is_root, author_id, author, \
+                 author_is_bot, content, content_hash, content_partial, search_text, extra) \
+                 VALUES (?1, 1, ?2, ?1, ?3, ?3, 'main', NULL, ?4, 'UOWNER', 'Owner', 0, ?5, \
+                 '0000000000000000', 0, ?6, ?7)",
+                rusqlite::params![
+                    row_id,
+                    id,
+                    base_ms() + hours * HOUR,
+                    is_root,
+                    content,
+                    search_text,
+                    extra.to_string(),
+                ],
+            )
+            .expect("root");
+    }
+    for (thread, root, hours) in [
+        ("bare-thread", "m-bare", 13_i64),
+        ("extra-thread", "m-extra", 14),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO thread (chan, thread_id, root_id, reply_count, \
+                 reply_count_exact, last_activity_ms, verified_ms) \
+                 VALUES (1, ?1, ?2, 1, 1, ?3, ?3)",
+                rusqlite::params![thread, root, base_ms() + hours * HOUR],
+            )
+            .expect("thread record");
+    }
+    drop(connection);
+
+    let answer = read_at(
+        &config,
+        &cache,
+        Some("#lead team"),
+        base_ms() + 10 * HOUR,
+        base_ms() + 20 * HOUR,
+    )
+    .expect("read");
+    let roots: Vec<_> = answer
+        .messages
+        .iter()
+        .filter(|message| message.content.contains("root the owner wrote"))
+        .collect();
+    assert_eq!(roots.len(), 2, "{answer:?}");
+    assert!(
+        roots.iter().all(|message| message.thread_id.is_none()),
+        "display stopped carrying the column: {roots:?}"
+    );
+    assert_eq!(
+        answer.incomplete,
+        [
+            "thread bare-thread: cache holds 0 of 1 replies".to_owned(),
+            "thread extra-thread: cache holds 0 of 1 replies".to_owned(),
+        ],
+        "a placed root covered its own missing reply, or thread-A lost one"
+    );
+}
+
+#[test]
 fn prompts_channel_matching_accepts_name_hash_and_id() {
     let config = config();
     let channel = &config.channels[0];

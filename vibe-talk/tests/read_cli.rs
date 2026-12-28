@@ -201,6 +201,10 @@ fn create_cache(cache: &std::path::Path) -> rusqlite::Connection {
 }
 
 fn seed_messages(connection: &rusqlite::Connection, rows: &[Seed]) {
+    seed_messages_in(connection, 1, rows);
+}
+
+fn seed_messages_in(connection: &rusqlite::Connection, chan: i64, rows: &[Seed]) {
     for (index, (id, hours, author_id, author, content, thread, is_root, extra)) in
         rows.iter().enumerate()
     {
@@ -217,13 +221,13 @@ fn seed_messages(connection: &rusqlite::Connection, rows: &[Seed]) {
         );
         connection
             .execute(
-                "INSERT INTO message (row_id, chan, message_id, numeric_id, created_ms, \
+                "INSERT INTO message (chan, message_id, numeric_id, created_ms, \
                  observed_ms, home_scope, thread_id, is_root, author_id, author, \
                  author_is_bot, content, content_hash, content_partial, search_text, extra) \
-                 VALUES (?1, 1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
                  '0000000000000000', 0, ?12, ?13)",
                 rusqlite::params![
-                    index as i64 + 1,
+                    chan,
                     id,
                     index as i64 + 1,
                     base_ms() + hours * HOUR,
@@ -257,11 +261,22 @@ fn seed_thread(
     replies: i64,
     last_hours: i64,
 ) {
+    seed_thread_in(connection, 1, thread, root, replies, last_hours);
+}
+
+fn seed_thread_in(
+    connection: &rusqlite::Connection,
+    chan: i64,
+    thread: &str,
+    root: &str,
+    replies: i64,
+    last_hours: i64,
+) {
     connection
         .execute(
             "INSERT INTO thread (chan, thread_id, root_id, reply_count, reply_count_exact, \
-             last_activity_ms, verified_ms) VALUES (1, ?1, ?2, ?3, 1, ?4, ?4)",
-            rusqlite::params![thread, root, replies, base_ms() + last_hours * HOUR],
+             last_activity_ms, verified_ms) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            rusqlite::params![chan, thread, root, replies, base_ms() + last_hours * HOUR],
         )
         .expect("thread record");
 }
@@ -1675,4 +1690,1039 @@ async fn no_store_still_classes_a_title_only_thread() {
     let trace = fixture.thread_in(config, &[THREAD_TRACE]).await;
     assert!(trace.contains("· 3 message(s)\n"), "{trace}");
     assert!(!trace.contains("[system:"), "{trace}");
+}
+
+/// A storeless fixture over a cache a test seeds itself, for shapes the
+/// shared fourteen rows don't hold. Title and record are the whole
+/// evidence, which is what keeps a join under test.
+fn custom_system_fixture(
+    tag: &str,
+    channels_toml: &str,
+    refs: &str,
+    seed: impl FnOnce(&rusqlite::Connection),
+) -> SystemFixture {
+    let dir = vibe_talk::testing::TempDir::new(tag);
+    let cache = dir.path().join("cache.sqlite3");
+    let connection = create_cache(&cache);
+    seed(&connection);
+    drop(connection);
+    let refs_path = dir.path().join("short-refs.json");
+    std::fs::write(&refs_path, refs).expect("short refs");
+    let config = dir.path().join("app.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{channels_toml}\n[owner]\nuser_ids = [\"UOWNER\"]\n\n\
+             [[providers]]\nkey = \"test\"\ncoding_agent_user_ids = [\"UAGENT\"]\n\n\
+             [render]\nshort_refs_files = [\"{}\"]\n",
+            refs_path.display()
+        ),
+    )
+    .expect("config");
+    SystemFixture {
+        _dir: dir,
+        storeless: config.clone(),
+        config,
+        cache,
+    }
+}
+
+/// The refusal a thread reference earned, in its own words.
+async fn thread_error(fixture: &SystemFixture, extra: &[&str]) -> String {
+    let options = vibe_talk::read_cli::parse_thread(fixture.args(&fixture.config, extra))
+        .expect("parse thread")
+        .expect("options");
+    vibe_talk::read_cli::thread_at(options, now())
+        .await
+        .expect_err("the reference refused")
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_root_only_its_record_joins_opens_and_counts_with_its_thread() {
+    // `#3468` review: a weekly root, a trace root and an ordinary root
+    // the listing used to place from fewer places than the server does.
+    // The bare roots name no thread anywhere — NULL column and
+    // `plain_extra()`, with `is_root` false because that's the shape the
+    // writer leaves for a message a provider gave no thread to — while a
+    // reply names the thread in both its column and its `extra`, and
+    // `seed_thread` writes the record a reply derives. The ordinary root
+    // stands in its `extra` alone beside them.
+    //
+    // Classification already knew these joins, so search hid the weekly
+    // root and its replies and the notice answered without the flag. The
+    // thread read asked the `extra` alone and the thread list counted
+    // rows with a thread column alone, so an opened thread came back
+    // without the root that started it, counted the same wrong way in
+    // both answers. That last part is why three is asserted before the
+    // two answers are compared with each other: dropping the same row,
+    // they'd have agreed perfectly.
+    const THREAD_BARE: &str = "1730000800.000900";
+    const THREAD_BARE_TRACE: &str = "1730000800.001000";
+    const THREAD_EXTRA: &str = "1730000800.001100";
+    let channel = vibe_talk::testing::WRITE_CHANNEL;
+    let fixture = custom_system_fixture(
+        "readcli-bare-root",
+        &format!("[[channels]]\nid = \"{channel}\"\nlabel = \"lead team\"\n"),
+        r#"{"schema":"agentctl-short-refs/v1","threads":[],"messages":[]}"#,
+        |connection| {
+            let rows: [Seed; 9] = [
+                (
+                    "ord-plain",
+                    1,
+                    "UOTHER",
+                    "Other",
+                    "quokka ordinary work".into(),
+                    None,
+                    false,
+                    plain_extra(),
+                ),
+                (
+                    "bare-trace-root",
+                    3,
+                    "UAGENT",
+                    "Agent",
+                    "mu main session trace, 2026-09-20 ET".into(),
+                    None,
+                    false,
+                    plain_extra(),
+                ),
+                (
+                    "bare-trace-r1",
+                    4,
+                    "UAGENT",
+                    "Agent",
+                    "bare trace entry one".into(),
+                    Some(THREAD_BARE_TRACE),
+                    false,
+                    threaded_extra(THREAD_BARE_TRACE, "bare-trace-root", false, 2, None),
+                ),
+                (
+                    "bare-trace-r2",
+                    5,
+                    "UAGENT",
+                    "Agent",
+                    "bare trace entry two".into(),
+                    Some(THREAD_BARE_TRACE),
+                    false,
+                    threaded_extra(THREAD_BARE_TRACE, "bare-trace-root", false, 2, None),
+                ),
+                (
+                    "bare-root",
+                    6,
+                    "UBOT",
+                    "Bot",
+                    vibe_talk::system_threads::glossary_definition_title("2026-09-14"),
+                    None,
+                    false,
+                    plain_extra(),
+                ),
+                (
+                    "bare-answer",
+                    7,
+                    "UBOT",
+                    "Bot",
+                    "quokka bare definition answer".into(),
+                    Some(THREAD_BARE),
+                    false,
+                    threaded_extra(THREAD_BARE, "bare-root", false, 2, None),
+                ),
+                (
+                    "bare-late",
+                    8,
+                    "UBOT",
+                    "Bot",
+                    "bare definition late answer".into(),
+                    Some(THREAD_BARE),
+                    false,
+                    threaded_extra(THREAD_BARE, "bare-root", false, 2, None),
+                ),
+                (
+                    "extra-root",
+                    10,
+                    "UOTHER",
+                    "Other",
+                    "ordinary root in its extra alone".into(),
+                    None,
+                    true,
+                    threaded_extra(THREAD_EXTRA, "extra-root", true, 1, Some("extra-topic")),
+                ),
+                (
+                    "extra-r1",
+                    11,
+                    "UOTHER",
+                    "Other",
+                    "ordinary reply beside it".into(),
+                    Some(THREAD_EXTRA),
+                    false,
+                    threaded_extra(THREAD_EXTRA, "extra-root", false, 1, None),
+                ),
+            ];
+            seed_messages(connection, &rows);
+            seed_thread(connection, THREAD_BARE, "bare-root", 2, 8);
+            seed_thread(connection, THREAD_BARE_TRACE, "bare-trace-root", 2, 5);
+            // No record for THREAD_EXTRA, on purpose (`#3468` review):
+            // with one standing beside it, this root proved the record
+            // placement twice and the `extra` placement not at all.
+        },
+    );
+
+    // Controls: classification reached the record's join. Search hides
+    // the replies and the bare root alike, shows the root marked when
+    // asked, and naming the thread notices instead of opening it.
+    // Without these, a missing root below could just mean nothing
+    // classed the thread.
+    let hidden_search = fixture.search(&["quokka", "--hours", "24", "--json"]).await;
+    let hidden_titles = fixture
+        .search(&["glossary", "--hours", "24", "--json"])
+        .await;
+    let shown_titles = fixture
+        .search(&["glossary", "--hours", "24", "--include-system", "--json"])
+        .await;
+    assert_eq!(hit_ids(&json(&hidden_search)), ["ord-plain"]);
+    assert!(hit_ids(&json(&hidden_titles)).is_empty(), "{hidden_titles}");
+    assert_eq!(hit_ids(&json(&shown_titles)), ["bare-root"]);
+    assert_eq!(
+        json(&shown_titles)["hits"][0]["system"]["kind"],
+        "glossary_definitions",
+        "{shown_titles}"
+    );
+    // Display still follows the column, so the root prints threadless in
+    // a search even where its thread now places it.
+    assert!(json(&shown_titles)["hits"][0]["thread_id"].is_null());
+    assert_eq!(
+        fixture.thread(&[THREAD_BARE]).await,
+        format!("Thread {THREAD_BARE} · system thread: pass --include-system to open it\n")
+    );
+
+    // Opened, the thread is the whole cached thread: the root first,
+    // then both answers, and three marks.
+    let opened = fixture.thread(&[THREAD_BARE, "--include-system"]).await;
+    let opened_json = json(
+        &fixture
+            .thread(&[THREAD_BARE, "--include-system", "--json"])
+            .await,
+    );
+    assert_eq!(
+        hit_ids(&opened_json),
+        ["bare-root", "bare-answer", "bare-late"],
+        "the opened thread didn't print its record-only root first: {opened}"
+    );
+    assert!(opened_json["notice"].is_null(), "{opened_json}");
+    // The command placed the bare root in the thread it's printing, so
+    // JSON says so (`#3468` review): the named thread rather than the
+    // NULL column, and a root the record knows of rather than the flag
+    // a provider that gave it no thread never set.
+    assert_eq!(
+        opened_json["hits"][0]["thread_id"], THREAD_BARE,
+        "{opened_json}"
+    );
+    assert_eq!(opened_json["hits"][0]["is_root"], true, "{opened_json}");
+    assert_eq!(opened_json["hits"][1]["is_root"], false, "{opened_json}");
+    assert!(
+        opened.starts_with(&format!(
+            "Thread {THREAD_BARE} (whole cached thread) · 3 message(s)\n"
+        )),
+        "{opened}"
+    );
+    let root_at = opened.find("week of 2026-09-14").expect("the root printed");
+    let answer_at = opened
+        .find("quokka bare definition answer")
+        .expect("the answer printed");
+    assert!(root_at < answer_at, "{opened}");
+    assert_eq!(
+        opened.matches("[system: glossary_definitions]").count(),
+        3,
+        "{opened}"
+    );
+
+    // A trace root joined the same way opens in both states, root first,
+    // since naming a trace is the most direct way anyone has to read one.
+    for args in [
+        vec![THREAD_BARE_TRACE],
+        vec![THREAD_BARE_TRACE, "--include-system"],
+    ] {
+        let trace = fixture.thread(&args).await;
+        assert!(
+            trace.starts_with(&format!(
+                "Thread {THREAD_BARE_TRACE} (whole cached thread) · 3 message(s)\n"
+            )),
+            "{args:?}: {trace}"
+        );
+        let root_at = trace
+            .find("mu main session trace")
+            .expect("the trace root printed");
+        let entry_at = trace
+            .find("bare trace entry one")
+            .expect("the entry printed");
+        assert!(root_at < entry_at, "{trace}");
+        assert!(!trace.contains("[system:"), "{trace}");
+    }
+
+    // The ordinary root's slug names its thread too, where only its long
+    // id could before: the slugs place a root from the same three places.
+    let extra = fixture.thread(&["extra-topic"]).await;
+    assert!(extra.contains("· 2 message(s)\n"), "{extra}");
+    assert!(
+        extra.contains("ordinary root in its extra alone"),
+        "{extra}"
+    );
+    let extra_json = json(&fixture.thread(&[THREAD_EXTRA, "--json"]).await);
+    assert_eq!(
+        hit_ids(&extra_json),
+        ["extra-root", "extra-r1"],
+        "{extra_json}"
+    );
+    assert_eq!(
+        extra_json["hits"][0]["thread_id"], THREAD_EXTRA,
+        "{extra_json}"
+    );
+    assert_eq!(extra_json["hits"][0]["is_root"], true, "{extra_json}");
+
+    // The list counts every placed row. Three first, on purpose, and
+    // only then the agreement with what the thread printed.
+    let listed_json = json(
+        &fixture
+            .threads(&["--hours", "24", "--include-system", "--json"])
+            .await,
+    );
+    let threads = listed_json["threads"].as_array().expect("threads");
+    assert_eq!(threads.len(), 3, "{listed_json}");
+    let counted = |thread: &str| {
+        threads
+            .iter()
+            .find(|row| row["thread_id"] == thread)
+            .unwrap_or_else(|| panic!("{thread} listed: {listed_json}"))["message_count"]
+            .as_i64()
+            .expect("count")
+    };
+    assert_eq!(
+        counted(THREAD_BARE),
+        3,
+        "threads counted a root and two replies as something else: {listed_json}"
+    );
+    assert_eq!(
+        usize::try_from(counted(THREAD_BARE)).expect("a small count"),
+        hit_ids(&opened_json).len(),
+        "the list and the opened thread disagree about the same thread"
+    );
+    assert_eq!(counted(THREAD_BARE_TRACE), 3, "{listed_json}");
+    assert_eq!(counted(THREAD_EXTRA), 2, "{listed_json}");
+    let weekly = threads
+        .iter()
+        .find(|row| row["thread_id"] == THREAD_BARE)
+        .expect("the weekly thread");
+    assert_eq!(weekly["system"]["kind"], "glossary_definitions");
+
+    // Hidden, the weekly thread goes whole while the trace and the
+    // ordinary thread keep their placed counts.
+    let hidden_list = json(&fixture.threads(&["--hours", "24", "--json"]).await);
+    let hidden_ids: Vec<&str> = hidden_list["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .map(|row| row["thread_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(hidden_ids, [THREAD_EXTRA, THREAD_BARE_TRACE]);
+}
+
+#[tokio::test]
+async fn resolution_classes_first_so_a_hidden_candidate_spends_no_count() {
+    // `#3468` review. Resolving before classing named channels,
+    // providers and thread ids for every candidate in its ambiguity
+    // errors, hidden ones included, and a slug shared by an ordinary
+    // thread and a weekly one revealed the count the notice withholds.
+    // Beside it stood an oracle: a long id outside the `--channel`
+    // selection resolves on purpose, yet the listing filtered by the
+    // selection anyway, so a hidden thread answered the notice where an
+    // ordinary one answered empty.
+    const ORD_SHARED: &str = "1730000900.000100";
+    const SYS_SHARED: &str = "1730000900.000200";
+    const ORD_A: &str = "1730000900.000300";
+    const ORD_B: &str = "1730000900.000400";
+    const SYS_NUMBER: &str = "1730000900.000500";
+    const LONG: &str = "1730000900.000600";
+    const SYS_HIDDEN_A: &str = "1730000900.000700";
+    const SYS_HIDDEN_B: &str = "1730000900.000800";
+    const OTHER: &str = "3333333333";
+    const THIRD: &str = "4444444444";
+    let channel = vibe_talk::testing::WRITE_CHANNEL;
+    // One answered thread: its root, slugged where a slug is the point,
+    // and one reply.
+    #[allow(clippy::too_many_arguments)]
+    fn thread_rows(
+        root: &'static str,
+        reply: &'static str,
+        hour: i64,
+        author: &'static str,
+        thread: &'static str,
+        root_content: String,
+        reply_content: &'static str,
+        slug: Option<&'static str>,
+    ) -> [Seed; 2] {
+        let name = if author == "UBOT" { "Bot" } else { "Other" };
+        [
+            (
+                root,
+                hour,
+                author,
+                name,
+                root_content,
+                Some(thread),
+                true,
+                threaded_extra(thread, root, true, 1, slug),
+            ),
+            (
+                reply,
+                hour + 1,
+                author,
+                name,
+                reply_content.into(),
+                Some(thread),
+                false,
+                threaded_extra(thread, root, false, 1, None),
+            ),
+        ]
+    }
+    let weekly = vibe_talk::system_threads::glossary_definition_title;
+    let refs = format!(
+        r#"{{"schema":"agentctl-short-refs/v1","threads":[
+            {{"n":80,"channel":"{channel}","root_ts":"{ORD_A}"}},
+            {{"n":80,"channel":"{OTHER}","root_ts":"{ORD_B}"}},
+            {{"n":80,"channel":"{THIRD}","root_ts":"{SYS_NUMBER}"}}],"messages":[]}}"#
+    );
+    let fixture = custom_system_fixture(
+        "readcli-resolution",
+        &format!(
+            "[[channels]]\nid = \"{channel}\"\nlabel = \"lead team\"\n\n\
+             [[channels]]\nid = \"{OTHER}\"\nlabel = \"other team\"\n\n\
+             [[channels]]\nid = \"{THIRD}\"\nlabel = \"third team\"\n"
+        ),
+        &refs,
+        |connection| {
+            for (chan, id) in [(2, OTHER), (3, THIRD)] {
+                connection
+                    .execute(
+                        "INSERT INTO channel (chan, provider_key, channel_id) \
+                         VALUES (?1, 'test', ?2)",
+                        rusqlite::params![chan, id],
+                    )
+                    .expect("channel");
+            }
+            let here: Vec<Seed> = [
+                thread_rows(
+                    "ord-shared-root",
+                    "ord-shared-r1",
+                    1,
+                    "UOTHER",
+                    ORD_SHARED,
+                    "ordinary shared topic".into(),
+                    "ordinary shared reply",
+                    Some("shared-topic"),
+                ),
+                thread_rows(
+                    "ord-a-root",
+                    "ord-a-r1",
+                    3,
+                    "UOTHER",
+                    ORD_A,
+                    "ordinary numbered a".into(),
+                    "numbered a reply",
+                    None,
+                ),
+                thread_rows(
+                    "long-ord-root",
+                    "long-ord-r1",
+                    5,
+                    "UOTHER",
+                    LONG,
+                    "ordinary long id".into(),
+                    "long id reply",
+                    None,
+                ),
+                thread_rows(
+                    "hidden-a-root",
+                    "hidden-a-r1",
+                    7,
+                    "UBOT",
+                    SYS_HIDDEN_A,
+                    weekly("2026-08-24"),
+                    "hidden a answer",
+                    Some("hidden-topic"),
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            seed_messages_in(connection, 1, &here);
+            let other: Vec<Seed> = [
+                thread_rows(
+                    "sys-shared-root",
+                    "sys-shared-r1",
+                    1,
+                    "UBOT",
+                    SYS_SHARED,
+                    weekly("2026-09-14"),
+                    "weekly shared answer",
+                    Some("shared-topic"),
+                ),
+                thread_rows(
+                    "ord-b-root",
+                    "ord-b-r1",
+                    3,
+                    "UOTHER",
+                    ORD_B,
+                    "ordinary numbered b".into(),
+                    "numbered b reply",
+                    None,
+                ),
+                thread_rows(
+                    "hidden-b-root",
+                    "hidden-b-r1",
+                    7,
+                    "UBOT",
+                    SYS_HIDDEN_B,
+                    weekly("2026-08-17"),
+                    "hidden b answer",
+                    Some("hidden-topic"),
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            seed_messages_in(connection, 2, &other);
+            let third: Vec<Seed> = [
+                thread_rows(
+                    "sys-number-root",
+                    "sys-number-r1",
+                    3,
+                    "UBOT",
+                    SYS_NUMBER,
+                    weekly("2026-09-07"),
+                    "weekly numbered answer",
+                    None,
+                ),
+                thread_rows(
+                    "long-sys-root",
+                    "long-sys-r1",
+                    5,
+                    "UBOT",
+                    LONG,
+                    weekly("2026-08-31"),
+                    "weekly long answer",
+                    None,
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            seed_messages_in(connection, 3, &third);
+            for (chan, thread, root, last) in [
+                (1, ORD_SHARED, "ord-shared-root", 2),
+                (1, ORD_A, "ord-a-root", 4),
+                (1, LONG, "long-ord-root", 6),
+                (1, SYS_HIDDEN_A, "hidden-a-root", 8),
+                (2, SYS_SHARED, "sys-shared-root", 2),
+                (2, ORD_B, "ord-b-root", 4),
+                (2, SYS_HIDDEN_B, "hidden-b-root", 8),
+                (3, SYS_NUMBER, "sys-number-root", 4),
+                (3, LONG, "long-sys-root", 6),
+            ] {
+                seed_thread_in(connection, chan, thread, root, 1, last);
+            }
+        },
+    );
+
+    // A shared slug opens the ordinary thread: the weekly one beside it
+    // spends no place in a count, and nothing about it stands in the
+    // answer. Shown, both are the caller's and the error counts them.
+    let opened = fixture.thread(&["shared-topic"]).await;
+    assert!(
+        opened.starts_with(&format!("Thread {ORD_SHARED} (whole cached thread)")),
+        "{opened}"
+    );
+    assert!(opened.contains("ordinary shared reply"), "{opened}");
+    for gone in [SYS_SHARED, "weekly shared", "week of"] {
+        assert!(!opened.contains(gone), "{gone} leaked: {opened}");
+    }
+    let shown = thread_error(&fixture, &["shared-topic", "--include-system"]).await;
+    assert!(
+        shown.contains("slug \"shared-topic\" names 2 threads"),
+        "{shown}"
+    );
+    // Narrowed to the weekly thread's own channel, the name is exact
+    // again, and an exact hidden name notices rather than opening.
+    assert_eq!(
+        fixture
+            .thread(&["shared-topic", "--channel", "other team"])
+            .await,
+        format!("Thread {SYS_SHARED} · system thread: pass --include-system to open it\n")
+    );
+    let weekly_opened = fixture
+        .thread(&[
+            "shared-topic",
+            "--channel",
+            "other team",
+            "--include-system",
+        ])
+        .await;
+    assert!(
+        weekly_opened.contains("weekly shared answer"),
+        "{weekly_opened}"
+    );
+
+    // An ambiguity error names only what the caller may learn about. The
+    // number stands for two ordinary threads and a weekly one in a third
+    // channel, and neither its count nor its candidates mention her.
+    let error = thread_error(&fixture, &[":thread:80"]).await;
+    assert!(error.contains(":thread:80 names 2 threads"), "{error}");
+    assert!(error.contains(ORD_A) && error.contains(ORD_B), "{error}");
+    for gone in [SYS_NUMBER, THIRD] {
+        assert!(!error.contains(gone), "{gone} leaked in an error: {error}");
+    }
+    let shown = thread_error(&fixture, &[":thread:80", "--include-system"]).await;
+    assert!(shown.contains(":thread:80 names 3 threads"), "{shown}");
+    assert!(
+        shown.contains(SYS_NUMBER) && shown.contains(THIRD),
+        "{shown}"
+    );
+
+    // One long id in an ordinary channel and a weekly one opens the
+    // ordinary thread, where shown it refuses over both channels.
+    let opened = fixture.thread(&[LONG]).await;
+    assert!(opened.contains("ordinary long id"), "{opened}");
+    assert!(!opened.contains("weekly long"), "{opened}");
+    let shown = thread_error(&fixture, &[LONG, "--include-system"]).await;
+    assert!(shown.contains("is a thread in 2 channels"), "{shown}");
+    assert!(shown.contains(channel) && shown.contains(THIRD), "{shown}");
+
+    // A name standing for hidden threads of several ids wasn't exact, so
+    // there's no id for a notice to carry. The refusal still says no
+    // count and names no candidate.
+    let error = thread_error(&fixture, &["hidden-topic"]).await;
+    assert_eq!(
+        error,
+        "slug \"hidden-topic\" is a system thread: pass --include-system to open it"
+    );
+    let shown = thread_error(&fixture, &["hidden-topic", "--include-system"]).await;
+    assert!(shown.contains("names 2 threads"), "{shown}");
+
+    // The `--channel` oracle, settled by keeping the deliberate long-id
+    // behaviour whole: a thread outside the selection resolves, so it
+    // opens where it's ordinary and notices where it isn't, rather than
+    // answering empty for one class and the notice for the other.
+    let outside = fixture
+        .thread(&[ORD_SHARED, "--channel", "other team"])
+        .await;
+    assert!(
+        outside.starts_with(&format!(
+            "Thread {ORD_SHARED} (whole cached thread) · 2 message(s)\n"
+        )),
+        "an ordinary long id outside the selection answered empty: {outside}"
+    );
+    assert!(outside.contains("ordinary shared reply"), "{outside}");
+    assert_eq!(
+        fixture
+            .thread(&[SYS_NUMBER, "--channel", "other team"])
+            .await,
+        format!("Thread {SYS_NUMBER} · system thread: pass --include-system to open it\n")
+    );
+    let outside_shown = fixture
+        .thread(&[SYS_NUMBER, "--channel", "other team", "--include-system"])
+        .await;
+    assert!(
+        outside_shown.contains("· 2 message(s)\n"),
+        "{outside_shown}"
+    );
+    assert!(
+        outside_shown.contains("weekly numbered answer"),
+        "{outside_shown}"
+    );
+
+    // A slug the selection removed every candidate for answers exactly
+    // what an unknown name answers (`#3468` review). Its own wording
+    // would tell the caller the slug exists outside the selection, and
+    // the controls above prove both slugs really do: one opens an
+    // ordinary thread and the other names hidden ones alone.
+    let unknown = thread_error(&fixture, &["no-such-topic", "--channel", "third team"]).await;
+    for slug in ["shared-topic", "hidden-topic"] {
+        let removed = thread_error(&fixture, &[slug, "--channel", "third team"]).await;
+        assert_eq!(
+            removed,
+            unknown.replace("no-such-topic", slug),
+            "a removed slug answered differently from an unknown name"
+        );
+    }
+}
+
+/// The threads a JSON list holds: id, count and whether it's marked, in
+/// the order it printed them.
+fn listed_threads(answer: &serde_json::Value) -> Vec<(String, i64, bool)> {
+    answer["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .map(|row| {
+            (
+                row["thread_id"].as_str().expect("id").to_owned(),
+                row["message_count"].as_i64().expect("count"),
+                !row["system"].is_null(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn threads_lists_what_a_placement_proves_answered() {
+    // `#3468` review: grouping by placement wasn't enough while a
+    // HAVING clause still gated membership on the column. An answered
+    // bare root whose replies fell after `--until`, or aren't held at
+    // all, disappeared, while its column-carrying twin listed. Each
+    // placement gets a root here beside the shapes that prove nothing,
+    // because the gate is exactly what each one proves: the column, a
+    // held reply anywhere in the copy, a record counted at some replies
+    // or carrying no count where a reply derived it, and the count
+    // beside an `extra` membership. An `extra` counted at none and a
+    // record counted at none stay out, which is the shape the
+    // unanswered tests pin.
+    const LATE: &str = "1730001100.000100";
+    const UNHELD: &str = "1730001100.000200";
+    const UNCOUNTED: &str = "1730001100.000300";
+    const TWIN: &str = "1730001100.000400";
+    const EXTRA_COUNTED: &str = "1730001100.000500";
+    const EXTRA_LATE: &str = "1730001100.000600";
+    const ALONE: &str = "1730001100.000700";
+    const ZERO_RECORD: &str = "1730001100.000800";
+    let channel = vibe_talk::testing::WRITE_CHANNEL;
+    let fixture = custom_system_fixture(
+        "readcli-answered",
+        &format!("[[channels]]\nid = \"{channel}\"\nlabel = \"lead team\"\n"),
+        r#"{"schema":"agentctl-short-refs/v1","threads":[],"messages":[]}"#,
+        |connection| {
+            let rows: [Seed; 10] = [
+                (
+                    "late-root",
+                    2,
+                    "UOTHER",
+                    "Other",
+                    "answered after the window".into(),
+                    None,
+                    false,
+                    plain_extra(),
+                ),
+                (
+                    "unheld-root",
+                    3,
+                    "UOTHER",
+                    "Other",
+                    "replies nobody holds".into(),
+                    None,
+                    false,
+                    plain_extra(),
+                ),
+                (
+                    "uncounted-root",
+                    4,
+                    "UOTHER",
+                    "Other",
+                    "a reply derived the record".into(),
+                    None,
+                    false,
+                    plain_extra(),
+                ),
+                (
+                    "twin-root",
+                    5,
+                    "UOTHER",
+                    "Other",
+                    "the column twin".into(),
+                    Some(TWIN),
+                    true,
+                    threaded_extra(TWIN, "twin-root", true, 1, None),
+                ),
+                (
+                    "extra-counted-root",
+                    6,
+                    "UOTHER",
+                    "Other",
+                    "counted in its extra".into(),
+                    None,
+                    true,
+                    threaded_extra(EXTRA_COUNTED, "extra-counted-root", true, 2, None),
+                ),
+                (
+                    "extra-late-root",
+                    7,
+                    "UOTHER",
+                    "Other",
+                    "counted at none, answered late".into(),
+                    None,
+                    true,
+                    threaded_extra(EXTRA_LATE, "extra-late-root", true, 0, None),
+                ),
+                (
+                    "alone-root",
+                    8,
+                    "UOTHER",
+                    "Other",
+                    "nobody answered this".into(),
+                    None,
+                    true,
+                    threaded_extra(ALONE, "alone-root", true, 0, None),
+                ),
+                (
+                    "zero-root",
+                    9,
+                    "UOTHER",
+                    "Other",
+                    "a name clock stands here".into(),
+                    None,
+                    false,
+                    plain_extra(),
+                ),
+                (
+                    "late-r1",
+                    18,
+                    "UOTHER",
+                    "Other",
+                    "the late answer".into(),
+                    Some(LATE),
+                    false,
+                    threaded_extra(LATE, "late-root", false, 1, None),
+                ),
+                (
+                    "extra-late-r1",
+                    18,
+                    "UOTHER",
+                    "Other",
+                    "the other late answer".into(),
+                    Some(EXTRA_LATE),
+                    false,
+                    threaded_extra(EXTRA_LATE, "extra-late-root", false, 1, None),
+                ),
+            ];
+            seed_messages(connection, &rows);
+            seed_thread(connection, LATE, "late-root", 1, 18);
+            seed_thread(connection, UNHELD, "unheld-root", 2, 3);
+            seed_thread(connection, ZERO_RECORD, "zero-root", 0, 9);
+            // A reply-derived record carries no count of its own.
+            connection
+                .execute(
+                    "INSERT INTO thread (chan, thread_id, root_id, reply_count, \
+                     reply_count_exact, last_activity_ms, verified_ms) \
+                     VALUES (1, ?1, 'uncounted-root', NULL, 0, ?2, ?2)",
+                    rusqlite::params![UNCOUNTED, base_ms() + 4 * HOUR],
+                )
+                .expect("uncounted record");
+        },
+    );
+
+    // The window ends at +10h, so it holds the roots and neither late
+    // reply. Six threads stand in it with one message each, newest
+    // first, and the two unanswered shapes aren't among them.
+    let windowed = json(
+        &fixture
+            .threads(&["--range", "2026-09-19 20:00..2026-09-20 06:00", "--json"])
+            .await,
+    );
+    assert_eq!(
+        listed_threads(&windowed),
+        [EXTRA_LATE, EXTRA_COUNTED, TWIN, UNCOUNTED, UNHELD, LATE]
+            .iter()
+            .map(|thread| ((*thread).to_owned(), 1, false))
+            .collect::<Vec<_>>(),
+        "{windowed}"
+    );
+
+    // Widened, the late replies count where they stand and nothing
+    // else changes its mind about the unanswered roots.
+    let whole = json(&fixture.threads(&["--hours", "24", "--json"]).await);
+    let counted = |thread: &str| {
+        listed_threads(&whole)
+            .iter()
+            .find(|(id, _, _)| id == thread)
+            .map(|(_, count, _)| *count)
+    };
+    assert_eq!(listed_threads(&whole).len(), 6, "{whole}");
+    assert_eq!(counted(LATE), Some(2), "{whole}");
+    assert_eq!(counted(EXTRA_LATE), Some(2), "{whole}");
+    assert_eq!(counted(ALONE), None, "{whole}");
+    assert_eq!(counted(ZERO_RECORD), None, "{whole}");
+}
+
+#[tokio::test]
+async fn a_root_two_records_claim_leaves_whole_where_one_is_hidden() {
+    // `#3468` review: placement is a set, as it is on the server. The
+    // list used to pick one thread — the `extra`, else whichever record
+    // sorted first — while opening a thread matched every record, so an
+    // ordinary record sorting first carried a hidden thread's root,
+    // unmarked, in an unasked listing, and naming the hidden thread
+    // returned the same root. The server's layout leaves a row out where
+    // any of its threads is excluded, and its thread list joins each
+    // record to the root in turn where nothing is. The ordinary pair
+    // beside the hidden one is the control for that second half: a fix
+    // that picked one record consistently would hide the root correctly
+    // and still count it in one thread instead of both.
+    //
+    // The hidden thread classes from its held name, since a forum root's
+    // text isn't the title and nothing here should be able to re-derive
+    // the class from the root alone.
+    const ORDINARY: &str = "1730001200.000100";
+    const HIDDEN: &str = "1730001200.000900";
+    const FIRST: &str = "1730001200.000300";
+    const SECOND: &str = "1730001200.000400";
+    let channel = vibe_talk::testing::WRITE_CHANNEL;
+    let fixture = custom_system_fixture(
+        "readcli-two-records",
+        &format!("[[channels]]\nid = \"{channel}\"\nlabel = \"lead team\"\n"),
+        r#"{"schema":"agentctl-short-refs/v1","threads":[],"messages":[]}"#,
+        |connection| {
+            let rows: [Seed; 6] = [
+                (
+                    "shared-root",
+                    2,
+                    "UBOT",
+                    "Bot",
+                    "what does kvm mean".into(),
+                    None,
+                    false,
+                    plain_extra(),
+                ),
+                (
+                    "ordinary-r1",
+                    3,
+                    "UOTHER",
+                    "Other",
+                    "ordinary answer beside it".into(),
+                    Some(ORDINARY),
+                    false,
+                    threaded_extra(ORDINARY, "shared-root", false, 1, None),
+                ),
+                (
+                    "hidden-r1",
+                    4,
+                    "UBOT",
+                    "Bot",
+                    "the definition answer".into(),
+                    Some(HIDDEN),
+                    false,
+                    threaded_extra(HIDDEN, "shared-root", false, 1, None),
+                ),
+                (
+                    "plain-root",
+                    6,
+                    "UOTHER",
+                    "Other",
+                    "a root two ordinary threads claim".into(),
+                    None,
+                    false,
+                    plain_extra(),
+                ),
+                (
+                    "first-r1",
+                    7,
+                    "UOTHER",
+                    "Other",
+                    "first answer".into(),
+                    Some(FIRST),
+                    false,
+                    threaded_extra(FIRST, "plain-root", false, 1, None),
+                ),
+                (
+                    "second-r1",
+                    8,
+                    "UOTHER",
+                    "Other",
+                    "second answer".into(),
+                    Some(SECOND),
+                    false,
+                    threaded_extra(SECOND, "plain-root", false, 1, None),
+                ),
+            ];
+            seed_messages(connection, &rows);
+            seed_thread(connection, ORDINARY, "shared-root", 1, 3);
+            seed_thread(connection, HIDDEN, "shared-root", 1, 4);
+            seed_thread(connection, FIRST, "plain-root", 1, 7);
+            seed_thread(connection, SECOND, "plain-root", 1, 8);
+            connection
+                .execute(
+                    "UPDATE thread SET held_name = ?1 WHERE thread_id = ?2",
+                    rusqlite::params![
+                        vibe_talk::system_threads::glossary_definition_title("2026-09-14"),
+                        HIDDEN
+                    ],
+                )
+                .expect("the held forum name");
+        },
+    );
+
+    // Unasked, the root stands nowhere: the hidden thread isn't listed,
+    // the ordinary one lists from its reply alone and unmarked, and the
+    // root's own words aren't in the answer. The ordinary pair counts
+    // its root in both threads.
+    let hidden = json(&fixture.threads(&["--hours", "24", "--json"]).await);
+    assert_eq!(
+        listed_threads(&hidden),
+        [
+            (SECOND.to_owned(), 2, false),
+            (FIRST.to_owned(), 2, false),
+            (ORDINARY.to_owned(), 1, false),
+        ],
+        "{hidden}"
+    );
+    let searched = fixture.search(&["kvm", "--hours", "24"]).await;
+    assert!(!searched.contains("what does kvm mean"), "{searched}");
+
+    // Opening follows the list. The ordinary thread is the caller's and
+    // hands out its reply without the root a hidden record also claims,
+    // and the hidden one notices rather than returning that root.
+    let opened = fixture.thread(&[ORDINARY]).await;
+    assert!(opened.contains("· 1 message(s)\n"), "{opened}");
+    assert!(opened.contains("ordinary answer beside it"), "{opened}");
+    assert!(!opened.contains("what does kvm mean"), "{opened}");
+    assert_eq!(
+        fixture.thread(&[HIDDEN]).await,
+        format!("Thread {HIDDEN} · system thread: pass --include-system to open it\n")
+    );
+
+    // Shown, each record joins the root in turn. Both threads count it,
+    // only the hidden one carries the mark on its line, and the root
+    // keeps its mark in either opening — in the thread the command
+    // named, as a root.
+    let shown = json(
+        &fixture
+            .threads(&["--hours", "24", "--include-system", "--json"])
+            .await,
+    );
+    assert_eq!(
+        listed_threads(&shown),
+        [
+            (SECOND.to_owned(), 2, false),
+            (FIRST.to_owned(), 2, false),
+            (HIDDEN.to_owned(), 2, true),
+            (ORDINARY.to_owned(), 2, false),
+        ],
+        "{shown}"
+    );
+    for thread in [ORDINARY, HIDDEN] {
+        let opened = json(
+            &fixture
+                .thread(&[thread, "--include-system", "--json"])
+                .await,
+        );
+        assert_eq!(hit_ids(&opened)[0], "shared-root", "{thread}: {opened}");
+        assert_eq!(opened["hits"][0]["thread_id"], thread, "{opened}");
+        assert_eq!(opened["hits"][0]["is_root"], true, "{opened}");
+        assert_eq!(
+            opened["hits"][0]["system"]["kind"], "glossary_definitions",
+            "the root lost its mark in {thread}: {opened}"
+        );
+    }
+    // One root in a search, however many records claim it.
+    let shown_search = json(
+        &fixture
+            .search(&["kvm", "--hours", "24", "--include-system", "--json"])
+            .await,
+    );
+    assert_eq!(hit_ids(&shown_search), ["shared-root"], "{shown_search}");
 }

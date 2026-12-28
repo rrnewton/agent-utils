@@ -61,8 +61,8 @@ use crate::store::{
     TranscriptThreadRow,
 };
 use crate::system_threads::{
-    definition_week_of_root, definition_week_of_summary, held_name_of_summary, HeldNameObservation,
-    SystemThread,
+    definition_week_of_root, definition_week_of_summary, held_name_of_summary, source_rank,
+    HeldNameObservation, SystemThread,
 };
 use crate::threads::{MessageThread, ThreadSummary, TimelinePage};
 use crate::transcripts::{class_of_title, ClassSource, ThreadClass};
@@ -183,9 +183,11 @@ pub struct Classification {
     /// Roots a provider brought without any thread record, by their own
     /// message id (`#3470`). The landed contract says such a root still
     /// counts, and nothing keyed on a thread id can hold it, so the view
-    /// keeps it in memory alone, week and all: the week is what lets a later
-    /// join promote it to an ordinary recordable row instead of a row that
-    /// has forgotten which week it was for. It never persists on its own,
+    /// keeps it in memory alone, week and all where the sighting proved
+    /// one: the week is what lets a later join promote it to an ordinary
+    /// recordable row instead of a row that has forgotten which week it
+    /// was for, while a root learned from a hub stamp alone carries no
+    /// week, because a stamp doesn't. It never persists on its own,
     /// because there's no thread to record, and the moment anything names
     /// both halves — a reply, a summary, a cache record — the ordinary row
     /// takes over. A shown one carries its wire stamp on the message itself
@@ -219,14 +221,43 @@ pub struct Classification {
     /// root a rootless summary couldn't name where a reply already did. A
     /// join classes nothing on its own.
     joins: BTreeMap<String, String>,
+    /// Threads this view has seen where nothing has named their root yet:
+    /// a reply whose copy carries no `root_message_id`, a rootless
+    /// summary, or a store row missing its root (`#3468` review).
+    ///
+    /// Discord uses the starter message's id as the thread id, and a
+    /// Discord-protocol bridge copy can keep that id while dropping the
+    /// root field the native client always derives from it. The hub
+    /// already places a threadless copy in the thread of its own id
+    /// (`LiveHub::known_thread`), so this view makes the same join when
+    /// the two halves meet, in either order: a stamped or titled root
+    /// whose id is standing here lands in that thread, and a thread
+    /// arriving after the root promotes the entry the root was holding.
+    /// An explicit root always wins, because a join takes the thread out
+    /// of here and nothing puts a joined thread back. Slack never needs
+    /// this — its thread id is the root's `ts`, not the root's message
+    /// id, and every reply derives `root_message_id` from that `ts` —
+    /// and a bridge whose thread ids are opaque and whose replies name
+    /// no root offers no link at all, which the hub-stamp documentation
+    /// states as the residual rather than guessing around.
+    rootless_threads: HashSet<String>,
 }
 
-/// A weekly root no thread has claimed yet: the stamp it earns, and the week
-/// its title proved, kept so promotion doesn't lose it.
+/// A system root no thread has claimed yet: the stamp it earns, and the
+/// week its title proved where one did, kept so promotion doesn't lose it.
+///
+/// The week is optional in the same shape the store's own row takes
+/// (`SystemThreadRecord::week`), and for its reason. A hub stamp names a
+/// kind and a source and no week, so a root egress learns from that stamp
+/// alone has none to give; inventing one would put a date nobody proved
+/// into the row a later join promotes, where `None` leaves the gap a
+/// later sighting may still backfill. Nothing serializes this entry — it
+/// lives in one view, in memory — so the optional week reaches the wire
+/// nowhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootOnly {
     system: SystemThread,
-    week: String,
+    week: Option<String>,
 }
 
 impl Classification {
@@ -244,6 +275,7 @@ impl Classification {
             root_only: BTreeMap::new(),
             transcript_root_only: BTreeMap::new(),
             joins: BTreeMap::new(),
+            rootless_threads: HashSet::new(),
         }
     }
 
@@ -297,6 +329,11 @@ impl Classification {
             .into_iter()
             .map(|row| (row.thread_id, row.class))
             .collect();
+        // A transcript row doesn't carry its root, and a system row the
+        // `place` calls below file without one is in the same state: each
+        // is a thread this view has seen whose root only its own id can
+        // still name. A rooted system row takes its thread back out.
+        classification.rootless_threads = classification.transcripts.keys().cloned().collect();
         for row in system {
             classification.place(row);
         }
@@ -342,7 +379,14 @@ impl Classification {
                 Err(error) => return Err(error),
             };
             for row in rows {
-                if row.root_message_id.as_ref() == Some(&message.id) {
+                // The thread a rootless row names by the root's own id
+                // counts beside the row naming the root itself (`#3468`
+                // review): Discord's thread id is its starter's id, so a
+                // surfaced row missing its root would otherwise let a
+                // stamped copy of that root hide again at egress.
+                if row.root_message_id.as_ref() == Some(&message.id)
+                    || row.thread_id == message.id.as_str()
+                {
                     classification.place(row);
                 }
             }
@@ -351,6 +395,10 @@ impl Classification {
         match store.thread_class(channel, &thread.id).await {
             Ok(Some(class)) => {
                 classification.transcripts.insert(thread.id.clone(), class);
+                // As in `from_rows`: the row names no root, so its own id
+                // is the only link a threadless root can still claim it
+                // through. A rooted system row below takes it back out.
+                classification.rootless_threads.insert(thread.id.clone());
             }
             Ok(None) => {}
             Err(StoreError::Unavailable(_)) => return Ok(classification),
@@ -509,6 +557,55 @@ impl Classification {
             .or_else(|| {
                 self.root_only
                     .get(message_id)
+                    .map(|root| root.system.clone())
+            })
+    }
+
+    /// The system stamp a row earns from every thread a copy places it
+    /// in (`#3468` review), where [`Self::system_stamp_row`] takes the
+    /// one thread a whole message carries.
+    ///
+    /// A held root with no column can stand in several threads at once —
+    /// its `extra`, and every record naming it — and the server's layout
+    /// leaves the row out where any of those threads is excluded, so any
+    /// of them classing it is enough here too. Picking one placement
+    /// first is what let an ordinary record carry a root, unmarked, for
+    /// a hidden thread beside it. The join, a row naming the root and a
+    /// root no thread has claimed answer after the placements, for a
+    /// copy that places the row nowhere the classification didn't
+    /// already know better.
+    #[must_use]
+    pub(crate) fn system_stamp_placed(
+        &self,
+        threads: &[String],
+        message_id: &str,
+    ) -> Option<SystemThread> {
+        threads
+            .iter()
+            .find_map(|thread| self.system.get(thread))
+            .map(|row| row.system.clone())
+            .or_else(|| self.system_stamp_row(None, message_id))
+    }
+
+    /// The system stamp one thread carries in its own right: its
+    /// unsurfaced row, or a root no thread has claimed where `roots`
+    /// names one this thread holds. What a thread list marks a line
+    /// with, since a root hidden through another record mustn't mark
+    /// the ordinary thread beside it — the row goes, the thread stays
+    /// ordinary.
+    #[must_use]
+    pub(crate) fn system_stamp_thread(
+        &self,
+        thread_id: &str,
+        roots: &[String],
+    ) -> Option<SystemThread> {
+        self.system
+            .get(thread_id)
+            .map(|row| row.system.clone())
+            .or_else(|| {
+                roots
+                    .iter()
+                    .find_map(|root| self.root_only.get(root))
                     .map(|root| root.system.clone())
             })
     }
@@ -761,6 +858,12 @@ impl Classification {
             self.root_only.remove(root.as_str());
             self.joins
                 .insert(root.as_str().to_owned(), row.thread_id.clone());
+            self.rootless_threads.remove(&row.thread_id);
+        } else if !self.joins.values().any(|thread| thread == &row.thread_id) {
+            // A row missing its root is still a thread this view has
+            // seen, so a root arriving under the thread's own id joins
+            // it rather than standing beside it (`#3468` review).
+            self.rootless_threads.insert(row.thread_id.clone());
         }
         // The veto reaches a trace root this view knows only by its own id
         // too, whichever half named it. Keeping one beside the system row
@@ -792,6 +895,53 @@ impl Classification {
 }
 
 impl Classification {
+    /// The thread a threadless root belongs to, where anything names
+    /// one: an explicit join first, then a thread this view has seen
+    /// under the root's own id (`#3468` review). Discord's thread id is
+    /// its starter's message id, which is the link a bridge copy keeps
+    /// even where it drops `root_message_id`.
+    fn thread_claiming_root(&self, root: &str) -> Option<String> {
+        self.joins.get(root).cloned().or_else(|| {
+            self.rootless_threads
+                .contains(root)
+                .then(|| root.to_owned())
+        })
+    }
+
+    /// Note a thread this view has seen where nothing named its root,
+    /// promoting a root already standing under the thread's own id
+    /// (`#3468` review).
+    ///
+    /// This is the other arrival order from
+    /// [`Self::thread_claiming_root`]: the stamped forum root reached
+    /// the view first and filed by its own id, and the reply naming
+    /// only the thread arrives now. Promotion goes through
+    /// [`Self::observe_thread_root`], so the week, the class and the
+    /// system veto all answer as they do for an explicit join, and a
+    /// surfacing over the same reply finds an ordinary system row to
+    /// surface. A thread an explicit join already roots isn't noted,
+    /// whatever a rootless copy of one of its replies says, because the
+    /// explicit root is the stronger claim.
+    async fn note_rootless_thread(
+        &mut self,
+        store: &dyn StateStore,
+        thread_id: &str,
+        record: bool,
+    ) -> Result<(), StoreError> {
+        if thread_id.is_empty() || self.joins.values().any(|thread| thread == thread_id) {
+            return Ok(());
+        }
+        if self.root_only.contains_key(thread_id)
+            || self.transcript_root_only.contains_key(thread_id)
+        {
+            return self
+                .observe_thread_root(store, thread_id, &MessageId(thread_id.to_owned()), record)
+                .await;
+        }
+        self.rootless_threads.insert(thread_id.to_owned());
+        Ok(())
+    }
+
     /// Teach this view that `root` belongs to `thread_id`, from anything that
     /// names both halves: a reply, a summary standing beside its root, or a
     /// message-cache thread record (`#3470`).
@@ -826,13 +976,14 @@ impl Classification {
     ) -> Result<(), StoreError> {
         self.joins
             .insert(root.as_str().to_owned(), thread_id.to_owned());
+        self.rootless_threads.remove(thread_id);
         if let Some(held) = self.root_only.get(root.as_str()).cloned() {
             self.apply_system(
                 store,
                 SystemThreadRecord {
                     thread_id: thread_id.to_owned(),
                     system: held.system,
-                    week: Some(held.week),
+                    week: held.week,
                     root_message_id: Some(root.clone()),
                 },
                 record,
@@ -925,6 +1076,7 @@ impl Classification {
         record: bool,
     ) -> Result<(), StoreError> {
         for (thread_id, class) in transcripts {
+            self.note_rootless_thread(store, thread_id, record).await?;
             self.apply_transcript(store, thread_id, class, record)
                 .await?;
         }
@@ -1013,6 +1165,30 @@ impl Classification {
     /// surfacing that follows is a real decision and records as it would
     /// anywhere, but the stamp alone writes nothing.
     ///
+    /// A copy with no thread record counts too (`#3468`), which is the
+    /// shape `Message.system` exists for: a behind-page read can class a
+    /// forum root from the name the provider holds separately, stamp the
+    /// message it publishes, and still have no thread to put on it, while
+    /// the cache offer sits in the queue. Asking for a thread first threw
+    /// that stamp away, and the stamp pass at egress then cleared the mark
+    /// the view had never learned, so a hidden subscriber got the root and
+    /// a shown one got it unmarked. Where anything names the root's thread
+    /// the stamp lands there, surfaced rows included: an explicit join, a
+    /// store row, or a thread this view has seen under the root's own id,
+    /// which is the link Discord always offers and a bridge copy keeps
+    /// where it drops the reply's `root_message_id` (`#3468` review). A
+    /// thread arriving after the root promotes it the same way, so an
+    /// owner's reply in the same replay tail surfaces the exchange
+    /// whole in either order. The claim stops there. A bridge whose
+    /// thread ids are opaque — the adapter contract's `thread-1` beside
+    /// root `9001` — and whose replies name no root, with no record and
+    /// no store row either, offers nothing that links the root to the
+    /// thread: the stamped root then stands by its own id, week absent,
+    /// and an owner's rootless reply emits while the root stays hidden
+    /// until a copy, a record or a read names both halves. Hiding joined
+    /// work for that stretch is the residual; guessing a join from
+    /// neighbouring rows would hide ordinary threads instead.
+    ///
     /// # Errors
     ///
     /// As [`Self::observe_thread_root`], though an in-memory row has no
@@ -1022,10 +1198,54 @@ impl Classification {
         store: &dyn StateStore,
         message: &Message,
     ) -> Result<(), StoreError> {
-        let Some(thread) = &message.thread else {
+        let Some(system) = message.system.clone().or_else(|| {
+            message
+                .thread
+                .as_ref()
+                .and_then(|thread| thread.system.clone())
+        }) else {
             return Ok(());
         };
-        let Some(system) = message.system.clone().or_else(|| thread.system.clone()) else {
+        let Some(thread) = &message.thread else {
+            // The stamp is the whole evidence, so it files the root by its
+            // own id — or under a thread anything already claimed it for,
+            // a reply naming only the thread of the root's own id
+            // included, where a surfaced row absorbs it rather than the
+            // root hiding again beside an ordinary thread.
+            if let Some(thread_id) = self.thread_claiming_root(message.id.as_str()) {
+                return self
+                    .apply_system(
+                        store,
+                        SystemThreadRecord {
+                            thread_id,
+                            system,
+                            week: None,
+                            root_message_id: Some(message.id.clone()),
+                        },
+                        false,
+                    )
+                    .await;
+            }
+            if self.thread_of_root(message.id.as_str()).is_some() {
+                return Ok(());
+            }
+            self.transcript_root_only.remove(message.id.as_str());
+            match self.root_only.get_mut(message.id.as_str()) {
+                // A title this view already derived keeps its week, which
+                // the stamp can't improve on; only a stronger source
+                // replaces the class, as the store's merge has it.
+                Some(held) => {
+                    if source_rank(&system.source) > source_rank(&held.system.source) {
+                        held.system = system;
+                    }
+                }
+                None => {
+                    self.root_only.insert(
+                        message.id.as_str().to_owned(),
+                        RootOnly { system, week: None },
+                    );
+                }
+            }
             return Ok(());
         };
         let root = if thread.is_root {
@@ -1033,6 +1253,12 @@ impl Classification {
         } else {
             thread.root_message_id.clone()
         };
+        if root.is_none() {
+            // A stamped reply naming no root is still a thread this view
+            // has seen, and it promotes a root standing under that id
+            // before the stamp below can file the thread rootless.
+            self.note_rootless_thread(store, &thread.id, false).await?;
+        }
         self.apply_system(
             store,
             SystemThreadRecord {
@@ -1141,6 +1367,24 @@ impl Classification {
                 self.observe_thread_root(store, &thread_id, &root, record)
                     .await?;
             }
+        }
+        // Then the threads no copy here roots (`#3468` review). A reply
+        // whose bridge copy names the thread but no root still proves
+        // the thread stands in this view, and where the root is standing
+        // under that id — Discord's starter id is the thread id — this
+        // is what joins the two before any title or stamp below can file
+        // them apart. Explicit joins went first above, so a thread one
+        // of them rooted isn't noted here.
+        let mut rootless: Vec<String> = messages
+            .iter()
+            .filter_map(|message| message.thread.as_ref())
+            .filter(|thread| !thread.is_root && thread.root_message_id.is_none())
+            .map(|thread| thread.id.clone())
+            .collect();
+        rootless.sort();
+        rootless.dedup();
+        for thread_id in &rootless {
+            self.note_rootless_thread(store, thread_id, record).await?;
         }
         for message in messages {
             let Some(thread) = &message.thread else {
@@ -1282,6 +1526,11 @@ impl Classification {
         if let Some(root) = &summary.root {
             self.observe_thread_root(store, &summary.id, &root.id, record)
                 .await?;
+        } else {
+            // A rootless summary still proves the thread stands in this
+            // view, under the id its root may be holding alone.
+            self.note_rootless_thread(store, &summary.id, record)
+                .await?;
         }
         // System first, for `observe_messages`' reason, and it goes through the typed entry point alone (`#3470`). It lets
         // the root answer first and counts the title only when the root
@@ -1390,6 +1639,9 @@ impl Classification {
         root: Option<MessageId>,
         record: bool,
     ) -> Result<(), StoreError> {
+        if root.is_none() {
+            self.note_rootless_thread(store, thread_id, record).await?;
+        }
         self.apply_system(
             store,
             SystemThreadRecord {
@@ -1421,7 +1673,7 @@ impl Classification {
                             kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
                             source: crate::system_threads::SOURCE_TITLE.to_owned(),
                         },
-                        week: week.to_owned(),
+                        week: Some(week.to_owned()),
                     },
                 );
             }
@@ -1451,7 +1703,7 @@ impl Classification {
         week: &str,
         record: bool,
     ) -> Result<(), StoreError> {
-        match self.joins.get(root.as_str()).cloned() {
+        match self.thread_claiming_root(root.as_str()) {
             Some(thread_id) => {
                 self.observe_definition_root(store, &thread_id, week, Some(root.clone()), record)
                     .await
@@ -1469,7 +1721,7 @@ impl Classification {
                                 kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
                                 source: crate::system_threads::SOURCE_TITLE.to_owned(),
                             },
-                            week: week.to_owned(),
+                            week: Some(week.to_owned()),
                         },
                     );
                 }
@@ -1498,9 +1750,21 @@ impl Classification {
         class: &ThreadClass,
         record: bool,
     ) -> Result<(), StoreError> {
-        match self.joins.get(root.as_str()).cloned() {
+        match self.thread_claiming_root(root.as_str()) {
             Some(thread_id) => {
                 self.transcript_root_only.remove(root.as_str());
+                // The claim is a join, and it has to land as one. A
+                // transcript row carries no root, so classing the thread
+                // without remembering which root claimed it would leave
+                // the bare copy unexcluded — worse than the entry it
+                // replaced, which at least hid by its own id. The system
+                // twins get this from `apply_system`; here it stands on
+                // its own, before the veto can refuse the class, since
+                // the join is still true of a thread that turns out to
+                // be infrastructure.
+                self.joins
+                    .insert(root.as_str().to_owned(), thread_id.clone());
+                self.rootless_threads.remove(&thread_id);
                 self.apply_transcript(store, &thread_id, class, record)
                     .await
             }
@@ -1600,6 +1864,7 @@ impl Classification {
             // proves the thread is system, so no trace entry for its root
             // may stand beside that.
             self.transcript_root_only.remove(root.as_str());
+            self.rootless_threads.remove(&sighting.thread_id);
         }
         let standing = self
             .system
@@ -3434,6 +3699,274 @@ mod tests {
             .expect("the cache record");
         assert_eq!(view.excluded(true).root_message_id_list(), ["t-root"]);
         assert_eq!(view.excluded(false).root_message_id_list(), ["t-root"]);
+    }
+
+    #[tokio::test]
+    async fn a_threadless_hub_stamp_classes_by_its_own_id_without_inventing_a_week() {
+        // `#3468`: `Message.system` standing alone is the only evidence a
+        // stamped forum root carries, and a stamp names no week. The root
+        // therefore files by its own id with the week absent, in the shape
+        // the store's row already takes: a join promotes it with the gap
+        // still open, and a sighting that does prove a week backfills it.
+        let title = glossary_definition_title("2026-12-21");
+        let stamped = |id: &str, content: &str, source: &str| {
+            let mut root = message(id, "bridge", content, None);
+            root.system = Some(SystemThread {
+                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                source: source.to_owned(),
+            });
+            root
+        };
+
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        let forum = stamped("100", "what does kvm mean", SOURCE_TITLE);
+        view.observe_hub_stamp(&store, &forum)
+            .await
+            .expect("the stamp alone");
+        assert!(view.is_system_message(&forum));
+        assert_eq!(view.root_only_message_ids(), [MessageId("100".to_owned())]);
+        assert_eq!(view.excluded(false).root_message_id_list(), ["100"]);
+        let mut shown = forum.clone();
+        shown.system = None;
+        view.stamp_message(&mut shown);
+        assert_eq!(
+            shown.system, forum.system,
+            "a shown threadless root didn't get its mark back"
+        );
+        view.observe_thread_root(&store, "forum", &MessageId("100".to_owned()), true)
+            .await
+            .expect("a reply names both halves");
+        assert!(view.is_system("forum") && view.root_only_message_ids().is_empty());
+        let row = store
+            .system_thread(&channel(), "forum")
+            .await
+            .expect("read")
+            .expect("promotion recorded an ordinary row");
+        assert_eq!(row.week, None, "promotion invented a week");
+        assert_eq!(
+            row.root_message_id.as_ref().map(MessageId::as_str),
+            Some("100")
+        );
+        view.observe_summaries(&store, &[summary("forum", &title, None)], true)
+            .await
+            .expect("the held name turns up");
+        assert_eq!(
+            store
+                .system_thread(&channel(), "forum")
+                .await
+                .expect("read")
+                .expect("recorded")
+                .week
+                .as_deref(),
+            Some("2026-12-21"),
+            "the absent week didn't stay backfillable"
+        );
+
+        // A week this view already derived survives a stronger stamp, since
+        // the stamp has nothing to say about it either way.
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        view.observe_messages(&store, &[message("200", "bridge", &title, None)], true)
+            .await
+            .expect("the title root");
+        view.observe_hub_stamp(&store, &stamped("200", &title, SOURCE_OWN_RECORD))
+            .await
+            .expect("the hub copy");
+        view.observe_thread_root(&store, "weekly", &MessageId("200".to_owned()), true)
+            .await
+            .expect("the join");
+        let row = store
+            .system_thread(&channel(), "weekly")
+            .await
+            .expect("read")
+            .expect("recorded");
+        assert_eq!(row.week.as_deref(), Some("2026-12-21"));
+        assert_eq!(row.system.source, SOURCE_OWN_RECORD);
+
+        // A surfaced thread absorbs the stamp through its join. Filing the
+        // root by its own id here would hide it again beside the ordinary
+        // thread the owner is reading.
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        view.observe_summaries(
+            &store,
+            &[summary(
+                "forum",
+                &title,
+                Some(root("300", "forum", "what does kvm mean")),
+            )],
+            true,
+        )
+        .await
+        .expect("the forum name");
+        assert!(view
+            .surface_thread(&store, "forum", true)
+            .await
+            .expect("the owner joined"));
+        let mut bare = stamped("300", "what does kvm mean", SOURCE_TITLE);
+        view.observe_hub_stamp(&store, &bare)
+            .await
+            .expect("a stamped copy from before the reply");
+        assert!(!view.is_system_message(&bare) && view.excluded(false).is_empty());
+        view.stamp_message(&mut bare);
+        assert_eq!(bare.system, None, "a surfaced root kept its mark");
+    }
+
+    #[tokio::test]
+    async fn a_rootless_reply_joins_a_root_under_the_threads_own_id() {
+        // `#3468` review: a bridge copy of a reply can name the thread
+        // and no root, where Discord's own client always derives the
+        // root from the thread id. The thread id is the starter's id
+        // either way, so it's the link, and the view makes the join in
+        // either arrival order — the stamped root first, the reply
+        // first, and a rootless summary standing in for the reply. An
+        // explicit root still wins, and an opaque bridge id joins
+        // nothing, which is the residual the hub-stamp documentation
+        // states.
+        let stamped_root = |id: &str| {
+            let mut root = message(id, "bridge", "what does kvm mean", None);
+            root.system = Some(SystemThread {
+                kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+                source: SOURCE_TITLE.to_owned(),
+            });
+            root
+        };
+        let rootless_reply = |id: &str, author: &str, thread: &str| {
+            let mut reply = reply(id, author, thread, "thank you");
+            reply.thread.as_mut().expect("thread").root_message_id = None;
+            reply
+        };
+
+        for order in ["root first", "reply first", "summary first"] {
+            let store = FakeStore::new();
+            let mut view = Classification::empty(&channel());
+            let root = stamped_root("400");
+            let owner = rootless_reply("401", "owner", "400");
+            match order {
+                "root first" => {
+                    view.observe_hub_stamp(&store, &root).await.expect("stamp");
+                    assert_eq!(view.root_only_message_ids().len(), 1, "{order}");
+                    view.observe_messages(&store, std::slice::from_ref(&owner), true)
+                        .await
+                        .expect("the rootless reply");
+                }
+                "reply first" => {
+                    view.observe_messages(&store, std::slice::from_ref(&owner), true)
+                        .await
+                        .expect("the rootless reply");
+                    view.observe_hub_stamp(&store, &root).await.expect("stamp");
+                }
+                _ => {
+                    view.observe_summaries(&store, &[summary("400", "a forum thread", None)], true)
+                        .await
+                        .expect("the rootless summary");
+                    view.observe_hub_stamp(&store, &root).await.expect("stamp");
+                    view.observe_messages(&store, std::slice::from_ref(&owner), true)
+                        .await
+                        .expect("the rootless reply");
+                }
+            }
+            assert!(
+                view.is_system("400") && view.root_only_message_ids().is_empty(),
+                "{order}: the root didn't join the thread of its own id"
+            );
+            // Surfacing covers it now, where a root-only entry never
+            // could: the owner's reply brings the exchange back whole.
+            let surfaced = view
+                .surface_owner_replies(
+                    &store,
+                    std::slice::from_ref(&owner),
+                    &Choice::default(),
+                    &accounts(),
+                    true,
+                )
+                .await
+                .expect("surfacing");
+            assert_eq!(surfaced, ["400"], "{order}");
+            assert!(!view.is_system_message(&root), "{order}: root still hidden");
+            assert!(view.excluded(false).is_empty(), "{order}");
+        }
+
+        // An explicit root is the stronger claim. A thread one reply
+        // rooted at "other" doesn't claim a stamped root that happens
+        // to carry the thread's id, in either order.
+        for order in ["explicit first", "explicit after"] {
+            let store = FakeStore::new();
+            let mut view = Classification::empty(&channel());
+            let mut explicit = reply("402", "agent", "400", "an answer");
+            explicit.thread.as_mut().expect("thread").root_message_id =
+                Some(MessageId("other".to_owned()));
+            let rootless = rootless_reply("401", "owner", "400");
+            let msgs = if order == "explicit first" {
+                vec![explicit.clone(), rootless.clone()]
+            } else {
+                vec![rootless.clone(), explicit.clone()]
+            };
+            for one in &msgs {
+                view.observe_messages(&store, std::slice::from_ref(one), true)
+                    .await
+                    .expect("one copy");
+            }
+            view.observe_hub_stamp(&store, &stamped_root("400"))
+                .await
+                .expect("stamp");
+            assert!(
+                !view.is_system("400") && view.root_only_message_ids().len() == 1,
+                "{order}: an explicit root lost to the id link"
+            );
+        }
+
+        // The transcript twin, root after the rootless entry that named
+        // its thread. A transcript row carries no root, so the claim has
+        // to land as a join or the bare copy stops hiding altogether —
+        // worse than the root-only entry the claim replaced.
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        let trace = "coordx main session trace, 2026-12-25 ET";
+        view.observe_messages(&store, &[rootless_reply("501", "agent", "500")], true)
+            .await
+            .expect("the rootless entry");
+        view.observe_messages(&store, &[message("500", "bridge", trace, None)], true)
+            .await
+            .expect("the trace root, after its entry");
+        assert!(
+            view.is_transcript("500"),
+            "the root didn't class its thread"
+        );
+        assert!(
+            view.is_transcript_message(&message("500", "bridge", trace, None)),
+            "the bare trace root leaked beside its own thread"
+        );
+        assert_eq!(view.excluded(true).root_message_id_list(), ["500"]);
+        assert!(view.root_only_message_ids().is_empty());
+
+        // The residual: an opaque thread id and a reply naming no root
+        // link nothing, so the stamped root stays by its own id and the
+        // owner's reply surfaces no thread. Nothing here guesses.
+        let store = FakeStore::new();
+        let mut view = Classification::empty(&channel());
+        let owner = rootless_reply("401", "owner", "thread-1");
+        view.observe_messages(&store, std::slice::from_ref(&owner), true)
+            .await
+            .expect("the opaque reply");
+        view.observe_hub_stamp(&store, &stamped_root("400"))
+            .await
+            .expect("stamp");
+        assert!(view.is_system_message(&stamped_root("400")));
+        assert!(
+            view.surface_owner_replies(
+                &store,
+                std::slice::from_ref(&owner),
+                &Choice::default(),
+                &accounts(),
+                true,
+            )
+            .await
+            .expect("surfacing")
+            .is_empty(),
+            "an opaque id guessed a join"
+        );
     }
 
     #[tokio::test]

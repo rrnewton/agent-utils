@@ -1460,12 +1460,17 @@ async fn no_model_facing_text_calls_this_server_a_bridge() {
 
 /// One tool call made with the write token, straight through the dispatcher, and its text.
 async fn agent_says(state: &vibe_talk::state::AppState, tool: &str, arguments: Value) -> String {
-    let outcome = vibe_talk::mcp::protocol::dispatch(
-        state,
-        vibe_talk::auth::Scope::Write,
-        &call(tool, arguments),
-    )
-    .await;
+    agent_says_as(state, vibe_talk::auth::Scope::Write, tool, arguments).await
+}
+
+/// [`agent_says`] under a named scope, for a caller whose writes are the point.
+async fn agent_says_as(
+    state: &vibe_talk::state::AppState,
+    scope: vibe_talk::auth::Scope,
+    tool: &str,
+    arguments: Value,
+) -> String {
+    let outcome = vibe_talk::mcp::protocol::dispatch(state, scope, &call(tool, arguments)).await;
     let vibe_talk::mcp::protocol::Outcome::Reply(response) = outcome else {
         panic!("{tool}: no reply");
     };
@@ -2076,6 +2081,144 @@ async fn digest_find_and_page_keep_raw_cursors_beside_gated_rows() {
     assert!(
         !explicit.contains("| unread]") && !explicit.contains("| read]"),
         "{explicit}"
+    );
+}
+
+#[tokio::test]
+async fn the_digest_settles_own_read_rather_than_reading_the_stores_marks_raw() {
+    // `#3468`: the legacy-mark assertion above can't tell `dismissed_within`
+    // from the store's raw dismissals, because the system label masks the
+    // mark either way. An owner's own message can. Nothing dismissed it, so
+    // a runner reading the store raw labels it unread, while the settled
+    // read set starts it read. The agent's answer beside it stays unread,
+    // which keeps this from passing because every line came back read.
+    let text = vibe_talk::testing::config_toml().replace(
+        "[discord]\n",
+        "[discord]\nowner_user_id = \"2000000000000000001\"\n",
+    );
+    let (state, discord, _elevenlabs) = vibe_talk::testing::state_from_toml(&text);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    // The fake's first author is the configured owner, as in `own_read`.
+    let own = discord.seed(&channel, "ada", "what did the build say");
+    let answer = discord.seed(&channel, "codex-bot", "the build is green");
+
+    let digest = agent_says(
+        &state,
+        "digest_channel",
+        json!({ "channel_id": WRITE_CHANNEL, "limit": 20 }),
+    )
+    .await;
+    let line = |id: &vibe_talk::model::MessageId| {
+        digest
+            .lines()
+            .find(|line| line.contains(id.as_str()))
+            .unwrap_or_else(|| panic!("no line for {id} in {digest}"))
+            .to_owned()
+    };
+    assert!(
+        line(&own).contains("| read]"),
+        "the owner's own message didn't start read: {digest}"
+    );
+    assert!(
+        line(&answer).contains("| unread]"),
+        "the agent's answer is still waiting: {digest}"
+    );
+}
+
+#[tokio::test]
+async fn find_message_labels_its_hits_from_the_window_that_served_them() {
+    // `#3468`. The window holds a weekly thread the owner joined, so the
+    // thread is ordinary and its envelope may be the best match. The
+    // query matches the envelope alone, though, and the test credential
+    // records nothing the window proved. A fresh classification over the
+    // hits therefore can't see the owner's reply or the surfacing beside
+    // it, and it would honour a mark written before either was known.
+    // Only the window's own view puts the mark where it belongs.
+    let text = vibe_talk::testing::config_toml().replace(
+        "[discord]\n",
+        "[discord]\nowner_user_id = \"2000000000000000001\"\n",
+    );
+    let (state, discord, _elevenlabs) = vibe_talk::testing::state_from_toml(&text);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let now = vibe_talk::ops::now_ms();
+    let ago = |ms: i64| now - ms;
+    // The fake's first author is the configured owner.
+    discord.seed_at(&channel, "ada", "morning all", ago(6 * HOUR_MS));
+    let done = discord.seed_at(
+        &channel,
+        "codex-bot",
+        "the zebra build is green",
+        ago(5 * HOUR_MS),
+    );
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let root = discord.seed_thread_at(
+        &channel,
+        "vibe-talk-bot",
+        &title,
+        "weekly-definitions",
+        true,
+        None,
+        Some(ago(4 * HOUR_MS)),
+    );
+    let envelope = discord.seed_thread_at(
+        &channel,
+        "vibe-talk-bot",
+        "Definition request ENVELOPE-MARKER: what does quokka mean here?",
+        "weekly-definitions",
+        false,
+        Some(&root),
+        Some(ago(3 * HOUR_MS)),
+    );
+    discord.seed_thread_at(
+        &channel,
+        "ada",
+        "thanks, that works for me",
+        "weekly-definitions",
+        false,
+        Some(&root),
+        Some(ago(2 * HOUR_MS)),
+    );
+    // Both marks go in before any surface reads the channel, so dismissal
+    // can't place the envelope and the store stamps it with real time.
+    // The surfacing the find derives has to stamp later than that.
+    api(
+        &state,
+        "POST",
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/dismiss"),
+        Some(json!({ "messages": [done.as_str(), envelope.as_str()] })),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let found = agent_says_as(
+        &state,
+        vibe_talk::auth::Scope::TestRead,
+        "find_message",
+        json!({ "channel_id": WRITE_CHANNEL, "query": "quokka envelope marker" }),
+    )
+    .await;
+    assert!(
+        found.contains(&format!("[BEST | {}", envelope.as_str())),
+        "the surfaced envelope isn't the ordinary best match: {found}"
+    );
+    assert!(
+        found.contains("| unread] Definition request ENVELOPE-MARKER"),
+        "a mark that predates the surfacing greyed the envelope, so the \
+         hits weren't labelled from their own window: {found}"
+    );
+    // The control: an ordinary mark from the same batch still stands, or
+    // the assertion above would pass on a runner that labels nothing read.
+    let found = agent_says_as(
+        &state,
+        vibe_talk::auth::Scope::TestRead,
+        "find_message",
+        json!({ "channel_id": WRITE_CHANNEL, "query": "zebra build green" }),
+    )
+    .await;
+    assert!(
+        found.contains(&format!("[BEST | {}", done.as_str()))
+            && found.contains("| read] the zebra build is green"),
+        "{found}"
     );
 }
 

@@ -25,7 +25,14 @@
 //! A configured store that can't answer refuses the search whole, as loading does everywhere:
 //! guessing empty would return infrastructure exactly when something's wrong. An unavailable
 //! store isn't that case, since the copy classes what it proves and an owner's held reply still
-//! surfaces its thread for the answer in hand.
+//! surfaces its thread for the answer in hand. The copy gets the same rule a channel at a time:
+//! classification and search read different moments, every channel resolving first, so the resolver
+//! asks the checked evidence read ([`crate::cache::Sink::try_classification_evidence`]) and a
+//! refusal there is that channel's scope, however the gate stands by the time the search would have
+//! run. A provider that verifies between the two reads, or a file that refuses the evidence and then
+//! answers, therefore can't search a channel on classes only the store proved. This still isn't the
+//! cache-only CLI's one snapshot over evidence and rows together, so a root the writer commits
+//! between the two reads can arrive unclassed until the next search.
 //!
 //! Transcript matches keep their own bucket, and they get its own count rather than sharing the
 //! ordinary one. Partitioning after the merge had cut everything to the limit was the old shape,
@@ -120,7 +127,8 @@ pub struct Ask {
 /// [`OpError::EmptyQuery`] for a query with no term, or one longer than [`MAX_QUERY_CHARS`];
 /// the store's own error where a configured store can't answer a channel's
 /// classification, since searching without it would show infrastructure as
-/// ordinary work (`#3468`).
+/// ordinary work (`#3468`). A copy that can't answer its evidence isn't an
+/// error here, because that refusal belongs to one channel's scope.
 pub async fn search(
     state: &AppState,
     caller: Scope,
@@ -171,27 +179,44 @@ pub async fn search(
     } else {
         crate::ops::Writes::Nothing
     };
-    let classifications: Vec<crate::classification::Classification> =
-        futures_util::future::join_all(
-            channels
-                .iter()
-                .map(|channel| crate::ops::resolved_classification(state, &channel.id, writes)),
-        )
+    // The store's error still refuses the search whole, while a copy
+    // refusal stays with its channel: the outer results collect first,
+    // and the inner ones unzip into the view or the scope each channel
+    // gets.
+    let resolved: Vec<Result<crate::classification::Classification, SearchRefusal>> =
+        futures_util::future::join_all(channels.iter().map(|channel| {
+            crate::ops::resolved_classification_for_search(state, &channel.id, writes)
+        }))
         .await
         .into_iter()
         .collect::<Result<_, _>>()?;
+    let (classifications, refusals): (
+        Vec<Option<crate::classification::Classification>>,
+        Vec<Option<SearchRefusal>>,
+    ) = resolved
+        .into_iter()
+        .map(|resolved| match resolved {
+            Ok(classification) => (Some(classification), None),
+            Err(refusal) => (None, Some(refusal)),
+        })
+        .unzip();
     // The two sets each channel's SQL binds, taken once from the view that
     // will also stamp its hits, so the rows and their marks can't disagree.
-    let classes_by_channel: Vec<(
-        Arc<crate::classification::Excluded>,
-        Arc<crate::classification::Excluded>,
-    )> = classifications
+    // A refused channel has none, since no SQL of its runs.
+    let classes_by_channel: Vec<
+        Option<(
+            Arc<crate::classification::Excluded>,
+            Arc<crate::classification::Excluded>,
+        )>,
+    > = classifications
         .iter()
         .map(|classification| {
-            (
-                Arc::new(classification.excluded_system(ask.include_system)),
-                Arc::new(classification.transcript_rows()),
-            )
+            classification.as_ref().map(|classification| {
+                (
+                    Arc::new(classification.excluded_system(ask.include_system)),
+                    Arc::new(classification.transcript_rows()),
+                )
+            })
         })
         .collect();
     // `#1853`: only a query naming the built-in label owes each channel its
@@ -233,10 +258,19 @@ pub async fn search(
         let query = Arc::clone(&query);
         let pinned_ids = Arc::clone(&pinned_by_channel[index]);
         let manual_labels = Arc::clone(&manual_by_channel[index]);
-        let (excluded, transcripts) = classes_by_channel[index].clone();
+        let refusal = refusals[index];
+        let classes = classes_by_channel[index].clone();
         let zone = zone.clone();
         let id = channel.id.clone();
         async move {
+            // The refusal is the answer for the moment this channel
+            // classed in, so it returns before any search: asking the
+            // gate again here would let a provider that verified in
+            // between search on evidence nobody read.
+            if let Some(refusal) = refusal {
+                return Err(refusal);
+            }
+            let (excluded, transcripts) = classes.expect("a channel with no refusal was classed");
             tokio::task::spawn_blocking(move || {
                 let day_start = |day: Day| day_start_ms(&zone, day);
                 sink.search(
@@ -316,7 +350,11 @@ pub async fn search(
             state,
             caller,
             &channels[index],
-            &classifications[index],
+            // Hits only come from a classed channel, since a refused
+            // one returned its scope before searching.
+            classifications[index]
+                .as_ref()
+                .expect("hits came from a classed channel"),
             messages,
         )
         .await;
@@ -369,6 +407,12 @@ fn day_start_ms(zone: &crate::clock::Zone, day: Day) -> i64 {
 /// for and then take the limit again across every channel, on a whole millisecond of their own,
 /// since each channel capped its bucket without knowing what the others found. Older transcript
 /// matches inside the stretch aren't carried, which the contract names.
+///
+/// `stale` is then counted again from the hits still standing, because it's the one counter that
+/// describes what the answer hands out: each scope froze it over its own channel's hits, and a
+/// trim here could leave it naming a hit the next answer owns. The rest — examined, capped,
+/// partial, withheld — describe rows a channel tested, which trimming the answer doesn't
+/// untest, and the merge no longer holds the rows it would need to recount them anyway.
 fn merge(
     found: &mut Vec<(i64, usize, Message)>,
     transcript_found: &mut Vec<(i64, usize, Message)>,
@@ -394,6 +438,23 @@ fn merge(
     if transcript_found.len() > limit {
         let last_ms = transcript_found[limit - 1].0;
         transcript_found.retain(|(created_ms, _, _)| *created_ms >= last_ms);
+    }
+    // Both trims have had their say, so this counts the answer rather than
+    // the searches behind it. A hit carries when the read that put it in
+    // the cache ran, and its scope carries the drop, which is all the
+    // cache's own count asked.
+    for (index, scope) in scopes.iter_mut().enumerate() {
+        let stale = found
+            .iter()
+            .chain(transcript_found.iter())
+            .filter(|(_, channel, message)| {
+                *channel == index
+                    && scope.dropped_ms.is_some_and(|dropped| {
+                        message.observed_ms.is_some_and(|seen| seen <= dropped)
+                    })
+            })
+            .count();
+        scope.stale = u64::try_from(stale).unwrap_or(u64::MAX);
     }
     resume_below_ms
 }
@@ -606,6 +667,48 @@ mod tests {
         let mut scopes = [scope(Some(500), Some(500)), scope(None, Some(100))];
         assert_eq!(merge(&mut found, &mut traces, &mut scopes, 50), Some(500));
         assert_eq!(ids(&traces), ["m900"]);
+    }
+
+    #[test]
+    fn stale_counts_the_hits_the_answer_hands_out_not_the_ones_it_trimmed() {
+        // `#3468`: each scope froze `stale` over its own channel's hits,
+        // and then both trims ran — the resume point took an ordinary hit
+        // and the bucket's limit took a trace — so the counter could name
+        // hits the next answer owns. The preset counts are wrong on
+        // purpose, since a recount that merely adjusted them would pass a
+        // fixture that started out right.
+        let seen = |mut hit: (i64, usize, Message), at: i64| {
+            hit.2.observed_ms = Some(at);
+            hit
+        };
+        let mut found = vec![
+            seen(hit(900, 0), 1_100),
+            seen(hit(700, 1), 900),
+            seen(hit(300, 1), 900),
+        ];
+        let mut traces = vec![
+            seen(hit(990, 0), 900),
+            seen(hit(980, 1), 900),
+            seen(hit(970, 1), 900),
+        ];
+        let mut scopes = [scope(Some(500), Some(500)), scope(None, Some(100))];
+        for scope in &mut scopes {
+            scope.dropped_ms = Some(1_000);
+            scope.stale = 5;
+            scope.examined = 7;
+        }
+        assert_eq!(merge(&mut found, &mut traces, &mut scopes, 2), Some(700));
+        assert_eq!(ids(&found), ["m900", "m700"]);
+        assert_eq!(ids(&traces), ["m990", "m980"]);
+        assert_eq!(
+            scopes.iter().map(|scope| scope.stale).collect::<Vec<_>>(),
+            [1, 2],
+            "a trimmed hit still counted as handed out, or a fresh one did"
+        );
+        assert!(
+            scopes.iter().all(|scope| scope.examined == 7),
+            "trimming the answer untested rows a channel tested"
+        );
     }
 
     #[test]

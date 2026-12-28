@@ -51,7 +51,7 @@
 //! defaults to now), `--until`, `--range FROM..TO`, `--hours`; a date or
 //! `"date HH:MM"` in ET. A date-only `--until`/`TO` covers its whole day.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use anyhow::Context as _;
@@ -61,7 +61,10 @@ use serde::Serialize;
 use crate::cache::ChanKey;
 use crate::classification::{Classification, CopyEvidence};
 use crate::model::{ChannelId, MessageId};
-use crate::prompts::{channel_matches, PromptsConfig};
+use crate::prompts::{
+    channel_matches, placed_threads, PromptsConfig, IS_PLACED_ROOT, PLACED_IN_THREAD,
+    PLACED_THREADS,
+};
 use crate::system_threads::SystemThread;
 
 /// Help for `vibe-talk search --help` (cache-only).
@@ -177,9 +180,11 @@ Cache-only: no server, no provider calls.
 
 Naming a system thread without --include-system answers a notice rather than the
 thread, as the raw thread detail does, and the notice names neither its count,
-its window, its slug nor its channel; --include-system opens it, marked. An
-agent transcript opens in both states, and --mine shows the owner's own messages
-in either, unfiltered and unmarked.
+its window, its slug nor its channel; --include-system opens it, marked. A
+name several threads share is judged over the threads you may see, so a hidden
+one doesn't join the count an ambiguity error names. An agent transcript opens
+in both states, and --mine shows the owner's own messages in either,
+unfiltered and unmarked.
 This command classes threads from the cache and the state store alone, so a thread
 the running server surfaced from its own post, or from a reply the cache no longer
 holds, can still read as system here until the server records it.
@@ -614,8 +619,10 @@ struct ShortRefsLite {
     by_thread: HashMap<(String, String), u64>,
     /// Number → `(channel, root ts)` candidates.
     by_number: HashMap<u64, Vec<(String, String)>>,
-    /// Slug → `(channel, root ts)` candidates, from cached root names.
-    by_slug: HashMap<String, Vec<(String, String)>>,
+    /// Slug → `(channel, thread)` candidates, from cached root names. The
+    /// channel is whole, provider included, because the root that carried
+    /// the slug stood in one provider's channel and no other.
+    by_slug: HashMap<String, Vec<(ChanKey, String)>>,
 }
 
 impl ShortRefsLite {
@@ -820,24 +827,30 @@ fn selected_channels(config: &PromptsConfig, want: Option<&str>) -> Option<Vec<S
 }
 
 /// Thread slugs from cached roots: a root's stored `thread.display_name`,
-/// held to slug shape. Built once per run from the `extra` column.
-fn thread_slugs(connection: &Connection) -> HashMap<(String, String), String> {
+/// held to slug shape. Built once per run from the `extra` column, with
+/// the root placed by [`PLACED_THREADS`] so an unanswered root's slug
+/// names its thread as its long id already could — every thread it
+/// stands in, where two records claim one root, leaving resolution to
+/// judge the candidates — and keyed by the whole channel so one
+/// provider's slug can't label another's thread of the same name.
+fn thread_slugs(connection: &Connection) -> HashMap<(ChanKey, String), String> {
     let mut out = HashMap::new();
     if !has_column(connection, "message", "extra") {
         return out;
     }
-    let Ok(mut statement) = connection.prepare(
-        "SELECT c.channel_id, m.thread_id, m.extra FROM message m \
-         JOIN channel c ON c.chan = m.chan \
-         WHERE m.is_root = 1 AND m.thread_id IS NOT NULL",
-    ) else {
+    let Ok(mut statement) = connection.prepare(&format!(
+        "SELECT c.provider_key, c.channel_id, placed.value, m.extra \
+         FROM message m JOIN channel c ON c.chan = m.chan, \
+              json_each({PLACED_THREADS}) placed \
+         WHERE {IS_PLACED_ROOT}"
+    )) else {
         return out;
     };
     let Ok(rows) = statement.query_map([], |row| {
         Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
+            ChanKey::new(row.get::<_, String>(0)?, row.get::<_, String>(1)?),
             row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
         ))
     }) else {
         return out;
@@ -890,27 +903,87 @@ struct MessageRow {
     content: String,
     /// The thread column, which is what the answer displays.
     thread_id: Option<String>,
-    /// The thread a NULL-column root names in its `extra`, where it names
-    /// one as text.
-    extra_thread: Option<String>,
+    /// Every thread [`PLACED_THREADS`] puts the row in: its column
+    /// alone, or its `extra` beside every record naming it as a root.
+    placed: Vec<String>,
+    /// Whether anything in the copy knows the row as a root
+    /// ([`IS_PLACED_ROOT`]), its own flag or a record.
     is_root: i64,
     partial: i64,
 }
 
-impl MessageRow {
-    /// The thread the row stands in for classing (`#3468`): its column, or
-    /// the thread its `extra` names where the column is NULL, as the
-    /// server's own SQL places such a root. An unanswered weekly root is
-    /// in precisely that state, so a filter that read the column alone
-    /// would let it through in the one shape it most often takes.
-    ///
-    /// Display deliberately doesn't follow. A root the cache still holds
-    /// threadless has always printed without a thread here, and quietly
-    /// giving it one would change every answer rather than the hidden
-    /// ones.
-    fn effective_thread(&self) -> Option<&str> {
-        self.thread_id.as_deref().or(self.extra_thread.as_deref())
+/// A thread reference as the caller spelled it, kept beside its
+/// candidates so an error can name the reference without knowing more
+/// about the candidates than the caller may learn (`#3468`).
+enum ThreadReference {
+    Number(u64),
+    Slug(String),
+    Long(String),
+}
+
+impl ThreadReference {
+    /// The refusal for candidates the caller may learn about, and only
+    /// those: a hidden candidate never reaches this call, so it can name
+    /// neither the count nor a channel, provider or thread id here.
+    fn ambiguity(&self, candidates: &[(ChanKey, String)]) -> String {
+        let named = candidates
+            .iter()
+            .map(|(chan, thread)| format!("{}/{}/{thread}", chan.provider_key, chan.channel_id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match self {
+            Self::Number(n) => format!(
+                ":thread:{n} names {} threads; --channel settles it where their \
+                 ids differ: {named}",
+                candidates.len()
+            ),
+            Self::Slug(reference) => format!(
+                "slug {reference:?} names {} threads; --channel settles it where \
+                 their ids differ",
+                candidates.len()
+            ),
+            Self::Long(reference) => format!(
+                "{reference:?} is a thread in {} channels; --channel settles it \
+                 where their ids differ: {}",
+                candidates.len(),
+                candidates
+                    .iter()
+                    .map(|(chan, _)| format!("{}/{}", chan.provider_key, chan.channel_id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
     }
+
+    /// What a reference naming hidden threads of more than one id
+    /// answers. The notice is for an exact name, and this name wasn't
+    /// one, so there's no thread id to put in it; the refusal still says
+    /// no count and names no candidate, and the flag is what tells them
+    /// apart.
+    fn system_only(&self) -> String {
+        match self {
+            Self::Number(n) => {
+                format!(":thread:{n} is a system thread: pass --include-system to open it")
+            }
+            Self::Slug(reference) => {
+                format!("slug {reference:?} is a system thread: pass --include-system to open it")
+            }
+            // One long id is one id however many channels hold it, so
+            // that reference always reaches the notice instead.
+            Self::Long(reference) => {
+                format!("{reference:?} is a system thread: pass --include-system to open it")
+            }
+        }
+    }
+}
+
+/// What resolving a thread reference settled on (`#3468`).
+enum ThreadResolution {
+    /// A thread to open, in its channel.
+    Open(ChanKey, String),
+    /// A hidden system thread named exactly, by its thread id alone:
+    /// the notice is the whole answer, so no channel travels with it.
+    Notice(String),
 }
 
 /// The reader's working set, built once per command inside the cache
@@ -924,7 +997,7 @@ impl MessageRow {
 struct Reader<'c> {
     connection: &'c Connection,
     labels: HashMap<String, String>,
-    slugs: HashMap<(String, String), String>,
+    slugs: HashMap<(ChanKey, String), String>,
     shorts: ShortRefsLite,
     channels: Option<Vec<String>>,
     owners: Vec<String>,
@@ -1193,22 +1266,15 @@ impl<'c> Reader<'c> {
         Ok(out)
     }
 
-    /// The system stamp one held row earns, where this run classed its
-    /// channel (`#3468`): the one call the filter and the mark both take,
-    /// so a shown row can't be marked by a different view from the one
-    /// that let it through.
+    /// The classification one channel earned this run, where this run
+    /// classed anything (`#3468`).
     ///
     /// A run that classed nothing answers `None` for everything, which is
     /// the `--mine` exemption stated as code rather than as a condition
     /// each caller has to remember. A channel a classing run didn't class
     /// is an error instead, because treating its rows as ordinary would
     /// fail open over a bug in which channels this run asked for.
-    fn system_stamp(
-        &self,
-        chan: &ChanKey,
-        thread_id: Option<&str>,
-        message_id: &str,
-    ) -> anyhow::Result<Option<SystemThread>> {
+    fn classification(&self, chan: &ChanKey) -> anyhow::Result<Option<&Classification>> {
         if !self.classed {
             return Ok(None);
         }
@@ -1220,16 +1286,57 @@ impl<'c> Reader<'c> {
                 chan.provider_key
             );
         };
-        Ok(classification.system_stamp_row(thread_id, message_id))
+        Ok(Some(classification))
     }
 
-    fn hit(&self, row: &MessageRow, system: Option<SystemThread>) -> Hit {
+    /// The system stamp one held row earns from every thread it stands
+    /// in: the one call the filter and the mark both take, so a shown row
+    /// can't be marked by a different view from the one that let it
+    /// through. Any placement classing it is enough, as the server's
+    /// layout leaves a row out where any of its threads is excluded
+    /// (`#3468` review).
+    fn system_stamp(
+        &self,
+        chan: &ChanKey,
+        threads: &[String],
+        message_id: &str,
+    ) -> anyhow::Result<Option<SystemThread>> {
+        Ok(self
+            .classification(chan)?
+            .and_then(|view| view.system_stamp_placed(threads, message_id)))
+    }
+
+    /// The system stamp one thread carries in its own right, beside the
+    /// roots it holds: what resolution and the thread list ask. A root
+    /// hidden through another record mustn't notice or mark the ordinary
+    /// thread beside it, since that thread's replies are still the
+    /// caller's — the row goes, the thread stays.
+    fn system_stamp_thread(
+        &self,
+        chan: &ChanKey,
+        thread_id: &str,
+        roots: &[String],
+    ) -> anyhow::Result<Option<SystemThread>> {
+        Ok(self
+            .classification(chan)?
+            .and_then(|view| view.system_stamp_thread(thread_id, roots)))
+    }
+
+    /// One row as the answer prints it. `named` is the thread the
+    /// caller asked to open, where one was named: that command knows
+    /// where it placed every row it's printing, so a bare root prints
+    /// in its thread rather than threadless inside it (`#3468` review).
+    /// A search names no thread, and its display keeps the column, as it
+    /// always has — quietly giving every threadless root a thread there
+    /// would change every answer rather than the hidden ones. The root
+    /// flag follows what the copy knows either way, since a record
+    /// naming the row is a fact about the row, not about the surface.
+    fn hit(&self, row: &MessageRow, system: Option<SystemThread>, named: Option<&str>) -> Hit {
         let channel_id = &row.chan.channel_id;
-        let (slug, short) = match &row.thread_id {
+        let shown_thread = named.map(str::to_owned).or_else(|| row.thread_id.clone());
+        let (slug, short) = match &shown_thread {
             Some(thread) => (
-                self.slugs
-                    .get(&(channel_id.clone(), thread.clone()))
-                    .cloned(),
+                self.slugs.get(&(row.chan.clone(), thread.clone())).cloned(),
                 self.shorts.label(channel_id, thread),
             ),
             None => (None, None),
@@ -1243,9 +1350,7 @@ impl<'c> Reader<'c> {
             author: row.author.clone(),
             author_id: row.author_id.clone(),
             content: row.content.clone(),
-            // The column, not the effective thread: see
-            // `MessageRow::effective_thread`.
-            thread_id: row.thread_id.clone(),
+            thread_id: shown_thread,
             thread_slug: slug,
             thread_short: short,
             is_root: row.is_root != 0,
@@ -1268,11 +1373,16 @@ impl<'c> Reader<'c> {
     /// through. Transcripts aren't asked about at all here, which is what
     /// keeps them in the answer in both states.
     ///
-    /// A thread read names its channel and places a NULL-column root from
-    /// its `extra`, so the weekly root appears in its own thread once
-    /// somebody asks for it, and another provider's channel of the same
-    /// id can't contribute its thread of the same name. The `--channel`
-    /// selection still applies on top, as it always has.
+    /// A thread read names its channel and places its rows by
+    /// [`PLACED_IN_THREAD`], so the weekly root appears in its own thread
+    /// once somebody asks for it, a trace root beside it, and another
+    /// provider's channel of the same id can't contribute its thread of
+    /// the same name. The `--channel` selection doesn't apply again on
+    /// top. Resolution already settled the channel, and a long id outside
+    /// the selection resolves on purpose; filtering the listing by the
+    /// selection anyway answered that thread empty when it was ordinary
+    /// and with the system notice when it wasn't, since the notice never
+    /// reaches the listing.
     fn messages(&self, query: &MessageQuery<'_>) -> anyhow::Result<(Vec<Hit>, bool)> {
         let (since_ms, until_ms, thread, terms, any, mine, newest_first, limit) = (
             query.since_ms,
@@ -1289,15 +1399,15 @@ impl<'c> Reader<'c> {
                 "the configuration names no owner: set [owner] user_ids or a provider owner_user_id"
             );
         }
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT c.provider_key, c.channel_id, m.message_id, m.created_ms, m.author, \
              m.author_id, m.content, m.thread_id, \
-             json_extract(m.extra, '$.thread.id'), m.is_root, m.content_partial \
+             {PLACED_THREADS}, {IS_PLACED_ROOT}, m.content_partial \
              FROM message m JOIN channel c ON c.chan = m.chan \
-             WHERE m.created_ms >= ? AND m.created_ms < ?",
+             WHERE m.created_ms >= ? AND m.created_ms < ?"
         );
         let mut params: Vec<rusqlite::types::Value> = vec![since_ms.into(), until_ms.into()];
-        if let Some(ids) = &self.channels {
+        if let Some(ids) = self.channels.as_ref().filter(|_| thread.is_none()) {
             let marks = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             sql.push_str(&format!(" AND c.channel_id IN ({marks})"));
             params.extend(ids.iter().cloned().map(rusqlite::types::Value::from));
@@ -1318,16 +1428,12 @@ impl<'c> Reader<'c> {
             );
         }
         if let Some((chan, thread)) = thread {
-            sql.push_str(
-                " AND c.provider_key = ? AND c.channel_id = ? \
-                  AND (m.thread_id = ? \
-                       OR (m.thread_id IS NULL \
-                           AND json_extract(m.extra, '$.thread.id') = ?))",
-            );
+            sql.push_str(&format!(
+                " AND c.provider_key = ? AND c.channel_id = ? AND {PLACED_IN_THREAD}"
+            ));
             params.push(chan.provider_key.clone().into());
             params.push(chan.channel_id.clone().into());
-            params.push(thread.to_owned().into());
-            params.push(thread.to_owned().into());
+            params.extend(std::iter::repeat_n(thread.to_owned().into(), 3));
         }
         sql.push_str(if newest_first {
             " ORDER BY m.created_ms DESC, m.numeric_id DESC"
@@ -1348,14 +1454,11 @@ impl<'c> Reader<'c> {
                     author_id: row.get(5)?,
                     content: row.get(6)?,
                     thread_id: row.get(7)?,
-                    // Text or nothing, as the cache's own carried-class
-                    // read takes it: an id of some other JSON type names
-                    // no thread, and an old row shouldn't fail a `--mine`
-                    // run that never wanted to class it.
-                    extra_thread: match row.get::<_, rusqlite::types::Value>(8)? {
-                        rusqlite::types::Value::Text(text) if !text.is_empty() => Some(text),
-                        _ => None,
-                    },
+                    // The SQL builds the array, and an id of some other
+                    // JSON type names no thread in it, so an old row
+                    // shouldn't fail a `--mine` run that never wanted to
+                    // class it.
+                    placed: placed_threads(&row.get::<_, String>(8)?),
                     is_root: row.get(9)?,
                     partial: row.get(10)?,
                 })
@@ -1365,7 +1468,7 @@ impl<'c> Reader<'c> {
         let mut truncated = false;
         for row in rows {
             let row = row.context("reading a cached message")?;
-            let system = self.system_stamp(&row.chan, row.effective_thread(), &row.message_id)?;
+            let system = self.system_stamp(&row.chan, &row.placed, &row.message_id)?;
             if system.is_some() && !self.include_system {
                 continue;
             }
@@ -1376,7 +1479,7 @@ impl<'c> Reader<'c> {
                 truncated = true;
                 break;
             }
-            hits.push(self.hit(&row, system));
+            hits.push(self.hit(&row, system, thread.map(|(_, thread)| thread)));
         }
         Ok((hits, truncated))
     }
@@ -1385,30 +1488,78 @@ impl<'c> Reader<'c> {
     ///
     /// Grouped by provider as well as channel (`#3468`), since grouping by
     /// the channel id alone merged one provider's thread into another's
-    /// wherever two providers held a channel of that id, counts and all. A
-    /// hidden thread goes whole, before the cap, so it spends no place
-    /// under `--limit` and leaves `truncated` honest; a shown one counts
-    /// and dates exactly as an ordinary thread does, because showing is
-    /// not unclassing and the count is a row count. An unanswered root of
-    /// any class still isn't here, by shape rather than by class, since
-    /// the query wants a thread column.
+    /// wherever two providers held a channel of that id, counts and all.
+    /// Rows group by every thread [`PLACED_THREADS`] puts them in, so a
+    /// root only its `extra` or a record joins counts and dates with its
+    /// replies, and a root two records claim counts in both threads —
+    /// the thread list the server builds joins each record to the root
+    /// in turn, and opening either thread here returns it, so a count
+    /// that picked one would disagree with an opening.
     ///
-    /// The root id rides along for the stamp. A thread usually answers by
-    /// its own id, and the root covers the threadless root a classification
-    /// knows only by that id; asking with the thread id standing in for a
-    /// message id would instead match whatever root happened to share it.
+    /// Hidden rows go before anything counts them, by any thread they
+    /// stand in, as the server's layout leaves a row out. A hidden thread
+    /// therefore goes whole and spends no place under `--limit`, and a
+    /// root hidden through one record doesn't stand in the ordinary
+    /// thread beside it either, though that thread's replies still list
+    /// it, unmarked. A shown thread counts and dates exactly as an
+    /// ordinary thread does, because showing is not unclassing and the
+    /// count is a row count. Counting happens here rather than in SQL
+    /// because which rows stand is the classification's answer, and an
+    /// aggregate taken before it can't subtract one root from one group
+    /// and leave the rest honest; no content travels, as search's rows
+    /// already don't bound the window this reads.
+    ///
+    /// A group lists where something proves the thread was answered
+    /// (`#3468` review), which isn't the same as a column row falling in
+    /// the window: that gate dropped an answered bare root whose replies
+    /// fell after `--until`, or aren't held at all, while its
+    /// column-carrying twin listed. The column proves it, since a reply
+    /// always carries one and a root carries one only once a listing
+    /// shows it answered. A held reply anywhere in the copy proves it
+    /// too, under the same rescue the server's thread list spells. A
+    /// record proves it where its count says so, under
+    /// `COALESCE(reply_count, 1) > 0`, the thread list's own predicate:
+    /// a reply-derived record carries no count, and a counted one carries
+    /// the provider's.
+    /// An `extra` membership alone proves nothing, though the reply
+    /// count beside it does where it says some, and neither does a
+    /// record counted at no replies. Slack names every top-level
+    /// message the root of its own thread and Discord does the same
+    /// until a reply creates one, so an `extra` membership is what an
+    /// unanswered root looks like; a zero record is a name clock a clearing read left, a
+    /// named forum thread nobody has answered, or an inventory state,
+    /// and the server counts the last two in totals while listing none
+    /// of them. The unanswered tests pin exactly that root — NULL
+    /// column, `extra` naming its thread, no record — so it stays out by
+    /// shape rather than by class.
+    ///
+    /// The root ids ride along for the stamp. A thread usually answers by
+    /// its own id, and a root covers the root a classification knows only
+    /// by that id; asking with the thread id standing in for a message
+    /// id would instead match whatever root happened to share it.
     fn threads(
         &self,
         since_ms: i64,
         until_ms: i64,
         limit: usize,
     ) -> anyhow::Result<(Vec<ThreadRow>, bool)> {
-        let mut sql = String::from(
-            "SELECT c.provider_key, c.channel_id, m.thread_id, COUNT(*), \
-             MAX(m.created_ms), \
-             MAX(CASE WHEN m.is_root = 1 THEN m.message_id END) \
-             FROM message m JOIN channel c ON c.chan = m.chan \
-             WHERE m.thread_id IS NOT NULL AND m.created_ms >= ? AND m.created_ms < ?",
+        let mut sql = format!(
+            "SELECT c.provider_key, c.channel_id, placed.value, m.message_id, \
+                    m.created_ms, {PLACED_THREADS}, {IS_PLACED_ROOT}, \
+                    (m.thread_id IS NOT NULL \
+                     OR (json_extract(m.extra, '$.thread.id') = placed.value \
+                         AND COALESCE(json_extract(m.extra, '$.thread.reply_count'), 0) > 0) \
+                     OR EXISTS (SELECT 1 FROM message rm \
+                                WHERE rm.chan = m.chan \
+                                  AND rm.thread_id = placed.value \
+                                  AND rm.is_root = 0) \
+                     OR EXISTS (SELECT 1 FROM thread tr \
+                                WHERE tr.chan = m.chan \
+                                  AND tr.thread_id = placed.value \
+                                  AND COALESCE(tr.reply_count, 1) > 0)) \
+             FROM message m JOIN channel c ON c.chan = m.chan, \
+                  json_each({PLACED_THREADS}) placed \
+             WHERE m.created_ms >= ? AND m.created_ms < ?"
         );
         let mut params: Vec<rusqlite::types::Value> = vec![since_ms.into(), until_ms.into()];
         if let Some(ids) = &self.channels {
@@ -1416,10 +1567,6 @@ impl<'c> Reader<'c> {
             sql.push_str(&format!(" AND c.channel_id IN ({marks})"));
             params.extend(ids.iter().cloned().map(rusqlite::types::Value::from));
         }
-        sql.push_str(
-            " GROUP BY c.provider_key, c.channel_id, m.thread_id \
-              ORDER BY MAX(m.created_ms) DESC",
-        );
         let mut statement = self
             .connection
             .prepare(&sql)
@@ -1429,38 +1576,64 @@ impl<'c> Reader<'c> {
                 Ok((
                     ChanKey::new(row.get::<_, String>(0)?, row.get::<_, String>(1)?),
                     row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)?,
-                    row.get::<_, Option<String>>(5)?,
+                    placed_threads(&row.get::<_, String>(5)?),
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
                 ))
             })
             .context("reading the cache")?;
-        let mut out = Vec::new();
-        let mut truncated = false;
+        /// One thread's visible rows in the window, as they gather.
+        #[derive(Default)]
+        struct Group {
+            count: i64,
+            last_ms: i64,
+            roots: Vec<String>,
+            answered: bool,
+        }
+        let mut groups: BTreeMap<(ChanKey, String), Group> = BTreeMap::new();
         for row in rows {
-            let (chan, thread_id, count, last_ms, root) = row.context("reading a cached thread")?;
-            let system =
-                self.system_stamp(&chan, Some(&thread_id), root.as_deref().unwrap_or(""))?;
-            if system.is_some() && !self.include_system {
+            let (chan, thread_id, message_id, created_ms, placed, root, answered) =
+                row.context("reading a cached thread")?;
+            if !self.include_system && self.system_stamp(&chan, &placed, &message_id)?.is_some() {
                 continue;
             }
-            if out.len() >= limit {
-                truncated = true;
-                break;
+            let group = groups.entry((chan, thread_id)).or_default();
+            group.count += 1;
+            group.last_ms = group.last_ms.max(created_ms);
+            group.answered |= answered != 0;
+            if root != 0 && !group.roots.contains(&message_id) {
+                group.roots.push(message_id);
             }
-            let channel_id = chan.channel_id;
+        }
+        let mut listed: Vec<((ChanKey, String), Group)> = groups
+            .into_iter()
+            .filter(|(_, group)| group.answered)
+            .collect();
+        // Newest activity first, and the grouping's own order inside one
+        // instant, so two runs over one file answer alike.
+        listed.sort_by(|(left_key, left), (right_key, right)| {
+            right
+                .last_ms
+                .cmp(&left.last_ms)
+                .then_with(|| left_key.cmp(right_key))
+        });
+        let truncated = listed.len() > limit;
+        listed.truncate(limit);
+        let mut out = Vec::new();
+        for ((chan, thread_id), group) in listed {
+            let system = self.system_stamp_thread(&chan, &thread_id, &group.roots)?;
+            let channel_id = chan.channel_id.clone();
             out.push(ThreadRow {
                 channel: self.labels.get(&channel_id).cloned(),
-                slug: self
-                    .slugs
-                    .get(&(channel_id.clone(), thread_id.clone()))
-                    .cloned(),
+                slug: self.slugs.get(&(chan, thread_id.clone())).cloned(),
                 short_id: self.shorts.label(&channel_id, &thread_id),
                 channel_id,
                 thread_id,
-                message_count: count,
-                last_activity_ms: last_ms,
-                last_et: crate::prompts::et_label(last_ms),
+                message_count: group.count,
+                last_activity_ms: group.last_ms,
+                last_et: crate::prompts::et_label(group.last_ms),
                 system,
             });
         }
@@ -1468,23 +1641,22 @@ impl<'c> Reader<'c> {
     }
 
     /// The channels whose copy holds a row of `thread_id`, narrowed to one
-    /// channel id where the caller has one (`#3468`). A NULL-column root
-    /// places its thread from its `extra`, as the listing places it, so an
-    /// unanswered thread is still a thread somebody can name.
+    /// channel id where the caller has one (`#3468`), placed by
+    /// [`PLACED_IN_THREAD`] as the listing places it, so an unanswered
+    /// thread is still a thread somebody can name and a record-only root
+    /// holds its channel even where no reply stands beside it.
     fn chans_holding(
         &self,
         thread_id: &str,
         channel_id: Option<&str>,
     ) -> anyhow::Result<Vec<ChanKey>> {
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT DISTINCT c.provider_key, c.channel_id \
              FROM message m JOIN channel c ON c.chan = m.chan \
-             WHERE (m.thread_id = ? \
-                    OR (m.thread_id IS NULL \
-                        AND json_extract(m.extra, '$.thread.id') = ?))",
+             WHERE {PLACED_IN_THREAD}"
         );
         let mut params: Vec<rusqlite::types::Value> =
-            vec![thread_id.to_owned().into(), thread_id.to_owned().into()];
+            std::iter::repeat_n(thread_id.to_owned().into(), 3).collect();
         if let Some(channel_id) = channel_id {
             sql.push_str(" AND c.channel_id = ?");
             params.push(channel_id.to_owned().into());
@@ -1509,35 +1681,25 @@ impl<'c> Reader<'c> {
         Ok(out)
     }
 
-    /// Which provider's channel a `(channel_id, thread_id)` a short ref or
-    /// a slug named stands in (`#3468`).
+    /// Every provider's channel a `(channel_id, thread_id)` a short ref
+    /// named could stand in (`#3468`).
     ///
-    /// Short refs and slugs speak channel ids alone, so the copy has to
-    /// supply the provider: the channel holding the thread wins, and a
-    /// channel id two providers both hold a thread of that name in refuses
-    /// rather than guesses, since no flag this command takes can tell them
-    /// apart. A thread the copy no longer holds falls back to the channel
-    /// row, and a channel the copy doesn't hold at all keeps an empty
-    /// provider. That last case isn't a guess about anything. Its evidence
-    /// reads empty, its listing matches no row, and the store's rows, which
-    /// are keyed by channel id, can still say the thread was
-    /// infrastructure — which is more than an empty answer would have.
-    fn chan_for(&self, channel_id: &str, thread_id: &str) -> anyhow::Result<ChanKey> {
+    /// Short refs speak channel ids alone, so the copy has to supply the
+    /// provider. The channels holding the thread win, all of them: a
+    /// channel id two providers both hold a thread of that name in is two
+    /// candidates for resolution to class and then judge, not an error
+    /// naming both providers before anything knows which of them the
+    /// caller may learn about. A thread the copy no longer holds falls
+    /// back to the channel rows of that id, and a channel the copy
+    /// doesn't hold at all keeps an empty provider. That last case isn't a
+    /// guess about anything. Its evidence reads empty, its listing
+    /// matches no row, and the store's rows, which are keyed by channel
+    /// id, can still say the thread was infrastructure — which is more
+    /// than an empty answer would have.
+    fn chans_for(&self, channel_id: &str, thread_id: &str) -> anyhow::Result<Vec<ChanKey>> {
         let holding = self.chans_holding(thread_id, Some(channel_id))?;
-        if holding.len() == 1 {
-            return Ok(holding.into_iter().next().expect("one holding channel"));
-        }
-        if holding.len() > 1 {
-            anyhow::bail!(
-                "thread {thread_id} in channel {channel_id} stands in {} providers ({}), \
-                 and no flag here tells them apart",
-                holding.len(),
-                holding
-                    .iter()
-                    .map(|chan| chan.provider_key.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        if !holding.is_empty() {
+            return Ok(holding);
         }
         let mut statement = self
             .connection
@@ -1549,135 +1711,228 @@ impl<'c> Reader<'c> {
         let rows = statement
             .query_map([channel_id], |row| row.get::<_, String>(0))
             .context("reading the cache's channels")?;
-        let mut providers = Vec::new();
+        let mut out = Vec::new();
         for row in rows {
-            providers.push(row.context("reading a cached channel")?);
-        }
-        match providers.len() {
-            1 => Ok(ChanKey::new(
-                providers.into_iter().next().unwrap_or_default(),
+            out.push(ChanKey::new(
+                row.context("reading a cached channel")?,
                 channel_id,
-            )),
-            0 => Ok(ChanKey::new("", channel_id)),
-            _ => anyhow::bail!(
-                "channel {channel_id} stands in {} providers ({}) and none of them holds \
-                 thread {thread_id}, so there's nothing to tell them apart by",
-                providers.len(),
-                providers.join(", ")
-            ),
+            ));
         }
+        if out.is_empty() {
+            out.push(ChanKey::new("", channel_id));
+        }
+        Ok(out)
     }
 
     /// The root the copy holds for one thread, where it holds one: what a
     /// thread's own stamp asks beside its id (`#3468`), since a threadless
     /// root a classification knows only by its message id can't answer to
-    /// the thread alone.
+    /// the thread alone. A record-only root carries no root flag, so the
+    /// record naming it counts here as it does in [`IS_PLACED_ROOT`],
+    /// narrowed to this thread's own record.
     fn thread_root(&self, chan: &ChanKey, thread_id: &str) -> anyhow::Result<Option<String>> {
         use rusqlite::OptionalExtension as _;
         self.connection
             .query_row(
-                "SELECT m.message_id FROM message m JOIN channel c ON c.chan = m.chan \
-                 WHERE c.provider_key = ? AND c.channel_id = ? AND m.is_root = 1 \
-                   AND (m.thread_id = ? \
-                        OR (m.thread_id IS NULL \
-                            AND json_extract(m.extra, '$.thread.id') = ?)) \
-                 LIMIT 1",
-                rusqlite::params![chan.provider_key, chan.channel_id, thread_id, thread_id],
+                &format!(
+                    "SELECT m.message_id FROM message m JOIN channel c ON c.chan = m.chan \
+                     WHERE c.provider_key = ? AND c.channel_id = ? AND {PLACED_IN_THREAD} \
+                       AND (m.is_root = 1 \
+                            OR EXISTS (SELECT 1 FROM thread tr \
+                                       WHERE tr.chan = m.chan AND tr.thread_id = ? \
+                                         AND tr.root_id = m.message_id)) \
+                     ORDER BY m.created_ms, m.numeric_id LIMIT 1"
+                ),
+                rusqlite::params![
+                    chan.provider_key,
+                    chan.channel_id,
+                    thread_id,
+                    thread_id,
+                    thread_id,
+                    thread_id
+                ],
                 |row| row.get::<_, String>(0),
             )
             .optional()
             .context("reading the thread's root")
     }
 
-    /// Resolve a thread reference to its channel and thread id: a long id
-    /// verbatim, a `:thread:N`/`thread:N`/bare number through the short
-    /// refs, else a slug. Ambiguity refuses rather than guesses.
+    /// Every thread a reference could name, before anything decides
+    /// which of them the caller may learn about (`#3468`): a
+    /// `:thread:N`/`thread:N`/bare number through the short refs, else a
+    /// slug, else a long id verbatim.
     ///
-    /// The channel comes back whole, provider included (`#3468`), because
-    /// it's what gets classed and what the listing scopes itself to. A long
-    /// id used to take whichever channel the file happened to answer first,
-    /// which was a guess wearing a `LIMIT 1`; a `--channel` selection now
-    /// settles it where it can, and a thread outside the selection still
-    /// resolves, as it always has.
-    fn resolve_thread(&self, reference: &str) -> anyhow::Result<(ChanKey, String)> {
+    /// The `--channel` selection narrows a number and a slug outright. A
+    /// long id is the deliberate exception, as it always has been: the
+    /// selection settles it where it can, and a thread outside the
+    /// selection still resolves, because the caller named the thread
+    /// itself rather than asking a channel what it holds. Nothing here
+    /// refuses over a candidate, since a refusal is an answer and the
+    /// classification hasn't said yet whose answer it may be.
+    fn thread_candidates(
+        &self,
+        reference: &str,
+    ) -> anyhow::Result<(ThreadReference, Vec<(ChanKey, String)>)> {
         let reference = reference.trim();
         let number: Option<u64> = reference
             .strip_prefix(":thread:")
             .or_else(|| reference.strip_prefix("thread:"))
             .and_then(|n| n.parse().ok())
             .or_else(|| reference.parse().ok());
-        if let Some(n) = number {
-            let mut candidates: Vec<(String, String)> =
+        let (named, mut candidates) = if let Some(n) = number {
+            let mut entries: Vec<(String, String)> =
                 self.shorts.by_number.get(&n).cloned().unwrap_or_default();
             if let Some(ids) = &self.channels {
-                candidates.retain(|(channel, _)| ids.contains(channel));
+                entries.retain(|(channel, _)| ids.contains(channel));
             }
-            return match candidates.len() {
-                1 => {
-                    let (channel, thread) = candidates.pop().unwrap_or_default();
-                    Ok((self.chan_for(&channel, &thread)?, thread))
+            if entries.is_empty() {
+                anyhow::bail!("no thread is :thread:{n} in the short refs read");
+            }
+            let mut candidates = Vec::new();
+            for (channel, thread) in entries {
+                for chan in self.chans_for(&channel, &thread)? {
+                    candidates.push((chan, thread.clone()));
                 }
-                0 => anyhow::bail!("no thread is :thread:{n} in the short refs read"),
-                _ => anyhow::bail!(
-                    ":thread:{n} names {} threads; --channel settles it: {}",
-                    candidates.len(),
-                    candidates
-                        .iter()
-                        .map(|(c, t)| format!("{c}/{t}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            };
-        }
-        if let Some(mut candidates) = self.shorts.by_slug.get(reference).cloned() {
+            }
+            (ThreadReference::Number(n), candidates)
+        } else if let Some(candidates) = self
+            .shorts
+            .by_slug
+            .get(reference)
+            .cloned()
+            .map(|mut candidates| {
+                if let Some(ids) = &self.channels {
+                    candidates.retain(|(chan, _)| ids.contains(&chan.channel_id));
+                }
+                candidates
+            })
+            .filter(|candidates| !candidates.is_empty())
+        {
+            (ThreadReference::Slug(reference.to_owned()), candidates)
+        } else {
+            // A slug the selection removed every candidate for lands
+            // here beside a name nothing knows (`#3468` review), and
+            // the two answers have to be the same answer: wording of
+            // its own would tell the caller the slug exists outside
+            // the selection, hidden threads included. Falling through
+            // rather than repeating the message is what keeps a name
+            // that's also a long id resolving the way an unknown slug
+            // of that spelling would.
+            // A long id: it must exist as a thread in the windowless cache.
+            let mut chans = self.chans_holding(reference, None)?;
+            if chans.is_empty() {
+                anyhow::bail!(
+                    "{reference:?} is no thread long id, slug or :thread: number the cache and short refs know"
+                );
+            }
             if let Some(ids) = &self.channels {
-                candidates.retain(|(channel, _)| ids.contains(channel));
+                let chosen: Vec<ChanKey> = chans
+                    .iter()
+                    .filter(|chan| ids.contains(&chan.channel_id))
+                    .cloned()
+                    .collect();
+                if !chosen.is_empty() {
+                    chans = chosen;
+                }
             }
+            (
+                ThreadReference::Long(reference.to_owned()),
+                chans
+                    .into_iter()
+                    .map(|chan| (chan, reference.to_owned()))
+                    .collect(),
+            )
+        };
+        candidates.sort();
+        candidates.dedup();
+        Ok((named, candidates))
+    }
+
+    /// Resolve a thread reference, with the classification first
+    /// (`#3468`).
+    ///
+    /// Finding the candidates is only reading the file; every decision an
+    /// answer shows — opening one, refusing over several, noticing a
+    /// hidden one — waits until their channels are classed, and then runs
+    /// over what the caller may learn about. Resolving first named
+    /// channels, providers and thread ids for every candidate in its
+    /// ambiguity errors, hidden ones included, and a slug an ordinary
+    /// thread shared with a weekly one revealed exactly the count the
+    /// notice withholds. Now a hidden candidate spends no place in that
+    /// count either, so the ordinary thread beside it simply opens.
+    ///
+    /// Naming a hidden system thread exactly still answers the notice
+    /// rather than the thread, because that's the designed answer to an
+    /// exact name: one hidden id left standing, in however many channels,
+    /// notices by that id alone. A name standing for hidden threads of
+    /// several ids wasn't exact, so it refuses without a count or a
+    /// candidate and leaves the flag to tell them apart. Shown, every
+    /// candidate is the caller's to learn about and the errors name them
+    /// all.
+    ///
+    /// `--mine` classes nothing, as it never has, so its candidates stand
+    /// unjudged and an old cache still answers it; the exemption is the
+    /// shape of that run, and classing here to tidy its errors would take
+    /// the exemption away. Only the candidate channels get classed in
+    /// either case, since a thread read has no business paying for every
+    /// channel's evidence.
+    async fn resolve_thread(
+        &mut self,
+        config: &PromptsConfig,
+        reference: &str,
+        mine: bool,
+    ) -> anyhow::Result<ThreadResolution> {
+        let (named, candidates) = self.thread_candidates(reference)?;
+        if !mine {
+            let mut chans: Vec<ChanKey> = candidates.iter().map(|(chan, _)| chan.clone()).collect();
+            chans.sort();
+            chans.dedup();
+            self.classify(config, &chans).await?;
+        }
+        if mine || self.include_system {
             return match candidates.len() {
                 1 => {
-                    let (channel, thread) = candidates.pop().unwrap_or_default();
-                    Ok((self.chan_for(&channel, &thread)?, thread))
+                    let (chan, thread) = candidates.into_iter().next().expect("one candidate");
+                    Ok(ThreadResolution::Open(chan, thread))
                 }
-                0 => anyhow::bail!("no thread is slugged {reference:?} in the cache"),
-                _ => anyhow::bail!(
-                    "slug {reference:?} names {} threads; --channel settles it",
-                    candidates.len()
-                ),
+                _ => anyhow::bail!("{}", named.ambiguity(&candidates)),
             };
         }
-        // A long id: it must exist as a thread in the windowless cache.
-        let mut chans = self.chans_holding(reference, None)?;
-        if chans.is_empty() {
-            anyhow::bail!(
-                "{reference:?} is no thread long id, slug or :thread: number the cache and short refs know"
-            );
-        }
-        if let Some(ids) = &self.channels {
-            let chosen: Vec<ChanKey> = chans
-                .iter()
-                .filter(|chan| ids.contains(&chan.channel_id))
-                .cloned()
-                .collect();
-            if !chosen.is_empty() {
-                chans = chosen;
+        let mut visible = Vec::new();
+        let mut hidden: Vec<String> = Vec::new();
+        for (chan, thread) in candidates {
+            // The thread's own stamp, not its root's (`#3468` review): a
+            // root two records claim can be hidden through the other
+            // record, and asking the row would notice this ordinary
+            // thread for its neighbour's class. The listing drops the
+            // root either way, so opening here hands out the replies
+            // alone.
+            let roots: Vec<String> = self.thread_root(&chan, &thread)?.into_iter().collect();
+            if self.system_stamp_thread(&chan, &thread, &roots)?.is_some() {
+                hidden.push(thread);
+            } else {
+                visible.push((chan, thread));
             }
         }
-        if chans.len() > 1 {
-            anyhow::bail!(
-                "{reference:?} is a thread in {} channels; --channel settles it where their \
-                 ids differ: {}",
-                chans.len(),
-                chans
-                    .iter()
-                    .map(|chan| format!("{}/{}", chan.provider_key, chan.channel_id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        match visible.len() {
+            1 => {
+                let (chan, thread) = visible.into_iter().next().expect("one visible thread");
+                Ok(ThreadResolution::Open(chan, thread))
+            }
+            0 => {
+                hidden.sort();
+                hidden.dedup();
+                match hidden.len() {
+                    1 => Ok(ThreadResolution::Notice(
+                        hidden.into_iter().next().expect("one hidden id"),
+                    )),
+                    // Candidates never come back empty, so this is several
+                    // hidden ids rather than none.
+                    _ => anyhow::bail!("{}", named.system_only()),
+                }
+            }
+            _ => anyhow::bail!("{}", named.ambiguity(&visible)),
         }
-        Ok((
-            chans.into_iter().next().expect("one channel left"),
-            reference.to_owned(),
-        ))
     }
 }
 
@@ -1829,6 +2084,16 @@ pub fn render_threads(rows: &[ThreadRow], truncated: bool) -> String {
     out
 }
 
+/// A test's chance to commit to one cache between the classification
+/// and the listing, inside the command itself: the snapshot test's
+/// writer, keyed by the cache it writes so a search running beside it
+/// can't take the commit. Nothing in a shipped build carries this.
+#[cfg(test)]
+type MidRunWriter = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+static AFTER_CLASSIFY: std::sync::Mutex<Option<(PathBuf, MidRunWriter)>> =
+    std::sync::Mutex::new(None);
+
 /// Run `vibe-talk search` at `now_ms` and return what to print. Cache-only.
 ///
 /// `prompts` equivalence: `--mine` with no terms, full (not `--brief`)
@@ -1879,6 +2144,21 @@ pub async fn search_at(options: SearchOptions, now_ms: i64) -> anyhow::Result<St
         if !common.mine {
             let chans = reader.cache_channels()?;
             reader.classify(&config, &chans).await?;
+            // The snapshot test commits its weekly thread here, where a
+            // live writer would: after the evidence, before the listing.
+            #[cfg(test)]
+            {
+                let commit = AFTER_CLASSIFY.lock().ok().and_then(|mut hook| {
+                    if hook.as_ref().is_some_and(|(cache, _)| *cache == cache_file) {
+                        hook.take().map(|(_, commit)| commit)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(commit) = commit {
+                    commit();
+                }
+            }
         }
         reader.messages(&MessageQuery {
             since_ms,
@@ -1958,12 +2238,13 @@ pub async fn threads_at(common: Common, now_ms: i64) -> anyhow::Result<String> {
 /// is filtered here, and `--mine` shows the owner's own messages in either
 /// without classing anything, as [`search_at`] states the exemption.
 ///
-/// The reference resolves first and only its channel gets classed. A thread
-/// read has no business paying for every channel's evidence, and classing
-/// before resolving wouldn't know which provider's channel the id stood in.
-/// Resolving stands inside the run's snapshot with the rest, since a root
-/// arriving after the evidence would give the thread a class nothing in
-/// the run had seen, and the notice would never be answered.
+/// The candidates' channels get classed before resolution decides
+/// anything an answer shows, and only theirs. A thread read has no
+/// business paying for every channel's evidence, while a candidate list
+/// is what says which providers' channels the reference could stand in.
+/// The whole of it stands inside the run's snapshot with the rest, since
+/// a root arriving after the evidence would give the thread a class
+/// nothing in the run had seen, and the notice would never be answered.
 ///
 /// # Errors
 ///
@@ -1984,39 +2265,32 @@ pub async fn thread_at(options: ThreadOptions, now_ms: i64) -> anyhow::Result<St
     let (thread_id, notice, hits, truncated) =
         crate::prompts::in_one_cache_snapshot_async(&connection, async {
             let mut reader = Reader::new(&config, &connection, common);
-            let (chan, thread_id) = reader.resolve_thread(&options.reference)?;
-            let mut notice = None;
-            if !common.mine {
-                reader
-                    .classify(&config, std::slice::from_ref(&chan))
-                    .await?;
-                if !common.include_system {
-                    let root = reader.thread_root(&chan, &thread_id)?;
-                    if reader
-                        .system_stamp(&chan, Some(&thread_id), root.as_deref().unwrap_or(""))?
-                        .is_some()
-                    {
-                        notice = Some(format!(
-                            "Thread {thread_id} · system thread: pass --include-system to open it"
-                        ));
-                    }
+            match reader
+                .resolve_thread(&config, &options.reference, common.mine)
+                .await?
+            {
+                ThreadResolution::Notice(thread_id) => Ok((
+                    thread_id.clone(),
+                    Some(format!(
+                        "Thread {thread_id} · system thread: pass --include-system to open it"
+                    )),
+                    Vec::new(),
+                    false,
+                )),
+                ThreadResolution::Open(chan, thread_id) => {
+                    let (hits, truncated) = reader.messages(&MessageQuery {
+                        since_ms,
+                        until_ms,
+                        thread: Some((&chan, &thread_id)),
+                        terms: &options.terms,
+                        any: common.any,
+                        mine: common.mine,
+                        newest_first: false,
+                        limit: common.limit.unwrap_or(1000),
+                    })?;
+                    Ok((thread_id, None, hits, truncated))
                 }
             }
-            let (hits, truncated) = if notice.is_some() {
-                (Vec::new(), false)
-            } else {
-                reader.messages(&MessageQuery {
-                    since_ms,
-                    until_ms,
-                    thread: Some((&chan, &thread_id)),
-                    terms: &options.terms,
-                    any: common.any,
-                    mine: common.mine,
-                    newest_first: false,
-                    limit: common.limit.unwrap_or(1000),
-                })?
-            };
-            Ok((thread_id, notice, hits, truncated))
         })
         .await?;
     if common.json {
@@ -2873,30 +3147,33 @@ mod tests {
         drop(reader);
         drop(connection);
 
-        // The run the commands make now. The real evidence read joins
-        // the command's transaction for each channel — a BEGIN of its
-        // own would fail here outright — the writer commits after the
-        // classification, and the listings still answer from before it.
-        let connection = open_cache(&cache_file).expect("cache");
-        let (hits, rows) = crate::prompts::in_one_cache_snapshot_async(&connection, async {
-            let mut reader = Reader::new(&config, &connection, &options.common);
-            let chans = reader.cache_channels()?;
-            reader.classify(&config, &chans).await?;
-            commit_weekly(&fixture.cache, "late", "2026-12-28", "lateword", 950);
-            let hits = search_word(&reader, "lateword")?;
-            let (rows, _) = reader.threads(BASE, BASE + 21 * HOUR, 200)?;
-            Ok((hits, rows))
-        })
-        .await
-        .expect("snapshot run");
-        assert!(hits.is_empty(), "a late weekly reply leaked: {hits:?}");
-        assert!(
-            !rows
-                .iter()
-                .any(|row| row.thread_id == "late" || row.thread_id == "control"),
-            "{rows:?}"
+        // The command itself, with the writer committing where a live
+        // one would: after the classification, before the listing, inside
+        // `search_at` rather than inside a snapshot this test opens for
+        // it. Calling the helper directly proved the helper and nothing
+        // about the command, so dropping the snapshot from `search_at`
+        // would have failed nothing here. The real evidence read joins
+        // the command's transaction for each channel — a BEGIN of its own
+        // would fail here outright — and the listing still answers from
+        // before the commit.
+        let cache = fixture.cache.clone();
+        *AFTER_CLASSIFY.lock().expect("the hook") = Some((
+            cache.clone(),
+            Box::new(move || commit_weekly(&cache, "late", "2026-12-28", "lateword", 950)),
+        ));
+        let options = parse_search(fixture.args(&["lateword", "--json"]))
+            .expect("parse")
+            .expect("options");
+        let answer = search_at(options, BASE + 21 * HOUR)
+            .await
+            .expect("the command under a mid-run commit");
+        let answer: serde_json::Value = serde_json::from_str(&answer).expect("json");
+        assert_eq!(
+            answer["hits"].as_array().expect("hits").len(),
+            0,
+            "a late weekly reply leaked through the command: {answer}"
         );
-        drop(connection);
+        assert_eq!(answer["truncated"], false, "{answer}");
 
         // The commit landed all the same, and the next runs class it:
         // hidden unasked, marked where it's asked for, and a notice by

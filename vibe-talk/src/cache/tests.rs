@@ -1959,7 +1959,9 @@ async fn a_trace_the_copy_carries_classes_before_anybody_records_it() {
 
     // A blocked thread scope takes the entries that live there and leaves
     // the Main root nobody doubted, which only works because the two
-    // arrived apart. The join goes with the blocked thread all the same.
+    // arrived apart. The join stands (`#3468`), as a held name does: it's
+    // the record that places a root Main still serves, and it hands out
+    // no entry of the thread.
     fx.cache
         .block_scope(&fx.chan, &Scope::Thread("trace".to_owned()));
     let evidence = fx
@@ -1977,8 +1979,10 @@ async fn a_trace_the_copy_carries_classes_before_anybody_records_it() {
         "a doubted thread took its Main root with it, or kept its entries"
     );
     assert!(
-        !evidence.joins.iter().any(|(thread, _)| thread == "trace"),
-        "a blocked thread still joined: {:?}",
+        evidence
+            .joins
+            .contains(&("trace".to_owned(), mid("trace-root"))),
+        "a blocked thread lost the join that places its Main root: {:?}",
         evidence.joins
     );
     assert!(classification_from_copy(&fx).await.is_transcript("trace"));
@@ -6708,4 +6712,212 @@ async fn the_label_budget_is_spent_on_rows_a_reader_may_see() {
         "infrastructure spent the budget, or counted beside it: {tally:?}"
     );
     assert!(tally.plain.is_empty(), "{tally:?}");
+}
+
+#[tokio::test]
+async fn a_blocked_forum_thread_keeps_its_name_so_search_still_classes_its_root() {
+    // `#3468`: a forum weekly thread whose scope falls into doubt, where
+    // the held name is the only system evidence. The root's own text holds
+    // a rare term and isn't the weekly title, so no title candidate can
+    // class it. Serving a blocked thread's root as a Main row is
+    // deliberate — a root's home is Main whatever thread its record names,
+    // and search withholds only a non-root in a blocked thread — while a
+    // trace root in Main still classes its thread through the class it
+    // carries. A held name didn't follow that rule: the evidence dropped
+    // the whole record where the thread's scope was blocked, join
+    // included, so a doubt standing on a weekly thread put its root back
+    // into unasked search unmarked, on the index and the scan alike.
+    use super::search::{SearchRequest, SearchView};
+    let fx = Fixture::new("cache-blocked-forum-root-search");
+    fx.clock.set(T0 + 4 * STEP);
+
+    // Filler enough that three rows saying the term are rare in the
+    // channel, so the plain query takes the index and the OR below can
+    // still force the scan. Nothing carries a proof, so no listing can
+    // tombstone a row another read brought.
+    let mut rows: Vec<Message> = (1..=600_i64)
+        .map(|n| {
+            message(
+                &format!("f{n}"),
+                "ada",
+                &format!("body number {n}"),
+                T0 + n * 1_000,
+            )
+        })
+        .collect();
+    rows.push(message(
+        "ordinary",
+        "ada",
+        "quokkaforumroot in ordinary work",
+        T0 + 3 * STEP,
+    ));
+    fx.list(rows, T0 + 4 * STEP, None);
+
+    // A real Discord thread list through `observe::timeline`, the weekly
+    // title standing as the thread's held name, and a root that asks the
+    // question in its own words.
+    offer_summaries(
+        &fx,
+        vec![forum_summary(
+            "forum",
+            &crate::system_threads::glossary_definition_title("2026-12-21"),
+            Some(threaded_root(
+                "forum-root",
+                "forum",
+                "quokkaforumroot requests for this week go here.",
+                T0,
+                1,
+            )),
+            Some(1),
+        )],
+        Vec::new(),
+        T0 + 5 * STEP,
+    );
+    let mut answer = reply(
+        "forum-answer",
+        "forum",
+        "quokkaforumroot, defined at some length",
+        T0 + 2 * STEP,
+    );
+    answer.thread.as_mut().expect("thread").root_message_id = Some(mid("forum-root"));
+    fx.list_scope(
+        Scope::Thread("forum".to_owned()),
+        vec![answer],
+        T0 + 6 * STEP,
+        None,
+    );
+    fx.cache.maintain(Maintenance::RebuildSearchText);
+    assert!(fx.cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
+    assert!(fx.cache.search_text_current());
+
+    let day = |d: crate::search_query::Day| d.start_ms_at_offset(0);
+    let search = |query: &str, excluded: &Excluded, transcripts: &Excluded| {
+        let query = crate::search_query::parse(query);
+        let request = SearchRequest {
+            query: &query,
+            view: SearchView::All,
+            from_ms: i64::MIN,
+            below_ms: i64::MAX,
+            limit: 10,
+            budget: 1_000,
+            day_start_ms: &day,
+            pinned_ids: &std::collections::HashSet::new(),
+            manual_labels: &std::collections::HashMap::new(),
+            excluded,
+            transcripts,
+        };
+        fx.cache
+            .search(&fx.chan, &request)
+            .served()
+            .expect("served")
+    };
+    let hit_ids = |hits: &[CachedMessage]| -> Vec<String> {
+        hits.iter().map(|h| h.message.id.0.clone()).collect()
+    };
+
+    // Control, before the doubt: the held name classes the thread from
+    // the copy alone and hidden search hands back ordinary work only.
+    // Without this half, an empty answer below could mean the fixture
+    // never classed anything in the first place.
+    let view = classification_from_copy(&fx).await;
+    let hidden = view.excluded_system(false);
+    let control = search("quokkaforumroot", &hidden, &view.transcript_rows());
+    assert!(
+        view.is_system("forum") && hidden.contains_thread("forum"),
+        "the copy didn't class the forum thread before the block"
+    );
+    assert!(control.indexed, "the rare term didn't take the index");
+    assert_eq!(hit_ids(&control.hits), ids(&["ordinary"]));
+    assert_eq!((control.examined, control.withheld), (1, 0));
+
+    // The thread's scope falls into doubt, and the view is derived again
+    // from the copy as a resolver would derive it now.
+    fx.cache
+        .block_scope(&fx.chan, &Scope::Thread("forum".to_owned()));
+    let view = classification_from_copy(&fx).await;
+    let hidden = view.excluded_system(false);
+    assert!(
+        view.is_system("forum")
+            && hidden.contains_thread("forum")
+            && hidden.contains_root("forum-root"),
+        "a doubted thread lost the name or the join that classes its Main root"
+    );
+    // The targeted reads live egress asks keep the record too, while the
+    // serving reads below still refuse the scope.
+    assert_eq!(
+        fx.cache
+            .held_name_records(&fx.chan, Some("forum"))
+            .served()
+            .expect("served")
+            .len(),
+        1
+    );
+    assert_eq!(
+        fx.cache
+            .thread_by_root(&fx.chan, &mid("forum-root"))
+            .served()
+            .expect("served")
+            .expect("a record")
+            .thread_id,
+        "forum"
+    );
+    assert!(fx
+        .cache
+        .thread_joins(&fx.chan, &[], &[mid("forum-root")])
+        .served()
+        .expect("served")
+        .contains(&("forum".to_owned(), mid("forum-root"))));
+    assert!(
+        fx.cache
+            .thread_facts(&fx.chan, &["forum".to_owned()])
+            .served()
+            .expect("served")
+            .is_empty(),
+        "the name unblocked the replies a summary counts from"
+    );
+
+    let transcripts = view.transcript_rows();
+    let indexed = search("quokkaforumroot", &hidden, &transcripts);
+    let scanned = search("quokkaforumroot OR nothinglikeit", &hidden, &transcripts);
+    assert!(indexed.indexed, "the rare term didn't take the index");
+    assert!(!scanned.indexed, "an OR has no term every match must hold");
+    for (label, found) in [("index", &indexed), ("scan", &scanned)] {
+        assert_eq!(
+            hit_ids(&found.hits),
+            ids(&["ordinary"]),
+            "the {label} handed a hidden weekly forum root back while its thread was in doubt"
+        );
+        assert!(found.transcript_hits.is_empty(), "{label}: {found:?}");
+    }
+
+    // Shown, the root stands where it stands and carries its mark, while
+    // the reply in doubt stays withheld on both paths: the name classes,
+    // and it doesn't unblock. The copy's rows are unstamped, as the cache
+    // holds them, so the view that filtered them stamps them here the way
+    // the server's search does.
+    let shown = view.excluded_system(true);
+    let indexed = search("quokkaforumroot", &shown, &transcripts);
+    let scanned = search("quokkaforumroot OR nothinglikeit", &shown, &transcripts);
+    for (label, found) in [("index", indexed), ("scan", scanned)] {
+        assert_eq!(
+            hit_ids(&found.hits),
+            ids(&["ordinary", "forum-root"]),
+            "{label}: a shown root didn't stand, or the blocked reply did"
+        );
+        assert_eq!(found.withheld, 1, "{label}: the blocked reply");
+        let mut hits: Vec<Message> = found.hits.into_iter().map(|hit| hit.message).collect();
+        view.stamp_messages(&mut hits);
+        assert_eq!(hits[0].system, None, "{label}: ordinary work was marked");
+        assert_eq!(
+            hits[1]
+                .system
+                .as_ref()
+                .map(|system| (system.kind.as_str(), system.source.as_str())),
+            Some((
+                crate::system_threads::GLOSSARY_DEFINITIONS,
+                crate::system_threads::SOURCE_TITLE
+            )),
+            "{label}: the shown root came back unmarked"
+        );
+    }
 }

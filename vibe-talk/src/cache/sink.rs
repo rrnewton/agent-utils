@@ -3104,6 +3104,43 @@ impl Sink {
         }))
     }
 
+    /// The cache, route and stale-serve standing a search of `channel`
+    /// may read under, or the first gate that refused (`#3468`).
+    ///
+    /// Search alone takes the stale door beside the timeline (`#3204`,
+    /// reversing `#2962`'s exclusion for search only): the same
+    /// fingerprint predicate, labelled on the answer. Fills, mentions and
+    /// labels keep the strict gate. The checked classification evidence
+    /// asks this same gate rather than the fact reads' quieter one, since a
+    /// search that classed under one standing and searched under another
+    /// is exactly the gap a provider verifying in between walks through.
+    fn search_gate(
+        &self,
+        channel: &ChannelId,
+    ) -> Result<(Arc<MessageCache>, Route, bool), super::search::SearchRefusal> {
+        use super::search::SearchRefusal;
+        let cache = self
+            .cache()
+            .filter(|cache| cache.is_open())
+            .ok_or(SearchRefusal::NoCache)?;
+        let route = self
+            .state
+            .routes()
+            .fills
+            .get(channel)
+            .cloned()
+            .ok_or(SearchRefusal::NotRouted)?;
+        match self.verification(&route.key) {
+            Verification::Verified => Ok((cache, route, false)),
+            Verification::Suspended => Err(SearchRefusal::Suspended),
+            Verification::Mismatched => Err(SearchRefusal::AccountMismatch),
+            Verification::Unverified if self.may_serve_stale(&route.key) => {
+                Ok((cache, route, true))
+            }
+            Verification::Unverified => Err(SearchRefusal::Unverified),
+        }
+    }
+
     /// Search what the cache holds of `channel` (`#605 server-side-search`), under the rules a serve
     /// keeps ([`Sink::try_serve`]): a cache open, serving on, the channel on the server's list,
     /// its provider's account checked against the file, not suspended and not mismatched, and
@@ -3123,33 +3160,7 @@ impl Sink {
         ask: &super::search::SearchAsk<'_>,
     ) -> Result<super::search::ChannelSearch, super::search::SearchRefusal> {
         use super::search::{ChannelSearch, SearchRefusal, SearchRequest, SearchView};
-        // Search alone takes the stale door beside the timeline
-        // (`#3204`, reversing `#2962`'s exclusion for search only):
-        // the same fingerprint predicate, labelled on the answer.
-        // Fills, mentions and labels keep the strict gate.
-        let gate = |sink: &Self| -> Result<(Arc<MessageCache>, Route, bool), SearchRefusal> {
-            let cache = sink
-                .cache()
-                .filter(|cache| cache.is_open())
-                .ok_or(SearchRefusal::NoCache)?;
-            let route = sink
-                .state
-                .routes()
-                .fills
-                .get(channel)
-                .cloned()
-                .ok_or(SearchRefusal::NotRouted)?;
-            match sink.verification(&route.key) {
-                Verification::Verified => Ok((cache, route, false)),
-                Verification::Suspended => Err(SearchRefusal::Suspended),
-                Verification::Mismatched => Err(SearchRefusal::AccountMismatch),
-                Verification::Unverified if sink.may_serve_stale(&route.key) => {
-                    Ok((cache, route, true))
-                }
-                Verification::Unverified => Err(SearchRefusal::Unverified),
-            }
-        };
-        let (cache, route, stale_serve) = gate(self)?;
+        let (cache, route, stale_serve) = self.search_gate(channel)?;
         let view = if route.shape == Shape::Bridge {
             SearchView::Flat
         } else {
@@ -3174,7 +3185,7 @@ impl Sink {
             .served()
             .ok_or(SearchRefusal::Blocked)?;
         let frontier = cache.frontier(&chan).served().flatten();
-        if gate(self)?.1.key != route.key {
+        if self.search_gate(channel)?.1.key != route.key {
             return Err(SearchRefusal::NotRouted);
         }
         Ok(ChannelSearch {
@@ -4136,7 +4147,10 @@ impl Sink {
     /// the transcript classes whole rows carry, and the joins for any of
     /// them plus the `threads` the caller already knew from the store.
     /// Empty where the copy may not answer, which leaves the classifier
-    /// with the store and the rows in hand.
+    /// with the store and the rows in hand. A caller that's about to hand
+    /// out rows of the copy itself — search — asks
+    /// [`Self::try_classification_evidence`] instead, since empty evidence
+    /// and no evidence aren't the same answer there.
     ///
     /// This is what a resolver should ask for rather than the candidates
     /// alone. Candidates can't see a forum name, because a forum root's text
@@ -4151,22 +4165,69 @@ impl Sink {
         channel: &ChannelId,
         threads: &[String],
     ) -> ClassificationEvidence {
+        self.try_classification_evidence(channel, threads)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// [`Self::classification_evidence`] with the refusal kept (`#3468`):
+    /// the evidence a search of the copy may class from, read under
+    /// [`Self::search`]'s own gate and rechecked against it afterwards.
+    ///
+    /// The quiet form is right for a surface holding rows of its own,
+    /// where a copy that can't answer leaves the store and those rows to
+    /// decide. It isn't right for search, because classification and
+    /// search read different moments: a provider that verifies between
+    /// the two used to leave the search running with evidence nobody had
+    /// read, so every class only the copy could prove — a forum name, a
+    /// carried trace — came back as ordinary work, and a read the file
+    /// refused did the same. A configured store that can't answer already
+    /// refuses the search whole; this is the copy's half of that rule,
+    /// per channel, in the words a scope already carries. A caller that
+    /// gets an error here mustn't search the channel at all, however the
+    /// gate stands by the time it would have, since the refusal is the
+    /// answer for the moment it classed in. What this still can't give a
+    /// search is the cache-only CLI's one snapshot over evidence and rows
+    /// together, so a root the writer commits between the two reads can
+    /// still arrive unclassed until the next one.
+    ///
+    /// # Errors
+    ///
+    /// [`super::search::SearchRefusal`], as [`Self::search`] gives it: the
+    /// gate's own refusal, `Blocked` where the read itself was blocked,
+    /// moved under an erase or failed in SQLite, and `NotRouted` where
+    /// the channel changed provider while the read ran.
+    pub async fn try_classification_evidence(
+        &self,
+        channel: &ChannelId,
+        threads: &[String],
+    ) -> Result<ClassificationEvidence, super::search::SearchRefusal> {
+        use super::search::SearchRefusal;
+        let (cache, route, _) = self.search_gate(channel)?;
+        let chan = ChanKey::new(route.key.clone(), channel.as_str());
         let threads = threads.to_vec();
-        self.classification_read(channel, move |cache, chan| {
-            let raw = cache.classification_evidence(&chan, &threads).served()?;
-            Some(ClassificationEvidence {
-                candidates: raw.candidates.into_iter().map(|row| row.message).collect(),
-                held_names: raw
-                    .held_names
-                    .into_iter()
-                    .filter_map(|(record, root)| super::held_name_summary(record, root))
-                    .collect(),
-                transcripts: raw.transcripts,
-                joins: raw.joins,
-            })
+        let read =
+            tokio::task::spawn_blocking(move || cache.classification_evidence(&chan, &threads))
+                .await
+                .map_err(|_| SearchRefusal::Blocked)?;
+        let raw = match read {
+            Read::Served(raw) => raw,
+            Read::Off => return Err(SearchRefusal::NoCache),
+            Read::Moved | Read::Blocked | Read::Failed(_) => return Err(SearchRefusal::Blocked),
+        };
+        if self.search_gate(channel)?.1.key != route.key {
+            return Err(SearchRefusal::NotRouted);
+        }
+        Ok(ClassificationEvidence {
+            candidates: raw.candidates.into_iter().map(|row| row.message).collect(),
+            held_names: raw
+                .held_names
+                .into_iter()
+                .filter_map(|(record, root)| super::held_name_summary(record, root))
+                .collect(),
+            transcripts: raw.transcripts,
+            joins: raw.joins,
         })
-        .await
-        .unwrap_or_default()
     }
 
     /// The channel's plausible held names alone (`#3470`), for a caller that
@@ -6457,6 +6518,90 @@ mod tests {
             .expect("surface"));
         let joined = list(1, view.excluded(false)).await.expect("a list");
         assert_eq!(joined.threads[0].id, "forum");
+
+        // A threaded live frame reaches the same name while the thread's
+        // scope is in doubt (`#3468`). `thread_record` correctly refuses
+        // that scope, so the lookup that waited for a record never ran
+        // and an unstamped forum root or reply went out as ordinary work,
+        // where a replay resolving the whole view hid both. The root's
+        // text isn't the title and neither copy carries a stamp, which
+        // leaves the kept name as the only evidence either frame has.
+        cache.block_scope(&chan, &Scope::Thread("forum".to_owned()));
+        assert!(
+            state
+                .message_cache
+                .thread_record(&read, "forum")
+                .await
+                .is_none(),
+            "the serving read unblocked the doubted thread"
+        );
+        for frame in [
+            root(
+                "forum",
+                "Definition requests for this week go here.",
+                BASE + 2 * STEP,
+            ),
+            answer,
+        ] {
+            assert!(frame.system.is_none());
+            let live = crate::ops::classification_for_hub_message(
+                &state,
+                &read,
+                &frame,
+                crate::ops::Writes::Memory,
+                true,
+            )
+            .await
+            .expect("a live frame classes");
+            assert!(
+                live.is_system("forum") && live.is_system_message(&frame),
+                "an unstamped {} in a doubted forum thread stayed ordinary",
+                frame.id
+            );
+        }
+        cache.unblock(&chan, Some(&Scope::Thread("forum".to_owned())));
+
+        // The checked read keeps the refusal the quiet one folds into
+        // empty evidence (`#3468`), in search's own words, so a search
+        // can't run on evidence nobody read once the gate opens again.
+        use super::super::search::SearchRefusal;
+        assert_eq!(
+            state
+                .message_cache
+                .try_classification_evidence(&ChannelId("nowhere".to_owned()), &[])
+                .await
+                .err(),
+            Some(SearchRefusal::NotRouted)
+        );
+        cache.block_channel(&chan);
+        assert_eq!(
+            state
+                .message_cache
+                .try_classification_evidence(&read, &[])
+                .await
+                .err(),
+            Some(SearchRefusal::Blocked),
+            "a copy in doubt answered as a copy with nothing to class"
+        );
+        assert_eq!(
+            state
+                .message_cache
+                .classification_evidence(&read, &[])
+                .await,
+            ClassificationEvidence::default(),
+            "the quiet form stopped leaving a surface its rows in hand"
+        );
+        cache.unblock(&chan, None);
+        assert_eq!(
+            state
+                .message_cache
+                .try_classification_evidence(&read, &[])
+                .await
+                .expect("the copy answers again")
+                .held_names
+                .len(),
+            1
+        );
     }
 
     #[test]

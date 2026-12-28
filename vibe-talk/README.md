@@ -5616,7 +5616,11 @@ snippet, the message's permalink in its own service, and its vibe-talk deep link
 on the configured `[server] public_url` (or `--base-url`). Its query is the server search
 language (terms, phrases, `from:`/`in:`/`before:`/`after:`/`has:`), the same as the page's
 search; `--since` folds in as its `after:` term. It takes `--include-system` too, and
-shown hits carry the same mark, while transcript matches aren't printed either way.
+shown hits carry the same mark, while transcript matches aren't printed either way. The
+server must report `system_messages_supported` in its client config, though: an older one
+ignores a parameter it never declared, so the command refuses it in both flag states and
+names the version gap rather than printing infrastructure as ordinary hits, or shown hits
+without their mark.
 Search is a read: the READ token searches exactly what it already reads through the
 channel endpoints, and the search changes no server state. After the hits, one line per
 channel says how far back it was searched, or why it was not searched: only the server's
@@ -5671,7 +5675,11 @@ agent-facing window still printing a whole day of infrastructure unasked. Shown,
 message stands where it stands tagged SYSTEM — CONTEXT · SYSTEM where it's an opening —
 and the header counts it apart from DONE and UNREAD, since system traffic has no read state
 and unread excludes it in either state. Hidden infrastructure doesn't spend the window's
-message cap. Agent transcripts stay where they were, whole, in both states.
+message cap. Agent transcripts stay where they were, whole, in both states. Recap checks
+`system_messages_supported` in the server's client config before it asks for a window, as
+`search-server` does, because an older server ignores `include_system` and would count
+infrastructure as unread news where the flag is absent and print it as read state where the
+flag asked for SYSTEM.
 
 What DONE means here: the per-message mark behind Done/Undo on the page
 (`POST /api/v1/channels/{id}/dismiss` and `/restore`), this server's own record. It is per
@@ -5860,7 +5868,11 @@ doesn't spend the cap, on any of the three counting paths (`#3468`); placeholder
 it, because they're messages this reader may see that the owner's rules happen to call read.
 Requests stay bounded anyway — a native range count has its step bound and the page walk now
 has one of its own — so a channel that's infrastructure all the way down still ends, with
-`at_least` saying the bound stopped it rather than the channel running out.
+`at_least` saying the bound stopped it rather than the channel running out. A batch can hold
+replies whose root nobody has reached, so a walk opens the threads it can't place before it
+judges its cap, its boundary or the channel's end, and recap does the same before it cuts its
+window. Those openings are bounded too, and replies a bound left unplaced stay out of the count
+under `at_least`, since counting them could only make the floor a lie.
 `include_system=true` counts infrastructure where it stands, and shown rows spend the cap like
 any others. The boundary ids stay raw either way, since they say where the walk got to.
 

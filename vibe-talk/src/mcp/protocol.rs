@@ -1545,18 +1545,10 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
 /// ([`ops::dismissed_within`]), plus the bridge's own warnings (`#3401`), which never become
 /// stored Done marks. A store that cannot say marks no dismissals.
 /// `#649 voice-agent-tools` item 7.
-async fn read_set(
-    state: &AppState,
-    caller: Scope,
-    channel: &crate::model::ChannelId,
-    messages: &[crate::model::Message],
-) -> std::collections::HashSet<crate::model::MessageId> {
-    read_set_with(state, caller, channel, messages, None).await
-}
-
-/// [`read_set`] from the classification that served `messages`, where the
-/// caller holds one (`#3468`): one view for the rows and their marks, rather
-/// than a second load that may no longer prove what the first one did.
+///
+/// The classification is the one that served `messages`, where the caller
+/// holds one (`#3468`): one view for the rows and their marks, rather than
+/// a second load that may no longer prove what the first one did.
 async fn read_set_with(
     state: &AppState,
     caller: Scope,
@@ -2642,7 +2634,9 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     let channel_id = arg_id(args, "channel_id").unwrap_or_default();
     let query = arg_str(args, "query").unwrap_or_default();
     let include_system = arg_bool(args, "include_system");
-    let (info, resolution, searched) = ops::resolve(
+    // The window's own view travels with the hits (`#3468`), since the
+    // result subset can't re-derive a surfacing nothing recorded.
+    let (info, resolution, searched, classification) = ops::resolve_classed(
         state,
         caller,
         &channel_id,
@@ -2684,7 +2678,7 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     let found: Vec<crate::model::Message> = std::iter::once(best.message.clone())
         .chain(resolution.alternatives.iter().map(|a| a.message.clone()))
         .collect();
-    let read = read_set(state, caller, &info.id, &found).await;
+    let read = read_set_with(state, caller, &info.id, &found, Some(&classification)).await;
     let mut body = format!(
         "[BEST | {} | {} | exact {} | {} {}{}{}] {}\n",
         best.message.id.as_str(),

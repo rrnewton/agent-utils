@@ -596,6 +596,70 @@ fn cache_path(config: &PromptsConfig, options: &Options) -> anyhow::Result<PathB
     ))
 }
 
+/// The three places a row's thread can stand (`#3468`), in the server's
+/// own order (`cache::layout`): the column, which a reply always carries
+/// and a root carries once a listing shows it answered; where the column
+/// is NULL, the thread its `extra` names; and a thread record naming it
+/// as `root_id`, which a reply wrote for a root a provider gave no thread
+/// to. That last shape is the one the cache commands used to miss, so a shown
+/// weekly thread (and a trace) opened without its root while `threads`
+/// dropped the same row from its count, and the two wrong answers agreed.
+///
+/// A NULL-column root can stand in several of those places at once — its
+/// `extra` beside a record, or two records naming one root, which the
+/// server treats as real — so placement here is a set, never a pick
+/// (`#3468` review). The server's layout leaves a row out where any of
+/// its threads is excluded and its thread list joins each record to the
+/// root in turn, so counting the root under one thread the SQL happened
+/// to sort first let an ordinary record carry it for a hidden thread
+/// beside it, while opening the hidden thread returned the same root.
+/// [`PLACED_THREADS`] answers with every thread as a JSON array, the
+/// column alone where one stands, exactly as layout's predicate stops
+/// at the column. [`PLACED_IN_THREAD`] is the same set asked as a
+/// predicate, so naming one thread keeps the indexes the column and the
+/// record already have. They stand here, beside the snapshot and
+/// configuration the read CLI already shares with `prompts`, because its
+/// completeness check places roots too. Every cache-command query that
+/// places a root or joins messages to threads asks one of these; a
+/// surface that spells the join out again is how the record went missing
+/// in the first place.
+pub(crate) const PLACED_THREADS: &str = "(CASE WHEN m.thread_id IS NOT NULL \
+     THEN json_array(m.thread_id) \
+     ELSE COALESCE((SELECT json_group_array(thread_id) FROM \
+         (SELECT json_extract(m.extra, '$.thread.id') AS thread_id \
+          WHERE typeof(json_extract(m.extra, '$.thread.id')) = 'text' \
+            AND json_extract(m.extra, '$.thread.id') <> '' \
+          UNION SELECT tr.thread_id FROM thread tr \
+                WHERE tr.chan = m.chan AND tr.root_id = m.message_id \
+          ORDER BY 1)), '[]') END)";
+
+/// [`PLACED_THREADS`]'s answer as threads. The SQL builds the array
+/// itself, so a value that won't read as one is a row placed nowhere
+/// rather than a command failing over its own query.
+pub(crate) fn placed_threads(json: &str) -> Vec<String> {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+/// [`PLACED_THREADS`]'s predicate form: message `m` stands in the thread
+/// bound to each of the three parameters, by its column or — where the
+/// column is NULL — by its `extra` or a thread record. The `extra` half
+/// needs no type test here, since an id of another JSON type never equals
+/// the text bound beside it.
+pub(crate) const PLACED_IN_THREAD: &str = "(m.thread_id = ? \
+     OR (m.thread_id IS NULL \
+         AND (json_extract(m.extra, '$.thread.id') = ? \
+              OR EXISTS (SELECT 1 FROM thread tr \
+                         WHERE tr.chan = m.chan AND tr.thread_id = ? \
+                           AND tr.root_id = m.message_id))))";
+
+/// Whether message `m` is a root anything in the copy knows of: its own
+/// flag, or a thread record naming it. A root a provider gave no thread
+/// to carries no flag either, so the record is the only thing saying it
+/// started anything.
+pub(crate) const IS_PLACED_ROOT: &str = "(m.is_root = 1 \
+     OR EXISTS (SELECT 1 FROM thread tr \
+                WHERE tr.chan = m.chan AND tr.root_id = m.message_id))";
+
 /// Run `work` inside one read transaction on `connection`, so every
 /// cache read it makes answers from the same moment (`#3468`).
 ///
@@ -811,9 +875,14 @@ fn read_at_in_snapshot(
         Some(ids) if !ids.is_empty() => ids.clone(),
         _ => Vec::new(),
     };
+    // The placed threads ride beside the column for the completeness
+    // check below (`#3468`). Selection stays by author alone, so this
+    // listing still drops no root and classes nothing; display keeps the
+    // column, as the read CLI's does.
     let mut sql = format!(
         "SELECT c.channel_id, m.message_id, m.created_ms, m.author, m.content, m.thread_id, \
-         m.is_root, m.content_partial FROM message m JOIN channel c ON c.chan = m.chan \
+         m.is_root, m.content_partial, m.chan, {PLACED_THREADS} \
+         FROM message m JOIN channel c ON c.chan = m.chan \
          WHERE m.author_id IN ({placeholders}) AND m.created_ms >= ? AND m.created_ms < ?"
     );
     if !channel_filter.is_empty() {
@@ -865,6 +934,8 @@ fn read_at_in_snapshot(
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, i64>(6)?,
                 row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
             ))
         })
         .context("reading the cache")?;
@@ -901,9 +972,24 @@ fn read_at_in_snapshot(
         }
     }
     let mut messages: Vec<PromptMessage> = Vec::new();
+    // Each message's channel and placed threads, in the messages' order:
+    // what completeness asks about, where the answer itself carries only
+    // the column.
+    let mut placements: Vec<(i64, Vec<String>)> = Vec::new();
     for row in rows {
-        let (channel_id, message_id, created_ms, author, content, thread_id, is_root, partial) =
-            row.context("reading a cached message")?;
+        let (
+            channel_id,
+            message_id,
+            created_ms,
+            author,
+            content,
+            thread_id,
+            is_root,
+            partial,
+            chan,
+            placed,
+        ) = row.context("reading a cached message")?;
+        placements.push((chan, placed_threads(&placed)));
         messages.push(PromptMessage {
             channel: labels.get(&channel_id).cloned(),
             channel_id,
@@ -917,32 +1003,44 @@ fn read_at_in_snapshot(
             content_partial: partial != 0,
         });
     }
-    // Completeness: a thread whose recorded reply count exceeds its cached replies in
-    // the window, partial rows, and channels with a dropped update inside the window.
+    // Completeness: a thread whose recorded reply count exceeds its cached
+    // replies, partial rows, and channels with a dropped update inside the
+    // window. Threads gather by placement and by channel (`#3468`), since
+    // an owner's bare root — no column, no thread in its `extra`, joined
+    // only by the record its replies wrote — used to earn no note however
+    // many of its replies the cache lacked, and a bare thread id merged
+    // one provider's thread into another's. The reply count asks the same
+    // placement and leaves placed roots out, because a bare root carries
+    // no root flag either and counting it as a reply would cover exactly
+    // the one missing reply this note exists to name.
     let mut incomplete: Vec<String> = Vec::new();
-    let thread_ids: Vec<String> = {
-        let mut seen: Vec<String> = Vec::new();
-        for message in &messages {
-            if let Some(thread) = &message.thread_id {
-                if !seen.contains(thread) {
-                    seen.push(thread.clone());
+    let threads: Vec<(i64, String)> = {
+        let mut seen: Vec<(i64, String)> = Vec::new();
+        for (chan, placed) in &placements {
+            for thread in placed {
+                let placed = (*chan, thread.clone());
+                if !seen.contains(&placed) {
+                    seen.push(placed);
                 }
             }
         }
         seen
     };
-    for thread_id in &thread_ids {
+    for (chan, thread_id) in &threads {
         let cached: i64 = connection
             .query_row(
-                "SELECT COUNT(*) FROM message WHERE thread_id = ? AND is_root = 0",
-                [thread_id],
+                &format!(
+                    "SELECT COUNT(*) FROM message m \
+                     WHERE m.chan = ? AND {PLACED_IN_THREAD} AND NOT {IS_PLACED_ROOT}"
+                ),
+                rusqlite::params![chan, thread_id, thread_id, thread_id],
                 |row| row.get(0),
             )
             .unwrap_or(0);
         let recorded: Option<i64> = connection
             .query_row(
-                "SELECT reply_count FROM thread WHERE thread_id = ?",
-                [thread_id],
+                "SELECT reply_count FROM thread WHERE chan = ? AND thread_id = ?",
+                rusqlite::params![chan, thread_id],
                 |row| row.get(0),
             )
             .unwrap_or(None);
@@ -954,12 +1052,16 @@ fn read_at_in_snapshot(
             }
         }
     }
-    for message in &messages {
+    for (message, (_, placed)) in messages.iter().zip(&placements) {
         if message.content_partial {
             incomplete.push(format!(
                 "message {} in thread {}: cached text is partial",
                 message.message_id,
-                message.thread_id.as_deref().unwrap_or("-")
+                if placed.is_empty() {
+                    "-".to_owned()
+                } else {
+                    placed.join(", ")
+                }
             ));
         }
     }

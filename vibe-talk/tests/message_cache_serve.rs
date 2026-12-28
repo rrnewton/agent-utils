@@ -14403,6 +14403,58 @@ async fn a_store_that_cant_answer_refuses_the_search_instead_of_showing_infrastr
 }
 
 #[tokio::test]
+async fn a_channel_whose_evidence_the_copy_refuses_is_one_scope_not_the_whole_search() {
+    // `#3468`: the checked evidence read's refusal travels to its own
+    // channel's scope, while the healthy channel beside it answers with
+    // its infrastructure still hidden. The unrouted channel stands first,
+    // so the hits' preparation has to find the second channel's view
+    // rather than leaning on the classifications lining up without gaps.
+    // This seam can't make a gate open between evidence and rows — the
+    // sink's own test pins the checked read keeping its refusal — but it
+    // does pin the search treating that refusal as one scope.
+    let (state, _fake, _clock, _dir) =
+        held_search_deployment("system-search-evidence-refused", false, false).await;
+    let healthy = state
+        .all_channels()
+        .into_iter()
+        .find(|channel| channel.id.as_str() == SLACK_CH)
+        .expect("the held channel");
+    let mut unrouted = healthy.clone();
+    unrouted.id = ChannelId("C0000NOWHERE".to_owned());
+    unrouted.label = "nowhere".to_owned();
+    let answer = vibe_talk::server_search::search(
+        &state,
+        vibe_talk::auth::Scope::Read,
+        vec![unrouted, healthy],
+        &vibe_talk::server_search::Ask {
+            q: "quokka".to_owned(),
+            tz: Some("UTC".to_owned()),
+            limit: Some(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("one refused channel doesn't refuse the search");
+    assert_eq!(answer.scopes.len(), 2);
+    assert_eq!(answer.scopes[0].channel.id.as_str(), "C0000NOWHERE");
+    assert_eq!(answer.scopes[0].state, "not_searched");
+    assert_eq!(answer.scopes[0].reason, Some("not_kept"));
+    assert_eq!(answer.scopes[0].examined, 0);
+    assert_eq!(answer.scopes[1].channel.id.as_str(), SLACK_CH);
+    assert_eq!(answer.scopes[1].state, "searched");
+    assert_eq!(
+        answer
+            .hits
+            .iter()
+            .map(|hit| hit.content.as_str())
+            .collect::<Vec<_>>(),
+        ["quokka ordinary two", "quokka ordinary one"],
+        "the healthy channel searched on classes only the store proved"
+    );
+    assert_eq!(answer.transcript_hits.len(), 2);
+}
+
+#[tokio::test]
 async fn a_forum_name_classes_search_before_any_other_surface_reads_the_channel() {
     // `#3468`, the Discord shape a title candidate can't see: the provider
     // holds each thread's name apart from its first message, so only the
@@ -15070,6 +15122,14 @@ async fn a_cache_count_weekly_roots_push_over_the_cap_doesnt_go_to_a_refusing_sl
         since: &str,
         include_system: bool,
     ) -> vibe_talk::ops::MessageCount {
+        tally_capped(state, since, 2, include_system).await
+    }
+    async fn tally_capped(
+        state: &AppState,
+        since: &str,
+        cap: u32,
+        include_system: bool,
+    ) -> vibe_talk::ops::MessageCount {
         vibe_talk::read_reason::ReadReason::Tool
             .scope(vibe_talk::ops::count_within(
                 state,
@@ -15077,7 +15137,7 @@ async fn a_cache_count_weekly_roots_push_over_the_cap_doesnt_go_to_a_refusing_sl
                 SLACK_CH,
                 Some(since),
                 None,
-                Some(2),
+                Some(cap),
                 include_system,
             ))
             .await
@@ -15111,6 +15171,36 @@ async fn a_cache_count_weekly_roots_push_over_the_cap_doesnt_go_to_a_refusing_sl
         ),
         (history, replies),
         "hidden roots sent a span the copy held whole to a refusing Slack"
+    );
+
+    // A `since` before the first message, while Slack still refuses
+    // (`#3468`): the copy reaches the channel's start, so it holds the
+    // span whole even though no row stands before the boundary to prove
+    // the reach the ordinary way. Breaking to the provider here met the
+    // rate limit for a channel the copy already had.
+    let whole = tally_capped(
+        &state,
+        &vibe_talk::clock::iso_from_ms(slack_ms(-3_600)),
+        500,
+        false,
+    )
+    .await;
+    assert_eq!(
+        (whole.counted, whole.noise),
+        (6, 0),
+        "every Main root but the two weekly ones: {whole:?}"
+    );
+    assert!(
+        whole.as_of.is_some(),
+        "the copy answered it, dated by its listing: {whole:?}"
+    );
+    assert_eq!(
+        (
+            fake.calls("conversations.history"),
+            fake.calls("conversations.replies")
+        ),
+        (history, replies),
+        "a copy at the channel's start sent its own span to a refusing Slack"
     );
 
     // Shown, the same roots spend the cap where they stand: the first ask is

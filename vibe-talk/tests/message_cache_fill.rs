@@ -4941,3 +4941,93 @@ async fn an_all_partial_page_answers_dated_and_empty_at_once() {
         .expect("the read behind the answer reached the provider");
     drop(release);
 }
+
+/// `#3468`: a snippet the copy withheld leaves a held recap pending, and
+/// it makes a cache count a floor where coverage alone wouldn't. The
+/// scope's rows still reach the window's start either way, so where they
+/// end can't tell the two answers apart; only the copy's own doubt can.
+/// The search fixture's count couldn't show that second half, since its
+/// coverage already forced a floor. Here a second listing settles the
+/// band first, so the count is exact until the snippet lands. The test
+/// credential asks, since it starts no fill behind a pending answer to
+/// repair the copy under the assertions.
+#[tokio::test]
+async fn a_withheld_snippet_leaves_a_held_recap_pending() {
+    let clock = ManualClock::at(T0 + HOUR);
+    let d = deployment(false, 5, &clock).await;
+    let main = format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50");
+    get(&d.state, &main).await;
+    // A second listing once the band has settled, so coverage proves the
+    // span whole and isn't a second reason for a floor beside the doubt.
+    clock.advance(11 * MINUTE);
+    get(&d.state, &main).await;
+    let recap = || async {
+        vibe_talk::ops::recap(
+            &d.state,
+            vibe_talk::auth::Scope::TestRead,
+            READ_CHANNEL,
+            T0,
+            T0 + 30 * MINUTE,
+            false,
+        )
+        .await
+        .expect("the held copy answers")
+    };
+    let since = vibe_talk::clock::iso_from_ms(T0 + MINUTE);
+    let count = || async {
+        vibe_talk::read_reason::ReadReason::Tool
+            .scope(vibe_talk::ops::count_within(
+                &d.state,
+                vibe_talk::auth::Scope::TestRead,
+                READ_CHANNEL,
+                Some(&since),
+                None,
+                Some(500),
+                false,
+            ))
+            .await
+            .expect("the count answers")
+    };
+    let whole = recap().await;
+    assert_eq!(whole.counts.unread, 5, "{whole:?}");
+    assert!(
+        !whole.pending && !whole.truncated,
+        "the copy proved this window before the snippet: {whole:?}"
+    );
+    let exact = count().await;
+    assert_eq!(
+        (exact.counted, exact.at_least, exact.as_of.is_some()),
+        (4, false, true),
+        "coverage proves this span, so nothing but the doubt can floor it: {exact:?}"
+    );
+
+    clock.advance(MINUTE);
+    let status = ingest(
+        &d.state,
+        pushed("e1", "create", &said(&d.fake, &d.ids[2], "message 2 with…")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(
+        cached(&d.cache, &read_chan(), &d.ids[2]).content_partial,
+        "the pushed text may be a snippet"
+    );
+    settled(&d.state).await;
+
+    let short = recap().await;
+    assert_eq!(
+        short.counts.unread, 4,
+        "the snippet isn't shown as a whole message: {short:?}"
+    );
+    assert!(
+        short.pending && short.truncated,
+        "a withheld snippet left the scope complete: {short:?}"
+    );
+    let floor = count().await;
+    assert_eq!(
+        (floor.counted, floor.at_least, floor.as_of.is_some()),
+        (3, true, true),
+        "the copy still answered it, and its doubt is the only thing that \
+         changed: {floor:?}"
+    );
+}
