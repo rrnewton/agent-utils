@@ -1849,11 +1849,7 @@ pub fn terminate_backend_processes() {
         .map(|set| set.iter().copied().collect())
         .unwrap_or_default();
     for group in groups {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &format!("-{group}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        signal_group(group, "-TERM");
     }
 }
 
@@ -1888,9 +1884,11 @@ pub fn set_backend_timeout(seconds: Option<f64>) {
     BACKEND_TIMEOUT_MS.store(millis, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Signal one process group. Without the `--`, procps reads a group such as `-12345` as `-1`,
+/// every process of the user (#698 kill-minus-one).
 fn signal_group(group: i32, signal: &str) {
     let _ = std::process::Command::new("kill")
-        .args([signal, &format!("-{group}")])
+        .args([signal, "--", &format!("-{group}")])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();

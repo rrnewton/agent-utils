@@ -86,7 +86,9 @@ fn group_exists(pgid: u32) -> bool {
 impl GroupGuard {
     /// Kill the group once, only while membership is verifiable:
     /// TERM first so the wrapper can clean up its own harness
-    /// sessions, a short grace, then KILL what remains.
+    /// sessions, a short grace, then KILL what remains. The `--` is
+    /// load-bearing: without it procps reads `-12345` as `-1`, every
+    /// process of the user (#698 kill-minus-one).
     fn kill_group(&self) {
         if !self.armed.replace(false) {
             return;
@@ -95,7 +97,7 @@ impl GroupGuard {
             return;
         }
         let _ = Command::new("kill")
-            .args(["-TERM", &format!("-{}", self.pgid)])
+            .args(["-TERM", "--", &format!("-{}", self.pgid)])
             .status();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while group_exists(self.pgid) && std::time::Instant::now() < deadline {
@@ -103,7 +105,7 @@ impl GroupGuard {
         }
         if group_exists(self.pgid) {
             let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{}", self.pgid)])
+                .args(["-KILL", "--", &format!("-{}", self.pgid)])
                 .status();
         }
     }

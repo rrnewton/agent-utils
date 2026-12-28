@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.9.2] - 2026-12-27
+
+### Fixed
+
+- Stopping a backend call at its time limit or on Ctrl+C no longer risks ending every process of the user. The call's process group was signalled with `kill -TERM -12345`, which the `kill` of procps 4 reads as `-1` where the group number begins with 1, and as another wrong number otherwise (#698 kill-minus-one).
+
 ## [0.9.1] - 2026-12-23
 
 ### Changed

@@ -15,6 +15,8 @@ Type=simple
 ExecStart=/bin/bash -lc 'exec "$$0" server' @HERDR@
 # A server restart must not kill the agents running in its panes.
 KillMode=process
+# One pane out of memory must not end the server and with it every other pane.
+OOMPolicy=continue
 Restart=on-failure
 RestartSec=5
 

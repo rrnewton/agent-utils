@@ -9,6 +9,8 @@ source so a future test cannot rely on custody alone:
 
 * a signal to the sender's parent or reaper (`getppid()`, `$PPID`,
   `process.ppid`, `parent_id()`);
+* a signal through the `kill` program to a negative, computed target without
+  `--` before it: procps reads `-12345` as `-1`, every process (#698);
 * a signal to pid 1, or to every process (`-1`, and `0` for the caller's
   process group);
 * in tests and repository scripts, a signal to a pid read from a file or
@@ -616,6 +618,15 @@ _LINE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (KIND_EXTERNAL, re.compile(r"\bkill\b[^\n]*\$\(\s*cat\b")),
 )
 
+# `kill -TERM -12345` with procps 4 signals `-1`: its option parser takes the
+# first digit alone (#698 kill-minus-one). A computed group needs `--` first.
+# Read on the raw line, since the target sits in quotes as often as not.
+_UNSEPARATED_GROUP = re.compile(
+    r"""\bkill\s+-(?:s\s+)?\w+\s+["']?-[$\{]"""
+    r"""|\.args\(\s*&?\[\s*(?:"-[A-Z0-9]+"|signal|sig)\s*,\s*&?format!\(\s*"-\{"""
+    r"""|["']kill["']\s*,\s*["']-[A-Z0-9]+["']\s*,\s*f["']-\{"""
+)
+
 _GUARD_LINE = re.compile(
     r"(getppid\s*\(\)|SYS_getppid\s*\)?|process\.ppid|\$PPID|parent_id\s*\(\))\s*(==|!=)|(==|!=)[^\n]*(getppid\s*\(\)|SYS_getppid|process\.ppid|\$PPID|parent_id\s*\()"
 )
@@ -642,6 +653,8 @@ def _line_violations(line: str, path: str, *, guarded: bool) -> list[str]:
         haystacks = (line, code_line) if kind in (KIND_PARENT, KIND_EXTERNAL) else (code_line,)
         if any(pattern.search(haystack) for haystack in haystacks):
             kinds.append(kind)
+    if _UNSEPARATED_GROUP.search(line):
+        kinds.append(KIND_BROADCAST)
     return kinds
 
 
@@ -714,7 +727,12 @@ def scan_text(text: str, path: str) -> list[Violation]:
         return []
     kind = _classify(path, text)
     if kind == "python":
-        return scan_python_text(text, path)
+        unseparated = [
+            Violation(path, index, KIND_BROADCAST, line.strip()[:160])
+            for index, line in enumerate(text.splitlines(), start=1)
+            if not line.lstrip().startswith("#") and _UNSEPARATED_GROUP.search(line)
+        ]
+        return scan_python_text(text, path) + unseparated
     if kind == "lines":
         return scan_lines_text(text, path)
     return []
@@ -991,6 +1009,24 @@ def self_test() -> int:
             "rs/sample/src/lib.rs",
             KIND_PARENT,
         ),
+        (
+            "rust kill program with a group and no separator",
+            'Command::new("kill")\n    .args(["-TERM", &format!("-{}", pgid)])\n',
+            "rs/sample/src/lib.rs",
+            KIND_BROADCAST,
+        ),
+        (
+            "shell kill of a group with no separator",
+            'kill ' + '-TERM "-$group"\n',
+            "scripts/sample.sh",
+            KIND_BROADCAST,
+        ),
+        (
+            "python kill program with a group and no separator",
+            "import subprocess\nsubprocess.run(['kill', " + "'-KILL', f'-{pgid}'])\n",
+            "py/tests/test_sample.py",
+            KIND_BROADCAST,
+        ),
     ]
     for label, text, path, kind in bad:
         kinds = _sample_kinds(text, path)
@@ -1054,6 +1090,16 @@ def self_test() -> int:
             "rust guarded parent send",
             "if libc::getppid() == recorded {\n    libc::kill(libc::getppid(), 15);\n}\n",
             "rs/sample/src/lib.rs",
+        ),
+        (
+            "rust kill program with a separated group",
+            'Command::new("kill")\n    .args(["-TERM", "--", &format!("-{}", pgid)])\n',
+            "rs/sample/src/lib.rs",
+        ),
+        (
+            "shell kill of a separated group",
+            'kill -TERM -- "-$group"\n',
+            "scripts/sample.sh",
         ),
         (
             "signal 0 existence probe of a file pid",

@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.54.2] - 2026-12-27
+
+### Changed
+
+- The `herdr-server.service` unit sets `OOMPolicy=continue`, so one agent out of memory no longer ends the server and with it every other pane.
+
 ## [0.54.1] - 2026-12-27
 
 ### Fixed
