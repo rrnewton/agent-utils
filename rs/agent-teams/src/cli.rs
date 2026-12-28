@@ -147,6 +147,8 @@ SSH AND LINKS
                                        fresher than twice link.ping_seconds
                                        (default 30); status names a stale
                                        record, and a manual down stays down.
+                                       On a route with an `uplink` object,
+                                       run also collects the machine's mail.
 
 CHAT RELAY (provider-neutral; Slack, Discord, or any bridge that reports
 the poster's sender ID and can post into a channel)
@@ -215,6 +217,7 @@ EXAMPLES
   agent-teams check --strict
 ";
 
+#[derive(Clone)]
 struct Globals {
     teams_path: Option<PathBuf>,
     routes_extra: Vec<PathBuf>,
@@ -2227,6 +2230,31 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         .and_then(|ds| ds.into_iter().find(|(t, _, _)| *t == sender))
         .map(|(_, _, d)| d.default_ttl_seconds)
         .unwrap_or(7200);
+    // Mail to or from a machine behind an uplink waits out a link that is
+    // down, in either direction, so it lives a day unless told otherwise.
+    let route_defs: Vec<&crate::model::RouteDef> =
+        route_names_for(globals, &teams, &routes, &to_team, &entry, Some(&sender))
+            .iter()
+            .filter_map(|name| routes.routes.get(name))
+            .collect();
+    let default_ttl = if route_defs.iter().any(|def| crate::uplink::touches(def)) {
+        default_ttl.max(86_400)
+    } else {
+        default_ttl
+    };
+    // Home refuses a longer body for good, so say it before queueing.
+    if !route_defs.is_empty() && route_defs.iter().all(|def| def.driver == "uplink") {
+        let limit = crate::uplink::body_limit(&route_defs);
+        if body.len() > limit {
+            return Err(err(
+                "too-large",
+                format!(
+                    "the message has {} bytes, {to_host} accepts {limit}; nothing was queued: send a shorter text that points at a file or commit",
+                    body.len()
+                ),
+            ));
+        }
+    }
     // Replies get at least 24 hours by default (#770): the messages that
     // expired in the relay-fallback incident were mostly replies waiting
     // out a down route, and a relayed reply must also survive the
@@ -2352,8 +2380,7 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         .get(&to_host)
         .ok_or_else(|| err("unknown-host", format!("no host {to_host:?} in teams.json")))?
         .clone();
-    let route_objs =
-        routes_for_entry(globals, &teams, &routes, &to_team, &entry, Some(&from_team))?;
+    let route_objs = routes_for_entry(globals, &teams, &routes, &to_team, &entry, Some(&sender))?;
     let mirror_objs = mirror_routes_for(globals, &routes, &to_team, &entry, &from_team, &from_team);
     let result = crate::sender::walk(
         &globals.state,
@@ -3505,12 +3532,15 @@ fn cmd_serve(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let mut out = stdout.lock();
     writeln!(out, "{}", banner(&globals.host)).map_err(|e| err("io", e.to_string()))?;
     out.flush().map_err(|e| err("io", e.to_string()))?;
-    let stdin = std::io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = BufReader::new(std::io::stdin());
     // A forced command may get its verb from SSH_ORIGINAL_COMMAND; the frame
     // still carries verb and payload, and the frame wins.
     let _ = std::env::var("SSH_ORIGINAL_COMMAND");
     if let Some((verb, payload)) = read_frame(&mut reader) {
+        if verb == "uplink" {
+            drop(out);
+            return serve_uplink(globals, &peer, &payload, reader);
+        }
         let answer = handle_verb_with_peer_auth(
             &globals.state,
             &globals.host,
@@ -3522,6 +3552,48 @@ fn cmd_serve(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         writeln!(out, "{}", answer).map_err(|e| err("io", e.to_string()))?;
         out.flush().map_err(|e| err("io", e.to_string()))?;
     }
+    Ok(0)
+}
+
+/// The machine's side of `uplink`: `home` opened this session to collect
+/// what this host's outbox holds for it. Only a host this machine's own
+/// teams file reaches by an `uplink` route is served.
+fn serve_uplink(
+    globals: &Globals,
+    home: &str,
+    payload: &Value,
+    reader: BufReader<std::io::Stdin>,
+) -> Result<i32, DataError> {
+    let configured = globals.load_teams().is_ok_and(|teams| {
+        let routes = globals.load_routes().unwrap_or_default();
+        teams.hosts.get(home).is_some_and(|host| {
+            host.routes.iter().any(|name| {
+                routes
+                    .routes
+                    .get(name)
+                    .is_some_and(|def| def.driver == "uplink")
+            })
+        })
+    });
+    let greeting = if configured {
+        json!({"outcome": "uplink", "protocol": 1, "host": globals.host, "boot_id": crate::timeutil::boot_id()})
+    } else {
+        json!({"outcome": "error", "detail": format!("no uplink route to host {home:?} on {}", globals.host)})
+    };
+    let mut out = std::io::stdout();
+    writeln!(out, "{greeting}").map_err(|e| err("io", e.to_string()))?;
+    out.flush().map_err(|e| err("io", e.to_string()))?;
+    if !configured {
+        return Ok(1);
+    }
+    let ping = payload["ping_seconds"].as_u64().unwrap_or(30).clamp(1, 600);
+    crate::uplink::send_waiting(
+        &globals.state,
+        home,
+        reader,
+        out,
+        std::time::Duration::from_secs(ping),
+    )?;
     Ok(0)
 }
 
@@ -4871,14 +4943,26 @@ fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                 .find(|h| h.routes.contains(&name))
                 .and_then(|h| h.agent_teams.clone())
                 .unwrap_or_else(|| "agent-teams".to_string());
-            let route = crate::route::SshRoute::from_def(
+            let mut route = crate::route::SshRoute::from_def(
                 &name,
                 &def.raw,
                 &globals.host,
                 &remote_binary,
                 &globals.links_dir(),
             );
-            link_run(globals, &route, verb == "up")
+            // `up` stays a single health check; `run` on a route with an
+            // `uplink` also carries the machine's mail home.
+            let policy = crate::uplink::UplinkPolicy::from_route(&name, &def.raw)?;
+            if policy.is_some() {
+                // A connection of its own: a session that lives for days
+                // must neither hold nor hang on a shared control socket.
+                route.link_mode = "uplink".to_string();
+                route.control_path = None;
+            }
+            match policy {
+                Some(policy) if verb == "run" => uplink_run(globals, &teams, &route, &policy),
+                _ => link_run(globals, &route, verb == "up"),
+            }
         }
         "down" => {
             let name = route_name.ok_or_else(|| err("usage", "link down needs a ROUTE"))?;
@@ -5009,6 +5093,195 @@ fn link_run(
         let interval = std::time::Duration::from_secs(route.link_ping_seconds);
         std::thread::sleep(interval.saturating_sub(started.elapsed()));
     }
+}
+
+/// Longest wait between two attempts to open an uplink.
+const UPLINK_RETRY_MAX_SECONDS: u64 = 120;
+
+/// Hold the route's uplink open: answer the machine's requests, keep the
+/// link's health record, reconnect with a growing pause, and send this
+/// host's own deferred mail as soon as the machine is back.
+fn uplink_run(
+    globals: &Globals,
+    teams: &TeamsFile,
+    route: &crate::route::SshRoute,
+    policy: &crate::uplink::UplinkPolicy,
+) -> Result<i32, DataError> {
+    use std::time::{Duration, Instant};
+    // The machine is named by this host's own teams file, never by itself.
+    let hosts: Vec<&String> = teams
+        .hosts
+        .iter()
+        .filter(|(_, host)| host.routes.contains(&route.name))
+        .map(|(name, _)| name)
+        .collect();
+    let peer = match hosts.as_slice() {
+        [one] if **one != globals.host => (*one).clone(),
+        _ => {
+            return Err(err(
+                "usage",
+                format!(
+                    "route {:?} has an uplink, so exactly one other host in teams.json must list it",
+                    route.name
+                ),
+            ));
+        }
+    };
+    let links = globals.links_dir();
+    std::fs::create_dir_all(&links)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(links.join(format!("{}.uplink.lock", route.name)))?;
+    if fs2::FileExt::try_lock_exclusive(&lock_file).is_err() {
+        return Err(err(
+            "busy",
+            format!("another `link run {}` holds this uplink", route.name),
+        ));
+    }
+    let _lock = agent_queue::fsio::HeldLock::new(lock_file);
+    let record = links.join(format!("{}.json", route.name));
+    let manual_down = || {
+        std::fs::read_to_string(&record)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|state| crate::route::link_is_manual_down(&state))
+    };
+    let senders: Vec<String> = teams
+        .teams
+        .iter()
+        .filter(|(_, team)| team.entries.iter().any(|entry| entry.host == peer))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let gate = crate::uplink::Gate {
+        state: &globals.state,
+        this_host: &globals.host,
+        peer: &peer,
+        senders: &senders,
+        policy,
+    };
+    let ping = Duration::from_secs(route.link_ping_seconds);
+    let mut failures: u32 = 0;
+    loop {
+        // `link down` is a decision; `link up` takes it back.
+        if manual_down() {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let opened = Instant::now();
+        let end = match open_uplink(route, &peer) {
+            Err(reason) => reason,
+            Ok((mut child, reader, mut stdin, boot_id)) => {
+                let up = || {
+                    write_link_state(globals, &route.name, "up", Some(&boot_id), 0, false);
+                };
+                up();
+                println!("{}: uplink open to {peer}", route.name);
+                pump_in_background(globals);
+                let mut noted = Instant::now();
+                let end = crate::uplink::answer_session(
+                    &gate,
+                    reader,
+                    &mut stdin,
+                    ping * 3 + Duration::from_secs(30),
+                    || {
+                        if noted.elapsed() >= ping / 2 && !manual_down() {
+                            noted = Instant::now();
+                            up();
+                        }
+                    },
+                    &manual_down,
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                if end == crate::uplink::SessionEnd::Stopped {
+                    println!("{}: uplink closed by `link down`", route.name);
+                    continue;
+                }
+                if opened.elapsed() >= Duration::from_secs(60) {
+                    failures = 0;
+                }
+                format!("session ended: {end:?}")
+            }
+        };
+        failures = failures.saturating_add(1);
+        let state = if failures >= route.link_down_after_failures {
+            "down"
+        } else {
+            "degraded"
+        };
+        if !manual_down() {
+            write_link_state(globals, &route.name, state, None, failures, false);
+        }
+        println!(
+            "{}: {state} ({})",
+            route.name,
+            crate::envelope::escape_field(&end)
+        );
+        let pause = (1u64 << failures.min(7)).min(UPLINK_RETRY_MAX_SECONDS);
+        std::thread::sleep(Duration::from_secs(pause));
+    }
+}
+
+type OpenUplink = (
+    std::process::Child,
+    BufReader<std::process::ChildStdout>,
+    std::process::ChildStdin,
+    String,
+);
+
+/// Open one session and turn it into an uplink; the reason when it fails.
+fn open_uplink(route: &crate::route::SshRoute, peer: &str) -> Result<OpenUplink, String> {
+    use std::process::Stdio;
+    let argv = route.ssh_argv();
+    let mut child = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("ssh failed to start: {e}"))?;
+    let (Some(stdout), Some(mut stdin)) = (child.stdout.take(), child.stdin.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("ssh child has no pipes".to_string());
+    };
+    // Read off this thread, so a machine that connects and then says
+    // nothing cannot hold the runner.
+    let request = json!({"protocol": 1, "ping_seconds": route.link_ping_seconds});
+    let (sender, opened) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let greeting = crate::uplink::greet(&mut reader, &mut stdin, &request);
+        let _ = sender.send(greeting.map(|answer| (answer, reader, stdin)));
+    });
+    let limit = std::time::Duration::from_secs(u64::from(route.connect_timeout) + 30);
+    let failed = match opened.recv_timeout(limit) {
+        Ok(Ok((answer, reader, stdin))) => {
+            if answer["host"].as_str() == Some(peer) {
+                let boot_id = answer["boot_id"].as_str().unwrap_or_default().to_string();
+                return Ok((child, reader, stdin, boot_id));
+            }
+            format!("the machine does not call itself {peer:?}; set AGENT_TEAMS_HOST there")
+        }
+        Ok(Err(reason)) => reason,
+        Err(_) => "no uplink greeting in time".to_string(),
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(failed)
+}
+
+/// Retry this host's deferred mail once, beside the session that just
+/// opened: whatever waited for the machine goes out now.
+fn pump_in_background(globals: &Globals) {
+    let globals = globals.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = cmd_pump(&globals, &["--deferred".to_string()]) {
+            eprintln!("agent-teams: pump after reconnect: {error}");
+        }
+    });
 }
 
 /// Minimal base64 decoder for `--envelope-base64`.

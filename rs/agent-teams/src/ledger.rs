@@ -238,7 +238,14 @@ pub const RATE_RUNAWAY_FACTOR: u64 = 10;
 /// Raise the alarm for a paced runaway sender: one notice per sender per UTC day
 /// (`notices/rate-paced-<sender>-<YYYY-MM-DD>.json`; agentctl watch-agents tells the coordinator
 /// once), and a team-log event for every paced message.
-fn note_rate_paced(state: &Path, team: &str, sender: &str, id: &str, detail: &str, now_ms: i64) {
+pub(crate) fn note_rate_paced(
+    state: &Path,
+    team: &str,
+    sender: &str,
+    id: &str,
+    detail: &str,
+    now_ms: i64,
+) {
     let notice = json!({
         "event": "rate-paced-notice", "team": team, "id": id, "sender": sender,
         "reason": detail, "at": format_rfc3339_ms(now_ms),

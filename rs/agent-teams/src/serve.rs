@@ -152,6 +152,30 @@ fn handle_accept(
     peer_auth: PeerAuth,
     envelope: &Value,
 ) -> DataResult<Value> {
+    let proof = envelope["from"]["proof"].as_str().unwrap_or("asserted");
+    accept_arrival(
+        state,
+        this_host,
+        peer,
+        peer_auth,
+        envelope,
+        &format!("serve:{peer}"),
+        &format!("sender proved on {peer} ({proof})"),
+    )
+}
+
+/// Accept one envelope that arrived by a direct route: find its team,
+/// choose the deliverer, and let the ledger judge it. `via` is recorded
+/// and rendered; `proof_note` tells the reader who vouches for the sender.
+pub fn accept_arrival(
+    state: &Path,
+    this_host: &str,
+    peer: &str,
+    peer_auth: PeerAuth,
+    envelope: &Value,
+    via: &str,
+    proof_note: &str,
+) -> DataResult<Value> {
     let to_team = envelope["to"]["team"].as_str().unwrap_or_default();
     let declarations = load_declarations(state)?;
     let Some((_, _, declaration)) = declarations.iter().find(|(team, _, _)| team == to_team) else {
@@ -166,16 +190,14 @@ fn handle_accept(
     let team_state_dir = state.join("teams.d").join(to_team);
     let (deliverer, routing_warning) =
         deliverer_for_envelope(state, declaration, &team_state_dir, &ledger_path, envelope)?;
-    let proof = envelope["from"]["proof"].as_str().unwrap_or("asserted");
-    let proof_note = format!("sender proved on {peer} ({proof})");
     // The ledger reads the whole relay trace (#3115); serve only says
     // who the route named, and how strongly.
     let ctx = AcceptContext {
         state,
         this_host,
         declaration,
-        via: &format!("serve:{peer}"),
-        proof_note: &proof_note,
+        via,
+        proof_note,
         peer_host: peer,
         peer_auth,
         via_chat_relay: false,

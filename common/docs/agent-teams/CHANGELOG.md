@@ -5,6 +5,23 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.7.0] - 2026-12-28
+
+### Added
+
+- Uplink: a machine that cannot dial its coordinator sends its mail through
+  the session the coordinator's host opens. An `ssh` route takes an `uplink`
+  object (`teams`, `per_hour`, `max_body_bytes`), the machine uses the new
+  route driver `uplink`, and `link run` on such a route stays connected,
+  reconnects and answers. The machine can only ping, hand over its own mail
+  to the listed teams' coordinators and ask for its own receipts; number and
+  size are capped, and its messages are marked as a machine's report. See
+  "A machine that cannot dial home" in the guide.
+
+### Changed
+
+- Mail over a route with an uplink lives at least 24 hours by default.
+
 ## [0.6.3] - 2026-12-24
 
 ### Changed

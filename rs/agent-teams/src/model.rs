@@ -396,7 +396,7 @@ impl TeamsFile {
 pub struct RouteDef {
     /// Route name.
     pub name: String,
-    /// Driver: `local`, `ssh` or `command`.
+    /// Driver: `local`, `ssh`, `command` or `uplink`.
     pub driver: String,
     /// Raw definition, interpreted by the driver.
     pub raw: Value,

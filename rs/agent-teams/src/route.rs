@@ -1121,6 +1121,12 @@ pub fn route_for(
             remote_binary,
             links_dir,
         ))),
+        // The machine's side of an uplink: home collects, so nothing is sent
+        // when `send` or `pump` walks (see `crate::uplink`).
+        "uplink" => Ok(Box::new(crate::uplink::WaitingRoute {
+            name: def.name.clone(),
+            home: target_host.to_string(),
+        })),
         "command" => {
             let argv: Vec<String> = def
                 .raw

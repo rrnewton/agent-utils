@@ -483,7 +483,7 @@ with `--strict`.
 
 ## Routes
 
-Drivers are built in (`local`, `ssh`, `command`); routes are data.
+Drivers are built in (`local`, `ssh`, `command`, `uplink`); routes are data.
 
 - `local` — built in; `serve` as a child process on this host.
 - `ssh` — fields: `target`, `user`, `identity`, `known_hosts`,
@@ -531,6 +531,65 @@ the sender asks for a receipt; it never resends blind.
   every channel member, so `--private` messages never take a relay route,
   and the walk's other rules (order, pinning, failover to ssh/node-exec)
   apply unchanged: the relay is a route like any other, chosen last.
+
+### A machine that cannot dial home (`uplink`)
+
+A cloud machine should hold no key to the coordinator's host. With an
+uplink the coordinator's host ("home") opens the one ssh session, and the
+machine's mail travels back through it. Two routes describe it.
+
+On home, an `ssh` route with an `uplink` object:
+
+```json
+{"schema": "agent-teams-routes/v1", "routes": {"cloud-1": {
+  "driver": "ssh", "target": "cloud-1.example.net", "user": "agent",
+  "link": {"mode": "persistent"},
+  "uplink": {"teams": ["home"], "per_hour": 30, "max_body_bytes": 16384}}}}
+```
+
+On the machine, a route without any address:
+
+```json
+{"schema": "agent-teams-routes/v1", "routes": {
+  "home": {"driver": "uplink", "max_body_bytes": 16384}}}
+```
+
+Both hosts' `teams.json` name both teams and hosts, as for any other route,
+and home's declaration accepts the machine's team (best as `cloud@cloud-1`).
+Then run `agent-teams link run cloud-1` on home under a user service. It
+keeps the session open, reconnects by itself (waiting up to two minutes
+between attempts), writes the usual link health, and sends home's own waiting
+mail whenever the machine comes back. One runner per route; `link down`
+closes the session until `link up`.
+
+On the machine `send` answers `deferred ... waits for HOME to collect it`
+(exit 75). An open session collects the message within about a second and
+later asks for its receipt, so `status ID` on the machine shows `delivered`
+once the coordinator has it. While several messages to home are unsettled,
+`send` refuses further ones with exit 77, as on every route
+(`--queue-anyway` overrides). Mail over an uplink lives at least 24 hours by
+default, in both directions.
+
+What home lets the machine do, whatever the machine claims:
+
+- three requests: `ping`, `accept` and `receipt`. No `probe` and no `fence`;
+- mail to the coordinators of the listed `teams` only, never to a named
+  agent, another host, or a third host's mail passed on;
+- mail from teams that home's `teams.json` places on that machine, and that
+  the receiving declaration accepts. `link run` reads the files at its start:
+  restart it after a change;
+- receipts of its own messages, as a state only;
+- `per_hour` messages (default 30), counted on the ledger, so a restart does
+  not reset it. The rest waits at the sender and the coordinator gets one
+  notice a day for each sender;
+- bodies up to `max_body_bytes` (default 16384, at most 65536). A longer one is
+  refused by `send` on the machine, before it is queued. Keep the two routes'
+  numbers equal.
+
+A refusal writes nothing on home. A delivered message says `report from an
+agent on machine cloud-1, not from the owner or a user`, so a reader never
+takes it for an instruction by a person. An unusable `uplink` value is an
+error, never a default.
 
 ### Per-fleet routes and relay fallback
 
