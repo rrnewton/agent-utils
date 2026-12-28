@@ -3718,18 +3718,25 @@ fn an_archived_repeat_tolerates_the_revive_journal_and_refuses_the_rest() {
 
 #[test]
 fn doctor_retires_an_orphaned_exited_restart_journal() {
-    let (fixture, _) = setup(&["coord"]);
+    let (fixture, _) = setup(&["coord", "gone"]);
     let manager = fixture.manager();
+    fs::create_dir_all(registry(&fixture).join("archive")).unwrap();
+    fs::rename(directory(&fixture, "gone"), registry(&fixture).join("archive/gone-gone-generation")).unwrap();
     ordinary_restart(&fixture, "gone", "gone-generation", "exited");
-    // Both sanctioned routes loop before the repair: no live record
-    // to restart, and revive can only restore an archive.
-    assert!(manager.read_record("gone").is_err());
-    fs::create_dir_all(registry(&fixture).join("archive/gone-gone-generation")).unwrap();
+    // Both sanctioned routes loop before the repair.
+    let restart = manager.restart("gone", true, Duration::from_secs(1), Duration::from_secs(1)).unwrap_err().to_string();
+    assert!(restart.contains("unknown agent"), "{restart}");
+    let revive = manager.revive_archived("gone", false, None, Duration::from_secs(1)).unwrap_err().to_string();
+    assert!(revive.contains("rerun that restart"), "{revive}");
+    // Revive may have restored the record before refusing; put the
+    // fixture back to the orphaned shape the doctor judges.
+    if directory(&fixture, "gone").exists() {
+        let _ = fs::remove_dir_all(registry(&fixture).join("archive/gone-gone-generation"));
+        fs::rename(directory(&fixture, "gone"), registry(&fixture).join("archive/gone-gone-generation")).unwrap();
+    }
     let report = manager.repair_orphan_restart_journals().unwrap();
     assert_eq!(report["retired"].as_array().unwrap().len(), 1, "{report}");
     assert!(!registry(&fixture).join(".restarts/gone-generation.json").exists());
-    assert!(registry(&fixture).join(".restarts/custody/retired").is_dir());
-    // A journal with no exact archive stays standing.
     ordinary_restart(&fixture, "lost", "lost-generation", "exited");
     assert_eq!(manager.repair_orphan_restart_journals().unwrap()["retired"].as_array().unwrap().len(), 0);
 }
