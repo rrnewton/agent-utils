@@ -155,6 +155,29 @@ def token_display(value: str) -> str:
     return value if _MARKER.fullmatch(value) else token_marker(value)
 
 
+def _masked_journal_filename(file: bytes) -> str:
+    """One token-bearing filename, from its bytes (#3492).
+
+    A known ending stays when something precedes it, and
+    everything before it -- or the whole name, when no known
+    ending does -- becomes that byte string's marker. Bytes rather
+    than text, because a non-UTF-8 stray isn't a name a shape scan
+    or a lossy display can be trusted with, and ``Path.suffix``
+    would print whatever follows the last dot. Rust's
+    ``shown_custody_path`` runs this rule.
+    """
+    token, suffix = file, b""
+    for known in (b".unrestored.json", b".json"):
+        if file.endswith(known) and len(file) > len(known):
+            token, suffix = file[:-len(known)], known
+            break
+    try:
+        shown = token_display(token.decode("utf-8"))
+    except UnicodeDecodeError:
+        shown = "sha256:" + hashlib.sha256(token).hexdigest()[:12]
+    return shown + suffix.decode("ascii")
+
+
 def expected_token_shape(value: str) -> bool:
     """Whether an expected-token argument is a raw token or the marker form."""
     return bool(_MARKER.fullmatch(value) or _TOKEN_SHAPE.fullmatch(value))
@@ -5734,7 +5757,7 @@ class ManagedAgents:
                 shown = (agent.display_path(str(path))
                          if path.name == "custody" else
                          f"{agent.display_path(str(path.parent))}/"
-                         f"{token_display(path.stem)}{path.suffix}")
+                         f"{_masked_journal_filename(os.fsencode(path.name))}")
                 return AgentDeliveryError(
                     f"invalid restart journal: {shown}; "
                     "nobody can say which record it pins")

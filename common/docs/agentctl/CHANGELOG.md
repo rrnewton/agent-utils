@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.56.3] - 2026-12-28
+
+### Fixed
+
+- Token-bearing filenames mask from their bytes under one rule in both editions, so a stray entry can't print whatever follows its last dot and a non-UTF-8 name earns a marker instead of a crash or a lossy raw path (#3492 orphan-restart-journal).
+
 ## [0.56.2] - 2026-12-28
 
 ### Fixed

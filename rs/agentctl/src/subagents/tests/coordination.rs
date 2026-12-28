@@ -4217,3 +4217,36 @@ fn a_torn_restart_journal_masks_its_unshaped_name_everywhere() {
         .to_string()
         .contains("custody"));
 }
+
+#[test]
+fn a_stray_restart_name_masks_whole_whatever_its_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+    // Whatever follows the last dot isn't a suffix anyone may
+    // print, and a non-UTF-8 name earns a marker from its bytes
+    // rather than a lossy raw path. Python pins the same set.
+    for name in [
+        b"stray.other-generation-secret".as_slice(),
+        b"other-generation-secret.txt".as_slice(),
+        b"other-generation-secret-\xff.json".as_slice(),
+        b"stray-\xff".as_slice(),
+    ] {
+        let (fixture, _) = setup(&["gone"]);
+        let restarts = registry(&fixture).join(".restarts");
+        agent::create_private_directory(&restarts, "restart journals", false, false).unwrap();
+        fs::write(restarts.join(std::ffi::OsStr::from_bytes(name)), b"{ torn").unwrap();
+        let manager = fixture.manager();
+        let findings = manager.orphan_restart_journal_findings();
+        assert_eq!(findings[0]["finding"], "restart-journal-unreadable");
+        assert!(
+            !findings[0].to_string().contains("other-generation-secret")
+                && !findings[0].to_string().contains("stray"),
+            "{findings:?}"
+        );
+        assert!(!manager
+            .restart_journals()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("other-generation-secret"));
+    }
+}

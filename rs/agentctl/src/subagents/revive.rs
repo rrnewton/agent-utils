@@ -3592,33 +3592,49 @@ fn printed_shell_word(value: &str) -> Option<String> {
 /// copies apart, and the shared scan masks every other
 /// token-bearing path, an archived queue included. The shared scan
 /// alone wasn't enough, since `.restarts/custody/` isn't one of
-/// its contexts and loaders accept unshaped tokens.
+/// One token-bearing filename, from its bytes: a known ending
+/// stays when something precedes it, and everything before it --
+/// or the whole name, when no known ending does -- becomes that
+/// byte string's marker. Bytes rather than text, because a
+/// non-UTF-8 stray isn't a name a shape scan or a lossy display
+/// can be trusted with (#3492). Python's reader runs this rule.
+fn masked_journal_filename(file: &[u8]) -> (String, &'static str) {
+    let (token, suffix) = [b".unrestored.json".as_slice(), b".json".as_slice()]
+        .into_iter()
+        .find_map(|suffix| {
+            file.strip_suffix(suffix)
+                .filter(|token| !token.is_empty())
+                .map(|token| (token, suffix))
+        })
+        .unwrap_or((file, b"".as_slice()));
+    let suffix = std::str::from_utf8(suffix).unwrap_or_default();
+    let shown = match std::str::from_utf8(token) {
+        Ok(text) => token_display(text),
+        Err(_) => format!("sha256:{:.12}", format!("{:x}", Sha256::digest(token))),
+    };
+    (shown, suffix)
+}
+
+/// A custody or journal path as it may be shown and persisted:
+/// the filename becomes its marker under
+/// [`masked_journal_filename`], and the shared scan masks every
+/// other token-bearing path. The shared scan alone wasn't enough,
+/// since `.restarts/custody/` isn't one of its contexts and
+/// loaders accept unshaped tokens.
 pub(super) fn shown_custody_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt as _;
     let bearing = path
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
         .is_some_and(|name| matches!(name, ".restarts" | "custody" | "retired"));
     if bearing {
-        if let (Some(parent), Some(file)) = (
-            path.parent(),
-            path.file_name().and_then(|name| name.to_str()),
-        ) {
-            let (token, suffix) = [".unrestored.json", ".json"]
-                .into_iter()
-                .find_map(|suffix| {
-                    file.strip_suffix(suffix)
-                        .filter(|token| !token.is_empty())
-                        .map(|token| (token, suffix))
-                })
-                // The journal scanner accepts any name that parses,
-                // so a hand-placed journal needn't end in .json.
-                .unwrap_or((file, ""));
-            if !token.is_empty() {
+        if let (Some(parent), Some(file)) = (path.parent(), path.file_name()) {
+            if !file.as_bytes().is_empty() {
+                let (shown, suffix) = masked_journal_filename(file.as_bytes());
                 return format!(
-                    "{}/{}{suffix}",
-                    display_token_shapes(&parent.display().to_string()),
-                    token_display(token)
+                    "{}/{shown}{suffix}",
+                    display_token_shapes(&parent.display().to_string())
                 );
             }
         }
@@ -3643,25 +3659,21 @@ fn journal_by_hand_remedy(path: &Path) -> String {
         .parent()
         .map(|parent| display_token_shapes(&parent.display().to_string()))
         .unwrap_or_default();
-    let file = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let (token, suffix) = [".unrestored.json", ".json"]
-        .into_iter()
-        .find_map(|suffix| {
-            file.strip_suffix(suffix)
-                .filter(|token| !token.is_empty())
-                .map(|token| (token, suffix))
-        })
-        .unwrap_or((file, ""));
+    let (token, suffix) = {
+        use std::os::unix::ffi::OsStrExt as _;
+        masked_journal_filename(
+            path.file_name()
+                .map(|name| name.as_bytes())
+                .unwrap_or_default(),
+        )
+    };
     format!(
         "agentctl won't remove it itself, because it may hold the only copy of prompts \
          or owed work, so to clear it by hand find the file in {directory} whose \
          filename without {suffix:?} hashes to {} (the first 12 hex digits of that \
          name's SHA-256, as `printf %s NAME | sha256sum` shows), inspect it, move it \
          aside rather than deleting it outright, and rerun",
-        token_display(token)
+        token
     )
 }
 
