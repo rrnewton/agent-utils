@@ -560,6 +560,9 @@ fn new_declaration(team: &str, registry: &str) -> Value {
     })
 }
 
+/// Stands in the plan for a key that `--apply` will make.
+const NEW_KEY: &str = "ssh-ed25519 <public key made by --apply>";
+
 /// The marker that makes an `authorized_keys` line ours.
 fn key_marker(home: &str, name: &str) -> String {
     format!("agent-teams-machine:{home}:{name}")
@@ -577,11 +580,16 @@ fn key_line(program: &str, home: &str, name: &str, public: &str) -> DataResult<S
     if kind != "ssh-ed25519" || key.len() < 40 || !key.bytes().all(base64) {
         return Err(stop("the public key is not an ed25519 key"));
     }
+    marked_line(program, home, name, &format!("{kind} {key}"))
+}
+
+/// The line around the public key; the plan shows it before there is one.
+fn marked_line(program: &str, home: &str, name: &str, public: &str) -> DataResult<String> {
     if !plain_path(program) {
         return Err(stop("the program has an unusual path"));
     }
     Ok(format!(
-        "restrict,command=\"{program} serve --stdio --peer {home}\" {kind} {key} {}",
+        "restrict,command=\"{program} serve --stdio --peer {home}\" {public} {}",
         key_marker(home, name)
     ))
 }
@@ -922,6 +930,11 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
         return Err(stop("this account's home directory has an unusual path"));
     }
 
+    let line = match std::fs::read_to_string(place.key(name).with_extension("pub")) {
+        Ok(public) => key_line(&program, &place.host, name, &public)?,
+        Err(_) => marked_line(&program, &place.host, name, NEW_KEY)?,
+    };
+
     let agent = request.agent.as_deref();
     println!("machine {name} for team {}:", request.team);
     println!(
@@ -940,7 +953,11 @@ pub fn add(place: &Place, request: &Request, apply: bool) -> DataResult<i32> {
         "  there: mail that names nobody goes to {}",
         agent.unwrap_or("the registry's designated coordinator")
     );
-    println!("  there: one marked line in ~/.ssh/authorized_keys (only `agent-teams serve`), with a backup of the file");
+    println!("  there: one marked line in ~/.ssh/authorized_keys, with a backup of the file:");
+    println!("    {line}");
+    println!(
+        "    (`restrict`: no terminal, no forwarding; `command`: this program, whatever is asked)"
+    );
     println!("  here: a message key for this machine, its host key pinned, a route, an entry in teams.json");
     println!(
         "  here: team {} accepts info, request and reply from {name}",

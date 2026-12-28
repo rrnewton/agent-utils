@@ -5362,6 +5362,31 @@ fn open_uplink(route: &crate::route::SshRoute, peer: &str) -> Result<OpenUplink,
     Err(failed)
 }
 
+/// `text` with the host `bare` and every IP address in it replaced.
+fn without_address(text: &str, bare: &str) -> String {
+    let text = if bare.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(bare, "<address>")
+    };
+    // Also as `user@IP:`, `IP:22`, `[IP]:22` and `fe80::1%eth0`.
+    let is_address = |word: &str| {
+        let word = word.rsplit('@').next().unwrap_or_default();
+        let word = word.split('%').next().unwrap_or_default();
+        let word = word.split(']').next().unwrap_or_default();
+        let word = word.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != ':');
+        [word, word.trim_end_matches(':')]
+            .iter()
+            .any(|word| word.parse::<std::net::IpAddr>().is_ok())
+            || word.parse::<std::net::SocketAddr>().is_ok()
+    };
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|word| if is_address(word) { "<address>" } else { word })
+        .collect();
+    words.join(" ")
+}
+
 /// Lines of ssh's messages kept from one session.
 const SSH_LOG_LINES: usize = 20;
 
@@ -5379,22 +5404,7 @@ fn log_without_address(stderr: impl std::io::Read, address: &str) {
         let mut line = Vec::new();
         match (&mut reader).take(300).read_until(b'\n', &mut line) {
             Ok(n) if n > 0 => {
-                let text = String::from_utf8_lossy(&line);
-                let text = if bare.is_empty() {
-                    text.into_owned()
-                } else {
-                    text.replace(bare, "<address>")
-                };
-                let is_address = |word: &str| {
-                    word.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != ':')
-                        .parse::<std::net::IpAddr>()
-                        .is_ok()
-                };
-                let text: Vec<&str> = text
-                    .split_whitespace()
-                    .map(|word| if is_address(word) { "<address>" } else { word })
-                    .collect();
-                let text = text.join(" ");
+                let text = without_address(&String::from_utf8_lossy(&line), bare);
                 eprintln!("ssh: {}", crate::envelope::escape_field(text.trim_end()));
             }
             _ => return,
@@ -5460,6 +5470,36 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_messages_lose_every_address() {
+        for (line, kept) in [
+            (
+                "Connection closed by 192.0.2.7 port 22",
+                "Connection closed by <address> port 22",
+            ),
+            (
+                "me@192.0.2.7: Permission denied (publickey).",
+                "<address> Permission denied (publickey).",
+            ),
+            (
+                "connect to fe80::1%eth0 failed",
+                "connect to <address> failed",
+            ),
+            (
+                "connect to [2001:db8::5]:22 failed",
+                "connect to <address> failed",
+            ),
+            (
+                "no route to 192.0.2.7:22, giving up",
+                "no route to <address> giving up",
+            ),
+            ("me@box.example.net: refused", "me@<address>: refused"),
+            ("exit 255 at 10:42", "exit 255 at 10:42"),
+        ] {
+            assert_eq!(super::without_address(line, "box.example.net"), kept);
+        }
+    }
 
     #[test]
     fn service_team_entry_wins_over_flag_and_first_declaration() {

@@ -254,6 +254,12 @@ fn a_plan_changes_nothing_and_apply_connects_both_ways() {
         "a plan writes nothing on either side"
     );
     assert!(!world.exists("systemctl.log"));
+    let planned = out
+        .lines()
+        .find(|line| line.contains("command=\""))
+        .expect("the plan shows the key line")
+        .trim()
+        .to_string();
 
     let (code, out) = world.add(&APPLY);
     let log = world.read("unit.log");
@@ -276,6 +282,18 @@ fn a_plan_changes_nothing_and_apply_connects_both_ways() {
         "{keys}"
     );
     assert_eq!(keys.lines().count(), 3, "{keys}");
+    // The plan showed this very line, only the new key was missing.
+    let added = keys.lines().last().expect("line");
+    let (before_key, after_key) = planned
+        .split_once("<public key made by --apply>")
+        .expect("gap");
+    let key = added
+        .strip_prefix(before_key)
+        .and_then(|rest| rest.strip_suffix(after_key))
+        .expect("the planned line");
+    assert!(key.starts_with("AAAA") && !key.contains(' '), "{key}");
+    let (_, again) = world.add(&["--agent", "cl-a"]);
+    assert!(again.lines().any(|line| line.trim() == added), "{again}");
     assert!(
         keys.ends_with(" agent-teams-machine:home:cloud-1\n"),
         "{keys}"

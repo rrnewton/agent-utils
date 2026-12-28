@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.9.2] - 2026-12-28
+
+### Changed
+
+- The plan of `machine add` shows the exact line for `authorized_keys`.
+- After an outage of the coordinator, waiting mail of a cloud machine moves
+  again within 5 minutes, no longer after up to an hour.
+
+### Fixed
+
+- A message recorded as accepted but never queued is handed over again when
+  the machine repeats it.
+- ssh's messages lose addresses written as `user@IP:` or with a link name too.
+
 ## [0.9.1] - 2026-12-28
 
 ### Fixed

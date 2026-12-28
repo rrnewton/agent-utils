@@ -505,7 +505,8 @@ A refusal writes nothing on home. The header line of a delivered message starts
 with `report from an agent on machine cloud-1, not from the owner or a user`.
 The body is still free text and may claim anything: read it as a report. The
 machine may share home's team name; topics, supersedes and rates count for each
-host alone. An unusable `uplink` value is an error, never a default, and
+host alone. So a team on three hosts has three hourly rates, and a coordinator
+that moved to another host cannot supersede what it sent from the old one. An unusable `uplink` value is an error, never a default, and
 `use_user_ssh_config` cannot be combined with it, because your ssh settings may
 forward keys. A machine that stops reading can delay `link down`; stopping the
 service always ends the session.
@@ -527,7 +528,8 @@ agent-teams send crew@cloud-1 --text 'Are you there?'
 agent-teams machine remove cloud-1 --apply
 ```
 
-Without `--apply`, `add` and `remove` only look and show the plan. A team that
+Without `--apply`, `add` and `remove` only look and show the plan, with the
+exact line for `authorized_keys`. A team that
 is not declared on this host yet also needs `--home-registry R`, and a host
 whose own name does not fit (upper case, for example) `--home-name HOST`.
 

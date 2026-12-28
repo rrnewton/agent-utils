@@ -39,8 +39,11 @@ const MAX_BODY_BYTES_LIMIT: usize = 65_536;
 pub const KINDS: [&str; 3] = ["info", "request", "reply"];
 /// Longest lifetime accepted; an hour is left for unequal clocks.
 const MAX_LIFETIME_MS: i64 = (7 * 24 + 1) * 3_600_000;
-/// Hand-overs an hour for each allowed message: a waiting one tries again.
-const TRIES_PER_MESSAGE: u64 = 20;
+/// Hand-overs in each [`TRIES_WINDOW_MS`] for each allowed message: a waiting
+/// one tries again. The window is short, so a coordinator that comes back
+/// has its mail within minutes.
+const TRIES_PER_MESSAGE: u64 = 2;
+const TRIES_WINDOW_MS: i64 = 5 * 60_000;
 /// Requests answered per minute; above it home stops reading for a while.
 const FRAMES_PER_MINUTE: usize = 120;
 /// How long the machine waits for one answer.
@@ -293,20 +296,24 @@ impl Gate<'_> {
         if !accepted {
             return refused("the receiving team does not accept this sender or kind");
         }
-        match read_entry(self.state, team, id) {
+        let recorded = match read_entry(self.state, team, id) {
             Some(entry) if !self.owns(&entry) => {
                 return refused("this message ID belongs to another machine");
             }
-            // A claim cut off half way is the only one that needs a hand-over.
             Some(entry) if crate::ledger::entry_state(&entry) != "claimed" => {
                 if entry["body_sha256"] != envelope["body_sha256"] {
                     return refused("this message ID was used for another text");
                 }
-                return json!({"outcome": "known", "state": entry["state"], "detail": ""});
+                // Accepted but perhaps not queued: the receiver's own
+                // hand-over looks again, as often as the tries allow.
+                if crate::ledger::entry_state(&entry) != "accepted" || !self.may_try(now_ms) {
+                    return json!({"outcome": "known", "state": entry["state"], "detail": ""});
+                }
+                true
             }
-            _ => {}
-        }
-        if !self.within_rate(team, &sender, id, now_ms) {
+            _ => false,
+        };
+        if !recorded && !self.within_rate(team, &sender, id, now_ms) {
             return json!({
                 "outcome": "undeliverable", "state": "deferred",
                 "detail": format!(
@@ -352,41 +359,70 @@ impl Gate<'_> {
         json!({"outcome": answer["outcome"], "state": answer["state"], "detail": detail})
     }
 
+    /// This machine's counters: the IDs of the last hour, the hand-overs
+    /// left in the current window, and when the last notice was written.
+    fn usage(&self, now_ms: i64) -> Usage {
+        let raw: Value = std::fs::read_to_string(self.usage_path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null);
+        let within = |at: &Value, window: i64| {
+            at.as_i64()
+                .filter(|at| (now_ms - window..=now_ms).contains(at))
+        };
+        let mut recent = raw["recent"].as_object().cloned().unwrap_or_default();
+        recent.retain(|_, at| within(at, 3_600_000).is_some());
+        let window = within(&raw["tries_since"], TRIES_WINDOW_MS);
+        Usage {
+            recent,
+            tries: window.map_or(0, |_| raw["tries"].as_u64().unwrap_or(0)),
+            tries_since: window.unwrap_or(now_ms),
+            noted: within(&raw["noted"], 3_600_000),
+        }
+    }
+
+    fn usage_path(&self) -> std::path::PathBuf {
+        self.state
+            .join("uplinks")
+            .join(format!("{}.json", self.peer))
+    }
+
+    /// What cannot be counted is not handed over.
+    fn save(&self, usage: &Usage) -> bool {
+        let text = json!({"recent": usage.recent, "tries": usage.tries,
+            "tries_since": usage.tries_since, "noted": usage.noted})
+        .to_string();
+        crate::machine::write_file(&self.usage_path(), text.as_bytes(), 0o600).is_ok()
+    }
+
+    fn tries_left(&self, usage: &Usage) -> bool {
+        usage.tries < self.policy.per_hour.saturating_mul(TRIES_PER_MESSAGE)
+    }
+
+    /// Count one more hand-over of a message already recorded.
+    fn may_try(&self, now_ms: i64) -> bool {
+        let mut usage = self.usage(now_ms);
+        let left = self.tries_left(&usage);
+        usage.tries += 1;
+        left && self.save(&usage)
+    }
+
     /// Whether message `id` may be handed over now. Every ID handed over is
     /// written down first, delivered or not, so neither an unavailable
     /// coordinator nor a new session lifts the limit.
     fn within_rate(&self, team: &str, sender: &str, id: &str, now_ms: i64) -> bool {
-        let path = self
-            .state
-            .join("uplinks")
-            .join(format!("{}.json", self.peer));
-        let mut usage: Value = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or(Value::Null);
-        let since = now_ms - 3_600_000;
-        let recent_at = |at: &Value| at.as_i64().is_some_and(|at| (since..=now_ms).contains(&at));
-        let mut recent = usage["recent"].as_object().cloned().unwrap_or_default();
-        recent.retain(|_, at| recent_at(at));
-        let mut tries = usage["tries"].as_u64().unwrap_or(0);
-        let mut tries_since = usage["tries_since"].clone();
-        if !recent_at(&tries_since) {
-            tries = 0;
-            tries_since = json!(now_ms);
-        }
-        let known = recent.contains_key(id);
-        let within = (known || (recent.len() as u64) < self.policy.per_hour)
-            && tries < self.policy.per_hour.saturating_mul(TRIES_PER_MESSAGE);
-        let mut noted = usage["noted"].clone();
-        if within {
-            tries += 1;
+        let mut usage = self.usage(now_ms);
+        let known = usage.recent.contains_key(id);
+        let room = known || (usage.recent.len() as u64) < self.policy.per_hour;
+        if room && self.tries_left(&usage) {
+            usage.tries += 1;
             if !known {
-                recent.insert(id.to_string(), json!(now_ms));
+                usage.recent.insert(id.to_string(), json!(now_ms));
             }
-        } else if recent_at(&noted) {
-            return false;
-        } else {
-            noted = json!(now_ms);
+            return self.save(&usage);
+        }
+        if usage.noted.is_none() {
+            usage.noted = Some(now_ms);
             // The notice itself comes once a day for each sender.
             crate::ledger::note_rate_paced(
                 self.state,
@@ -399,12 +435,18 @@ impl Gate<'_> {
                 ),
                 now_ms,
             );
+            self.save(&usage);
         }
-        usage =
-            json!({"recent": recent, "tries": tries, "tries_since": tries_since, "noted": noted});
-        // What cannot be counted is not handed over.
-        crate::machine::write_file(&path, usage.to_string().as_bytes(), 0o600).is_ok() && within
+        false
     }
+}
+
+/// See [`Gate::usage`]; times are Unix milliseconds.
+struct Usage {
+    recent: serde_json::Map<String, Value>,
+    tries: u64,
+    tries_since: i64,
+    noted: Option<i64>,
 }
 
 /// Everything home asks of a message's content. `send` on the machine asks

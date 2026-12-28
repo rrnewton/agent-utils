@@ -961,3 +961,55 @@ fn a_machine_never_directs_our_work() {
         }
     });
 }
+
+/// Tries come back within minutes, and an accepted message is handed to the
+/// receiver again, for its first hand-over may have been cut off.
+#[test]
+fn tries_come_back_soon_and_an_accepted_message_is_looked_at_again() {
+    let world = World::new(UPLINK);
+    let path = world.state("host-a").join("uplinks/host-b.json");
+    let usage = || -> Value {
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("usage")).expect("json")
+    };
+    let set = |minutes: i64| {
+        let mut value = usage();
+        value["tries"] = json!(1_000);
+        value["tries_since"] = json!(agent_teams::timeutil::now_unix_ms() - minutes * 60_000);
+        std::fs::write(&path, value.to_string()).expect("write");
+    };
+    with_gate(&world, &policy(30), |gate| {
+        assert_eq!(
+            gate.answer("accept", &letter("host-b", "a", None))["outcome"],
+            "accepted"
+        );
+        set(4);
+        assert_eq!(
+            gate.answer("accept", &letter("host-b", "b", None))["state"],
+            "deferred"
+        );
+        set(6);
+        assert_eq!(
+            gate.answer("accept", &letter("host-b", "b", None))["outcome"],
+            "accepted"
+        );
+        assert_eq!(usage()["tries"], 1);
+        // An accepted message uses a try, never one of the hour's places.
+        let id = letter("host-b", "b", None)["id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let entry = world
+            .state("host-a")
+            .join(format!("teams.d/home/ledger/{id}.json"));
+        let mut value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&entry).expect("entry")).expect("json");
+        value["state"] = json!("accepted");
+        std::fs::write(&entry, value.to_string()).expect("write");
+        assert_eq!(
+            gate.answer("accept", &letter("host-b", "b", None))["outcome"],
+            "known"
+        );
+        assert_eq!(usage()["tries"], 2);
+        assert_eq!(usage()["recent"].as_object().expect("recent").len(), 2);
+    });
+}
