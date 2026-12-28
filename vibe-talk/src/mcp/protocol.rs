@@ -2530,6 +2530,9 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
             tz: None,
             below_ms: None,
             limit,
+            // The tool offers no `include_system` argument yet, so its
+            // search takes the default the routes take (`#3468`).
+            include_system: false,
         },
     )
     .await?;

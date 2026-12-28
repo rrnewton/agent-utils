@@ -12,7 +12,28 @@
 //! cache's list, its provider's account checked against the file and not suspended, and nothing
 //! in doubt. A channel that fails one is not searched, and its scope says why, by code; the answer
 //! is still a 200, so the page can say exactly what was and was not searched. Rows not seen since
-//! an offer for the channel was dropped, and texts only a push brought, are withheld.
+//! an offer for the channel was dropped ride flagged as stale, while texts only a push brought
+//! and replies in a thread in doubt are withheld.
+//!
+//! **Infrastructure only when asked** (`#3468`). Each channel resolves the same classification its
+//! raw surfaces ask — store rows, the copy's title candidates and forum names, the transcript
+//! classes its whole rows carry, and surfacing from held replies — before the copy tests anything.
+//! Hidden system traffic then leaves in the SQL, before the budget and the limit on either search
+//! path, so a definition exchange can't spend the rows or slots an ordinary hit needed and its
+//! capped rows don't count as hits the answer may have missed. `include_system` brings it back in
+//! `hits` where it stands, marked, where it takes slots like anything else the caller asked for.
+//! A configured store that can't answer refuses the search whole, as loading does everywhere:
+//! guessing empty would return infrastructure exactly when something's wrong. An unavailable
+//! store isn't that case, since the copy classes what it proves and an owner's held reply still
+//! surfaces its thread for the answer in hand.
+//!
+//! Transcript matches keep their own bucket, and they get its own count rather than sharing the
+//! ordinary one. Partitioning after the merge had cut everything to the limit was the old shape,
+//! and it meant a trace saying the term often enough could answer a search with no ordinary hits
+//! at all while more stood below it. The bucket's cap doesn't move where the search resumes,
+//! though, and that price is named on the contract: older transcript matches inside a vouched
+//! stretch aren't carried. One resume point can't cap both partitions and revisit both, and the
+//! ordinary hits are what the limit was asked for.
 //!
 //! **Both scopes search** (`#1338 vibe-talk-search-cli`). Search is a read: a READ token already
 //! reads these same messages through the channel endpoints, so searching them widens no access.
@@ -20,8 +41,12 @@
 //! record, confirming it for later readers — is split out: a WRITE caller renders with
 //! [`crate::render::fill_page`] exactly as before, a READ caller with
 //! [`crate::render::fill_page_readonly`], which finds headings only from tags already confirmed
-//! and leaves the record untouched. Everything else in the path (the cache search itself, the
-//! stamp, the noise marking) touches only the answer's own copies.
+//! and leaves the record untouched. Classification keeps that promise rather than borrowing the
+//! copy reads' policy whole: only a WRITE caller may note a surfacing in this process, while a
+//! READ or test caller resolves in the view it was given and writes nothing at all. Nobody records
+//! a class here, since a search of the copy isn't a read of the channel. Everything else in the
+//! path (the cache search itself, the stamp, the noise marking) touches only the answer's own
+//! copies.
 //!
 //! **What it does not promise: freshness.** A served page rests on a read of the newest end made
 //! seconds ago; a search reaches back through stretches the server last listed hours or days ago
@@ -56,9 +81,10 @@ use crate::ops::OpError;
 use crate::search_query::Day;
 use crate::state::AppState;
 
-/// Hits one answer carries when the caller names no limit.
+/// Hits one answer carries in `hits` when the caller names no limit. The
+/// transcript bucket takes the same count of its own (`#3468`).
 pub const DEFAULT_LIMIT: usize = 50;
-/// The most hits one answer carries.
+/// The most hits one answer carries in either partition.
 pub const MAX_LIMIT: usize = 200;
 /// About how many rows of one channel one answer tests before it stops and says where to resume.
 pub const BUDGET: usize = 20_000;
@@ -76,15 +102,25 @@ pub struct Ask {
     /// Only messages created before this instant, in milliseconds (exclusive): the page's loaded
     /// floor, or where an earlier answer said to resume.
     pub below_ms: Option<i64>,
-    /// Hits wanted, clamped to [`MAX_LIMIT`].
+    /// Hits wanted in `hits`, clamped to [`MAX_LIMIT`]. Transcript hits
+    /// take the same count of their own.
     pub limit: Option<usize>,
+    /// Whether this server's own system messages stand in `hits` where
+    /// they stand, marked (`#3468`). False by default, in the spelling
+    /// [`crate::system_threads`] settles for every surface; transcripts
+    /// aren't the flag's to bring back, since their bucket already carries
+    /// them either way.
+    pub include_system: bool,
 }
 
 /// Search `channels`, newest hit first.
 ///
 /// # Errors
 ///
-/// [`OpError::EmptyQuery`] for a query with no term, or one longer than [`MAX_QUERY_CHARS`].
+/// [`OpError::EmptyQuery`] for a query with no term, or one longer than [`MAX_QUERY_CHARS`];
+/// the store's own error where a configured store can't answer a channel's
+/// classification, since searching without it would show infrastructure as
+/// ordinary work (`#3468`).
 pub async fn search(
     state: &AppState,
     caller: Scope,
@@ -125,6 +161,39 @@ pub async fn search(
     let to_ms = before_day.map_or(i64::MAX, |day| day_start_ms(&zone, day));
     let below_ms = ask.below_ms.unwrap_or(i64::MAX).min(to_ms);
     let limit = ask.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    // `#3468`: one resolved classification per channel, before any search
+    // spends its budget, and every channel's at once as the searches
+    // themselves run. A copy read records no class; only a WRITE caller
+    // may note a surfacing in this process, because a READ search changes
+    // no server state (`#1338`) and the test credential writes nothing.
+    let writes = if caller == Scope::Write {
+        crate::ops::Writes::Memory
+    } else {
+        crate::ops::Writes::Nothing
+    };
+    let classifications: Vec<crate::classification::Classification> =
+        futures_util::future::join_all(
+            channels
+                .iter()
+                .map(|channel| crate::ops::resolved_classification(state, &channel.id, writes)),
+        )
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    // The two sets each channel's SQL binds, taken once from the view that
+    // will also stamp its hits, so the rows and their marks can't disagree.
+    let classes_by_channel: Vec<(
+        Arc<crate::classification::Excluded>,
+        Arc<crate::classification::Excluded>,
+    )> = classifications
+        .iter()
+        .map(|classification| {
+            (
+                Arc::new(classification.excluded_system(ask.include_system)),
+                Arc::new(classification.transcript_rows()),
+            )
+        })
+        .collect();
     // `#1853`: only a query naming the built-in label owes each channel its
     // pin set; other searches pass an empty set and never read the store here.
     let mut pinned_by_channel: Vec<Arc<std::collections::HashSet<String>>> =
@@ -164,6 +233,7 @@ pub async fn search(
         let query = Arc::clone(&query);
         let pinned_ids = Arc::clone(&pinned_by_channel[index]);
         let manual_labels = Arc::clone(&manual_by_channel[index]);
+        let (excluded, transcripts) = classes_by_channel[index].clone();
         let zone = zone.clone();
         let id = channel.id.clone();
         async move {
@@ -180,6 +250,8 @@ pub async fn search(
                         day_start_ms: &day_start,
                         pinned_ids: &pinned_ids,
                         manual_labels: &manual_labels,
+                        excluded: &excluded,
+                        transcripts: &transcripts,
                     },
                 )
             })
@@ -190,64 +262,85 @@ pub async fn search(
     let searched = futures_util::future::join_all(searches).await;
     let mut scopes = Vec::with_capacity(channels.len());
     // Newest first across every channel: (created, channel index, message).
+    // The partitions arrive apart from the cache (`#3468`), classed in SQL
+    // before either limit, so nothing here has to guess a class from a
+    // stamp a copy happened to carry or a store row on its own. That old
+    // partition missed a trace only the copy's title proved, a forum name,
+    // and a root no thread record in hand could place.
     let mut found: Vec<(i64, usize, Message)> = Vec::new();
+    let mut transcript_found: Vec<(i64, usize, Message)> = Vec::new();
     for (index, (channel, searched)) in channels.iter().zip(searched).enumerate() {
         scopes.push(scope_of(channel, &searched, from_ms, below_ms, now_ms));
         if let Ok(searched) = searched {
-            for hit in searched.outcome.hits {
-                // As new as the read that put it in the cache, as a served page's copies are.
-                let message = Message {
-                    observed_ms: Some(hit.observed_ms),
-                    ..hit.message
-                };
-                found.push((hit.created_ms, index, message));
+            for (hits, into) in [
+                (searched.outcome.hits, &mut found),
+                (searched.outcome.transcript_hits, &mut transcript_found),
+            ] {
+                for hit in hits {
+                    // As new as the read that put it in the cache, as a served page's copies are.
+                    let message = Message {
+                        observed_ms: Some(hit.observed_ms),
+                        ..hit.message
+                    };
+                    into.push((hit.created_ms, index, message));
+                }
             }
         }
     }
-    let resume_below_ms = merge(&mut found, &mut scopes, limit);
-    let mut by_channel: BTreeMap<usize, Vec<Message>> = BTreeMap::new();
-    for (_, index, message) in found {
-        by_channel.entry(index).or_default().push(message);
+    let resume_below_ms = merge(&mut found, &mut transcript_found, &mut scopes, limit);
+    // Both partitions of a channel prepare together, since a WRITE
+    // caller's heading record confirms a tag from the batch it renders and
+    // splitting the batch would change which headings a trace can confirm.
+    // The flag rides beside each message because a threadless trace root
+    // carries no stamp to partition by afterwards.
+    let mut by_channel: BTreeMap<usize, Vec<(i64, bool, Message)>> = BTreeMap::new();
+    for (created_ms, index, message) in found {
+        by_channel
+            .entry(index)
+            .or_default()
+            .push((created_ms, false, message));
     }
-    let mut hits = Vec::new();
-    for (index, messages) in by_channel {
-        hits.extend(prepare(state, caller, &channels[index], messages).await);
+    for (created_ms, index, message) in transcript_found {
+        by_channel
+            .entry(index)
+            .or_default()
+            .push((created_ms, true, message));
     }
-    hits.sort_by_key(|message| std::cmp::Reverse(message.created_ms()));
-    // Transcript hits ride apart from the raw feed (`#1608`): the page
-    // hides them by default behind the Agent Transcripts bucket. A hit is a
-    // transcript when its own thread carries the class, or the store has
-    // classed its thread (a reply read before its root).
-    let classed: std::collections::HashMap<(String, String), crate::transcripts::ThreadClass> =
-        match state.store.transcript_threads().await {
-            Ok(rows) => rows
+    let mut prepared: Vec<(i64, bool, Message)> = Vec::new();
+    for (index, rows) in by_channel {
+        let (marks, messages): (Vec<(i64, bool)>, Vec<Message>) = rows
+            .into_iter()
+            .map(|(created_ms, transcript, message)| ((created_ms, transcript), message))
+            .unzip();
+        let messages = prepare(
+            state,
+            caller,
+            &channels[index],
+            &classifications[index],
+            messages,
+        )
+        .await;
+        prepared.extend(
+            marks
                 .into_iter()
-                .map(|row| ((row.channel.as_str().to_owned(), row.thread_id), row.class))
-                .collect(),
-            Err(_) => std::collections::HashMap::new(),
-        };
-    let (mut kept, mut transcript_hits): (Vec<Message>, Vec<Message>) = (Vec::new(), Vec::new());
-    for mut hit in hits {
-        let key = hit
-            .thread
-            .as_ref()
-            .map(|thread| (hit.channel_id.as_str().to_owned(), thread.id.clone()));
-        let class = hit
-            .thread
-            .as_ref()
-            .and_then(|thread| thread.class.clone())
-            .or_else(|| key.as_ref().and_then(|key| classed.get(key)).cloned());
-        if let Some(class) = class {
-            if let Some(thread) = hit.thread.as_mut() {
-                thread.class = Some(class);
-            }
-            transcript_hits.push(hit);
+                .zip(messages)
+                .map(|((created_ms, transcript), message)| (created_ms, transcript, message)),
+        );
+    }
+    // The cache's own creation times order the answer, rather than a time
+    // re-derived from each message's id or timestamp, so the order is the
+    // one the merge cut on.
+    prepared.sort_by_key(|(created_ms, _, _)| std::cmp::Reverse(*created_ms));
+    let (mut hits, mut transcript_hits): (Vec<Message>, Vec<Message>) = (Vec::new(), Vec::new());
+    for (_, transcript, message) in prepared {
+        if transcript {
+            transcript_hits.push(message);
         } else {
-            kept.push(hit);
+            hits.push(message);
         }
     }
     Ok(SearchResponse {
-        hits: kept,
+        hits,
         transcript_hits,
         scopes,
         resume_below_ms,
@@ -265,13 +358,20 @@ fn day_start_ms(zone: &crate::clock::Zone, day: Day) -> i64 {
 /// Cut the hits of every channel (newest first once sorted) to one answer, and say where the next
 /// resumes; each scope is then clamped to it.
 ///
-/// The answer holds exactly the hits from where it resumes up, where every channel tested every row:
-/// the newest point a channel stopped on its budget, or the millisecond of the last hit the limit
-/// keeps, every hit of which is kept, so that the next answer, below it, skips nothing and repeats
-/// nothing. A channel that searched further back than that point says only that point: what lies
-/// below it in that channel is the next answer's.
+/// The answer holds exactly the hits from where it resumes up, where every channel tested every
+/// row its exclusion left standing: the newest point a channel stopped on its budget or its own
+/// limit, or the millisecond of the last hit the merged limit keeps, every hit of which is kept,
+/// so that the next answer, below it, skips no ordinary hit and repeats none. A channel that
+/// searched further back than that point says only that point: what lies below it in that channel
+/// is the next answer's.
+///
+/// Transcript hits don't move that point (`#3468`). They trim to the stretch the answer vouches
+/// for and then take the limit again across every channel, on a whole millisecond of their own,
+/// since each channel capped its bucket without knowing what the others found. Older transcript
+/// matches inside the stretch aren't carried, which the contract names.
 fn merge(
     found: &mut Vec<(i64, usize, Message)>,
+    transcript_found: &mut Vec<(i64, usize, Message)>,
     scopes: &mut [SearchScope],
     limit: usize,
 ) -> Option<i64> {
@@ -283,16 +383,30 @@ fn merge(
     }
     if let Some(resume) = resume_below_ms {
         found.retain(|(created_ms, _, _)| *created_ms >= resume);
+        transcript_found.retain(|(created_ms, _, _)| *created_ms >= resume);
         for scope in scopes.iter_mut().filter(|scope| scope.state == "searched") {
             scope.resume_below_ms =
                 Some(scope.resume_below_ms.map_or(resume, |own| own.max(resume)));
             scope.searched_back_to_ms = scope.searched_back_to_ms.map(|back| back.max(resume));
         }
     }
+    transcript_found.sort_by_key(|found| std::cmp::Reverse(found.0));
+    if transcript_found.len() > limit {
+        let last_ms = transcript_found[limit - 1].0;
+        transcript_found.retain(|(created_ms, _, _)| *created_ms >= last_ms);
+    }
     resume_below_ms
 }
 
 /// Stamp, mark and render one channel's hits as a timeline page's messages are.
+///
+/// The classification that filtered the channel stamps it too (`#3468`), in
+/// both directions: a shown system hit carries its mark and loses any read
+/// state a copy still claimed, a trace carries the class the resolved view
+/// proved, and a stamp somebody else asserted doesn't survive. Noise is
+/// judged from that same view afterwards, so a placeholder in a thread this
+/// very search surfaced carries its flag on the first answer rather than
+/// the second, while genuine infrastructure stays out of noise.
 ///
 /// A WRITE caller renders exactly as a timeline page does. A READ caller renders without
 /// recording paren tags (`#1338 vibe-talk-search-cli`): the search changes no server state.
@@ -300,6 +414,7 @@ async fn prepare(
     state: &AppState,
     caller: Scope,
     channel: &ChannelInfo,
+    classification: &crate::classification::Classification,
     messages: Vec<Message>,
 ) -> Vec<Message> {
     let mut page = crate::threads::TimelinePage {
@@ -307,7 +422,8 @@ async fn prepare(
         ..crate::threads::TimelinePage::default()
     };
     crate::ops::stamp(state, &mut page.messages);
-    crate::noise::filter_for(state, &channel.id)
+    classification.stamp_messages(&mut page.messages);
+    crate::ops::noise_for(state, &channel.id, classification)
         .await
         .mark(&mut page.messages);
     if caller == Scope::Write {
@@ -414,7 +530,7 @@ mod tests {
         // Channel 0 stopped on its budget at 500; channel 1 reached back to 100.
         let mut found = vec![hit(900, 0), hit(700, 1), hit(300, 1), hit(600, 0)];
         let mut scopes = [scope(Some(500), Some(500)), scope(None, Some(100))];
-        let resume = merge(&mut found, &mut scopes, 50);
+        let resume = merge(&mut found, &mut Vec::new(), &mut scopes, 50);
         assert_eq!(resume, Some(500));
         assert_eq!(
             ids(&found),
@@ -438,7 +554,7 @@ mod tests {
         let mut found = vec![hit(900, 0), hit(800, 1), hit(800, 0), hit(700, 1)];
         found[2].2.id = MessageId("m800b".to_owned());
         let mut scopes = [scope(None, Some(10)), scope(None, Some(10))];
-        let resume = merge(&mut found, &mut scopes, 2);
+        let resume = merge(&mut found, &mut Vec::new(), &mut scopes, 2);
         assert_eq!(resume, Some(800));
         assert_eq!(
             ids(&found),
@@ -451,10 +567,52 @@ mod tests {
     }
 
     #[test]
+    fn transcript_hits_take_their_own_limit_without_moving_where_the_search_resumes() {
+        // `#3468`. Traces saying the term newest in both channels used to
+        // fill the merged limit and then partition away, so an answer could
+        // carry no ordinary hit while more stood below it. The bucket now
+        // trims to the stretch the ordinary hits vouched for and takes the
+        // limit again across channels, whole millisecond included.
+        let mut found = vec![hit(700, 0), hit(600, 1), hit(500, 0)];
+        let mut traces = vec![
+            hit(990, 0),
+            hit(980, 1),
+            hit(980, 0),
+            hit(970, 1),
+            hit(400, 1),
+        ];
+        traces[2].2.id = MessageId("m980b".to_owned());
+        let mut scopes = [scope(None, Some(10)), scope(None, Some(10))];
+        let resume = merge(&mut found, &mut traces, &mut scopes, 2);
+        assert_eq!(
+            resume,
+            Some(600),
+            "a trace moved where the ordinary search resumes"
+        );
+        assert_eq!(ids(&found), ["m700", "m600"]);
+        assert_eq!(
+            ids(&traces),
+            ["m990", "m980", "m980b"],
+            "the bucket didn't take its own limit on a whole millisecond,              or it kept a trace below the vouched stretch"
+        );
+        assert!(scopes
+            .iter()
+            .all(|s| s.searched_back_to_ms == Some(600) && s.resume_below_ms == Some(600)));
+
+        // A budget stop is the other way the stretch ends, and a trace
+        // below it is the next answer's however much room the bucket has.
+        let mut found = vec![hit(700, 0)];
+        let mut traces = vec![hit(900, 0), hit(300, 1)];
+        let mut scopes = [scope(Some(500), Some(500)), scope(None, Some(100))];
+        assert_eq!(merge(&mut found, &mut traces, &mut scopes, 50), Some(500));
+        assert_eq!(ids(&traces), ["m900"]);
+    }
+
+    #[test]
     fn with_nothing_cut_every_channel_keeps_its_own_reach() {
         let mut found = vec![hit(900, 0), hit(100, 1)];
         let mut scopes = [scope(None, Some(50)), scope(None, None)];
-        assert_eq!(merge(&mut found, &mut scopes, 50), None);
+        assert_eq!(merge(&mut found, &mut Vec::new(), &mut scopes, 50), None);
         assert_eq!(found.len(), 2);
         assert_eq!(scopes[0].searched_back_to_ms, Some(50));
         assert_eq!(scopes[1].resume_below_ms, None);

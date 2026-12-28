@@ -1562,9 +1562,10 @@ pub async fn client_config(
         message_cache,
         client_settings_supported: true,
         // `#3453`/`#3470`: the raw surfaces stamp a system class and honour
-        // the flag now, but search and the agent tools don't until `#3468`,
-        // and that slice owns turning this on. Claiming support while search
-        // returns infrastructure unasked is worse than either state alone.
+        // the flag now, and `#3468`'s search half does too, but the agent
+        // tools and the CLI don't yet. That slice owns turning this on,
+        // because claiming support while a tool returns infrastructure
+        // unasked is worse than either state alone.
         system_messages_supported: false,
     }))
 }
@@ -3170,8 +3171,14 @@ pub struct SearchQuery {
     pub tz: Option<String>,
     /// Only messages created before this instant, in milliseconds since the epoch (exclusive).
     pub below: Option<i64>,
-    /// Hits wanted: default 50, at most 200.
+    /// Hits wanted in `hits`: default 50, at most 200. Transcript hits
+    /// take the same count of their own (`#3468`).
     pub limit: Option<usize>,
+    /// `true` to search this server's own system messages too, where they
+    /// stand in `hits`, marked (`#3468`). Absent or `false` hides them in
+    /// the SQL, before the budget and the limit, and `=1` isn't a spelling
+    /// this accepts: see [`system_wanted`].
+    pub include_system: Option<bool>,
 }
 
 impl SearchQuery {
@@ -3181,6 +3188,7 @@ impl SearchQuery {
             tz: self.tz,
             below_ms: self.below,
             limit: self.limit,
+            include_system: system_wanted(self.include_system),
         }
     }
 }
@@ -3327,7 +3335,9 @@ pub async fn shared_file(
 }
 
 /// `GET /api/v1/search` — the same, over every channel this server answers for. `#605
-/// server-side-search`: the owner's "All channels".
+/// server-side-search`: the owner's "All channels". `include_system`
+/// means what it means on one channel (`#3468`), resolved per channel
+/// before any of them spends its budget.
 pub async fn search_all(
     State(state): State<AppState>,
     ReadScope(caller): ReadScope,

@@ -1225,6 +1225,10 @@ pub(crate) struct SearchRow {
     pub(crate) search_text: String,
     /// Whether the row is a thread reply.
     pub(crate) in_thread: bool,
+    /// Whether the row stands in a transcript the caller named (`#3468`),
+    /// decided in SQL. False where the caller partitions nothing, as the
+    /// label scan and mention people don't.
+    pub(crate) transcript: bool,
 }
 
 /// The newest rows of `chan` created in `[from_ms, below_ms)` (`window`) in the scopes
@@ -1234,8 +1238,11 @@ pub(crate) struct SearchRow {
 /// window. `#2425`: the lower bound is in the SQL, so a row older than the window is never read.
 /// `excluded` stands in the SQL too, before `LIMIT` (`#3467`): the label
 /// scan's budget is rows it may count, and infrastructure filtered after
-/// the scan would spend that budget on traffic nobody sees. Search and
-/// mention people pass an empty set until their own slice decides.
+/// the scan would spend that budget on traffic nobody sees. Search passes
+/// the same set for the same reason (`#3468`), with `transcripts` beside
+/// it as a flag on each row rather than a filter, since a trace match
+/// rides in its own bucket instead of leaving. Mention people still pass
+/// empty sets until their own slice decides.
 pub(crate) fn search_rows(
     connection: &Connection,
     chan: &ChanKey,
@@ -1243,6 +1250,7 @@ pub(crate) fn search_rows(
     window: (i64, i64),
     budget: usize,
     excluded: &Excluded,
+    transcripts: &Excluded,
 ) -> rusqlite::Result<(Vec<SearchRow>, bool)> {
     let (from_ms, below_ms) = window;
     let Some(chan_id) = chan_id(connection, chan)? else {
@@ -1253,10 +1261,17 @@ pub(crate) fn search_rows(
         threads: threads.as_deref(),
         roots: roots.as_deref(),
     };
+    let (trace_threads, trace_roots) = super::layout::excluded_lists(transcripts);
+    let transcripts = super::layout::ExcludedSql {
+        threads: trace_threads.as_deref(),
+        roots: trace_roots.as_deref(),
+    };
     let kept = excluded.kept(5, 6);
+    let transcript = transcripts.flagged(7, 8);
     let select = |condition: &str, limit: i64, upper_ms: i64| -> rusqlite::Result<Vec<SearchRow>> {
         let mut statement = connection.prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS}, m.search_text, m.thread_id IS NOT NULL AND m.is_root = 0
+            "SELECT {MESSAGE_COLUMNS}, m.search_text, m.thread_id IS NOT NULL AND m.is_root = 0,
+                    {transcript}
              FROM message m
              WHERE m.chan = ?1 AND {condition} AND m.created_ms >= ?4 AND {kept}
                AND EXISTS (SELECT 1 FROM message_scope s
@@ -1271,13 +1286,16 @@ pub(crate) fn search_rows(
                     limit,
                     from_ms,
                     excluded.threads_json(),
-                    excluded.roots_json()
+                    excluded.roots_json(),
+                    transcripts.threads_json(),
+                    transcripts.roots_json()
                 ],
                 |row| {
                     Ok(SearchRow {
                         message: cached(&chan.channel_id, row)?,
                         search_text: row.get(10)?,
                         in_thread: row.get(11)?,
+                        transcript: row.get(12)?,
                     })
                 },
             )?
@@ -1302,7 +1320,11 @@ pub(crate) fn search_rows(
 /// without positions), created in `[from_ms, below_ms)` (`window`, `#2425`), newest first,
 /// `budget` of them and the rest of the last one's millisecond; and whether older such rows
 /// remain. Every row a query whose required terms are these patterns could match is among
-/// them, so a continuation below the last skips nothing.
+/// them, so a continuation below the last skips nothing. `excluded` and
+/// `transcripts` answer as they do in [`search_rows`] (`#3468`): the
+/// exclusion stands before `LIMIT`, because an index candidate the answer
+/// would only drop still spends the budget exactly as a scanned row does.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn search_candidates(
     connection: &Connection,
     chan: &ChanKey,
@@ -1310,21 +1332,38 @@ pub(crate) fn search_candidates(
     window: (i64, i64),
     patterns: &[String],
     budget: usize,
+    excluded: &Excluded,
+    transcripts: &Excluded,
 ) -> rusqlite::Result<(Vec<SearchRow>, bool)> {
     let (from_ms, below_ms) = window;
     let Some(chan_id) = chan_id(connection, chan)? else {
         return Ok((Vec::new(), false));
     };
+    let (threads, roots) = super::layout::excluded_lists(excluded);
+    let excluded = super::layout::ExcludedSql {
+        threads: threads.as_deref(),
+        roots: roots.as_deref(),
+    };
+    let (trace_threads, trace_roots) = super::layout::excluded_lists(transcripts);
+    let transcripts = super::layout::ExcludedSql {
+        threads: trace_threads.as_deref(),
+        roots: trace_roots.as_deref(),
+    };
+    let kept = excluded.kept(5, 6);
+    let transcript = transcripts.flagged(7, 8);
+    // The patterns stand after the two fixed sets, so neither renumbers
+    // the other however many terms the query carries.
     let likes = (0..patterns.len())
-        .map(|n| format!("search_text LIKE ?{}", n + 5))
+        .map(|n| format!("search_text LIKE ?{}", n + 9))
         .collect::<Vec<_>>()
         .join(" AND ");
     let select = |condition: &str, limit: i64, upper_ms: i64| -> rusqlite::Result<Vec<SearchRow>> {
         let mut statement = connection.prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS}, m.search_text, m.thread_id IS NOT NULL AND m.is_root = 0
+            "SELECT {MESSAGE_COLUMNS}, m.search_text, m.thread_id IS NOT NULL AND m.is_root = 0,
+                    {transcript}
              FROM (SELECT rowid AS r FROM message_fts WHERE {likes}) AS f
              CROSS JOIN message AS m ON m.row_id = f.r
-             WHERE m.chan = ?1 AND {condition} AND m.created_ms >= ?4
+             WHERE m.chan = ?1 AND {condition} AND m.created_ms >= ?4 AND {kept}
                AND EXISTS (SELECT 1 FROM message_scope s
                            WHERE s.row_id = m.row_id AND s.chan = ?1 AND ({scope_sql}))
              ORDER BY m.created_ms DESC, m.numeric_id DESC, m.message_id DESC LIMIT ?3"
@@ -1334,6 +1373,10 @@ pub(crate) fn search_candidates(
             upper_ms.into(),
             limit.into(),
             from_ms.into(),
+            excluded.threads_json().to_owned().into(),
+            excluded.roots_json().to_owned().into(),
+            transcripts.threads_json().to_owned().into(),
+            transcripts.roots_json().to_owned().into(),
         ];
         values.extend(
             patterns
@@ -1346,6 +1389,7 @@ pub(crate) fn search_candidates(
                     message: cached(&chan.channel_id, row)?,
                     search_text: row.get(10)?,
                     in_thread: row.get(11)?,
+                    transcript: row.get(12)?,
                 })
             })?
             .collect();
@@ -1367,26 +1411,43 @@ pub(crate) fn search_candidates(
 /// hold a `search_text` cut at its cap: the rows an index-driven search may have missed a term in,
 /// past the cap, without testing them (`#604 server-side-search`). The length of the column's
 /// bytes, which SQLite reads from the record without loading the text.
+/// `excluded` leaves with the search's own rows (`#3468`): a hidden system
+/// row past the cap isn't a hit this answer may have missed, since it
+/// wouldn't have handed the row out however the term landed.
 pub(crate) fn capped_rows(
     connection: &Connection,
     chan: &ChanKey,
     scope_sql: &str,
     from_ms: i64,
     below_ms: i64,
+    excluded: &Excluded,
 ) -> rusqlite::Result<usize> {
     let Some(chan_id) = chan_id(connection, chan)? else {
         return Ok(0);
     };
+    let (threads, roots) = super::layout::excluded_lists(excluded);
+    let excluded = super::layout::ExcludedSql {
+        threads: threads.as_deref(),
+        roots: roots.as_deref(),
+    };
+    let kept = excluded.kept(5, 6);
     let floor = i64::try_from(super::search_text::MAX_BYTES).unwrap_or(i64::MAX) - 4;
     let count: i64 = connection.query_row(
         &format!(
             "SELECT COUNT(*) FROM message m
              WHERE m.chan = ?1 AND m.created_ms >= ?2 AND m.created_ms < ?3
-               AND length(CAST(m.search_text AS BLOB)) >= ?4
+               AND length(CAST(m.search_text AS BLOB)) >= ?4 AND {kept}
                AND EXISTS (SELECT 1 FROM message_scope s
                            WHERE s.row_id = m.row_id AND s.chan = ?1 AND ({scope_sql}))"
         ),
-        params![chan_id, from_ms, below_ms, floor],
+        params![
+            chan_id,
+            from_ms,
+            below_ms,
+            floor,
+            excluded.threads_json(),
+            excluded.roots_json()
+        ],
         |row| row.get(0),
     )?;
     Ok(usize::try_from(count).unwrap_or(0))

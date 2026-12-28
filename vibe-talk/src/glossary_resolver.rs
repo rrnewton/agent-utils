@@ -2206,6 +2206,10 @@ async fn glossary_retrieval(
                 tz: None,
                 below_ms: None,
                 limit: Some(limit),
+                // Evidence never comes from infrastructure (`#3468`): a
+                // definition answer teaches the glossary only through
+                // the thread recorded for its question.
+                include_system: false,
             },
         )
         .await
@@ -3384,7 +3388,9 @@ pub struct ExtractedDefinition {
 /// never find the answer at all. Reading the thread needs no flag,
 /// because the question itself names where the answer belongs. A
 /// question nothing can place in such a thread keeps the term search,
-/// with system hits dropped from what it found, so infrastructure only
+/// which hides system traffic in its SQL now (`#3468`) and still has its
+/// hits checked against the rows in hand, since a root only the hub holds
+/// can class a reply the copy's evidence couldn't. Infrastructure only
 /// ever teaches the glossary through the thread recorded for it.
 ///
 /// # Errors
@@ -3448,6 +3454,7 @@ pub async fn extract_reply(
                         tz: None,
                         below_ms,
                         limit: Some(50),
+                        include_system: false,
                     },
                 )
                 .await

@@ -4131,14 +4131,14 @@
       "description": "`GET /api/v1/channels/{id}/search` and `GET /api/v1/search`: what the server's own copy of\neach channel holds that matches a query, and how far back that search reached. `#605\nserver-side-search`; see [`crate::server_search`].",
       "properties": {
         "hits": {
-          "description": "Matching messages, newest first, across every channel searched: those created from\n`resume_below_ms` (or the oldest held) up to the search's start. Rendered as a timeline\npage's messages are, each carrying the observation that put it in the server's copy.\nTranscript hits are NOT here: they ride in `transcript_hits`, apart\nfrom the raw feed (`#1608 agent-transcripts-timeline`).",
+          "description": "Matching messages, newest first, across every channel searched: those created from\n`resume_below_ms` (or the oldest held) up to the search's start, up to the limit asked\nfor on a whole millisecond. Rendered as a timeline page's messages are, each carrying\nthe observation that put it in the server's copy. This server's own system messages\naren't here unless the caller asked with `include_system=true` (`#3468`), in which case\nthey stand where they stand, marked, and take slots like anything else asked for; hidden,\nthey leave in the SQL before the budget and the limit. Transcript hits are NOT here\neither way: they ride in `transcript_hits`, apart from the raw feed (`#1608\nagent-transcripts-timeline`), and a thread with a system row isn't a transcript however\na copy of one of its replies classes it.",
           "items": {
             "$ref": "#/$defs/Message"
           },
           "type": "array"
         },
         "resume_below_ms": {
-          "description": "Where the next answer continues, as `below`: every message the server holds of every\nchannel searched, created from here up, was tested. Absent when every channel's search\nreached the oldest message held.",
+          "description": "Where the next answer continues, as `below`: every message the server holds of every\nchannel searched that the system exclusion left standing, created from here up, was\ntested, so a continuation skips no ordinary hit and repeats none. The transcript\nbucket's own cap is the named exception on `transcript_hits`. Absent when every\nchannel's search reached the oldest message held.",
           "format": "int64",
           "type": [
             "integer",
@@ -4153,7 +4153,7 @@
           "type": "array"
         },
         "transcript_hits": {
-          "description": "Matching transcript messages, newest first, kept apart from `hits`:\nsearch hides them by default and the page reveals them only behind\nthe Agent Transcripts bucket chip (`#1608`, owner 145/146).",
+          "description": "Matching transcript messages, newest first, kept apart from `hits`:\nsearch hides them by default and the page reveals them only behind\nthe Agent Transcripts bucket chip (`#1608`, owner 145/146). The\nbucket takes the limit again of its own (`#3468`), on its own whole\nmillisecond and inside the stretch `resume_below_ms` vouches for, so\na trace can't spend an ordinary hit's slot. Its cap doesn't move\nwhere the search resumes, though: older transcript matches inside a\nvouched stretch aren't carried, and a continuation below that\nstretch doesn't revisit them.",
           "items": {
             "$ref": "#/$defs/Message"
           },
@@ -4188,7 +4188,7 @@
           ]
         },
         "capped": {
-          "description": "Messages tested whose index text was cut at its cap: a term only past it is not found.",
+          "description": "Rows in the stretch searched whose index text was cut at its cap,\nwhere the exclusion left them standing: a term only past it is not\nfound, and a hidden system row there isn't a hit the answer may\nhave missed (`#3468`).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -4206,7 +4206,7 @@
           ]
         },
         "examined": {
-          "description": "Messages tested.",
+          "description": "Messages tested. Hidden system traffic isn't among them (`#3468`):\nit leaves in the SQL before the budget, on the scan and the index\nalike.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -4224,7 +4224,7 @@
           ]
         },
         "partial": {
-          "description": "Messages held only as a live event brought them, matched on that text and never handed\nout as hits.",
+          "description": "Messages tested that are held only as a live event brought them.\nA match on such text is never handed out, since it may be a snippet,\nand counts in `withheld` without taking a slot.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -4245,7 +4245,7 @@
           ]
         },
         "searched_back_to_ms": {
-          "description": "How far back every message the server holds of the view was both held and tested: the\noldest creation time from which that is true, up to the search's start. Absent where the\nserver's coverage vouches for nothing, or the search stopped above it.",
+          "description": "How far back every message the server holds of the view that the\nsystem exclusion left standing was both held and tested: the\noldest creation time from which that is true, up to the search's start. Absent where the\nserver's coverage vouches for nothing, or the search stopped above it.",
           "format": "int64",
           "type": [
             "integer",
@@ -4254,7 +4254,7 @@
         },
         "stale": {
           "default": 0,
-          "description": "Matching hits handed out though not seen since the channel's latest dropped update:\neach may be stale, the drop may have been its edit or deletion (`#1533\nvibe-talk-record-completeness`). Handed out flagged, never hidden: the drop names no\nrow, and hiding every older row makes the record incomplete. Defaulted so an answer\nfrom a server without it still validates.",
+          "description": "Matching hits handed out in either partition though not seen since the channel's latest dropped update:\neach may be stale, the drop may have been its edit or deletion (`#1533\nvibe-talk-record-completeness`). Handed out flagged, never hidden: the drop names no\nrow, and hiding every older row makes the record incomplete. Defaulted so an answer\nfrom a server without it still validates.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -4283,7 +4283,7 @@
           "type": "boolean"
         },
         "withheld": {
-          "description": "Matching replies left out because their thread is in doubt.",
+          "description": "Matching rows left out of both partitions because a serve wouldn't\nhand them out: a reply whose thread is in doubt, or a text only a\nlive event brought. Neither takes a slot (`#3468`), beyond a thread\nthat falls into doubt while the read itself runs.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

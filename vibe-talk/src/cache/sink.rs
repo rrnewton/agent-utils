@@ -3211,6 +3211,8 @@ impl Sink {
             day_start_ms: ask.day_start_ms,
             pinned_ids: ask.pinned_ids,
             manual_labels: ask.manual_labels,
+            excluded: ask.excluded,
+            transcripts: ask.transcripts,
         };
         let outcome = cache
             .search(&chan, &request)
@@ -6577,6 +6579,8 @@ mod tests {
                 day_start_ms: &day_start,
                 pinned_ids: &pinned_ids,
                 manual_labels: &manual_labels,
+                excluded: &Excluded::default(),
+                transcripts: &Excluded::default(),
             },
         )
     }
@@ -6934,6 +6938,8 @@ mod tests {
                     day_start_ms: &day_start,
                     pinned_ids: &pinned_ids,
                     manual_labels: &manual_labels,
+                    excluded: &Excluded::default(),
+                    transcripts: &Excluded::default(),
                 },
             )
             .expect("search serves while re-proving");

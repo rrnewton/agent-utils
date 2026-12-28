@@ -2993,6 +2993,11 @@ impl MessageCache {
             .cutoff_ms(&chan.channel_id, self.now_ms());
         let scope_key = request.view.horizon_scope().key();
         let memory_dropped_ms = self.last_drop_ms(chan);
+        // The blocks as the read begins, so `test_rows` can withhold a
+        // blocked reply without spending a slot on it (`#3468`). The map
+        // below asks again, since a thread can fall into doubt while the
+        // rows are being tested and safety outranks a full answer there.
+        let blocked_threads = self.blocked_threads(chan);
         // `#604 server-side-search`: the index drives only while every row's text is folded as the
         // query is, and only for terms every match must hold that are rare in the channel.
         let required = if self.search_text_current() && !request.query.is_empty() {
@@ -3020,6 +3025,8 @@ impl MessageCache {
                     (request.from_ms, request.below_ms),
                     &patterns,
                     request.budget,
+                    request.excluded,
+                    request.transcripts,
                 )?
             } else {
                 reader::search_rows(
@@ -3028,13 +3035,14 @@ impl MessageCache {
                     request.view.scope_sql(),
                     (request.from_ms, request.below_ms),
                     request.budget,
-                    &Excluded::default(),
+                    request.excluded,
+                    request.transcripts,
                 )?
             };
             let intervals = reader::coverage(&snapshot, chan, &scope_key)?;
             let head = reader::head(&snapshot, chan, &scope_key)?;
             let dropped_ms = reader::dropped_ms(&snapshot, chan)?.max(memory_dropped_ms);
-            let mut outcome = search::test_rows(rows, more, request);
+            let mut outcome = search::test_rows(rows, more, request, &blocked_threads);
             if indexed {
                 // The index offered no row whose term lies past the cap, so the rows it may have
                 // missed one in are counted over the whole stretch searched, not only those tested.
@@ -3044,6 +3052,7 @@ impl MessageCache {
                     request.view.scope_sql(),
                     outcome.resume_below_ms.unwrap_or(request.from_ms),
                     request.below_ms,
+                    request.excluded,
                 )?;
             }
             snapshot.finish()?;
@@ -3055,29 +3064,34 @@ impl MessageCache {
             // What a serve would not hand out is mostly not handed out here either (`#605
             // server-side-search`): a reply whose own thread is in doubt or being erased (the
             // scope read above is the view's, and a thread's block is its own), and a text only
-            // a push brought, which may be a snippet. A row not seen since the latest offer
+            // a push brought, which may be a snippet. `test_rows` decided
+            // both before the limit (`#3468`); this second look catches
+            // only a thread that fell into doubt while the read ran, where
+            // a short answer is the right price for not handing the reply
+            // out. A row not seen since the latest offer
             // dropped for the channel is handed out and flagged instead (`#1533
             // vibe-talk-record-completeness`): the drop was channel-wide and names no row, so
             // withholding every older row hides the owner's own prompts indefinitely (thread
             // scopes are re-read only when opened or backfilled), while the flag keeps the
             // staleness honest — the dropped offer may have been this row's edit or deletion.
-            let before = outcome.hits.len();
-            outcome.hits.retain(|hit| {
-                let thread_clear = hit
-                    .message
+            let clear = |hit: &CachedMessage| {
+                hit.message
                     .thread
                     .as_ref()
                     .filter(|thread| !thread.is_root)
                     .is_none_or(|thread| {
                         !self.scope_blocked(chan, &Scope::Thread(thread.id.clone()).key())
-                    });
-                thread_clear && !hit.content_partial
-            });
-            outcome.withheld = before - outcome.hits.len();
+                    })
+            };
+            let before = outcome.hits.len() + outcome.transcript_hits.len();
+            outcome.hits.retain(&clear);
+            outcome.transcript_hits.retain(&clear);
+            outcome.withheld += before - outcome.hits.len() - outcome.transcript_hits.len();
             outcome.dropped_ms = dropped_ms;
             outcome.stale = outcome
                 .hits
                 .iter()
+                .chain(&outcome.transcript_hits)
                 .filter(|hit| dropped_ms.is_some_and(|dropped| hit.observed_ms <= dropped))
                 .count();
             outcome
@@ -3111,6 +3125,7 @@ impl MessageCache {
                 (i64::MIN, i64::MAX),
                 budget,
                 excluded,
+                &Excluded::default(),
             )?;
             snapshot.finish()?;
             // `#2279`: the menu-added labels merged in as serving merges them, so a message
@@ -3159,6 +3174,7 @@ impl MessageCache {
                 view.scope_sql(),
                 (i64::MIN, i64::MAX),
                 budget,
+                &Excluded::default(),
                 &Excluded::default(),
             )?;
             snapshot.finish()?;

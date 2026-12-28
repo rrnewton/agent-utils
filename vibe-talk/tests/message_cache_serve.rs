@@ -13876,3 +13876,609 @@ async fn the_transcripts_index_first_lists_what_the_copy_already_classes() {
         }
     }
 }
+
+// --- `#3468`: search includes infrastructure only when asked ---------------
+
+/// One search partition's texts, newest first as the answer carries them.
+fn search_texts(body: &Value, field: &str) -> Vec<String> {
+    body[field]
+        .as_array()
+        .map(|hits| {
+            hits.iter()
+                .map(|hit| hit["content"].as_str().expect("content").to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A Slack copy whose classes nothing has recorded yet: ordinary hits
+/// below a trace the copy's whole rows class, a weekly thread its title
+/// classes, threadless roots of both kinds, and a placeholder on each side
+/// of the weekly thread. Internal reads fill it and Slack refuses from
+/// then on, so search is the first surface to derive any of it. The store
+/// is asserted empty rather than assumed to be, and `stored: false` is the
+/// deployment that has nowhere to remember a decision.
+async fn held_search_deployment(
+    tag: &str,
+    stored: bool,
+    owner_joined: bool,
+) -> (AppState, slack_fake::Fake, Arc<ManualClock>, TempDir) {
+    let mut fixture = slack_fake::FakeState::default();
+    let mut trace_root = slack_fake::profiled(
+        &slack_fake::ts(600, 0),
+        "ULIAISON1",
+        "liaison-bot",
+        "liaison's day, renamed",
+    );
+    trace_root["metadata"] = trace_meta("root", "2026-11-18");
+    fixture.history.insert(
+        SLACK_CH.to_owned(),
+        vec![
+            slack_fake::profiled(&slack_fake::ts(0, 0), "UADA00001", "Ada", "ordinary root"),
+            slack_fake::profiled(
+                &slack_fake::ts(60, 0),
+                "UADA00001",
+                "Ada",
+                "quokka ordinary one",
+            ),
+            slack_fake::profiled(
+                &slack_fake::ts(180, 0),
+                "UADA00001",
+                "Ada",
+                "quokka ordinary two",
+            ),
+            trace_root,
+            slack_fake::profiled(
+                &slack_fake::ts(900, 0),
+                slack_fake::SELF_USER,
+                "vibe-talk",
+                &vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
+            ),
+            slack_fake::profiled(
+                &slack_fake::ts(1200, 0),
+                slack_fake::SELF_USER,
+                "vibe-talk",
+                &vibe_talk::system_threads::glossary_definition_title("2026-12-28"),
+            ),
+            slack_fake::profiled(
+                &slack_fake::ts(1260, 0),
+                "ULIAISON1",
+                "liaison-bot",
+                "coordx main session trace, 2026-12-25 ET",
+            ),
+            slack_fake::profiled(
+                &slack_fake::ts(1320, 0),
+                "UADA00001",
+                "Ada",
+                "ordinary after",
+            ),
+        ],
+    );
+    slack_fake::add_reply_message(
+        &mut fixture,
+        SLACK_CH,
+        &slack_fake::ts(0, 0),
+        slack_fake::profiled(&slack_fake::ts(120, 0), SYSTEM_APP, "agent", "_Working…_"),
+    );
+    for n in [660, 720, 780] {
+        let mut entry = slack_fake::profiled(
+            &slack_fake::ts(n, 0),
+            "ULIAISON1",
+            "liaison-bot",
+            &format!("quokka trace entry {n}"),
+        );
+        entry["metadata"] = trace_meta("entry", "2026-11-18");
+        slack_fake::add_reply_message(&mut fixture, SLACK_CH, &slack_fake::ts(600, 0), entry);
+    }
+    for n in [960, 1020, 1080] {
+        let mut answer = slack_fake::profiled(
+            &slack_fake::ts(n, 0),
+            SYSTEM_APP,
+            "agent",
+            &format!("quokka definition answer {n}"),
+        );
+        if n == 1080 {
+            // A trace-classed reply in the weekly thread: the copy carries
+            // both classes, and the system row has to win or showing
+            // system messages would put the answer in the trace bucket.
+            answer["metadata"] = trace_meta("entry", "2026-12-21");
+        }
+        slack_fake::add_reply_message(&mut fixture, SLACK_CH, &slack_fake::ts(900, 0), answer);
+    }
+    slack_fake::add_reply_message(
+        &mut fixture,
+        SLACK_CH,
+        &slack_fake::ts(900, 0),
+        slack_fake::profiled(&slack_fake::ts(1140, 0), SYSTEM_APP, "agent", "_Working…_"),
+    );
+    if owner_joined {
+        slack_fake::add_reply_message(
+            &mut fixture,
+            SLACK_CH,
+            &slack_fake::ts(900, 0),
+            slack_fake::profiled(
+                &slack_fake::ts(1170, 0),
+                SYSTEM_OWNER,
+                "Ada Lovelace",
+                "quokka owner reply",
+            ),
+        );
+    }
+    let (mut state, fake, clock, dir) = slack_sequence_deployment_with(tag, fixture).await;
+    if !stored {
+        state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
+    }
+    fill_system_stage(
+        &state,
+        &clock,
+        &[
+            slack_fake::ts(0, 0),
+            slack_fake::ts(600, 0),
+            slack_fake::ts(900, 0),
+        ],
+    )
+    .await;
+    // Guards: the copy really holds the classed rows, and nothing recorded
+    // a class for either thread while filling it.
+    let channel = ChannelId(SLACK_CH.to_owned());
+    for at in [600, 780, 900, 1080, 1200, 1260] {
+        assert!(
+            state
+                .message_cache
+                .held_message(&channel, &system_id(at))
+                .await
+                .is_some(),
+            "the copy doesn't hold the row at {at}"
+        );
+    }
+    if stored {
+        assert!(stored_system(&state, &slack_fake::ts(900, 0))
+            .await
+            .is_none());
+        assert!(stored_transcript(&state, &slack_fake::ts(600, 0))
+            .await
+            .is_none());
+    }
+    rate_limit(&fake, "conversations.history");
+    rate_limit(&fake, "conversations.replies");
+    (state, fake, clock, dir)
+}
+
+#[tokio::test]
+async fn search_hides_system_without_spending_slots_and_shows_it_marked_when_asked() {
+    // `#3468`, search first in each deployment. The old search cut every
+    // channel to the limit, merged, and only then partitioned transcripts
+    // from a carried stamp or a store row, so the answers and entries
+    // newest here would have answered a limit of two with no ordinary hit
+    // at all — and system traffic would have stood in `hits` unasked.
+    for stored in [true, false] {
+        let tag = if stored {
+            "system-search"
+        } else {
+            "system-search-no-store"
+        };
+        let (state, _fake, _clock, _dir) = held_search_deployment(tag, stored, false).await;
+        let search = |query: &str, rest: &str| format!("{}&{rest}", search_path(SLACK_CH, query));
+
+        let hidden = ok(&state, &search("quokka", "limit=2"), READ_TOKEN).await;
+        assert_eq!(
+            hit_texts(&hidden),
+            ["quokka ordinary two", "quokka ordinary one"],
+            "stored {stored}: {hidden}"
+        );
+        assert_eq!(
+            search_texts(&hidden, "transcript_hits"),
+            ["quokka trace entry 780", "quokka trace entry 720"],
+            "stored {stored}: the bucket didn't take its own limit: {hidden}"
+        );
+        assert_eq!(
+            hidden["scopes"][0]["examined"], 9,
+            "stored {stored}: hidden rows were tested: {hidden}"
+        );
+        assert_eq!(
+            hidden["transcript_hits"][0]["thread"]["class"]["agent"], "liaison",
+            "stored {stored}: {hidden}"
+        );
+        // The next answer goes on below the ordinary cut, and finds the
+        // root the first one didn't test rather than repeating a hit.
+        let resume = hidden["resume_below_ms"].as_i64().expect("more below");
+        assert_eq!(resume, slack_ms(60), "stored {stored}: {hidden}");
+        let next = ok(
+            &state,
+            &search("quokka", &format!("limit=2&below={resume}")),
+            READ_TOKEN,
+        )
+        .await;
+        assert!(hit_texts(&next).is_empty(), "stored {stored}: {next}");
+        assert!(search_texts(&next, "transcript_hits").is_empty(), "{next}");
+
+        // Absent and `false` are one answer, and `=1` isn't a spelling.
+        let false_flag = ok(
+            &state,
+            &search("quokka", "limit=2&include_system=false"),
+            READ_TOKEN,
+        )
+        .await;
+        assert_eq!(false_flag, hidden, "stored {stored}");
+        let (status, body) = call(
+            &state,
+            &search("quokka", "limit=2&include_system=1"),
+            READ_TOKEN,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "stored {stored}: {body}");
+
+        // Shown, the answers take the slots where they stand, marked, and
+        // the stretch stops before any trace.
+        let shown = ok(
+            &state,
+            &search("quokka", "limit=2&include_system=true"),
+            READ_TOKEN,
+        )
+        .await;
+        assert_eq!(
+            hit_texts(&shown),
+            [
+                "quokka definition answer 1080",
+                "quokka definition answer 1020"
+            ],
+            "stored {stored}: {shown}"
+        );
+        assert!(
+            search_texts(&shown, "transcript_hits").is_empty(),
+            "{shown}"
+        );
+        for hit in shown["hits"].as_array().expect("hits") {
+            assert_eq!(
+                hit["thread"]["system"]["kind"], "glossary_definitions",
+                "stored {stored}: {hit}"
+            );
+            assert_eq!(hit["thread"]["system"]["source"], "title", "{hit}");
+            assert!(hit.get("noise").is_none(), "absent is false: {hit}");
+            assert!(
+                hit["thread"].get("class").is_none(),
+                "a trace class survived the system row: {hit}"
+            );
+            assert!(
+                hit["thread"].get("unread_count").is_none(),
+                "a shown system hit claimed read state: {hit}"
+            );
+        }
+        // Every channel at once takes the same flag.
+        let all = ok(
+            &state,
+            "/api/v1/search?q=quokka&tz=UTC&limit=2&include_system=true",
+            READ_TOKEN,
+        )
+        .await;
+        assert_eq!(hit_texts(&all), hit_texts(&shown), "stored {stored}: {all}");
+
+        // Room for everything: system and ordinary share `hits` in time
+        // order, and the bucket doesn't move.
+        let whole = ok(
+            &state,
+            &search("quokka", "limit=10&include_system=true"),
+            WRITE_TOKEN,
+        )
+        .await;
+        assert_eq!(
+            hit_texts(&whole),
+            [
+                "quokka definition answer 1080",
+                "quokka definition answer 1020",
+                "quokka definition answer 960",
+                "quokka ordinary two",
+                "quokka ordinary one",
+            ],
+            "stored {stored}: {whole}"
+        );
+        assert_eq!(search_texts(&whole, "transcript_hits").len(), 3, "{whole}");
+
+        // The threadless roots, by the titles that classed them, and the
+        // placeholders, judged from the same view that filtered the rows.
+        let titles = ok(&state, &search("glossary", "limit=10"), READ_TOKEN).await;
+        assert!(hit_texts(&titles).is_empty(), "stored {stored}: {titles}");
+        let titles = ok(
+            &state,
+            &search("glossary", "limit=10&include_system=true"),
+            READ_TOKEN,
+        )
+        .await;
+        assert_eq!(
+            hit_texts(&titles),
+            [
+                vibe_talk::system_threads::glossary_definition_title("2026-12-28"),
+                vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
+            ],
+            "stored {stored}: {titles}"
+        );
+        let session = ok(&state, &search("session", "limit=10"), READ_TOKEN).await;
+        assert!(hit_texts(&session).is_empty(), "stored {stored}: {session}");
+        assert_eq!(
+            search_texts(&session, "transcript_hits"),
+            ["coordx main session trace, 2026-12-25 ET"],
+            "stored {stored}: {session}"
+        );
+        let working = ok(&state, &search("Working", "limit=10"), READ_TOKEN).await;
+        assert_eq!(
+            working["hits"].as_array().expect("hits").len(),
+            1,
+            "{working}"
+        );
+        assert_eq!(working["hits"][0]["id"], system_id(120).0.as_str());
+        assert_eq!(working["hits"][0]["noise"], true, "{working}");
+        let working = ok(
+            &state,
+            &search("Working", "limit=10&include_system=true"),
+            READ_TOKEN,
+        )
+        .await;
+        let noise: Vec<(String, bool)> = working["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|hit| {
+                (
+                    hit["id"].as_str().expect("id").to_owned(),
+                    hit["noise"].as_bool().unwrap_or(false),
+                )
+            })
+            .collect();
+        assert_eq!(
+            noise,
+            [(system_id(1140).0, false), (system_id(120).0, true)],
+            "stored {stored}: {working}"
+        );
+
+        // A copy read records no class, whichever token asked, and the
+        // capability isn't this half's to flip.
+        if stored {
+            assert!(stored_system(&state, &slack_fake::ts(900, 0))
+                .await
+                .is_none());
+            assert!(stored_transcript(&state, &slack_fake::ts(600, 0))
+                .await
+                .is_none());
+        }
+        let config = ok(&state, "/api/v1/client-config", READ_TOKEN).await;
+        assert!(
+            config.get("system_messages_supported").is_none(),
+            "stored {stored}: search alone flipped the capability: {config}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_owner_reply_surfaces_the_weekly_thread_in_search_without_the_flag() {
+    // `#3468`. Surfacing is re-derived from the held replies where there's
+    // no store, and the search that derives it judges noise from the same
+    // view, so the placeholder inside the thread carries its flag on the
+    // first answer. The unanswered weekly root beside it stays hidden,
+    // which is what proves the reply did it rather than the flag leaking.
+    for stored in [true, false] {
+        let tag = if stored {
+            "system-search-surfaced"
+        } else {
+            "system-search-surfaced-no-store"
+        };
+        let (state, _fake, _clock, _dir) = held_search_deployment(tag, stored, true).await;
+        let body = ok(
+            &state,
+            &format!("{}&limit=10", search_path(SLACK_CH, "quokka")),
+            READ_TOKEN,
+        )
+        .await;
+        assert_eq!(
+            hit_texts(&body),
+            [
+                "quokka owner reply",
+                "quokka definition answer 1080",
+                "quokka definition answer 1020",
+                "quokka definition answer 960",
+                "quokka ordinary two",
+                "quokka ordinary one",
+            ],
+            "stored {stored}: {body}"
+        );
+        for hit in body["hits"].as_array().expect("hits") {
+            assert!(
+                hit["thread"].get("system").is_none(),
+                "stored {stored}: a surfaced hit kept its stamp: {hit}"
+            );
+        }
+        assert_eq!(search_texts(&body, "transcript_hits").len(), 3, "{body}");
+
+        let titles = ok(
+            &state,
+            &format!("{}&limit=10", search_path(SLACK_CH, "glossary")),
+            READ_TOKEN,
+        )
+        .await;
+        assert_eq!(
+            hit_texts(&titles),
+            [vibe_talk::system_threads::glossary_definition_title(
+                "2026-12-21"
+            )],
+            "stored {stored}: {titles}"
+        );
+        let working = ok(
+            &state,
+            &format!("{}&limit=10", search_path(SLACK_CH, "Working")),
+            READ_TOKEN,
+        )
+        .await;
+        let noise: Vec<(String, bool)> = working["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .map(|hit| {
+                (
+                    hit["id"].as_str().expect("id").to_owned(),
+                    hit["noise"].as_bool().unwrap_or(false),
+                )
+            })
+            .collect();
+        assert_eq!(
+            noise,
+            [(system_id(1140).0, true), (system_id(120).0, true)],
+            "stored {stored}: {working}"
+        );
+        if stored {
+            assert!(
+                stored_system(&state, &slack_fake::ts(900, 0))
+                    .await
+                    .is_none(),
+                "a read-scope search recorded the surfacing it derived"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_cant_answer_refuses_the_search_instead_of_showing_infrastructure() {
+    // `#3468`. Loading fails closed everywhere, and search is no
+    // exception worth making: guessing an empty classification would
+    // return the definition answers as ordinary work exactly when
+    // something's already wrong. The failure is one-shot, so the same
+    // search answering cleanly afterwards is the control.
+    let (mut state, _fake, _clock, _dir) =
+        held_search_deployment("system-search-store-down", true, false).await;
+    let store = Arc::new(vibe_talk::store::fake::FakeStore::new());
+    state.store = store.clone();
+    let channels = state.all_channels();
+    let ask = vibe_talk::server_search::Ask {
+        q: "quokka".to_owned(),
+        limit: Some(2),
+        ..Default::default()
+    };
+    // Directly, because `fail_next` fires on whatever operation comes
+    // first and a router built for the call would spend it elsewhere.
+    store.fail_next("the disk is gone");
+    let refused =
+        vibe_talk::server_search::search(&state, vibe_talk::auth::Scope::Read, channels, &ask)
+            .await;
+    assert!(
+        matches!(refused, Err(vibe_talk::ops::OpError::Store(_))),
+        "a store that can't answer searched anyway"
+    );
+
+    let uri = format!("{}&limit=2", search_path(SLACK_CH, "quokka"));
+    let body = ok(&state, &uri, READ_TOKEN).await;
+    assert_eq!(
+        hit_texts(&body),
+        ["quokka ordinary two", "quokka ordinary one"],
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_forum_name_classes_search_before_any_other_surface_reads_the_channel() {
+    // `#3468`, the Discord shape a title candidate can't see: the provider
+    // holds each thread's name apart from its first message, so only the
+    // held name classes the trace and the weekly thread. Search is the
+    // first HTTP read and there's no store, which is the half that used to
+    // depend on what the owner opened first.
+    use vibe_talk::chat::ChatClient as _;
+    let (mut state, fake, _store) = testing::state_with_store_from_toml(&testing::config_toml());
+    state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    fake.mark_thread_container(&channel);
+    let ordinary = fake
+        .open_thread(&channel, "Weekly planning", "plan here", None)
+        .await
+        .expect("the forum opens it");
+    fake.seed_thread_at(
+        &channel,
+        "someone",
+        "quokka ordinary reply",
+        &ordinary.id.0,
+        false,
+        Some(&ordinary.id),
+        None,
+    );
+    let trace = fake
+        .open_thread(
+            &channel,
+            "coordx main session trace, 2026-12-25 ET",
+            "first trace entry text",
+            None,
+        )
+        .await
+        .expect("the forum opens it");
+    fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "quokka forum trace entry",
+        &trace.id.0,
+        false,
+        Some(&trace.id),
+        None,
+    );
+    let weekly = fake
+        .open_thread(
+            &channel,
+            &vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
+            "definition requests",
+            None,
+        )
+        .await
+        .expect("the forum opens it");
+    fake.seed_thread_at(
+        &channel,
+        "agent-bot",
+        "quokka definition answer",
+        &weekly.id.0,
+        false,
+        Some(&weekly.id),
+        None,
+    );
+    let dir = TempDir::new("system-search-forum");
+    let clock = ManualClock::at(T0 + HOUR);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    fill_discord_trace(
+        &state,
+        &clock,
+        &[&ordinary.id.0, &trace.id.0, &weekly.id.0],
+        false,
+    )
+    .await;
+
+    let hidden = ok(
+        &state,
+        &format!("{}&limit=1", search_path(WRITE_CHANNEL, "quokka")),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(hit_texts(&hidden), ["quokka ordinary reply"], "{hidden}");
+    assert_eq!(
+        search_texts(&hidden, "transcript_hits"),
+        ["quokka forum trace entry"],
+        "{hidden}"
+    );
+    let shown = ok(
+        &state,
+        &format!(
+            "{}&limit=1&include_system=true",
+            search_path(WRITE_CHANNEL, "quokka")
+        ),
+        READ_TOKEN,
+    )
+    .await;
+    // The fake stamps every row with one snowflake millisecond, so a
+    // limit of one keeps the whole millisecond in each partition. The
+    // classification is this test's point; the slots are the Slack one's.
+    assert_eq!(
+        hit_texts(&shown),
+        ["quokka definition answer", "quokka ordinary reply"],
+        "{shown}"
+    );
+    assert_eq!(
+        shown["hits"][0]["thread"]["system"]["source"], "title",
+        "{shown}"
+    );
+    assert_eq!(
+        search_texts(&shown, "transcript_hits"),
+        ["quokka forum trace entry"],
+        "{shown}"
+    );
+}

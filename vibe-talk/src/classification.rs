@@ -629,23 +629,37 @@ impl Classification {
     #[must_use]
     pub fn excluded(&self, show_system: bool) -> Excluded {
         let mut excluded = self.excluded_system(show_system);
-        excluded.thread_ids.extend(self.transcript_thread_ids());
-        // A transcript's known root stands beside its thread, for the same
-        // reason a system root does: an unanswered root names no thread in
-        // the cache's column, and leaving the root ids to system alone let
-        // a trace root stand in a view its thread had left. The joins are
-        // what know it, since the store's transcript row doesn't carry a
-        // root.
-        excluded.root_message_ids.extend(
-            self.joins
-                .iter()
-                .filter(|(_, thread)| self.transcripts.contains_key(*thread))
-                .map(|(root, _)| root.clone()),
-        );
+        let transcripts = self.transcript_rows();
+        excluded.thread_ids.extend(transcripts.thread_ids);
         excluded
             .root_message_ids
-            .extend(self.transcript_root_only.keys().cloned());
+            .extend(transcripts.root_message_ids);
         excluded
+    }
+
+    /// The transcript threads and roots alone (`#3468`), in the shape a
+    /// cache query binds. Search partitions these into their own bucket
+    /// rather than leaving them out, and asking for `excluded(true)` there
+    /// would name the flag's side effect instead of the set it means.
+    ///
+    /// A transcript's known root stands beside its thread, for the same
+    /// reason a system root does: an unanswered root names no thread in
+    /// the cache's column, and leaving the root ids to system alone let
+    /// a trace root stand in a view its thread had left. The joins are
+    /// what know it, since the store's transcript row doesn't carry a
+    /// root.
+    #[must_use]
+    pub fn transcript_rows(&self) -> Excluded {
+        Excluded {
+            thread_ids: self.transcript_thread_ids(),
+            root_message_ids: self
+                .joins
+                .iter()
+                .filter(|(_, thread)| self.transcripts.contains_key(*thread))
+                .map(|(root, _)| root.clone())
+                .chain(self.transcript_root_only.keys().cloned())
+                .collect(),
+        }
     }
 
     /// What a surface holding the owner's own records leaves out: system

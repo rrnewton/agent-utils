@@ -3301,16 +3301,23 @@ declare namespace VibeTalk {
   interface SearchResponse {
     /**
      * Matching messages, newest first, across every channel searched: those created from
-     * `resume_below_ms` (or the oldest held) up to the search's start. Rendered as a timeline
-     * page's messages are, each carrying the observation that put it in the server's copy.
-     * Transcript hits are NOT here: they ride in `transcript_hits`, apart
-     * from the raw feed (`#1608 agent-transcripts-timeline`).
+     * `resume_below_ms` (or the oldest held) up to the search's start, up to the limit asked
+     * for on a whole millisecond. Rendered as a timeline page's messages are, each carrying
+     * the observation that put it in the server's copy. This server's own system messages
+     * aren't here unless the caller asked with `include_system=true` (`#3468`), in which case
+     * they stand where they stand, marked, and take slots like anything else asked for; hidden,
+     * they leave in the SQL before the budget and the limit. Transcript hits are NOT here
+     * either way: they ride in `transcript_hits`, apart from the raw feed (`#1608
+     * agent-transcripts-timeline`), and a thread with a system row isn't a transcript however
+     * a copy of one of its replies classes it.
      */
     hits: Message[];
     /**
      * Where the next answer continues, as `below`: every message the server holds of every
-     * channel searched, created from here up, was tested. Absent when every channel's search
-     * reached the oldest message held.
+     * channel searched that the system exclusion left standing, created from here up, was
+     * tested, so a continuation skips no ordinary hit and repeats none. The transcript
+     * bucket's own cap is the named exception on `transcript_hits`. Absent when every
+     * channel's search reached the oldest message held.
      */
     resume_below_ms?: number | null;
     /**
@@ -3320,7 +3327,13 @@ declare namespace VibeTalk {
     /**
      * Matching transcript messages, newest first, kept apart from `hits`:
      * search hides them by default and the page reveals them only behind
-     * the Agent Transcripts bucket chip (`#1608`, owner 145/146).
+     * the Agent Transcripts bucket chip (`#1608`, owner 145/146). The
+     * bucket takes the limit again of its own (`#3468`), on its own whole
+     * millisecond and inside the stretch `resume_below_ms` vouches for, so
+     * a trace can't spend an ordinary hit's slot. Its cap doesn't move
+     * where the search resumes, though: older transcript matches inside a
+     * vouched stretch aren't carried, and a continuation below that
+     * stretch doesn't revisit them.
      */
     transcript_hits?: Message[];
     /**
@@ -3344,7 +3357,10 @@ declare namespace VibeTalk {
      */
     as_of_ms?: number | null;
     /**
-     * Messages tested whose index text was cut at its cap: a term only past it is not found.
+     * Rows in the stretch searched whose index text was cut at its cap,
+     * where the exclusion left them standing: a term only past it is not
+     * found, and a hidden system row there isn't a hit the answer may
+     * have missed (`#3468`).
      */
     capped: number;
     /**
@@ -3357,7 +3373,9 @@ declare namespace VibeTalk {
      */
     dropped_ms?: number | null;
     /**
-     * Messages tested.
+     * Messages tested. Hidden system traffic isn't among them (`#3468`):
+     * it leaves in the SQL before the budget, on the scan and the index
+     * alike.
      */
     examined: number;
     /**
@@ -3371,8 +3389,9 @@ declare namespace VibeTalk {
      */
     held_from_ms?: number | null;
     /**
-     * Messages held only as a live event brought them, matched on that text and never handed
-     * out as hits.
+     * Messages tested that are held only as a live event brought them.
+     * A match on such text is never handed out, since it may be a snippet,
+     * and counts in `withheld` without taking a slot.
      */
     partial: number;
     /**
@@ -3390,13 +3409,14 @@ declare namespace VibeTalk {
      */
     resume_below_ms?: number | null;
     /**
-     * How far back every message the server holds of the view was both held and tested: the
+     * How far back every message the server holds of the view that the
+     * system exclusion left standing was both held and tested: the
      * oldest creation time from which that is true, up to the search's start. Absent where the
      * server's coverage vouches for nothing, or the search stopped above it.
      */
     searched_back_to_ms?: number | null;
     /**
-     * Matching hits handed out though not seen since the channel's latest dropped update:
+     * Matching hits handed out in either partition though not seen since the channel's latest dropped update:
      * each may be stale, the drop may have been its edit or deletion (`#1533
      * vibe-talk-record-completeness`). Handed out flagged, never hidden: the drop names no
      * row, and hiding every older row makes the record incomplete. Defaulted so an answer
@@ -3435,7 +3455,10 @@ declare namespace VibeTalk {
      */
     whole: boolean;
     /**
-     * Matching replies left out because their thread is in doubt.
+     * Matching rows left out of both partitions because a serve wouldn't
+     * hand them out: a reply whose thread is in doubt, or a text only a
+     * live event brought. Neither takes a slot (`#3468`), beyond a thread
+     * that falls into doubt while the read itself runs.
      */
     withheld: number;
   }

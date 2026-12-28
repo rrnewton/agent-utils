@@ -32,6 +32,7 @@ use rusqlite::{params, Connection, OptionalExtension as _};
 
 use super::coverage::Horizon;
 use super::rows::{CachedMessage, Scope};
+use crate::classification::Excluded;
 use crate::search_query::{Day, Node, Query, Subject};
 
 /// Rare terms: the index first. Bind `:q`, `:chan`, `:from_ms`, `:before_ms`, `:limit`.
@@ -255,8 +256,10 @@ pub struct SearchRequest<'a> {
     /// Only rows created before this provider time (exclusive): the page's loaded floor, and
     /// (`#2425`) the query's `before:` day.
     pub below_ms: i64,
-    /// Stop after this many hits (more when the last hit shares its millisecond with others:
-    /// a search always stops on a whole millisecond). Zero tests nothing.
+    /// Stop after this many hits in `hits` (more when the last hit shares its millisecond
+    /// with others: a search always stops on a whole millisecond). Transcript hits take
+    /// the same count of their own and never stop the stretch, while a withheld match
+    /// takes no slot in either partition (`#3468`). Zero tests nothing.
     pub limit: usize,
     /// Stop after testing about this many rows (more when rows share the last one's millisecond).
     /// Zero tests nothing.
@@ -269,19 +272,45 @@ pub struct SearchRequest<'a> {
     /// The channel's labels added from message menus, by message id (`#2279`), merged with
     /// the text-derived ones as serving merges them.
     pub manual_labels: &'a std::collections::HashMap<String, Vec<String>>,
+    /// Threads and roots the search leaves out in SQL, before its budget and
+    /// limit (`#3468`): hidden system traffic, in the caller's resolved
+    /// classification. Empty where the caller asked to include it, since a
+    /// shown system hit stands in `hits` where it stands and may take a slot.
+    pub excluded: &'a Excluded,
+    /// The transcript threads and roots whose matches ride apart in
+    /// [`SearchOutcome::transcript_hits`] (`#3468`). The SQL names a row from
+    /// the same three places the exclusion does — its thread column, the
+    /// thread its `extra` names, or a thread record naming it the root — so
+    /// a root the message's own copy can't place doesn't leak into `hits`
+    /// merely because Rust couldn't see the join.
+    pub transcripts: &'a Excluded,
 }
 
 /// What a search of the cache found, and how far it can vouch for its absence of hits.
 #[derive(Clone, Debug)]
 pub struct SearchOutcome {
     /// Matching rows, newest first, that may be handed out: see `withheld` for the rest.
+    /// Transcript matches aren't here.
     pub hits: Vec<CachedMessage>,
+    /// The newest transcript matches in the stretch this search tested,
+    /// newest first and capped at the request's limit on a whole millisecond
+    /// of their own (`#3468`). Their cap doesn't move `resume_below_ms`,
+    /// which follows `hits` and the budget as it always has, so older
+    /// transcript matches inside a vouched stretch aren't carried and a
+    /// continuation below that stretch doesn't revisit them. That price is
+    /// what keeps a term only a trace says from answering with the whole
+    /// budget of entries, while the bucket still can't spend an ordinary
+    /// hit's slot.
+    pub transcript_hits: Vec<CachedMessage>,
     /// Rows tested.
     pub examined: usize,
-    /// Where to continue: every row held in `[resume_below_ms, below_ms)` was tested, and older
-    /// ones were not. A search stops only on a whole millisecond, so a continuation with
-    /// `below_ms = resume_below_ms` skips nothing and repeats nothing. `None` when the search
-    /// reached the oldest row the view holds.
+    /// Where to continue: every row the exclusion left standing in
+    /// `[resume_below_ms, below_ms)` was tested, and older ones were not. A
+    /// search stops only on a whole millisecond, so a continuation with
+    /// `below_ms = resume_below_ms` skips no row of `hits` and repeats none;
+    /// the transcript bucket's own cap is the one named exception on
+    /// [`Self::transcript_hits`]. `None` when the search reached the oldest
+    /// row the view holds.
     pub resume_below_ms: Option<i64>,
     /// Rows whose `search_text` was cut at its cap: a term only past the cap is not found in them.
     /// Of the rows tested on a scan; of every row in the stretch searched when the index drove,
@@ -294,14 +323,14 @@ pub struct SearchOutcome {
     /// Whether the full-text index chose the candidates (`#604 server-side-search`): every row the
     /// query could match was among them, so `examined` counts candidates, not every row.
     pub indexed: bool,
-    /// Matching rows left out of `hits` because a serve would not hand them out (`#605
+    /// Matching rows left out of both partitions because a serve would not hand them out (`#605
     /// server-side-search`): a reply whose thread is in doubt or being erased, or a text only a
     /// push brought. A row not seen since the latest offer dropped for the channel is NOT left
     /// out (`#1533 vibe-talk-record-completeness`): it is handed out and counted in `stale`,
     /// because a channel-wide drop says some row of the channel may be stale, never which one,
     /// and hiding every older row makes the record of the owner's prompts incomplete.
     pub withheld: usize,
-    /// Matching rows handed out in `hits` though not seen since the latest offer dropped for
+    /// Matching rows handed out in either partition though not seen since the latest offer dropped for
     /// the channel: each may be stale (the drop may have been its edit or deletion). Zero when
     /// no offer was dropped, or every hit was seen since.
     pub stale: usize,
@@ -337,7 +366,8 @@ pub struct SearchAsk<'a> {
     pub from_ms: i64,
     /// Only rows created before this provider time (exclusive).
     pub below_ms: i64,
-    /// Stop after this many hits, on a whole millisecond.
+    /// Stop after this many hits in `hits`, on a whole millisecond. See
+    /// [`SearchRequest::limit`] for the transcript bucket's own count.
     pub limit: usize,
     /// Stop after testing about this many rows.
     pub budget: usize,
@@ -347,6 +377,12 @@ pub struct SearchAsk<'a> {
     pub pinned_ids: &'a std::collections::HashSet<String>,
     /// The channel's menu labels (`#2279`). See [`SearchRequest::manual_labels`].
     pub manual_labels: &'a std::collections::HashMap<String, Vec<String>>,
+    /// Hidden system traffic to leave out in SQL (`#3468`). See
+    /// [`SearchRequest::excluded`].
+    pub excluded: &'a Excluded,
+    /// Transcripts to partition apart (`#3468`). See
+    /// [`SearchRequest::transcripts`].
+    pub transcripts: &'a Excluded,
 }
 
 /// One channel's copy searched: what was found, over which view, and how far the server's walk
@@ -408,14 +444,23 @@ impl SearchRefusal {
 
 /// Test `rows` (newest first, as [`super::reader::search_rows`] lists them: ending on a whole
 /// millisecond) against the request, stopping at its limit on a whole millisecond; `more` says
-/// whether older rows remained past the budget.
+/// whether older rows remained past the budget, and `blocked_threads` names
+/// the threads whose replies a serve wouldn't hand out when the read began.
+///
+/// Only a hit that stands in `hits` can stop the stretch (`#3468`). A
+/// transcript match rides in the bucket under its own cap, and a partial or
+/// blocked match counts as withheld, so neither spends a slot the ordinary
+/// hits below it needed. Hidden system traffic isn't in `rows` at all,
+/// because the SQL left it out before the budget.
 pub(crate) fn test_rows(
     rows: Vec<super::reader::SearchRow>,
     more: bool,
     request: &SearchRequest<'_>,
+    blocked_threads: &std::collections::HashSet<String>,
 ) -> SearchOutcome {
     let mut outcome = SearchOutcome {
         hits: Vec::new(),
+        transcript_hits: Vec::new(),
         examined: 0,
         resume_below_ms: None,
         capped: 0,
@@ -469,7 +514,33 @@ pub(crate) fn test_rows(
         // `#1853`: the built-in label reads the caller's pin set for the channel.
         .with_pinned(request.pinned_ids.contains(message.id.as_str()));
         if request.query.matches(&subject, request.day_start_ms) {
-            outcome.hits.push(row.message);
+            // What a serve wouldn't hand out, decided here rather than
+            // after the limit (`#3468`): a reply whose thread is in doubt
+            // or being erased, or a text only a push brought. The cache
+            // asks the blocks again once the read lands, since a thread
+            // can fall into doubt while the rows are being tested.
+            let withheld = row.message.content_partial
+                || message
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_root && blocked_threads.contains(&thread.id));
+            if withheld {
+                outcome.withheld += 1;
+            } else if row.transcript {
+                // The bucket's own cap, on its own whole millisecond. Past
+                // it the search keeps testing, because the ordinary hits
+                // below a trace are still this answer's to find.
+                if outcome.transcript_hits.len() < request.limit
+                    || outcome
+                        .transcript_hits
+                        .last()
+                        .is_some_and(|last| last.created_ms == created_ms)
+                {
+                    outcome.transcript_hits.push(row.message);
+                }
+            } else {
+                outcome.hits.push(row.message);
+            }
         }
     }
     if outcome.examined < total || more {

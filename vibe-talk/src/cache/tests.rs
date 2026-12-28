@@ -5530,6 +5530,8 @@ fn a_cache_search_matches_with_the_shared_language_and_says_how_far_back_it_look
             day_start_ms: &day,
             pinned_ids: &std::collections::HashSet::new(),
             manual_labels: &std::collections::HashMap::new(),
+            excluded: &Excluded::default(),
+            transcripts: &Excluded::default(),
         };
         fx.cache
             .search(&fx.chan, &request)
@@ -5636,6 +5638,8 @@ fn a_search_finds_a_reply_observed_before_a_channel_drop_and_flags_it_stale() {
         day_start_ms: &day,
         pinned_ids: &std::collections::HashSet::new(),
         manual_labels: &std::collections::HashMap::new(),
+        excluded: &Excluded::default(),
+        transcripts: &Excluded::default(),
     };
     let clean = fx
         .cache
@@ -5714,6 +5718,8 @@ fn a_cache_search_takes_rare_terms_from_the_index_once_every_text_is_folded() {
             day_start_ms: &day,
             pinned_ids: &std::collections::HashSet::new(),
             manual_labels: &std::collections::HashMap::new(),
+            excluded: &Excluded::default(),
+            transcripts: &Excluded::default(),
         };
         fx.cache
             .search(&fx.chan, &request)
@@ -5817,6 +5823,8 @@ fn a_dated_cache_search_never_reads_a_row_outside_its_window_on_either_path() {
             day_start_ms: &day,
             pinned_ids: &std::collections::HashSet::new(),
             manual_labels: &std::collections::HashMap::new(),
+            excluded: &Excluded::default(),
+            transcripts: &Excluded::default(),
         };
         fx.cache
             .search(&fx.chan, &request)
@@ -5901,6 +5909,8 @@ fn a_cache_search_for_label_pinned_reads_the_pin_set_alone() {
             day_start_ms: &day,
             pinned_ids: &pins,
             manual_labels: &std::collections::HashMap::new(),
+            excluded: &Excluded::default(),
+            transcripts: &Excluded::default(),
         };
         fx.cache
             .search(&fx.chan, &request)
@@ -5949,6 +5959,8 @@ fn a_cache_search_horizon_stops_at_the_age_limit() {
             day_start_ms: &day,
             pinned_ids: &std::collections::HashSet::new(),
             manual_labels: &std::collections::HashMap::new(),
+            excluded: &Excluded::default(),
+            transcripts: &Excluded::default(),
         };
         fx.cache
             .search(&fx.chan, &request)
@@ -5995,6 +6007,8 @@ fn a_cache_search_stops_only_on_a_whole_millisecond() {
             day_start_ms: &day,
             pinned_ids: &std::collections::HashSet::new(),
             manual_labels: &std::collections::HashMap::new(),
+            excluded: &Excluded::default(),
+            transcripts: &Excluded::default(),
         };
         fx.cache
             .search(&fx.chan, &request)
@@ -6010,6 +6024,246 @@ fn a_cache_search_stops_only_on_a_whole_millisecond() {
         assert_eq!(ids, vec!["d".to_owned()], "limit {limit}, budget {budget}");
         assert_eq!(second.resume_below_ms, None);
     }
+}
+
+#[tokio::test]
+async fn a_classed_search_spends_its_budget_and_slots_only_on_what_it_hands_out() {
+    // `#3468`, on both search paths. Nothing here hands the search a class
+    // it didn't earn: the copy holds a weekly title, a trace whose whole
+    // rows carry its class beside a renamed root, and threadless roots of
+    // both kinds, and `classification_from_copy` derives every set the
+    // request binds. The definition answers stand newest, so a filter
+    // after either the budget or the limit would show immediately.
+    use super::search::{SearchRequest, SearchView};
+    let fx = Fixture::new("cache-search-classed");
+    let at = |n: i64| T0 + n * 1_000;
+    fx.clock.set(at(800));
+    let class = carried_class("liaison");
+    let reply_in = |id: &str, thread: &str, root: &str, content: &str, when: i64| {
+        let mut row = reply(id, thread, content, when);
+        row.thread.as_mut().expect("thread").root_message_id = Some(mid(root));
+        row
+    };
+    let mut rows: Vec<Message> = (1..=600_i64)
+        .map(|n| message(&format!("f{n}"), "ada", &format!("body number {n}"), at(n)))
+        .collect();
+    rows.extend([
+        message("o1", "ada", "quokkacrossing one", at(700)),
+        message("o2", "ada", "quokkacrossing two", at(701)),
+        classed(
+            threaded_root("trace-root", "trace", "liaison's day, renamed", at(702), 3),
+            class.clone(),
+        ),
+        threaded_root(
+            "blocked-root",
+            "blocked",
+            "ordinary blocked root",
+            at(706),
+            1,
+        ),
+        threaded_root(
+            "weekly-root",
+            "weekly",
+            &crate::system_threads::glossary_definition_title("2026-12-21"),
+            at(709),
+            4,
+        ),
+        // Threadless roots of both kinds, newest of all: no thread column,
+        // no record, and only their own titles to class them by.
+        message(
+            "weekly-bare",
+            "vibe-talk",
+            &crate::system_threads::glossary_definition_title("2026-12-28"),
+            at(714),
+        ),
+        message(
+            "trace-bare",
+            "liaison",
+            "coordx main session trace, 2026-12-25 ET",
+            at(715),
+        ),
+    ]);
+    fx.list(rows, at(800), Some(newest_proof(ListStart::At(at(1)))));
+    fx.list_scope(
+        Scope::Thread("trace".to_owned()),
+        (703..=705_i64)
+            .map(|n| {
+                classed(
+                    reply_in(
+                        &format!("trace-{n}"),
+                        "trace",
+                        "trace-root",
+                        &format!("quokkacrossing entry {n}"),
+                        at(n),
+                    ),
+                    class.clone(),
+                )
+            })
+            .collect(),
+        at(800),
+        Some(newest_proof(ListStart::ScopeStart)),
+    );
+    fx.list_scope(
+        Scope::Thread("blocked".to_owned()),
+        vec![reply_in(
+            "blocked-reply",
+            "blocked",
+            "blocked-root",
+            "quokkacrossing in doubt",
+            at(707),
+        )],
+        at(800),
+        Some(newest_proof(ListStart::ScopeStart)),
+    );
+    let mut answers: Vec<Message> = (710..=712_i64)
+        .map(|n| {
+            reply_in(
+                &format!("answer-{n}"),
+                "weekly",
+                "weekly-root",
+                &format!("quokkacrossing answer {n}"),
+                at(n),
+            )
+        })
+        .collect();
+    // Past the index text's cap, and newest in the weekly thread, so a
+    // shown search may have missed it and a hidden one mayn't claim it.
+    answers.push(reply_in(
+        "answer-capped",
+        "weekly",
+        "weekly-root",
+        &format!("{} quokkacrossing", "filler ".repeat(1_400)),
+        at(713),
+    ));
+    fx.list_scope(
+        Scope::Thread("weekly".to_owned()),
+        answers,
+        at(800),
+        Some(newest_proof(ListStart::ScopeStart)),
+    );
+    fx.offer(
+        &fx.chan,
+        Observation::Push {
+            push: Push::Upsert {
+                message: Box::new(Incoming::new(
+                    message("partial-hit", "ada", "quokkacrossing snippet", at(708)),
+                    Scope::Main,
+                )),
+                update: false,
+                partial: true,
+            },
+            observed_ms: at(800),
+        },
+    );
+    fx.cache
+        .block_scope(&fx.chan, &Scope::Thread("blocked".to_owned()));
+    fx.cache.maintain(Maintenance::RebuildSearchText);
+    assert!(fx.cache.quiesce_blocking(fixtures::QUIESCE_BACKSTOP));
+    assert!(fx.cache.search_text_current());
+
+    let view = classification_from_copy(&fx).await;
+    assert!(
+        view.is_system("weekly"),
+        "the copy didn't class the weekly thread"
+    );
+    assert!(
+        view.is_transcript("trace"),
+        "the copy didn't class the trace"
+    );
+    assert!(
+        view.excluded_system(false).contains_root("weekly-bare"),
+        "the threadless weekly root isn't in the hidden set"
+    );
+    assert!(
+        view.transcript_rows().contains_root("trace-bare"),
+        "the threadless trace root isn't in the transcript set"
+    );
+    let hidden = view.excluded_system(false);
+    let shown = view.excluded_system(true);
+    let transcripts = view.transcript_rows();
+    let day = |d: crate::search_query::Day| d.start_ms_at_offset(0);
+    let search = |query: &str, limit: usize, budget: usize, excluded: &Excluded| {
+        let query = crate::search_query::parse(query);
+        let request = SearchRequest {
+            query: &query,
+            view: SearchView::All,
+            from_ms: i64::MIN,
+            below_ms: i64::MAX,
+            limit,
+            budget,
+            day_start_ms: &day,
+            pinned_ids: &std::collections::HashSet::new(),
+            manual_labels: &std::collections::HashMap::new(),
+            excluded,
+            transcripts: &transcripts,
+        };
+        fx.cache
+            .search(&fx.chan, &request)
+            .served()
+            .expect("served")
+    };
+    let hit_ids = |hits: &[CachedMessage]| -> Vec<String> {
+        hits.iter().map(|h| h.message.id.0.clone()).collect()
+    };
+
+    // The index path. Hidden, the limit fills with ordinary hits below
+    // every classed and withheld match, and the traces take their own two.
+    let found = search("quokkacrossing", 2, 100, &hidden);
+    assert!(found.indexed, "the rare term didn't take the index");
+    assert_eq!(hit_ids(&found.hits), ids(&["o2", "o1"]));
+    assert_eq!(
+        hit_ids(&found.transcript_hits),
+        ids(&["trace-705", "trace-704"])
+    );
+    assert_eq!(
+        (found.examined, found.withheld, found.capped),
+        (7, 2, 0),
+        "a hidden candidate was tested, a withheld match took a slot, or \
+         the capped answer counted as a hit the answer may have missed"
+    );
+    // Shown, the answers stand where they stand and take the slots, so the
+    // stretch stops before any trace and the capped answer counts.
+    let found = search("quokkacrossing", 2, 100, &shown);
+    assert!(found.indexed);
+    assert_eq!(hit_ids(&found.hits), ids(&["answer-712", "answer-711"]));
+    assert!(found.transcript_hits.is_empty(), "{found:?}");
+    assert_eq!((found.examined, found.withheld, found.capped), (2, 0, 1));
+    assert_eq!(found.resume_below_ms, Some(at(711)));
+    // The budget is rows the answer may hand out, on the index too: three
+    // candidates reach past the whole weekly thread.
+    let found = search("quokkacrossing", 10, 3, &hidden);
+    assert!(found.indexed);
+    assert_eq!((found.examined, found.withheld), (3, 2));
+    assert_eq!(hit_ids(&found.transcript_hits), ids(&["trace-705"]));
+    assert_eq!(found.resume_below_ms, Some(at(705)));
+
+    // The scan answers the same way, threadless trace root tested and all.
+    let found = search("quokkacrossing OR nothinglikeit", 2, 1_000, &hidden);
+    assert!(!found.indexed, "an OR has no term every match must hold");
+    assert_eq!(hit_ids(&found.hits), ids(&["o2", "o1"]));
+    assert_eq!(
+        hit_ids(&found.transcript_hits),
+        ids(&["trace-705", "trace-704"])
+    );
+    assert_eq!(found.withheld, 2);
+    let found = search("quokkacrossing OR nothinglikeit", 10, 3, &hidden);
+    assert!(!found.indexed);
+    assert_eq!(
+        found.resume_below_ms,
+        Some(at(707)),
+        "three scanned rows didn't reach past the weekly thread to the blocked reply"
+    );
+
+    // The threadless roots, by the titles that classed them. A hidden
+    // weekly root isn't even a candidate, and a trace root nobody can
+    // place from its own copy still rides in the bucket.
+    let found = search("glossary", 10, 100, &hidden);
+    assert!(found.hits.is_empty() && found.examined == 0, "{found:?}");
+    let found = search("glossary", 10, 100, &shown);
+    assert_eq!(hit_ids(&found.hits), ids(&["weekly-bare", "weekly-root"]));
+    let found = search("session", 10, 100, &hidden);
+    assert!(found.hits.is_empty(), "{found:?}");
+    assert_eq!(hit_ids(&found.transcript_hits), ids(&["trace-bare"]));
 }
 
 // ---- around reads: `#2426 vibe-talk-sparse-loading-program`, slice A ---------------------------

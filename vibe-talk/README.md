@@ -8180,11 +8180,17 @@ this channel's older history next (`#602 history-settings-and-limits`' prioritiz
 service's pace; the line says how far back it has got, the server's copy is searched again each time it
 grows, and the button becomes **Stop gathering older history** until the walk is done or you stop it.
 
-The routes are `GET /api/v1/channels/{id}/search?q=&tz=&below=&limit=` and `GET /api/v1/search?q=...`
-(read scope; a read token's answer says the copy was not searched). Each answers with the hits,
-rendered as a timeline's messages are, and per channel how far back the search reached
-(`searched_back_to_ms`), what the server holds (`held_from_ms`, of top-level messages only where the
-channel has threads), `whole`, `expanding`, and where to resume.
+The routes are `GET /api/v1/channels/{id}/search?q=&tz=&below=&limit=&include_system=` and
+`GET /api/v1/search?q=...` (read scope, both tokens since `#1338`; a read caller's search changes
+no server state). Each answers with the hits, rendered as a timeline's messages are, and per
+channel how far back the search reached (`searched_back_to_ms`), what the server holds
+(`held_from_ms`, of top-level messages only where the channel has threads), `whole`, `expanding`,
+and where to resume. The server's own system messages stay out unless `include_system=true` asks
+for them (`#3468`; `false` or absent hides them, and `=1` isn't a spelling). Hidden, they leave in
+the SQL before the budget and the limit, so a definition exchange can't spend the rows or slots an
+ordinary hit needed; shown, they stand in `hits` where they stand, marked. Transcript hits ride
+apart either way under a limit of their own, and that cap doesn't move where the search resumes,
+so older transcript matches inside a vouched stretch aren't carried.
 
 ### Nothing moves the list but the reader
 

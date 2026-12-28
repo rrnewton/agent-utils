@@ -92,9 +92,10 @@ const NO_NUMBER: i64 = i64::MIN;
 /// rootless Discord summary, whose row stands here unanswered, and a
 /// transcript's root alike.
 ///
-/// The label scan asks [`Self::kept`] too (`#3467`), which is why this
-/// stands open to the cache: a count that knew only the column would
-/// disagree with layout about the same unanswered root. Every query
+/// The label scan asks [`Self::kept`] too (`#3467`), and search asks both
+/// halves (`#3468`), which is why this stands open to the cache: a count
+/// that knew only the column would disagree with layout about the same
+/// unanswered root. Every query
 /// here asks [`Self::row`] or counts its terms in
 /// [`excluded_count`]: rows, the position lookup, `total`, `newer`, the
 /// newest row, and All's exactness check. Nothing is paid where nothing is
@@ -173,6 +174,15 @@ impl ExcludedSql<'_> {
     /// bind fixed places and SQLite refuses a binding no placeholder names.
     pub(super) fn kept(&self, t: usize, r: usize) -> String {
         format!("(NOT {} AND ?{r} IS NOT NULL)", self.row(t, r))
+    }
+
+    /// [`Self::row`] as a selected flag, for a query that partitions what
+    /// it reads rather than leaving it out: search's transcript bucket
+    /// (`#3468`), which has to place a root from the same three places the
+    /// exclusion does or the two disagree about it. The last parameter
+    /// stands in it whatever the set holds, as [`Self::kept`]'s does.
+    pub(super) fn flagged(&self, t: usize, r: usize) -> String {
+        format!("({} AND ?{r} IS NOT NULL)", self.row(t, r))
     }
 }
 
