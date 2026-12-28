@@ -2046,6 +2046,10 @@ pub struct ReadAloudVoicesResponse {
     pub backend: &'static str,
     /// Every voice the reader may choose, in the provider's order.
     pub voices: Vec<crate::speech::VoiceInfo>,
+    /// Whether the voice used when the reader chooses none is among them; absent where that cannot
+    /// be told. `#693 voice-settings-validation`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<crate::speech::DefaultVoice>,
 }
 
 /// `GET /api/v1/read-aloud/voices` — the Settings voice picker's list.
@@ -2060,10 +2064,11 @@ pub async fn read_aloud_voices(
     State(state): State<AppState>,
     _scope: ReadScope,
 ) -> Result<Json<ReadAloudVoicesResponse>, ApiError> {
-    let voices = state.speech.voices().await?;
+    let listed = state.speech.catalogue().await?;
     Ok(Json(ReadAloudVoicesResponse {
         backend: state.speech.describe().backend,
-        voices,
+        voices: listed.voices,
+        default: listed.default,
     }))
 }
 

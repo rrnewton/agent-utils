@@ -52,9 +52,11 @@ use serde::Serialize;
 
 use crate::config::Secret;
 use crate::elevenlabs::{
-    configured_voice, redact_all, speech_key, AgentProfile, SignedUrlError, SpeechError,
+    configured_voice, redact_all, speech_key, AgentProfile, ModelProfile, SignedUrlError,
+    SpeechError,
 };
 use crate::probe::{self, Diagnosis};
+use crate::speech::{Catalogue, DefaultStanding};
 use crate::state::AppState;
 use crate::store::StoreError;
 
@@ -408,13 +410,13 @@ pub async fn run(state: &AppState) -> DiagnosticsReport {
     // it proves the token file's token is accepted and says how many
     // voices the Settings picker will list.
     if state.speech.describe().backend == "wit" {
-        checks.push(wit_token(state, &deadline).await);
+        checks.extend(wit_token(state, &deadline).await);
     }
 
     // `#561 local-tts-provider`. Only a local deployment spends this call:
     // it proves the sidecar is up and says how many voices it offers.
     if state.speech.describe().backend == "local" {
-        checks.push(local_sidecar(state, &deadline).await);
+        checks.extend(local_sidecar(state, &deadline).await);
     }
 
     checks.push(elevenlabs_key(state, &deadline).await);
@@ -422,12 +424,12 @@ pub async fn run(state: &AppState) -> DiagnosticsReport {
     // well as its profile — so the voice row is BUILT first and PUSHED second, which is the
     // cheapest way to keep reading order without cloning a diagnosis to satisfy the borrow.
     let (agent, profile) = elevenlabs_agent(state, &deadline).await;
-    let voice = elevenlabs_voice(state, profile.as_ref(), &agent);
+    let voice = elevenlabs_voice(state, &deadline, profile.as_ref(), &agent).await;
     checks.push(
         Check::new("elevenlabs.agent", "ElevenLabs agent", agent)
             .about(state.config.elevenlabs.agent_id.clone().unwrap_or_default()),
     );
-    checks.push(voice);
+    checks.extend(voice);
 
     checks.push(summaries(state));
     checks.push(storage(state, &deadline).await);
@@ -503,17 +505,80 @@ fn read_aloud_selection(state: &AppState) -> Check {
     .about(provider.backend)
 }
 
+/// The configured backend's own listing. A chain answers with the first list it gets, and one from
+/// a later voice says nothing about the first except that it did not answer with one.
+async fn own_catalogue(
+    state: &AppState,
+    deadline: &Deadline,
+) -> Result<Result<Catalogue, crate::speech::SpeechError>, Diagnosis> {
+    let listed = within(deadline, state.speech.catalogue()).await?;
+    let first = state.speech.describe().backend;
+    match &listed {
+        Ok(found) if !found.voices.is_empty() && found.source != first => {
+            Err(Diagnosis::Unreachable(format!(
+                "{first} listed no voices; the next one in the chain, {}, answered instead",
+                found.source
+            )))
+        }
+        _ => Ok(listed),
+    }
+}
+
+/// Whether the voice used when the reader chooses none is one the provider lists. `#693
+/// voice-settings-validation`.
+///
+/// Judged from the listing the row above already asked for. A listing that failed says nothing
+/// about the voice, so it is reported as unchecked and never as a missing voice.
+fn catalogue_voice(
+    id: &'static str,
+    title: &'static str,
+    setting: &'static str,
+    listed: &Result<Result<Catalogue, crate::speech::SpeechError>, Diagnosis>,
+) -> Check {
+    let unverified = |why: &str| Diagnosis::Unverified(why.to_owned());
+    let diagnosis = match listed {
+        Ok(Ok(listed)) => match &listed.default {
+            None => unverified("the provider listed no voices to compare the configured one with"),
+            Some(default) => {
+                let name = default.name.as_deref().unwrap_or_default();
+                match default.standing {
+                    DefaultStanding::Listed => {
+                        Diagnosis::Confirmed(format!("{setting} names {name}, which is listed"))
+                    }
+                    DefaultStanding::Missing => Diagnosis::UnknownVoice {
+                        setting,
+                        detail: format!(
+                            "{setting} names {name}, which is not among the {} listed voices",
+                            listed.voices.len()
+                        ),
+                    },
+                    DefaultStanding::Unset => unverified(&format!(
+                        "{setting} is not set, so reading works only with a voice chosen in \
+                         Settings"
+                    )),
+                }
+            }
+        },
+        Ok(Err(_)) | Err(_) => {
+            unverified("the voices could not be listed, so the configured one was not compared")
+        }
+    };
+    Check::new(id, title, diagnosis)
+}
+
 /// Whether the Wit.ai app token is accepted, and how many voices it lists.
 ///
 /// Calls the provider's catalogue rather than synthesizing: the cheapest
 /// authenticated Wit.ai call, and the one whose answer the Settings
 /// picker shows. `#552 wit-tts-provider`.
-async fn wit_token(state: &AppState, deadline: &Deadline) -> Check {
-    let diagnosis = match within(deadline, state.speech.voices()).await {
+async fn wit_token(state: &AppState, deadline: &Deadline) -> [Check; 2] {
+    let listed = own_catalogue(state, deadline).await;
+    let voice = catalogue_voice("wit.voice", "Wit.ai voice", "wit.voice", &listed);
+    let diagnosis = match listed {
         Err(timed_out) => timed_out,
-        Ok(Ok(voices)) => Diagnosis::Confirmed(format!(
+        Ok(Ok(listed)) => Diagnosis::Confirmed(format!(
             "Wit.ai accepted the app token and lists {} voices for the Settings picker",
-            voices.len()
+            listed.voices.len()
         )),
         Ok(Err(error)) => match &error {
             crate::speech::SpeechError::NotConfigured { .. } => {
@@ -537,7 +602,10 @@ async fn wit_token(state: &AppState, deadline: &Deadline) -> Check {
             other => Diagnosis::Unintelligible(other.to_string()),
         },
     };
-    Check::new("wit.token", "Wit.ai app token", diagnosis)
+    [
+        Check::new("wit.token", "Wit.ai app token", diagnosis),
+        voice,
+    ]
 }
 
 /// Whether the local speech sidecar is up, and how many voices it offers.
@@ -545,12 +613,14 @@ async fn wit_token(state: &AppState, deadline: &Deadline) -> Check {
 /// Calls the provider's catalogue rather than synthesizing: the cheapest
 /// sidecar call, and the one whose answer the Settings picker shows.
 /// `#561 local-tts-provider`.
-async fn local_sidecar(state: &AppState, deadline: &Deadline) -> Check {
-    let diagnosis = match within(deadline, state.speech.voices()).await {
+async fn local_sidecar(state: &AppState, deadline: &Deadline) -> [Check; 2] {
+    let listed = own_catalogue(state, deadline).await;
+    let voice = catalogue_voice("local_tts.voice", "Local voice", "local_tts.voice", &listed);
+    let diagnosis = match listed {
         Err(timed_out) => timed_out,
-        Ok(Ok(voices)) => Diagnosis::Confirmed(format!(
+        Ok(Ok(listed)) => Diagnosis::Confirmed(format!(
             "the local speech sidecar is up and lists {} voices for the Settings picker",
-            voices.len()
+            listed.voices.len()
         )),
         Ok(Err(error)) => match &error {
             crate::speech::SpeechError::NotConfigured { .. } => {
@@ -567,7 +637,10 @@ async fn local_sidecar(state: &AppState, deadline: &Deadline) -> Check {
             other => Diagnosis::Unintelligible(other.to_string()),
         },
     };
-    Check::new("local_tts.sidecar", "Local speech sidecar", diagnosis)
+    [
+        Check::new("local_tts.sidecar", "Local speech sidecar", diagnosis),
+        voice,
+    ]
 }
 
 /// `#548 cloud-read-failures`. Reads the page stopped because the voice failed them — silence, no
@@ -809,9 +882,18 @@ async fn elevenlabs_agent(
 /// "give the agent a voice" over a network failure, which is a wrong instruction, not merely an
 /// unhelpful one. So the real cause is carried down instead, and the row says what actually went
 /// wrong.
-fn elevenlabs_voice(state: &AppState, profile: Option<&AgentProfile>, agent: &Diagnosis) -> Check {
+///
+/// `#693 voice-settings-validation`. The voice that resolves is then looked up, and so is the
+/// agent's model when it names one: a voice deleted from the account used to pass here and fail at
+/// the first read. Both look-ups are free. The model gets a row of its own.
+async fn elevenlabs_voice(
+    state: &AppState,
+    deadline: &Deadline,
+    profile: Option<&AgentProfile>,
+    agent: &Diagnosis,
+) -> Vec<Check> {
     let config = &state.config.elevenlabs;
-    let diagnosis = match (
+    let resolves = match (
         configured_voice(config),
         profile.and_then(|p| p.voice_id.as_deref()),
     ) {
@@ -829,7 +911,105 @@ fn elevenlabs_voice(state: &AppState, profile: Option<&AgentProfile>, agent: &Di
         // could not be read at all, in which case THAT is the fault and this row must say so.
         (None, None) => agent.clone(),
     };
-    Check::new("elevenlabs.voice", "ElevenLabs voice", diagnosis)
+    let row = |diagnosis| Check::new("elevenlabs.voice", "ElevenLabs voice", diagnosis);
+    let voice_id = configured_voice(config).or(profile.and_then(|p| p.voice_id.as_deref()));
+    let (Diagnosis::Confirmed(source), Some(voice_id)) = (&resolves, voice_id) else {
+        return vec![row(resolves)];
+    };
+    let model = profile.and_then(|p| p.model_id.as_deref());
+    let (voice, models) = tokio::join!(
+        within(deadline, state.elevenlabs.voice_profile(config, voice_id)),
+        async {
+            match model {
+                Some(_) => Some(within(deadline, state.elevenlabs.models(config)).await),
+                None => None,
+            }
+        }
+    );
+    let judged = match &voice {
+        Ok(Ok(_)) => resolves.clone(),
+        Ok(Err(error)) if unknown_voice(error) => Diagnosis::UnknownVoice {
+            setting: "elevenlabs.voice_id",
+            detail: format!("{source}; ElevenLabs has no voice {voice_id} on this account"),
+        },
+        other => Diagnosis::Unverified(format!(
+            "{source}; whether ElevenLabs still has it could not be checked: {}",
+            not_looked_up(other)
+        )),
+    };
+    let mut rows = vec![row(judged)];
+    if let (Some(model), Some(models)) = (model, models) {
+        let recommended = match &voice {
+            Ok(Ok(profile)) => profile.recommended_models.as_slice(),
+            _ => &[],
+        };
+        rows.push(Check::new(
+            "elevenlabs.model",
+            "ElevenLabs model",
+            elevenlabs_model(model, &models, recommended),
+        ));
+    }
+    rows
+}
+
+/// Can `model` speak, and is the voice made for it?
+///
+/// Only a listing that answered can call a model unusable. A model outside the voice's recommended
+/// ones still speaks, so that is a warning.
+fn elevenlabs_model(
+    model: &str,
+    models: &Result<Result<Vec<ModelProfile>, SignedUrlError>, Diagnosis>,
+    recommended: &[String],
+) -> Diagnosis {
+    let listed = match models {
+        Ok(Ok(listed)) if !listed.is_empty() => listed,
+        Ok(Ok(_)) => {
+            return Diagnosis::Unverified(format!(
+                "the agent speaks with {model}; ElevenLabs listed no models to compare it with"
+            ))
+        }
+        other => {
+            return Diagnosis::Unverified(format!(
+                "the agent speaks with {model}; the models could not be listed: {}",
+                not_looked_up(other)
+            ))
+        }
+    };
+    match listed.iter().find(|listed| listed.model_id == model) {
+        None => Diagnosis::UnusableModel(format!(
+            "the agent speaks with {model}, which ElevenLabs does not list for this account"
+        )),
+        Some(found) if found.speaks == Some(false) => Diagnosis::UnusableModel(format!(
+            "the agent speaks with {model}, which ElevenLabs lists as unable to speak text"
+        )),
+        Some(_) if !recommended.is_empty() && !recommended.iter().any(|id| id == model) => {
+            Diagnosis::Unverified(format!(
+                "the agent speaks with {model}, which is not among the models ElevenLabs \
+                 recommends for this voice ({}); it may sound different or be refused",
+                recommended.join(", ")
+            ))
+        }
+        Some(_) => Diagnosis::Confirmed(format!("the agent speaks with {model}, which is listed")),
+    }
+}
+
+/// Whether a refused look-up says the voice does not exist, rather than that nobody could look.
+fn unknown_voice(error: &SignedUrlError) -> bool {
+    matches!(error, SignedUrlError::Status { status, body }
+        if *status == 404 || (*status == 400 && body.contains("voice_not_found")))
+}
+
+/// Why a look-up settled nothing, in a few words. A key may be allowed to speak and not to look
+/// things up, which is no fault: a rejected key is the key row's to report.
+fn not_looked_up<T>(answer: &Result<Result<T, SignedUrlError>, Diagnosis>) -> String {
+    match answer {
+        Ok(Err(SignedUrlError::Status {
+            status: 401 | 403, ..
+        })) => "this key may not look it up".to_owned(),
+        Ok(Err(error)) => error.to_string(),
+        Err(late) => late.headline().to_owned(),
+        Ok(Ok(_)) => String::new(),
+    }
 }
 
 /// Can this deployment summarise anything at all?
@@ -927,6 +1107,8 @@ pub fn secrets_of(state: &AppState) -> Vec<Secret> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::testing;
 
@@ -988,6 +1170,94 @@ mod tests {
         let rate_limited =
             Check::new("elevenlabs.key", "ElevenLabs key", Diagnosis::RateLimited).finish(&state);
         assert!(rate_limited.summary.starts_with("ElevenLabs"));
+    }
+
+    /// A voice with a catalogue, or one that is down.
+    struct Listing(&'static str, Result<Catalogue, crate::speech::SpeechError>);
+
+    #[async_trait::async_trait]
+    impl crate::speech::SpeechProvider for Listing {
+        fn describe(&self) -> crate::speech::Description {
+            crate::speech::Description {
+                backend: self.0,
+                label: self.0.to_owned(),
+                playback: crate::speech::Playback::Audio,
+                local_only: false,
+                pacing: None,
+                chain: Vec::new(),
+            }
+        }
+
+        async fn speak(
+            &self,
+            _text: &str,
+            _speed: Option<f64>,
+        ) -> Result<crate::speech::Speech, crate::speech::SpeechError> {
+            unreachable!("a check never speaks")
+        }
+
+        async fn catalogue(&self) -> Result<Catalogue, crate::speech::SpeechError> {
+            self.1.clone()
+        }
+    }
+
+    /// `#693 voice-settings-validation`: the configured voice is judged from its own backend's
+    /// list alone. Neither an outage nor a later voice's list in the chain says it is missing.
+    #[tokio::test]
+    async fn only_the_backends_own_list_can_call_its_voice_missing() {
+        let listed = |source, name: &str, configured| {
+            Ok(Catalogue::new(
+                source,
+                vec![crate::speech::VoiceInfo {
+                    name: name.to_owned(),
+                    locale: "en".to_owned(),
+                    gender: None,
+                    styles: Vec::new(),
+                }],
+                configured,
+            ))
+        };
+        let down = || {
+            Err(crate::speech::SpeechError::Backend {
+                code: "wit_unreachable",
+                detail: "down".to_owned(),
+            })
+        };
+        let local = || Listing("local", listed("local", "heart", Some("heart")));
+        for (voices, token, voice) in [
+            (
+                vec![Listing("wit", listed("wit", "remi", Some("remi")))],
+                Status::Pass,
+                Status::Pass,
+            ),
+            (
+                vec![Listing("wit", listed("wit", "remi", Some("gone"))), local()],
+                Status::Pass,
+                Status::Fail,
+            ),
+            (
+                vec![Listing("wit", listed("wit", "remi", None))],
+                Status::Pass,
+                Status::Warn,
+            ),
+            (vec![Listing("wit", down())], Status::Fail, Status::Warn),
+            (
+                vec![Listing("wit", down()), local()],
+                Status::Fail,
+                Status::Warn,
+            ),
+        ] {
+            let (mut state, _discord) = testing::state();
+            state.speech = Arc::new(crate::chain::ChainSpeech::new(
+                voices
+                    .into_iter()
+                    .map(|one| Arc::new(one) as Arc<dyn crate::speech::SpeechProvider>)
+                    .collect(),
+            ));
+            let rows = wit_token(&state, &Deadline::new(TOTAL_BUDGET)).await;
+            let found = rows.map(|row| Status::of(&row.diagnosis));
+            assert_eq!(found, [token, voice]);
+        }
     }
 
     #[tokio::test]

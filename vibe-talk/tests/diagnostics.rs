@@ -645,9 +645,10 @@ async fn an_agent_that_could_not_be_read_does_not_make_the_voice_row_blame_the_v
 
 #[tokio::test]
 async fn an_explicitly_configured_voice_is_reported_as_the_one_that_wins() {
-    let (state, _discord, _elevenlabs) = vibe_talk::testing::state_from_toml(&toml_with(&format!(
+    let (state, _discord, elevenlabs) = vibe_talk::testing::state_from_toml(&toml_with(&format!(
         "[elevenlabs]\napi_key = \"{VALID_API_KEY}\"\nagent_id = \"{KNOWN_AGENT_ID}\"\nvoice_id = \"voice_chosen_by_hand\""
     )));
+    elevenlabs.register_voice("voice_chosen_by_hand");
     let body = report(state).await;
     let voice = check(&body, "elevenlabs.voice");
     assert_eq!(voice["status"], "pass", "{voice:#}");
@@ -931,5 +932,72 @@ async fn the_message_cache_section_is_numbers_and_never_an_id_or_a_word() {
             !text.contains(private),
             "the section carries {private:?}: {text}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `#693 voice-settings-validation`: the voice and the model are looked up, not taken on trust.
+// ---------------------------------------------------------------------------------------------
+
+/// A state whose configuration names `voice` outright, beside the known agent.
+fn state_naming(voice: &str) -> (AppState, Arc<vibe_talk::elevenlabs::fake::FakeElevenLabs>) {
+    let (state, _discord, elevenlabs) = vibe_talk::testing::state_from_toml(&toml_with(&format!(
+        "[elevenlabs]\napi_key = \"{VALID_API_KEY}\"\nagent_id = \"{KNOWN_AGENT_ID}\"\nvoice_id = \"{voice}\""
+    )));
+    (state, elevenlabs)
+}
+
+#[tokio::test]
+async fn a_configured_voice_the_account_does_not_have_fails_its_row() {
+    let (state, _elevenlabs) = state_naming("voice_deleted_last_week");
+    let body = report(state).await;
+    let voice = check(&body, "elevenlabs.voice");
+    assert_eq!(voice["status"], "fail", "{voice:#}");
+    assert!(
+        text(voice, "detail").contains("voice_deleted_last_week"),
+        "{voice:#}"
+    );
+    assert!(
+        text(voice, "remedy").contains("elevenlabs.voice_id"),
+        "{voice:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_look_up_that_was_refused_is_a_warning_and_never_a_missing_voice() {
+    // An outage, a key that may speak and not look things up, and a rate limit: none of them says
+    // anything about the voice or the model.
+    for (status, answer) in [
+        (503, "down"),
+        (401, r#"{"detail":{"status":"missing_permissions"}}"#),
+        (429, "slow down"),
+    ] {
+        let (state, elevenlabs) = state_naming("voice_nobody_has");
+        elevenlabs.set_models("model_a", &[], &[]);
+        elevenlabs.refuse_lookups(status, answer);
+        let body = report(state).await;
+        for id in ["elevenlabs.voice", "elevenlabs.model"] {
+            let row = check(&body, id);
+            assert_eq!(row["status"], "warn", "{status}: {row:#}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_agents_model_is_judged_against_the_account_and_the_voice() {
+    let listed = [("model_a", true), ("model_mute", false)];
+    for (model, recommended, status) in [
+        ("model_a", vec!["model_a"], "pass"),
+        ("model_a", vec![], "pass"),
+        ("model_a", vec!["model_b"], "warn"),
+        ("model_mute", vec![], "fail"),
+        ("model_retired", vec![], "fail"),
+    ] {
+        let (state, elevenlabs) = state_naming(KNOWN_VOICE_ID);
+        elevenlabs.set_models(model, &listed, &recommended);
+        let body = report(state).await;
+        let row = check(&body, "elevenlabs.model");
+        assert_eq!(row["status"], status, "{model} {recommended:?}: {row:#}");
+        assert!(text(row, "detail").contains(model), "{row:#}");
     }
 }

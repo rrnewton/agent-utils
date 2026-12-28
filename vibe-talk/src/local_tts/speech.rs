@@ -213,6 +213,14 @@ impl SpeechProvider for LocalSpeech {
     async fn voices(&self) -> Result<Vec<crate::speech::VoiceInfo>, SpeechError> {
         self.client.voices().await.map_err(shared_error)
     }
+
+    async fn catalogue(&self) -> Result<crate::speech::Catalogue, SpeechError> {
+        Ok(crate::speech::Catalogue::new(
+            self.describe().backend,
+            self.voices().await?,
+            self.config.voice.as_deref(),
+        ))
+    }
 }
 
 #[cfg(test)]

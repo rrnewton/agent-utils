@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::speech::{Description, Speech, SpeechError, SpeechProvider, SpeechStream, VoiceInfo};
+use crate::speech::{
+    Catalogue, Description, Speech, SpeechError, SpeechProvider, SpeechStream, VoiceInfo,
+};
 
 /// An ordered set of providers tried in turn for each block.
 pub struct ChainSpeech {
@@ -155,19 +157,23 @@ impl SpeechProvider for ChainSpeech {
     }
 
     async fn voices(&self) -> Result<Vec<VoiceInfo>, SpeechError> {
+        Ok(self.catalogue().await?.voices)
+    }
+
+    async fn catalogue(&self) -> Result<Catalogue, SpeechError> {
         // The first catalogue wins: that is the voice the reader will
         // most likely hear, and its names are the ones a pick must use.
         let mut last: Option<SpeechError> = None;
         for provider in &self.providers {
-            match provider.voices().await {
-                Ok(voices) if !voices.is_empty() => return Ok(voices),
+            match provider.catalogue().await {
+                Ok(listed) if !listed.voices.is_empty() => return Ok(listed),
                 Ok(_) => {}
                 Err(error) => last = Some(error),
             }
         }
         match last {
             Some(error) => Err(error),
-            None => Ok(Vec::new()),
+            None => Ok(Catalogue::default()),
         }
     }
 }

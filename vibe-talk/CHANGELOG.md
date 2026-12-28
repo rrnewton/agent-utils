@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.29.0 — 2026-12-27
+
+Diagnostics checks the voice settings against what the provider really has. A configured ElevenLabs voice that is gone from the account now fails its row, where it used to pass and fail at the first read. A new row says whether the agent's model can speak and whether it suits the voice. Wit.ai and the local sidecar get a row for their configured voice too. When a list cannot be fetched, or the key may not look things up, the row says it could not be checked and does not call the voice missing. In Settings, the Wit.ai picker no longer offers a configured voice that is known not to work, and says to choose one instead (#693 voice-settings-validation).
+
 ## 0.28.4 — 2026-12-27
 
 Jumping back in a message, or hearing it again, no longer costs ElevenLabs credits. The server keeps what ElevenLabs has spoken in memory, for up to 30 minutes and 64 MiB, and plays it again when the same words are asked for at the same speed. A part you jump away from is still kept whole. Failed or silent audio is never kept, and erasing the store drops it all (#683 elevenlabs-credits).

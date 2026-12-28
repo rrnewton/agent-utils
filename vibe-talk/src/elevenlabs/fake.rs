@@ -21,12 +21,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::http::{
-    account_request, agent_request, signed_url_request, speech_request, TTS_CONTENT_TYPE,
+    account_request, agent_request, models_request, signed_url_request, speech_request,
+    voice_request, TTS_CONTENT_TYPE,
 };
 use super::{
     chat_from_signed, configured_voice, credentials, speech_key, voice_source_agent, Account,
-    AgentProfile, ChatError, SignedUrl, SignedUrlError, SignedUrlProvider, Speech, SpeechError,
-    SpeechProvider, TextChat, TextChatProvider,
+    AgentProfile, ChatError, ModelProfile, SignedUrl, SignedUrlError, SignedUrlProvider, Speech,
+    SpeechError, SpeechProvider, TextChat, TextChatProvider, VoiceProfile,
 };
 use crate::config::ElevenLabsConfig;
 
@@ -116,6 +117,15 @@ struct State {
     /// Make the next read of an agent's configuration wait this long before it answers: a vendor
     /// that does not answer in time. One-shot.
     stall_agent_profile: Option<Duration>,
+    /// The model every agent speaks with.
+    agent_model: Option<String>,
+    /// The models the account lists.
+    models: Vec<ModelProfile>,
+    /// The models every voice is recommended for.
+    recommended_models: Vec<String>,
+    /// Answer every look-up of a voice or of the models with this status and body: an outage, or a
+    /// key that may speak and not look things up.
+    refuse_lookups: Option<(u16, String)>,
 }
 
 impl FakeElevenLabs {
@@ -166,7 +176,46 @@ impl FakeElevenLabs {
                 prompt_override: None,
                 fail_agent_profile: None,
                 stall_agent_profile: None,
+                agent_model: None,
+                models: Vec::new(),
+                recommended_models: Vec::new(),
+                refuse_lookups: None,
             })),
+        }
+    }
+
+    /// Have the agents speak with `agent`, on an account listing `models` (id, can it speak), with
+    /// every voice recommended for `recommended`.
+    pub fn set_models(&self, agent: &str, models: &[(&str, bool)], recommended: &[&str]) {
+        let mut state = self.lock();
+        state.agent_model = Some(agent.to_owned());
+        state.models = models
+            .iter()
+            .map(|(id, speaks)| ModelProfile {
+                model_id: (*id).to_owned(),
+                speaks: Some(*speaks),
+            })
+            .collect();
+        state.recommended_models = recommended.iter().map(|id| (*id).to_owned()).collect();
+    }
+
+    /// Refuse every look-up of a voice or of the models from now on, and nothing else.
+    pub fn refuse_lookups(&self, status: u16, body: &str) {
+        self.lock().refuse_lookups = Some((status, body.to_owned()));
+    }
+
+    /// The common half of the two look-ups: record it, then refuse what the real one would.
+    fn look_up(&self, config: &ElevenLabsConfig, url: String) -> Result<(), SignedUrlError> {
+        let api_key = config
+            .api_key
+            .as_ref()
+            .filter(|key| !key.expose().trim().is_empty())
+            .ok_or(SignedUrlError::NotConfigured("elevenlabs.api_key"))?;
+        self.lock().requested.push(url);
+        self.reject_wrong_key(api_key)?;
+        match self.lock().refuse_lookups.clone() {
+            Some((status, body)) => Err(SignedUrlError::from_response(status, &body, api_key)),
+            None => Ok(()),
         }
     }
 
@@ -188,6 +237,11 @@ impl FakeElevenLabs {
     /// costs no real time.
     pub fn stall_next_agent_profile(&self, delay: Duration) {
         self.lock().stall_agent_profile = Some(delay);
+    }
+
+    /// Put a voice on this account.
+    pub fn register_voice(&self, voice_id: &str) {
+        self.lock().known_voices.insert(voice_id.to_owned());
     }
 
     /// Declare that `agent_id` exists on this account but speaks in no voice of its own.
@@ -436,13 +490,39 @@ impl SignedUrlProvider for FakeElevenLabs {
                 api_key,
             ));
         }
-        let voiceless = self.lock().voiceless_agents.contains(agent_id);
+        let state = self.lock();
+        let voiceless = state.voiceless_agents.contains(agent_id);
         Ok(AgentProfile {
             agent_id: agent_id.to_owned(),
             name: Some("the fake agent".to_owned()),
             voice_id: (!voiceless).then(|| KNOWN_VOICE_ID.to_owned()),
-            prompt_override: self.lock().prompt_override,
+            model_id: state.agent_model.clone(),
+            prompt_override: state.prompt_override,
         })
+    }
+
+    async fn voice_profile(
+        &self,
+        config: &ElevenLabsConfig,
+        voice_id: &str,
+    ) -> Result<VoiceProfile, SignedUrlError> {
+        self.look_up(config, voice_request(&config.api_base, voice_id).url)?;
+        let state = self.lock();
+        if !state.known_voices.contains(voice_id) {
+            return Err(SignedUrlError::Status {
+                status: 404,
+                body: r#"{"detail":{"status":"voice_not_found"}}"#.to_owned(),
+            });
+        }
+        Ok(VoiceProfile {
+            name: Some("the fake voice".to_owned()),
+            recommended_models: state.recommended_models.clone(),
+        })
+    }
+
+    async fn models(&self, config: &ElevenLabsConfig) -> Result<Vec<ModelProfile>, SignedUrlError> {
+        self.look_up(config, models_request(&config.api_base).url)?;
+        Ok(self.lock().models.clone())
     }
 }
 

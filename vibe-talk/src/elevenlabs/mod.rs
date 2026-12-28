@@ -427,12 +427,32 @@ pub struct AgentProfile {
     /// The voice this agent speaks in, which read-aloud borrows when `elevenlabs.voice_id` is
     /// unset. `None` when the agent genuinely has none — see [`crate::probe::Diagnosis::NoVoice`].
     pub voice_id: Option<String>,
+    /// The model it speaks with, which read-aloud asks for too. `None` when it names none.
+    pub model_id: Option<String>,
     /// Whether the agent's security settings let a client replace its system prompt when a
     /// conversation starts. `None` when its configuration does not say. `#272
     /// voice-agent-instructions`: the owner's edited prompt is sent as such an override only when
     /// this is `Some(true)`, because an override the agent does not allow is believed to end the
     /// conversation rather than be ignored.
     pub prompt_override: Option<bool>,
+}
+
+/// One voice, as far as judging the configuration needs it. `#693 voice-settings-validation`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VoiceProfile {
+    /// Its name in the dashboard.
+    pub name: Option<String>,
+    /// The models ElevenLabs recommends for it; empty when the answer names none.
+    pub recommended_models: Vec<String>,
+}
+
+/// One model the account can use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelProfile {
+    /// Its id, as `elevenlabs` settings name it.
+    pub model_id: String,
+    /// Whether it turns text into speech. `None` when the answer does not say.
+    pub speaks: Option<bool>,
 }
 
 /// Something that can mint a signed conversation URL.
@@ -472,6 +492,25 @@ pub trait SignedUrlProvider: Send + Sync {
         &self,
         config: &ElevenLabsConfig,
     ) -> Result<AgentProfile, SignedUrlError>;
+
+    /// Look one voice up. Synthesizes nothing, so it costs no credits.
+    ///
+    /// # Errors
+    ///
+    /// A 400 or 404 status when the account has no such voice; otherwise as
+    /// [`SignedUrlProvider::account`].
+    async fn voice_profile(
+        &self,
+        config: &ElevenLabsConfig,
+        voice_id: &str,
+    ) -> Result<VoiceProfile, SignedUrlError>;
+
+    /// The models this account can use. Costs no credits.
+    ///
+    /// # Errors
+    ///
+    /// As [`SignedUrlProvider::account`].
+    async fn models(&self, config: &ElevenLabsConfig) -> Result<Vec<ModelProfile>, SignedUrlError>;
 }
 
 /// Why a text turn with the conversational agent could not be completed.

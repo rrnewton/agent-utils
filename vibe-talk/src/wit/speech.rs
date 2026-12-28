@@ -400,6 +400,14 @@ impl SpeechProvider for WitSpeech {
             })
             .collect())
     }
+
+    async fn catalogue(&self) -> Result<crate::speech::Catalogue, SpeechError> {
+        Ok(crate::speech::Catalogue::new(
+            self.describe().backend,
+            self.voices().await?,
+            self.config.voice.as_deref(),
+        ))
+    }
 }
 
 #[cfg(test)]

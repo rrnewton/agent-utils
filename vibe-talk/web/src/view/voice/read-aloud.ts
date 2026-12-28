@@ -33,6 +33,7 @@ interface VoiceConfig {
 }
 interface PrepareReply {
   readonly voices?: readonly { name: string }[];
+  readonly default?: { readonly name?: string; readonly standing?: string };
   readonly expires_in_seconds?: number;
   readonly prepared?: readonly { message_id: string; url: string; blocks?: readonly PreparedBlock[] }[];
 }
@@ -500,6 +501,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   let catalogueVersion = 0;
   let preparedGeneration = 0;
   const witNames = new Set<string>();
+  // `#693 voice-settings-validation`: what the server said about its own configured voice, the one
+  // the empty choice stands for: "listed", "missing", "unset", or "" when it could not tell.
+  let configuredStanding = "";
 
   // `#563 read-aloud-fallback-chain`. True when the server's configured
   // chain ends with the device voice: a server read that fails for good is
@@ -548,12 +552,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const selected = String(name || "");
     if (selected && !witNames.has(selected)) {
       useWitVoice("");
-      if (witNames.size) deps.el("wit-voice-state").textContent =
-        "The saved voice is unavailable. Using the configured voice.";
+      if (witNames.size) sayWitVoices(true);
       return;
     }
     useWitVoice(selected);
-    if (witNames.size) deps.el("wit-voice-state").textContent = `${witNames.size} Wit.ai voices available.`;
+    if (witNames.size) sayWitVoices(false);
     try {
       deps.deviceSettings().keep(DEVICE_SETTINGS.witVoice, witVoice);
     } catch (_error) {
@@ -562,6 +565,16 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (announce) {
       deps.setStatus(witVoice ? `Wit.ai voice set to ${witVoice}.` : "Wit.ai will use the configured voice.");
     }
+  }
+
+  /** Say what the picker holds; `lost` when the saved voice is not in it. */
+  function sayWitVoices(lost: boolean) {
+    const unusable = configuredStanding === "missing" ? "The server's configured voice is unavailable."
+      : configuredStanding === "unset" ? "The server has no configured voice." : "";
+    const saved = lost ? "The saved voice is unavailable. " : "";
+    deps.el("wit-voice-state").textContent = !witVoice && unusable ? `${saved}${unusable} Choose a voice.`
+      : lost ? `${saved}Using the configured voice.`
+      : `${witNames.size} Wit.ai voices available.`;
   }
 
   function useWitVoice(name: string) {
@@ -596,7 +609,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       picker.replaceChildren();
       const configured = document.createElement("option");
       configured.value = "";
-      configured.textContent = "Configured voice";
+      configuredStanding = String(answer && answer.default && answer.default.standing || "");
+      // A choice known not to work is shown for what it is and cannot be picked.
+      configured.disabled = configuredStanding === "missing" || configuredStanding === "unset";
+      configured.textContent = configuredStanding === "missing" ? "Configured voice (unavailable)"
+        : configuredStanding === "unset" ? "Choose a voice" : "Configured voice";
       picker.append(configured);
       for (const voice of voices) {
         const name = String(voice && voice.name || "");
@@ -610,11 +627,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       const saved = storedWitVoice();
       useWitVoice(witNames.has(saved) ? saved : "");
       picker.disabled = witNames.size === 0;
-      deps.el("wit-voice-state").textContent = saved && !witVoice
-        ? "The saved voice is unavailable. Using the configured voice."
-        : witNames.size > 0
-          ? `${witNames.size} Wit.ai voices available.`
-          : "Wit.ai listed no voices for this app.";
+      if (witNames.size > 0 || saved) sayWitVoices(Boolean(saved && !witVoice));
+      else deps.el("wit-voice-state").textContent = "Wit.ai listed no voices for this app.";
     } catch (_error) {
       if (version !== catalogueVersion || witReadAloud !== provider) return;
       witNames.clear();

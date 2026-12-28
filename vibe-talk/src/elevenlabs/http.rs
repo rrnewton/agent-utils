@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use super::stretch::{vendor_speed, Stretch, PACING};
 use super::{
     configured_voice, credentials, speech_from_signed, speech_key, voice_source_agent, Account,
-    AgentProfile, SignedUrl, SignedUrlError, SignedUrlProvider, Speech, SpeechError,
-    SpeechProvider, VoiceStyle,
+    AgentProfile, ModelProfile, SignedUrl, SignedUrlError, SignedUrlProvider, Speech, SpeechError,
+    SpeechProvider, VoiceProfile, VoiceStyle,
 };
 use crate::config::{ElevenLabsConfig, Secret};
 
@@ -133,6 +133,79 @@ pub fn account_request(api_base: &str) -> PreparedRequest {
     }
 }
 
+/// The request that looks one voice up: `GET /v1/voices/{voice_id}`.
+#[must_use]
+pub fn voice_request(api_base: &str, voice_id: &str) -> PreparedRequest {
+    PreparedRequest {
+        method: "GET",
+        url: format!(
+            "{}/voices/{}",
+            api_base.trim_end_matches('/'),
+            urlencode(voice_id)
+        ),
+    }
+}
+
+/// The request that lists the account's models: `GET /v1/models`.
+#[must_use]
+pub fn models_request(api_base: &str) -> PreparedRequest {
+    PreparedRequest {
+        method: "GET",
+        url: format!("{}/models", api_base.trim_end_matches('/')),
+    }
+}
+
+/// Read a [`VoiceProfile`] out of the answer to [`voice_request`].
+#[must_use]
+pub fn parse_voice_profile(value: &serde_json::Value) -> VoiceProfile {
+    VoiceProfile {
+        name: value
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        recommended_models: value
+            .get("high_quality_base_model_ids")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+/// Read the answer to [`models_request`].
+///
+/// # Errors
+///
+/// [`SignedUrlError::Shape`] when it is not a list: an unreadable answer is not an account
+/// without models.
+pub fn parse_models(value: &serde_json::Value) -> Result<Vec<ModelProfile>, SignedUrlError> {
+    let listed = value
+        .as_array()
+        .ok_or_else(|| SignedUrlError::Shape("the list of models is not a list".to_owned()))?;
+    Ok(listed
+        .iter()
+        .filter_map(|model| {
+            Some(ModelProfile {
+                model_id: model.get("model_id")?.as_str()?.to_owned(),
+                speaks: model
+                    .get("can_do_text_to_speech")
+                    .and_then(serde_json::Value::as_bool),
+            })
+        })
+        .collect())
+}
+
+/// The account key, or the setting that is missing.
+fn account_key(config: &ElevenLabsConfig) -> Result<&Secret, SignedUrlError> {
+    config
+        .api_key
+        .as_ref()
+        .filter(|key| !key.expose().trim().is_empty())
+        .ok_or(SignedUrlError::NotConfigured("elevenlabs.api_key"))
+}
+
 /// Read an [`Account`] out of the answer to [`account_request`].
 ///
 /// Every field is looked for in more than one place and none of them is required. That is not
@@ -177,6 +250,7 @@ pub fn parse_agent_profile(value: &serde_json::Value, agent_id: &str) -> AgentPr
             .filter(|name| !name.is_empty())
             .map(str::to_owned),
         voice_id: parse_agent_voice(value).ok(),
+        model_id: parse_agent_style(value).model_id,
         prompt_override: parse_prompt_override(value),
     }
 }
@@ -476,6 +550,21 @@ impl SignedUrlProvider for HttpElevenLabsClient {
             .get_json(&agent_request(&config.api_base, agent_id), api_key)
             .await?;
         Ok(parse_agent_profile(&value, agent_id))
+    }
+
+    async fn voice_profile(
+        &self,
+        config: &ElevenLabsConfig,
+        voice_id: &str,
+    ) -> Result<VoiceProfile, SignedUrlError> {
+        let request = voice_request(&config.api_base, voice_id);
+        let value = self.get_json(&request, account_key(config)?).await?;
+        Ok(parse_voice_profile(&value))
+    }
+
+    async fn models(&self, config: &ElevenLabsConfig) -> Result<Vec<ModelProfile>, SignedUrlError> {
+        let request = models_request(&config.api_base);
+        parse_models(&self.get_json(&request, account_key(config)?).await?)
     }
 }
 

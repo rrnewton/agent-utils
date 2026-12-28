@@ -322,6 +322,22 @@ def walk(page: "Page", api: FakeApi, url: str, shot: Callable[[str], None], benc
         page.unroute("**/api/v1/read-aloud/voices")
         page.evaluate("() => readAloudOwner().loadWitVoices()")
         check(page.input_value("#settings-wit-voice") == saved, "a temporary outage erased the choice")
+        # `#693 voice-settings-validation`: a configured voice known not to work is not offered.
+        for standing, words in (("missing", "configured voice is unavailable"), ("unset", "no configured voice")):
+            answer = {"backend": "wit", "voices": VOICES, "default": {"standing": standing}}
+            page.route("**/api/v1/read-aloud/voices", lambda route, _request, answer=answer: route.fulfill(json=answer))
+            page.evaluate("() => readAloudOwner().loadWitVoices()")
+            check(bool(page.evaluate("() => document.querySelector('#settings-wit-voice option').disabled")),
+                  f"{standing}: the unusable configured voice can still be chosen")
+            check(page.input_value("#settings-wit-voice") == saved, f"{standing}: the reader's own voice was lost")
+            check(words not in page.inner_text("#wit-voice-state"), f"{standing}: a working choice carries a warning")
+            page.evaluate("() => readAloudOwner().setWitVoice('wit$Retired', false)")
+            check(words in page.inner_text("#wit-voice-state"),
+                  f"{standing}: a stale synced choice fell back to an unusable voice without a word")
+            page.unroute("**/api/v1/read-aloud/voices")
+        page.evaluate("() => readAloudOwner().loadWitVoices()")
+        check(not page.evaluate("() => document.querySelector('#settings-wit-voice option').disabled"),
+              "the configured voice stayed closed after it returned")
     else:
         check(page.input_value("#settings-wit-voice") == "" and
               page.evaluate("() => readAloudOwner().witVoice === ''") and

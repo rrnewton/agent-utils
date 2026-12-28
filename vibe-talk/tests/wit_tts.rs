@@ -557,6 +557,16 @@ async fn the_voices_route_lists_the_catalogue_for_settings() {
         .filter_map(|voice| voice["name"].as_str())
         .collect();
     assert_eq!(names, vec!["wit$Remi", "wit$Clara"]);
+    // `#693 voice-settings-validation`: the configured voice, judged against that list.
+    let default = &payload["default"];
+    let listed = default["name"]
+        .as_str()
+        .is_some_and(|name| names.contains(&name));
+    assert_eq!(
+        default["standing"],
+        if listed { "listed" } else { "missing" },
+        "{payload}"
+    );
 }
 
 #[tokio::test]

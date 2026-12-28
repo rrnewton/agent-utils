@@ -157,6 +157,19 @@ pub enum Diagnosis {
     UnknownAgent,
     /// No voice resolves: none was configured, and the agent has none of its own to borrow.
     NoVoice,
+    /// The provider answered, and it has no voice of the configured name. `#693
+    /// voice-settings-validation`.
+    UnknownVoice {
+        /// The setting that names it.
+        setting: &'static str,
+        /// What was looked for, and where.
+        detail: String,
+    },
+    /// The provider answered, and the configured model cannot speak.
+    UnusableModel(String),
+    /// Nothing was found wrong, but the question could not be settled either: a WARNING. Never
+    /// used for a fault that was established, and never dressed up as a pass.
+    Unverified(String),
     /// The durable store cannot be used, for the reason it gave.
     StorageUnusable(String),
     /// The check did not finish inside its time budget.
@@ -171,7 +184,10 @@ impl Diagnosis {
     /// Whether this diagnosis should stop the server from starting.
     #[must_use]
     pub fn is_failure(&self) -> bool {
-        !matches!(self, Self::Readable { .. } | Self::Confirmed(_))
+        !matches!(
+            self,
+            Self::Readable { .. } | Self::Confirmed(_) | Self::Unverified(_)
+        )
     }
 
     /// Whether this diagnosis is worth saying out loud even though it is not a failure.
@@ -182,7 +198,7 @@ impl Diagnosis {
             Self::Readable {
                 suspect_message_content_intent: true,
                 ..
-            }
+            } | Self::Unverified(_)
         )
     }
 
@@ -221,6 +237,9 @@ impl Diagnosis {
             Self::NoVoice => {
                 "no voice resolves: none is configured, and the agent reports none of its own"
             }
+            Self::UnknownVoice { .. } => "the provider does not have the configured voice",
+            Self::UnusableModel(_) => "the configured model cannot read messages aloud",
+            Self::Unverified(_) => "this could not be fully checked",
             Self::StorageUnusable(_) => "the durable store cannot be written to",
             Self::TimedOut(_) => "the check did not answer inside its time budget",
         }
@@ -385,6 +404,20 @@ impl Diagnosis {
                  OPTIONAL precisely because read-aloud borrows the agent's own voice when it is \
                  unset; with neither present there is nothing to speak with."
             }
+            Self::UnknownVoice { setting, .. } => {
+                return Cow::Owned(format!(
+                    "Set {setting} to a voice the provider has, or choose a listed voice in \
+                     Settings where it offers a list."
+                ));
+            }
+            Self::UnusableModel(_) => {
+                "Give the agent a text-to-speech model that ElevenLabs lists for this account: \
+                 https://elevenlabs.io/app/agents, your agent, Voice."
+            }
+            Self::Unverified(_) => {
+                "Nothing is known to be wrong. The detail above says what was missing; run the \
+                 checks again if it was an outage."
+            }
             Self::StorageUnusable(_) => {
                 "The reason is in the detail above. storage.path must be an ABSOLUTE path to a \
                  file this process may write, in a directory it may also write (SQLite puts its \
@@ -403,6 +436,9 @@ impl Diagnosis {
             | Self::Unintelligible(detail)
             | Self::Refused(detail)
             | Self::Confirmed(detail)
+            | Self::UnknownVoice { detail, .. }
+            | Self::UnusableModel(detail)
+            | Self::Unverified(detail)
             | Self::StorageUnusable(detail) => Some(detail.clone()),
             Self::NotConfigured(setting) => Some((*setting).to_owned()),
             _ => None,
