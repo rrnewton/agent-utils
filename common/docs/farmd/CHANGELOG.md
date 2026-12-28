@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.67.5] - 2026-12-28
+
+- A worker that reaches the farm over its web address also asks again while the server is away: when the web server in front answers 502, 503 or 504, when an answer takes too long, and when it breaks off. In 0.67.4 only workers on a direct connection did. A wrong server key is still refused at once.
+- All outputs of a job together wait at most one lease for a silent farm, not each of them.
+- The farm server writes to its log how many requests it was too busy for, at most one line a minute.
+
 ## [0.67.4] - 2026-12-28
 
 - The farm server keeps the job records in memory and changes them with each write; every 10 seconds it compares them with the files. Before, every request read and checked all of them, and with 1,000 finished jobs the server was too busy to answer in time.

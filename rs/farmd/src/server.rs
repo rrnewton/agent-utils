@@ -1,6 +1,7 @@
 //! Queue server: connections are read concurrently (authenticated and
 //! capped from the header, under an overall deadline), then each verb is
-//! one locked transaction over records reloaded from disk. Transport (the TCP loop in
+//! one locked transaction over the job records in memory, which every write also
+//! puts on disk. Transport (the TCP loop in
 //! [`serve`]) stays separate from [`handle`], so the same verbs can later be
 //! served over stdio behind an SSH forced command.
 
@@ -4160,10 +4161,55 @@ impl Drop for Permit {
 }
 fn try_acquire(sem: &Sem, max: usize) -> Option<Permit> {
     let mut n = sem.0.lock().unwrap_or_else(|e| e.into_inner());
-    (n.held < max).then(|| {
-        n.held += 1;
-        Permit(Some(sem.clone()))
-    })
+    if n.held >= max {
+        drop(n);
+        count_refusal("no place for another connection of its kind");
+        return None;
+    }
+    n.held += 1;
+    Some(Permit(Some(sem.clone())))
+}
+
+/// Requests the server was too busy to answer, for its log. Clients see such
+/// a refusal only as a failed request.
+#[derive(Default)]
+struct Refusals {
+    unwritten: u64,
+    written: Option<Instant>,
+}
+impl Refusals {
+    /// The line to write, at most one a minute however many requests are refused.
+    fn count(&mut self, why: &str, now: Instant) -> Option<String> {
+        self.unwritten += 1;
+        if self
+            .written
+            .is_some_and(|w| now.duration_since(w) < Duration::from_secs(60))
+        {
+            return None;
+        }
+        self.written = Some(now);
+        let n = std::mem::take(&mut self.unwritten);
+        Some(format!(
+            "farmd serve: too busy for {n} request(s) since the last such line; the latest: {why}"
+        ))
+    }
+}
+fn count_refusal(why: &str) {
+    static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals {
+        unwritten: 0,
+        written: None,
+    });
+    let line = REFUSALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .count(why, Instant::now());
+    if let Some(line) = line {
+        eprintln!("{line}");
+    }
+}
+fn busy(why: String) -> String {
+    count_refusal(&why);
+    why
 }
 /// At most `max` holders and `total` holders plus waiters; past the
 /// total the connection is shed with `busy` at once, never parked.
@@ -4174,9 +4220,9 @@ fn acquire_until(sem: &Sem, max: usize, total: usize, deadline: Instant) -> Resu
         return Ok(Permit(Some(sem.clone())));
     }
     if n.held + n.waiting >= total {
-        return Err(format!(
+        return Err(busy(format!(
             "busy: connection pool full ({total} holders and waiters)"
-        ));
+        )));
     }
     n.waiting += 1;
     loop {
@@ -4192,7 +4238,9 @@ fn acquire_until(sem: &Sem, max: usize, total: usize, deadline: Instant) -> Resu
             .filter(|d| !d.is_zero())
         else {
             n.waiting -= 1;
-            return Err("busy: connection pool not free within its deadline".into());
+            return Err(busy(
+                "busy: connection pool not free within its deadline".into(),
+            ));
         };
         n = sem
             .1
@@ -4347,10 +4395,16 @@ fn connection(
             Some(d) => d
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
-                .ok_or("busy: lease-verb deadline spent before the transaction")?,
+                .ok_or_else(|| {
+                    busy("busy: lease-verb deadline spent before the transaction".into())
+                })?,
             None => Duration::from_millis(phase_ms),
         };
-        let (body, out) = handle(cfg, req, blob, lock_wait)?;
+        let (body, out) = handle(cfg, req, blob, lock_wait).inspect_err(|e| {
+            if e.starts_with("transaction-lock-timeout") {
+                count_refusal(e);
+            }
+        })?;
         Ok((body, out.materialize()?))
     })();
     let (ok, error, body, blob) = match result {
@@ -5469,6 +5523,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refusals_are_counted_in_one_line_a_minute() {
+        let mut r = Refusals::default();
+        let t = Instant::now();
+        let line = |r: &mut Refusals, s| r.count("busy: test", t + Duration::from_secs(s));
+        assert!(line(&mut r, 0).unwrap().contains(" 1 request(s)"));
+        assert_eq!((line(&mut r, 1), line(&mut r, 59)), (None, None));
+        assert!(line(&mut r, 60).unwrap().contains(" 3 request(s)"));
+        assert_eq!(line(&mut r, 61), None);
+    }
+
+    #[test]
     fn jobs_come_from_memory_until_a_file_changes() {
         let state = std::env::temp_dir().join(format!("farmd-jobs-read-{}", std::process::id()));
         let dir = state.join("jobs");
@@ -5531,6 +5596,9 @@ mod tests {
         mine[0].state = "failed".into();
         assert_eq!(seen(), ["job-1 blocked", "job-2 waiting"]);
 
+        // The file system's clock is coarse: a change in the same tick is seen
+        // only when all files are compared again.
+        std::thread::sleep(Duration::from_millis(20));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(seen(), ["job-2 waiting"]);
         // A record that cannot be right is refused, kept list or not.
