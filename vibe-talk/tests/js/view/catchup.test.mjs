@@ -1599,6 +1599,102 @@ test("catchup: a daily summary names its day, current and in the timeline (#3233
   } finally { fx.restore(); }
 });
 
+test("catchup: Discuss and the Daily summary say how much system traffic they left out (#3469)", async () => {
+  // The server counts system messages inside the request's bounds and puts
+  // `system_hidden` on every window, and the panel narrowed that window a
+  // copy apiece — fresh answer, saved record, preview — with every copy
+  // dropping the count. Neither summary ingests infrastructure whatever the
+  // toggle says, so a channel whose weekly thread was busy read as a quieter
+  // channel than it was. One reader for the three bodies now, and the covers
+  // line says it beside the noise.
+  const fresh = fixture({ respond: () => Promise.resolve(answer({
+    window: { count: 12, unread_count: 2, read_count: 10, noise_hidden: 3, system_hidden: 5 },
+  })) });
+  try {
+    const view = createDiscussView(fresh.deps);
+    view.mountControls();
+    await openAndSummarize(view, fresh);
+    await flush();
+    assert.equal(fresh.els["discuss-current-covers"].textContent,
+      "2 unread summarised · 10 read as context · 3 noise hidden · 5 system messages left out",
+      "a fresh Discuss summary didn't say what it left out");
+  } finally { fresh.restore(); }
+
+  // The same window saved, with an earlier summary behind it: the record
+  // carries the count, and a reader comparing two days shouldn't have to
+  // reopen one to learn why it looks quieter.
+  const fx = fixture();
+  const record = savedRecord();
+  record.current_summary.window = { count: 12, unread_count: 2, read_count: 10, system_hidden: 1 };
+  record.timeline[0].summary.window = { count: 9, unread_count: 1, system_hidden: 4 };
+  fx.deps.catchupRecord = () => Promise.resolve(record);
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(fx.els["discuss-current-covers"].textContent,
+      "2 unread summarised · 10 read as context · 1 system message left out",
+      "a saved summary dropped the count its record carried");
+    assert.match(fx.els["discuss-timeline"].children[0].children[0].textContent,
+      /Earlier summary · .* · 1 unread.* · 4 system messages left out/,
+      "an earlier summary didn't say what it left out");
+  } finally { fx.restore(); }
+
+  // The Daily summary, and the day that needs the line most: its only traffic
+  // was one definition exchange, so its count is nothing and the covers line
+  // used to hide for that alone.
+  const daily = fixture();
+  const day = savedRecord();
+  day.current_summary = { ...day.current_summary, view: "daily",
+    window: { count: 42, unread_count: 3, read_count: 39, system_hidden: 6, truncated: true },
+    covered_ids: ["m1", "m2"], markable_ids: [], text: "today's daily point" };
+  day.timeline[0].summary = { ...day.timeline[0].summary, view: "daily",
+    window: { count: 37, unread_count: 1, read_count: 36, system_hidden: 2 }, markable_ids: [] };
+  daily.deps.catchupRecord = () => Promise.resolve(day);
+  try {
+    const view = createDiscussView(daily.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(daily.els["discuss-current-covers"].textContent,
+      "Daily summary · 42 messages over 24 hours · 6 system messages left out · older messages outside the bound");
+    assert.match(daily.els["discuss-timeline"].children[0].children[0].textContent,
+      /Daily summary · .* · 37 messages over 24 hours · 2 system messages left out/);
+  } finally { daily.restore(); }
+
+  const quiet = fixture();
+  const only = savedRecord();
+  only.current_summary = { ...only.current_summary, view: "daily",
+    window: { count: 0, unread_count: 0, read_count: 0, system_hidden: 3 },
+    covered_ids: [], markable_ids: [], footer_links: [], text: "Nothing to summarise." };
+  quiet.deps.catchupRecord = () => Promise.resolve(only);
+  try {
+    const view = createDiscussView(quiet.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(quiet.els["discuss-current-covers"].hidden, false,
+      "a day whose only traffic was system traffic hid the line that says so");
+    assert.equal(quiet.els["discuss-current-covers"].textContent,
+      "Daily summary · 0 messages over 24 hours · 3 system messages left out");
+  } finally { quiet.restore(); }
+
+  // Nothing left out says nothing: an older record with no count at all reads
+  // as none, and its line is the one it always had.
+  const older = fixture();
+  older.deps.catchupRecord = () => Promise.resolve(savedRecord());
+  try {
+    const view = createDiscussView(older.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(older.els["discuss-current-covers"].textContent,
+      "2 unread summarised · 10 read as context");
+    assert.doesNotMatch(older.els["discuss-timeline"].children[0].children[0].textContent, /left out/);
+  } finally { older.restore(); }
+});
+
 test("catchup: Update marks the standing terms stale and restores them on failure (#1787)", async () => {
   const fx = fixture();
   const record = savedRecord();

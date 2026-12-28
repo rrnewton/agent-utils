@@ -416,6 +416,8 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   placeChipsOverComposer(): void;
   viewKey(): string;
   viewsHas(key: string): boolean;
+  /** The notice a view's cover carries (`#3469`): a hidden thread's answer names itself there. Optional for doubles. */
+  viewNotice?(key: string): string;
   readsBusy(): boolean;
   readsStarted(): number;
   seekMessage(target: string, land: () => unknown, elsewhere: () => unknown): Promise<void>;
@@ -1383,19 +1385,30 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       syncDeepLinkAddress();
       // A thread the server positively said holds nothing here (`#3469` review): the
       // reader goes to the channel instead of standing in an empty thread. This can't
-      // be decided before the read, because a hidden weekly thread, a deleted one and
-      // an ordinary one this device has never cached all look the same until the page
-      // asks — gating on what's known would break the common case to fix the rare one,
-      // which is what "not yet known is not gone" above refuses. The cover is what makes
-      // it honest afterwards: a fresh empty answer makes one, while a dated empty
-      // answer and a hard failure make none, so only a server that said "nothing here"
-      // moves anybody. Hidden, deleted and nonexistent stay indistinguishable in that
-      // answer, and the words below don't claim to tell them apart. The two-columns
-      // side thread needs none of this, since its place has to be known to be showable.
+      // be decided before the read where nothing stands, because a hidden weekly
+      // thread, a deleted one and an ordinary one this device has never cached all
+      // look the same until the page asks — gating on what's known would break the
+      // common case to fix the rare one, which is what "not yet known is not gone"
+      // above refuses. The cover is what makes it honest afterwards: a fresh empty
+      // answer makes one, while a dated empty answer and a hard failure make none, so
+      // only a server that said "nothing here" moves anybody.
+      //
+      // Drawn rows end the wait at once, as a drawn target ends the seek's below
+      // (`#3205`). A thread this device has cached draws its rows at once and reads
+      // behind them, and the read lock is the channel's whole — so waiting for it to
+      // go quiet held an ordinary message link for the whole thirty seconds whenever
+      // that read, or one queued with it, was slow, while its message stood on
+      // screen. Rows standing are the
+      // answer this check wanted — the thread isn't empty — whatever the read behind
+      // them still owes. The two-columns side thread needs none of this, since its
+      // place has to be known to be showable.
       if (place && place.view === "thread" && place.thread &&
           deps.selection().view === "thread" && String(deps.selection().threadId) === place.thread) {
         const moves = deepLinks.readerMoves();
-        await waitForDeepLink(() => String(deps.selectedChannelId()) !== channel ||
+        const drawn = (): boolean => deps.selection().view === "thread" &&
+          String(deps.selection().threadId) === place.thread &&
+          deps.timelineRows().messages.length > 0;
+        await waitForDeepLink(() => String(deps.selectedChannelId()) !== channel || drawn() ||
           (deps.viewsHas(deps.viewKey()) && !deps.readsBusy()));
         if (epoch !== deepLinks.epoch() || String(deps.selectedChannelId()) !== channel ||
             deepLinks.readerMoves() !== moves) return;
@@ -1403,12 +1416,22 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
             String(deps.selection().threadId) === place.thread &&
             deps.timelineRows().messages.length === 0 &&
             !deps.threadsOfChannel().some((held) => String(deps.threadIdOf(held)) === place.thread)) {
+          // The route names a hidden thread in its notice — system, with the switch
+          // that opens it, or a transcript, with where it opens — and the cover keeps
+          // that notice. Read it before leaving, since the channel's own view has a
+          // cover of its own. Only those two notices travel: a container's notice can
+          // ride an empty thread's page too, and it isn't why this one is empty.
+          // Deleted and nonexistent stay indistinguishable, and keep the plainer words.
+          const notice = deps.viewNotice ? deps.viewNotice(deps.viewKey()) : "";
+          const named = /^(system|transcript) thread: /.test(notice)
+            ? `${notice.charAt(0).toUpperCase()}${notice.slice(1)}. Showing the channel instead.`
+            : null;
           deps.chooseView(deps.defaultChannelView() as "main" | "flat");
           syncDeepLinkAddress();
           // A message link gets the persistent error its seek would have produced,
           // rather than a Load older offer for a thread that isn't open any more.
-          if (wanted.message) deps.showError("That message couldn't be found in this channel.", { stay: true });
-          else deps.setStatus("That link's thread isn't available here; showing the channel instead.");
+          if (wanted.message) deps.showError(named ?? "That message couldn't be found in this channel.", { stay: true });
+          else deps.setStatus(named ?? "That link's thread isn't available here; showing the channel instead.");
           return;
         }
       }

@@ -1300,8 +1300,9 @@ function serverHitNode(hit: Message): HTMLElement {
   // `#3469`: a quoted hit says what it is where it stands, another
   // channel's included, and at full strength — a hit carries no Done act of
   // its own, so the mark is the whole of what this surface owes. In this
-  // channel a hit draws as a real card instead, which the dress pass marks
-  // and whose Done button it hides.
+  // channel a hit draws as a real card instead, and that card carries the
+  // same mark from where it's built (`discordNode`), since no dress pass
+  // reaches a placed hit.
   meta.append(systemChip());
   const show = document.createElement("button");
   show.className = "chip server-hit-show";

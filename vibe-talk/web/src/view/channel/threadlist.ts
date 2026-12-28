@@ -1263,7 +1263,10 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
           break;
         } catch (error) {
           // `#3207`: the retry is for blips; a timeout re-asked at once is 2x the bound.
-          if (attempt >= 1 || (error as { timedOut?: boolean }).timedOut) throw error;
+          // A generation the toggle ended gets no retry either (`#3469` review):
+          // its answer would land nothing, so the second read is spent for nobody.
+          if (attempt >= 1 || generation !== directoryGeneration ||
+              (error as { timedOut?: boolean }).timedOut) throw error;
         }
       }
       if (generation !== directoryGeneration || String(deps.selectedChannelId()) !== channel) return;

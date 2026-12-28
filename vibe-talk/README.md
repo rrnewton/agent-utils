@@ -8930,9 +8930,12 @@ Fold), so there's no live hiding for this traffic to be kept from; the read pred
 "not read" all the same, which is what a mode coming back would meet.
 
 A link to a thread the server positively says holds nothing here shows the channel instead, with
-the reason on the status line. That answer can't tell a hidden weekly thread from a deleted one,
-and the words don't claim to; an ordinary thread this device has never cached still opens by id,
-since not yet known isn't gone.
+the reason on the status line. The route names a hidden thread in its notice — a system thread,
+with the switch that opens it, or a transcript, with where it opens — and the page relays that,
+while a deleted one and one that never existed keep the plainer words, since that answer can't
+tell those apart. Rows already drawn end the check at once, so a cached thread reading slowly
+behind its rows doesn't hold a message link standing on screen, and an ordinary thread this
+device has never cached still opens by id, since not yet known isn't gone.
 
 **An older server says so.** The switch is live only where client-config reports
 `system_messages_supported`; otherwise it stands disabled and unticked, with its reason beside it,

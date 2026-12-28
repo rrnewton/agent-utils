@@ -33,16 +33,17 @@ export async function readEventStream(
 ): Promise<"reset" | "ended"> {
   let buffer = "";
   let reset = false;
+  const stop = (): "ended" => {
+    // Deliberately not awaited and deliberately not fatal: a reader that will not cancel must
+    // not keep this loop alive, and the check that got here has already stopped it mattering.
+    if (typeof reader.cancel === "function") {
+      Promise.resolve(reader.cancel()).catch(() => {});
+    }
+    return "ended";
+  };
   for (;;) {
     const chunk = await reader.read();
-    if (!current()) {
-      // Deliberately not awaited and deliberately not fatal: a reader that will not cancel must
-      // not keep this loop alive, and the check above has already stopped it mattering.
-      if (typeof reader.cancel === "function") {
-        Promise.resolve(reader.cancel()).catch(() => {});
-      }
-      return "ended";
-    }
+    if (!current()) return stop();
     if (chunk.done) {
       return reset ? "reset" : "ended";
     }
@@ -52,6 +53,12 @@ export async function readEventStream(
     // ends.
     let at = buffer.indexOf("\n\n");
     while (at >= 0) {
+      // Asked again for every frame (`#3469` review), not only for every chunk: one chunk
+      // can hold a whole burst, and a frame in it — a synced toggle above all — can end
+      // this generation and start its replacement. The frames behind that one belong to
+      // a stream nobody follows any more, drawn under the old flag, and handing them over
+      // would put hidden rows back and move the replacement's cursor with their ids.
+      if (!current()) return stop();
       if (onFrame(parseEventFrame(buffer.slice(0, at))) === "reset") reset = true;
       buffer = buffer.slice(at + 2);
       at = buffer.indexOf("\n\n");

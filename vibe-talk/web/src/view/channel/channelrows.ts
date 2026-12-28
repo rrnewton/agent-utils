@@ -16,9 +16,9 @@ import { editedTitle, messageDate, messageTimeLabel, shortLocalTime } from "../.
 import { createRowMenus } from "./rowmenu.ts";
 import type { RowMenus } from "./rowmenu.ts";
 import { renderedText } from "./text.ts";
-import { isPlacedHit, patchRows, rowMessages, systemChip } from "./rows.ts";
+import { dressSystemMark, isPlacedHit, patchRows, rowMessages, systemChip } from "./rows.ts";
 import type { DressPass } from "./rowdress.ts";
-import { isSystemMessage } from "../../core/channels/index.ts";
+import { isSystemMessage, systemKind } from "../../core/channels/index.ts";
 import type { ReplyTally } from "../../core/channels/index.ts";
 import { EDITED_MARK, timeNode } from "./time.ts";
 
@@ -981,6 +981,21 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
     rescue.hidden = !messages.every((m) => isNoise(m as never));
     rescue.addEventListener("click", deps.inThisColumn(() => deps.guardQuietly(() => deps.markNotNoise(ids))()));
     acts.append(rescue, done);
+    // `#3469` review: marked where the row is built, not only where a dress
+    // pass reaches it. A same-channel far search hit is this same card
+    // placed among the loaded rows, and the render pass deliberately never
+    // dresses a placed hit (`#2422`), so waiting for that pass left a weekly
+    // card with no chip, a visible Done, and no `data-system` for the keys,
+    // the sweep or Shift+E to read. The dress still revisits a kept row, so
+    // a classification that moves doesn't leave this first answer standing.
+    // Every constituent, as the dress judges it: a mixed row's ordinary half
+    // still wants its Done.
+    const systemRow = messages.length > 0 && messages.every(isSystemMessage);
+    dressSystemMark(li, systemRow ? systemKind(messages[0]) : null);
+    if (systemRow) {
+      done.hidden = true;
+      rescue.hidden = true;
+    }
     deps.swipeable(li, messages);
     deps.searchable(li, message.author, text, ...deps.anchorsIn(body).map((link) => link.href));
     deps.drawLinkedOn(li, messages.map((one) => String(one.id)));

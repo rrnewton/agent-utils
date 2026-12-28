@@ -1978,9 +1978,26 @@ async function pagesBackTo(payload: TimelineResponse, placeAt: number, current: 
  * way meanwhile, as for any step. `#220 view-switch-instant`.
  */
 
+/**
+ * Whether `pages` is still the record this column walks with (`#3469` review).
+ * The toggle and a side reset replace the record whole rather than clearing
+ * it, so identity is the generation: a step asked before that holds the old
+ * object, and everything it used to write through `olderPages()` after its
+ * wait — the cursor check, `failedAt`, and above all the `finally` clearing
+ * `inFlight` — landed on the replacement instead. An overtaken step settling
+ * late therefore unlocked the step that replaced it, and a scroll could start
+ * a second walk beside that one. Its answer goes too: the central client
+ * re-issues the request under the new flag, but the cursor it was sent from
+ * belongs to covers the toggle dropped.
+ */
+function stepStanding(pages: ReturnType<typeof olderPages>): boolean {
+  return olderPages() === pages;
+}
+
 async function readWalkCursor(): Promise<void> {
   const steps = columnSteps();
-  olderPages().inFlight = true;
+  const pages = olderPages();
+  pages.inFlight = true;
   renderOlderControl();
   try {
     steps.pause();
@@ -1990,8 +2007,10 @@ async function readWalkCursor(): Promise<void> {
     steps.resume();
     if (!(error && (error as { shownInPill?: boolean }).shownInPill)) throw error;
   } finally {
-    olderPages().inFlight = false;
-    renderOlderControl();
+    if (stepStanding(pages)) {
+      pages.inFlight = false;
+      renderOlderControl();
+    }
     steps.pause();
   }
 }
@@ -2009,8 +2028,9 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
   // `#229 desktop-two-column`. The column this step is for, which its work after the wait is done in.
   const steps = columnSteps();
   const context = channelContextKey();
-  const sent = olderPages().cursor;
-  olderPages().inFlight = true;
+  const pages = olderPages();
+  const sent = pages.cursor;
+  pages.inFlight = true;
   renderOlderControl();
   try {
     const path = seed
@@ -2026,7 +2046,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     } finally {
       steps.resume();
     }
-    if (context !== channelContextKey()) return;
+    if (!stepStanding(pages) || context !== channelContextKey()) return;
     // `#2549 older-step-discarded-by-read`: what this answer depends on is the channel it was
     // read in and the cursor (or seed) it was sent from — not the global read generation, which
     // every unrelated read moves (a mutation delta, a poll) while the step is on the wire. Such
@@ -2085,7 +2105,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
         olderPages().failedAt = brought ? null : sent;
         if (brought) {
           deps.clock.setTimeout(() => inColumn(steps.column, () => {
-            if (olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
+            if (!stepStanding(pages) || olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
             olderPages().pendingAt = null;
             guardQuietly(loadOlder)();
           }), 0);
@@ -2096,7 +2116,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
       olderPages().failedAt = pending ? null : sent;
       if (pending) {
         deps.clock.setTimeout(() => inColumn(steps.column, () => {
-          if (olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
+          if (!stepStanding(pages) || olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
           olderPages().pendingAt = null;
           guardQuietly(loadOlder)();
         }), unmarked ? OLDER_EMPTY_RECHECK_MS : deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
@@ -2126,7 +2146,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
   } catch (error) {
     // Stopped by the walk that asked for it: no failure, and nothing to draw. `#262 search-load-older`.
     if (signal && signal.aborted) return;
-    if (context !== channelContextKey()) return;
+    if (!stepStanding(pages) || context !== channelContextKey()) return;
     // `#2549`: a read that failed for a step the walk no longer holds is stale the same way a
     // stale answer is: retaken once from the cursor now held, or shown as failed — never
     // silently swallowed because an unrelated read started while it was on the wire.
@@ -2148,7 +2168,7 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
       } finally {
         steps.resume();
       }
-      if (context === channelContextKey()) {
+      if (stepStanding(pages) && context === channelContextKey()) {
         setStatus("This history snapshot expired. Refreshed the newest messages; scroll up to load older history again.");
       }
       return;
@@ -2158,8 +2178,11 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     if ((error as { timedOut?: boolean }).timedOut && sent !== null) olderPages().failedAt = sent;
     throw error;
   } finally {
-    olderPages().inFlight = false;
-    renderOlderControl();
+    // Only the standing record's own step unlocks it (`stepStanding`).
+    if (stepStanding(pages)) {
+      pages.inFlight = false;
+      renderOlderControl();
+    }
     steps.pause();
   }
 }
@@ -2261,13 +2284,18 @@ function loadOlder(signal?: CancelSignal): Promise<void> | null {
   if (olderPages().cursor !== null && olderPages().pendingAt === olderPages().cursor) return null;
   // A click's event is not a signal.
   const abort = signal && typeof signal === "object" && "aborted" in signal ? signal : undefined;
-  if (olderPages().step === null) {
+  const pages = olderPages();
+  if (pages.step === null) {
     // The step is this column's, and so is forgetting it, in the task it ends in. `#229`.
-    olderPages().step = (providerFacts.threading() ? loadOlderTimeline(abort) : loadOlderPage(abort)).finally(inThisColumn(() => {
-      olderPages().step = null;
+    // Forgotten on the record it was started on (`#3469` review): through
+    // `olderPages()` an overtaken step clearing `step` took the replacement's
+    // promise with it, so the next scroll started a walk beside that one.
+    const step = (providerFacts.threading() ? loadOlderTimeline(abort) : loadOlderPage(abort)).finally(inThisColumn(() => {
+      if (pages.step === step) pages.step = null;
     }));
+    pages.step = step;
   }
-  return olderPages().step;
+  return pages.step;
 }
 
 /**
@@ -2285,8 +2313,9 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
   if (!channel) {
     return;
   }
-  const sent = olderPages().cursor;
-  olderPages().inFlight = true;
+  const pages = olderPages();
+  const sent = pages.cursor;
+  pages.inFlight = true;
   renderOlderControl();
   try {
     let payload;
@@ -2301,6 +2330,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     } catch (error) {
       // Stopped by the walk that asked for it: no failure, and nothing to draw. `#262`.
       if (signal && signal.aborted) return;
+      if (!stepStanding(pages)) return;
       // `#2549`: a read that failed for a step the walk no longer holds: retaken once from the
       // cursor now held, or shown as failed on the control — as in `loadOlderTimeline`.
       if (channel === selectedChannelId() && olderPages().cursor !== sent) {
@@ -2316,6 +2346,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
       }
       throw error;
     }
+    if (!stepStanding(pages)) return;
     if (payload && typeof payload === "object") readLedger.noteSent(payload, sentEpoch);
     if (channel !== selectedChannelId()) return;
     // `#2549 older-step-discarded-by-read`: as in `loadOlderTimeline`, the answer is stale
@@ -2359,7 +2390,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
         olderPages().failedAt = brought ? null : sent;
         if (brought) {
           deps.clock.setTimeout(() => inColumn(steps.column, () => {
-            if (olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
+            if (!stepStanding(pages) || olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
             olderPages().pendingAt = null;
             guardQuietly(loadOlder)();
           }), 0);
@@ -2370,7 +2401,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
       olderPages().failedAt = pending ? null : sent;
       if (pending) {
         deps.clock.setTimeout(() => inColumn(steps.column, () => {
-          if (olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
+          if (!stepStanding(pages) || olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
           olderPages().pendingAt = null;
           guardQuietly(loadOlder)();
         }), unmarked ? OLDER_EMPTY_RECHECK_MS : deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
@@ -2432,9 +2463,12 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     requestVisibleSummaries();
   } finally {
     // The success path has already done both, and doing them again is a no-op. This is here for
-    // the FAILURE path, where the step must stop reporting itself in flight.
-    olderPages().inFlight = false;
-    renderOlderControl();
+    // the FAILURE path, where the step must stop reporting itself in flight — its own record's
+    // step, never a replacement's (`stepStanding`).
+    if (stepStanding(pages)) {
+      pages.inFlight = false;
+      renderOlderControl();
+    }
   }
 }
 

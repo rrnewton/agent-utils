@@ -72,8 +72,8 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
   /**
    * Bumped on every start and stop.
    *
-   * The read loop and its retry both check it before doing anything, which is what stops a stream
-   * belonging to the previous channel — or to a signed-out session — from appending a row after the
+   * The read loop, its retry, the open's return and every frame check it before doing
+   * anything, which is what stops a stream belonging to the previous channel — or to a signed-out session — from appending a row after the
    * page has moved on. An AbortController would be the other way; this one needs nothing of the
    * browser that a `fetch` polyfill might not have.
    */
@@ -148,6 +148,14 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
     const response = await deps.open(
       `/api/v1/channels/${encodeURIComponent(channelId)}/stream${liveSystemShown ? "?include_system=true" : ""}`,
       headers);
+    // `#3469` review: the open is a wait like any other, and a toggle or a channel
+    // change can start the replacement while this one is on the wire. Asked here,
+    // before anything standing is touched — the watch-all stream already asked, and
+    // this one set `liveAttached` and the resumed flag and noted an attach for a
+    // generation nobody follows, which left Settings and the replay ledger answering
+    // for the old stream until its first chunk happened to arrive. A refusal that
+    // arrives this late isn't this generation's to report either.
+    if (generation !== liveGeneration.current()) return;
     if (!response.ok) {
       throw new Error(`the live stream was refused (HTTP ${response.status})`);
     }

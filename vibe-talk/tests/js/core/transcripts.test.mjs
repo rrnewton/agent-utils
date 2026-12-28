@@ -602,3 +602,33 @@ test("#3469 review: a system reference in a day wears the word, and its sent car
     assert.deepEqual(mark("own"), ["false", true, "", ""]);
   } finally { fx.restore(); }
 });
+
+test("#3469 review: a pending poll the toggle overtook doesn't unlock the replacement day's poll", async () => {
+  // The step back beside it already worked this way. `pendingReading` was
+  // cleared before the generation was asked, on both the answer and the
+  // failure, so a poll settling late let the next tick put a second poll out
+  // beside the one the replacement day was already waiting on.
+  const oldPoll = deferredAnswer();
+  const newPoll = deferredAnswer();
+  const spare = { messages: [dayChunk("spare", 9)], has_more: false, next_before: null };
+  const fx = transcriptFixture([pendingDay, oldPoll.answer, pendingDay, newPoll.answer, spare]);
+  try {
+    await openListedDay(fx);
+    await fx.tick();
+    const dayCalls = () => fx.calls.filter((path) => path.includes("/t1")).length;
+    assert.equal(dayCalls(), 2, "fixture: the pending poll isn't on the wire");
+    fx.view.rereadDay();
+    await settleView();
+    assert.equal(dayCalls(), 3, "fixture: the replacement day wasn't read");
+    await fx.tick();
+    assert.equal(dayCalls(), 4, "fixture: the replacement poll isn't on the wire");
+    oldPoll.resolve(pendingDay);
+    await settleView();
+    await fx.tick();
+    assert.equal(dayCalls(), 4,
+      "a poll the toggle overtook unlocked its replacement, and a tick started another");
+    newPoll.resolve({ messages: [dayChunk("m1", 1)], has_more: false, next_before: null });
+    await settleView();
+    assert.deepEqual(shownChunks(fx), ["m1"], "the replacement poll's day never landed");
+  } finally { fx.restore(); }
+});

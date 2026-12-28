@@ -7296,7 +7296,7 @@ function islandElement(tag) {
 }
 
 /** One view's page: 20 rows drawn with `gaps` in Main's cover, the hold and the saves counted. */
-async function makeIslandPage(gaps, measureAnswer) {
+async function makeIslandPage(gaps, measureAnswer, over = () => ({})) {
   const { createIslandView } = await moduleForTests("src/view/channel/islandview.ts");
   const priorDocument = globalThis.document;
   globalThis.document = { createElement: islandElement };
@@ -7338,6 +7338,7 @@ async function makeIslandPage(gaps, measureAnswer) {
     trimTop: () => {},
     save: () => { state.saves += 1; },
     now: () => 0,
+    ...over(state),
   });
   const restore = () => { globalThis.document = priorDocument; };
   return { view, list, cover, state, seamsNow, restore };
@@ -7412,6 +7413,216 @@ test("`#2426` R5b (liaison 1373): a copy's 0 that may hold fewer keeps the seam 
     assert.equal(seam.getAttribute("data-gap-blank"), "48", "priced at nothing: the tap-target floor");
     assert.equal(page.state.saves, 0, "nothing closed, nothing saved");
   } finally { page.restore(); }
+});
+
+test("`#3469 system-messages-page`: a forgotten layout, fill and measure land nothing, and a fill doesn't unlock its replacement", async () => {
+  // Three generation guards the toggle added and nothing staged. Each owner
+  // drops its records whole on the toggle while a read is still on the wire,
+  // and the same thread or gap can be asked for again in the new state beside
+  // it, so the old answer has somewhere plausible to land.
+  const { createPendingReplies } = CHANNEL_VIEW;
+  const was = globalThis.document;
+  class El {
+    constructor(tag, height = 0) {
+      Object.assign(this, { tagName: tag.toUpperCase(), className: "", textContent: "", hidden: false, children: [], style: {}, attrs: new Map(), fixed: height });
+    }
+    setAttribute(name, value) { this.attrs.set(name, String(value)); }
+    getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+    removeAttribute(name) { this.attrs.delete(name); }
+    append(...kids) { this.children.push(...kids); }
+    replaceChildren(...kids) { this.children = [...kids]; }
+    getBoundingClientRect() { return { height: parseFloat(this.style.height || "") || this.fixed, top: 0, bottom: 0 }; }
+  }
+  globalThis.document = { createElement: (tag) => new El(tag) };
+  const flush = () => new Promise((done) => setTimeout(done, 0));
+  try {
+    const reply = new El("li", 70);
+    reply.setAttribute("data-id", "r1");
+    const log = new El("ol");
+    log.append(reply);
+    const box = new El("div");
+    const layouts = [];
+    const owner = createPendingReplies({
+      el: (id) => (id === "pending-replies" ? box : id === "discord-log" ? log : null),
+      enabled: () => true,
+      openThread: () => "T",
+      missingReplies: () => 2,
+      readComing: () => true,
+      oweRead: () => {},
+      readThread: () => {},
+      isThreadRoot: () => false,
+      readLayout: () => new Promise((done) => layouts.push(done)),
+      heldIds: () => new Set(["r1"]),
+      preservingScroll: (mutate) => mutate(),
+      scroller: () => ({ scrollHeight: 1000, clientHeight: 800, scrollTop: 0 }),
+    });
+    const entry = (id, length) => ({ id, length_utf16: length, lines: 1, flags: { attachments: false, long: false } });
+    const heights = () => (box.children.find((kid) => kid.className.includes("pending-replies-list"))?.children || [])
+      .map((item) => parseFloat(item.style.height));
+    owner.sync();
+    assert.equal(layouts.length, 1, "fixture: no layout was asked");
+    owner.forget();
+    owner.sync();
+    assert.equal(layouts.length, 2, "fixture: the new state's boxes asked no layout");
+    const standing = heights();
+    // The shown layout knew a long reply the hidden thread doesn't hold.
+    layouts[0]({ entries: [entry("r1", 10), entry("r2", 4000), entry("r3", 4000)] });
+    await flush();
+    assert.deepStrictEqual(heights(), standing,
+      "a forgotten layout priced the new state's boxes");
+    assert.equal(box.getAttribute("data-priced"), "count",
+      "a forgotten layout marked the boxes priced");
+    layouts[1]({ entries: [entry("r1", 10), entry("r2", 12), entry("r3", 12)] });
+    await flush();
+    assert.ok(String(box.getAttribute("data-priced")).startsWith("layout:"),
+      "the standing layout never priced its boxes");
+  } finally { globalThis.document = was; }
+
+  // The island measure, held on the wire and then put back from the counts:
+  // both paths carry the generation, the queued microtask included.
+  let answerMeasure;
+  const measured = await makeIslandPage([islandGapAt(9, 500, null, null)],
+    new Promise((done) => { answerMeasure = done; }));
+  try {
+    measured.view.placeGaps();
+    await islandFlush();
+    assert.equal(measured.state.asked.length, 1, "fixture: no measure was asked");
+    measured.view.forget();
+    answerMeasure({ count: 42, exact: true, heightPx: null, capped: true });
+    await islandFlush();
+    assert.equal(measured.cover.gaps[0].count, null,
+      "a forgotten measure counted a gap from covers nobody holds");
+    assert.equal(measured.state.holds, 0, "a forgotten measure redrew its seam");
+  } finally { measured.restore(); }
+
+  // And the measure put back from the counts, outside the pass that found it:
+  // the toggle lands in the same task, before that microtask runs.
+  const queued = await makeIslandPage([islandGapAt(9, 500, null, null)],
+    { count: 42, exact: true, heightPx: null, capped: true });
+  try {
+    queued.view.placeGaps();
+    await islandFlush();
+    assert.equal(queued.cover.gaps[0].count, 42, "fixture: the measure never landed");
+    // The gap stands unmeasured again, as a redraw over a fresh cover leaves it.
+    queued.cover.gaps = [islandGapAt(9, 500, null, null)];
+    queued.view.onScroll();
+    queued.view.forget();
+    await islandFlush();
+    assert.equal(queued.cover.gaps[0].count, null,
+      "a queued measure put its count back behind the toggle");
+  } finally { queued.restore(); }
+
+  // The fill: the replacement starts for the same gap, so the old fill's
+  // `finally` clearing `filling` would let a third scroll start another.
+  const fills = [];
+  const folded = [];
+  const page = await makeIslandPage([islandGapAt(9, 500, 490, 120)], null, () => ({
+    readAround: () => new Promise((done) => fills.push(done)),
+    foldAround: (payload) => { folded.push(payload); return []; },
+  }));
+  try {
+    page.view.placeGaps();
+    page.view.onScroll();
+    assert.equal(fills.length, 1, "fixture: no fill was asked");
+    page.view.forget();
+    page.view.placeGaps();
+    page.view.onScroll();
+    assert.equal(fills.length, 2, "fixture: the replacement fill didn't start");
+    fills[0]({ around: { held: true, more_above: true, more_below: true }, messages: [] });
+    await islandFlush();
+    assert.deepStrictEqual(folded, [], "a forgotten fill folded its rows over the reset");
+    page.view.onScroll();
+    assert.equal(fills.length, 2,
+      "a forgotten fill unlocked its replacement, and a scroll started a third");
+    fills[1]({ around: { held: true, more_above: true, more_below: true }, messages: [] });
+    await islandFlush();
+    assert.equal(folded.length, 1, "the standing fill never landed");
+  } finally { page.restore(); }
+});
+
+test("`#3469 system-messages-page`: a forgotten thread directory and thread walk land nothing and keep their replacements locked", async () => {
+  // The other two guards, in the owner with no module test of its own: the
+  // directory's generation and the thread list's walk back. Both reads go
+  // through the central client, so a request the toggle overtook is asked
+  // again unflagged from a cursor the toggle dropped — landing it would fold
+  // a delta over covers nobody holds, and its `finally` would clear the mark
+  // the replacement is running under. The replacements stay on the wire here,
+  // since the lock is what the guard has to prove.
+  const { createThreadList } = CHANNEL_VIEW;
+  const flush = () => new Promise((done) => setTimeout(done, 0));
+  const harness = () => {
+    const fetches = [];
+    const folded = [];
+    const known = {
+      selectedChannelId: () => "c1",
+      threading: () => true,
+      currentCanon: () => ({ scope: null, channel: "c1", views: new Map(), messages: [] }),
+      threadsViewKey: () => "threads",
+      currentComplete: () => true,
+      reconcileMs: () => 60000,
+      pageLimit: 50,
+      fetchTimeline: (path) => new Promise((resolve, reject) => fetches.push({ path, resolve, reject })),
+      foldTimelinePage: (payload) => folded.push(payload),
+      foldTimelineDelta: () => true,
+      refreshFailed: () => false,
+      isCursorRefusal: () => false,
+      clock: { setTimeout: () => 1, clearTimeout: () => {} },
+      guardQuietly: (run) => run,
+      byId: () => null,
+      leftById: () => null,
+    };
+    // Everything else this owner can reach is a render or a save, and neither
+    // read under test gets far enough to want one.
+    const deps = new Proxy(known, {
+      get: (target, name) => (name in target ? target[name] : () => undefined),
+    });
+    return { owner: createThreadList(deps), fetches, folded };
+  };
+
+  const directory = harness();
+  void directory.owner.refreshThreadDirectory();
+  await flush();
+  assert.equal(directory.fetches.length, 1, "fixture: no directory read went out");
+  directory.owner.forgetReadState();
+  void directory.owner.refreshThreadDirectory();
+  await flush();
+  assert.equal(directory.fetches.length, 2, "fixture: the replacement directory didn't start");
+  directory.fetches[0].resolve({ threads: [{ id: "weekly" }], messages: [], has_more: true, next_before: "shown" });
+  await flush();
+  assert.deepStrictEqual(directory.folded, [], "a forgotten directory folded over the reset");
+  void directory.owner.refreshThreadDirectory();
+  await flush();
+  assert.equal(directory.fetches.length, 2,
+    "a forgotten directory cleared its replacement's mark, and a third read went out");
+
+  // A failure gets no retry either, once its generation has ended: the second
+  // read would be spent for nobody.
+  const failed = harness();
+  void failed.owner.refreshThreadDirectory();
+  await flush();
+  failed.owner.forgetReadState();
+  failed.fetches[0].reject(new Error("blip"));
+  await flush();
+  assert.equal(failed.fetches.length, 1, "a forgotten directory retried its blip");
+
+  const walk = harness();
+  void walk.owner.loadOlderThreads();
+  await flush();
+  assert.equal(walk.fetches.length, 1, "fixture: no thread walk went out");
+  walk.owner.forgetReadState();
+  void walk.owner.loadOlderThreads();
+  await flush();
+  assert.equal(walk.fetches.length, 2, "fixture: the replacement walk didn't start");
+  walk.fetches[0].resolve({ threads: [{ id: "weekly" }], messages: [], has_more: true, next_before: "shown" });
+  await flush();
+  assert.deepStrictEqual(walk.folded, [], "a forgotten thread walk folded over the reset");
+  assert.equal(walk.fetches.length, 2, "a forgotten walk went on to its older page");
+  void walk.owner.loadOlderThreads();
+  await flush();
+  assert.equal(walk.fetches.length, 2,
+    "a forgotten walk unlocked its replacement, and a third walk went out");
+  assert.equal(walk.owner.threadPagesLoading(), true,
+    "the replacement walk stopped reporting itself loading");
 });
 
 test("`#3214 vt-drafts-trash`: the trashcan deletes that draft from its store and ledger, menu staying open", async () => {

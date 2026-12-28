@@ -1023,6 +1023,42 @@ test("`#624 voice-page-modularity`: unpacking reads each thread once, three at a
   assert.equal(reads.state("t4"), undefined);
 });
 
+test("`#3469 system-messages-page`: a forgotten unpack read lands nothing and doesn't settle its replacement", async () => {
+  // The toggle forgets the queue whole, and a thread it hid can be asked for
+  // again in the new state while its old read is still on the wire — the
+  // central client re-issues that request under the new flag, so the answer
+  // isn't even the one that was asked for. The generation guard stood
+  // untested: without it the old answer lands over the reset and marks the
+  // thread done while its own read is still running, and a failure marks it
+  // failed, which nothing asks again.
+  const { createUnpackReads } = CHANNELS;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  for (const ending of ["answer", "failure"]) {
+    const pending = [];
+    const landed = [];
+    const reads = createUnpackReads({
+      fetch: (id) => new Promise((resolve, reject) => pending.push({ id, resolve, reject })),
+      land: (id, fetched) => { landed.push([id, fetched]); return true; },
+      ended: () => {},
+      guard: (run) => { run(); },
+    });
+    reads.queue("weekly");
+    reads.forget();
+    reads.queue("weekly");
+    assert.equal(pending.length, 2, "fixture: the replacement didn't start beside the old read");
+    if (ending === "answer") pending[0].resolve("shown");
+    else pending[0].reject(new Error("down"));
+    await settle();
+    assert.deepStrictEqual(landed, [], `a forgotten read's ${ending} landed`);
+    assert.equal(reads.state("weekly"), "reading",
+      `a forgotten read's ${ending} settled its replacement`);
+    pending[1].resolve("hidden");
+    await settle();
+    assert.deepStrictEqual(landed, [["weekly", "hidden"]]);
+    assert.equal(reads.state("weekly"), "done");
+  }
+});
+
 test("`#624 voice-page-modularity`: a plain channel's rows are one stretch until a newest read leaves older rows scattered below it", () => {
   const reach = CHANNELS.createPlainReach();
   assert.equal(reach.gapFrom(), null);

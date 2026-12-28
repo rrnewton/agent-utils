@@ -439,7 +439,7 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
    * of what the gesture means.
    */
   async function toggleArchived(ids: Ids, row: Row | null = null, options: DoneOptions = {}) {
-    // `#3469`: the button is hidden in the dress pass, and this is what keeps
+    // `#3469`: the button is hidden where the row is built and dressed, and this is what keeps
     // `e` and a swipe from disagreeing with it. A swipe right out of a thread
     // still closes it, because that check comes first where the gesture lands.
     // A confirmed reply's Done is the one bypass (`DoneOptions`).

@@ -1296,6 +1296,7 @@ const shellNavigation = createPageNavigation({
   placeChipsOverComposer: () => placeChipsOverComposer(),
   viewKey: () => viewKey(),
   viewsHas: (key) => channelStore.current().views.has(key),
+  viewNotice: (key) => channelStore.current().views.get(key)?.notice || "",
   readsBusy: () => channelReads.busy(),
   readsStarted: () => replayLedger.started(),
   seekMessage: (target, land, elsewhere) => seekMessage(target, land, elsewhere),

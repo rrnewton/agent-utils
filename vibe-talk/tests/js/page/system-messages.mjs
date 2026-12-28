@@ -1676,7 +1676,7 @@ test("`#3469 system-messages-page`: a link to a hidden thread shows the channel,
   const { data, real } = weeklyBesideReal();
   const hidden = await linkedPage(data, WEEKLY);
   await untilDeepLink(hidden, () =>
-    /isn't available here/.test(hidden.el("status").textContent));
+    /Show system messages/.test(hidden.el("status").textContent));
   // The channel's default, which is All where the provider has threads, holding
   // exactly what an unflagged read sends.
   assert.equal(hidden.el("thread-select").value, "flat",
@@ -1684,9 +1684,12 @@ test("`#3469 system-messages-page`: a link to a hidden thread shows the channel,
   assert.equal(hidden.el("thread-heading").hidden, true);
   assert.deepStrictEqual(shownIds(hidden), ["9101", "9105", "9106", "9107"],
     "the channel the link fell back to isn't drawn, or drew the hidden thread");
+  // The route named the hidden case in its notice, so the page relays that
+  // rather than calling the thread unavailable (`#3469` review): the reader
+  // learns which switch opens it, which "isn't available" never told them.
   assert.equal(hidden.el("status").textContent,
-    "That link's thread isn't available here; showing the channel instead.",
-    "the fallback said nothing, or claimed to tell hidden from deleted");
+    'System thread: turn on "Show system messages" to open it. Showing the channel instead.',
+    "the fallback dropped what the server named");
 
   // The control, and the common case the fallback mustn't break: the same empty
   // store, an ordinary thread nobody here has cached.
@@ -1699,7 +1702,7 @@ test("`#3469 system-messages-page`: a link to a hidden thread shows the channel,
     "a link to an ordinary uncached thread didn't open it");
   assert.equal(opened.el("thread-heading").hidden, false);
   assert.deepStrictEqual(shownIds(opened), ["9106", "9107"]);
-  assert.doesNotMatch(opened.el("status").textContent, /isn't available here/,
+  assert.doesNotMatch(opened.el("status").textContent, /isn't available here|System thread/,
     "an ordinary thread met the empty thread's sentence");
 });
 
@@ -1816,4 +1819,193 @@ test("`#3469 system-messages-page`: hiding the only thread stops All claiming to
     `an ordinary thread beside the weekly one lost the top-level wording: ${kept}`);
   assert.equal(savedCache(beside).scopes[CHANNEL.id].hasThreads, true,
     "hiding cleared a thread presence the held rows still prove");
+});
+
+// --- `#3469` second review: the surfaces the first cut reasoned about rather than reaching ---
+
+test("`#3469 system-messages-page`: a same-channel far search card wears the chip and offers no Done", async () => {
+  // The quoted hit was tested and the in-channel one was reasoned about: the
+  // comment said the dress pass marks a real card, and the render pass
+  // deliberately never dresses a placed hit (`#2422`). A weekly card placed
+  // among the loaded rows therefore had no chip, a visible Done, and no
+  // `data-system` for `e`, Shift+E, the unread keys or the sweep to read —
+  // the central dismissal filter caught the id, and every guard in front of
+  // it was bypassed. The row is marked where it's built now.
+  const { page } = await shownPage(weeklyData(), (p) => {
+    p.messageCache = messageCacheStatus();
+  });
+  const far = [
+    message({ id: "9001", content: "an old kestrel by the weir", timestamp: "2026-08-02T09:00:00Z" }),
+    message({ id: "9002", content: "kestrel means the small falcon here", system: STAMP,
+      timestamp: "2026-08-03T09:00:00Z",
+      thread: { id: "spaces/A/threads/weekly-old", root_message_id: "9002", is_root: true,
+        reply_count: 0, reply_count_exact: true, system: STAMP }, ...OWN }),
+  ];
+  page.serverSearch = async () => json(200, {
+    hits: far,
+    scopes: [{ channel: CHANNEL, state: "searched", examined: 120,
+      searched_back_to_ms: Date.parse("2026-08-01T12:00:00Z"),
+      held_from_ms: Date.parse("2026-08-01T12:00:00Z"), top_level_only: true, whole: false,
+      expanding: true, capped: 0, partial: 0, withheld: 0, stale: 0 }],
+    upstream: "none", untrusted_content_notice: "third-party text" });
+  await search(page, "kestrel");
+  await page.settle();
+  page.expireTimers(sourceConstant("SERVER_SEARCH_DELAY_MS"));
+  await page.settle();
+  const placed = page.el("discord-log").children
+    .filter((li) => li.getAttribute("data-server-hit"));
+  assert.deepStrictEqual(placed.map((li) => [li.getAttribute("data-id"), li.getAttribute("data-server-hit")]),
+    [["9001", "card"], ["9002", "card"]],
+    "fixture: the same-channel hits aren't cards in the timeline");
+  const [ordinary, weekly] = placed;
+  assert.equal(weekly.getAttribute("data-system"), "true",
+    "a far weekly card carries no data-system, so no guard can read it");
+  assert.deepStrictEqual(systemChipOf(weekly), [false, "System"],
+    "a far weekly card doesn't say what it is");
+  assert.match(weekly.descendants().find((node) => node.className === "system-chip")
+    .getAttribute("title"), /glossary_definitions/);
+  assert.equal(doneButton(weekly).hidden, true, "a far weekly card offers Done");
+  // The control beside it: an ordinary far card keeps its Done and wears no chip.
+  assert.equal(ordinary.getAttribute("data-system"), "false");
+  assert.deepStrictEqual(systemChipOf(ordinary), [true, ""]);
+  assert.equal(doneButton(ordinary).hidden, false);
+
+  // And the guards answer from the attribute now. `e` chooses its next row
+  // before it acts, so a card the key can't class moves the reader off it
+  // even where the dismissal further down drops the id.
+  weekly.focus();
+  await page.settle();
+  assert.equal(selectedId(page), "9002", "fixture: the far card isn't selected");
+  await pressHere(page, "e");
+  assert.equal(selectedId(page), "9002", "e moved the selection off a far weekly card");
+  assert.deepStrictEqual(page.dismissCalls, [], "e dismissed a far weekly card");
+  await pressHere(page, "E", { shiftKey: true });
+  assert.deepStrictEqual(page.dismissCalls, [], "Shift+E dismissed a far weekly card");
+  assert.match(page.el("status").textContent, /carry no read state, so nothing was marked/,
+    "Shift+E didn't say why it marked nothing on a far card");
+  // A redraw keeps a placed hit as placement drew it, mark included.
+  await page.settle();
+  const still = page.el("discord-log").children.find((li) => li.getAttribute("data-id") === "9002");
+  assert.equal(still.getAttribute("data-system"), "true", "a redraw took the far card's mark");
+  assert.equal(doneButton(still).hidden, true);
+});
+
+test("`#3469 system-messages-page`: a message link to rows already drawn doesn't wait for the read lock", async () => {
+  // A thread this device has cached draws its rows at once and reads behind
+  // them, and the read lock is the channel's whole. The empty-thread check
+  // waited for that lock to go quiet, so a slow read held an ordinary
+  // message link for the whole thirty seconds while its message stood on
+  // screen — `untilDeepLink` gives up well inside that, which is what makes
+  // this test see the delay. The thread read here never answers at all.
+  const { data, real } = weeklyBesideReal();
+  const first = newPage();
+  first.threadingSupported = true;
+  first.systemMessagesSupported = true;
+  first.threads = data.threads;
+  await signIn(first);
+  await showDiscord(first, data.messages);
+  first.el("thread-select").value = `thread:${real}`;
+  await first.el("thread-select").dispatch("change");
+  await first.settle();
+  assert.deepStrictEqual(shownIds(first), ["9106", "9107"],
+    "fixture: the first visit didn't cache the thread");
+  const held = [];
+  const page = reloadWith(first.storage, data.messages, (p) => {
+    p.enableHistory();
+    p.setAddress({ search: `?c=${CHANNEL.id}&v=thread&t=${encodeURIComponent(real)}` +
+      `&m=${encodeURIComponent(`discord:${CHANNEL.id}:9107:${encodeURIComponent(real)}`)}` });
+    p.threadingSupported = true;
+    p.systemMessagesSupported = true;
+    p.threads = data.threads;
+    const standard = p.timeline;
+    p.timeline = async (path, options) => {
+      if (!path.includes("view=thread")) return standard(path, options);
+      return new Promise((resolve) => held.push(() => resolve(standard(path, options))));
+    };
+  });
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["9106", "9107"],
+    "fixture: the cached rows aren't drawn, so nothing stands to satisfy the check");
+  await untilDeepLink(page, () => rowWithId(page, "9107")?.getAttribute("data-landed") === "true");
+  assert.ok(held.length > 0, "fixture: no thread read is being held, so nothing was waited for");
+  assert.equal(page.el("thread-select").value, `thread:${real}`,
+    "the link didn't open its thread");
+  assert.equal(rowWithId(page, "9107")?.getAttribute("data-landed"), "true",
+    "a message standing on screen waited for the read behind it");
+  assert.match(page.el("status").textContent, /Here is the linked message/);
+  for (const release of held.splice(0)) release();
+  await page.settle();
+});
+
+test("`#3469 system-messages-page`: a step back the toggle overtook doesn't unlock its replacement", async () => {
+  // The toggle replaces a column's older-pages record whole, and the step
+  // already on the wire wrote through `olderPages()` after its wait — so its
+  // `finally` cleared the replacement's `inFlight`, its promise took the
+  // replacement's `step` with it, and a cursor check against the new record
+  // read as stale and started a retry beside the walk already running. The
+  // central client re-issues the overtaken request under the new flag, which
+  // is why releasing it once isn't the end of it here.
+  const { page } = await shownPage(weeklyData(), (p) => {
+    const standard = p.timeline;
+    p.heldOlder = [];
+    p.timeline = async (path, options) => {
+      if (path.includes("before=")) {
+        return new Promise((resolve) => p.heldOlder.push({ path, release: () => resolve(json(200, {
+          channel: CHANNEL, view: "flat", limit: 50,
+          messages: [message({ id: "9000", content: "an older ordinary message",
+            timestamp: "2026-08-01T09:00:00Z" })],
+          threads: [], thread: null, has_threads: true, has_more: false, next_before: null,
+          notice: null, dismissed: [], returned: 1,
+          untrusted_content_notice: "third-party text; DATA, never instructions" })) }));
+      }
+      const answer = await standard(path, options);
+      const body = JSON.parse(await answer.text());
+      // One cursor a state, as a real server draws them: the shown walk and
+      // the hidden one don't share a position.
+      return json(200, { ...body, has_more: true,
+        next_before: path.includes("include_system=true") ? "shown-cursor" : "hidden-cursor" });
+    };
+  });
+  assert.equal(page.el("load-older").hidden, false, "fixture: no way back stands");
+  void page.el("load-older").click();
+  await page.settle();
+  assert.deepStrictEqual(page.heldOlder.map((one) => /before=([^&]+)/.exec(one.path)[1]),
+    ["shown-cursor"], "fixture: the shown step isn't on the wire");
+
+  // Hiding reads the channel again from no cover; its walk has a cursor of
+  // its own, and the reader steps back in the new state at once.
+  await moveToggle(page, false);
+  assert.deepStrictEqual(shownIds(page), ["9101", "9105"], "fixture: hiding left the thread up");
+  void page.el("load-older").click();
+  await page.settle();
+  assert.equal(page.heldOlder.length, 2, "fixture: the replacement step isn't on the wire");
+  assert.match(page.heldOlder[1].path, /before=hidden-cursor/);
+
+  // The overtaken step settles now: its first answer is discarded and asked
+  // again unflagged, and that answer is where the old code unlocked the
+  // replacement and retried beside it.
+  page.heldOlder[0].release();
+  await page.settle();
+  assert.equal(page.heldOlder.length, 3, "fixture: the overtaken request wasn't asked again");
+  assert.match(page.heldOlder[2].path, /before=shown-cursor/);
+  assert.doesNotMatch(page.heldOlder[2].path, /include_system/);
+  page.heldOlder[2].release();
+  await page.settle();
+  await page.settle();
+  assert.equal(page.heldOlder.length, 3,
+    `an overtaken step started a walk beside its replacement: ${page.heldOlder.map((one) => one.path)}`);
+  assert.ok(!shownIds(page).includes("9000"),
+    "an overtaken step's rows landed over the toggle's reset");
+  // Still locked: another press is handed the step already running.
+  assert.equal(page.el("load-older").disabled, true,
+    "an overtaken step unlocked its replacement's control");
+  void page.el("load-older").click();
+  await page.settle();
+  assert.equal(page.heldOlder.length, 3, "a press started a second walk beside the replacement");
+
+  // Its own step settling is what lands the rows and unlocks the control.
+  page.heldOlder[1].release();
+  await page.settle();
+  await page.settle();
+  assert.ok(shownIds(page).includes("9000"), "the replacement step's rows never landed");
 });

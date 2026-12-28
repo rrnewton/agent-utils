@@ -28,10 +28,10 @@ export function systemChip(): HTMLElement {
 /**
  * Dress `row`'s system mark from what the page holds now: `data-system`, and
  * the chip shown with the server's kind in its tooltip alone, or hidden where
- * `kind` is null. In the dress pass rather than the frame, since dressing
- * runs on every pass and a row kept across a classification change — the
- * owner's reply surfacing a thread, say — would otherwise keep a stale
- * attribute. The kind is never matched on, and the stamp's `source` isn't
+ * `kind` is null. A row is built with it and the dress pass revisits it,
+ * because a placed far search card meets no dress pass at all while a row
+ * kept across a classification change — the owner's reply surfacing a
+ * thread, say — would otherwise keep a stale attribute. The kind is never matched on, and the stamp's `source` isn't
  * shown at all: that's the server's bookkeeping.
  */
 export function dressSystemMark(row: Element, kind: string | null): void {

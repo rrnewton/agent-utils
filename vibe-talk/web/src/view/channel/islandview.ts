@@ -491,7 +491,13 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       // Known already (the gap stood unmeasured again, after a redraw): put back what it still lacks,
       // after this pass, outside it. A capped answer has no height to put back: the blank is the chunk.
       if (known) {
-        if (gap.count === null || known.heightPx !== null) queueMicrotask(() => applyMeasure(view, key as string, known));
+        // The generation travels with the microtask (`#3469` review): a toggle
+        // in the same task drops the counts, and a measure put back behind it
+        // would price a gap from covers nobody holds any more.
+        const askedIn = generation;
+        if (gap.count === null || known.heightPx !== null) {
+          queueMicrotask(() => { if (askedIn === generation) applyMeasure(view, key as string, known); });
+        }
         continue;
       }
       const rect = seam.getBoundingClientRect();

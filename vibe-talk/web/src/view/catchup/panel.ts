@@ -63,6 +63,8 @@ export interface CatchupPreview {
 
 /** The window the server read, as far as the panel reports it. */
 export type CatchupWindow = Pick<WireWindow, "count" | "unread_count" | "read_count" | "noise_hidden"> & {
+  /** System messages inside the bounds, left out and counted (`#3469` review). Absent from an older record, as none. */
+  system_hidden?: number;
   /** Whether older messages exist outside the window (`#1761`). */
   truncated?: boolean;
   /** Whether fetching those older messages stopped refused (`#1761`). */
@@ -460,6 +462,35 @@ function stringsOf(value: unknown): string[] {
   return value.filter((entry): entry is string => typeof entry === "string");
 }
 
+/**
+ * One window as the panel reports it, from whichever body carried it — a fresh
+ * answer, a saved record, a preview. One reader for the three (`#3469` review):
+ * they narrowed the window a copy apiece, and every copy dropped
+ * `system_hidden`, so Discuss and the Daily summary both left infrastructure
+ * out without saying how much. The server counts it inside the request's
+ * bounds precisely so the panel can say that instead of looking like a
+ * quieter channel than it was.
+ */
+function asCatchupWindow(rawWindow: Record<string, unknown> | null): CatchupWindow | null {
+  if (rawWindow === null) return null;
+  return {
+    count: numberOrNull(rawWindow.count) ?? 0,
+    unread_count: numberOrNull(rawWindow.unread_count) ?? 0,
+    read_count: numberOrNull(rawWindow.read_count)
+      ?? Math.max(0, (numberOrNull(rawWindow.count) ?? 0) - (numberOrNull(rawWindow.unread_count) ?? 0)),
+    noise_hidden: numberOrNull(rawWindow.noise_hidden) ?? 0,
+    system_hidden: numberOrNull(rawWindow.system_hidden) ?? 0,
+    truncated: rawWindow.truncated === true,
+    fetch_blocked: rawWindow.fetch_blocked === true,
+  };
+}
+
+/** What a window left out of this server's own traffic, or "" where it left none (`#3469`). */
+function systemLeftOut(window: CatchupWindow | null): string {
+  const system = window?.system_hidden ?? 0;
+  return system > 0 ? `${system} system message${system === 1 ? "" : "s"} left out` : "";
+}
+
 /** Narrow an answer body to the fields the panel reads; an empty answer for any other shape. */
 export function asCatchupAnswer(value: unknown): CatchupAnswer {
   const empty: CatchupAnswer = { window: null, unread_ids: [], markable_ids: [], cited_ids: [], fresh_ids: [], footer_links: [], text: "", text_html: "", unknown_terms: [], stamp: null };
@@ -481,15 +512,7 @@ export function asCatchupAnswer(value: unknown): CatchupAnswer {
     }
   }
   return {
-    window: rawWindow === null ? null : {
-      count: numberOrNull(rawWindow.count) ?? 0,
-      unread_count: numberOrNull(rawWindow.unread_count) ?? 0,
-      read_count: numberOrNull(rawWindow.read_count)
-        ?? Math.max(0, (numberOrNull(rawWindow.count) ?? 0) - (numberOrNull(rawWindow.unread_count) ?? 0)),
-      noise_hidden: numberOrNull(rawWindow.noise_hidden) ?? 0,
-      truncated: rawWindow.truncated === true,
-      fetch_blocked: rawWindow.fetch_blocked === true,
-    },
+    window: asCatchupWindow(rawWindow),
     unread_ids: stringsOf(record.unread_ids),
     markable_ids: stringsOf(record.markable_ids),
     cited_ids: stringsOf(record.cited_ids),
@@ -549,15 +572,7 @@ function asSavedAnswer(value: unknown): { answer: CatchupAnswer; created_ms: num
   const rawStamp = typeof record.stamp === "object" && record.stamp !== null ? (record.stamp as Record<string, unknown>) : null;
   return {
     answer: {
-      window: rawWindow === null ? null : {
-        count: numberOrNull(rawWindow.count) ?? 0,
-        unread_count: numberOrNull(rawWindow.unread_count) ?? 0,
-        read_count: numberOrNull(rawWindow.read_count)
-          ?? Math.max(0, (numberOrNull(rawWindow.count) ?? 0) - (numberOrNull(rawWindow.unread_count) ?? 0)),
-        noise_hidden: numberOrNull(rawWindow.noise_hidden) ?? 0,
-        truncated: rawWindow.truncated === true,
-        fetch_blocked: rawWindow.fetch_blocked === true,
-      },
+      window: asCatchupWindow(rawWindow),
       unread_ids: stringsOf(record.covered_ids),
       markable_ids: stringsOf(record.markable_ids),
       footer_links: links,
@@ -644,15 +659,7 @@ export function asCatchupPreview(value: unknown): CatchupPreview {
     }
   }
   return {
-    window: rawWindow === null ? null : {
-      count: numberOrNull(rawWindow.count) ?? 0,
-      unread_count: numberOrNull(rawWindow.unread_count) ?? 0,
-      read_count: numberOrNull(rawWindow.read_count)
-        ?? Math.max(0, (numberOrNull(rawWindow.count) ?? 0) - (numberOrNull(rawWindow.unread_count) ?? 0)),
-      noise_hidden: numberOrNull(rawWindow.noise_hidden) ?? 0,
-      truncated: rawWindow.truncated === true,
-      fetch_blocked: rawWindow.fetch_blocked === true,
-    },
+    window: asCatchupWindow(rawWindow),
     unread,
     fetch_pending: record.fetch_pending === true,
   };
@@ -1753,12 +1760,18 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       : (answer.window?.unread_count ?? 0);
     const read = answer.window?.read_count ?? 0;
     const noise = answer.window?.noise_hidden ?? 0;
+    // `#3469` review: neither summary ingests infrastructure, whatever the
+    // toggle says, so both say how much stood inside their bounds. A day
+    // whose only traffic was one definition exchange is the case that needs
+    // it most, and its count is nothing — the line stands for that alone.
+    const system = systemLeftOut(answer.window);
     if (answer.daily === true) {
       const count = answer.window?.count ?? 0;
       const parts = [`Daily summary · ${count} messages over 24 hours`];
+      if (system) parts.push(system);
       if (answer.window?.truncated === true) parts.push("older messages outside the bound");
       line.textContent = parts.join(" · ");
-      line.hidden = count === 0;
+      line.hidden = count === 0 && !system;
       return;
     }
     const parts: string[] = [];
@@ -1766,6 +1779,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     else if ((answer.window?.count ?? 0) > 0) parts.push(`Summarising ${answer.window?.count} messages, none unread`);
     if (read > 0 && unread > 0) parts.push(`${read} read as context`);
     if (noise > 0) parts.push(`${noise} noise hidden`);
+    if (system) parts.push(system);
     line.textContent = parts.join(" · ");
     line.hidden = parts.length === 0;
   }
@@ -2176,9 +2190,14 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         const first = links.at(0)?.label.split(" · ")[0] ?? "";
         const last = links.at(-1)?.label.split(" · ")[0] ?? "";
         const range = first !== "" && last !== "" ? (first === last ? ` · covers ${first}` : ` · covers ${first}–${last}`) : "";
-        label.textContent = entry.answer.daily === true
+        // An earlier summary says what it left out too (`#3469` review): its
+        // record carries the same window, and a reader comparing two days
+        // shouldn't have to reopen one to learn why it looks quieter.
+        const leftOut = systemLeftOut(entry.answer.window);
+        label.textContent = (entry.answer.daily === true
           ? `Daily summary · ${entry.created_ms > 0 ? summaryTimeLabel(entry.created_ms, nowMs()) : "—"} · ${entry.answer.window?.count ?? 0} messages over 24 hours`
-          : `Earlier summary · ${entry.created_ms > 0 ? summaryTimeLabel(entry.created_ms, nowMs()) : "—"} · ${count} unread${range}`;
+          : `Earlier summary · ${entry.created_ms > 0 ? summaryTimeLabel(entry.created_ms, nowMs()) : "—"} · ${count} unread${range}`)
+          + (leftOut ? ` · ${leftOut}` : "");
         summary.appendChild(label);
         const body = document.createElement("div");
         body.className = entry.answer.daily === true ? "discuss-old-body discuss-daily" : "discuss-old-body";

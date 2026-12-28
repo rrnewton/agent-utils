@@ -482,8 +482,11 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     try {
       answer = await readWindow(row, null);
     } catch (error) {
-      pendingReading = false;
+      // Only this generation's poll unlocks the next one (`#3469` review), as
+      // the step back beside it already worked: clearing the flag for a day
+      // the toggle replaced would let a second poll out beside its own.
       if (gen !== generation) return;
+      pendingReading = false;
       if ((error as { status?: unknown } | null)?.status === 404) {
         stop("That is not a transcript thread.");
       } else if (pendingAttempts >= TRANSCRIPT_PENDING_MAX_RETRIES) {
@@ -491,8 +494,8 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
       }
       return;
     }
-    pendingReading = false;
     if (gen !== generation) return;
+    pendingReading = false;
     if (answer.classification_pending === true) {
       if (pendingAttempts >= TRANSCRIPT_PENDING_MAX_RETRIES) {
         stop("This transcript is still being read; it has not landed yet.");

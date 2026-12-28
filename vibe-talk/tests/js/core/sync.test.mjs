@@ -294,6 +294,90 @@ test("`#624 voice-page-modularity`: following a channel's stream attaches, keeps
   assert.equal(follow.channel(), null);
 });
 
+test("`#3469 system-messages-page`: a stream's generation is asked for every frame and after the open", async () => {
+  // The chunk was the unit before, and the open wasn't a wait anybody asked
+  // about. One chunk can hold a whole burst, so a synced toggle in it ended
+  // the generation while the frames behind it — drawn under the old flag —
+  // still landed and moved the replacement's cursor; and an open that a
+  // toggle overtook set the attached and resumed flags for a stream nobody
+  // followed. The watch-all stream already asked after its open.
+  const { createChannelFollow } = SYNC;
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const harness = (onFrame = () => {}) => {
+    const opened = [];
+    const waiting = [];
+    const said = [];
+    const frames = [];
+    const shown = { on: true };
+    let follow;
+    follow = createChannelFollow({
+      clock: { setTimeout: () => 1, clearTimeout: () => {} },
+      token: () => "t0k",
+      delivery: () => "push",
+      systemShown: () => shown.on,
+      open: (path, headers) => {
+        opened.push([path, { ...headers }]);
+        return new Promise((resolve) => waiting.push(resolve));
+      },
+      decoder: () => ({ decode: (bytes) => (bytes === undefined ? "" : String(bytes)) }),
+      frame: (frame) => { frames.push(frame); onFrame(frame, () => follow); },
+      attached: () => said.push("attached"),
+      changed: () => said.push("changed"),
+      dropped: (why) => said.push(`dropped: ${why}`),
+      guard: (run) => { run().catch((error) => said.push(`threw: ${error.message}`)); },
+    });
+    const body = (chunks) => {
+      const queue = [...chunks];
+      let cancelled = 0;
+      return { cancelled: () => cancelled, response: { ok: true, status: 200, body: { getReader: () => ({
+        read: async () => (queue.length ? { done: false, value: queue.shift() } : { done: true }),
+        cancel: () => { cancelled += 1; },
+      }) } } };
+    };
+    return { follow, opened, waiting, said, frames, body, shown };
+  };
+
+  // Per frame: the toggle and the row it hides arrive together.
+  const burst = harness((frame, follow) => {
+    if (frame.data === "toggle") { burst.shown.on = false; follow().start("42"); }
+  });
+  burst.follow.start("42");
+  const shown = burst.body(["id: 8\ndata: toggle\n\nid: 9\ndata: weekly\n\n"]);
+  burst.waiting[0](shown.response);
+  await settle();
+  assert.deepStrictEqual(burst.frames.map((frame) => frame.data), ["toggle"],
+    "a frame behind the toggle in the same chunk still landed");
+  assert.equal(burst.follow.lastEventId(), null,
+    "an overtaken stream moved its replacement's cursor");
+  assert.equal(shown.cancelled(), 1, "the overtaken reader wasn't cancelled");
+  assert.deepStrictEqual(burst.opened.map(([path]) => path),
+    ["/api/v1/channels/42/stream?include_system=true", "/api/v1/channels/42/stream"]);
+
+  // After the open: the shown open is still on the wire when hiding starts
+  // its replacement, and its answer — a good body or a refusal — is nobody's.
+  for (const answer of ["body", "refusal"]) {
+    const fx = harness();
+    fx.follow.start("42", "41");
+    fx.shown.on = false;
+    fx.follow.start("42");
+    assert.equal(fx.waiting.length, 2, "fixture: the replacement didn't open");
+    const stale = fx.body(["id: 9\ndata: weekly\n\n"]);
+    fx.waiting[0](answer === "body" ? stale.response : { ok: false, status: 503, body: null });
+    await settle();
+    assert.equal(fx.follow.attached(), false,
+      `an overtaken ${answer} reported the replacement attached`);
+    assert.equal(fx.follow.resumed(), false, `an overtaken ${answer} kept its resumed flag`);
+    assert.deepStrictEqual(fx.frames, [], `an overtaken ${answer} handed frames on`);
+    assert.deepStrictEqual(fx.said.filter((one) => one !== "changed"), [],
+      `an overtaken ${answer} noted an attach or a drop: ${fx.said}`);
+    // The replacement's own open is what attaches.
+    fx.waiting[1](fx.body(["id: 10\ndata: ordinary\n\n"]).response);
+    await settle();
+    assert.deepStrictEqual(fx.frames.map((frame) => frame.data), ["ordinary"]);
+    assert.ok(fx.said.includes("attached"), "the replacement never attached");
+  }
+});
+
 test("`#624 voice-page-modularity`: the channel's poll is armed, held while the page is hidden, and taken up again", () => {
   const { createChannelPoll, DISCORD_POLL_MS } = SYNC;
   const timers = new Map();

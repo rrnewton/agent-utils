@@ -551,8 +551,18 @@ def walk(browser: Browser, server: Server) -> None:
           + f" && document.getElementById('channel-summary').innerText"
             f".includes({json.dumps(f'{hidden_count} MESSAGES')})",
           "hiding left the thread standing, or its count behind")
-    check(not [r for r in requests[reads:] if "include_system" in r],
-          f"hiding still asked for system traffic: {requests[reads:]}")
+    # Judged from the hiding's own reset read, not from the snapshot above
+    # (`#3469` review): the channel polls every 45 seconds, a hot host's walk
+    # crosses that easily, and a poll that fired while the switch still stood
+    # on asked flagged quite rightly. It went out before the toggle, so it
+    # stands before the reset the toggle queued behind it; everything from
+    # the reset on — that read, the stream, the pins, any later poll — belongs
+    # to the hidden state and may not ask.
+    sent = requests[reads:]
+    reset = next((at for at, r in enumerate(sent) if "reason=reset" in r), None)
+    check(reset is not None, f"hiding sent no reset read: {sent}")
+    check(not [r for r in sent[cast(int, reset):] if "include_system" in r],
+          f"hiding still asked for system traffic: {sent[cast(int, reset):]}")
     check(not [row for row in rows(page) if row["system"] == "true"],
           "hiding left a system row in Main")
     served_until(lambda: server.setting() == "0", "the hiding to reach the server")
