@@ -1475,7 +1475,13 @@ fn run(args: &[String], json: bool, via_adv: bool) -> Result<i32, String> {
                 &["config", CLIENT[0], CLIENT[1], CLIENT[2]],
                 &["show-report"],
             )?;
-            let cfg = worker::load_config(Path::new(o.req("config")?))?;
+            let config = Path::new(o.req("config")?);
+            if !o.flag("show-report") {
+                if let Ok(exe) = std::env::current_exe() {
+                    worker::begin_update_trial(&exe);
+                }
+            }
+            let cfg = worker::load_config(config)?;
             if o.flag("show-report") {
                 let report = crate::self_report::SelfReport::last(&cfg.state_dir)?
                     .unwrap_or_else(|| crate::self_report::SelfReport::observe(&cfg, Default::default()));

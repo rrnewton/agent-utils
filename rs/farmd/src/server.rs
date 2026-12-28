@@ -1725,6 +1725,45 @@ fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
     !j.spec.background() && now.saturating_sub(j.submitted_ms) >= cfg.protected_after_ms
 }
 
+/// Whose turn it is, given the first job of each submitter in its own order:
+/// foreground before background, then the higher priority, then the submitter
+/// whose last job of that class started longest ago. An aged job counts as the
+/// highest priority on offer, so it can't starve, but it doesn't pass another
+/// submitter's turn. Interim: the HTCondor backend has fair shares of its own.
+fn next_turn(
+    cfg: &ServerConfig,
+    all: &[Job],
+    heads: Vec<(usize, std::cmp::Reverse<i32>)>,
+    now: u64,
+) -> Option<usize> {
+    let top = heads
+        .iter()
+        .filter(|(i, _)| !all[*i].spec.background())
+        .map(|(_, priority)| *priority)
+        .min();
+    let last_start = |of: &Job| {
+        all.iter()
+            .filter(|j| j.submitter == of.submitter && j.spec.class == of.spec.class)
+            .flat_map(|j| j.attempts.iter().map(|a| a.started_ms))
+            .max()
+    };
+    heads
+        .into_iter()
+        .min_by_key(|&(i, priority)| {
+            let j = &all[i];
+            let aged = protected(cfg, j, now);
+            (
+                j.spec.background(),
+                top.filter(|_| aged).unwrap_or(priority),
+                last_start(j),
+                !aged,
+                j.submitted_ms,
+                j.sequence,
+            )
+        })
+        .map(|(i, _)| i)
+}
+
 fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], now: u64) -> String {
     if j.state == "running" {
         return match j.attempts.last() {
@@ -3153,31 +3192,35 @@ fn handle(
                     no_blob(),
                 ));
             }
-            let pick = eligible
-                .into_iter()
-                .min_by_key(|&(i, priority)| {
-                    let j = &all[i];
-                    (
-                        !protected(cfg, j, now),
-                        j.spec.background(),
-                        priority,
-                        claim_locality_weight(
-                            j,
-                            &who.id,
-                            ad.net_zone.as_deref(),
-                            &ad.cached_oci_digests,
-                        ),
-                        if protected(cfg, j, now) {
-                            j.submitted_ms as i128
-                        } else {
-                            j.submitted_ms as i128
-                                - cfg.credits_ms.get(&j.spec.class).copied().unwrap_or(0) as i128
-                        },
-                        j.sequence,
-                    )
-                })
-                .map(|(i, _)| i);
-            let Some(i) = pick else {
+            let own_order = |&(i, priority): &(usize, std::cmp::Reverse<i32>)| {
+                let j = &all[i];
+                (
+                    !protected(cfg, j, now),
+                    j.spec.background(),
+                    priority,
+                    claim_locality_weight(
+                        j,
+                        &who.id,
+                        ad.net_zone.as_deref(),
+                        &ad.cached_oci_digests,
+                    ),
+                    if protected(cfg, j, now) {
+                        j.submitted_ms as i128
+                    } else {
+                        j.submitted_ms as i128
+                            - cfg.credits_ms.get(&j.spec.class).copied().unwrap_or(0) as i128
+                    },
+                    j.sequence,
+                )
+            };
+            let mut heads: BTreeMap<&str, (usize, std::cmp::Reverse<i32>)> = BTreeMap::new();
+            for e in &eligible {
+                let head = heads.entry(&all[e.0].submitter).or_insert(*e);
+                if own_order(e) < own_order(head) {
+                    *head = *e;
+                }
+            }
+            let Some(i) = next_turn(cfg, &all, heads.into_values().collect(), now) else {
                 let mut answer = json!({"job": null, "why": "nothing eligible"});
                 if let Some(offer) = image_offer(cfg, &all, &ad, &who.id, now)? {
                     answer["image"] = serde_json::to_value(offer).unwrap();
