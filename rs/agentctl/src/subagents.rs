@@ -14490,8 +14490,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let new_target = record.target()?;
         let previous_binding =
             agent::queue_binding_mismatch(&queue, &new_target)?.map(|(actual, _)| actual);
+        // A record can name its conversation while the queue still names the pane verified above,
+        // as a restore that promoted only the record left it.
+        let pane_target = Target {
+            session_agent: None,
+            session_value: None,
+            ..old_target.clone()
+        };
+        let previous_target = if agent::queue_binding_mismatch(&queue, &pane_target)?.is_none() {
+            &pane_target
+        } else {
+            &old_target
+        };
         let pending_report =
-            agent::rebind_queue_after(&queue, &old_target, Some(&new_target), true, || {
+            agent::rebind_queue_after(&queue, previous_target, Some(&new_target), true, || {
                 let mut report = Vec::new();
                 for (identifier, queued_at) in &waiting {
                     let action = if pending == PendingChoice::Cancel {
@@ -14651,6 +14663,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "agent {agent_name:?} has no recorded pane, tab, or workspace"
             )));
         };
+        // A conversation learned below changes the target, and the queue moves with it: its
+        // locks come before the pane's (#2640).
+        let previous_target = record.target()?;
+        let queue = self.queue(agent_name)?;
+        let _queue_locks = self.queue_locks(agent_name)?;
         let _pane_lock = self.pane_lock(&pane)?;
         let info = self.client.pane_info(&pane)?;
         let presentations = self
@@ -14739,6 +14756,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             return Err(fail(format!(
                 "pane {pane} changed while it was being promoted"
             )));
+        }
+        // The queue first, as an anchor does: a promote interrupted here is repeated, and the
+        // repeat accepts either binding.
+        let new_target = promoted.target()?;
+        if agent::queue_binding_mismatch(&queue, &new_target)?.is_some() {
+            agent::rebind_queue_after(&queue, &previous_target, Some(&new_target), true, || {
+                Ok((new_target.clone(), ()))
+            })?;
         }
         self.save(&promoted)?;
         let mut result = self.status_record(&promoted)?;

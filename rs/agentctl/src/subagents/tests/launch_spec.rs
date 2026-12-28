@@ -312,6 +312,46 @@ fn promote_pins_a_live_harness_behind_a_failed_launch_without_touching_its_tab()
 }
 
 #[test]
+fn promote_moves_the_queue_to_the_conversation_it_records() {
+    // The live case: a restore promoted lanes whose queues were bound to the pane, the record
+    // then named the conversation, and every send and drain was refused.
+    let (fixture, record) = failed_codex_launch();
+    let manager = fixture.manager();
+    let queue = manager.queue("liteinst").unwrap();
+    let path = queue.join("target.json");
+    if path.exists() {
+        fs::remove_file(&path).unwrap();
+    }
+    agent::rebind_queue(&queue, &record.target().unwrap(), &record.target().unwrap()).unwrap();
+    assert_eq!(queue_binding(&queue)["kind"], "pane");
+    let promoted = manager.promote("liteinst", Some(&record.token)).unwrap();
+    assert!(promoted["queue_binding_mismatch"].is_null(), "{promoted}");
+    let saved = manager.load("liteinst").unwrap();
+    assert!(saved.session_value.is_some());
+    assert_eq!(queue_binding(&queue)["kind"], "session");
+    assert_eq!(queue_binding(&queue)["value"], json!(saved.session_value));
+}
+
+#[test]
+fn promote_leaves_a_queue_bound_elsewhere_and_its_record_alone() {
+    let (fixture, record) = failed_codex_launch();
+    let manager = fixture.manager();
+    let queue = manager.queue("liteinst").unwrap();
+    let mut elsewhere = record.target().unwrap();
+    elsewhere.pane_id = Some("another-pane".to_owned());
+    let path = queue.join("target.json");
+    if path.exists() {
+        fs::remove_file(&path).unwrap();
+    }
+    agent::rebind_queue(&queue, &elsewhere, &elsewhere).unwrap();
+    let before = queue_binding(&queue);
+    let error = manager.promote("liteinst", None).unwrap_err().to_string();
+    assert!(error.contains("refusing move from"), "{error}");
+    assert_eq!(queue_binding(&queue), before);
+    assert_eq!(manager.load("liteinst").unwrap().lifecycle, "launch_failed");
+}
+
+#[test]
 fn promote_refuses_unless_the_launched_harness_is_provably_there() {
     for failure in ["absent", "token", "unpinned"] {
         let (fixture, record) = failed_codex_launch();
@@ -982,6 +1022,61 @@ fn a_rebind_that_wrote_the_asserted_session_into_routing_is_repaired_by_repeatin
     assert_eq!(saved.session_value, None);
     assert_eq!(queue_binding(&queue)["kind"], "pane");
     assert!(manager.status("worker").unwrap()["queue_binding_mismatch"].is_null());
+}
+
+/// A worker whose record names the conversation its pane reports while its queue is still bound
+/// to `queue_pane`: what a restore that promoted only the record left behind.
+fn promoted_without_its_queue(queue_pane: Option<&str>) -> (Fixture, PathBuf) {
+    let (fixture, queue) = muse_worker_resumed_elsewhere();
+    let manager = fixture.manager();
+    let mut record = manager.load("worker").unwrap();
+    let session_bound = record.target().unwrap();
+    record.session_agent = None;
+    record.session_value = None;
+    let mut pane_bound = record.target().unwrap();
+    if let Some(pane) = queue_pane {
+        pane_bound.pane_id = Some(pane.to_owned());
+    }
+    agent::rebind_queue(&queue, &session_bound, &pane_bound).unwrap();
+    record.session_agent = Some("muse".to_owned());
+    record.session_value = Some("sess-new".to_owned());
+    record.native_session = Some(NativeSession::new("muse", "sess-new", "observed"));
+    manager.save(&record).unwrap();
+    *fixture.client.session_override.lock().unwrap() =
+        Some((Some("muse".to_owned()), Some("sess-new".to_owned())));
+    (fixture, queue)
+}
+
+#[test]
+fn the_recommended_rebind_accepts_a_queue_still_bound_to_the_same_pane() {
+    let (fixture, queue) = promoted_without_its_queue(None);
+    let manager = fixture.manager();
+    let status = manager.status("worker").unwrap();
+    assert!(
+        status["queue_binding_mismatch"]["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.contains("--session-id sess-new --new-conversation")),
+        "{status}"
+    );
+    let result = manager
+        .anchor_new_conversation("worker", "sess-new", PendingChoice::Refuse)
+        .unwrap();
+    assert_eq!(result["queue_rebound_from"]["kind"], "pane");
+    assert_eq!(queue_binding(&queue)["value"], "sess-new");
+    assert!(manager.status("worker").unwrap()["queue_binding_mismatch"].is_null());
+}
+
+#[test]
+fn the_recommended_rebind_refuses_a_queue_bound_to_another_pane() {
+    let (fixture, queue) = promoted_without_its_queue(Some("another-pane"));
+    let before = queue_binding(&queue);
+    let error = fixture
+        .manager()
+        .anchor_new_conversation("worker", "sess-new", PendingChoice::Refuse)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("refusing move from"), "{error}");
+    assert_eq!(queue_binding(&queue), before);
 }
 
 #[test]

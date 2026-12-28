@@ -17,6 +17,13 @@ again.
 
 ## [Unreleased]
 
+## [0.54.1] - 2026-12-27
+
+### Fixed
+
+- `promote`, and so `adv recovery restore`, moves the queue together with the record when it learns the conversation from the pane. Before, the queue stayed bound to the pane and every send and drain was refused (#697 restore-queue-rebind).
+- `anchor NAME --replace --session-id S --new-conversation`, the repair `status` recommends for that, accepts a queue still bound to the same pane. A queue bound to another pane is still refused.
+
 ## [0.54.0] - 2026-12-27
 
 ### Added
