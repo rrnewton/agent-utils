@@ -618,3 +618,77 @@ fn shared_address_workers_do_not_exhaust_the_unanswered_challenge_limit() {
     assert_eq!(ping(&format!("{:064x}", 112), "Bearer invalid"), 401);
     assert_eq!(challenge(&format!("{:064x}", 172)), 429);
 }
+
+/// A computer the operator holds back is offered no release, over the listing
+/// and the download alike; everybody else is. An unreadable list holds
+/// everybody back.
+#[test]
+fn a_held_computer_is_offered_no_update_and_a_broken_list_holds_everybody() {
+    let tmp = TempDir::new("update-holds");
+    let (state, releases) = (tmp.0.join("server"), tmp.0.join("releases"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&releases).unwrap();
+    let (_srv, _wire, http_addr, _server_key) = start_server(&state, &releases);
+    let farmd = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new(bin()).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let mint = |id: &str| {
+        farmd(&[
+            "token".as_ref(),
+            "mint".as_ref(),
+            "--state".as_ref(),
+            state.as_os_str(),
+            "--id".as_ref(),
+            id.as_ref(),
+            "--role".as_ref(),
+            "worker".as_ref(),
+        ])
+    };
+    let (held, free) = (mint("held"), mint("free"));
+    let key = tmp.0.join("offline.key");
+    farmd(&[
+        "release".as_ref(),
+        "keygen".as_ref(),
+        "--out".as_ref(),
+        key.as_os_str(),
+    ]);
+    std::fs::write(releases.join("farmd"), b"the next program").unwrap();
+    farmd(&[
+        "release".as_ref(),
+        "sign".as_ref(),
+        "--key".as_ref(),
+        key.as_os_str(),
+        "--dir".as_ref(),
+        releases.as_os_str(),
+        "--version".as_ref(),
+        "9.9.9".as_ref(),
+        "--platform-file".as_ref(),
+        "linux-x86_64=farmd".as_ref(),
+    ]);
+    let offered = |token: &str| {
+        let (status, body) = http_get_auth(&http_addr, "/farm-api/v1/releases", token);
+        assert_eq!(status, 200, "{body}");
+        let listed = serde_json::from_str::<Value>(&body).unwrap()["releases"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 1;
+        let (status, _) = http_get_auth(&http_addr, "/farm-api/v1/releases/linux-x86_64", token);
+        assert_eq!(listed, status == 200, "listing and download must agree");
+        listed
+    };
+    assert!(offered(&held) && offered(&free));
+    let holds = state.join("update-holds.json");
+    std::fs::write(&holds, r#"["held"]"#).unwrap();
+    assert!(!offered(&held), "a held computer was offered a release");
+    assert!(offered(&free));
+    std::fs::write(&holds, r#"["held""#).unwrap();
+    assert!(
+        !offered(&held) && !offered(&free),
+        "a broken list published"
+    );
+    std::fs::remove_file(&holds).unwrap();
+    assert!(offered(&held));
+}
