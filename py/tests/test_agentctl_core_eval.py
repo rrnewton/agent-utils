@@ -182,10 +182,15 @@ def test_missing_tool_ambience_counts_json_and_warnings() -> None:
                 ordinary=False),
         _record("start slotted", stderr="needs a wrkslots executable",
                 ordinary=False),
+        _record("adopt worker", stderr=(
+            "agentctl: warning: tab gardening isn't running cleanly "
+            "(systemctl is not installed, so no systemd runner can be "
+            "probed)\n")),
         _record("list", stdout="[]"),
     ]
     ambience = ev.missing_tool_ambience(records)
-    assert len(ambience) == 2, ambience
+    assert len(ambience) == 3, ambience
+    assert any("systemctl is not installed" in line for line in ambience)
     assert any("no Herdr workspace" in line for line in ambience)
     assert any("cannot run systemctl" in line for line in ambience)
     assert ev.missing_tool_ambience([_record("list", stdout="[]")]) == []
@@ -472,7 +477,11 @@ def test_live_core_eval_against_a_real_agentctl() -> None:
                        "headless pinned: PASS",
                        "plain revive after stop: PASS",
                        "missing backend: PASS",
-                       "missing tools: PASS",
+                       # Main's automatic tab timer warns on a start
+                       # where no systemctl stands, so ordinary
+                       # silence is a finding now, not a pass.
+                       "FINDING missing-tools-warn:",
+                       "systemctl is not installed",
                        "NOT-COVERED fake-terminal-backend:",
                        "old records (0.1.0): PASS",
                        "old records (0.5.2): PASS",

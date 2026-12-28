@@ -161,6 +161,9 @@ ABSENT_TOOLS = (
 # question, and neither is a refusal somebody asked for by name.
 AMBIENCE = (
     "cannot run systemctl",
+    # Main's automatic tab timer degrades visibly where no systemctl
+    # stands, in these words rather than the probe failure above.
+    "systemctl is not installed",
     "cannot run tmux",
     "herdr executable not found",
     "needs a wrkslots executable",
