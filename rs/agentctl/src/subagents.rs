@@ -17598,6 +17598,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // Coordinator-lean (#2322) and command-guard (#2994) rendering, from
         // the named profile's settings, in one settings file.
         let (lean, guard) = self.settings_policy(options.profile.as_deref(), &cwd)?;
+        let guard = self.solo_guard(&options.harness, agent_name, guard);
         // The guard's own folder is the registered working directory
         // (#2999/#3011), which a slot below may still move; keep where
         // this render pointed it and the operator's own --settings, so
@@ -19957,9 +19958,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 profile
                     .as_ref()
                     .and_then(|profile| profile.coordinator_lean.clone()),
-                profile
-                    .as_ref()
-                    .and_then(|profile| profile.command_guard.clone()),
+                self.solo_guard(
+                    &record.harness,
+                    &record.name,
+                    profile
+                        .as_ref()
+                        .and_then(|profile| profile.command_guard.clone()),
+                ),
             )
         } else {
             (None, None)
@@ -20005,8 +20010,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             // The operator's settings come from the current profile (or
             // the set override replacing its argv), never the recorded
             // vector, which a rendered launch already rewrote (#2994).
-            if let Some(profile) = &profile {
-                let source = record.args_override.as_deref().unwrap_or(&profile.argv);
+            // Without a profile it is what the start was given, and only a
+            // solo setting, set or cleared since, changes anything.
+            let source = record
+                .args_override
+                .as_ref()
+                .or(profile.as_ref().map(|profile| &profile.argv))
+                .or(record.user_args.as_ref());
+            if let Some(source) = source {
                 arguments = if lean_policy.is_some() || guard.is_some() {
                     self.rendered_settings_arguments(
                         &arguments,
@@ -20106,6 +20117,34 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let root = self.configuration_root_for_record(record, false).ok()?;
         let (_, profiles) = crate::profiles::load_profiles(&root, false).ok()?;
         profiles.get(profile_name).cloned()
+    }
+
+    /// `guard` with a solo login's rule for its one agent. Only Claude Code
+    /// asks a hook before a command; elsewhere agentctl's own refusal and
+    /// the watcher's look at the processes remain.
+    fn solo_guard(
+        &self,
+        harness: &str,
+        agent_name: &str,
+        guard: Option<crate::command_guard::GuardPolicy>,
+    ) -> Option<crate::command_guard::GuardPolicy> {
+        use crate::command_guard::{GuardPolicy, Solo};
+        let covered = harness == "claude"
+            && crate::solo::load()
+                .ok()
+                .flatten()
+                .is_some_and(|solo| crate::solo::covers(&solo, &self.registry, agent_name));
+        match guard {
+            guard if !covered => guard,
+            Some(guard) => Some(GuardPolicy {
+                solo: Solo::Also,
+                ..guard
+            }),
+            None => Some(GuardPolicy {
+                solo: Solo::Only,
+                ..GuardPolicy::default()
+            }),
+        }
     }
 
     /// The lean and command-guard settings of launch profile `profile` as

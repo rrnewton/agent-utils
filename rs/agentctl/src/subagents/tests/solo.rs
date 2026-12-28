@@ -193,3 +193,57 @@ fn a_setting_nobody_can_read_refuses_every_start() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn the_one_claude_agent_gets_the_hook_and_ultracode_and_loses_them_with_the_setting() {
+    let fixture = Fixture::new();
+    let setting = Setting::agent(&fixture, "only");
+    fixture
+        .manager()
+        .start(
+            "only",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness: "claude".to_owned(),
+                harness_args: vec![
+                    "--dangerously-skip-permissions".to_owned(),
+                    "--settings".to_owned(),
+                    "{\"env\":{\"KEEP\":\"1\"}}".to_owned(),
+                ],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let manager = fixture.manager();
+    let record = manager.load("only").unwrap();
+    let ours = crate::command_guard::settings_path(&manager.registry, "only");
+    let named = |arguments: &[String]| {
+        arguments
+            .windows(2)
+            .filter(|pair| pair[0] == "--settings")
+            .map(|pair| pair[1].clone())
+            .collect::<Vec<_>>()
+    };
+    let rendered = || -> Value { serde_json::from_slice(&fs::read(&ours).unwrap()).unwrap() };
+    let check = |arguments: &[String]| {
+        assert_eq!(named(arguments), [ours.display().to_string()]);
+        let settings = rendered();
+        assert_eq!(settings["ultracode"], true);
+        assert_eq!(settings["env"]["KEEP"], "1");
+        let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(hooks.len(), 1);
+        let command = hooks[0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.contains("'--solo=only'"), "{command}");
+    };
+    check(&record.arguments);
+    let relaunch = || {
+        manager
+            .render_relaunch_arguments(&record, record.arguments.clone(), true)
+            .unwrap()
+    };
+    check(&relaunch());
+    // Cleared: the next launch has the operator's own settings again.
+    drop(setting);
+    assert_eq!(named(&relaunch()), ["{\"env\":{\"KEEP\":\"1\"}}"]);
+}

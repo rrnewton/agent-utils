@@ -3734,9 +3734,45 @@ The setting is one file for the whole login, `~/.config/agentctl/machine.json`,
 so another registry is no way around it. When the file cannot be used, every
 start is refused. Setting it stops nobody.
 
-What it cannot do: it binds `agentctl`, not the login. A program that starts
-`claude` or `codex` by itself, an older `agentctl`, a changed `HOME`, or
-somebody who edits the file is not stopped.
+When the one agent runs on Claude Code, each launch by the Rust edition after
+`solo set` also gives its session two things. Restart an agent that already runs;
+one that was adopted without a launch profile gets neither:
+
+- a hook that refuses commands which start another agent (`claude`, `codex`,
+  `muse`, `agy`, `pi`) or open a terminal tab or pane (`herdr`, `tmux`), and says
+  to use subagents instead. Asking for a version, help or login passes. The hook
+  brings none of the other command guard rules.
+- Claude Code's `ultracode` setting, so that the session splits large work among
+  its own subagents. Your own `"ultracode": false` in `--settings` wins. Claude
+  Code ignores the setting for a model without it (checked with version 2.1.358).
+
+What it cannot do: `agentctl` refuses for itself, and the hook reads commands the
+way the command guard does. A script, `ssh`, `npx`, a command after `<(...)`, an older
+`agentctl`, a changed `HOME`, or somebody who edits the file gets past both.
+Codex and the other harnesses have no such hook. For all of these,
+`agentctl watch-agents` finds a second agent that runs, and reports it.
+
+### An agent on another machine: `agentctl --on MACHINE` (Rust edition)
+
+For a machine added with `agent-teams machine add`:
+
+```bash
+agentctl --on burst-1 list
+agentctl --on burst-1 read cl-build
+agentctl --on burst-1 status cl-build
+agentctl --on burst-1 interrupt cl-build
+agentctl --on burst-1 attach cl-build
+```
+
+`--on MACHINE` must be the first word. `read`, `status`, `list`, `tree`,
+`receipt`, `attach` and `interrupt` then run on that machine, with its own
+`agentctl` and registry, over the ssh alias given to `machine add`. Output and
+exit status are the ones from there. Exit 75 says that the machine did not
+answer, which says nothing about its agents.
+
+Text for an agent there goes with `agent-teams send TEAM@MACHINE`, not this
+way: a message waits out an outage, arrives once, and leaves proof. A look at a
+screen must do none of that, so it is no message.
 
 ### The coordinator, the control tree, and the direct-report cap
 

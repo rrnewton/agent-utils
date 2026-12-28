@@ -61,7 +61,7 @@ fn parse_review_in_days(raw: &str) -> std::result::Result<f64, String> {
     version = crate::build_info::version_text(),
     about = "Manage persistent coding agents that you can message and inspect",
     long_about = "Manage named coding-agent sessions with durable prompt delivery and direct human access.\nThe Rust implementation controls interactive Codex, Claude, and Muse sessions through Herdr and can run a durable event-driven chat bridge through installed subscription plugins.",
-    after_help = "Examples:\n  agentctl quickstart\n  agentctl start reviewer --cwd .\n  agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl send reviewer 'Review the current changes'\n  agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n  agentctl pause reviewer\n  agentctl attach reviewer\n  agentctl resume reviewer\n  agentctl stop reviewer"
+    after_help = "Examples:\n  agentctl quickstart\n  agentctl start reviewer --cwd .\n  agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl send reviewer 'Review the current changes'\n  agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n  agentctl pause reviewer\n  agentctl attach reviewer\n  agentctl resume reviewer\n  agentctl stop reviewer\n  agentctl --on burst-1 read reviewer\n\nWith --on MACHINE as the first word, read, status, list, tree, receipt, attach and interrupt run on\na machine added with `agent-teams machine add`, over ssh. Exit 75: the machine did not answer."
 )]
 struct Cli {
     /// Change to DIR before doing anything else, as `git -C` does (repeatable; a later DIR is
@@ -1918,6 +1918,9 @@ struct CommandGuardHook {
     /// The lane's own folder, its registered working directory at render time
     #[arg(long, value_name = "PATH")]
     own_folder: Option<String>,
+    /// This agent is a solo login's only one: refuse starting another (also), judging nothing else (only)
+    #[arg(long, value_enum, default_value = "off")]
+    solo: crate::command_guard::Solo,
 }
 
 #[derive(Args)]
@@ -5025,6 +5028,13 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
             .collect();
         return crate::foreign::cli::main(&runner_arguments);
     }
+    // Another machine's command line: nothing of this host's registry,
+    // parser or terminal has a say in it.
+    if let Some(code) =
+        crate::on_machine::run(&raw_arguments, &crate::subagents::agent_teams_state_dir())
+    {
+        return code;
+    }
     // `-C` first, before the parser, the registry or anything else
     // reads the working directory. Clap answers `--help` and `--version`
     // as errors and reports a bad later word itself, so leaving the
@@ -6806,7 +6816,8 @@ fn run_command_guard_hook(
         &value.protected_roots,
         &value.allowed_roots,
         value.own_folder.as_deref(),
-    );
+    )
+    .with_solo(value.solo);
     let decision = crate::command_guard::decide(&input, None, &roots)
         .map_err(|error| failed(format!("command-guard-hook: {error}")))?;
     // Only a refusal reads the registry, to name the coordinator.

@@ -431,6 +431,15 @@ turnover and takeover refuse by name.
 without restart and records it only after Muse's answer and footer prove
 the switch. Other harnesses and AgentCloud refuse by name; check the matrix.
 
+## Agents on another machine, and machines with one agent
+
+`agentctl --on MACHINE read|status|list|tree|receipt|attach|interrupt ...` runs the
+command on a machine added with `agent-teams machine add`; exit 75 means
+unreachable, not dead. Text goes with `agent-teams send TEAM@MACHINE`.
+`agentctl solo set NAME` makes NAME the only agent `agentctl` brings up in that
+login; its helpers are subagents of its own session (user guide, "One agent for
+this login").
+
 ## Restart a session in place
 
 `agentctl restart NAME --when-idle` restarts a live agent in its own pane

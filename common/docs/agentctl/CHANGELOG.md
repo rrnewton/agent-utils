@@ -17,6 +17,16 @@ again.
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-28
+
+### Added
+
+- `agentctl --on MACHINE read|status|list|tree|receipt|attach|interrupt`: the same command on a
+  machine added with `agent-teams machine add`. An unreachable machine gives exit 75 and is
+  never shown as a dead agent.
+- On a solo login, the one agent's Claude Code session gets a hook that refuses starting another
+  agent or terminal tab, and the `ultracode` setting; both from its next launch on.
+
 ## [0.57.0] - 2026-12-28
 
 ### Added
