@@ -304,8 +304,8 @@ one by hand is unsupported, and none of them appears in help.
   `veto_file`, `allowed_submitters` (empty means any authenticated
   submitter), `submitter_limits` (see below), `farm_containers` (whether
   a worker with Podman and no `oci_runner` takes the farm's general
-  container jobs inside its limits; absent: only if it lists no
-  `profiles`, so a list stays a list),
+  container jobs inside its limits; absent: yes, also beside listed
+  `profiles`; `false` is the owner's explicit no),
   `poll_ms` (500), `renew_ms`
   (5000, clamped to a third of the granted lease), `setup_timeout_secs`
   (600), `bundle_cache_bytes` (0, off; see the bundle cache below),
@@ -515,7 +515,7 @@ with `farmd submit --oci-image "$image"`. Include the usual connection
 settings, job identifier and resource request. The worker checks the archive
 checksum and requires the requested image digest in Podman before running it.
 
-The server treats every managed image as private. Keep model weights out of
+The server treats every managed image as private unless you say otherwise. Keep model weights out of
 public repositories and public registries. Deliver images only through
 the authenticated farm server. The join page tells owners that the computer
 will store the neural network and they must keep it private.
@@ -536,6 +536,16 @@ workers cannot receive the image or claim its job, including from cache.
 Use the same worker names and coordinator state for HTCondor. Its job
 requirements capture eligible machines at submission. Drain or withdraw
 queued work before changing trust. Revocation cannot recall existing copies.
+
+An image with nothing private in it can go to every registered worker:
+
+```sh
+farmd adv image public --state "$STATE" --digest "${image#*@sha256:}"
+```
+
+Look through its files first: weights, tokens, private lists and paths of
+your own computers can't be taken back once a worker has them.
+`farmd adv image private` ends it for workers that haven't downloaded it.
 
 ### Disk space, downloads and pause
 
