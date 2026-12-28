@@ -403,6 +403,8 @@
 
       <div class="sub-box">
         <h3>Limits and pausing</h3>
+        <p style="margin:0 0 0.6rem">The computer takes every kind of farm job that fits its limits: builds and tests of our programs, and games that our bots play for training. Later versions of the farm may bring new kinds. They too run only in a sealed container and within these limits.</p>
+        <p style="margin:0 0 0.6rem">The farm program updates itself, after the running job has finished. An update never raises your limits. If you list the kinds of jobs yourself, under <code>profiles</code> in <code>~/.config/farmd/worker.json</code>, the computer takes only those, also after an update.</p>
         <p style="margin:0">The farm uses at most 2 processor threads and 4 GB of memory here. To pause it, enter <code>touch ~/.config/farmd/VETO</code> in the same terminal. To let it continue, enter <code>rm ~/.config/farmd/VETO</code>.</p>
       </div>
       <p style="margin:1rem 0 0"><button type="button" class="secondary" id="again-btn">Change the answers</button></p>

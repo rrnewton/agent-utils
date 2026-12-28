@@ -266,7 +266,9 @@ fn http_releases_require_auth_and_worker_self_updates_on_newer_signed_release() 
         "started-9.9.9"
     );
     let _ = worker.0.wait();
-    assert!(!farmd::self_update::prev_binary_path(&worker_bin).exists());
+    // This release never reached the farm, so the way back is still there.
+    assert!(farmd::self_update::prev_binary_path(&worker_bin).exists());
+    assert!(farmd::update_trial::is_pending(&worker_bin));
     let rec = farmd::self_update::load_recent_update_record(&worker_state, farmd::now_ms())
         .expect("update-record.json written");
     assert_eq!(rec.to_version, "9.9.9");
@@ -668,4 +670,102 @@ fn headless_cli_install_upgrade_and_uninstall_needs_no_browser_or_tty() {
     assert!(!prefix.join("bin/farmd").exists());
     assert!(!config_dir.join("client.json").exists());
     assert!(!units_dir.join("farmd-tray.service").exists());
+}
+
+/// An installed worker whose update isn't proven yet. The previous program is
+/// a script that leaves `old.ran`, so a rollback shows.
+fn worker_on_trial(tmp: &TempDir, extra: Value) -> (PathBuf, PathBuf, PathBuf) {
+    let exe = tmp.0.join("installed-farmd");
+    copy_worker(&exe);
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_ran = tmp.0.join("old.ran");
+    let prev = farmd::self_update::prev_binary_path(&exe);
+    std::fs::write(
+        &prev,
+        format!("#!/bin/sh\necho \"$*\" > '{}'\n", old_ran.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        &farmd::update_trial::marker_paths(&exe)[0],
+        json!({"schema": "farmd/update-pending/v1", "from_version": "0.0.1",
+            "to_version": env!("CARGO_PKG_VERSION"), "sha256": "a".repeat(64), "starts": 0})
+        .to_string(),
+    )
+    .unwrap();
+    let state = tmp.0.join("worker-state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = json!({"state_dir": state, "slots": 1, "cpus": 1, "memory_bytes": 1u64 << 30,
+        "disk_bytes": 1u64 << 30, "poll_ms": 100, "auto_update": false,
+        "profiles": {"noop": {"argv": ["/bin/true"], "classes": ["ci"]}}});
+    cfg.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let cfg_path = tmp.0.join("worker.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    (exe, cfg_path, old_ran)
+}
+
+#[test]
+fn a_worker_that_cannot_start_after_an_update_returns_to_the_old_program() {
+    let tmp = TempDir::new("back");
+    let (exe, cfg, old_ran) = worker_on_trial(&tmp, json!({"refused_by_this_version": true}));
+    let start = || {
+        Command::new(&exe)
+            .args(["worker", "--config"])
+            .arg(&cfg)
+            .args(["--server", "127.0.0.1:1", "--server-key", &"0".repeat(64)])
+            .arg("--token-file")
+            .arg(tmp.0.join("none"))
+            .output()
+            .unwrap()
+    };
+    for n in 1..=farmd::update_trial::MAX_TRIAL_STARTS {
+        assert!(!start().status.success(), "start {n} accepted the settings");
+        assert!(!old_ran.exists(), "went back at start {n} already");
+    }
+    let last = start();
+    assert!(
+        last.status.success(),
+        "{}",
+        String::from_utf8_lossy(&last.stderr)
+    );
+    // The old program gets the whole command, in the form a re-exec carries.
+    let command = std::fs::read_to_string(&old_ran).unwrap();
+    assert!(command.starts_with("adv worker --config "), "{command}");
+    assert!(command.contains("--token-file"), "{command}");
+    assert!(!farmd::update_trial::is_pending(&exe));
+    assert!(!farmd::self_update::prev_binary_path(&exe).exists());
+}
+
+#[test]
+fn a_worker_keeps_an_update_once_the_farm_has_answered() {
+    let tmp = TempDir::new("keep");
+    let (state, releases) = (tmp.0.join("server"), tmp.0.join("releases"));
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&releases).unwrap();
+    let token = tmp.0.join("w1.token");
+    let (_srv, addr, _http, key) = start_server(&state, &releases);
+    mint_token(&state, "w1", "worker", &token);
+    let (exe, cfg, old_ran) = worker_on_trial(&tmp, json!({}));
+    let _worker = KillOnDrop(
+        Command::new(&exe)
+            .args(["worker", "--config"])
+            .arg(&cfg)
+            .args(["--server", &addr, "--server-key", &key, "--token-file"])
+            .arg(&token)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while farmd::update_trial::is_pending(&exe) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!farmd::update_trial::is_pending(&exe), "never confirmed");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!farmd::self_update::prev_binary_path(&exe).exists());
+    assert!(!old_ran.exists());
 }

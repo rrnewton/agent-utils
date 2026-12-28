@@ -808,6 +808,99 @@ fn policy_credits_protection_oversize_and_explain() {
     );
 }
 
+/// The submitters of the next `n` jobs that a worker with room gets, one after
+/// another, while its `running` earlier ones go on.
+fn served(f: &Farm, running: usize, n: usize) -> Vec<String> {
+    let mut ad = raw_ad();
+    for (k, v) in [("slots", 64), ("cpus", 64), ("free_cpus", 64)] {
+        ad["ad"][k] = json!(v);
+    }
+    (running..running + n)
+        .map(|running| {
+            // Turns go by start time in milliseconds.
+            std::thread::sleep(Duration::from_millis(3));
+            ad["ad"]["running"] = json!(running);
+            let got = f.call("w1", "claim", ad.clone(), &[]).unwrap().0;
+            let who = got["job"]["submitter"].as_str();
+            who.unwrap_or_else(|| panic!("no job: {got}")).to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn two_submitters_with_ten_jobs_each_take_turns() {
+    // Once with fresh jobs and once with all of them past the age protection.
+    for (name, args) in [
+        ("turns", vec![]),
+        ("turns-aged", vec!["--protected-after-ms", "1"]),
+    ] {
+        let f = Farm::new(name, &args);
+        f.call("w1", "claim", raw_ad(), &[]).unwrap(); // register
+        let send = |who: &str, n: usize| {
+            for i in 0..n {
+                let job = spec(&format!("{who}-{i}"), "check");
+                f.call(who, "submit", job, &[]).unwrap();
+            }
+        };
+        send("me", 10);
+        send("other", 10);
+        let order = served(&f, 0, 20);
+        for pair in order.chunks(2) {
+            assert_ne!(pair[0], pair[1], "{name}: {order:?}");
+        }
+    }
+}
+
+#[test]
+fn a_newcomer_waits_one_turn_and_a_lone_submitter_none() {
+    let f = Farm::new("newcomer", &["--protected-after-ms", "1"]);
+    f.call("w1", "claim", raw_ad(), &[]).unwrap(); // register
+    for i in 0..6 {
+        f.submit(spec(&format!("m{i}"), "check"), &[]);
+    }
+    assert_eq!(served(&f, 0, 3), ["me", "me", "me"]);
+    f.call("other", "submit", spec("o1", "check"), &[]).unwrap();
+    assert_eq!(served(&f, 3, 4), ["other", "me", "me", "me"]);
+}
+
+#[test]
+fn background_work_waits_for_every_submitters_jobs() {
+    let f = Farm::new("turn-background", &[]);
+    let mut ad = raw_ad();
+    ad["ad"]["slots"] = json!(8);
+    ad["ad"]["profiles"][0]["placements"] = json!(["foreground", "background"]);
+    ad["ad"]["profiles"][0]["tokens"] = json!(["ci:foreground", "ci:background"]);
+    // Only a worker with a load controller may offer background room.
+    ad["ad"]["governor"] = json!({"profile": "dedicated", "state": "idle", "presence": "idle", "source": "file",
+        "cpu_percent": 100, "memory_percent": 100, "envelope_cpu_millicores": 8000, "envelope_memory_bytes": 8_000_000_000u64,
+        "frozen": false, "memory_shedding": false, "external_cpu_percent": 0, "disk_quota": "ext4-image", "reason": "idle"});
+    ad["ad"]["soak"] = json!({"concurrency": 4, "static_cpu_millicores": 8000, "running": 0, "memory_cap_bytes": 4_000_000_000u64,
+        "free_memory_bytes": 4_000_000_000u64, "static_memory_bytes": 8_000_000_000u64});
+    f.call("w1", "claim", ad.clone(), &[]).unwrap(); // register
+    for (who, key, background) in [
+        ("me", "s1", true),
+        ("other", "c1", false),
+        ("other", "c2", false),
+    ] {
+        let mut job = spec(key, "check");
+        job["resources"]["memory_bytes"] = json!(100_000_000u64);
+        job["resources"]["disk_bytes"] = json!(64u64 << 20);
+        if background {
+            job["placement"] = json!("background");
+        }
+        f.call(who, "submit", job, &[]).unwrap();
+    }
+    let who: Vec<_> = (0..3)
+        .map(|running| {
+            ad["ad"]["running"] = json!(running);
+            let got = f.call("w1", "claim", ad.clone(), &[]).unwrap().0;
+            got["job"]["submitter"].as_str().map(str::to_string)
+        })
+        .collect();
+    let want = ["other", "other", "me"].map(|w| Some(w.to_string()));
+    assert_eq!(who, want, "self-play started before a waiting check");
+}
+
 #[test]
 fn cli_help_quickstart_userguide() {
     for (args, needle) in [

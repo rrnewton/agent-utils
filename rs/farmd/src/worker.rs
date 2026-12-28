@@ -294,9 +294,48 @@ fn start_image_fetcher(ctx: &Ctx) {
     }
 }
 
+/// How long an updated worker may go without one answer from the farm.
+const UPDATE_TRIAL_WAIT: Duration = Duration::from_secs(600);
+
+/// Judge this start against an update that isn't proven yet. It runs before
+/// the settings are read, because a program that refuses them is the failure
+/// to survive. After too many failed starts it puts the previous program back
+/// and hands this process over to it.
+pub(crate) fn begin_update_trial(exe: &Path) {
+    use crate::update_trial::{start_as, TrialStart, MAX_TRIAL_STARTS};
+    match start_as(exe, env!("CARGO_PKG_VERSION"), Some(std::process::id())) {
+        Ok(TrialStart::Settled) => {}
+        Ok(TrialStart::Trial { start }) => {
+            eprintln!("farmd worker: start {start} of {MAX_TRIAL_STARTS} after an update");
+        }
+        Ok(TrialStart::RolledBack { restored, refused }) => {
+            eprintln!("farmd worker: farmd {refused} did not work here, so {restored} is back");
+            if let Err(e) = crate::self_update::reexec_self(exe) {
+                eprintln!("farmd worker: {e}; exiting for supervisor restart");
+            }
+            std::process::exit(75);
+        }
+        Err(e) => eprintln!("farmd worker: {e}"),
+    }
+}
+
+/// The farm answered the updated worker, so the update stays.
+fn confirm_update(trial: &mut Option<(PathBuf, Instant)>) {
+    if let Some((exe, _)) = trial.take() {
+        crate::update_trial::confirm(&exe);
+        eprintln!("farmd worker: update confirmed");
+    }
+}
+
+/// Whether this machine takes the farm's general container jobs without its
+/// owner having set up a runner.
+fn takes_farm_default(cfg: &WorkerConfig) -> bool {
+    cfg.oci_runner.is_none() && cfg.farm_containers.unwrap_or(cfg.profiles.is_empty())
+}
+
 /// Give a worker whose owner wrote no runner the farm's own, once Podman is there.
 fn default_runner(ctx: &mut Ctx) {
-    if ctx.cfg.oci_runner.is_none() && self_report(ctx).podman {
+    if takes_farm_default(&ctx.cfg) && self_report(ctx).podman {
         ctx.cfg.oci_runner = Some(shared::OciRunnerConfig::farm_default());
         eprintln!("farmd worker: this computer now takes the farm's container jobs");
         start_image_fetcher(ctx);
@@ -1410,7 +1449,7 @@ fn load_config_bytes(bytes: &[u8], path: &Path) -> Result<WorkerConfig, String> 
     // first would leave the operator guessing. A named limits refusal
     // keeps its name; only the generic shape needs config context.
     let mut ad = advertise(&cfg, &[], None, &reserved, &BTreeMap::new());
-    if ad.oci_runner.is_none() {
+    if takes_farm_default(&cfg) {
         // What [`default_runner`] adds; a config without a single job setting is the normal one.
         ad.oci_runner = Some(oci_runner_ad(&shared::OciRunnerConfig::farm_default()));
     }
@@ -2529,6 +2568,10 @@ pub fn run_with_token_file(
     }
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     let mut claim_errors: u32 = 0;
+    let mut trial = std::env::current_exe()
+        .ok()
+        .filter(|exe| crate::update_trial::is_pending(exe))
+        .map(|exe| (exe, Instant::now()));
     let mut next_claim = Instant::now();
     let mut saved_report = None;
     let soak = ctx.governor.as_ref().map(|g| g.soak_cgroup.clone());
@@ -2631,7 +2674,7 @@ pub fn run_with_token_file(
                     deferred_logged = false;
                     last_update_check = Some(Instant::now());
                     if let (Ok(exe), Some(ref tf)) = (std::env::current_exe(), &token_file) {
-                        match crate::self_update::check_and_apply(
+                        match crate::self_update::check_and_apply_with(
                             &ctx.addr,
                             &ctx.server_key,
                             &ctx.cfg.release_keys,
@@ -2641,6 +2684,7 @@ pub fn run_with_token_file(
                             &ctx.cfg.state_dir,
                             env!("CARGO_PKG_VERSION"),
                             Duration::from_secs(15),
+                            crate::self_update::SwapMode::Trial,
                         ) {
                             Ok(Some(rec)) => {
                                 eprintln!(
@@ -2710,6 +2754,7 @@ pub fn run_with_token_file(
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
                 claim_errors = 0; // a claimed job proved the path too
+                confirm_update(&mut trial);
                 let claimed = (|| -> Result<(Job, Grant), String> {
                     let job: Job =
                         serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
@@ -2817,6 +2862,7 @@ pub fn run_with_token_file(
             }
             Ok((body, _)) => {
                 claim_errors = 0;
+                confirm_update(&mut trial);
                 ctx.fetcher
                     .offered(serde_json::from_value(body["image"].clone()).ok());
             }
@@ -2827,6 +2873,13 @@ pub fn run_with_token_file(
                     eprintln!("farmd worker: claim: {e}");
                 }
                 claim_errors = claim_errors.saturating_add(1).min(16);
+                if trial
+                    .as_ref()
+                    .is_some_and(|(_, since)| since.elapsed() > UPDATE_TRIAL_WAIT)
+                {
+                    eprintln!("farmd worker: the farm never answered after the update; exiting so that this start counts as failed");
+                    std::process::exit(75);
+                }
             }
         }
         // A claimed job also proved the path; only errors grow the sleep.
@@ -6270,6 +6323,33 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.profiles.is_empty() && cfg.oci_runner.is_none());
+        assert!(takes_farm_default(&cfg));
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn an_owner_can_keep_a_machine_to_its_own_profiles() {
+        let state = std::env::temp_dir().join(format!("farmd-own-{}", std::process::id()));
+        let load = |extra: serde_json::Value| {
+            let mut c = json!({"state_dir": state, "slots": 1, "cpus": 2,
+                "memory_bytes": 4_294_967_296u64, "disk_bytes": 10_737_418_240u64,
+                "profiles": {"probe": {"argv": ["/bin/true"], "classes": ["backfill"]}}});
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            load_config_bytes(c.to_string().as_bytes(), Path::new("worker.json"))
+        };
+        let takes = |extra| takes_farm_default(&load(extra).unwrap());
+        assert!(!takes(json!({})), "a list is a list");
+        assert!(takes(json!({"farm_containers": true})));
+        assert!(!takes(json!({"farm_containers": false})));
+        // Neither a list nor the farm's jobs: nothing this machine could do.
+        assert!(load(json!({"farm_containers": false, "profiles": {}})).is_err());
+        // A runner the owner wrote is used either way, never the default one.
+        let own = json!({"classes": ["ci"], "allowed_image_prefixes": ["localhost/mine-"]});
+        let cfg = load(json!({"farm_containers": false, "oci_runner": own})).unwrap();
+        assert!(!takes_farm_default(&cfg) && cfg.oci_runner.is_some());
+        std::fs::remove_dir_all(state).ok();
     }
 
     #[test]
