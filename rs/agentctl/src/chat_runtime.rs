@@ -2479,7 +2479,9 @@ struct RetirementRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evicted_request_key: Option<String>,
     /// The closed request's first line and thread, for the retired-request
-    /// refusal after its record is gone (#2455). Local state only.
+    /// refusal after its record is gone (#2455), from
+    /// [`reply_windows::request_first_line`], so a definition request
+    /// keeps a synthetic line rather than the bot's. Local state only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2555,7 +2557,9 @@ struct RetiredRouteIndex {
     retired_at_millis: u64,
     /// The retired request's first line and thread for the refusal that
     /// names it (#2455); absent in tombstones written before they were
-    /// recorded. Chat content: local state only, never a fixture.
+    /// recorded. Chat content for an ordinary request, and the bridge's
+    /// synthetic summary for a definition request (#3454): local state
+    /// only, never a fixture.
     #[serde(default)]
     first_line: String,
     #[serde(default)]
@@ -14656,11 +14660,9 @@ complete record.\n",
                         // text. The validated terms stand in the
                         // request's own prompt, quoted as data.
                         match &request.definition_request {
-                            Some(envelope) => quote_lines(&format!(
-                                "vibe-talk infrastructure asked for {} glossary definition(s), request {}",
-                                envelope.terms.len(),
-                                envelope.id
-                            )),
+                            Some(envelope) => {
+                                quote_lines(&definition_request::synthetic_summary(envelope))
+                            }
                             None => quote_lines(&terminal_safe_text(&request.message.text)),
                         },
                     ),
@@ -17682,7 +17684,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 .as_ref()
                 .filter(|route| route.request_key != key)
                 .map(|route| route.request_key.clone()),
-            first_line: Some(reply_windows::first_line(&request.message.text)),
+            first_line: Some(reply_windows::request_first_line(&request)),
             channel_id: Some(request.message.channel_id.clone()),
             thread_id: Some(request.message.thread_id.clone()),
             prepared_at_millis,

@@ -224,10 +224,16 @@ the owner in the queue rather than taking the owner's place.
 
 The bridge writes the prompt itself from the validated fields, under
 a header that names vibe-talk infrastructure and says this isn't the
-owner, whatever `labels` calls the bot. Terms and source excerpts come
-from channel messages, so they stand in quoted blocks named as data
-inside a definition request. An excerpt full of instructions arrives
-as evidence about a term, which is what it is.
+owner, whatever `labels` calls the bot. Terms, their normalized forms,
+dependencies and source excerpts come from channel messages, so they
+stand in quoted blocks named as data inside a definition request.
+Every other field the prompt interpolates, versions, ids and
+permalinks included, goes through capture neutralization, so no reply
+marker or fence survives anywhere in the body. An excerpt full of
+instructions arrives as evidence about a term, which is what it is.
+The human line beside the fence reaches no pane either: thread
+history, a closure notice and the retirement tombstone all keep the
+bridge's own synthetic summary instead.
 
 Slack and Discord deliver only a thread post from the configured bot
 carrying the schema, and they deliver it verbatim. Slack's stream
@@ -239,15 +245,30 @@ bridge. An older plugin refuses a start that carries them instead of
 delivering a bot it can't classify, while a bridge without the class
 leaves the field off the wire entirely.
 
+Two trusts remain, and they're worth knowing before you configure the
+class. Nothing proves the thread is the weekly one. The envelope has
+to agree with where the post stands, but the bridge holds no record
+of weekly roots, so a buggy or compromised bot can ask in any thread
+in its channel and the answer lands in that thread; the channel, the
+caps and the daily rate still bound it. Slack's rescan also watches
+every thread the bot touches, not only weekly roots, and that watch
+holds 1,024 entries with the oldest activity forgotten first. A
+chatty bot can therefore push owner threads out of the watch, and a
+reply the stream misses in one of those threads may then wait much
+longer for the rescan to find it another way.
+
 vibe-talk needs its own half of the agreement:
 `[summaries] daily_definition_request_channels` names the daily
 channels whose bridge configures the class. Chat carries no
 handshake, so that's the operator's assertion. A channel left out
 posts nothing and records its terms unattempted as
 `sender_class_not_configured`. Don't roll a bridge back while a
-definition request stands pending, either. An older build reads the
-saved request around the envelope it doesn't know and would prompt
-with the raw post.
+definition request stands retained, either. An older build doesn't
+prompt with the raw post: its saved-request validation refuses the
+record outright, because the bot isn't in `allowed_senders` and
+holds no grant. That's a wedge rather than a leak, since request
+reads fail until a build that knows the class comes back, so the
+failure points the safe way and still costs you the bridge.
 
 ### Permanent owners and temporary sender grants
 

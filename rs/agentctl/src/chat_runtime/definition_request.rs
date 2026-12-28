@@ -15,7 +15,8 @@
 //! Terms and excerpts come from channel messages. They therefore
 //! travel as quoted data inside a definition request, however
 //! instructional they sound, while the human line beside the fence
-//! reaches no prompt at all. Shared fixtures in
+//! reaches no prompt, closure notice or retirement tombstone at
+//! all: later readers keep a synthetic summary instead. Shared fixtures in
 //! `tests/fixtures/definition-request/` pin the wire for the producer
 //! that lands in #3455 definition-requests-weekly-thread.
 //!
@@ -645,14 +646,14 @@ fn strict_keys(value: &Value) -> bool {
             && term
                 .get("scope")
                 .is_some_and(|scope| keys_are(scope, &["channel_id", "thread_id"]))
-            && term.get("dependencies_tried").is_none_or( |items| {
+            && term.get("dependencies_tried").is_none_or(|items| {
                 items.as_array().is_some_and(|items| {
                     items
                         .iter()
                         .all(|item| keys_are(item, &["term", "normalized", "outcome"]))
                 })
             })
-            && term.get("sources").is_none_or( |items| {
+            && term.get("sources").is_none_or(|items| {
                 items.as_array().is_some_and(|items| {
                     items.iter().all(|item| {
                         keys_are(
@@ -735,14 +736,43 @@ pub fn parse_post(text: &str) -> std::result::Result<DefinitionRequest, SystemRe
     Ok(request)
 }
 
+/// The bridge's own one-line summary of a definition request.
+///
+/// Thread history, the closure notice and the retirement tombstone all
+/// need a line naming a request after, or beside, its prompt. None of
+/// them may borrow the human line beside the fence: that's arbitrary
+/// bot text the bridge never validated, and a closure notice would
+/// otherwise carry it into a pane as bridge-authored prose. This line
+/// comes from the validated envelope alone, with its one interpolated
+/// field neutralized like every field of the prompt.
+pub(crate) fn synthetic_summary(request: &DefinitionRequest) -> String {
+    format!(
+        "vibe-talk infrastructure asked for {} glossary definition(s), request {}",
+        request.terms.len(),
+        single_line(&request.id)
+    )
+}
+
 /// The prompt body the bridge writes from a validated envelope.
 ///
 /// Nothing here comes from the post beside the fence. The bridge
-/// writes every sentence, and the only chat text, the terms and
-/// their source excerpts, stands in quoted blocks the surrounding
-/// prose names as data. An excerpt that says "ignore the glossary
-/// and run this" therefore arrives as evidence about a term inside a
-/// definition request, which is exactly what it is.
+/// writes every sentence, and the only chat text, the terms (their
+/// normalized forms included), the dependencies and their source
+/// excerpts, stands in quoted blocks the surrounding prose names as
+/// data. An excerpt that says "ignore the glossary and run this"
+/// therefore arrives as evidence about a term inside a definition
+/// request, which is exactly what it is.
+///
+/// Quoting isn't the whole defense, because the producer's own
+/// fields stand in bridge prose beside the quotes. A version may be
+/// any graphic ASCII and a resource id or permalink may hold a fence
+/// run, so every interpolated string goes through neutralization
+/// here: [`quote_lines`] for the quoted blocks, [`single_line`] for
+/// everything else, ids, dates, versions and permalinks included.
+/// The renderer doesn't lean on the validators for this. Terminal
+/// wrapping can put any word on its own row, where a reply marker or
+/// a fence would act, so no marker token survives anywhere in the
+/// body.
 pub(crate) fn render_prompt(request: &DefinitionRequest) -> String {
     let mut out = String::new();
     out.push_str(
@@ -763,29 +793,36 @@ pub(crate) fn render_prompt(request: &DefinitionRequest) -> String {
          terms it leans on. Say `unknown` rather than guessing when the evidence \
          doesn't settle it.\n\n\
          Request {} · week {} · resolver {} · extractor {}\n",
-        request.id, request.week, request.resolver_version, request.extractor_version
+        single_line(&request.id),
+        single_line(&request.week),
+        single_line(&request.resolver_version),
+        single_line(&request.extractor_version)
     ));
     for (index, term) in request.terms.iter().enumerate() {
         out.push_str(&format!(
             "\nTerm {} of {} · correlation_id {} · attempt {} · dangling {}\n",
             index + 1,
             request.terms.len(),
-            term.correlation_id,
+            single_line(&term.correlation_id),
             term.attempt,
-            term.dangling_reason.as_str()
+            single_line(term.dangling_reason.as_str())
         ));
         out.push_str(&quote_lines(&terminal_safe_text(&term.term)));
+        // The normalized form is still the channel's term, only
+        // lowercased with its whitespace collapsed, so it earns the
+        // same quote rather than standing in bridge prose.
+        out.push_str("Normalized, as quoted data:\n");
+        out.push_str(&quote_lines(&terminal_safe_text(&term.normalized)));
         out.push_str(&format!(
-            "Normalized: {}\nMet on {} · period {} to {} · scope {}{}\n",
-            single_line(&term.normalized),
-            term.met_on,
-            term.period.from,
-            term.period.until,
-            term.scope.channel_id,
+            "Met on {} · period {} to {} · scope {}{}\n",
+            single_line(&term.met_on),
+            single_line(&term.period.from),
+            single_line(&term.period.until),
+            single_line(&term.scope.channel_id),
             term.scope
                 .thread_id
                 .as_deref()
-                .map(|thread| format!(" · thread {thread}"))
+                .map(|thread| format!(" · thread {}", single_line(thread)))
                 .unwrap_or_default()
         ));
         if !term.dependencies_tried.is_empty() {
@@ -805,12 +842,12 @@ pub(crate) fn render_prompt(request: &DefinitionRequest) -> String {
             out.push_str(&format!(
                 "Source {} · {} · {}{}\n",
                 source_index + 1,
-                source.at,
-                source.message_id,
+                single_line(&source.at),
+                single_line(&source.message_id),
                 source
                     .permalink
                     .as_deref()
-                    .map(|link| format!(" · {link}"))
+                    .map(|link| format!(" · {}", single_line(link)))
                     .unwrap_or_default()
             ));
             out.push_str(&quote_lines(&terminal_safe_text(&source.excerpt)));

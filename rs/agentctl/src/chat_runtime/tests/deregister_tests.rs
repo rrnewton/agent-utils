@@ -210,6 +210,36 @@ fn deregister_empty_bridge_needs_no_write_off_and_corrupt_journal_fences() {
 }
 
 #[test]
+fn deregister_knows_the_definition_request_ledger() {
+    // A bridge that admitted one definition request holds the
+    // ledger directory (#3454). That isn't an unknown entry, while a
+    // name nobody owns still counts as one.
+    let (registry, root, _key) = fixture("deregister-definition-ledger", "native", false);
+    let unknown = |report: &Value| report["plan"]["unknown_state_entries"].as_u64().unwrap();
+    let (before, code) = deregister(&options(&registry)).unwrap();
+    assert_eq!(code, 0, "{before}");
+    crate::agent::create_private_directory(
+        &root.join("definition-requests"),
+        "chat definition request ledger",
+        false,
+        true,
+    )
+    .unwrap();
+    let (with_ledger, code) = deregister(&options(&registry)).unwrap();
+    assert_eq!(code, 0, "{with_ledger}");
+    assert_eq!(unknown(&with_ledger), unknown(&before), "{with_ledger}");
+    fs::write(root.join("nobody-owns-this"), "x").unwrap();
+    let (with_unknown, code) = deregister(&options(&registry)).unwrap();
+    assert_eq!(code, 0, "{with_unknown}");
+    assert_eq!(
+        unknown(&with_unknown),
+        unknown(&before) + 1,
+        "{with_unknown}"
+    );
+    fs::remove_dir_all(registry).unwrap();
+}
+
+#[test]
 fn deregister_unknown_registry_and_archived_queues_refuse() {
     // An unreadable target derives an unknown row, never absence:
     // no tombstone would have been written, and that was exactly

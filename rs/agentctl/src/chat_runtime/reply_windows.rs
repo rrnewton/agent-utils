@@ -42,9 +42,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    current_reply_id, read_document, remove_if_exists, write_document, AckPhase, BridgeState,
-    ChatRuntimeError, Checkpoint, ReplyPhase, RequestPhase, RequestRecord, Result, MAX_REQUESTS,
-    MAX_REQUEST_BYTES,
+    current_reply_id, definition_request, read_document, remove_if_exists, write_document,
+    AckPhase, BridgeState, ChatRuntimeError, Checkpoint, ReplyPhase, RequestPhase, RequestRecord,
+    Result, MAX_REQUESTS, MAX_REQUEST_BYTES,
 };
 use crate::forward_compat::KeptKeys;
 
@@ -216,7 +216,8 @@ pub(crate) struct ClosedRequest {
     pub(crate) thread_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) message_number: Option<u64>,
-    /// The first line of the message, cut to [`FIRST_LINE_CHARS`].
+    /// The request's first line from [`request_first_line`], cut to
+    /// [`FIRST_LINE_CHARS`]: synthetic for a definition request.
     pub(crate) first_line: String,
     pub(crate) sender_id: String,
     /// Whether an owner (a permanent allowed sender) sent it.
@@ -310,7 +311,25 @@ pub(crate) struct WindowSweep {
     pub(crate) retired: u64,
 }
 
-pub(crate) fn first_line(text: &str) -> String {
+/// The line a closure listing and a retirement tombstone keep for one
+/// request, so neither caller decides this on its own.
+///
+/// An ordinary request keeps its message's first line. A definition
+/// request keeps the bridge's synthetic summary instead, because its
+/// saved message still holds the whole post and the human line beside
+/// the fence is arbitrary bot text nobody validated. Borrowing that
+/// line would put one unquoted instruction inside the bridge-authored
+/// closure notice queued to the agent, and the tombstone would print
+/// it back later, which is exactly what the class promises won't
+/// happen (#3454).
+pub(super) fn request_first_line(record: &RequestRecord) -> String {
+    match &record.definition_request {
+        Some(envelope) => first_line(&definition_request::synthetic_summary(envelope)),
+        None => first_line(&record.message.text),
+    }
+}
+
+fn first_line(text: &str) -> String {
     let line = text
         .lines()
         .map(str::trim)
@@ -394,7 +413,7 @@ impl BridgeState {
             channel_id: record.message.channel_id.clone(),
             thread_id: record.message.thread_id.clone(),
             message_number: record.message_number,
-            first_line: first_line(&record.message.text),
+            first_line: request_first_line(record),
             sender_id: record.message.sender_id.clone(),
             from_owner: self
                 .config
