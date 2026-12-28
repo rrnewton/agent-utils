@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.wrkviz_rust_binary import rust_wrkvizd
+from tests.wrkviz_rust_binary import rust_wrkvizd, without_choice_quotes
 
 AU_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_WRKVIZ = AU_ROOT / "py" / "bin" / "wrkviz"
@@ -28,10 +28,10 @@ def _cli(args: list[str], *, rust: bool) -> subprocess.CompletedProcess[str]:
         command = [str(rust_wrkvizd()), *args]
     else:
         command = [sys.executable, str(PYTHON_WRKVIZ), *args]
-    return subprocess.run(
+    return without_choice_quotes(subprocess.run(
         command, cwd=AU_ROOT, capture_output=True, text=True, check=False,
         timeout=900,
-    )
+    ))
 
 
 def _check(args: list[str]) -> subprocess.CompletedProcess[str]:

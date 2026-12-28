@@ -30,6 +30,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -54,6 +55,21 @@ def _spec(env: dict[str, str] | None = None) -> adapter_cache.Spec:
         env=env,
         stamp_package="wrkviz",
     )
+
+
+def without_choice_quotes(
+    done: subprocess.CompletedProcess[str],
+) -> subprocess.CompletedProcess[str]:
+    """Drop the quotes in argparse's "(choose from 'a', 'b')", and change nothing else.
+
+    Python's own wording differs by version: some write the choices with quotes, some
+    without (#700). The Rust edition has one wording for every host.
+    """
+
+    done.stderr = re.sub(
+        r"\(choose from [^()\n]*\)", lambda found: found[0].replace("'", ""), done.stderr
+    )
+    return done
 
 
 @functools.cache

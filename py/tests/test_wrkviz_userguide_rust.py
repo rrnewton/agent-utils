@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.wrkviz_rust_binary import rust_wrkvizd
+from tests.wrkviz_rust_binary import rust_wrkvizd, without_choice_quotes
 
 AU_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_WRKVIZ = AU_ROOT / "py" / "bin" / "wrkviz"
@@ -33,10 +33,10 @@ def rust_wrkviz() -> Path:
 
 
 def _run(binary: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    return without_choice_quotes(subprocess.run(
         [str(binary), *args],
         cwd=AU_ROOT, capture_output=True, text=True, timeout=300,
-    )
+    ))
 
 
 def _both(
