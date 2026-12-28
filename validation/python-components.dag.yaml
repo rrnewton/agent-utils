@@ -359,9 +359,11 @@ steps:
     labels:
       [validation-workspace, validation-rust, validation-cross, validation-vibe-talk, validation-python-component-tests, component-dagrun, component-repository-infrastructure]
     timeout: 960
-    cpu_timeout: 120
+    # 136 tests took 103 s on a hosted runner on 2026-12-27; a slightly slower one was cut off
+    # at the old 120 s the day after (#700).
+    cpu_timeout: 300
     hint:
-      est_duration_s: 3
+      est_duration_s: 100
       classification: light
       preferred_inner_jobs: 1
       rss_baseline_bytes: 671088640
