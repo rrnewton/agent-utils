@@ -38502,6 +38502,7 @@ def _lsof_evidence_after_exemptions(
     allowed_shell: _AllowedShell | None,
     before_lsof: AbstractSet[tuple[int, int | None]],
     proc_root: Path,
+    eden_slot_path: Path | None = None,
 ) -> _LsofUseDiagnostic | None:
     """The lowest lsof user no exemption covers, or None when none remains.
 
@@ -38513,6 +38514,22 @@ def _lsof_evidence_after_exemptions(
     stream exempts nothing, because its records can't be trusted to be
     the whole population.  Evidence a caller built by hand names no other
     records, so it stands for its one process alone.
+
+    ``eden_slot_path`` names a slot whose row is Eden throughout, and
+    it closes a route asymmetry rather than granting anything new
+    (#3494).  Ordinary remove runs this lsof before the /proc scan,
+    where the batch census and that scan both already exempt the
+    slot's own daemon, so the daemon's log under ``.eden-state``
+    refused every live Eden slot on the one route the remedy names.
+    The rule here is theirs: a process the cmdline proves is this
+    slot's daemon, its privhelper included, is the process ``eden
+    remove`` stops, and a record under this slot's ``.eden-state``
+    isn't a use on its own.  What stays a use is everything else a
+    process holds, so a checkout descriptor beside a daemon log
+    refuses, and it's the record the refusal names.  Judging the
+    state records by this slot's own path also matters after the
+    fence, where the daemon's cmdline still names the canonical
+    path a fenced check no longer asks about.
     """
 
     if malformed:
@@ -38542,6 +38559,23 @@ def _lsof_evidence_after_exemptions(
         if pid in ancestry:
             continue
         mine = by_pid[pid]
+        if eden_slot_path is not None:
+            try:
+                cmdline = (proc_root / str(pid) / "cmdline").read_bytes().decode(
+                    "utf-8", errors="surrogateescape"
+                ).replace("\0", " ")
+            except OSError:
+                cmdline = ""
+            if _cmdline_is_slot_eden_daemon(cmdline, eden_slot_path):
+                continue
+            state = str(eden_slot_path / ".eden-state")
+            mine = [
+                item for item in mine
+                if (name := item.name.removesuffix(" (deleted)")) != state
+                and not name.startswith(f"{state}/")
+            ]
+            if not mine:
+                continue
         chosen = mine[0]
         if (
             allowed_shell is not None
@@ -38886,16 +38920,24 @@ def _observe_slot_use_once(
             if strict_lsof_warnings
             else _lsof_slot_use(lsof, slot_path)
         )
+        eden_slot_path = (
+            slot_path
+            if record is not None and _record_is_eden(record)
+            else None
+        )
         if evidence is not None and (
-            ignore_invoking_ancestry or allowed_shell is not None
+            ignore_invoking_ancestry
+            or allowed_shell is not None
+            or eden_slot_path is not None
         ):
             # The invoking ancestry itself (the owner shell that launched
             # this removal from inside its slot) is not a foreign use, and
-            # neither is a recorded pane shell's working directory.  Both
-            # exemptions judge every record lsof returned: suppressing the
-            # lowest reported PID alone hid every other user behind it,
-            # because the /proc scan below then reads only mount tables
-            # for the generations lsof saw.
+            # neither is a recorded pane shell's working directory or an
+            # Eden slot's own daemon (#3494).  Every exemption judges
+            # every record lsof returned: suppressing the lowest reported
+            # PID alone hid every other user behind it, because the /proc
+            # scan below then reads only mount tables for the generations
+            # lsof saw.
             evidence = _lsof_evidence_after_exemptions(
                 evidence,
                 malformed=malformed_lsof,
@@ -38905,6 +38947,7 @@ def _observe_slot_use_once(
                 allowed_shell=allowed_shell,
                 before_lsof=before_lsof,
                 proc_root=proc_root,
+                eden_slot_path=eden_slot_path,
             )
         if evidence is not None:
             refusal = Refusal(
@@ -38939,7 +38982,9 @@ def _observe_slot_use_once(
                     except Refusal:
                         return False
                     if rechecked is not None and (
-                        ignore_invoking_ancestry or allowed_shell is not None
+                        ignore_invoking_ancestry
+                        or allowed_shell is not None
+                        or eden_slot_path is not None
                     ):
                         rechecked = _lsof_evidence_after_exemptions(
                             rechecked,
@@ -38952,6 +38997,7 @@ def _observe_slot_use_once(
                             allowed_shell=allowed_shell,
                             before_lsof=recheck_before,
                             proc_root=proc_root,
+                            eden_slot_path=eden_slot_path,
                         )
                     return (
                         rechecked is not None
@@ -62094,15 +62140,64 @@ _EDEN_OFFLINE_CONFIGS = (
 )
 
 
+#: Sapling's removal-path calls, by what sizes them (#3494). A probe
+#: or a revset that needs longer than its cap isn't answering, while a
+#: data call moves whatever the slot's own work weighs -- the bundle
+#: and its seed, an export, the working-copy diff, one parent file,
+#: and the unbundle, clone, pull, goto and import that prove them --
+#: so one number for both refused honest bundles on a loaded host
+#: with most of the pool unspent. A subcommand in neither set is a
+#: call nobody budgeted, and ``_eden_call_cap`` refuses it by name
+#: rather than letting it inherit a guess.
+_EDEN_PROBE_SL_COMMANDS = frozenset({"files", "init", "log", "root", "status"})
+_EDEN_DATA_SL_COMMANDS = frozenset({
+    "bundle", "cat", "clone", "diff", "export", "goto", "import",
+    "pull", "unbundle",
+})
+
+#: Global Sapling options whose value rides as the next argument, so
+#: the subcommand reader never mistakes a mount path for a command.
+_SL_GLOBAL_VALUE_OPTIONS = frozenset({
+    "-R", "--config", "--cwd", "--encoding", "--repository", "--user", "-u",
+})
+
+
+def _sl_subcommand(argv: Sequence[str]) -> str | None:
+    """The subcommand of one ``sl`` argv, or None where none stands.
+
+    A flag this doesn't know is skipped on its own, so a value it
+    carried separately would read as the subcommand and then refuse
+    as unbudgeted. That fails closed where guessing at Sapling's
+    whole global grammar could quietly price a data call as a probe.
+    """
+
+    rest = list(argv[1:])
+    while rest:
+        item = rest.pop(0)
+        if item in _SL_GLOBAL_VALUE_OPTIONS:
+            if not rest:
+                return None
+            rest.pop(0)
+        elif not item.startswith("-"):
+            return item
+    return None
+
+
 def _eden_offline_argv(argv: Sequence[str]) -> list[str]:
-    """``argv`` with removal-path Sapling network config applied."""
+    """``argv`` with removal-path Sapling network config applied.
+
+    The service timeout follows the call's own cap (#3494): a bundle
+    the pools would still fund mustn't lose its lazy fetch to the
+    probe number the subprocess no longer enforces, and the
+    subprocess still kills whatever overruns the pool's remainder.
+    """
 
     command = list(argv)
     if command and command[0] == "sl":
         configs: list[str] = []
         for config in _EDEN_OFFLINE_CONFIGS:
             configs += ["--config", config]
-        configs += ["--config", f"edenapi.timeout={int(_EDEN_RUNNER_TIMEOUT_SECONDS)}"]
+        configs += ["--config", f"edenapi.timeout={int(_eden_call_cap(command))}"]
         command = [command[0], *configs, *command[1:]]
     return command
 
@@ -62341,8 +62436,10 @@ _EDEN_PRE_DESTRUCTIVE_SECONDS = 900.0
 _EDEN_DESTRUCTIVE_SECONDS = 300.0
 _EDEN_LOCKED_SECONDS = 240.0
 
-#: Per-call caps under those totals (#3187).  Sapling keeps
-#: ``_EDEN_RUNNER_TIMEOUT_SECONDS``, probes match
+#: Per-call caps under those totals (#3187).  Sapling's probes and
+#: revsets keep ``_EDEN_RUNNER_TIMEOUT_SECONDS``, while its data
+#: calls take whatever their pools have left (#3494, priced in
+#: ``_eden_call_cap``); Eden probes match
 #: ``eden.INFO_TIMEOUT_SECONDS`` -- a probe that needs longer isn't
 #: answering -- and the daemon unit matches
 #: ``eden.MANAGER_PROBE_TIMEOUT_SECONDS``.  Peer unmounts and the
@@ -62645,12 +62742,25 @@ def _eden_budgeted_external(
 def _eden_call_cap(argv: Sequence[str]) -> float:
     """The per-call cap of one removal call, or a programming error.
 
-    Fail closed on a call nobody budgeted: a new Eden subcommand on
-    this path has to choose its cap here, not inherit a guess.
+    Fail closed on a call nobody budgeted: a new Eden or Sapling
+    subcommand on this path has to choose its cap here, not inherit
+    a guess. A Sapling data call takes no cap smaller than the
+    pre-destructive pool itself (#3494), because the allowance is
+    already the smallest of the cap and whatever its pools have
+    left. The aggregate bound therefore keeps meaning what it meant
+    -- a locked proof still can't borrow the unlocked allowance, and
+    the destructive reserve still clips a call made in it -- while
+    the only thing that changes is that one honest bundle no longer
+    refuses a removal whose pool is mostly unspent. There's still no
+    flag, for the reason the pools don't have one either.
     """
 
     if argv[:1] == ["sl"]:
-        return _EDEN_RUNNER_TIMEOUT_SECONDS
+        subcommand = _sl_subcommand(argv)
+        if subcommand in _EDEN_PROBE_SL_COMMANDS:
+            return _EDEN_RUNNER_TIMEOUT_SECONDS
+        if subcommand in _EDEN_DATA_SL_COMMANDS:
+            return _EDEN_PRE_DESTRUCTIVE_SECONDS
     if argv[:1] == ["systemctl"]:
         return eden.MANAGER_PROBE_TIMEOUT_SECONDS
     if argv[:1] == ["eden"]:

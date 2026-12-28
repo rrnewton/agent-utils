@@ -1,13 +1,13 @@
 ---
 title: 'eden-salvage-call-bounds: measure the 120-second Sapling cap on current code before moving it'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - wrkslots
 - eden
 created_at: 2026-12-23T04:02:45+00:00
-updated_at: 2026-12-23T04:02:45+00:00
+updated_at: 2026-12-28T22:49:01+00:00
 ---
 
 # Description
@@ -73,3 +73,34 @@ couldn't goto a public root.
   the constants in the same commit.
 - Scratch fixtures only. A real slot isn't a timing experiment, and
   nobody retries a refused removal blind to collect a number.
+
+## Closure
+
+Closed against #3494 eden-mount-removal-defects, which carries the
+measurement and the split this issue designed. A rerun on current
+code lost ten removals to the 120-second cap on `sl bundle`, each
+having spent about 133 of its 900 pre-destructive seconds on a host
+at load 48-123, so the old census wasn't the whole story and honest
+data calls were refusing with most of the pool unspent. The rerun
+didn't record each slot's owned draft count or bundle size beside
+its refusal, and the closure doesn't pretend it did: ten slots
+refusing at the same roughly 133 seconds, whatever they held, is
+the cap firing rather than a size threshold, which is what the
+sizing decision needed.
+
+`_eden_call_cap` now prices Sapling by call class. Probes and
+revsets keep 120 seconds, while a data call takes no cap smaller
+than the pre-destructive pool, and the allowance stays the smallest
+of the cap and whatever the pools have left, so a locked proof
+still can't borrow the unlocked allowance and the destructive
+reserve still clips. Injected clocks pin every class, the locked
+remainder, the destructive clip and a bundle that spends the pool
+refusing on the pool; the guide's bound list and the
+documented-defaults check moved with the constants, and there's
+still no flag.
+
+Narrowing what the seed bundle and the verification clone transfer
+wasn't attempted, and it wasn't an acceptance criterion here. It
+would still beat giving them time, so #3494 names it as a residual
+bounded by the pool meanwhile, and whoever wants it should file it
+against a removal that refuses on the pool itself.

@@ -576,14 +576,41 @@ class VersionedFile:
     path: str
 
 
+# A hook announcement Sapling prints to stdout because ``-v`` is its
+# global verbose flag, not a ``files`` option (#3494). A scratch
+# Sapling 4.4.2 repository showed both spellings: a pyhook answers
+# ``calling pyhook pre-files.check: <what it loaded>`` and an external
+# hook ``running hook post-files: true``, each on its own line, the
+# pre-hooks before the first record and the post-hooks after the last
+# record's NUL. The hook's own text rides the same line, a base64
+# pyhook included, so the line is matched whole rather than by naming
+# what a hook may be.
+_FILES_HOOK_LINE_RE = re.compile(
+    r"(?:calling pyhook|running hook) (?:pre|post)-files(?:\.[^:\n]*)?: [^\n]*\n"
+)
+
+
 def parse_files_verbose_print0(text: str) -> tuple[VersionedFile, ...]:
     """Parse NUL-terminated ``sl files -v -0`` records (#3187).
 
     Anything unreadable refuses: a parent record wrkslots cannot
     read must never be guessed at, since the archive's kind and
-    executable bit come from it.
+    executable bit come from it. The one thing that isn't a record
+    is Sapling's own hook announcement (#3494), and it's stripped
+    only where Sapling puts it: whole lines before the first record
+    and in what follows the last NUL. A path may hold a newline and
+    then spell a hook line itself, so nothing inside a record is
+    ever touched, and a hook that prints anything of its own still
+    refuses beside the records it dirtied.
     """
 
+    while (hook := _FILES_HOOK_LINE_RE.match(text)) is not None:
+        text = text[hook.end():]
+    if "\x00" in text:
+        body, _, tail = text.rpartition("\x00")
+        while (hook := _FILES_HOOK_LINE_RE.match(tail)) is not None:
+            tail = tail[hook.end():]
+        text = f"{body}\x00{tail}"
     found: list[VersionedFile] = []
     for record in text.split("\x00"):
         if not record:

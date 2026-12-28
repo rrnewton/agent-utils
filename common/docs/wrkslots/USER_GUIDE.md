@@ -4561,6 +4561,24 @@ re-derives its proof from the archive and the recorded
 basis events there, with a resume after `eden remove`
 verifying the receipt standalone.
 
+Every process-use check treats the slot's own Eden daemon the
+same way, ordinary `remove --no-lock-budget` included. A process
+whose command line proves it's this slot's daemon, its privhelper
+included, is the process `eden remove` stops rather than a foreign
+user, and a record under this slot's `.eden-state` -- the daemon's
+log above all -- isn't a use on its own. Everything else a process
+holds still refuses, so a checkout descriptor beside that log
+keeps the slot, and it's the record the refusal names. Only a row
+that's Eden throughout earns this, matching the batch census and
+the `/proc` scan; a mixed Git-and-Eden row keeps their stricter
+reading. Salvage reads Sapling just as literally: `-v` is
+Sapling's global verbose flag, so a `pre-files` or `post-files`
+hook announces itself on stdout around the `sl files -v -0`
+records, and the parser strips exactly those whole lines where
+Sapling puts them. A path may hold a newline and then spell a hook
+line itself, so nothing inside a record is touched, and anything
+else a hook prints still refuses the salvage by name.
+
 One slot's removal shares three wall-time pools across
 all its checkouts, and the Sapling, Eden, daemon-unit
 `systemctl`, peer-unmount and host-table calls of its proof
@@ -4703,7 +4721,12 @@ the image backend's `sudo` probe and its FUSE mount keep
 their own `subprocess.run(timeout=...)`, and neither one is
 on the Eden removal path:
 
-- Sapling calls get 120 seconds each.
+- Sapling probes and revsets (`status`, `log`, `files`, `root` and the scratch `init`)
+  get 120 seconds each. Its data calls -- `bundle`, `unbundle`, `export`, the working-copy
+  `diff`, one parent file's `cat`, and the verification `clone`, `pull`, `goto` and `import` --
+  take whatever their pools have left, since they're sized by the slot's own work and a loaded
+  host shouldn't refuse an honest bundle with most of the pool unspent; a locked proof still
+  can't borrow the unlocked allowance.
 - Eden probes (`info`, `list`, `redirect list` and `du`) get 15 seconds each.
 - The daemon unit's `systemctl` calls get 20 seconds each.
 - `eden remove` gets 180 seconds, and `eden stop` gets 60 seconds.

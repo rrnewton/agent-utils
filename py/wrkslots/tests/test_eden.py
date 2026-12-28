@@ -7841,6 +7841,210 @@ def test_eden_call_caps_and_the_destructive_reserve(
             wrkslots_cli._MUTATION_LOCKS_HELD.reset(token)
 
 
+
+def test_eden_data_calls_take_the_pool_and_probes_keep_their_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3494: one Sapling number refused honest bundles on a loaded host.
+
+    Ten real bundles hit the 120-second cap having spent about 133 of
+    their 900 pre-destructive seconds, so a data call now takes
+    whatever its pools have left and a probe keeps the number that
+    says it isn't answering. The pools don't move: a locked proof
+    can't borrow the unlocked allowance, the destructive reserve
+    still clips, and there's no flag for either.
+    """
+
+    clock = _fake_clock(monkeypatch)
+    calls: list[tuple[tuple[str, ...], float]] = []
+
+    def record(
+        argv: Sequence[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        assert timeout is not None
+        calls.append((tuple(argv), timeout))
+        return (0, "", "")
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", record)
+    probes = (
+        ["sl", "-R", "/m", "status"],
+        ["sl", "-R", "/m", "log", "-r", ".", "-T", "{node}"],
+        ["sl", "--cwd", "/m", "-R", "/m", "files", "-v", "-0"],
+        ["sl", "--cwd", "/m", "root"],
+        ["sl", "init", "/scratch"],
+    )
+    data = (
+        ["sl", "-R", "/m", "bundle", "-r", REV, "/a/drafts.bundle"],
+        ["sl", "-R", "/g", "unbundle", "/a/drafts.bundle"],
+        ["sl", "-R", "/m", "export", "--git", "-r", REV],
+        ["sl", "-R", "/m", "diff", "--git"],
+        ["sl", "--cwd", "/m", "-R", "/m", "cat", "-r", REV, "--", "path:a"],
+        ["sl", "clone", "--noupdate", "/m", "/c"],
+        ["sl", "-R", "/c", "pull", "-r", REV, "/m"],
+        ["sl", "-R", "/c", "goto", REV],
+        ["sl", "-R", "/c", "import", "--exact", "/a/p.patch"],
+    )
+    budget = wrkslots_cli._EdenRemovalBudget(slot="eden-a")
+    budget.pre_destructive_seconds = 133.0
+    with wrkslots_cli._eden_removal_budget_scope(budget):
+        for argv in probes + data:
+            wrkslots_cli._eden_remove_runner(argv)
+        assert [timeout for _a, timeout in calls] == (
+            [120.0] * len(probes) + [767.0] * len(data)
+        )
+        # The service timeout follows the cap, or a lazy fetch would
+        # lose at the probe number the subprocess no longer enforces.
+        assert "edenapi.timeout=120" in calls[0][0]
+        assert "edenapi.timeout=900" in calls[len(probes)][0]
+        with pytest.raises(wrkslots_cli.StateError, match="unbudgeted"):
+            wrkslots_cli._eden_remove_runner(["sl", "-R", "/m", "debugstate"])
+        # A locked proof gets its own remainder, never the pool's.
+        budget.locked_seconds = 200.0
+        token = wrkslots_cli._MUTATION_LOCKS_HELD.set(True)
+        try:
+            wrkslots_cli._eden_remove_runner(data[0])
+            assert calls[-1][1] == 40.0
+            with wrkslots_cli._eden_destructive_calls():
+                wrkslots_cli._eden_remove_runner(data[0])
+                assert calls[-1][1] == 300.0
+        finally:
+            wrkslots_cli._MUTATION_LOCKS_HELD.reset(token)
+        # A bundle that really does spend the pool refuses on the
+        # pool, in the wording that names what it spent.
+        def hang(
+            argv: Sequence[str], timeout: float | None = None
+        ) -> tuple[int, str, str]:
+            assert timeout is not None
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(list(argv), timeout)
+
+        monkeypatch.setattr(wrkslots_cli, "_eden_runner", hang)
+        with pytest.raises(
+            wrkslots_cli._EdenRemovalBudgetRefusal
+        ) as caught:
+            wrkslots_cli._eden_remove_runner(data[0])
+        assert "timed out after 767 seconds" in str(caught.value)
+        assert "pool=pre-destructive" in str(caught.value)
+        assert "the bound has no flag to raise it" in str(caught.value)
+
+
+def _lsof_stream(
+    *processes: tuple[int, str, tuple[tuple[str, str], ...]],
+) -> str:
+    lines: list[str] = []
+    for pid, command, files in processes:
+        lines += [f"p{pid}", f"c{command}"]
+        for descriptor, name in files:
+            lines += [f"f{descriptor}", f"n{name}"]
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.skipif(
+    not any(
+        Path(candidate).is_file() and os.access(candidate, os.X_OK)
+        for candidate in ("/usr/bin/lsof", "/usr/sbin/lsof")
+    ),
+    reason="the lsof branch needs lsof",
+)
+def test_ordinary_lsof_exempts_the_eden_slots_own_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3494: ordinary remove refused every live Eden slot on its daemon.
+
+    The batch census and the /proc scan already exempted it, so the
+    slot the batch retired in minutes refused through ``remove
+    --no-lock-budget`` on ``.eden-state/logs/edenfs.log`` alone. The
+    exemption judges every record, so a checkout descriptor still
+    refuses whoever holds it, and a Git row earns none of it.
+    """
+
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record, mount = _eden_agent_row(config, tmp_path)
+    record = dataclasses.replace(record, owner=None)
+    slot_path = mount.parent
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    log = f"{slot_path}/.eden-state/logs/edenfs.log"
+    checkout = f"{mount}/a.txt"
+    streams: list[tuple[object, bool, int]] = []
+
+    def fake_lsof(_lsof: Path, _slot: Path) -> tuple[object, bool, int]:
+        return streams.pop(0)
+
+    monkeypatch.setattr(wrkslots_cli, "_lsof_slot_use", fake_lsof)
+
+    def judge(stream: str, *, malformed: bool = False,
+              row: wrkslots_cli.ActiveRecord = record) -> None:
+        evidence, parsed_malformed = wrkslots_cli._parse_lsof_use_diagnostic(stream)
+        streams.append((evidence, malformed or parsed_malformed, 0))
+        wrkslots_cli._assert_slot_unused(slot_path, row, proc_root=proc_root)
+
+    # The daemon as a live slot shows it: its log, its socket and its
+    # working directory, all under the state directory.
+    judge(_lsof_stream((4242, "edenfs", (
+        ("cwd", f"{slot_path}/.eden-state"),
+        ("1", log),
+        ("9", f"{slot_path}/.eden-state/socket"),
+    ))))
+    # A foreign checkout holder behind the daemon isn't hidden by it.
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        judge(_lsof_stream(
+            (4242, "edenfs", (("1", log),)),
+            (5555, "vim", (("3", checkout),)),
+        ))
+    assert "live process 5555" in str(caught.value)
+    assert checkout in str(caught.value)
+    # Nor does a daemon log shelter the same process's checkout
+    # descriptor, and the refusal names that descriptor.
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        judge(_lsof_stream((5555, "tail", (("1", log), ("3", checkout)))))
+    assert checkout in str(caught.value) and log not in str(caught.value)
+    # Deleted state files are still the slot's own state.
+    judge(_lsof_stream((4242, "edenfs", (("1", f"{log} (deleted)"),))))
+    # A malformed stream exempts nothing, daemon included.
+    with pytest.raises(wrkslots_cli.Refusal, match="live process 4242"):
+        judge(_lsof_stream((4242, "edenfs", (("1", log),))), malformed=True)
+    # A Git row has no daemon, so the same records are a plain use.
+    git_row = dataclasses.replace(record, checkouts=tuple(
+        dataclasses.replace(item, vcs="git") for item in record.checkouts
+    ))
+    with pytest.raises(wrkslots_cli.Refusal, match="live process 4242"):
+        judge(_lsof_stream((4242, "edenfs", (("1", log),))), row=git_row)
+
+
+def test_lsof_eden_exemption_proves_the_daemon_by_cmdline(
+    tmp_path: Path,
+) -> None:
+    """#3494: this slot's daemon leaves whole; another slot's doesn't.
+
+    The /proc scan and the batch census both take the cmdline proof,
+    privhelper included, because the daemon may hold more than its
+    state directory. A daemon for a different slot proves nothing
+    here, whatever it calls itself.
+    """
+
+    slot_path = tmp_path / "eden-a"
+    proc_root = tmp_path / "proc"
+    evidence, malformed = wrkslots_cli._parse_lsof_use_diagnostic(_lsof_stream(
+        (4242, "edenfs", (("3", f"{slot_path}/checkout/a.txt"),)),
+    ))
+    assert evidence is not None and not malformed
+
+    def judge(cmdline: str) -> object:
+        pid_dir = proc_root / "4242"
+        pid_dir.mkdir(parents=True, exist_ok=True)
+        (pid_dir / "cmdline").write_bytes(cmdline.replace(" ", "\0").encode())
+        return wrkslots_cli._lsof_evidence_after_exemptions(
+            evidence, malformed=False, ancestry=set(), allowed_shell=None,
+            before_lsof=set(), proc_root=proc_root, eden_slot_path=slot_path,
+        )
+
+    assert judge(f"edenfs --edenfs --edenDir {slot_path}/.eden-state") is None
+    assert judge("edenfs_privhelper --privhelper_uid=1") is None
+    assert judge(f"edenfs --edenDir {tmp_path}/eden-b/.eden-state") is not None
+    assert judge("vim a.txt") is not None
+
 def test_budget_refusal_after_a_peer_unmount_names_the_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

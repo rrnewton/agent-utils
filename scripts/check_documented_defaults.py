@@ -1684,18 +1684,18 @@ PINS: tuple[Pin, ...] = (
     ),
     Pin(
         "wrkslots-eden-sapling-call-seconds",
-        "one Eden removal Sapling call, in seconds (#3187)",
+        "one Eden removal Sapling probe call, in seconds (#3187, #3494)",
         code=(
             Site(
                 "py/wrkslots/cli.py",
                 r"(?m)^_EDEN_RUNNER_TIMEOUT_SECONDS = (?P<value>[\d_.]+)$",
-                "the Sapling per-call cap",
+                "the Sapling probe per-call cap",
             ),
         ),
         docs=(
             Site(
                 "common/docs/wrkslots/USER_GUIDE.md",
-                r"- Sapling calls get (?P<value>\d+) seconds each\.",
+                r"get (?P<value>\d+) seconds each\. Its data calls",
                 "the Sapling cap the guide states",
             ),
         ),

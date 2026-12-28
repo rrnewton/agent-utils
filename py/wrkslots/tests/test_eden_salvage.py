@@ -2946,6 +2946,87 @@ def test_files_verbose_print0_parsing() -> None:
         eden.parse_files_verbose_print0("        18 t tree\x00")
 
 
+def test_files_verbose_print0_strips_only_saplings_hook_lines() -> None:
+    """#3494: ``-v`` is Sapling's verbose flag, so hooks announce themselves.
+
+    A real slot refused because a ``pre-files`` pyhook's line stood in
+    front of the first record. The lines Sapling puts before the
+    records and after the last NUL aren't records, while the same
+    text inside a path is the path, and anything else a hook prints
+    still refuses.
+    """
+
+    record = "         6   a.txt\x00"
+    pyhook = (
+        "calling pyhook pre-files.files_agent_check: "
+        "base64:ZGVmIGNoZWNrKHJlcG8sIGlvLCAqKmt3YXJncyk6:files_agent_check\n"
+    )
+    assert eden.parse_files_verbose_print0(
+        pyhook
+        + "running hook pre-files: true\n"
+        + record
+        + "calling pyhook post-files.done: /hooks.py:done\n"
+        + "running hook post-files: true\n"
+    ) == eden.parse_files_verbose_print0(record)
+    # No records at all, which is a missing path's stdout: both hooks
+    # ran, and enumeration then refuses on the path set by name.
+    assert eden.parse_files_verbose_print0(
+        pyhook + "running hook post-files: true\n"
+    ) == ()
+    # A path holding a newline and then a hook line is one record.
+    tricky = "         6   a\ncalling pyhook pre-files.x: y\nb.txt\x00"
+    assert eden.parse_files_verbose_print0(pyhook + tricky)[0].path == (
+        "a\ncalling pyhook pre-files.x: y\nb.txt"
+    )
+    for dirty in (
+        "the hook had something to say\n" + record,
+        record + "the hook had something to say\n",
+        "calling pyhook pre-commit.x: y\n" + record,
+        "calling pyhook pre-files.x: y" + record,
+    ):
+        with pytest.raises(eden.EdenError, match="unreadable"):
+            eden.parse_files_verbose_print0(dirty)
+
+
+def test_files_verbose_print0_reads_real_sapling_hooks(tmp_path: Path) -> None:
+    """#3494: the spellings above are Sapling's, not a guess at them."""
+
+    env = _sl_env(tmp_path)
+    repo = tmp_path / "repo"
+    _run_sl(env, "init", str(repo))
+    (repo / "a.txt").write_text("hi\n")
+    _run_sl(env, "-R", str(repo), "add", "a.txt", cwd=repo)
+    _run_sl(env, "-R", str(repo), "commit", "-m", "init", cwd=repo)
+    hook = tmp_path / "hook.py"
+    hook.write_text(
+        "def check(repo, io, **kwargs):\n    return False\n"
+        "def done(repo, io, **kwargs):\n    return False\n"
+    )
+    config = repo / ".hg" / "hgrc" if (repo / ".hg").is_dir() else repo / ".sl" / "config"
+    config.write_text(
+        "[hooks]\n"
+        f"pre-files.check = python:{hook}:check\n"
+        "pre-files = true\n"
+        f"post-files.done = python:{hook}:done\n"
+        "post-files = true\n"
+    )
+    sl = shutil.which("sl")
+    assert sl is not None
+    result = subprocess.run(
+        [sl, "--cwd", str(repo), "-R", str(repo), "files", "-v", "-0",
+         "-r", ".", "--", "path:a.txt"],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    # The hooks really announced themselves, or this proves nothing.
+    assert "calling pyhook pre-files.check:" in result.stdout
+    assert "running hook post-files: true" in result.stdout
+    assert [
+        (item.size, item.flag, item.path)
+        for item in eden.parse_files_verbose_print0(result.stdout)
+    ] == [(3, " ", "a.txt")]
+
+
 # ------------------------------- the working-copy parent (#3372)
 
 

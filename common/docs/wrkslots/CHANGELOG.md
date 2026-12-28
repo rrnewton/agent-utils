@@ -5,6 +5,29 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.4] - 2026-12-28
+
+### Fixed
+
+- A loaded host can retire a finished Eden mount without the batch
+  (#3494 eden-mount-removal-defects). Sapling's removal calls are
+  priced by class now: probes and revsets keep 120 seconds, while a
+  data call -- the bundle and its seed, an export, the working-copy
+  diff, one parent file, and the unbundle, clone, pull, goto and
+  import that prove them -- takes whatever its pools have left,
+  since ten real bundles refused at the old cap having spent about
+  133 of their 900 pre-destructive seconds. The pools don't move, so
+  a locked proof can't borrow the unlocked allowance and there's
+  still no flag. Salvage also reads `sl files -v -0` past Sapling's
+  own hook announcements, which `-v` being the global verbose flag
+  puts on stdout around the records; exactly those whole lines go,
+  and only where Sapling puts them, so a path holding a newline
+  stays whole. Ordinary `remove --no-lock-budget` takes the batch
+  census's daemon rule at last, exempting the slot's own Eden daemon
+  and its `.eden-state` records instead of refusing every live Eden
+  slot on its daemon log, while a checkout descriptor beside that
+  log still refuses and names itself.
+
 ## [0.28.3] - 2026-12-28
 
 ### Fixed
