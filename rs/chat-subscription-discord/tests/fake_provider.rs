@@ -2404,3 +2404,59 @@ fn idle_threads_beyond_auto_archive_are_pruned_and_later_messages_still_arrive()
     );
     subscription.close().expect("close");
 }
+
+#[test]
+fn only_a_system_envelope_in_a_thread_is_delivered() {
+    // #3454: the bot may be this bridge's own, so addressing can't
+    // judge it. Its root and its chatter become checkpoints, while a
+    // thread post carrying the schema travels verbatim for the
+    // bridge to validate.
+    let shared = Shared::default();
+    let envelope = "vibe-talk asks\n```vibe-talk-definition-request\n{\"schema\":\"vibe-talk-definition-request/v1\"}\n```";
+    let data = json!({
+        "bot_user_id": OURS.to_string(), "host": "newton-fedora",
+        "token_file": "/nonexistent/.env", "poll_seconds": 2, "heartbeat_seconds": 5
+    });
+    let request = SubscribeRequest::new(
+        vec![ChannelId::new(CHANNEL.to_string()).expect("channel")],
+        vec![SenderId::new(OWNER.to_string()).expect("owner")],
+        None,
+    )
+    .expect("request")
+    .with_system_senders(vec![chat_subscription::SystemSender::new(
+        ChannelId::new(CHANNEL.to_string()).expect("channel"),
+        SenderId::new(OURS.to_string()).expect("bot"),
+    )])
+    .expect("system")
+    .with_backend_configuration(
+        BackendConfiguration::new(CONFIG_SCHEMA, data.as_object().cloned().expect("object"))
+            .expect("configuration"),
+    );
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(&mut backend, &request).expect("open");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    shared.with(|fake| {
+        fake.push(message(
+            100,
+            OURS,
+            true,
+            "Glossary definitions — week",
+            None,
+        ));
+        fake.push(message(101, OURS, true, envelope, Some(100)));
+        fake.push(message(102, OURS, true, "daily summary", Some(100)));
+        fake.push(message(103, RANDOM_BOT, true, envelope, Some(100)));
+    });
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    let (event, _) = take(&mut subscription);
+    let (sender, text, _thread, payload) = created(&event);
+    assert_eq!(sender, OURS.to_string());
+    assert_eq!(text, envelope);
+    assert_eq!(payload["origin"]["kind"], "system");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    assert_eq!(
+        take(&mut subscription).0,
+        CommittableEvent::Checkpoint,
+        "another bot carrying the schema gains nothing"
+    );
+}

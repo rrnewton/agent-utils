@@ -786,6 +786,22 @@ impl ChatSubscriptionBackend for SlackBackend {
         if let Some(bad) = senders.iter().find(|sender| !ids::valid_user_id(sender)) {
             return Err(invalid(format!("{bad:?} is not a Slack user ID")));
         }
+        let system_senders: BTreeMap<String, String> = request
+            .system_senders()
+            .iter()
+            .map(|system| {
+                (
+                    system.channel_id().as_str().to_owned(),
+                    system.sender_id().as_str().to_owned(),
+                )
+            })
+            .collect();
+        if let Some(bad) = system_senders
+            .values()
+            .find(|sender| !ids::valid_user_id(sender))
+        {
+            return Err(invalid(format!("{bad:?} is not a Slack user ID")));
+        }
         let now = (self.now_millis)();
         let resume = request
             .resume_from()
@@ -892,6 +908,7 @@ impl ChatSubscriptionBackend for SlackBackend {
             config,
             channels,
             senders,
+            system_senders,
             next_sequence: 1,
             pending: None,
             floor_sequence,
@@ -1313,6 +1330,11 @@ struct SlackDriver {
     config: PluginConfig,
     channels: BTreeSet<String>,
     senders: BTreeSet<String>,
+    // One infrastructure sender per channel, from the subscription
+    // itself (#3454). Delivery isn't admission: the bridge validates
+    // every envelope, and this list only says whose bot posts may
+    // reach it in which channel.
+    system_senders: BTreeMap<String, String>,
     next_sequence: u64,
     pending: Option<DeliveryId>,
     floor_sequence: Option<u64>,
@@ -1522,6 +1544,15 @@ impl SlackDriver {
         self.batch(cursor, CommittableEvent::Gap(gap))
     }
 
+    /// Whether this post's author is its channel's system sender.
+    fn system_sender(&self, message: &SlackMessage) -> bool {
+        message.user_id.as_deref().is_some_and(|user| {
+            self.system_senders
+                .get(&message.channel_id)
+                .is_some_and(|sender| sender == user)
+        })
+    }
+
     /// The inbound message for an admitted Slack message, or why it is not a request. Stream and
     /// rescan share it; `rescued` marks a message the rescan found.
     fn admit(&self, message: &SlackMessage, rescued: bool) -> Result<InboundMessage, &'static str> {
@@ -1544,6 +1575,24 @@ impl SlackDriver {
         // mode (quarantine plus alarm, never delivery, never a request).
         // Announcements from new bots are discoverable only this way.
         let relay_channel = self.config.relay_peers.contains_key(&message.channel_id);
+        // The system switch is narrower than the relay one (#3454):
+        // only a thread reply carrying the definition-request schema
+        // is delivered, verbatim, and the bridge still validates the
+        // whole envelope. The bot's roots, summaries and replies stay
+        // here, so a chatty bot can't fill the rescue queue, while the
+        // rescan still watches its threads for the week.
+        let system_sender = self.system_sender(message);
+        let system = system_sender
+            && message
+                .thread_ts
+                .as_deref()
+                .is_some_and(|root| root != message.message_ts && ids::valid_ts(root))
+            && message.file_ids.is_empty()
+            && ids::unescape_text(&message.text)
+                .contains(chat_subscription::DEFINITION_REQUEST_SCHEMA);
+        if system_sender && !system {
+            return Err("system post without an envelope");
+        }
         // `!nobots` (#3171 chat-nobots-token), before the subtype, the
         // sender and the ignored prefixes, and on the whole text rather
         // than what the bound below leaves of it. Every one of those later
@@ -1554,12 +1603,12 @@ impl SlackDriver {
         // check covers them. The listed peer stays exempt, as it is in the
         // bridge.
         let mut text = ids::unescape_text(&message.text);
-        if !relay_peer && chat_subscription::contains_no_bots_token(&text) {
+        if !relay_peer && !system && chat_subscription::contains_no_bots_token(&text) {
             return Err(NO_BOTS_REFUSAL);
         }
         if message.subtype.as_deref().is_some_and(|subtype| {
             !MESSAGE_SUBTYPES.contains(&subtype)
-                && !(subtype == "bot_message" && (relay_peer || relay_channel))
+                && !(subtype == "bot_message" && (relay_peer || relay_channel || system))
         }) {
             return Err("non-message subtype");
         }
@@ -1579,7 +1628,7 @@ impl SlackDriver {
         let Some(user) = message
             .user_id
             .as_deref()
-            .filter(|user| self.senders.contains(*user) || relay_peer || relay_channel)
+            .filter(|user| self.senders.contains(*user) || relay_peer || relay_channel || system)
         else {
             return Err("sender not allowed");
         };
@@ -1587,20 +1636,28 @@ impl SlackDriver {
         if created < self.created_floor_micros {
             return Err("created before the lineage start");
         }
-        if self
-            .config
-            .ignore_text_prefixes
-            .iter()
-            .any(|prefix| text.trim_start().starts_with(prefix.as_str()))
+        if !system
+            && self
+                .config
+                .ignore_text_prefixes
+                .iter()
+                .any(|prefix| text.trim_start().starts_with(prefix.as_str()))
         {
             return Err("ignored prefix");
         }
-        let note = rescan::delivery_note(
-            self.download_command.as_deref(),
-            &message.channel_id,
-            &message.file_ids,
-            rescued,
-        );
+        // Verbatim for the system class: a rescan or file note after
+        // the fence would make the bridge judge bytes the producer
+        // never hashed.
+        let note = if system {
+            String::new()
+        } else {
+            rescan::delivery_note(
+                self.download_command.as_deref(),
+                &message.channel_id,
+                &message.file_ids,
+                rescued,
+            )
+        };
         let limit = chat_subscription::MAX_MESSAGE_TEXT_BYTES.saturating_sub(note.len());
         // Cut only past the text bound, or where the JSON-escaped text would not fit a delivery
         // batch (a text of control characters escapes to six bytes each), never below it
@@ -1643,7 +1700,7 @@ impl SlackDriver {
         );
         payload.insert("thread_ts".to_owned(), Value::String(root.to_owned()));
         payload.insert("user_id".to_owned(), Value::String(user.to_owned()));
-        if raw_marked(message.metadata.as_deref()) {
+        if !system && raw_marked(message.metadata.as_deref()) {
             payload.insert("raw".to_owned(), Value::Bool(true));
         }
         if let Some(team) = &message.team_id {
@@ -2962,14 +3019,15 @@ impl SlackDriver {
     /// Whether a message's author starts or extends a thread's watch (#2366): an allowed sender
     /// or a configured relay peer, never the bridge's own posts or a stranger's.
     fn watched_sender(&self, message: &SlackMessage) -> bool {
-        message.user_id.as_deref().is_some_and(|user| {
-            self.senders.contains(user)
-                || self
-                    .config
-                    .relay_peers
-                    .get(&message.channel_id)
-                    .is_some_and(|peers| peers.iter().any(|peer| peer == user))
-        })
+        self.system_sender(message)
+            || message.user_id.as_deref().is_some_and(|user| {
+                self.senders.contains(user)
+                    || self
+                        .config
+                        .relay_peers
+                        .get(&message.channel_id)
+                        .is_some_and(|peers| peers.iter().any(|peer| peer == user))
+            })
     }
 
     fn consider(
@@ -2997,6 +3055,12 @@ impl SlackDriver {
         }
         if rescan.queue.len() >= rescan::MAX_RESCUES_PER_PASS {
             return false;
+        }
+        // A weekly root earns its watch although it earns no
+        // delivery, or the week's later requests would fall outside
+        // the history window unwatched.
+        if self.system_sender(message) {
+            note_watched(rescan, message, &self.diagnostics, None);
         }
         match self.admit(message, true) {
             Ok(_) => {
@@ -3038,7 +3102,8 @@ impl SlackDriver {
     /// `bot_id` and `app_id` annotate the delivery and cannot establish the author is a bot or
     /// human. The outbound helper must verify the exact account before adding a reaction.
     fn rejected(&self, message: &SlackMessage) -> Option<RejectedMessage> {
-        if !self.channels.contains(&message.channel_id)
+        if self.system_sender(message)
+            || !self.channels.contains(&message.channel_id)
             || message
                 .subtype
                 .as_deref()

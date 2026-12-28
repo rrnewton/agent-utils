@@ -39,7 +39,8 @@ use chat_subscription::{
     ChatSubscription, ChatSubscriptionBackend, ChatSubscriptionCancellation, CommittableEvent,
     DeliveryBatch, DeliveryId, EventKind, EventSequence, Heartbeat, InboundMessage, MessageId,
     ProviderCursor, ProviderPayload, ReconciliationGap, RejectedMessage, RejectionReason,
-    ReplaySupport, SenderId, SubscribeRequest, SubscriptionError, SubscriptionItem, ThreadId,
+    ReplaySupport, SenderId, SubscribeRequest, SubscriptionError, SubscriptionItem, SystemSender,
+    ThreadId,
 };
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
@@ -534,6 +535,13 @@ enum ClientFrame {
         allowed_senders: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         relay_senders: Vec<String>,
+        // Empty stays off the wire, so a bridge without the class
+        // still starts an older plugin. A bridge with it needs a
+        // plugin that knows the field, which is the safe direction:
+        // the older plugin refuses Start instead of quietly
+        // delivering a bot it can't classify.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        system_senders: Vec<WireSystemSender>,
         max_uncommitted: u16,
         resume_from: Option<String>,
         backend_configuration: Option<WireBackendConfiguration>,
@@ -543,6 +551,13 @@ enum ClientFrame {
         delivery_id: String,
     },
     Close,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireSystemSender {
+    channel_id: String,
+    sender_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1126,6 +1141,14 @@ impl<R: Read + Send + 'static, W: Write + Send + 'static> PluginBackend<R, W> {
                 .iter()
                 .map(|sender| sender.as_str().to_owned())
                 .collect(),
+            system_senders: request
+                .system_senders()
+                .iter()
+                .map(|system| WireSystemSender {
+                    channel_id: system.channel_id().as_str().to_owned(),
+                    sender_id: system.sender_id().as_str().to_owned(),
+                })
+                .collect(),
             max_uncommitted: request.max_uncommitted().get(),
             resume_from: request
                 .resume_from()
@@ -1345,6 +1368,7 @@ fn serve_with<R: Read, W: Write>(
             channel_ids,
             allowed_senders,
             relay_senders,
+            system_senders,
             max_uncommitted,
             resume_from,
             backend_configuration,
@@ -1381,6 +1405,19 @@ fn serve_with<R: Read, W: Write>(
             .map_err(|error| PluginError::new("invalid_start", error.to_string()))?;
             let request = request
                 .with_relay_senders(relay_senders)
+                .map_err(|error| PluginError::new("invalid_start", error.to_string()))?;
+            let system_senders = system_senders
+                .into_iter()
+                .map(|system| {
+                    Ok(SystemSender::new(
+                        ChannelId::new(system.channel_id)?,
+                        SenderId::new(system.sender_id)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, chat_subscription::ValidationError>>()
+                .map_err(|error| PluginError::new("invalid_start", error.to_string()))?;
+            let request = request
+                .with_system_senders(system_senders)
                 .map_err(|error| PluginError::new("invalid_start", error.to_string()))?;
             match backend_configuration {
                 Some(configuration) => request.with_backend_configuration(
@@ -2575,6 +2612,7 @@ mod tests {
                 channel_ids: vec!["channels/one".to_owned()],
                 allowed_senders: vec!["users/owner".to_owned()],
                 relay_senders: Vec::new(),
+                system_senders: Vec::new(),
                 max_uncommitted: 1,
                 resume_from: Some("cursor-zero".to_owned()),
                 backend_configuration: None,
@@ -2590,6 +2628,35 @@ mod tests {
             closes.load(Ordering::SeqCst),
             acknowledgements.load(Ordering::SeqCst),
         )
+    }
+
+    #[test]
+    fn system_pairs_travel_only_when_configured() {
+        let start = |system_senders| ClientFrame::Start {
+            channel_ids: vec!["channels/one".to_owned()],
+            allowed_senders: vec!["users/owner".to_owned()],
+            relay_senders: Vec::new(),
+            system_senders,
+            max_uncommitted: 1,
+            resume_from: None,
+            backend_configuration: None,
+        };
+        let empty = serde_json::to_string(&start(Vec::new())).expect("start");
+        assert!(
+            !empty.contains("system_senders"),
+            "an older plugin still starts a bridge without the class: {empty}"
+        );
+        let configured = serde_json::to_string(&start(vec![WireSystemSender {
+            channel_id: "channels/one".to_owned(),
+            sender_id: "bots/vibe-talk".to_owned(),
+        }]))
+        .expect("start");
+        assert!(configured.contains(
+            r#""system_senders":[{"channel_id":"channels/one","sender_id":"bots/vibe-talk"}]"#
+        ));
+        assert!(serde_json::from_str::<ClientFrame>(&configured).is_ok());
+        // A start from before the field existed reads as no class.
+        assert!(serde_json::from_str::<ClientFrame>(&empty).is_ok());
     }
 
     #[test]
@@ -2614,6 +2681,7 @@ mod tests {
                 channel_ids: vec!["channels/one".to_owned()],
                 allowed_senders: vec!["users/owner".to_owned()],
                 relay_senders: Vec::new(),
+                system_senders: Vec::new(),
                 max_uncommitted: 1,
                 resume_from: Some("cursor-zero".to_owned()),
                 backend_configuration: None,
@@ -2696,6 +2764,7 @@ mod tests {
                 channel_ids: vec!["channels/one".to_owned()],
                 allowed_senders: vec!["users/owner".to_owned()],
                 relay_senders: Vec::new(),
+                system_senders: Vec::new(),
                 max_uncommitted: 1,
                 resume_from: Some("cursor-zero".to_owned()),
                 backend_configuration: None,
@@ -2758,6 +2827,7 @@ mod tests {
                 channel_ids: vec!["channels/one".to_owned()],
                 allowed_senders: vec!["users/owner".to_owned()],
                 relay_senders: Vec::new(),
+                system_senders: Vec::new(),
                 max_uncommitted: 1,
                 resume_from: Some("cursor-zero".to_owned()),
                 backend_configuration: None,
@@ -2819,6 +2889,7 @@ mod tests {
                 channel_ids: vec!["channels/one".to_owned()],
                 allowed_senders: vec!["users/owner".to_owned()],
                 relay_senders: Vec::new(),
+                system_senders: Vec::new(),
                 max_uncommitted: 1,
                 resume_from: Some("cursor-zero".to_owned()),
                 backend_configuration: None,
@@ -3058,6 +3129,7 @@ mod tests {
                 channel_ids: vec!["channels/one".to_owned()],
                 allowed_senders: vec!["users/owner".to_owned()],
                 relay_senders: Vec::new(),
+                system_senders: Vec::new(),
                 max_uncommitted: 1,
                 resume_from: Some("cursor-zero".to_owned()),
                 backend_configuration: None,
@@ -3128,6 +3200,7 @@ mod tests {
                 channel_ids: vec!["channels/one".to_owned()],
                 allowed_senders: vec!["users/owner".to_owned()],
                 relay_senders: Vec::new(),
+                system_senders: Vec::new(),
                 max_uncommitted: 1,
                 resume_from: Some("cursor-zero".to_owned()),
                 backend_configuration: None,
@@ -3433,6 +3506,7 @@ mod tests {
                 channel_ids: vec!["channels/one".to_owned()],
                 allowed_senders: vec!["users/owner".to_owned()],
                 relay_senders: Vec::new(),
+                system_senders: Vec::new(),
                 max_uncommitted: 1,
                 resume_from: Some("cursor-before".to_owned()),
                 backend_configuration: Some(WireBackendConfiguration {

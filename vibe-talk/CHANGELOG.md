@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.41.0 — 2026-12-29
+
+Asking the coding agent now needs the operator to say where the bridge can classify the bot, and a channel left out posts nothing at all (`#3454 chat-system-sender-class`). `[summaries] daily_definition_request_channels` names the daily channels whose chat bridge configures this bot in its system sender class, by id or `*` pattern as `daily_channels` names them. Chat carries no handshake, so the list is an assertion about the other side rather than a probe: without it, a term learning couldn't define stays unattempted as `sender_class_not_configured`, and an unposted intent waits under the same reason, which is what keeps an older bridge beside a newer vibe-talk from ever meeting a request it can't classify. A posted question's replies still read, since that request already went out. Naming a channel while its bridge lacks the class posts into silence until the pending bound clears it, and nothing here can tell the two silences apart. **Operators with `daily_ask_coding_agent = true` need the new list, or asking stops** — deliberately, because the question it used to post never reached an agent either way.
+
 ## 0.40.0 — 2026-12-29
 
 The page gets the switch the rest of #3453 was making honest: **Show system messages**, in Settings under Messages, synced across devices because it decides how messages are shown, and off by default because hidden is the feature. Turning it on shows this server's own infrastructure — the weekly glossary definition thread today — where it stands, in Main, All, the thread list, the picker, search and a transcript day's reference to it, marked System in its meta line. Nothing was archived in the meantime, so the whole exchange is there a week later, and replying in such a thread still surfaces it as ordinary work, because then it's yours.

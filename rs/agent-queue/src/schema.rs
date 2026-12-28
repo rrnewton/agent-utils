@@ -40,11 +40,11 @@ pub enum CancelReason {
 }
 
 /// The schema description of [`SendKind`], word for word its own.
-const SEND_KIND_DESCRIPTION: &str = "What kind of prompt a producer queued, stamped at enqueue.\n\nThe producer mapping is this table, not a habit. A CLI send is `ordinary`, team routing and timers included, and only the CLI defaults to it. Tier-0 digests, direct safety notices and every other watcher notice and the wrapper's denial notes are `watcher-notice`, and restore's notices are `restore` while its fresh-lane, resume and catch-up prompts are `brief`. Start, delegate and harness-switch briefs, a replace's first prompt and a fresh revive's auto-fresh notice are `brief` too, since that notice tells the lane to continue its previous task rather than only explaining the fresh start. A turnover's handoff request is `status-request` while its handoff prompt is `handoff`. The bridge's owner prompts are `owner-prompt`, and its parent notices, reply reminders, mid-turn notices, stranded notice and bridge alerts are `bridge-notice`. Goal commands are `goal`, raw slash commands are `raw`, a transient-recovery continue is `recovery-continue`, the wrapper's restart notice is `restart-notice`, and a grant charter is `charter`. The tool's own teaching is `orientation` when it travels as its own item: a fresh revive's teaching barrier and the teaching ordered behind a slash or goal brief, neither of which carries a task of its own. Teaching embedded in another prompt rides that prompt's kind instead, so a combined brief or a replace's first prompt stays `brief` and a turnover's handoff prompt stays `handoff`, while the bare slash or goal brief in a pair is `brief` too rather than `raw` or `goal`. Cloud is a transport, never a kind: a cloud record carries the kind of the prompt it transports. The set is open: a stamp this build doesn't know reads as unknown work rather than making the document unreadable, so the schema accepts any string and lists the known kinds as examples.";
+const SEND_KIND_DESCRIPTION: &str = "What kind of prompt a producer queued, stamped at enqueue.\n\nThe producer mapping is this table, not a habit. A CLI send is `ordinary`, team routing and timers included, and only the CLI defaults to it. Tier-0 digests, direct safety notices and every other watcher notice and the wrapper's denial notes are `watcher-notice`, and restore's notices are `restore` while its fresh-lane, resume and catch-up prompts are `brief`. Start, delegate and harness-switch briefs, a replace's first prompt and a fresh revive's auto-fresh notice are `brief` too, since that notice tells the lane to continue its previous task rather than only explaining the fresh start. A turnover's handoff request is `status-request` while its handoff prompt is `handoff`. The bridge's owner prompts are `owner-prompt`, its validated infrastructure definition requests are `system-request` (real work, never the owner's place in the queue), and its parent notices, reply reminders, mid-turn notices, stranded notice and bridge alerts are `bridge-notice`. Goal commands are `goal`, raw slash commands are `raw`, a transient-recovery continue is `recovery-continue`, the wrapper's restart notice is `restart-notice`, and a grant charter is `charter`. The tool's own teaching is `orientation` when it travels as its own item: a fresh revive's teaching barrier and the teaching ordered behind a slash or goal brief, neither of which carries a task of its own. Teaching embedded in another prompt rides that prompt's kind instead, so a combined brief or a replace's first prompt stays `brief` and a turnover's handoff prompt stays `handoff`, while the bare slash or goal brief in a pair is `brief` too rather than `raw` or `goal`. Cloud is a transport, never a kind: a cloud record carries the kind of the prompt it transports. The set is open: a stamp this build doesn't know reads as unknown work rather than making the document unreadable, so the schema accepts any string and lists the known kinds as examples.";
 
 /// What kind of prompt a producer queued, stamped at enqueue.
 ///
-/// The producer mapping is this table, not a habit. A CLI send is `ordinary`, team routing and timers included, and only the CLI defaults to it. Tier-0 digests, direct safety notices and every other watcher notice and the wrapper's denial notes are `watcher-notice`, and restore's notices are `restore` while its fresh-lane, resume and catch-up prompts are `brief`. Start, delegate and harness-switch briefs, a replace's first prompt and a fresh revive's auto-fresh notice are `brief` too, since that notice tells the lane to continue its previous task rather than only explaining the fresh start. A turnover's handoff request is `status-request` while its handoff prompt is `handoff`. The bridge's owner prompts are `owner-prompt`, and its parent notices, reply reminders, mid-turn notices, stranded notice and bridge alerts are `bridge-notice`. Goal commands are `goal`, raw slash commands are `raw`, a transient-recovery continue is `recovery-continue`, the wrapper's restart notice is `restart-notice`, and a grant charter is `charter`. The tool's own teaching is `orientation` when it travels as its own item: a fresh revive's teaching barrier and the teaching ordered behind a slash or goal brief, neither of which carries a task of its own. Teaching embedded in another prompt rides that prompt's kind instead, so a combined brief or a replace's first prompt stays `brief` and a turnover's handoff prompt stays `handoff`, while the bare slash or goal brief in a pair is `brief` too rather than `raw` or `goal`. Cloud is a transport, never a kind: a cloud record carries the kind of the prompt it transports. The set is open: a stamp this build doesn't know reads as unknown work rather than making the document unreadable, so the schema accepts any string and lists the known kinds as examples.
+/// The producer mapping is this table, not a habit. A CLI send is `ordinary`, team routing and timers included, and only the CLI defaults to it. Tier-0 digests, direct safety notices and every other watcher notice and the wrapper's denial notes are `watcher-notice`, and restore's notices are `restore` while its fresh-lane, resume and catch-up prompts are `brief`. Start, delegate and harness-switch briefs, a replace's first prompt and a fresh revive's auto-fresh notice are `brief` too, since that notice tells the lane to continue its previous task rather than only explaining the fresh start. A turnover's handoff request is `status-request` while its handoff prompt is `handoff`. The bridge's owner prompts are `owner-prompt`, its validated infrastructure definition requests are `system-request` (real work, never the owner's place in the queue), and its parent notices, reply reminders, mid-turn notices, stranded notice and bridge alerts are `bridge-notice`. Goal commands are `goal`, raw slash commands are `raw`, a transient-recovery continue is `recovery-continue`, the wrapper's restart notice is `restart-notice`, and a grant charter is `charter`. The tool's own teaching is `orientation` when it travels as its own item: a fresh revive's teaching barrier and the teaching ordered behind a slash or goal brief, neither of which carries a task of its own. Teaching embedded in another prompt rides that prompt's kind instead, so a combined brief or a replace's first prompt stays `brief` and a turnover's handoff prompt stays `handoff`, while the bare slash or goal brief in a pair is `brief` too rather than `raw` or `goal`. Cloud is a transport, never a kind: a cloud record carries the kind of the prompt it transports. The set is open: a stamp this build doesn't know reads as unknown work rather than making the document unreadable, so the schema accepts any string and lists the known kinds as examples.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SendKind {
@@ -79,6 +79,8 @@ pub enum SendKind {
     BridgeNotice,
     /// An owner's prompt through the chat bridge or console.
     OwnerPrompt,
+    /// A validated infrastructure request through the chat bridge.
+    SystemRequest,
     /// A kind this build doesn't know, or a stamp that isn't a
     /// string at all. Readers produce it and producers never do:
     /// it isn't in [`SendKind::ALL`], it counts as work, and it
@@ -131,7 +133,7 @@ impl JsonSchema for SendKind {
 
 impl SendKind {
     /// Every kind a producer may stamp, in declaration order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Ordinary,
         Self::WatcherNotice,
         Self::Restore,
@@ -146,6 +148,7 @@ impl SendKind {
         Self::Goal,
         Self::BridgeNotice,
         Self::OwnerPrompt,
+        Self::SystemRequest,
     ];
 
     /// The kebab-case string the document carries.
@@ -166,6 +169,7 @@ impl SendKind {
             Self::Goal => "goal",
             Self::BridgeNotice => "bridge-notice",
             Self::OwnerPrompt => "owner-prompt",
+            Self::SystemRequest => "system-request",
             Self::Unknown => "unknown",
         }
     }
@@ -192,6 +196,7 @@ impl SendKind {
             self,
             Self::Ordinary
                 | Self::OwnerPrompt
+                | Self::SystemRequest
                 | Self::Brief
                 | Self::Goal
                 | Self::Handoff
@@ -728,6 +733,7 @@ mod tests {
             "goal",
             "bridge-notice",
             "owner-prompt",
+            "system-request",
         ];
         assert_eq!(SendKind::ALL.len(), names.len());
         for (kind, name) in SendKind::ALL.into_iter().zip(names) {
@@ -754,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn the_work_bearing_set_is_exactly_the_six() {
+    fn the_work_bearing_set_is_exactly_the_seven() {
         let work: Vec<&str> = SendKind::ALL
             .into_iter()
             .filter(|kind| kind.work_bearing())
@@ -768,7 +774,8 @@ mod tests {
                 "handoff",
                 "brief",
                 "goal",
-                "owner-prompt"
+                "owner-prompt",
+                "system-request"
             ]
         );
         for kind in [
@@ -916,8 +923,8 @@ mod tests {
             let again: QueueItem = serde_json::from_value(written).unwrap();
             assert_eq!(again.send_kind, Some(SendKind::Unknown));
         }
-        // Producers still have exactly the fourteen to choose from.
-        assert_eq!(SendKind::ALL.len(), 14);
+        // Producers still have exactly the fifteen to choose from.
+        assert_eq!(SendKind::ALL.len(), 15);
         assert!(!SendKind::ALL.contains(&SendKind::Unknown));
         assert_eq!(SendKind::parse("unknown"), None);
         assert_eq!(SendKind::Unknown.as_str(), "unknown");

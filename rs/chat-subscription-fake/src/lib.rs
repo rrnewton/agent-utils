@@ -48,6 +48,10 @@ pub struct FakeSubscriptionAuthority {
     pub channel_ids: Vec<String>,
     /// Exact authenticated sender allowlist.
     pub allowed_senders: Vec<String>,
+    /// Relay delivery authorities, never task authorities.
+    pub relay_senders: Vec<String>,
+    /// System pairs as `(channel, sender)`, one bot per channel.
+    pub system_senders: Vec<(String, String)>,
     /// Inclusive durable replay boundary.
     pub resume_from: Option<String>,
     /// Exact host-controlled backend configuration.
@@ -244,6 +248,21 @@ impl ChatSubscriptionBackend for FakeBackend {
                     .allowed_senders()
                     .iter()
                     .map(|sender| sender.as_str().to_owned())
+                    .collect(),
+                relay_senders: request
+                    .relay_senders()
+                    .iter()
+                    .map(|sender| sender.as_str().to_owned())
+                    .collect(),
+                system_senders: request
+                    .system_senders()
+                    .iter()
+                    .map(|system| {
+                        (
+                            system.channel_id().as_str().to_owned(),
+                            system.sender_id().as_str().to_owned(),
+                        )
+                    })
                     .collect(),
                 resume_from: request
                     .resume_from()

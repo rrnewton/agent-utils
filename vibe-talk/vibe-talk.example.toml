@@ -723,6 +723,13 @@ enabled = true
 # daily_max_messages = 500    # 1 to 2000 messages read from the cache for one summary
 # daily_glossary_terms = 3    # 0 to 10 unknown terms tried per channel per day
 # daily_ask_coding_agent = false
+# Asking also needs daily_definition_request_channels (#3454): the daily
+# channels whose chat bridge configures this bot in its system sender
+# class, by id or * pattern. Chat carries no handshake, so this is the
+# operator's assertion about the other side. A channel left out posts
+# nothing and records its terms unattempted as sender_class_not_configured,
+# which is what keeps an older bridge from ever meeting a request.
+# daily_definition_request_channels = []
 #
 # WTF lookup log (#2232): every WTF? lookup appends one JSON line (the selection, each search and
 # its hit count, candidate ids, the answer or the kind of miss, timings; never a token) under

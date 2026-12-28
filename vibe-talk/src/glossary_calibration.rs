@@ -172,6 +172,10 @@ pub enum UnattemptedReason {
     ChannelNotWritable,
     /// The question's intent couldn't reach disk, so nothing posted.
     IntentNotFiled,
+    /// This channel's bridge isn't asserted to configure the system
+    /// sender class (`#3454`), so a request would post into a bridge
+    /// that can't classify it. Nothing posts until it is.
+    SenderClassNotConfigured,
 }
 
 /// One term calibration didn't attempt, with the reason.
@@ -1096,6 +1100,22 @@ pub async fn discuss_warmup(
     discuss_warmup_from(state, channel_id, window, &definitions)
 }
 
+/// Whether the operator asserts this channel's bridge configures
+/// the system sender class (`#3454`). Patterns match the id or the
+/// configured label, as Daily's own channels do.
+#[must_use]
+pub fn sender_class_configured(state: &AppState, channel: &ChannelInfo) -> bool {
+    state
+        .config
+        .summaries
+        .daily_definition_request_channels
+        .iter()
+        .any(|pattern| {
+            crate::catchup::channel_pattern_matches(pattern, channel.id.as_str())
+                || crate::catchup::channel_pattern_matches(pattern, &channel.label)
+        })
+}
+
 /// Read a standing question's replies before the summary, so a
 /// definition the coding agent already gave can warm it up.
 ///
@@ -1131,6 +1151,13 @@ pub async fn pending_replies(
     if pending.key.is_empty() || now_ms.saturating_sub(pending.asked_ms) >= PENDING_QUESTION_MS {
         glossary.pending_question = None;
         receipt.unattempted = unattempted(&pending.terms, UnattemptedReason::QuestionExpired);
+        return receipt;
+    }
+    if !pending.posted && !sender_class_configured(state, channel) {
+        // A posted question's replies still read below. An unposted
+        // intent waits, because posting it is the request itself.
+        receipt.unattempted =
+            unattempted(&pending.terms, UnattemptedReason::SenderClassNotConfigured);
         return receipt;
     }
     if !pending.posted {
@@ -1411,6 +1438,10 @@ pub async fn learn_after_summary(
     }
     if !state.config.summaries.daily_ask_coding_agent {
         receipt.unasked = unattempted(&unresolved, UnattemptedReason::AskingDisabled);
+        return receipt;
+    }
+    if !sender_class_configured(state, channel) {
+        receipt.unasked = unattempted(&unresolved, UnattemptedReason::SenderClassNotConfigured);
         return receipt;
     }
     if glossary.pending_question.is_some() {

@@ -180,27 +180,20 @@ impl BridgeState {
         for sender in ids {
             validate_grant_sender(sender)?;
         }
-        // A temporary grant must never give a relay peer request authority
-        // in normal channels: relay peers are delivery authorities only.
-        {
-            let envelope = self.read_grant_configuration_locked()?;
-            for sender in ids {
-                if envelope
-                    .config
-                    .relay_channels
-                    .iter()
-                    .any(|entry| entry.peer_senders.contains_key(sender))
-                {
-                    return Err(ChatRuntimeError::invalid(format!(
-                        "sender {sender:?} is a relay peer and cannot be granted request authority"
-                    )));
-                }
-            }
-        }
         let state_lock = self.state_lock_for_mutation()?;
         FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let envelope = self.read_grant_configuration_locked()?;
+        // A temporary grant must never widen a narrow class. The check
+        // runs under the lock on the configuration the grants will
+        // stand beside, so a concurrent edit can't slip between them.
+        for sender in ids {
+            if let Some(class) = envelope.config.narrow_sender_class(sender) {
+                return Err(ChatRuntimeError::invalid(format!(
+                    "sender {sender:?} is a {class} and cannot be granted request authority"
+                )));
+            }
+        }
         if duration_seconds > envelope.config.max_grant_seconds {
             return Err(ChatRuntimeError::invalid(format!(
                 "requested grant duration is {duration_seconds}s, exceeding max_grant_seconds={}s; \

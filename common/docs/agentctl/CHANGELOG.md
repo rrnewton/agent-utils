@@ -17,6 +17,12 @@ again.
 
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-29
+
+### Added
+
+- The chat bridge gains a system sender class for glossary definition requests (#3454 chat-system-sender-class). `system_senders` names one vibe-talk bot per channel with a daily cap, and the class follows the relay peer precedent before stopping short of it: a relay post never reaches an agent, while a definition request does, so its sender gets less. Only a thread reply carrying one valid `vibe-talk-definition-request/v1` envelope becomes a request — bounded terms and sources, a hash, an id and idempotency key admitted at most once from a ledger that outlives the request record, and a place that agrees with the post itself. The weekly root, prose, commands and invalid envelopes earn a log line and nothing in the chat. No bang command, binding, approval, grant or reaction is reachable from the class, an old grant for the bot narrows at once in every channel, `--all-members` skips it and says so, and the request waits behind the owner in the queue under a new `system-request` send kind both editions know. The bridge writes the prompt itself from the validated fields under a header naming vibe-talk infrastructure, whatever `labels` calls the bot, with terms and excerpts quoted as data inside the request; the human line beside the fence reaches no pane, and shared fixtures pin the canonical JSON, hash and fence escaping for the producer that lands in #3455. Slack and Discord deliver only a thread post from the configured bot carrying the schema, verbatim — Slack's rescan is the path in and it watches the bot's threads, or a weekly thread would fall out of the history window — while the pairs travel on the subscription itself, so backend configuration can't drift from the bridge and the core refuses the bot speaking elsewhere. A bridge without the class leaves the field off the plugin wire, and an older plugin refuses a start that carries it. Don't roll a bridge back while a definition request stands pending: an older build reads around the envelope and would prompt with the raw post.
+
 ## [0.59.3] - 2026-12-29
 
 ### Fixed

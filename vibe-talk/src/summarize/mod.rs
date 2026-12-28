@@ -938,6 +938,7 @@ mod tests {
             daily_max_messages: _,
             daily_glossary_terms: _,
             daily_ask_coding_agent: _,
+            daily_definition_request_channels: _,
             llm: _,
         } = config();
         vec![
@@ -1031,6 +1032,14 @@ mod tests {
                 "daily_ask_coding_agent",
                 false,
                 moved(|c| c.daily_ask_coding_agent = !c.daily_ask_coding_agent),
+            ),
+            (
+                "daily_definition_request_channels",
+                false,
+                moved(|c| {
+                    c.daily_definition_request_channels
+                        .push("*team*".to_owned())
+                }),
             ),
         ]
     }

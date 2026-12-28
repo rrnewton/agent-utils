@@ -2636,3 +2636,62 @@ fn an_owner_message_sent_inside_a_gap_is_delivered_exactly_once_across_restarts(
     );
     fs::remove_dir_all(&directory).unwrap();
 }
+
+clock!(system_clock, SYSTEM_NOW);
+
+#[test]
+fn the_rescan_delivers_only_a_system_envelope_and_verbatim() {
+    // #3454: other bots' posts never reach the stream, so the rescan
+    // is a definition request's path in. The root and the bot's
+    // ordinary chatter stay where they are, and the envelope carries
+    // no rescan note for the bridge to judge around.
+    let directory = scratch("system");
+    let fake = FakeTransport::new();
+    fake.push_script(heartbeats(8));
+    let root = ts(T0 + 10_000);
+    let envelope = "vibe-talk asks\n```\n{\"schema\":\"vibe-talk-definition-request/v1\"}\n```";
+    let mut weekly = listed(
+        &root,
+        None,
+        BOT,
+        "Glossary definitions — week of 2026-12-21",
+        &[],
+    );
+    weekly.subtype = Some("bot_message".to_owned());
+    fake.push_history(weekly);
+    let mut request_post = listed(&ts(T0 + 20_000), Some(&root), BOT, envelope, &[]);
+    request_post.subtype = Some("bot_message".to_owned());
+    fake.push_history(request_post);
+    let mut chatter = listed(
+        &ts(T0 + 21_000),
+        Some(&root),
+        BOT,
+        "daily summary !nobots",
+        &[],
+    );
+    chatter.subtype = Some("bot_message".to_owned());
+    fake.push_history(chatter);
+    let mut backend = backend(&fake, system_clock);
+    let request = request(&directory, None, json!({}))
+        .with_system_senders(vec![chat_subscription::SystemSender::new(
+            ChannelId::new(CHANNEL).unwrap(),
+            SenderId::new(BOT).unwrap(),
+        )])
+        .unwrap();
+    let mut subscription = ChatSubscription::open(&mut backend, &request).unwrap();
+    commit_next(&mut subscription);
+    SYSTEM_NOW.store(T0 + 200_000, Ordering::SeqCst);
+    let rescued = next_batch_within(&mut subscription, 4).expect("the envelope");
+    let message = single_message(&rescued);
+    assert_eq!(message.text(), envelope, "verbatim, with no rescan note");
+    assert!(message.is_thread_reply());
+    assert_eq!(message.sender_id().as_str(), BOT);
+    subscription.commit_durable(&rescued).unwrap();
+    SYSTEM_NOW.store(T0 + 400_000, Ordering::SeqCst);
+    assert!(
+        next_batch_within(&mut subscription, 4).is_none(),
+        "the root and the chatter earn no delivery"
+    );
+    subscription.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}

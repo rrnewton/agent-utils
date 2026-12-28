@@ -30,3 +30,14 @@ def test_agent_notes_and_short_ids_are_not_owner_prompts() -> None:
 def test_console_input_is_an_owner_prompt() -> None:
     document: dict[str, object] = {"id": "console", "text": "[from human@host-a via agentctl]\nhello"}
     assert _is_owner_prompt("console", document)
+
+
+def test_a_definition_request_is_not_an_owner_prompt() -> None:
+    # #3454: it carries a chat request id without holding the owner's
+    # place in the queue.
+    document: dict[str, object] = {
+        "id": CHAT_ID,
+        "text": "[from vibe-talk infrastructure via slack lead]\ndefine this",
+        "send_kind": "system-request",
+    }
+    assert not _is_owner_prompt(CHAT_ID, document)

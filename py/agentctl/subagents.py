@@ -11036,6 +11036,28 @@ class ManagedAgents:
                 relay_senders.add(sender)
         if len(relay_senders) > 256:
             return None
+        # The system class (#3454), as the Rust edition judges it: one
+        # bot per subscribed channel, never an owner, a relay peer, or
+        # a speaker in a relay channel, and only with outbound on.
+        systems = config.get("system_senders", [])
+        if not isinstance(systems, list) or (systems and not outbound):
+            return None
+        relay_channel_ids = {entry.get("channel") for entry in relays}
+        system_channels: set[str] = set()
+        for entry in systems:
+            if not isinstance(entry, dict):
+                return None
+            channel = entry.get("channel")
+            sender = entry.get("sender")
+            cap = entry.get("daily_request_cap", 16)
+            if not valid_single_line(channel, 400) or channel not in channels \
+                    or channel in system_channels or channel in relay_channel_ids \
+                    or not valid_single_line(sender, 400) \
+                    or not 1 <= byte_len(cast(str, sender)) <= 256 \
+                    or sender in senders or sender in relay_senders \
+                    or not is_u64(cap) or not 1 <= cap <= 32:
+                return None
+            system_channels.add(cast(str, channel))
         if relays and backend is not None and "relay_channels" not in backend_data:
             return None
         backend_relays = backend_data.get("relay_channels")
@@ -11064,7 +11086,8 @@ class ManagedAgents:
                               state_dir / "replies"):
                 agent._validate_private_directory(str(directory), "chat state directory")
             for name in ("commit-receipts", "tombstones", "retirements",
-                         "retirement-receipts", "receipt-reactions"):
+                         "retirement-receipts", "receipt-reactions",
+                         "definition-requests"):
                 directory = state_dir / name
                 if os.path.lexists(directory):
                     agent._validate_private_directory(

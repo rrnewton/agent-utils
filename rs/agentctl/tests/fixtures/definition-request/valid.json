@@ -1,0 +1,71 @@
+{
+  "schema": "vibe-talk-definition-request/v1",
+  "id": "def-2026-12-22-0001",
+  "idempotency_key": "vibe-talk:example:2026-12-22:1",
+  "channel_id": "example/channel",
+  "thread_id": "example/channel/threads/weekly-2026-12-21",
+  "week": "2026-12-21",
+  "resolver_version": "resolver/3",
+  "extractor_version": "extractor/2",
+  "terms": [
+    {
+      "term": "gate lease",
+      "normalized": "gate lease",
+      "correlation_id": "corr-0001",
+      "attempt": 1,
+      "met_on": "2026-12-22",
+      "period": {
+        "from": "2026-12-22T00:00:00Z",
+        "until": "2026-12-23T00:00:00Z"
+      },
+      "scope": {
+        "channel_id": "example/channel",
+        "thread_id": "example/channel/threads/t-10"
+      },
+      "dangling_reason": "usage_only",
+      "dependencies_tried": [
+        {
+          "term": "Gate",
+          "normalized": "gate",
+          "outcome": "grounded"
+        }
+      ],
+      "sources": [
+        {
+          "channel_id": "example/channel",
+          "message_id": "example/channel/messages/m-10",
+          "thread_id": "example/channel/threads/t-10",
+          "at": "2026-12-22T14:03:00Z",
+          "permalink": "https://chat.example.test/archives/example/p1766400000",
+          "excerpt": "the gate lease expired before validate finished, so the lane queued again"
+        }
+      ]
+    },
+    {
+      "term": "réplay note",
+      "normalized": "réplay note",
+      "correlation_id": "corr-0002",
+      "attempt": 1,
+      "met_on": "2026-12-22",
+      "period": {
+        "from": "2026-12-22T00:00:00Z",
+        "until": "2026-12-23T00:00:00Z"
+      },
+      "scope": {
+        "channel_id": "example/channel",
+        "thread_id": "example/channel/threads/t-10"
+      },
+      "dangling_reason": "no_definition",
+      "sources": [
+        {
+          "channel_id": "example/other",
+          "message_id": "example/other/messages/m-7",
+          "thread_id": "example/other/threads/t-7",
+          "at": "2026-12-22T15:00:00Z",
+          "excerpt": "see www.example.com and @owner: 1.5x | réplay note?"
+        }
+      ]
+    }
+  ],
+  "sha256": "4c3ff03a273b3c5761212fcee1f27a3b3f14bdc8f74f2e6213be47c3a487b728"
+}

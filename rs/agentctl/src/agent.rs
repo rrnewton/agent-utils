@@ -11881,6 +11881,12 @@ pub(crate) fn owner_prompt(identifier: &str, document: &Map<String, Value>) -> b
     if document.contains_key("raw_slash") {
         return false;
     }
+    // A definition request carries a chat request id without holding
+    // the owner's place in the queue (#3454). The stamp only ever
+    // removes standing here, so a forged one buys nothing.
+    if document.get("send_kind").and_then(Value::as_str) == Some("system-request") {
+        return false;
+    }
     let request = |id: &str| crate::chat_runtime::request_key_of_message(id).is_some();
     request(identifier)
         || document

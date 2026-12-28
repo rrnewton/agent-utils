@@ -304,7 +304,8 @@ async fn fill_view(
 fn daily_config(ask: bool) -> String {
     format!(
         "[summaries]\ndaily_channels = [\"lead team\"]\ndaily_max_messages = 50\n\
-         daily_glossary_terms = 2\ndaily_ask_coding_agent = {ask}\n"
+         daily_glossary_terms = 2\ndaily_ask_coding_agent = {ask}\n\
+         daily_definition_request_channels = [\"lead team\"]\n"
     )
 }
 
@@ -1107,6 +1108,49 @@ async fn asking_off_still_posts_nothing_and_says_why() {
         vec![vibe_talk::glossary_calibration::UnattemptedTerm {
             term: "Moonbase".to_owned(),
             reason: vibe_talk::glossary_calibration::UnattemptedReason::AskingDisabled,
+        }]
+    );
+}
+
+/// `#3454`: asking on isn't enough on its own. Where the operator hasn't
+/// asserted that this channel's bridge configures the system sender class,
+/// nothing posts and the term stays unattempted for that stated reason, so
+/// an older bridge beside a newer vibe-talk never meets a request.
+#[tokio::test]
+async fn a_bridge_without_the_sender_class_gets_no_request() {
+    let base = base_ms();
+    let until = base + DAY;
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![message_at(
+        base + 3_600_000,
+        "agent",
+        "Moonbase still owns the nightly cache sweep, and search now finds \
+         bookmarked passages by their words.",
+    )]);
+    let config = "[summaries]\ndaily_channels = [\"lead team\"]\ndaily_max_messages = 50\n\
+                  daily_glossary_terms = 2\ndaily_ask_coding_agent = true\n";
+    let (state, summarizer, dir) = cached_state(backend.clone(), config).await;
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![
+        "## Product changes\n\nSearch finds a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nThe nightly sweep ran cleanly.\n\n\
+         ## Terms I didn't understand\n- Moonbase"
+            .to_owned(),
+        "{\"term\": null}".to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    assert_eq!(backend.posts.lock().expect("posts").len(), 0);
+    let filed = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    let held = &filed.channels[WRITE_CHANNEL];
+    assert!(held.pending_question.is_none());
+    let learning = held.calibration.learning.as_ref().expect("learning ran");
+    assert_eq!(
+        learning.unasked,
+        vec![vibe_talk::glossary_calibration::UnattemptedTerm {
+            term: "Moonbase".to_owned(),
+            reason: vibe_talk::glossary_calibration::UnattemptedReason::SenderClassNotConfigured,
         }]
     );
 }

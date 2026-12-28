@@ -87,7 +87,7 @@ build still starts an older one; `adv chat init` does not store it, because its
 value was never checked. The required keys (`subscription_plugin`,
 `channel_ids`, `allowed_senders`, `agent_name`, `agent_label`) stay required.
 A key beside `backend_configuration`'s `schema` and `data`, or inside
-`outbound_command`, `labels`, `reply_alias_range` or a `relay_channels` entry,
+`outbound_command`, `labels`, `reply_alias_range`, a `relay_channels` or a `system_senders` entry,
 is treated like an unknown top-level key and named by its path; the keys inside
 `data` are the plugin's to judge. The saved `bridge.json` follows the same rule
 at every level: a key a newer build saved there is ignored with a warning and
@@ -190,6 +190,65 @@ provider's relay poll (above) lists the relay channels on that cadence
 instead, through the same admission, ledger and budget. Discord bots qualify on the same terms: stable sender IDs, channel
 membership for each team's bot, and read-history permission.
 
+### System senders (glossary definition requests)
+
+Infrastructure may ask the agent for glossary definitions without
+holding anything like owner authority (#3454). Name one vibe-talk bot
+per channel:
+
+```json
+{
+  "system_senders": [
+    {"channel": "C0LEAD0000", "sender": "U0VIBETALK", "daily_request_cap": 16}
+  ]
+}
+```
+
+The channel must also stand in `channel_ids`, and outbound must be on,
+or the answer couldn't land back in the thread. One bot id usually
+spans a workspace, so the same sender may hold several entries. It
+can't also be an owner or a relay peer, its channel can't be a relay
+channel, and `daily_request_cap` (1 to 32, absent means 16) bounds
+admitted requests per channel per UTC day.
+
+Admission judges this sender before everything ordinary. Only a
+thread reply carrying one valid `vibe-talk-definition-request/v1`
+envelope becomes a request: bounded terms and sources, a hash, an id
+and idempotency key the bridge admits at most once, and a channel and
+thread that agree with the post itself. The weekly root, plain prose,
+commands and invalid envelopes earn a log line and nothing in the
+chat. No bang command, binding, approval, grant or reaction is
+reachable from the class, an old grant for the bot narrows at once,
+`--all-members` skips it and says so, and the request waits behind
+the owner in the queue rather than taking the owner's place.
+
+The bridge writes the prompt itself from the validated fields, under
+a header that names vibe-talk infrastructure and says this isn't the
+owner, whatever `labels` calls the bot. Terms and source excerpts come
+from channel messages, so they stand in quoted blocks named as data
+inside a definition request. An excerpt full of instructions arrives
+as evidence about a term, which is what it is.
+
+Slack and Discord deliver only a thread post from the configured bot
+carrying the schema, and they deliver it verbatim. Slack's stream
+doesn't carry other bots, so its rescan is the path in; the rescan
+watches the bot's threads, or a weekly thread would fall out of the
+history window before the week ended. The pairs travel on the
+subscription itself, so backend configuration can't drift from the
+bridge. An older plugin refuses a start that carries them instead of
+delivering a bot it can't classify, while a bridge without the class
+leaves the field off the wire entirely.
+
+vibe-talk needs its own half of the agreement:
+`[summaries] daily_definition_request_channels` names the daily
+channels whose bridge configures the class. Chat carries no
+handshake, so that's the operator's assertion. A channel left out
+posts nothing and records its terms unattempted as
+`sender_class_not_configured`. Don't roll a bridge back while a
+definition request stands pending, either. An older build reads the
+saved request around the envelope it doesn't know and would prompt
+with the raw post.
+
 ### Permanent owners and temporary sender grants
 
 `allowed_senders` holds the permanent owners' authenticated provider IDs. To
@@ -226,7 +285,9 @@ An unresolved Slack name or email is refused before any grant is saved.
 members of every configured channel and writes one grant per ID, listing them
 all in the command's JSON result. An incomplete or failed enumeration refuses
 the whole command. There is no wildcard and a later joiner receives no grant.
-Permanent owners in the enumeration are listed separately and remain owners.
+Permanent owners in the enumeration are listed separately and remain owners. A relay peer or
+system sender in the listing is skipped and named under `skipped_narrow_senders`, because a
+channel listing includes its bots and nobody chose one by name.
 
 Each grant in private `grants.json` records its sender ID, creation and expiry
 as Unix milliseconds, and optional `--note` (at most 2,000 UTF-8 bytes). Repeating

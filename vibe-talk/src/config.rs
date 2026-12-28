@@ -878,6 +878,16 @@ pub struct SummariesConfig {
     /// Off by default and separate from `daily_channels` on purpose: this one
     /// posts unattended in the bot's name, and only to a writable channel.
     pub daily_ask_coding_agent: bool,
+    /// Daily channels whose chat bridge configures this bot in its
+    /// system sender class (`#3454 chat-system-sender-class`), by id or
+    /// `*` pattern as `daily_channels` names them. This is the
+    /// operator's assertion about the other side, because chat carries
+    /// no handshake: without it, asking posts nothing and the terms
+    /// stay unattempted for that stated reason, so an older bridge
+    /// beside a newer vibe-talk never receives a request it can't
+    /// classify. Naming a channel here while its bridge lacks the
+    /// class posts into silence, which the pending bound then clears.
+    pub daily_definition_request_channels: Vec<String>,
     /// A direct Messages API summariser, when `[summaries.llm]` is present. `#233 llm-summarizer`.
     ///
     /// When present it is THE summariser, and it is also the one that names threads; see
@@ -909,6 +919,7 @@ impl Default for SummariesConfig {
             daily_max_messages: DEFAULT_DAILY_MAX_MESSAGES,
             daily_glossary_terms: DEFAULT_DAILY_GLOSSARY_TERMS,
             daily_ask_coding_agent: false,
+            daily_definition_request_channels: Vec::new(),
             llm: None,
         }
     }
@@ -2430,6 +2441,7 @@ struct FileSummaries {
     daily_max_messages: Option<usize>,
     daily_glossary_terms: Option<usize>,
     daily_ask_coding_agent: Option<bool>,
+    daily_definition_request_channels: Option<Vec<String>>,
     llm: Option<FileLlm>,
 }
 
@@ -3882,6 +3894,12 @@ fn summaries_config(
         daily_ask_coding_agent: file
             .daily_ask_coding_agent
             .unwrap_or(defaults.daily_ask_coding_agent),
+        daily_definition_request_channels: file
+            .daily_definition_request_channels
+            .unwrap_or_default()
+            .into_iter()
+            .map(|channel| channel.trim().to_owned())
+            .collect(),
         llm,
     };
     for (index, rule) in summaries.catchup_glossaries.iter().enumerate() {
@@ -3926,6 +3944,16 @@ fn summaries_config(
                 "must be at most {MAX_DAILY_GLOSSARY_TERMS} terms per channel per day, not {}",
                 summaries.daily_glossary_terms
             ),
+        });
+    }
+    if summaries
+        .daily_definition_request_channels
+        .iter()
+        .any(|channel| channel.is_empty())
+    {
+        return Err(ConfigError::Invalid {
+            field: "summaries.daily_definition_request_channels".to_owned(),
+            detail: "every entry must name a channel id or a * name pattern".to_owned(),
         });
     }
     if summaries.daily_ask_coding_agent
