@@ -8,7 +8,7 @@ use crate::scheduler::QueueControl;
 use crate::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::io::AsRawFd;
@@ -34,7 +34,26 @@ pub(crate) fn dirs(state: &Path) -> Result<(), String> {
 }
 
 fn load_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> Result<Vec<(String, T)>, String> {
-    let mut out = Vec::new();
+    record_paths(dir)?
+        .into_iter()
+        .map(|p| Ok((stem(&p), load_record(&p)?)))
+        .collect()
+}
+
+fn stem(p: &Path) -> String {
+    p.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn load_record<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T, String> {
+    let text =
+        std::fs::read_to_string(p).map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("corrupt-record: {}: {e}", p.display()))
+}
+
+fn record_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| format!("read {}: {e}", dir.display()))?
         .map(|e| e.map(|e| e.path()))
@@ -44,20 +63,133 @@ fn load_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> Result<Vec<(String, T
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .collect();
     paths.sort();
-    for p in paths {
-        let text = std::fs::read_to_string(&p)
-            .map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?;
-        let rec = serde_json::from_str(&text)
-            .map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?;
-        out.push((
-            p.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            rec,
-        ));
+    Ok(paths)
+}
+
+/// What tells one version of a record file from the next: every write is a
+/// new file, renamed into place.
+type Stamp = (u64, u64, i64, i64, i64, i64);
+
+fn stamp(p: &Path) -> Result<Stamp, String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).map_err(|e| format!("corrupt-record: {}: {e}", p.display()))?;
+    Ok((
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
+
+/// The job records of one state directory, as the last request left them.
+struct KeptJobs {
+    /// The directory's stamp: a renamed or removed file changes it.
+    dir: Stamp,
+    /// When every file's own stamp was last compared.
+    compared: Instant,
+    files: HashMap<PathBuf, (Stamp, Record)>,
+    /// All of them, checked, by sequence.
+    list: Vec<Record>,
+}
+
+/// Only this server writes job records (it holds the one-server lock), so it
+/// keeps them in memory and changes its copy with each write. Reading or even
+/// looking at a thousand files for every request kept it busy.
+static JOBS: Mutex<Option<HashMap<PathBuf, KeptJobs>>> = Mutex::new(None);
+
+/// A record changed by hand is noticed within this time.
+const COMPARE_EVERY: Duration = Duration::from_secs(10);
+
+/// Every job by sequence, from memory unless something else touched the files.
+fn jobs(state: &Path) -> Result<Vec<Record>, String> {
+    let mut all = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    let dir = stamp(&state.join("jobs"))?;
+    if let Some(k) = all.get(state) {
+        if k.dir == dir && k.compared.elapsed() < COMPARE_EVERY {
+            return Ok(k.list.clone());
+        }
     }
-    Ok(out)
+    let files = all.remove(state).map(|k| k.files).unwrap_or_default();
+    let kept = compare_jobs(state, dir, files)?;
+    let list = kept.list.clone();
+    all.insert(state.to_path_buf(), kept);
+    Ok(list)
+}
+
+/// Every job record on disk, reading only the files that changed. A file
+/// younger than a second is read again next time: a later write could carry
+/// the same stamp, because the file system's clock is coarse.
+fn compare_jobs(
+    state: &Path,
+    dir: Stamp,
+    mut old: HashMap<PathBuf, (Stamp, Record)>,
+) -> Result<KeptJobs, String> {
+    let (mut files, mut rows) = (HashMap::new(), Vec::new());
+    for p in record_paths(&state.join("jobs"))? {
+        let now = stamp(&p)?;
+        let job = match old.remove(&p) {
+            Some((then, job)) if then == now => job,
+            _ => {
+                let job = Record::from(load_record::<Job>(&p)?);
+                validate_job(&job)?;
+                job
+            }
+        };
+        rows.push((stem(&p), job.clone()));
+        if now_ms() as i64 - (now.4 * 1000 + now.5 / 1_000_000) > 1000 {
+            files.insert(p, (now, job));
+        }
+    }
+    let mut list = checked(rows, |j: &Record| &j.id, |_| Ok(()))?;
+    list.sort_by_key(|j| j.sequence);
+    let mut keys = HashSet::new();
+    if list.windows(2).any(|w| w[0].sequence == w[1].sequence)
+        || list
+            .iter()
+            .any(|j| !keys.insert((j.submitter.as_str(), j.spec.idempotency_key.as_str())))
+    {
+        return Err("corrupt-record: duplicate job sequence or idempotency key".into());
+    }
+    Ok(KeptJobs {
+        dir,
+        compared: Instant::now(),
+        files,
+        list,
+    })
+}
+
+/// Change one job's file with `write`, and the kept list with it. Whatever
+/// does not fit the list as it stands makes the next request compare all files.
+fn change_job(
+    state: &Path,
+    sequence: u64,
+    now: Option<Record>,
+    write: impl FnOnce(&Path) -> Result<(), String>,
+    file: &Path,
+) -> Result<(), String> {
+    let mut all = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = state.join("jobs");
+    let kept = all
+        .as_mut()
+        .and_then(|a| a.remove(state))
+        .filter(|k| stamp(&dir).is_ok_and(|s| s == k.dir));
+    write(file)?;
+    let Some(mut k) = kept else { return Ok(()) };
+    k.files.remove(file);
+    match (k.list.binary_search_by_key(&sequence, |j| j.sequence), now) {
+        (Ok(i), Some(j)) if k.list[i].id == j.id => k.list[i] = j,
+        (Ok(i), None) => drop(k.list.remove(i)),
+        (Err(i), Some(j)) if i == k.list.len() => k.list.push(j),
+        _ => return Ok(()),
+    }
+    k.dir = stamp(&dir)?;
+    if let Some(a) = all.as_mut() {
+        a.insert(state.to_path_buf(), k);
+    }
+    Ok(())
 }
 
 fn checked<T>(
@@ -182,23 +314,6 @@ fn worker_job_row(j: &Job, now: u64) -> Value {
 
 /// Queued jobs listed in one `worker-jobs` reply; `queued` counts them all.
 const QUEUED_ROWS: usize = 50;
-
-fn jobs(state: &Path) -> Result<Vec<Job>, String> {
-    let mut v = checked(
-        load_dir(&state.join("jobs"))?,
-        |j: &Job| &j.id,
-        validate_job,
-    )?;
-    v.sort_by_key(|j| j.sequence);
-    let mut keys = HashSet::new();
-    if v.windows(2).any(|w| w[0].sequence == w[1].sequence)
-        || v.iter()
-            .any(|j| !keys.insert((j.submitter.as_str(), j.spec.idempotency_key.as_str())))
-    {
-        return Err("corrupt-record: duplicate job sequence or idempotency key".into());
-    }
-    Ok(v)
-}
 
 fn worker_records(state: &Path) -> Result<Vec<WorkerRecord>, String> {
     let mut v = checked(
@@ -707,7 +822,7 @@ fn save_reference_graph(state: &Path, g: &ReferenceGraphRecord) -> Result<(), St
 ///   fail-fast transition all downstream `waiting` nodes to `blocked`.
 fn reconcile_reference_graphs(
     state: &Path,
-    all: &mut [Job],
+    all: &mut [Record],
     workers: &[WorkerRecord],
     now: u64,
 ) -> Result<(), String> {
@@ -878,9 +993,18 @@ fn reconcile_reference_graphs(
 }
 
 fn write_job(state: &Path, j: &Job) -> Result<(), String> {
-    atomic_write(
+    let text = serde_json::to_string_pretty(j).unwrap();
+    // Kept as a reader of the file would see it.
+    let kept = serde_json::from_str::<Job>(&text)
+        .ok()
+        .filter(|j| validate_job(j).is_ok());
+    change_job(
+        state,
+        // No job has sequence 0: a record that does not read back is not kept.
+        kept.as_ref().map_or(0, |j| j.sequence),
+        kept.map(Record::from),
+        |file| atomic_write(file, text.as_bytes()),
         &state.join("jobs").join(format!("{}.json", j.id)),
-        serde_json::to_string_pretty(j).unwrap().as_bytes(),
     )
 }
 
@@ -1269,7 +1393,7 @@ fn expired_state(cfg: &ServerConfig, j: &Job, now: u64) -> Option<(&'static str,
 
 /// Lease expiry is not proof of death; fencing, not the sweep, keeps a stale
 /// attempt from overwriting the current one.
-fn sweep(cfg: &ServerConfig, all: &mut [Job], now: u64) -> Result<(), String> {
+fn sweep(cfg: &ServerConfig, all: &mut [Record], now: u64) -> Result<(), String> {
     let state = &cfg.state;
     for j in all.iter_mut() {
         if let Some((landed, wall)) = expired_state(cfg, j, now) {
@@ -1314,7 +1438,7 @@ fn bulk_bytes(state: &Path) -> u64 {
 /// retention deleting record and log in separate steps, leaves no
 /// permanent quota), crash-left temps (lock holders are their only
 /// writers), and staging old enough to be no live connection's.
-fn gc_state(state: &Path, all: &[Job]) {
+fn gc_state(state: &Path, all: &[Record]) {
     let keep: std::collections::BTreeSet<&str> = all
         .iter()
         .flat_map(|j| {
@@ -1395,7 +1519,7 @@ fn gc_state(state: &Path, all: &[Job]) {
 /// Retention inside the transaction: oldest terminal jobs past the bound
 /// lose record, log, and (via GC) unreferenced blobs. Idempotency for a
 /// pruned job goes with it.
-fn retain(cfg: &ServerConfig, all: &mut Vec<Job>) -> Result<(), String> {
+fn retain(cfg: &ServerConfig, all: &mut Vec<Record>) -> Result<(), String> {
     let terminal = all.iter().filter(|j| j.terminal()).count() as u64;
     if terminal <= cfg.retain_terminal_jobs {
         return Ok(());
@@ -1403,6 +1527,7 @@ fn retain(cfg: &ServerConfig, all: &mut Vec<Job>) -> Result<(), String> {
     let mut excess = terminal - cfg.retain_terminal_jobs;
     let leaving: Vec<&Job> = all
         .iter()
+        .map(|j| &**j)
         .filter(|j| j.terminal())
         .take(usize::try_from(excess).unwrap_or(usize::MAX))
         .collect();
@@ -1414,7 +1539,13 @@ fn retain(cfg: &ServerConfig, all: &mut Vec<Job>) -> Result<(), String> {
     for j in all.drain(..) {
         if j.terminal() && excess > 0 {
             excess -= 1;
-            let _ = std::fs::remove_file(cfg.state.join("jobs").join(format!("{}.json", j.id)));
+            let _ = change_job(
+                &cfg.state,
+                j.sequence,
+                None,
+                |file| std::fs::remove_file(file).map_err(|e| e.to_string()),
+                &cfg.state.join("jobs").join(format!("{}.json", j.id)),
+            );
             let _ = std::fs::remove_file(cfg.state.join("logs").join(format!("{}.log", j.id)));
             let _ = std::fs::remove_file(priority_path(&cfg.state, &j));
             crate::accounting::remove(&cfg.state, &j);
@@ -1430,7 +1561,7 @@ fn retain(cfg: &ServerConfig, all: &mut Vec<Job>) -> Result<(), String> {
 fn quota(
     cfg: &ServerConfig,
     state: &Path,
-    all: &[Job],
+    all: &[Record],
     adding: u64,
     sha: Option<&str>,
 ) -> Result<(), String> {
@@ -1517,7 +1648,7 @@ pub(crate) fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str)
 /// Whether the job's submitter already runs as much on this worker as its
 /// owner allows. Such a job waits for its own predecessor, so it must not
 /// reserve the worker either.
-fn submitter_full(w: &str, ad: &Advertisement, j: &Job, all: &[Job]) -> bool {
+fn submitter_full(w: &str, ad: &Advertisement, j: &Job, all: &[Record]) -> bool {
     ad.submitter_limits.get(&j.submitter).is_some_and(|l| {
         let running = all
             .iter()
@@ -1564,7 +1695,7 @@ fn image_allowed(state: &Path, worker: &str, j: &Job) -> bool {
 /// The image of the first waiting job this worker could run if it had it.
 fn image_offer(
     cfg: &ServerConfig,
-    all: &[Job],
+    all: &[Record],
     ad: &Advertisement,
     worker: &str,
     now: u64,
@@ -1645,7 +1776,12 @@ fn current_fit(ad: &Advertisement, j: &Job) -> bool {
 /// job it blocks fits. Custody stays the worker's: its accounting
 /// doesn't leave the advertisement until removal is proven, so the
 /// server can't grant exclusive work on hope.
-fn soak_reclaim_requested(all: &[Job], workers: &[WorkerRecord], worker: &str, job: &Job) -> bool {
+fn soak_reclaim_requested(
+    all: &[Record],
+    workers: &[WorkerRecord],
+    worker: &str,
+    job: &Job,
+) -> bool {
     if !job.spec.background() {
         return false;
     }
@@ -1658,7 +1794,7 @@ fn soak_reclaim_requested(all: &[Job], workers: &[WorkerRecord], worker: &str, j
     if ad.vetoed {
         return false;
     }
-    let mine: Vec<&Job> = all
+    let mine: Vec<&Record> = all
         .iter()
         .filter(|j| j.state == "running" && j.attempts.last().is_some_and(|a| a.worker == worker))
         .collect();
@@ -1686,7 +1822,7 @@ fn soak_reclaim_requested(all: &[Job], workers: &[WorkerRecord], worker: &str, j
             j.spec.resources.disk_bytes,
         );
     }
-    let mut queued: Vec<&Job> = all
+    let mut queued: Vec<&Record> = all
         .iter()
         .filter(|j| {
             j.state == "queued"
@@ -1718,7 +1854,7 @@ fn soak_reclaim_requested(all: &[Job], workers: &[WorkerRecord], worker: &str, j
     if q.spec.resources.exclusive {
         return true;
     }
-    let mut soak: Vec<&Job> = mine.into_iter().filter(|j| j.spec.background()).collect();
+    let mut soak: Vec<&Record> = mine.into_iter().filter(|j| j.spec.background()).collect();
     soak.sort_by(|a, b| {
         (a.spec.class != "backfill")
             .cmp(&(b.spec.class != "backfill"))
@@ -1768,7 +1904,7 @@ fn protected(cfg: &ServerConfig, j: &Job, now: u64) -> bool {
 /// submitter's turn. Interim: the HTCondor backend has fair shares of its own.
 fn next_turn(
     cfg: &ServerConfig,
-    all: &[Job],
+    all: &[Record],
     heads: Vec<(usize, std::cmp::Reverse<i32>)>,
     now: u64,
 ) -> Option<usize> {
@@ -1800,7 +1936,13 @@ fn next_turn(
         .map(|(i, _)| i)
 }
 
-fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], now: u64) -> String {
+fn explain(
+    cfg: &ServerConfig,
+    j: &Job,
+    all: &[Record],
+    workers: &[WorkerRecord],
+    now: u64,
+) -> String {
     if j.state == "running" {
         return match j.attempts.last() {
             Some(a) => format!(
@@ -2040,7 +2182,7 @@ struct GetLogBody {
     offset: u64,
 }
 
-fn find(all: &[Job], id: &str) -> Result<usize, String> {
+fn find(all: &[Record], id: &str) -> Result<usize, String> {
     all.iter()
         .position(|j| j.id == id)
         .ok_or_else(|| format!("no-such-job: {id}"))
@@ -2089,7 +2231,7 @@ fn fenced(
 /// A stored input is the caller's to reuse only if one of their own
 /// jobs (any job, for an admin) already names it: have/want is not
 /// an existence oracle for another submitter's bundles.
-fn own_input(all: &[Job], who: &TokenRecord, sha: &str) -> bool {
+fn own_input(all: &[Record], who: &TokenRecord, sha: &str) -> bool {
     all.iter().any(|j| {
         (who.role == "admin" || j.submitter == who.id)
             && j.spec.input.blob_sha256.as_deref() == Some(sha)
@@ -2098,7 +2240,7 @@ fn own_input(all: &[Job], who: &TokenRecord, sha: &str) -> bool {
 
 fn validate_submit(
     state: &Path,
-    all: &[Job],
+    all: &[Record],
     who: &TokenRecord,
     spec: &mut SubmitBody,
     blob: &Incoming,
@@ -2307,7 +2449,7 @@ impl Outgoing {
 fn health_sections(
     cfg: &ServerConfig,
     who: &TokenRecord,
-    all: &[Job],
+    all: &[Record],
     workers: &[WorkerRecord],
     now: u64,
 ) -> Result<health::BackendSections, String> {
@@ -2315,7 +2457,7 @@ fn health_sections(
     // A worker, or the dashboard bound to it, sees its own machine and jobs.
     let only = own_worker(&cfg.state, who)?;
     let ran_on = |j: &Job, worker: &str| j.attempts.iter().any(|a| a.worker == worker);
-    let visible: Vec<&Job> = all
+    let visible: Vec<&Record> = all
         .iter()
         .filter(|j| {
             admin
@@ -2332,7 +2474,7 @@ fn health_sections(
         .iter()
         .map(|j| {
             (
-                *j,
+                &***j,
                 expired_state(cfg, j, now).map_or(j.state.as_str(), |(s, _)| s),
             )
         })
@@ -2701,7 +2843,7 @@ fn handle(
                 .as_ref()
                 .and_then(|id| workers.iter().find(|w| w.id == *id))
                 .map(|w| &w.ad);
-            let waiting: Vec<&Job> = ad.map_or_else(Vec::new, |ad| {
+            let waiting: Vec<&Record> = ad.map_or_else(Vec::new, |ad| {
                 all.iter()
                     .filter(|j| j.state == "queued" && static_fit(ad, &j.spec, &j.submitter))
                     .collect()
@@ -3102,7 +3244,7 @@ fn handle(
             // The server's own running attempts bound the advertisement:
             // a restarted or lying worker cannot reclaim capacity it still
             // holds, claim beside its exclusive job, or inflate free space.
-            let mine: Vec<&Job> = all
+            let mine: Vec<&Record> = all
                 .iter()
                 .filter(|j| {
                     j.state == "running" && j.attempts.last().is_some_and(|a| a.worker == who.id)
@@ -3321,7 +3463,7 @@ fn handle(
 fn handle_rest(
     cfg: &ServerConfig,
     who: &TokenRecord,
-    all: &mut [Job],
+    all: &mut [Record],
     workers: &[WorkerRecord],
     now: u64,
     req: Request,
@@ -3597,7 +3739,7 @@ pub(crate) struct FleetBody {
 
 fn fleet_view(
     cfg: &ServerConfig,
-    all: &[Job],
+    all: &[Record],
     workers: &[WorkerRecord],
     now: u64,
     body: &FleetBody,
@@ -3667,7 +3809,7 @@ fn record_load_forever(cfg: &ServerConfig) {
 fn handle_read(
     cfg: &ServerConfig,
     who: &TokenRecord,
-    all: &mut [Job],
+    all: &mut [Record],
     workers: &[WorkerRecord],
     now: u64,
     req: Request,
@@ -3767,7 +3909,8 @@ fn handle_read(
                 .into_iter()
                 .find(|g| g.id == gid && (who.role == "admin" || g.submitter == who.id))
                 .ok_or_else(|| format!("unknown-graph: {gid}"))?;
-            let job_by_id: BTreeMap<&str, &Job> = all.iter().map(|j| (j.id.as_str(), j)).collect();
+            let job_by_id: BTreeMap<&str, &Record> =
+                all.iter().map(|j| (j.id.as_str(), j)).collect();
             let job_states: BTreeMap<String, String> = all
                 .iter()
                 .map(|j| (j.id.clone(), j.state.clone()))
@@ -3827,7 +3970,7 @@ fn handle_read(
             {
                 return Err(format!("bad-queue-limit: {} (1..=100)", b.limit));
             }
-            let visible: Vec<&Job> = all
+            let visible: Vec<&Record> = all
                 .iter()
                 .filter(|j| who.role == "admin" || j.submitter == who.id)
                 .collect();
@@ -3837,7 +3980,7 @@ fn handle_read(
             // pages skips and duplicates nothing. At least one row of a
             // non-empty collection always fits, so paging progresses.
             let (off, lim) = (b.offset as usize, b.limit as usize);
-            let job_rest: Vec<&Job> = match b.after_sequence {
+            let job_rest: Vec<&Record> = match b.after_sequence {
                 Some(a) => visible.iter().copied().filter(|j| j.sequence > a).collect(),
                 None => visible.iter().copied().skip(off).collect(),
             };
@@ -5324,6 +5467,79 @@ fn handle_http_conn<S: Read + Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jobs_come_from_memory_until_a_file_changes() {
+        let state = std::env::temp_dir().join(format!("farmd-jobs-read-{}", std::process::id()));
+        let dir = state.join("jobs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut job: Job = serde_json::from_value(json!({
+            "schema": "farmd/job/v1", "id": "job-1", "sequence": 1, "submitter": "me",
+            "body_sha256": "0".repeat(64), "state": "queued", "submitted_ms": 0,
+            "updated_ms": 0, "attempts": [], "cancel_requested": false,
+            "log_bytes": 0, "log_truncated": false, "artifacts": [],
+            "missing_outputs": [], "stale_rejections": [], "result_reason": null,
+            "exit_code": null, "progress": null,
+            "spec": {"idempotency_key": "k", "label": "l", "class": "ci", "profile": "p",
+                "input": {"kind": "none"}, "resources": {"cpus": 1, "memory_bytes": 1000,
+                "disk_bytes": 0, "exclusive": false}, "requirements": [],
+                "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+        .unwrap();
+        let path = dir.join("job-1.json");
+        let seen = || -> Vec<String> {
+            let v = jobs(&state).unwrap();
+            v.iter().map(|j| format!("{} {}", j.id, j.state)).collect()
+        };
+        let compared = || {
+            let all = JOBS.lock().unwrap();
+            all.as_ref().unwrap().get(&state).map(|k| k.compared)
+        };
+
+        write_job(&state, &job).unwrap();
+        assert_eq!(seen(), ["job-1 queued"]);
+        let first = compared();
+
+        // Our own writes change the kept list; no file is looked at again.
+        job.state = "waiting".into();
+        write_job(&state, &job).unwrap();
+        assert_eq!(seen(), ["job-1 waiting"]);
+        let mut second = job.clone();
+        (second.id, second.sequence) = ("job-2".into(), 2);
+        second.spec.idempotency_key = "k2".into();
+        write_job(&state, &second).unwrap();
+        assert_eq!(seen(), ["job-1 waiting", "job-2 waiting"]);
+        assert_eq!(compared(), first);
+
+        // Another program's write of the same length is seen as well.
+        job.state = "blocked".into();
+        atomic_write(
+            &path,
+            serde_json::to_string_pretty(&job).unwrap().as_bytes(),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        atomic_write(
+            &path,
+            serde_json::to_string_pretty(&job).unwrap().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(seen(), ["job-1 blocked", "job-2 waiting"]);
+        assert_ne!(compared(), first);
+
+        // A holder of the list changes its own copy only.
+        let mut mine = jobs(&state).unwrap();
+        mine[0].state = "failed".into();
+        assert_eq!(seen(), ["job-1 blocked", "job-2 waiting"]);
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(seen(), ["job-2 waiting"]);
+        // A record that cannot be right is refused, kept list or not.
+        second.sequence = 0;
+        write_job(&state, &second).unwrap();
+        assert!(jobs(&state).is_err());
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
     #[test]
     fn a_submitter_at_its_job_limit_waits_without_reserving_the_worker() {
         let ad: Advertisement = serde_json::from_value(json!({
@@ -5337,7 +5553,7 @@ mod tests {
         }))
         .unwrap();
         crate::validate_ad(&ad).unwrap();
-        let job = |id: &str, who: &str, state: &str| -> Job {
+        let job = |id: &str, who: &str, state: &str| -> Record {
             let attempts = if state == "running" {
                 json!([{"worker": "box", "generation": 1, "lease_expires_ms": 9,
                         "started_ms": 1, "outcome": null, "reason": null}])
@@ -5533,7 +5749,7 @@ mod tests {
                    state: &str,
                    mem: u64,
                    exclusive: bool|
-         -> Job {
+         -> Record {
             serde_json::from_value(json!({
             "schema":JOB_SCHEMA,"id":id,"sequence":seq,"submitter":"me","body_sha256":"a".repeat(64),
             "spec":{"idempotency_key":id,"label":id,"class":class,"profile":"p","input":{"kind":"none"},
@@ -5608,7 +5824,7 @@ mod tests {
             "disk_bytes": 1u64<<30, "free_cpus": 4, "free_memory_bytes": 1000000,
             "free_disk_bytes": 1u64<<30, "running": 0, "vetoed": false, "can_claim": true}))
         .unwrap();
-        let job = |id: &str, seq: u64, profile: &str, submitted: u64| -> Job {
+        let job = |id: &str, seq: u64, profile: &str, submitted: u64| -> Record {
             serde_json::from_value(json!({
                 "schema": JOB_SCHEMA, "id": id, "sequence": seq, "submitter": "me",
                 "body_sha256": "a".repeat(64),

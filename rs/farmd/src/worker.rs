@@ -1941,6 +1941,43 @@ impl Ctx {
     }
 }
 
+/// Whether the farm gave no answer, as opposed to saying no. A restarted or
+/// overloaded server looks like this for a moment.
+fn unanswered(e: &str) -> bool {
+    [
+        "connect ",
+        "write ",
+        "read ",
+        "empty connection",
+        "busy",
+        "transaction-lock-timeout",
+        "https-error",
+    ]
+    .iter()
+    .any(|start| e.starts_with(start))
+}
+
+/// Ask again while the farm doesn't answer, for at most `limit`, so that a
+/// finished job's results survive a server restart. A refusal returns at once.
+fn until_answered<T>(
+    limit: Duration,
+    what: &str,
+    mut ask: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let until = Instant::now() + limit;
+    let mut wait = Duration::from_millis(250);
+    loop {
+        match ask() {
+            Err(e) if unanswered(&e) && Instant::now() + wait < until => {
+                eprintln!("farmd worker: {what}: {e}; asking again");
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_secs(10));
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// One admitted attempt's accounting: its declaration and, only
 /// where the profile opted in, the CPU set allocated with it.
 /// Removed only with the accounting, so unproven custody keeps its
@@ -4276,14 +4313,17 @@ fn prepare(
         return Err(("setup-timeout: before input fetch".into(), t));
     }
     let obtained = obtain_bundle(&ctx.bundles, &sha, attempt, deadline, &mut t, || {
-        ctx.call_deadline(
-            "get-blob",
-            json!({"job_id": job.id, "sha256": sha, "generation": generation}),
-            &[],
-            deadline
-                .checked_duration_since(Instant::now())
-                .ok_or("setup-timeout: before input fetch")?,
-        )
+        let left = || deadline.saturating_duration_since(Instant::now());
+        until_answered(left(), "input", || {
+            ctx.call_deadline(
+                "get-blob",
+                json!({"job_id": job.id, "sha256": sha, "generation": generation}),
+                &[],
+                Some(left())
+                    .filter(|d| !d.is_zero())
+                    .ok_or("setup-timeout: before input fetch")?,
+            )
+        })
         .map(|(_, bundle)| bundle)
     });
     let (bundle_path, pin) = match obtained {
@@ -4625,7 +4665,8 @@ fn report(
         body["measurements"] = json!(usage);
         verb = "report-usage";
     }
-    for attempt in 0..4 {
+    let until = Instant::now() + Duration::from_millis(lease.lease_ms);
+    for attempt in 0u32.. {
         let result = {
             let _g = lease.gate.lock().unwrap_or_else(|e| e.into_inner());
             let result = ctx.call_deadline(verb, body.clone(), &[], lease.deadline());
@@ -4650,10 +4691,12 @@ fn report(
                     "farmd worker: report {} attempt {attempt}: {e}",
                     lease.job_id
                 );
-                if attempt < 3 {
-                    let _ = lease.renew(ctx);
-                    std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
+                // A refusal gets three more tries, silence until the lease ends.
+                if attempt >= 3 && !(unanswered(&e) && Instant::now() < until) {
+                    break;
                 }
+                let _ = lease.renew(ctx);
+                std::thread::sleep(Duration::from_millis(100 << attempt.min(6)));
             }
         }
     }
@@ -5242,7 +5285,9 @@ fn execute(
     };
     // Fencing and cancellation rechecked immediately before spawn, however
     // long setup took: a stale or cancelled attempt runs nothing.
-    match lease.renew(ctx) {
+    // The lease is renewed beside every wait, so its length bounds them.
+    let patience = Duration::from_millis(grant.lease_ms);
+    match until_answered(patience, "last check before the start", || lease.renew(ctx)) {
         Ok(false) if lease.reclaimed.load(Ordering::SeqCst) => {
             return report(
                 ctx,
@@ -6175,7 +6220,9 @@ fn execute(
         lease.stop_renewal();
         return;
     }
-    if let Err(e) = log.push(ctx, job, generation, Duration::from_secs(60)) {
+    if let Err(e) = until_answered(patience, "final log", || {
+        log.push(ctx, job, generation, Duration::from_secs(60))
+    }) {
         // No success on an incomplete log.
         reason = format!("{reason}; final log push failed: {e}");
         if outcome == "succeeded" {
@@ -6221,11 +6268,13 @@ fn execute(
             };
             for (out, bytes) in got {
                 artifact_bytes = Some(artifact_bytes.unwrap_or(0) + bytes.len() as u64);
-                if let Err(e) = ctx.call(
-                    "upload",
-                    json!({"job_id": job.id, "generation": generation, "path": out}),
-                    &bytes,
-                ) {
+                if let Err(e) = until_answered(patience, "upload", || {
+                    ctx.call(
+                        "upload",
+                        json!({"job_id": job.id, "generation": generation, "path": out}),
+                        &bytes,
+                    )
+                }) {
                     missing.push(out.clone());
                     reason = format!("{reason}; upload {out} refused: {e}");
                 } else if let Some(ref store) = dag_cas_store {
@@ -6293,6 +6342,37 @@ fn execute(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_silent_farm_is_asked_again_and_a_refusal_is_not() {
+        let long = Duration::from_secs(20);
+        let mut asked = 0;
+        let answer = until_answered(long, "test", || {
+            asked += 1;
+            match asked {
+                1 => Err("read header: Connection reset by peer (os error 104)".into()),
+                2 => Err("connect /run/farmd.sock: Connection refused (os error 111)".into()),
+                _ => Ok("there"),
+            }
+        });
+        assert_eq!((answer, asked), (Ok("there"), 3));
+
+        for refusal in ["artifact-cap: too much", "stale-generation: 2", "bad-x: y"] {
+            let mut asked = 0;
+            let answer: Result<(), _> = until_answered(long, "test", || {
+                asked += 1;
+                Err(refusal.to_string())
+            });
+            assert_eq!((answer, asked), (Err(refusal.to_string()), 1));
+        }
+
+        let start = Instant::now();
+        let answer: Result<(), _> = until_answered(Duration::from_millis(600), "test", || {
+            Err("transaction-lock-timeout: not free within 4999ms".into())
+        });
+        assert!(answer.unwrap_err().starts_with("transaction-lock-timeout"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn web_polls_and_downloads_leave_room_for_lease_and_log_updates() {

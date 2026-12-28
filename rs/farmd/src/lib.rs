@@ -1118,6 +1118,43 @@ pub struct Job {
     pub resolved_artifact_inputs: Vec<ResolvedArtifactInput>,
 }
 
+/// A job as the server holds it between requests: shared until something
+/// changes it, and only then copied. A thousand finished jobs cost nothing.
+#[derive(Clone, Debug)]
+pub(crate) struct Record(std::sync::Arc<Job>);
+
+impl Serialize for Record {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+#[cfg(test)]
+impl<'de> Deserialize<'de> for Record {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Job::deserialize(d).map(Self::from)
+    }
+}
+
+impl From<Job> for Record {
+    fn from(j: Job) -> Self {
+        Self(std::sync::Arc::new(j))
+    }
+}
+
+impl std::ops::Deref for Record {
+    type Target = Job;
+    fn deref(&self) -> &Job {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Record {
+    fn deref_mut(&mut self) -> &mut Job {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
 impl Job {
     /// Whether no further work will happen.
     pub fn terminal(&self) -> bool {

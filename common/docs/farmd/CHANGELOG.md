@@ -5,6 +5,11 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.67.4] - 2026-12-28
+
+- The farm server keeps the job records in memory and changes them with each write; every 10 seconds it compares them with the files. Before, every request read and checked all of them, and with 1,000 finished jobs the server was too busy to answer in time.
+- A worker asks again while the farm gives no answer, until its lease ends. A short restart of the server no longer costs a finished job its results.
+
 ## [0.67.3] - 2026-12-28
 
 - **What your computer takes, replacing the rule of 0.67.1:** every computer with Podman runs any farm job that fits the limits its owner set, always in a sealed container without network. A list of job kinds (`profiles`) adds kinds of its own and no longer keeps the others out. The limits for CPU, memory and disk stay as you set them, and so does your pause file. The worker says so in one sentence in its log, with your limits and how to pause. `"farm_containers": false` still says no to these jobs.
