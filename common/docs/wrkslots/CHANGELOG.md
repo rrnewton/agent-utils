@@ -5,6 +5,41 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.31.0] - 2026-12-29
+
+### Added
+
+- Disk pools (#3485 backed-production-admission): a host pool file
+  (`~/.local/etc/host-limits/disk-pools.toml`) can make slot create
+  admit against summed reservations, and `wrkslots disk-pools`
+  reports and reconciles the ledger with no project needed. An absent
+  file means admission isn't enabled, required numbers have no
+  defaults, and a malformed file refuses by name. One pool owns one
+  ledger under one flock, so a second registry meets the same sum.
+  Backed pools sell only against allocated bytes and qgroup evidence;
+  ledger-only pools say so wherever they're named, still check the live
+  free-space floor, and carry a drain date whose expiry is a named gap. Sidecars move to v2 with the pool,
+  an exact-key owner record, a lease, a purpose, the backing class
+  judged at admission, and the pool file's digest, and an older reader
+  refuses v2 by schema. Create charges just before its journal under
+  the journal's operation id, the journal names the reservation back
+  on every rewrite, commit needs proof, removal through a finish
+  journal releases an exact row once the slot is proven gone, and a killed creator's bytes stay counted while its
+  retry resumes the row or reconcile frees an abandoned one. Refusals show the
+  arithmetic, the largest   admissible request, the holders, and the remedy.
+  `--override-disk-floor` bypasses only a ledger-only pool's live free
+  floor and records itself; it never reaches past a summed budget or
+  proven backing. Existing slots enter as grandfathered rows at
+  measured bytes plus headroom and only shrink, holder-clean build
+  output carries no protection and reconcile frees it at any time, and
+  cleanup stays
+  ungated by free space. No lane lifecycle exists for a
+  reservation image yet, so a backed slot pool refuses create by name,
+  and register, import, recycle growth, a missing cache root, and
+  ceiling raises still stand open. The other edition refuses
+  `disk-pools` by name, and a standing pool file refuses its writers
+  host-wide while readers keep working.
+
 ## [0.30.3] - 2026-12-29
 
 ### Fixed

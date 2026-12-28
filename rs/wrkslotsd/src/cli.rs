@@ -1968,6 +1968,7 @@ const PY_ONLY: &[&str] = &[
     "box",
     "capture-remote-proof",
     "clean-caches",
+    "disk-pools",
     "host-alias",
     "image",
     "import-existing",
@@ -2010,6 +2011,7 @@ fn py_compat_triggered(rest: &[String], leading_globals: bool, routed: bool) -> 
         | "limits"
         | "worktrees-image"
         | "reservation-image"
+        | "disk-pools"
         | "release-frozen-incomplete" => true,
         "status" => !py_flag_present(rest, "--index"),
         "create"

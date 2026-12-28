@@ -5402,6 +5402,65 @@ Conversion is not journaled: convert only idle slots, and if a conversion is int
 the slot, its image directory, and the kept copy before retrying. Converting to `worktree` discards the sandbox state
 image (the slot's private HOME layer).
 
+## Disk pools: summed reservations at create
+
+A host pool file can make slot create admit against summed reservations instead of a free-space
+floor alone (#3485 backed-production-admission, wrkslots 0.31.0). The file lives at
+`~/.local/etc/host-limits/disk-pools.toml` (override `$DISK_POOLS_CONFIG`), it carries every
+number the owner owns, and an absent file means admission isn't enabled: creates behave exactly
+as they did before, and a project no pool covers stays inert too. A present but malformed file
+refuses by name, because a budget an operator tried to set must never silently vanish.
+
+```toml
+version = 1
+[[pools]]
+id = "slots"
+kind = "ledger-only"
+control_dir = "/srv/disk-pools/slots"
+budget_bytes = 3000000000000
+metadata_reserve_bytes = 10000000000
+unallocated_floor_bytes = 50000000000
+contingency_bytes = 20000000000
+default_lane_bytes = 100000000000
+default_validate_bytes = 50000000000
+ceiling_bytes = 800000000000
+lease_seconds = 86400
+drain_date = "2027-03-31"
+free_path = "/srv"
+free_floor_bytes = 50000000000
+project_roots = ["/srv/project"]
+gate_roots = []
+gate_classes = {}
+```
+
+Required numbers have no wrkslots defaults, so a missing one refuses by name. One pool names
+exactly one control directory, and its ledger lives there rather than with whichever registry
+asked first, which is what stops two registries selling the same unspent bytes. Pools never blur
+their classes. A backed pool sells only against allocated bytes and qgroup evidence, while a
+ledger-only pool caps its summed ledger, still checks the live free-space floor because a ledger
+can't see writers outside it, carries a drain date, and says "ledger-only, not backed" in the
+status and refusal that names the pool. No lane can be created in a reservation image yet, so a
+backed slot pool refuses create as `reservation-lane-lifecycle-missing` rather than pretending.
+
+Create charges the covering pool just before its journal, under the journal's own operation id,
+and the journal names the reservation back on every rewrite; commit lands between the active
+write and the journal clear, and removal through a finish journal releases the row once the slot is proven gone, while other removal routes leave it for reconcile. A retry that resumes its own stranded row renews the lease, so an expired row never rides into a journal.
+`--override-disk-floor` bypasses only a ledger-only pool's live free floor and records itself in
+the sidecar. It never reaches past a summed budget or proven backing, because an override can't
+manufacture allocated bytes. A refusal shows the arithmetic, the largest admissible request, the
+holders, and the remedy, so a coordinator can act on it without opening the ledger. Holder-clean
+build output gets no protection: it's always reclaimable without an owner ask, admission doesn't
+count it as committed, and reconcile frees it at any time.
+
+`wrkslots disk-pools status|reconcile|reserve|commit|release|grandfather` works with no project
+anywhere, in human or JSON form. Reconcile is a dry run by default; `--apply` frees expired
+reserved rows no journal knows, holder-clean build output, and rows whose allocation is provably
+absent, while unattributed bytes are never auto-deleted. Existing slots enter as grandfathered
+rows at measured bytes plus headroom, never at their ceilings, and those rows only shrink.
+Cleanup stays ungated by free space, since a tool that can't clean below its own floor has
+made the floor permanent, while reconcile pauses by name where its evidence fails. The other edition refuses `disk-pools` by name, and a standing pool file refuses its writers
+host-wide, since it doesn't parse the file; readers keep working.
+
 ## The reservation image: a second, budget-sized image (substrate only, proof pending)
 
 The opt-in `reservation_image` section (#2814 wrkslots-image-reservations) names a second project

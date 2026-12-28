@@ -555,6 +555,11 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
     "skills/agentctl-chat/SKILL.md": ("rust.agentctl.test",),
     # The pin-set test parses the real script with strict regexes.
     "scripts/provision-node22": ("python.repository-infrastructure.test",),
+    # The gate imports the pool ledger lazily (#3485), and the script
+    # scan excludes gate.py, so a pool-only change needs this edge to
+    # run the gate tests that consume it.
+    "py/wrkslots/pooladmission.py": ("python.repository-infrastructure.test",),
+    "py/wrkslots/reservations.py": ("python.repository-infrastructure.test",),
     "vibe-talk/Makefile": (
         "vibe-talk.check.contract", "vibe-talk.check.scripts",
         "python.repository-infrastructure.validation-graph"),

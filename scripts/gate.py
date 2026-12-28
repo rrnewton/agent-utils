@@ -179,6 +179,77 @@ and ledger as memory_waiting/memory_wait_s, and never counts against
 --wait-timeout. Running gates are never paused: start-only, exactly
 like blackout windows and deferral.
 
+Disk admission (#3485 backed-production-admission): a gate reserves its
+disk need from a pool's ledger at grant time, never at enqueue, because
+a queued ticket holding bytes idle is how a queue turns into a deadlock
+with good manners. Pools come from the single host file every client
+reads (~/.local/etc/host-limits/disk-pools.toml, override
+$DISK_POOLS_CONFIG; the file contract and the ledger live in
+py/wrkslots/pooladmission.py, which gate.py imports lazily and only
+when that file exists). With no pool file, or no pool whose gate_roots
+match this gate's cwd, admission is inert: one lstat, and the ticket is
+byte-identical to one an older gate.py would write, although status and
+queue still print one line saying whether disk admission is on,
+and history, the ledger and the spool carry additive null disk fields
+an older reader ignores. A malformed pool file, a dangling symlink
+included, refuses a fresh start by name (exit 2), like a malformed
+blackout file, and a backed gate pool refuses by name too, since
+gate.py has no backed image lifecycle or qgroup evidence to judge it
+with; ledger-only pools are the production door today, and status and
+refusals say so. The gate judges its declaration early, so a bad file
+costs no preflight, and then judges it again immediately before the
+enqueue: that second answer is the ticket's, which is how a pool an
+operator rolls out during a long deferral or preflight still catches
+the gate. At enqueue the gate declares its need from the pool's
+gate_classes table, with the ledger's control directory and the pool
+file's digest frozen beside it — --disk-need-bytes may raise that need
+but never lower it below its class floor, and the required numbers
+have no code defaults — and a need no empty pool could satisfy refuses
+by name before the ticket exists, so nobody waits behind it. The grant
+then reserves inside
+try_grant, under the admission lock and only then under the pool's own
+flock (gate before pool, one direction only): reserving outside the
+admission lock would let a ticket behind the head steal the bytes its
+grant order promised the head. Inside a tier the reserve also protects
+the declared needs of the same-pool tickets ahead, so a later ticket
+takes bytes only when the head's need still fits beside it; that covers
+a head parked in its memory wait as well as one already disk-waiting,
+while a defer-waiting ticket still blocks nobody (#2064). A ticket
+ahead whose reserve already landed isn't protected a second time,
+since the ledger counts it itself. A gate that doesn't fit waits
+visibly as disk_waiting — the ticket's current blockers, in the style
+of defer_waiting, beside the history and ledger rows. Everything from
+the first refused attempt until another wait takes over or the grant
+lands is disk time, the defer and memory probes on the way to each
+attempt included, so disk never spends --wait-timeout a poll at a
+time; only the probes before anything named disk are queue time. A
+busy pool flock reads as disk_waiting too, because every locked pool
+verb the gate calls carries a brief lock timeout rather than freeze
+the whole queue under the admission lock. A genuine nested gate whose
+live parent already
+holds the pool's reservation doesn't reserve again, because charging
+the phase too could leave it waiting on bytes only its blocked parent
+could return, and a pool file that turns malformed or goes away
+mid-run warns instead of killing that phase. Running gates are never
+paused, the lease running out mid-gate is only ever an ask in the pool
+ledger, and every exit from the reserve landing onwards — the run's
+finally, a failed commit or run record, a queue abandon, setup
+meeting ENOSPC, a signal at exit — releases the row or says loudly
+why it couldn't; a failed release never changes the exit code. The
+pool file is read again at each grant attempt, so a corrected budget
+reaches queued gates, while doubt — the file gone or turned malformed
+mid-queue, the declared pool no longer matching, its ledger moved to
+another control directory, missing evidence — pauses the grant by
+name in disk_waiting rather than reading as zero, overselling one
+budget across two ledgers, or killing a ticket that waited hours.
+`gate.py status` and `gate.py queue` show whether disk admission is on
+and what each disk-waiting ticket waits on. Mixed versions: an older
+gate.py ignores the disk fields entirely, so it reserves nothing for
+its own gates, protects nobody's bytes and can still win a freed slot
+until it drains; the ledger's summed budget still can't be oversold by
+the clients that do reserve, since each of their reserves re-judges the
+whole sidecar sum under the pool flock.
+
 Merge-queue deferral (#1406 gate-defer-merge-queue): a gate must not START
 while a host-protected validation outside this repository is running, because
 synthetic or heavy load during it can eject a good change on CPU inflation
@@ -374,7 +445,10 @@ deliberate `--cross-differentials` opt-in
 stale. Running phases are never touched.
 
 Mixed versions: every slot runs its own checkout's gate.py, and older
-waiters ignore the priority fields entirely. The slot cap is unaffected:
+waiters ignore the priority fields entirely, as they ignore the disk
+fields above — an older client reserves no bytes and protects none, so
+disk admission covers the gates that run this build while the pool
+ledger keeps their summed budget honest. The slot cap is unaffected:
 a grant still re-reads runs/ and writes the new run file inside one
 flock-held critical section in every client generation, so two processes
 can never both admit past the cap — ordering disagreements change who
@@ -3603,6 +3677,297 @@ def _wait_memory_floor(cls: str, need_gib: float, need_source: str,
         time.sleep(poll_s)
 
 
+#: The single host pool file every disk client reads (#3485), beside the
+#: memory floor. Absent means disk admission isn't enabled; present but
+#: malformed refuses every start by name. Required numbers in it have no
+#: code defaults, here or in the core reader.
+DEFAULT_DISK_POOLS_CONFIG = Path("~/.local/etc/host-limits/disk-pools.toml")
+
+_DISK_POOL_MODULE: ModuleType | None = None
+
+#: How long any locked pool verb may wait for the flock (#3485). The
+#: grant calls reserve and commit under this gate's admission lock, and
+#: the run-record failure path releases under it too, so the core's own
+#: 120 seconds would freeze gates no pool even matches. A brief wait
+#: turns contention into disk_waiting instead, and the next poll asks
+#: again.
+DISK_POOL_LOCK_TIMEOUT_S = 0.25
+
+
+def _disk_pool_file_path() -> Path:
+    return Path(os.environ.get("DISK_POOLS_CONFIG")
+                or DEFAULT_DISK_POOLS_CONFIG).expanduser()
+
+
+def _disk_pool_file_present() -> bool:
+    """One lstat: whether disk admission is enabled at all (#3485). A
+    dangling symlink stands there as surely as a file does — following
+    it would read an operator's broken rollout as absence and run
+    inert over it — and a path that can't be read for a reason other
+    than absence counts as present for the same reason."""
+    try:
+        _disk_pool_file_path().lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _load_disk_pool_file(module: ModuleType) -> object | None:
+    """The core's pool file, with absence told apart from a broken name
+    (#3485): the core stats through symlinks, so a dangling link comes
+    back as no file, and the gate refuses that by name instead."""
+    pool_file: object | None = module.load_pool_file()
+    if pool_file is None and _disk_pool_file_present():
+        raise RuntimeError(
+            f"disk-pool-file-malformed: {_disk_pool_file_path()} stands there "
+            "but holds no readable pool file (a dangling symlink reads this "
+            "way); fix the name or remove it, since admission won't run "
+            "inert over a broken rollout (#3485)")
+    return pool_file
+
+
+def _pool_admission() -> ModuleType:
+    """py/wrkslots/pooladmission.py, imported once and only when a pool
+    file exists (#3485): a host without pools never pays for the package,
+    and a checkout copied without it still gates where no file asks for
+    disk admission."""
+    global _DISK_POOL_MODULE
+    if _DISK_POOL_MODULE is not None:
+        return _DISK_POOL_MODULE
+    import importlib
+    py_dir = str(Path(__file__).resolve().parents[1] / "py")
+    if py_dir not in sys.path:
+        sys.path.insert(0, py_dir)
+    _DISK_POOL_MODULE = importlib.import_module("wrkslots.pooladmission")
+    return _DISK_POOL_MODULE
+
+
+
+def _disk_waiting(data: dict[str, object]) -> list[str]:
+    value = data.get("disk_waiting")
+    return [str(item) for item in value] if isinstance(value, list) else []
+
+
+def _disk_need(data: dict[str, object]) -> int:
+    """A ticket's declared need, or 0 when it declares none an older
+    client would write, a nested exemption, or a value no reservation
+    could carry."""
+    value = data.get("disk_need_bytes")
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
+def _disk_blocker_name(text: str) -> str:
+    """The refusal's name, apart from its arithmetic: the numbers move
+    as the host does, so logging and the ledger key on the name and keep
+    the first full text, while the ticket always carries the current
+    blockers whole."""
+    name, sep, _rest = text.partition(":")
+    return name.strip() if sep and name.strip() else text[:80]
+
+
+def _disk_parent_held(parent: dict[str, object] | None) -> bool:
+    """Whether a live parent's run already holds a pool's bytes, itself
+    or through an ancestor it rode (#3485)."""
+    return bool(parent is not None and parent.get("disk_pool_id")
+                and (parent.get("disk_reservation_id") or parent.get("disk_exempt")))
+
+
+def _disk_exempt_fields(parent: dict[str, object]) -> dict[str, object]:
+    """A nested gate's fields under its parent's reservation (#3485).
+    The pool, control directory and digest are the parent's, never a
+    fresh reading's: those name the ledger that actually sold the
+    bytes, which is also what a grandchild has to inherit."""
+    pool_id = str(parent.get("disk_pool_id"))
+    return {
+        "disk_pool_id": pool_id,
+        "disk_pool_kind": parent.get("disk_pool_kind") or "ledger-only",
+        "disk_control_dir": parent.get("disk_control_dir"),
+        "disk_pool_file_sha256": parent.get("disk_pool_file_sha256"),
+        "disk_need_bytes": 0,
+        "disk_need_source": "nested gate; the live parent run holds the reservation",
+        "disk_operation_id": None,
+        "disk_waiting": [],
+        "disk_reservation_id": None,
+        "disk_exempt": (
+            f"nested gate of live parent {parent.get('id')}, whose run already "
+            f"holds pool {pool_id}'s reservation"),
+    }
+
+
+def _disk_declaration(
+    cls: str, explicit_need: object, parent: dict[str, object] | None,
+    *, announce: bool = True,
+) -> tuple[dict[str, object] | None, str | None]:
+    """This gate's disk fields for its ticket, or a refusal (#3485).
+
+    (None, None) is inert — no pool file, or no pool whose gate_roots
+    match this cwd — and the ticket then carries no disk field at all.
+    A malformed file, an ambiguous match, a backed pool, a missing class
+    need or a need no empty pool could satisfy refuses by name here, so
+    nobody queues behind a gate that can never start. The caller asks
+    twice — once before anything expensive runs, and again immediately
+    before the enqueue, which is the answer the ticket carries — so a
+    pool that appears during deferral or the preflight still judges the
+    gate, exactly as a rollout expects. `parent` is a live parent's run
+    record when there is one; a parent already holding a pool's
+    reservation exempts the nested gate from that pool, and a pool file
+    that's gone, malformed or no longer matching can't kill the phase
+    either, because the running gate it belongs to was already admitted
+    and its bytes still stand in that ledger."""
+    if explicit_need is not None and (
+            not isinstance(explicit_need, int) or isinstance(explicit_need, bool)
+            or explicit_need <= 0):
+        return None, (f"--disk-need-bytes must be a positive byte count, "
+                      f"not {explicit_need!r} (#3485)")
+    held = parent if parent is not None and _disk_parent_held(parent) else None
+    if not _disk_pool_file_present():
+        if held is not None:
+            return _disk_exempt_fields(held), None
+        if announce and explicit_need is not None:
+            print(f"gate: disk admission is off ({_disk_pool_file_path()} absent), "
+                  f"so --disk-need-bytes {explicit_need} reserves nothing (#3485)",
+                  flush=True)
+        return None, None
+    try:
+        module = _pool_admission()
+        pool_file = _load_disk_pool_file(module)
+        if pool_file is None:
+            # The file went away between the lstat and the read.
+            return (_disk_exempt_fields(held), None) if held is not None else (None, None)
+        pool = module.find_gate_pool(pool_file, Path.cwd())
+    except Exception as exc:
+        if held is not None:
+            if announce:
+                print(f"gate: warning: the disk pool file can't be judged now "
+                      f"({exc}), but this nested gate's live parent already "
+                      f"holds pool {held.get('disk_pool_id')}'s bytes, so the "
+                      "phase runs under that reservation (#3485)", flush=True)
+            return _disk_exempt_fields(held), None
+        return None, str(exc) or exc.__class__.__name__
+    if pool is None:
+        if held is not None:
+            return _disk_exempt_fields(held), None
+        if announce and explicit_need is not None:
+            print(f"gate: no disk pool matches {Path.cwd()} in "
+                  f"{_disk_pool_file_path()}, so --disk-need-bytes "
+                  f"{explicit_need} reserves nothing (#3485)", flush=True)
+        return None, None
+    pool_id = str(pool.id)
+    kind = str(pool.kind)
+    if held is not None and held.get("disk_pool_id") == pool_id:
+        return _disk_exempt_fields(held), None
+    fields: dict[str, object] = {
+        "disk_pool_id": pool_id,
+        "disk_pool_kind": kind,
+        # The ledger's home, frozen with the declaration: a pool file
+        # edit that moves control_dir under a queued ticket would
+        # otherwise sell the same budget twice, once per directory.
+        "disk_control_dir": str(pool.control_dir),
+        "disk_pool_file_sha256": str(pool.source_sha256),
+        "disk_need_bytes": 0,
+        "disk_need_source": None,
+        "disk_operation_id": None,
+        "disk_waiting": [],
+        "disk_reservation_id": None,
+        "disk_exempt": None,
+    }
+    if kind != "ledger-only":
+        return None, (
+            f"reservation-backed-evidence-unavailable: gate pool {pool_id} is "
+            f"{kind}, and gate.py has no backed image lifecycle or qgroup "
+            "evidence to admit a gate against it; point gate_roots at a "
+            "ledger-only pool, or leave this gate's cwd out of the backed "
+            "pool until that lifecycle exists (#3485)")
+    classes = pool.gate_classes
+    class_need = classes.get(cls) if callable(getattr(classes, "get", None)) else None
+    if not isinstance(class_need, int) or isinstance(class_need, bool) or class_need <= 0:
+        return None, (
+            f"disk-pool-gate-class-missing: pool {pool_id} (ledger-only) matches "
+            f"this gate's cwd but its gate_classes table names no positive "
+            f"{cls!r} need in {_disk_pool_file_path()}; required numbers have "
+            "no code defaults, so the host file has to state it (#3485)")
+    need = class_need
+    source = f"pool {pool_id} gate_classes.{cls}"
+    if isinstance(explicit_need, int) and explicit_need > class_need:
+        need = explicit_need
+        source = f"--disk-need-bytes (class floor {class_need} from pool {pool_id})"
+    elif isinstance(explicit_need, int):
+        source = (f"pool {pool_id} gate_classes.{cls} "
+                  f"(--disk-need-bytes {explicit_need} can't lower the class floor)")
+    try:
+        never = module.never_admissible(pool, need)
+    except Exception as exc:
+        return None, str(exc) or exc.__class__.__name__
+    if never:
+        return None, str(never)
+    fields["disk_need_bytes"] = need
+    fields["disk_need_source"] = source
+    # Stable across every grant attempt, so a reserve whose answer was
+    # lost (or a crash between the sidecar and the run record) resumes
+    # the same reservation instead of selling the bytes twice.
+    fields["disk_operation_id"] = uuid.uuid4().hex
+    return fields, None
+
+
+def _print_disk_declaration(disk: dict[str, object] | None) -> None:
+    """Say what the ticket is about to declare (#3485), where a pool
+    matched it; an inert gate says nothing here."""
+    if disk is None:
+        return
+    if disk.get("disk_exempt"):
+        print(f"gate: disk admission: {disk['disk_exempt']}; this nested "
+              "gate reserves nothing again (#3485)", flush=True)
+    else:
+        print(f"gate: disk admission: pool {disk['disk_pool_id']} "
+              f"({disk['disk_pool_kind']}), need {disk['disk_need_bytes']} bytes "
+              f"({disk['disk_need_source']}); the bytes are reserved at the "
+              "grant, not while this gate queues (#3485)", flush=True)
+
+
+def _disk_row_fields(
+    disk: dict[str, object] | None, waiting: list[str], wait_s: float,
+    reservation_id: str | None = None, release_error: str | None = None,
+) -> dict[str, object]:
+    """The additive disk fields history and the ledger carry (#3485):
+    nulls and an empty wait where no pool matched, which an older reader
+    ignores and a newer one can tell from a pool that admitted at once."""
+    disk = disk or {}
+    return {
+        "disk_waiting": list(waiting),
+        "disk_wait_s": round(wait_s, 2),
+        "disk_pool_id": disk.get("disk_pool_id"),
+        "disk_pool_kind": disk.get("disk_pool_kind"),
+        "disk_need_bytes": disk.get("disk_need_bytes"),
+        "disk_need_source": disk.get("disk_need_source"),
+        "disk_reservation_id": reservation_id,
+        "disk_exempt": disk.get("disk_exempt"),
+        "disk_release_error": release_error,
+    }
+
+
+def _disk_wait_total(wait_s: float, began: float | None, now: float) -> float:
+    """Disk time so far, the segment still running included (#3485): a
+    disk-waiting gate's defer reload, systemctl probes and memory
+    verdict are part of its disk wait until another wait takes over, so
+    they can't spend --wait-timeout a poll at a time."""
+    return wait_s if began is None else wait_s + max(0.0, now - began)
+
+
+def _wait_timeout_exceeded(
+    wait_timeout: float, queued_at: float, now: float,
+    defer_wait_s: float, memory_wait_s: float, disk_wait_s: float,
+) -> bool:
+    """Whether queueing alone outlasted --wait-timeout: deferral (#1406),
+    the memory floor (#2062) and disk admission (#3485) can each wait on
+    a host that isn't ready, and none of that time is the queue's."""
+    return bool(wait_timeout) and (
+        now - queued_at - defer_wait_s - memory_wait_s - disk_wait_s > wait_timeout)
+
+
 def active_defer_units(
     patterns: tuple[str, ...], excludes: tuple[str, ...] = ()
 ) -> tuple[list[str], str | None]:
@@ -4075,6 +4440,14 @@ class Admission:
         # Whether this process holds the admission lock: a reader holding it
         # never meets a write in progress (#1954).
         self._held = False
+        # Disk reservations this process took at grant (#3485), by run id:
+        # the pool as judged at that grant, so the release lands in the
+        # ledger that sold the bytes even if the pool file moves mid-run.
+        self._disk_grants: dict[str, tuple[object, str]] = {}
+        # What the last try_grant's disk reserve refused on, for the queue
+        # loop's wait accounting; the ticket carries the same current
+        # blockers for every other reader.
+        self._last_disk_waiting: list[str] = []
 
     def _locked(self) -> None:
         # #2390: a lock file replaced under an open descriptor (the admission directory moved)
@@ -4256,6 +4629,7 @@ class Admission:
         priority: str | None = None,
         priority_reason: str | None = None,
         cross_differentials_opt_in: bool = False,
+        disk: dict[str, object] | None = None,
     ) -> tuple[str, Path]:
         run_id = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
         ticket: dict[str, object] = {
@@ -4267,6 +4641,11 @@ class Admission:
             "cross_differentials_opt_in": cross_differentials_opt_in,
             "defer_waiting": [],
         }
+        # #3485: disk fields only when a pool matched. With no pool file,
+        # or no matching pool, the ticket stays byte-identical to the one
+        # an older gate.py writes, field order included.
+        if disk is not None:
+            ticket.update(disk)
         self._locked()
         try:
             self._reap()
@@ -4333,6 +4712,156 @@ class Admission:
         finally:
             self._unlocked()
 
+    def _write_disk_waiting(
+            self, path: Path, data: dict[str, object], blockers: list[str]) -> None:
+        """The ticket's current disk blockers, written only on a change
+        (#3485); the caller holds the admission lock. The in-memory
+        ordering marks tickets() sets never reach the file."""
+        if data.get("disk_waiting") == list(blockers):
+            return
+        data["disk_waiting"] = list(blockers)
+        clean = {key: value for key, value in data.items()
+                 if key not in ("interleave_selected", "rerun_promoted")}
+        write_state_atomic(path, json.dumps(clean))
+
+    def set_disk_waiting(self, run_id: str, blockers: list[str]) -> None:
+        """Record what a queued gate's disk grant waits on (#3485), in
+        the style of set_defer_waiting; the queue loop clears it when a
+        different wait owns the gate, so the ticket never names a stale
+        blocker."""
+        self._locked()
+        try:
+            path = self.root / "queue" / f"{run_id}.json"
+            data = self.entry(path)
+            if data is None or "disk_waiting" not in data:
+                return
+            self._write_disk_waiting(path, data, blockers)
+        finally:
+            self._unlocked()
+
+    def _reserve_disk_locked(
+        self, run_id: str, cls: str,
+        tickets: list[tuple[Path, dict[str, object]]], index: int,
+    ) -> list[str]:
+        """Reserve this ticket's disk need, or say what it waits on
+        (#3485). Empty means the grant may proceed: no pool matched the
+        ticket, a live parent holds the bytes, or the sidecar now stands
+        in the pool ledger.
+
+        The caller holds the admission lock, and the core takes the
+        pool's flock inside it, so the two domains nest in one direction
+        only and no ticket behind the head can slip between a grant
+        decision and its reserve. Same-tier tickets ahead on the same
+        pool keep their declared needs protected — first-fit would
+        starve the large gate indefinitely, and protection also covers a
+        head parked in its memory wait, which carries no disk marker at
+        all — while a defer-waiting ticket blocks nobody, disk included.
+        Doubt pauses by name: a pool file gone or turned malformed
+        mid-queue, a declared pool that no longer matches, or a refusal
+        from the core all come back as current blockers, and the ticket
+        keeps its place for the next poll. A reserve the core accepts is
+        committed live in the same critical section: the run is about to
+        start, and a live row whose lease runs out is only ever an ask,
+        where an expired reservation no journal knows is a row reconcile
+        may free — not a fate a gate still running should meet."""
+        _path, data = tickets[index]
+        if "disk_pool_id" not in data or data.get("disk_exempt"):
+            return []
+        pool_id = data.get("disk_pool_id")
+        need = _disk_need(data)
+        operation_id = data.get("disk_operation_id")
+        control_dir = data.get("disk_control_dir")
+        if (not isinstance(pool_id, str) or not pool_id or need <= 0
+                or not isinstance(control_dir, str) or not control_dir
+                or not isinstance(operation_id, str)
+                or re.fullmatch(r"[0-9a-f]{32}", operation_id) is None):
+            return [f"disk-ticket-malformed: ticket {run_id} names a disk pool "
+                    "but no usable pool id, control directory, positive "
+                    "disk_need_bytes and 32-hex disk_operation_id together, "
+                    "so the grant pauses rather than reserve a guess (#3485)"]
+        if not _disk_pool_file_present():
+            return [f"disk-pool-file-missing: this ticket declared pool "
+                    f"{pool_id} in {_disk_pool_file_path()}, and that file is "
+                    "gone now; restore it or requeue the gate where no pool "
+                    "matches (#3485)"]
+        try:
+            module = _pool_admission()
+            pool_file = _load_disk_pool_file(module)
+            if pool_file is None:
+                return [f"disk-pool-file-missing: this ticket declared pool "
+                        f"{pool_id} in {_disk_pool_file_path()}, and that file "
+                        "is gone now; restore it or requeue the gate where no "
+                        "pool matches (#3485)"]
+            cwd = Path(str(data.get("cwd") or os.getcwd()))
+            pool = module.find_gate_pool(pool_file, cwd)
+            if pool is None or str(pool.id) != pool_id:
+                found = "no pool" if pool is None else f"pool {pool.id}"
+                return [f"disk-pool-missing: this ticket declared pool "
+                        f"{pool_id}, and {_disk_pool_file_path()} now matches "
+                        f"{cwd} with {found}; a queued ticket isn't charged "
+                        "to a different pool than the one it declared (#3485)"]
+            if str(pool.control_dir) != control_dir:
+                return [f"disk-pool-moved: pool {pool_id}'s ledger stood in "
+                        f"{control_dir} when this ticket declared it "
+                        f"(pool file sha256={data.get('disk_pool_file_sha256')}), "
+                        f"and {_disk_pool_file_path()} now names "
+                        f"{pool.control_dir} (sha256={pool.source_sha256}); "
+                        "selling this ticket from the new directory would "
+                        "oversell one budget across two ledgers, so the grant "
+                        "pauses until the old ledger is restored or the gate "
+                        "requeues (#3485)"]
+            my_tier = _tier(data)
+            protected = sum(
+                _disk_need(other) for _other_path, other in tickets[:index]
+                if _tier(other) == my_tier and not _defer_waiting(other)
+                and other.get("disk_pool_id") == pool_id
+                and other.get("disk_control_dir") == control_dir
+                # A ticket ahead whose reserve already landed (its commit
+                # or run record failed, say) stands in the ledger itself;
+                # protecting its need too would count its bytes twice.
+                and not other.get("disk_reservation_id"))
+            owner = module.owner_record(
+                kind="gate", identity=run_id, registry=str(self.root),
+                run_id=run_id)
+            sidecar = module.reserve(
+                pool, name=f"gate-{run_id}", nbytes=need, kind="gate",
+                owner=owner, purpose=f"gate {cls} run {run_id}",
+                operation_id=operation_id,
+                protected_bytes=protected,
+                lock_timeout=DISK_POOL_LOCK_TIMEOUT_S)
+            # The grant state stands from the moment the sidecar does:
+            # a commit or run record that fails from here leaves a row
+            # this process still knows how to release, and the ticket
+            # names it so later tickets don't protect it a second time.
+            self._disk_grants[run_id] = (pool, str(sidecar.reservation_id))
+            data["disk_reservation_id"] = str(sidecar.reservation_id)
+            # Same operation on a retry, so a commit that failed last poll
+            # resumes the row the reserve already bought.
+            module.commit(pool, str(sidecar.reservation_id), proof="gate-run",
+                          lock_timeout=DISK_POOL_LOCK_TIMEOUT_S)
+        except Exception as exc:
+            return [str(exc) or exc.__class__.__name__]
+        return []
+
+    def release_disk(self, run_id: str) -> str | None:
+        """Return a finished run's disk reservation (#3485), or the
+        failure's text. The caller records a failure and never lets it
+        change the gate's exit code; the bytes stay counted in the pool
+        ledger until reconcile, which is the safe direction. A failed
+        release keeps the grant state, so a later cleanup can try the
+        same row again instead of forgetting it."""
+        held = self._disk_grants.get(run_id)
+        if held is None:
+            return None
+        pool, reservation_id = held
+        try:
+            _pool_admission().release(pool, reservation_id, proof="run-finished",
+                                      lock_timeout=DISK_POOL_LOCK_TIMEOUT_S)
+        except Exception as exc:
+            return str(exc) or exc.__class__.__name__
+        self._disk_grants.pop(run_id, None)
+        return None
+
     def grant_blockers(
         self,
         run_id: str,
@@ -4343,7 +4872,10 @@ class Admission:
     ) -> list[tuple[str, dict[str, object], str]]:
         """What blocks `run_id` from a grant: (kind, ticket-or-run, reason)
         rows implementing exactly the class rules `try_grant` applies, so
-        `queue --explain` can name the same blockers a grant would see."""
+        `queue --explain` can name the same blockers a grant would see.
+        Disk isn't judged here (#3485): only a ticket these rules admit
+        reaches the pool, and its ticket then carries the current disk
+        blockers for the same readers."""
         ids = [str(data["id"]) for _, data in tickets]
         if run_id not in ids:
             return []
@@ -4405,7 +4937,12 @@ class Admission:
         return unreadable + blockers
 
     def try_grant(self, run_id: str, cls: str) -> bool:
-        """Grant admission if FIFO order and the class rules allow it."""
+        """Grant admission if FIFO order, the class rules and the disk
+        pool allow it (#3485). The class rules decide first, and only a
+        ticket they admit reaches the pool: the reserve runs here, inside
+        the admission lock, so the order this snapshot just proved is the
+        order the bytes are sold in."""
+        self._last_disk_waiting = []
         self._locked()
         try:
             self._reap()
@@ -4413,6 +4950,8 @@ class Admission:
             ids = [str(data["id"]) for _, data in tickets]
             if run_id not in ids:
                 return False
+            index = ids.index(run_id)
+            my_path, my_data = tickets[index]
             # #2660: one snapshot of the run records decides the grant: no
             # grant at all while one cannot be read, and the class rules
             # see exactly the records that read (the same rows lead
@@ -4421,18 +4960,55 @@ class Admission:
             for path, why in unusable:
                 _state_note(path, why, f"{UNUSABLE_RUN_EFFECT} ({UNUSABLE_RUN_CLEAR}):",
                             issue="#2660")
-            if unusable:
+            if unusable or self.grant_blockers(run_id, cls, tickets, runs):
+                # Not a disk wait: an unreadable run or the class rules own
+                # this ticket now, so its disk blockers aren't current.
+                if "disk_waiting" in my_data:
+                    self._write_disk_waiting(my_path, my_data, [])
                 return False
-            if self.grant_blockers(run_id, cls, tickets, runs):
+            disk_blockers = self._reserve_disk_locked(run_id, cls, tickets, index)
+            if disk_blockers:
+                self._last_disk_waiting = list(disk_blockers)
+                try:
+                    self._write_disk_waiting(my_path, my_data, disk_blockers)
+                except OSError:
+                    # The loop still knows, and the next poll writes it
+                    # again; a full admission directory shouldn't kill a
+                    # ticket whose row this process is holding.
+                    pass
                 return False
-            for path, data in tickets:
-                if str(data["id"]) == run_id:
-                    data["started_at"] = time.time()
-                    data.pop("interleave_selected", None)
-                    write_state_atomic(self.root / "runs" / path.name, json.dumps(data))
-                    path.unlink()
-                    return True
-            return False
+            if "disk_waiting" in my_data:
+                my_data["disk_waiting"] = []
+            my_data["started_at"] = time.time()
+            my_data.pop("interleave_selected", None)
+            try:
+                write_state_atomic(self.root / "runs" / my_path.name, json.dumps(my_data))
+                my_path.unlink()
+            except Exception as exc:
+                if run_id not in self._disk_grants:
+                    raise
+                # The sidecar landed and the run record didn't (ENOSPC
+                # reads this way). Give the bytes back, take any half
+                # record away, and keep the ticket for the next poll
+                # rather than strand a live row no run will release.
+                release_error = self.release_disk(run_id)
+                try:
+                    (self.root / "runs" / my_path.name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if release_error is None:
+                    my_data["disk_reservation_id"] = None
+                    fate = "the reservation was released"
+                else:
+                    fate = (f"the reservation couldn't be released either "
+                            f"({release_error}), so its bytes stay counted")
+                blocker = (f"disk-grant-record-failed: the run record for "
+                           f"{run_id} couldn't be written ({exc}); {fate}, and "
+                           "the ticket keeps its place (#3485)")
+                self._last_disk_waiting = [blocker]
+                self._write_disk_waiting(my_path, my_data, [blocker])
+                return False
+            return True
         finally:
             self._unlocked()
 
@@ -5165,6 +5741,26 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                 flush=True,
             )
             return 0
+    # #3485: judge the disk declaration early, with the class settled (a
+    # rerun may have moved it) and the live parent still readable, but
+    # before the parent's slot is released below and before anything
+    # expensive runs: a malformed pool file or a need no empty pool could
+    # satisfy refuses this start by name while there's still no ticket
+    # and no half-freed parent. This isn't the ticket's answer, though.
+    # Deferral and the preflight can take a long while, and a pool that
+    # appears meanwhile — an operator's rollout, say — has to judge the
+    # gate, so run_admitted resolves the declaration again immediately
+    # before the enqueue below.
+    live_parent = (adm.entry(state_dir() / "runs" / f"{parent_run}.json")
+                   if nested_live and parent_run else None)
+    disk, disk_problem = _disk_declaration(
+        args.cls, getattr(args, "disk_need_bytes", None), live_parent,
+        announce=False)
+    if disk_problem:
+        print(f"gate: {disk_problem}; refusing the start (#3485)", flush=True)
+        return 2
+    disk_ever: list[str] = []
+    disk_wait_s = 0.0
     # A gate invoked from inside an admitted gate (validate.py running its
     # gate-exclusive steps) must not queue behind its own parent: the parent
     # process is blocked waiting for this call and will never finish. Release
@@ -5295,6 +5891,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                            base_ref=base_ref, spool_facts=spool_facts,
                            checkout=preflight_root,
                            defer_waiting=defer_ever, defer_wait_s=defer_wait_s,
+                           disk=disk, disk_waiting=disk_ever, disk_wait_s=disk_wait_s,
                            memory_waiting=memory_ever, memory_wait_s=memory_wait_s, waits_measured=True)
             return PREFLIGHT_EXIT
         print(f"gate: preflight passed in {seconds:.0f}s ({', '.join(steps)})", flush=True)
@@ -5323,14 +5920,30 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        "FAILED", kind="preflight-refused", preflight="local-preflight-missing",
                        local_preflight="missing", payload_started=False, base_ref=base_ref, spool_facts=spool_facts,
                        defer_waiting=defer_ever, defer_wait_s=defer_wait_s,
+                       disk=disk, disk_waiting=disk_ever, disk_wait_s=disk_wait_s,
                        memory_waiting=memory_ever, memory_wait_s=memory_wait_s, waits_measured=True)
         return PREFLIGHT_EXIT
     _toolchain()  # before queueing, so no slot waits on a hanging rustc
+    # #3485: the declaration the ticket carries, judged now. A pool that
+    # appeared, moved or changed its numbers during deferral and the
+    # preflight decides here, never-admissible included, and a pool
+    # that's gone leaves the ticket inert rather than charging a ledger
+    # nobody names any more. The parent snapshot only counts while its
+    # process still lives.
+    if live_parent is not None and not _alive(live_parent.get("pid")):
+        live_parent = None
+    disk, disk_problem = _disk_declaration(
+        args.cls, getattr(args, "disk_need_bytes", None), live_parent)
+    if disk_problem:
+        print(f"gate: {disk_problem}; refusing the start (#3485)", flush=True)
+        return 2
+    _print_disk_declaration(disk)
     run_id, _ = adm.enqueue(
         args.cls, command, rerun or phase_marked,
         nested_phase=nested_phase, phase_priority_source=phase_mark_source,
         priority=priority, priority_reason=priority_reason,
         cross_differentials_opt_in=cross_opt_in and nested_phase,
+        disk=disk,
     )
     queued_at = time.time()
     starvation = _starvation_warning(adm.tickets(), queued_at)
@@ -5340,6 +5953,51 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     blackout_noted: BlackoutWindow | None = None
     queue_defer_noted: tuple[str, ...] = ()
     queue_defer_began: float | None = None
+    disk_noted: tuple[str, ...] = ()
+    disk_began: float | None = None
+
+    def _close_disk_wait() -> None:
+        # A disk segment runs from the refused grant attempt until
+        # another wait takes over or the grant lands, probes included:
+        # the defer reload, its systemctl calls and the memory verdict
+        # on the way to the next attempt are this gate waiting for disk,
+        # not queueing, and closing at the loop top would spend
+        # --wait-timeout one poll at a time (#3485). Only the probes
+        # before the first refusal are queue time, since nothing had
+        # named disk as the blocker yet.
+        nonlocal disk_wait_s, disk_began
+        disk_wait_s = _disk_wait_total(disk_wait_s, disk_began, time.time())
+        disk_began = None
+
+    def _clear_disk_noted() -> None:
+        nonlocal disk_noted
+        _close_disk_wait()
+        if disk_noted:
+            adm.set_disk_waiting(run_id, [])
+            disk_noted = ()
+
+    def _abandon_queued() -> None:
+        # Every queue exit gives back a row the reserve already landed,
+        # a commit that failed included (#3485).
+        _close_disk_wait()
+        error = adm.release_disk(run_id)
+        if error:
+            print(f"gate: warning: this queued gate's disk reservation "
+                  f"couldn't be released ({error}); its bytes stay counted "
+                  "in the pool ledger until reconcile (#3485)", flush=True)
+        adm.finish(run_id)
+        (state_dir() / "queue" / f"{run_id}.json").unlink(missing_ok=True)
+
+    def _disk_at_exit() -> None:
+        # The backstop for a signal or an ordinary exception anywhere
+        # between the reserve landing and the run's own finally.
+        if run_id in adm._disk_grants:
+            error = adm.release_disk(run_id)
+            print(f"gate: disk reservation for {run_id} "
+                  + (f"couldn't be released at exit ({error}); its bytes "
+                     "stay counted until reconcile" if error
+                     else "released at exit") + " (#3485)", flush=True)
+    atexit.register(_disk_at_exit)
     # #1489 observe: one would-have-deferred check before the grant, then
     # the queue proceeds without ever waiting on deferral.
     if fresh_defer().mode == "observe" and _defer_applies(defer, priority):
@@ -5366,6 +6024,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                       flush=True)
                 defer_problem = problem
             if blockers:
+                _clear_disk_noted()  # deferral owns the gate, not disk
                 if queue_defer_began is None:
                     queue_defer_began = time.time()
                 adm.set_defer_waiting(run_id, blockers)
@@ -5400,26 +6059,29 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
             except Exception:
                 verdict = {"admit": False}  # torn read: the wait below logs and rides it out
             if not verdict["admit"]:
+                _clear_disk_noted()  # the memory floor owns the gate now
                 try:
                     waited, ever = _wait_memory_floor(mem_cls, mem_need, mem_need_source, mem_poll)
                 except _MemoryFloorRefused as exc:
                     print(f"gate: memory floor unusable for {_memory_error_persist_s():.0f}s "
                           f"({exc}); refusing the start (#2062)", flush=True)
-                    adm.finish(run_id)
-                    (state_dir() / "queue" / f"{run_id}.json").unlink(missing_ok=True)
+                    _abandon_queued()
                     return 2
                 memory_wait_s += waited
                 memory_ever = memory_ever or ever
                 continue
-        if args.wait_timeout and time.time() - queued_at - defer_wait_s - memory_wait_s > args.wait_timeout:
-            adm.finish(run_id)
-            (state_dir() / "queue" / f"{run_id}.json").unlink(missing_ok=True)
+        timeout_now = time.time()
+        if _wait_timeout_exceeded(
+                args.wait_timeout, queued_at, timeout_now, defer_wait_s, memory_wait_s,
+                _disk_wait_total(disk_wait_s, disk_began, timeout_now)):
+            _abandon_queued()
             print(f"gate: gave up after {time.time() - queued_at:.0f}s in queue", flush=True)
             return 75
         # A ticket queued before a window begins keeps its place but is not
         # granted during the window: the grant is the start (#907).
         current = None if ignore else active_blackout(windows, blackout_now())
         if current is not None:
+            _clear_disk_noted()  # the window owns the gate, not disk
             if blackout_noted is not current:
                 nxt = current.next_start_after(blackout_now()).astimezone(current.tz)
                 print(
@@ -5430,50 +6092,100 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                 blackout_noted = current
             time.sleep(1.0)
             continue
+        # #3485: the grant is where disk is judged, inside try_grant's
+        # admission lock. A disk refusal keeps the ticket and its place
+        # and records the current blockers on it, and everything from
+        # that attempt until another wait takes over is disk time.
+        attempt_began = time.time()
         if adm.try_grant(run_id, args.cls):
+            _close_disk_wait()
+            if disk_noted:
+                print("gate: the disk pool admits this gate; continuing (#3485)",
+                      flush=True)
+                disk_noted = ()
             break
+        if adm._last_disk_waiting:
+            if disk_began is None:
+                disk_began = attempt_began
+            key = tuple(_disk_blocker_name(text) for text in adm._last_disk_waiting)
+            if key != disk_noted:
+                print(f"gate: disk-waiting: {'; '.join(adm._last_disk_waiting)} "
+                      "(#3485)", flush=True)
+                disk_noted = key
+                for text in adm._last_disk_waiting:
+                    if _disk_blocker_name(text) not in {
+                            _disk_blocker_name(kept) for kept in disk_ever}:
+                        disk_ever.append(text)
+        else:
+            _close_disk_wait()  # the class rules own it now; try_grant cleared it
+            disk_noted = ()
         pos, running = adm.position(run_id)
         if pos != last_pos:
             print(f"gate: queued at position {pos} ({running} running, class={args.cls})", flush=True)
             last_pos = pos
         time.sleep(1.0)
     waited = time.time() - queued_at
-    quota_cpus = host_cpu_quota_cpus()
-    spool_facts = {**spool_facts, "granted_cpus": quota_cpus}
-    command, evidence_dir, spool_facts = _evidence_dir_for(command, run_id, spool_facts)
-    run_command, contained = _contained_command(command, run_id, quota_cpus, args.slice)
-    print(f"gate: admitted after {waited:.0f}s (class={args.cls})", flush=True)
-    if contained:
-        print(f"gate: CPU containment: systemd scope agent-utils-gate-{run_id}, "
-              f"CPUQuota={quota_cpus * 100}% ({quota_cpus} CPUs), "
-              f"nice {CONTAINMENT_NICE} (#1254 gate-cpu-containment, #1370)",
-              flush=True)
-    started = time.time()
-    rc = 1
-    passed_steps: set[str] = set()
-    failed_steps: set[str] = set()
-    incomplete_steps: set[str] = set()
-    incomplete_details: dict[str, str] = {}
-    verdict_word: str | None = None
-    last_line = ""
-    aborted: str | None = None
-    previous = {sig: signal.getsignal(sig) for sig in _ABORT_SIGNALS}
-    proc: subprocess.Popen[str] | None = None
-    # #2078: this gate's durable step-log directory, outside the worktree.
-    log_dir = gate_log_dir(run_id)
-    print(f"gate: step logs kept in {log_dir} (recorded in the ledger, #2078)", flush=True)
-    profile_env = _profile_environment(command, getattr(args, "ledger", None))
-    if profile_env:
-        print(f"gate: dagrun profiles go to {profile_env['DAGRUN_PROFILE_DIR']} "
-              "(beside the ledger, not this worktree)", flush=True)
-    rss_peak_gib = 0.0
-    # #2311: the checkout this run tests, read again when it ends.
-    admitted_root = Path.cwd()
-    identity_at_start, base_sha_at_start, merge_base_sha = _identity_at_start(
-        admitted_root, base_ref)
-    spool_facts = _measure_effective_base(
-        spool_facts, admitted_root, base_ref, identity_at_start[0], command)
-    custody = None
+    held_disk = adm._disk_grants.get(run_id)
+    disk_reservation_id = held_disk[1] if held_disk is not None else None
+    if disk_reservation_id and disk is not None:
+        print(f"gate: disk admission: reserved {disk['disk_need_bytes']} bytes "
+              f"from pool {disk['disk_pool_id']} ({disk['disk_pool_kind']}) as "
+              f"reservation {disk_reservation_id}; released when this run "
+              "finishes (#3485)", flush=True)
+    # #3485: everything between the grant and the run's own finally is
+    # wrapped, because an ordinary failure here — the evidence or log
+    # directory meeting ENOSPC, say — would otherwise leave a live row
+    # and a slot no run will ever give back. The cleanup below releases
+    # both and lets the failure itself travel on.
+    try:
+        quota_cpus = host_cpu_quota_cpus()
+        spool_facts = {**spool_facts, "granted_cpus": quota_cpus}
+        command, evidence_dir, spool_facts = _evidence_dir_for(command, run_id, spool_facts)
+        run_command, contained = _contained_command(command, run_id, quota_cpus, args.slice)
+        print(f"gate: admitted after {waited:.0f}s (class={args.cls})", flush=True)
+        if contained:
+            print(f"gate: CPU containment: systemd scope agent-utils-gate-{run_id}, "
+                  f"CPUQuota={quota_cpus * 100}% ({quota_cpus} CPUs), "
+                  f"nice {CONTAINMENT_NICE} (#1254 gate-cpu-containment, #1370)",
+                  flush=True)
+        started = time.time()
+        rc = 1
+        passed_steps: set[str] = set()
+        failed_steps: set[str] = set()
+        incomplete_steps: set[str] = set()
+        incomplete_details: dict[str, str] = {}
+        verdict_word: str | None = None
+        last_line = ""
+        aborted: str | None = None
+        previous = {sig: signal.getsignal(sig) for sig in _ABORT_SIGNALS}
+        proc: subprocess.Popen[str] | None = None
+        # #2078: this gate's durable step-log directory, outside the worktree.
+        log_dir = gate_log_dir(run_id)
+        print(f"gate: step logs kept in {log_dir} (recorded in the ledger, #2078)", flush=True)
+        profile_env = _profile_environment(command, getattr(args, "ledger", None))
+        if profile_env:
+            print(f"gate: dagrun profiles go to {profile_env['DAGRUN_PROFILE_DIR']} "
+                  "(beside the ledger, not this worktree)", flush=True)
+        rss_peak_gib = 0.0
+        # #2311: the checkout this run tests, read again when it ends.
+        admitted_root = Path.cwd()
+        identity_at_start, base_sha_at_start, merge_base_sha = _identity_at_start(
+            admitted_root, base_ref)
+        spool_facts = _measure_effective_base(
+            spool_facts, admitted_root, base_ref, identity_at_start[0], command)
+        custody = None
+    except BaseException:
+        error = adm.release_disk(run_id)
+        if error:
+            print(f"gate: warning: disk reservation {disk_reservation_id} "
+                  f"couldn't be released after the grant's setup failed "
+                  f"({error}); its bytes stay counted until reconcile "
+                  "(#3485)", flush=True)
+        try:
+            adm.finish(run_id)
+        except Exception:
+            pass  # the setup failure is the one worth raising
+        raise
     try:
         for sig in _ABORT_SIGNALS:
             signal.signal(sig, _raise_aborted)
@@ -5556,6 +6268,16 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                 mem_peak_source = "children-max-rss"
             except Exception:
                 mem_peak_gib = None
+        # #3485: the command is over, aborted or not, so its bytes go back
+        # before the slot does and before the evidence copy and prune no
+        # other gate should wait on. A failed release never changes the
+        # exit code: the bytes stay counted until reconcile, said loudly.
+        disk_release_error = adm.release_disk(run_id)
+        if disk_release_error:
+            print(f"gate: warning: disk reservation {disk_reservation_id} couldn't "
+                  f"be released ({disk_release_error}); its bytes stay counted "
+                  "in the pool ledger until reconcile, and this gate's exit "
+                  "code doesn't change (#3485)", flush=True)
         adm.finish(run_id)
         adm.record({"id": run_id, "class": args.cls, "command": command,
                     "queued_at": queued_at, "started_at": started,
@@ -5567,6 +6289,8 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                     "defer_waiting": defer_ever, "defer_wait_s": round(defer_wait_s, 2),
                     "memory_waiting": memory_ever, "memory_wait_s": round(memory_wait_s, 2),
                     "memory_class": mem_cls, "memory_need_gib": mem_need,
+                    **_disk_row_fields(disk, disk_ever, disk_wait_s,
+                                       disk_reservation_id, disk_release_error),
                     "log_path": str(log_dir),
                     "memory_peak_gib": mem_peak_gib,
                     "memory_peak_source": mem_peak_source})
@@ -5589,6 +6313,9 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        defer_waiting=defer_ever, defer_wait_s=defer_wait_s,
                        memory_waiting=memory_ever, memory_wait_s=memory_wait_s,
                        memory_class=mem_cls, memory_need_gib=mem_need,
+                       disk=disk, disk_waiting=disk_ever, disk_wait_s=disk_wait_s,
+                       disk_reservation_id=disk_reservation_id,
+                       disk_release_error=disk_release_error,
                        log_path=str(log_dir), evidence_path=evidence_path,
                        memory_peak_gib=mem_peak_gib, memory_peak_source=mem_peak_source,
                        identity_at_start=identity_at_start, identity_at_end=identity_at_end,
@@ -6013,6 +6740,9 @@ def _spool_run(
             "no_local_preflight": getattr(args, "no_local_preflight", None),
             "memory_class": row.get("memory_class"),
             "memory_need_gib": row.get("memory_need_gib"),
+            # #3485: what the caller stated, beside the row's judged need.
+            "disk_need_bytes": getattr(args, "disk_need_bytes", None),
+            "disk_pool_id": row.get("disk_pool_id"),
         },
         "environment": {
             **_modelled_environment(),
@@ -6194,6 +6924,11 @@ def _record_ledger(
     memory_wait_s: float = 0.0,
     memory_class: str | None = None,
     memory_need_gib: float | None = None,
+    disk: dict[str, object] | None = None,
+    disk_waiting: list[str] | None = None,
+    disk_wait_s: float = 0.0,
+    disk_reservation_id: str | None = None,
+    disk_release_error: str | None = None,
     log_path: str | None = None,
     memory_peak_gib: float | None = None,
     memory_peak_source: str | None = None,
@@ -6310,6 +7045,9 @@ def _record_ledger(
             "memory_wait_s": round(memory_wait_s, 2),
             "memory_class": memory_class,
             "memory_need_gib": memory_need_gib,
+            # #3485: the pool, need, wait and reservation this run held.
+            **_disk_row_fields(disk, disk_waiting or [], disk_wait_s,
+                               disk_reservation_id, disk_release_error),
             "log_path": log_path,
             # #2409: the red steps' kept logs; null when green or not kept.
             "evidence_path": evidence_path,
@@ -6418,6 +7156,41 @@ def _defer_status_lines(prefix: str) -> list[str]:
     return lines
 
 
+def _disk_status_lines(prefix: str) -> list[str]:
+    """Whether disk admission is on (#3485), for `status` and `queue`.
+    No pool file is one lstat and no import; a malformed file, a
+    dangling symlink included, names itself here the way it would refuse
+    a start, since a status that called it off would hide why nothing
+    can queue."""
+    if not _disk_pool_file_present():
+        return [f"{prefix}: disk admission off ({_disk_pool_file_path()} absent) (#3485)"]
+    try:
+        pool_file = _load_disk_pool_file(_pool_admission())
+    except Exception as exc:
+        return [f"{prefix}: disk pool file unusable: {exc}; "
+                "a new gate would refuse (exit 2) (#3485)"]
+    if pool_file is None:
+        return [f"{prefix}: disk admission off ({_disk_pool_file_path()} absent) (#3485)"]
+    pools = getattr(pool_file, "pools", ()) or ()
+    named = ", ".join(f"{pool.id} ({pool.kind})" for pool in pools)
+    return [f"{prefix}: disk admission on ({_disk_pool_file_path()}"
+            + (f"; pools: {named}" if named else "") + ") (#3485)"]
+
+
+def _disk_ticket_text(data: dict[str, object]) -> str:
+    """One ticket's or run's disk facts, or nothing where no pool matched
+    it — an older client's ticket included (#3485)."""
+    if not data.get("disk_pool_id"):
+        return ""
+    if data.get("disk_exempt"):
+        return f"disk pool {data['disk_pool_id']}: {data['disk_exempt']}"
+    text = (f"disk pool {data['disk_pool_id']} ({data.get('disk_pool_kind')}), "
+            f"need {data.get('disk_need_bytes')} bytes")
+    if data.get("disk_reservation_id"):
+        text += f", reservation {data['disk_reservation_id']}"
+    return text
+
+
 def show_status(args: argparse.Namespace) -> int:
     adm = Admission(state_dir(), args.slots)
     adm._locked()
@@ -6451,6 +7224,8 @@ def show_status(args: argparse.Namespace) -> int:
                   f"({data.get('priority_reason')})")
     for line in _defer_status_lines("gate status"):
         print(line)
+    for line in _disk_status_lines("gate status"):
+        print(line)
     now_s = time.time()
     for data in deferred_data:
         print(f"gate status: deferred {data.get('id')} class={data.get('class')} "
@@ -6462,6 +7237,15 @@ def show_status(args: argparse.Namespace) -> int:
         if waiting:
             print(f"gate status: deferred {data.get('id')} queued, waiting on "
                   f"{', '.join(waiting)}")
+        disk_blockers = _disk_waiting(data)
+        if disk_blockers:
+            print(f"gate status: disk-waiting {data.get('id')} queued, "
+                  f"{_disk_ticket_text(data)}, waiting on "
+                  f"{'; '.join(disk_blockers)} (#3485)")
+    for data in run_data:
+        if data.get("disk_reservation_id"):
+            print(f"gate status: disk reservation held by {data.get('id')} "
+                  f"running, {_disk_ticket_text(data)} (#3485)")
     cap, problem = host_slot_cap()
     print(f"gate status: shared slots {adm.effective_slots()}"
           + (f" (host cap {cap} from {slots_config_path()})" if cap is not None else
@@ -6607,6 +7391,8 @@ def show_queue(args: argparse.Namespace) -> int:
               f"starts resume {nxt:%Y-%m-%d %H:%M %Z}")
     for line in _defer_status_lines("gate queue"):
         print(line)
+    for line in _disk_status_lines("gate queue"):
+        print(line)
     now_s = time.time()
     for data in deferred_data:
         print(f"gate queue: deferred {data.get('id')} class={data.get('class')} "
@@ -6622,6 +7408,8 @@ def show_queue(args: argparse.Namespace) -> int:
               f"for {_age_text(now_s - _float_or(run.get('started_at'), now_s))} "
               f"cwd={run.get('cwd') or '-'}: "
               f"{_command_summary(run)}")
+        if _disk_ticket_text(run):
+            print(f"gate queue:   {_disk_ticket_text(run)} (#3485)")
     for index, (_, data) in enumerate(tickets):
         run_id = str(data.get("id"))
         print(f"gate queue: #{index + 1} {run_id} class={data.get('class')} "
@@ -6632,6 +7420,11 @@ def show_queue(args: argparse.Namespace) -> int:
         waiting = _defer_waiting(data)
         if waiting:
             print(f"gate queue:   deferred: waiting on {', '.join(waiting)}")
+        disk_blockers = _disk_waiting(data)
+        if _disk_ticket_text(data):
+            print(f"gate queue:   {_disk_ticket_text(data)} (#3485)")
+        if disk_blockers:
+            print(f"gate queue:   disk-waiting: {'; '.join(disk_blockers)}")
         if not getattr(args, "explain", False):
             continue
         if blackout is not None:
@@ -6641,7 +7434,11 @@ def show_queue(args: argparse.Namespace) -> int:
         else:
             blockers = adm.grant_blockers(run_id, str(data.get("class")), tickets, runs,
                                           unusable)
-            if not blockers:
+            if not blockers and disk_blockers:
+                print("gate queue:   blocked by disk admission (see above); "
+                      "the class rules already admit it, and it starts when "
+                      "the pool can sell its need (#3485)")
+            elif not blockers:
                 print("gate queue:   admissible now; waiting only for its own poll")
             for kind, blocker, reason in blockers:
                 blocker_id = str(blocker.get("id"))
@@ -7452,6 +8249,33 @@ def main(argv: list[str] | None = None) -> int:
             "before a window waits it out too. --ignore-blackout overrides a window "
             "and is recorded in the ledger. $GATE_BLACKOUT_NOW (ISO 8601) overrides "
             "the clock for tests.\n\n"
+            "Disk admission (#3485): pools come from the host file "
+            "~/.local/etc/host-limits/disk-pools.toml (override $DISK_POOLS_CONFIG). "
+            "With no file, or no pool whose gate_roots match this gate's cwd, "
+            "admission is inert and the ticket carries no disk field, although "
+            "status prints one disk line and the rows carry null disk fields; a "
+            "malformed file, a dangling symlink included, a backed gate pool or "
+            "a missing class need refuses a fresh start by name (exit 2), and "
+            "so does a need no empty pool could satisfy, before the ticket "
+            "exists. The declaration is judged early and again immediately "
+            "before the enqueue, so a pool rolled out during deferral or the "
+            "preflight still catches the gate. The need comes from the pool's "
+            "gate_classes table for this gate's class; --disk-need-bytes may "
+            "raise it but never lower it. The bytes are reserved only at the "
+            "grant, inside the admission lock, with same-tier tickets ahead on "
+            "the same pool keeping their needs protected, so no gate leapfrogs "
+            "the head for disk; a ledger that moved under a queued ticket, or a "
+            "busy pool flock, pauses the grant by name instead. A gate that "
+            "doesn't fit waits as disk_waiting on its ticket, and everything "
+            "from the first disk refusal until another wait takes over, probes "
+            "included, stays out of --wait-timeout. A nested gate whose live "
+            "parent holds the reservation isn't charged again, and a bad pool "
+            "edit mid-run can't kill it; every exit from the reserve landing "
+            "onwards releases the row or says why it couldn't. `gate status` "
+            "and `gate queue` show whether "
+            "disk admission is on and what each disk-waiting ticket waits on. An "
+            "older gate.py ignores the disk fields entirely: it reserves nothing "
+            "and protects nobody's bytes until it drains.\n\n"
             "Deferral (#1406 gate-defer-merge-queue): no gate starts while a "
             "host-protected validation is running. Host configuration only, in "
             "~/.local/etc/agent-utils/gate-defer.toml (override $GATE_DEFER_CONFIG; "
@@ -7506,7 +8330,7 @@ def main(argv: list[str] | None = None) -> int:
                              "$GATE_SLOTS_CONFIG names) lowers it and is re-read on every poll")
     parser.add_argument("--exclusive", dest="cls", action="store_const", const="exclusive", default="shared",
                         help="run alone: wait for an empty box and block new admissions")
-    parser.add_argument("--wait-timeout", type=float, default=0.0, help="give up queueing after N seconds (0 = wait forever); also bounds the wait for an admission hold to lift")
+    parser.add_argument("--wait-timeout", type=float, default=0.0, help="give up queueing after N seconds (0 = wait forever; deferral, memory-floor and disk-admission waits don't count); also bounds the wait for an admission hold to lift")
     parser.add_argument("--no-wait-hold", action="store_true",
                         help="refuse a start while an admission hold is active (exit 79, naming its reason and end time) instead of waiting before the preflight for it to lift (#1370; see `gate hold --help`)")
     parser.add_argument("--blackout-config", default=None,
@@ -7564,6 +8388,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="this job's memory need in GiB for the floor (#2062; default "
                              "$GATE_MEMORY_NEED_GIB, then $GATE_MEMORY_MAX_GIB, then the ledger's "
                              "measured peak, then 32 GiB heavy / 8 GiB light)")
+    parser.add_argument("--disk-need-bytes", type=int, default=None, metavar="BYTES",
+                        help="this gate's disk need in bytes (#3485): it may raise the pool's "
+                             "gate_classes need for this gate's class but never lower it below "
+                             "that class floor. Pools come from $DISK_POOLS_CONFIG or "
+                             "~/.local/etc/host-limits/disk-pools.toml; with no file, or no pool "
+                             "matching this cwd, the gate says so and reserves nothing")
     parser.add_argument("--ledger", default=None,
                         help="durable ledger path (default ~/.local/state/agent-utils/gate-ledger.jsonl, or $GATE_LEDGER); the admitted command also gets $DAGRUN_PROFILE_DIR=profiles/ beside it unless the caller already chose a store or --no-profile, and a pruned run's journal is gzipped to gate-journals/ beside the gate-log root ($GATE_JOURNAL_ROOT) before its logs go")
     parser.add_argument("--allow-slot-root", action="store_true",
@@ -7595,8 +8425,11 @@ def main(argv: list[str] | None = None) -> int:
                 "it ($GATE_PHASE_PRIORITY=1/0, else `phase_priority = true` in the "
                 "per-host file $GATE_PHASE_PRIORITY_CONFIG or "
                 "~/.local/etc/agent-utils/gate-phase-priority.toml; default off). "
-                "An older gate.py reads the same tickets: it sorts by the same "
-                "`rerun` field and ignores the phase fields."),
+                "The header also shows whether disk admission is on (#3485), "
+                "and a ticket a pool matched shows its pool, need and current "
+                "disk blockers. An older gate.py reads the same tickets: it "
+                "sorts by the same `rerun` field and ignores the phase and "
+                "disk fields."),
             epilog=(
                 "Examples:\n"
                 "  scripts/gate.py queue             # grant order, marks and ages\n"
@@ -7607,8 +8440,8 @@ def main(argv: list[str] | None = None) -> int:
                                   help="for each queued ticket, name what blocks it: the running "
                                        "runs it waits for, the tickets ahead of it and why each is "
                                        "ahead (owner tier, rerun tier, or FIFO), a full shared box, "
-                                       "or an active "
-                                       "blackout; an unmarked exclusive-phase ticket also gets a "
+                                       "disk admission the class rules already admit it past "
+                                       "(#3485), or an active blackout; an unmarked exclusive-phase ticket also gets a "
                                        "starvation line counting reruns queued after it that stand "
                                        "ahead of it")
         queue_parser.add_argument("--slots", type=int,

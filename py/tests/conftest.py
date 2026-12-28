@@ -110,6 +110,19 @@ def _private_agentctl_target_locks(
 
 
 @pytest.fixture(autouse=True)
+def _no_ambient_disk_pools(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point disk-pool admission (#3485) at an absent host file.
+
+    Gate and wrkslots tests here run real subprocesses, so a pool file
+    an operator later enables on this host must not start charging
+    their fixture directories. Tests that exercise pools set their own
+    path after this fixture.
+    """
+    root = tmp_path_factory.mktemp("disk-pools")
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(root / "absent-disk-pools.toml"))
+
+
+@pytest.fixture(autouse=True)
 def _isolated_profile_store(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[Path]:

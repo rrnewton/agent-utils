@@ -21,6 +21,14 @@ os.environ.setdefault("WRKSLOTS_INIT_REPRESENTATION", "worktree")
 # The whole wrkslots suite runs with the lock-order assertion on
 # (#2000); production leaves WRKSLOTS_LOCK_ORDER_CHECK unset.
 os.environ["WRKSLOTS_LOCK_ORDER_CHECK"] = "1"
+# No test reads this host's disk pools (#3485): admission points at an
+# absent file beside this one, so a pool file the owner later writes
+# can't refuse a fixture create or charge a real ledger. Tests that
+# exercise admission point the variable at their own temporary file.
+# Set before collection so every subprocess inherits it.
+os.environ["DISK_POOLS_CONFIG"] = str(
+    Path(__file__).resolve().parent / "no-disk-pools.toml"
+)
 
 import pytest  # noqa: E402
 

@@ -40,6 +40,9 @@ def _hermetic_gate_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("GATE_PHASE_PRIORITY_CONFIG", str(tmp_path / "hostless-gate-phase-priority.toml"))
     monkeypatch.setenv("GATE_BLACKOUT_CONFIG", str(tmp_path / "hostless-gate.toml"))
     monkeypatch.setenv("GATE_DEFER_CONFIG", str(tmp_path / "hostless-gate-defer.toml"))
+    # #3485: a host pool file would judge every test gate's cwd against a
+    # real ledger; absent is the inert default each test starts from.
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(tmp_path / "hostless-disk-pools.toml"))
     monkeypatch.setenv("MEMORY_FLOOR_CONFIG", str(tmp_path / "hostless-memory-floor.toml"))
     monkeypatch.setenv("GATE_RERUN_PROMOTE_CONFIG", str(tmp_path / "hostless-rerun-promote.toml"))
     monkeypatch.setenv("GATE_LOG_ROOT", str(tmp_path / "gate-logs"))
@@ -110,6 +113,7 @@ def _env(tmp_path: Path) -> dict[str, str]:
             "GATE_PHASE_PRIORITY_CONFIG": str(tmp_path / "gate-phase-priority.toml"),
             "GATE_BLACKOUT_CONFIG": str(tmp_path / "gate.toml"),
             "GATE_DEFER_CONFIG": str(tmp_path / "gate-defer.toml"),
+            "DISK_POOLS_CONFIG": str(tmp_path / "disk-pools.toml"),
             "MEMORY_FLOOR_CONFIG": str(tmp_path / "memory-floor.toml"),
             "GATE_RERUN_PROMOTE_CONFIG": str(tmp_path / "rerun-promote.toml"),
             "GATE_LOG_ROOT": str(tmp_path / "gate-logs"),
@@ -5514,3 +5518,692 @@ def test_toolchain_versions_are_best_effort() -> None:
     assert found["python"] and found["host"]
     assert set(found) >= {"mypy", "pytest", "rustc", "cargo"}
     assert gate._toolchain() is found
+
+
+# ------------------------------------------------- disk admission (#3485)
+#
+# One ledger-only pool by default: a 200,000-byte budget with 30,000 of
+# fixed encumbrances, so 170,000 can be sold and two 100,000-byte gates
+# can't run at once, while each fits an empty pool under its ceiling. The
+# pools are fixture files in tmp_path and the commands are the suite's
+# usual stubs, so nothing here touches a live pool or waits on a clock:
+# every wait is on a file or a ticket field, with a generous backstop.
+
+def _disk_pool_file(
+        tmp_path: Path, *, gate_root: Path | None = None, kind: str = "ledger-only",
+        budget: int = 200_000, ceiling: int = 100_000, free_floor: int = 0,
+        control: Path | None = None,
+        classes: dict[str, int] | None = None) -> Path:
+    """Write the fixture pool file `_env` points at; return the gate cwd."""
+    project = gate_root if gate_root is not None else tmp_path / "project"
+    project.mkdir(parents=True, exist_ok=True)
+    table = {"shared": 100_000, "exclusive": 100_000} if classes is None else classes
+    lines = [
+        "version = 1",
+        "[[pools]]",
+        'id = "gates"',
+        f"kind = {json.dumps(kind)}",
+        f"control_dir = {json.dumps(str(control or tmp_path / 'pool-control'))}",
+        f"budget_bytes = {budget}",
+        "metadata_reserve_bytes = 10000",
+        "unallocated_floor_bytes = 10000",
+        "contingency_bytes = 10000",
+        "default_lane_bytes = 50000",
+        "default_validate_bytes = 50000",
+        f"ceiling_bytes = {ceiling}",
+        "lease_seconds = 86400",
+    ]
+    if kind == "ledger-only":
+        lines += [
+            'drain_date = "2999-03-31"',
+            f"free_path = {json.dumps(str(tmp_path))}",
+            f"free_floor_bytes = {free_floor}",
+        ]
+    inline = ", ".join(f"{name} = {need}" for name, need in sorted(table.items()))
+    lines += [
+        "project_roots = []",
+        f"gate_roots = [{json.dumps(str(project))}]",
+        f"gate_classes = {{ {inline} }}" if inline else "gate_classes = {}",
+    ]
+    (tmp_path / "disk-pools.toml").write_text("\n".join(lines) + "\n")
+    return project
+
+
+def _disk_sidecars(tmp_path: Path) -> list[dict[str, object]]:
+    """The fixture pool's ledger rows, read through the core itself."""
+    import dataclasses
+
+    from wrkslots import pooladmission
+    pool_file = pooladmission.load_pool_file(tmp_path / "disk-pools.toml")
+    assert pool_file is not None
+    return [dataclasses.asdict(row)
+            for row in pooladmission.load_pool_sidecars(pool_file.pools[0])]
+
+
+def _disk_wait_until(what: str, probe: Callable[[], bool]) -> None:
+    """Wait on a condition, never a sleep; the bound is only a backstop."""
+    deadline = time.time() + 120
+    while not probe():
+        assert time.time() < deadline, f"{what} never happened (backstop)"
+        time.sleep(0.02)
+
+
+def _disk_queue(tmp_path: Path) -> list[dict[str, object]]:
+    queue = tmp_path / "admission" / "queue"
+    return _raw_tickets(queue)[0] if queue.exists() else []
+
+
+def _disk_env(tmp_path: Path) -> dict[str, str]:
+    env = _env(tmp_path)
+    env.pop("GATE_ADMISSION_RUN_ID", None)  # a fresh start, not a nested gate
+    return env
+
+
+def _disk_start(tmp_path: Path, project: Path, *args: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [PY, str(GATE), *args], env=_disk_env(tmp_path), cwd=project,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def _disk_run(
+        tmp_path: Path, project: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [PY, str(GATE), *args], env=_disk_env(tmp_path), cwd=project,
+        capture_output=True, text=True, timeout=120)
+
+
+def _disk_history(tmp_path: Path) -> list[dict[str, object]]:
+    path = tmp_path / "admission" / "history.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_disk_never_admissible_refuses_before_the_ticket_exists(tmp_path: Path) -> None:
+    """#3485: a need past the ceiling refuses at enqueue, by name, with
+    the ledger-only class said out loud; nothing queues behind it and
+    the command never runs."""
+    project = _disk_pool_file(tmp_path)
+    marker = tmp_path / "ran"
+    result = _disk_run(
+        tmp_path, project, "--disk-need-bytes", "100001", "--", PY, "-c",
+        f"open({str(marker)!r}, 'w').close()")
+    assert result.returncode == 2, result.stdout
+    assert "reservation-never-admissible" in result.stdout
+    assert "ledger-only, not backed" in result.stdout
+    assert not marker.exists()
+    assert _disk_queue(tmp_path) == []
+    runs = tmp_path / "admission" / "runs"
+    assert not runs.exists() or list(runs.glob("*.json")) == []
+    assert _disk_sidecars(tmp_path) == []
+
+
+def test_disk_malformed_pool_file_refuses_every_start_by_name(tmp_path: Path) -> None:
+    """#3485: a present but malformed pool file is a refusal, never a
+    quiet fall back to inert or to numbers nobody set."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (tmp_path / "disk-pools.toml").write_text("version = 1\npools = [\n")
+    result = _disk_run(tmp_path, project, "--", PY, "-c", "pass")
+    assert result.returncode == 2, result.stdout
+    assert "disk-pool-file-malformed" in result.stdout
+    assert _disk_queue(tmp_path) == []
+
+
+def test_disk_declaration_floors_backed_and_missing_class(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485: --disk-need-bytes raises the class need and can't lower it;
+    a backed pool and a missing class need refuse by name, because
+    gate.py has no backed evidence and required numbers have no
+    defaults."""
+    gate = _gate_module()
+    # The hermetic fixture points at a pool file that doesn't exist, and
+    # an inert declaration never imports the pool package at all.
+    assert gate._disk_declaration("shared", None, None) == (None, None)
+    assert gate._DISK_POOL_MODULE is None
+    project = _disk_pool_file(tmp_path, classes={"shared": 40_000})
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(tmp_path / "disk-pools.toml"))
+    monkeypatch.chdir(project)
+    fields, problem = gate._disk_declaration("shared", 80_000, None)
+    assert problem is None and fields["disk_need_bytes"] == 80_000
+    assert "class floor 40000" in str(fields["disk_need_source"])
+    fields, problem = gate._disk_declaration("shared", 1, None)
+    assert problem is None and fields["disk_need_bytes"] == 40_000
+    assert "can't lower the class floor" in str(fields["disk_need_source"])
+    fields, problem = gate._disk_declaration("exclusive", None, None)
+    assert fields is None and "disk-pool-gate-class-missing" in str(problem)
+    fields, problem = gate._disk_declaration("shared", 0, None)
+    assert fields is None and "positive byte count" in str(problem)
+    _disk_pool_file(tmp_path, kind="backed")
+    fields, problem = gate._disk_declaration("shared", None, None)
+    assert fields is None
+    assert "reservation-backed-evidence-unavailable" in str(problem)
+
+
+def test_disk_waiting_at_grant_then_progress_after_release(tmp_path: Path) -> None:
+    """#3485, the door itself: slots stand free, but the pool can't sell
+    a second gate its need, so the waiter holds its place as
+    disk_waiting — visible on the ticket, in status and in queue — and
+    starts once the holder's finally returns the bytes. The wait lands
+    in history and the ledger, and the ledger ends empty."""
+    project = _disk_pool_file(tmp_path)
+    release = tmp_path / "release-holder"
+    holder_script = (
+        "import pathlib, time\n"
+        f"flag = pathlib.Path({str(release)!r})\n"
+        "while not flag.exists(): time.sleep(0.02)\n")
+    holder = _disk_start(tmp_path, project, "--slots", "3", "--", PY, "-c", holder_script)
+    waiter: subprocess.Popen[str] | None = None
+    try:
+        _disk_wait_until("the holder's live reservation",
+                         lambda: len(_disk_sidecars(tmp_path)) == 1)
+        [held] = _disk_sidecars(tmp_path)
+        assert held["state"] == "live" and held["kind"] == "gate"
+        assert held["bytes"] == 100_000 and held["pool_id"] == "gates"
+        marker = tmp_path / "waiter-ran"
+        waiter = _disk_start(
+            tmp_path, project, "--slots", "3", "--", PY, "-c",
+            f"open({str(marker)!r}, 'w').close()")
+        _disk_wait_until(
+            "the waiter's disk_waiting ticket",
+            lambda: bool(_disk_queue(tmp_path)
+                         and _disk_queue(tmp_path)[0].get("disk_waiting")))
+        [ticket] = _disk_queue(tmp_path)
+        assert ticket["disk_pool_id"] == "gates"
+        assert ticket["disk_need_bytes"] == 100_000
+        assert ticket["disk_reservation_id"] is None
+        waiting = ticket["disk_waiting"]
+        assert isinstance(waiting, list)
+        [blocker] = waiting
+        assert "reservation-budget-exceeded" in str(blocker)
+        assert "ledger-only, not backed" in str(blocker)
+        assert str(held["name"]) in str(blocker)  # holders, in plain words
+        assert not marker.exists() and waiter.poll() is None
+        for view in (("status",), ("queue", "--explain")):
+            shown = subprocess.run(
+                [PY, str(GATE), *view], env=_disk_env(tmp_path), cwd=project,
+                capture_output=True, text=True, timeout=120)
+            assert shown.returncode == 0, shown.stdout + shown.stderr
+            assert "disk admission on" in shown.stdout, (view, shown.stdout)
+            assert "disk-waiting" in shown.stdout, (view, shown.stdout)
+            assert "reservation-budget-exceeded" in shown.stdout, (view, shown.stdout)
+        release.touch()
+        waiter_out, _ = waiter.communicate(timeout=120)
+        holder_out, _ = holder.communicate(timeout=120)
+    finally:
+        release.touch()
+        for proc in (waiter, holder):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+    assert holder.returncode == 0, holder_out
+    assert waiter is not None and waiter.returncode == 0, waiter_out
+    assert marker.exists()
+    assert "disk-waiting: reservation-budget-exceeded" in waiter_out
+    assert "the disk pool admits this gate" in waiter_out
+    assert _disk_sidecars(tmp_path) == []
+    rows = _ledger_rows(tmp_path)
+    waited = [row for row in rows if row["disk_waiting"]]
+    assert len(waited) == 1, rows
+    assert "reservation-budget-exceeded" in str(waited[0]["disk_waiting"])
+    assert float(str(waited[0]["disk_wait_s"])) > 0
+    assert waited[0]["disk_pool_id"] == "gates"
+    assert waited[0]["disk_need_bytes"] == 100_000
+    assert waited[0]["disk_reservation_id"]
+    assert waited[0]["disk_release_error"] is None
+    history = [row for row in _disk_history(tmp_path) if row.get("disk_waiting")]
+    assert len(history) == 1
+    assert history[0]["disk_reservation_id"] == waited[0]["disk_reservation_id"]
+
+
+def test_disk_wait_does_not_count_against_the_wait_timeout() -> None:
+    """#3485: the timeout judges queueing alone, with deferral, memory
+    and disk segments each left out — judged on stated numbers, since a
+    wall-clock version would measure the host instead."""
+    gate = _gate_module()
+    assert not gate._wait_timeout_exceeded(10.0, 0.0, 100.0, 0.0, 0.0, 95.0)
+    assert gate._wait_timeout_exceeded(10.0, 0.0, 100.0, 0.0, 0.0, 80.0)
+    assert not gate._wait_timeout_exceeded(10.0, 0.0, 100.0, 40.0, 30.0, 25.0)
+    assert not gate._wait_timeout_exceeded(0.0, 0.0, 100.0, 0.0, 0.0, 0.0)
+    # The segment stays open across the next pass's probes, so the
+    # timeout check sees the defer and memory time since the refused
+    # attempt as disk time rather than a poll of queue time each pass.
+    assert gate._disk_wait_total(5.0, 10.0, 100.0) == 95.0
+    assert gate._disk_wait_total(5.0, None, 100.0) == 5.0
+    assert not gate._wait_timeout_exceeded(
+        10.0, 0.0, 100.0, 0.0, 0.0, gate._disk_wait_total(0.0, 5.0, 100.0))
+
+
+def _disk_ticket(
+        root: Path, project: Path, run_id: str, need: int, operation: str,
+        **kw: object) -> None:
+    _write_ticket(root, "queue", run_id, {
+        "id": run_id, "pid": os.getpid(), "class": "shared", "queued_at": 0,
+        "command": [], "rerun": False, "cwd": str(project),
+        "defer_waiting": [], "disk_pool_id": "gates",
+        "disk_pool_kind": "ledger-only",
+        "disk_control_dir": str(project.parent / "pool-control"),
+        "disk_pool_file_sha256": "0" * 64, "disk_need_bytes": need,
+        "disk_need_source": "pool gates gate_classes.shared",
+        "disk_operation_id": operation * 32, "disk_waiting": [],
+        "disk_reservation_id": None, "disk_exempt": None, **kw})
+
+
+def _disk_queued(root: Path, run_id: str) -> dict[str, object]:
+    data: dict[str, object] = json.loads((root / "queue" / f"{run_id}.json").read_text())
+    return data
+
+
+def test_disk_no_leapfrog_inside_a_tier_and_room_beside_the_head(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485 (deterministic): the head never polls here, exactly as a
+    head parked in its memory wait doesn't, and it carries no disk
+    marker at all — yet its need stands protected, so the ticket behind
+    it can't steal the bytes. A later need that still fits beside the
+    head does run, and the head then takes what was kept for it."""
+    gate = _gate_module()
+    project = _disk_pool_file(tmp_path)
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(tmp_path / "disk-pools.toml"))
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 3)
+    _disk_ticket(root, project, "100-head", 100_000, "a")
+    _disk_ticket(root, project, "200-later", 100_000, "b")
+    # Slots stand free and the class rules admit the later ticket; only
+    # the head's protected bytes stand in its way.
+    assert adm.grant_blockers("200-later", "shared", adm.tickets(), []) == []
+    assert adm.try_grant("200-later", "shared") is False
+    waiting = _disk_queued(root, "200-later")["disk_waiting"]
+    assert "reservation-budget-exceeded" in str(waiting)
+    assert "protected=100000" in str(waiting)
+    assert _disk_sidecars(tmp_path) == []
+    assert adm.try_grant("100-head", "shared") is True
+    assert adm.try_grant("200-later", "shared") is False  # the holder's bytes now
+    assert adm.release_disk("100-head") is None
+    adm.finish("100-head")
+    assert adm.try_grant("200-later", "shared") is True
+    assert adm.release_disk("200-later") is None
+    adm.finish("200-later")
+    # Protection isn't a blanket blocker: 50,000 beside a protected
+    # 100,000 fits the 170,000 the pool can sell, and the head follows.
+    _disk_ticket(root, project, "300-head", 100_000, "c")
+    _disk_ticket(root, project, "400-small", 50_000, "d")
+    assert adm.try_grant("400-small", "shared") is True
+    assert adm.try_grant("300-head", "shared") is True
+    assert len(_disk_sidecars(tmp_path)) == 2
+
+
+def test_disk_defer_waiting_head_protects_no_bytes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485 with #2064: a defer-waiting ticket holds no slot and blocks
+    nobody, disk included, so the admissible ticket behind it reserves
+    rather than wait idle behind a protected validation."""
+    gate = _gate_module()
+    project = _disk_pool_file(tmp_path)
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(tmp_path / "disk-pools.toml"))
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 3)
+    _disk_ticket(root, project, "100-deferred", 100_000, "a",
+                 defer_waiting=["unit protected-x.service"])
+    _disk_ticket(root, project, "200-ready", 100_000, "b")
+    assert adm.try_grant("200-ready", "shared") is True
+    assert len(_disk_sidecars(tmp_path)) == 1
+
+
+def test_disk_doubt_mid_queue_pauses_the_grant_by_name(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485: the pool file going away, or turning malformed, while a
+    ticket queues pauses its grant in disk_waiting. The ticket keeps
+    its place and the gate doesn't die for an operator's edit."""
+    gate = _gate_module()
+    project = _disk_pool_file(tmp_path)
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(tmp_path / "disk-pools.toml"))
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 3)
+    _disk_ticket(root, project, "100-only", 100_000, "a")
+    (tmp_path / "disk-pools.toml").unlink()
+    assert adm.try_grant("100-only", "shared") is False
+    assert "disk-pool-file-missing" in str(_disk_queued(root, "100-only")["disk_waiting"])
+    (tmp_path / "disk-pools.toml").write_text("version = 1\npools = [\n")
+    assert adm.try_grant("100-only", "shared") is False
+    assert "disk-pool-file-malformed" in str(_disk_queued(root, "100-only")["disk_waiting"])
+    _disk_pool_file(tmp_path)
+    assert adm.try_grant("100-only", "shared") is True
+    run = json.loads((root / "runs" / "100-only.json").read_text())
+    assert run["disk_waiting"] == [] and run["disk_reservation_id"]
+
+
+def test_disk_inert_without_a_pool_file_or_a_matching_pool(tmp_path: Path) -> None:
+    """#3485: no pool file is today's behaviour exactly, and so is a pool
+    file whose gate_roots don't cover this cwd. The run record the
+    command copies out carries no disk field, in the field order an
+    older gate.py writes."""
+    project = tmp_path / "project"
+    project.mkdir()
+    copied = tmp_path / "ticket.json"
+    script = (
+        "import os, pathlib\n"
+        "root = pathlib.Path(os.environ['GATE_ADMISSION_DIR'])\n"
+        "body = (root / 'runs' / (os.environ['GATE_ADMISSION_RUN_ID'] + '.json')).read_text()\n"
+        f"pathlib.Path({str(copied)!r}).write_text(body)\n")
+    expected = [
+        "id", "pid", "class", "queued_at", "command", "rerun", "nested_phase",
+        "phase_priority", "priority", "priority_reason", "cwd",
+        "cross_differentials_opt_in", "defer_waiting", "started_at"]
+    result = _disk_run(tmp_path, project, "--", PY, "-c", script)
+    assert result.returncode == 0, result.stdout
+    assert list(json.loads(copied.read_text())) == expected
+    _disk_pool_file(tmp_path, gate_root=tmp_path / "elsewhere")
+    result = _disk_run(tmp_path, project, "--", PY, "-c", script)
+    assert result.returncode == 0, result.stdout
+    assert list(json.loads(copied.read_text())) == expected
+    assert _disk_sidecars(tmp_path) == []
+    assert all(row["disk_pool_id"] is None and row["disk_waiting"] == []
+               for row in _ledger_rows(tmp_path))
+    shown = subprocess.run(
+        [PY, str(GATE), "status"], env=_disk_env(tmp_path), cwd=project,
+        capture_output=True, text=True, timeout=120)
+    assert "disk admission on" in shown.stdout  # the file stands; it just doesn't match
+
+
+def test_disk_nested_live_phase_is_not_charged_again(tmp_path: Path) -> None:
+    """#3485: the pool can sell one of these gates, never two, so a phase
+    charged on top of its blocked parent would wait forever on bytes
+    only that parent could return. The phase rides the live parent's
+    reservation instead, and both rows say so."""
+    project = _disk_pool_file(tmp_path)
+    marker = tmp_path / "nested-ran"
+    nested_script = (
+        "import subprocess, sys\n"
+        f"done = subprocess.run([sys.executable, {str(GATE)!r}, '--exclusive', '--', "
+        f"sys.executable, '-c', \"open({str(marker)!r}, 'w').close()\"])\n"
+        "sys.exit(done.returncode)\n")
+    result = _disk_run(tmp_path, project, "--", PY, "-c", nested_script)
+    assert result.returncode == 0, result.stdout
+    assert marker.exists()
+    assert "reserves nothing again" in result.stdout
+    assert _disk_sidecars(tmp_path) == []
+    nested, outer = _ledger_rows(tmp_path)
+    assert nested["nested_phase"] is True
+    assert nested["disk_pool_id"] == "gates"
+    assert nested["disk_need_bytes"] == 0
+    assert nested["disk_reservation_id"] is None
+    assert "live parent" in str(nested["disk_exempt"])
+    assert outer["disk_reservation_id"] and outer["disk_exempt"] is None
+
+
+def test_disk_release_failure_never_changes_the_exit_code(tmp_path: Path) -> None:
+    """#3485: the command returns its own reservation early, so the
+    finally's release finds nothing to release. That's printed and
+    recorded, and the verdict the gate earned stands."""
+    project = _disk_pool_file(tmp_path)
+    py_dir = str(GATE.resolve().parents[1] / "py")
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {py_dir!r})\n"
+        "from wrkslots import pooladmission as pools\n"
+        "pool = pools.load_pool_file().pools[0]\n"
+        "[row] = pools.load_pool_sidecars(pool)\n"
+        "pools.release(pool, row.reservation_id, proof='run-finished')\n")
+    result = _disk_run(tmp_path, project, "--", PY, "-c", script)
+    assert result.returncode == 0, result.stdout
+    assert "couldn't be released" in result.stdout
+    assert "exit code doesn't change" in result.stdout
+    [row] = _ledger_rows(tmp_path)
+    assert row["verdict"] == "pass" and row["exit_code"] == 0
+    assert row["disk_reservation_id"] and row["disk_release_error"]
+
+
+def test_disk_pool_appearing_during_the_preflight_judges_the_gate(
+        tmp_path: Path) -> None:
+    """#3485 rollout: no pool stands there when the gate starts, and an
+    operator lands one while its preflight runs. The declaration before
+    the enqueue catches it, never-admissible included, instead of the
+    early check making the pool invisible for the whole run."""
+    project = _disk_pool_file(tmp_path)
+    staged = tmp_path / "staged-pools.toml"
+    (tmp_path / "disk-pools.toml").replace(staged)
+    env = {**_disk_env(tmp_path),
+           "GATE_PREFLIGHT_COMMAND": f"cp {staged} {tmp_path / 'disk-pools.toml'}"}
+    refused = subprocess.run(
+        [PY, str(GATE), "--disk-need-bytes", "100001", "--", PY, "-c", "pass"],
+        env=env, cwd=project, capture_output=True, text=True, timeout=120)
+    assert refused.returncode == 2, refused.stdout
+    assert "reservation-never-admissible" in refused.stdout
+    assert _disk_queue(tmp_path) == []
+    (tmp_path / "disk-pools.toml").unlink()
+    admitted = subprocess.run(
+        [PY, str(GATE), "--", PY, "-c", "pass"],
+        env=env, cwd=project, capture_output=True, text=True, timeout=120)
+    assert admitted.returncode == 0, admitted.stdout
+    assert "disk admission: pool gates" in admitted.stdout
+    [row] = _ledger_rows(tmp_path)
+    assert row["disk_pool_id"] == "gates" and row["disk_reservation_id"]
+
+
+def test_disk_dangling_symlink_refuses_and_a_bad_edit_spares_the_phase(
+        tmp_path: Path) -> None:
+    """#3485: a dangling symlink is a broken rollout, never absence. The
+    same bad edit landed mid-run only warns, since the nested phase's
+    parent already holds the bytes."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (tmp_path / "disk-pools.toml").symlink_to(tmp_path / "nowhere.toml")
+    refused = _disk_run(tmp_path, project, "--", PY, "-c", "pass")
+    assert refused.returncode == 2, refused.stdout
+    assert "disk-pool-file-malformed" in refused.stdout
+    assert _disk_queue(tmp_path) == []
+    (tmp_path / "disk-pools.toml").unlink()
+    project = _disk_pool_file(tmp_path)
+    marker = tmp_path / "phase-ran"
+    pools = tmp_path / "disk-pools.toml"
+    outer_script = (
+        "import pathlib, subprocess, sys\n"
+        f"pathlib.Path({str(pools)!r}).write_text('version = 1\\npools = [\\n')\n"
+        f"done = subprocess.run([sys.executable, {str(GATE)!r}, '--exclusive', '--', "
+        f"sys.executable, '-c', \"open({str(marker)!r}, 'w').close()\"])\n"
+        "sys.exit(done.returncode)\n")
+    result = _disk_run(tmp_path, project, "--", PY, "-c", outer_script)
+    assert result.returncode == 0, result.stdout
+    assert marker.exists()
+    assert "can't be judged now" in result.stdout
+    assert "reserves nothing again" in result.stdout
+    nested, outer = _ledger_rows(tmp_path)
+    assert nested["disk_exempt"] and outer["disk_reservation_id"]
+
+
+def test_disk_moved_ledger_pauses_a_queued_ticket(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485: the ticket freezes the control directory and the pool
+    file's digest, so an edit that moves the ledger mid-queue can't
+    sell this ticket from the new directory while the old one still
+    counts its rows. A corrected budget in the same home still reaches
+    it, which the restore below shows."""
+    gate = _gate_module()
+    project = _disk_pool_file(tmp_path)
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(tmp_path / "disk-pools.toml"))
+    monkeypatch.chdir(project)
+    fields, problem = gate._disk_declaration("shared", None, None)
+    assert problem is None and fields is not None
+    assert fields["disk_control_dir"] == str(tmp_path / "pool-control")
+    assert len(str(fields["disk_pool_file_sha256"])) == 64
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 3)
+    _disk_ticket(root, project, "100-only", 100_000, "a",
+                 disk_pool_file_sha256=fields["disk_pool_file_sha256"])
+    _disk_pool_file(tmp_path, control=tmp_path / "moved-control")
+    assert adm.try_grant("100-only", "shared") is False
+    waiting = str(_disk_queued(root, "100-only")["disk_waiting"])
+    assert "disk-pool-moved" in waiting
+    assert str(tmp_path / "moved-control") in waiting
+    assert _disk_sidecars(tmp_path) == []  # nothing sold from the new home
+    _disk_pool_file(tmp_path, budget=210_000)
+    assert adm.try_grant("100-only", "shared") is True
+
+
+def test_disk_two_heads_sum_and_the_live_floor_counts_them(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485: protection sums every head ahead rather than keeping the
+    largest, and a nonzero live floor subtracts protected and reserved
+    bytes alike. Free space is fixed through the core's own measuring
+    seam, since the host's real free bytes would make the floor case a
+    weather report."""
+    from wrkslots import pooladmission
+    gate = _gate_module()
+    project = _disk_pool_file(tmp_path)
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(tmp_path / "disk-pools.toml"))
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 4)
+    # 30,000 fixed and a 60,000 request fit beside either 60,000 head
+    # alone; beside both they don't, and the refusal says 120,000.
+    _disk_ticket(root, project, "100-head", 60_000, "a")
+    _disk_ticket(root, project, "200-head", 60_000, "b")
+    _disk_ticket(root, project, "300-later", 60_000, "c")
+    assert adm.try_grant("300-later", "shared") is False
+    waiting = str(_disk_queued(root, "300-later")["disk_waiting"])
+    assert "protected=120000" in waiting
+    # The budget now fits everything, so only the floor can refuse:
+    # 500,000 free, a 350,000 floor, and 100,000 each for head and
+    # later ticket leaves 300,000 where the floor wants 350,000.
+    _disk_pool_file(tmp_path, budget=1_000_000, ceiling=400_000, free_floor=350_000)
+    monkeypatch.setattr(pooladmission, "_measure_free", lambda pool: 500_000)
+    floored = tmp_path / "floored"
+    adm = gate.Admission(floored, 3)
+    _disk_ticket(floored, project, "100-head", 100_000, "d")
+    _disk_ticket(floored, project, "200-later", 100_000, "e")
+    assert adm.try_grant("200-later", "shared") is False
+    waiting = str(_disk_queued(floored, "200-later")["disk_waiting"])
+    assert "reservation-host-floor" in waiting
+    assert adm.try_grant("100-head", "shared") is True
+    # The head's live pathless row keeps counting against the floor.
+    assert adm.try_grant("200-later", "shared") is False
+    assert "reservation-host-floor" in str(_disk_queued(floored, "200-later")["disk_waiting"])
+
+
+def test_disk_failed_commit_and_run_record_strand_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485: grant state stands from the reserve landing, so a failed
+    commit leaves a row this process can release and a ticket naming
+    it — the gate behind isn't charged its bytes twice, and the retry
+    commits the same row. A run record meeting ENOSPC then gives the
+    bytes back and keeps the ticket."""
+    from wrkslots import pooladmission
+    gate = _gate_module()
+    project = _disk_pool_file(tmp_path)
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(tmp_path / "disk-pools.toml"))
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 3)
+    _disk_ticket(root, project, "100-head", 100_000, "a")
+    _disk_ticket(root, project, "200-later", 50_000, "b")
+    real_commit = pooladmission.commit
+    failures = [True]
+
+    def flaky_commit(*args: object, **kw: object) -> object:
+        if failures:
+            failures.clear()
+            raise OSError("commit met a full disk")
+        return real_commit(*args, **kw)  # type: ignore[arg-type]
+    monkeypatch.setattr(pooladmission, "commit", flaky_commit)
+    assert adm.try_grant("100-head", "shared") is False
+    assert "100-head" in adm._disk_grants
+    assert _disk_queued(root, "100-head")["disk_reservation_id"]
+    [row] = _disk_sidecars(tmp_path)
+    assert row["state"] == "reserved"
+    # 30,000 fixed, the reserved 100,000 and this 50,000 fit; counting
+    # the head again as protection wouldn't.
+    assert adm.try_grant("200-later", "shared") is True
+    assert adm.try_grant("100-head", "shared") is True
+    assert {str(row["state"]) for row in _disk_sidecars(tmp_path)} == {"live"}
+    for run_id in ("100-head", "200-later"):
+        assert adm.release_disk(run_id) is None
+        adm.finish(run_id)
+    _disk_ticket(root, project, "300-only", 100_000, "c")
+    real_write = gate.write_state_atomic
+
+    def full_runs(path: Path, data: object, **kw: object) -> None:
+        if path.parent.name == "runs":
+            raise OSError(28, "No space left on device")
+        real_write(path, data, **kw)
+    monkeypatch.setattr(gate, "write_state_atomic", full_runs)
+    assert adm.try_grant("300-only", "shared") is False
+    assert _disk_sidecars(tmp_path) == []  # released, never stranded live
+    ticket = _disk_queued(root, "300-only")
+    assert ticket["disk_reservation_id"] is None
+    assert "disk-grant-record-failed" in str(ticket["disk_waiting"])
+    monkeypatch.setattr(gate, "write_state_atomic", real_write)
+    assert adm.try_grant("300-only", "shared") is True
+
+
+def test_disk_setup_failure_after_the_grant_releases_row_and_slot(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485: the evidence directory meeting ENOSPC between the grant
+    and the run's finally used to exit with the row live. The wrapper
+    gives the bytes and the slot back, and the failure travels on."""
+    project = _disk_pool_file(tmp_path)
+    gate, args = _gate_in_process(tmp_path, monkeypatch, project, "true")
+    monkeypatch.chdir(project)
+
+    def full_evidence(*args_: object, **kw: object) -> object:
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(gate, "_evidence_dir_for", full_evidence)
+    with pytest.raises(OSError, match="No space"):
+        gate.run_admitted(args, [PY, "-c", "pass"])
+    assert _disk_sidecars(tmp_path) == []
+    runs = tmp_path / "admission" / "runs"
+    assert not runs.exists() or list(runs.glob("*.json")) == []
+
+
+def test_disk_busy_pool_flock_waits_instead_of_freezing_the_queue(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485: another client holds the pool flock, and the grant's brief
+    lock timeout turns that into a wait rather than 120 seconds under
+    the admission lock. The disk ticket waits by name, a gate no pool
+    matches grants in the same queue meanwhile, and a release under the
+    same contention fails by name while keeping its grant state."""
+    from wrkslots import reservations
+    gate = _gate_module()
+    project = _disk_pool_file(tmp_path)
+    monkeypatch.setenv("DISK_POOLS_CONFIG", str(tmp_path / "disk-pools.toml"))
+    root = tmp_path / "admission"
+    adm = gate.Admission(root, 3)
+    _disk_ticket(root, project, "100-disk", 100_000, "a")
+    _write_ticket(root, "queue", "200-inert", {
+        "id": "200-inert", "pid": os.getpid(), "class": "shared",
+        "queued_at": 0, "command": [], "rerun": False, "cwd": str(project),
+        "defer_waiting": []})
+    with reservations.admission_lock(tmp_path / "pool-control"):
+        assert adm.try_grant("100-disk", "shared") is False
+        assert "reservation-admission-lock-busy" in str(
+            _disk_queued(root, "100-disk")["disk_waiting"])
+        assert _disk_sidecars(tmp_path) == []
+        assert adm.try_grant("200-inert", "shared") is True
+    assert adm.try_grant("100-disk", "shared") is True
+    with reservations.admission_lock(tmp_path / "pool-control"):
+        error = adm.release_disk("100-disk")
+        assert error is not None and "reservation-admission-lock-busy" in error
+        assert "100-disk" in adm._disk_grants
+    assert adm.release_disk("100-disk") is None
+
+
+def test_disk_queue_abandon_releases_a_reserved_row(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3485: the reserve lands, the commit fails, and the memory floor
+    then refuses the start outright. Abandoning the queue gives the
+    reserved row back with the ticket."""
+    from wrkslots import pooladmission
+    project = _disk_pool_file(tmp_path)
+    gate, args = _gate_in_process(tmp_path, monkeypatch, project, "true")
+    monkeypatch.chdir(project)
+    def failing_commit(*a: object, **kw: object) -> object:
+        raise OSError("full disk")
+    monkeypatch.setattr(pooladmission, "commit", failing_commit)
+    verdicts = iter([True, True, False])
+    monkeypatch.setattr(gate, "memory_verdict",
+                        lambda cls, need: {"admit": next(verdicts, False)})
+    waits = [True]
+
+    def wait_memory(*a: object, **kw: object) -> tuple[float, bool]:
+        if waits:
+            waits.clear()
+            return 0.0, False
+        raise gate._MemoryFloorRefused("floor gone")
+    monkeypatch.setattr(gate, "_wait_memory_floor", wait_memory)
+    assert gate.run_admitted(args, [PY, "-c", "pass"]) == 2
+    assert _disk_sidecars(tmp_path) == []
+    assert _disk_queue(tmp_path) == []

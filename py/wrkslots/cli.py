@@ -63,7 +63,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
 
-from wrkslots import __version__, eden, imagecmd, kachedoctor, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
+from wrkslots import __version__, eden, imagecmd, kachedoctor, pooladmission, privexec, reservations, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
 
 VERSION = __version__
 
@@ -1526,6 +1526,13 @@ _GROUPED_FINISH_MIN_VERSION = "0.10.0"
 # abort (#1124).  Ordinary create journals carry neither the field nor
 # the floor, so they keep the shape every older reader already reads.
 _CREATE_ATTACH_MIN_VERSION = "0.24.1"
+# The release whose readers understand x.pool_reservation in a create
+# journal (#3485). A create that charged a disk pool carries it as
+# x.min_wrkslots_version, so an older reader refuses by version instead
+# of recovering a slot whose bytes it cannot account for (#1124). A
+# create no pool covers carries neither the field nor the floor, so it
+# keeps the shape every older reader already reads.
+_CREATE_POOL_MIN_VERSION = "0.31.0"
 
 
 def _agent_remove_batch_item_seconds(
@@ -5899,6 +5906,96 @@ def _journal_forward_compatible(raw: Mapping[str, object], label: str) -> None:
         raise StateError(
             f"{label} extension exceeds the {_JOURNAL_EXTENSION_LIMIT_BYTES}-byte limit"
         )
+    if "pool_reservation" in extension:
+        _pool_reservation_from_journal(raw, label)
+
+
+@dataclasses.dataclass(frozen=True)
+class _JournalPoolReservation:
+    """The disk-pool row one create journal names (#3485)."""
+
+    pool_id: str
+    reservation_id: str
+    operation_id: str
+    name: str
+    kind: str
+    bytes: int
+
+
+def _pool_reservation_from_journal(
+    raw: Mapping[str, object], label: str
+) -> _JournalPoolReservation | None:
+    """Parse ``x.pool_reservation`` exactly, or None where it's absent.
+
+    Every journal reader reaches this through
+    ``_journal_forward_compatible``, so a malformed linkage refuses
+    wherever the journal is read instead of riding along as opaque
+    extension bytes. The row has to belong to a create, carry the
+    release that understands it, match the journal's own operation
+    id, and agree with the slot type: a validate slot holds a run,
+    and every other slot holds a lane.
+    """
+
+    extension = raw.get("x")
+    if not isinstance(extension, Mapping) or "pool_reservation" not in extension:
+        return None
+    if raw.get("kind") not in ("create", _CREATE_EDEN_KIND):
+        raise StateError(f"{label}.x.pool_reservation belongs only to a create journal")
+    required = _as_str(
+        extension.get("min_wrkslots_version"), f"{label}.x.min_wrkslots_version"
+    )
+    if _version_tuple(
+        required, f"{label}.x.min_wrkslots_version"
+    ) < _version_tuple(_CREATE_POOL_MIN_VERSION, "pool journal minimum version"):
+        raise StateError(
+            f"{label}.x.pool_reservation must require wrkslots "
+            f"{_CREATE_POOL_MIN_VERSION} or later"
+        )
+    value = _as_mapping(extension["pool_reservation"], f"{label}.x.pool_reservation")
+    _exact_keys(
+        value,
+        {"pool_id", "reservation_id", "operation_id", "name", "kind", "bytes"},
+        frozenset(),
+        f"{label}.x.pool_reservation",
+    )
+    pool_id = _validate_name(
+        _as_str(value["pool_id"], f"{label}.x.pool_reservation.pool_id"), "pool"
+    )
+    name = _validate_name(
+        _as_str(value["name"], f"{label}.x.pool_reservation.name"),
+        "reservation",
+    )
+    ids: dict[str, str] = {}
+    for key in ("reservation_id", "operation_id"):
+        text = _as_str(value[key], f"{label}.x.pool_reservation.{key}")
+        if re.fullmatch(r"[0-9a-f]{32}", text) is None:
+            raise StateError(f"{label}.x.pool_reservation.{key} is not a 32-hex id")
+        ids[key] = text
+    if raw.get("operation_id") != ids["operation_id"]:
+        raise StateError(
+            f"{label}.x.pool_reservation.operation_id does not match the "
+            "journal's operation_id"
+        )
+    kind = _as_str(value["kind"], f"{label}.x.pool_reservation.kind")
+    expected = "run" if raw.get("slot_type", "agent") == "validate" else "lane"
+    if kind != expected:
+        raise StateError(
+            f"{label}.x.pool_reservation.kind is {kind!r}, not {expected!r} "
+            "for this slot type"
+        )
+    return _JournalPoolReservation(
+        pool_id=pool_id,
+        reservation_id=ids["reservation_id"],
+        operation_id=ids["operation_id"],
+        name=name,
+        kind=kind,
+        bytes=_as_int(
+            value["bytes"],
+            f"{label}.x.pool_reservation.bytes",
+            minimum=1,
+            maximum=2**63 - 1,
+        ),
+    )
 
 
 def _parse_harness_declaration(
@@ -9179,6 +9276,13 @@ def _lock_path(subject: Path) -> Path:
 #: guard refuses to wait for one inside a registry or configuration
 #: lock section (the locks above), so a permit holder queueing for
 #: the mutation locks cannot deadlock the holder of those locks.
+#: Last of all comes one disk pool's admission flock (#3485): a short
+#: leaf lock taken under the mutation locks for evidence, arithmetic
+#: and one sidecar write, never through a checkout or a hook. That
+#: ``reservations.py`` documents the same order; charging in the
+#: lock-free prepare would leak bytes on every retry round, so the
+#: production doors charge inside the locks they already hold, and
+#: no pool-lock holder may call back into wrkslots.
 LOCK_ORDER_CHECK_ENV = "WRKSLOTS_LOCK_ORDER_CHECK"
 
 _LOCK_ORDER_RANKS = {
@@ -9188,6 +9292,7 @@ _LOCK_ORDER_RANKS = {
     "ACTIVE.global.intent": 2,
     "ACTIVE.global": 3,
     "ACTIVE.machine": 4,
+    "disk-pool": 5,
 }
 
 _LOCK_ORDER_STATE = threading.local()
@@ -9236,6 +9341,25 @@ def _lock_order_class(path: Path) -> str | None:
     if name.startswith("ACTIVE.") and name.endswith(".json.lock"):
         return "ACTIVE.machine"
     return None
+
+
+@contextlib.contextmanager
+def _disk_pool_section() -> Iterator[None]:
+    """Record one pool-admission call in the lock-order check (#3485).
+
+    The pool flock itself is a raw flock inside
+    ``reservations.admission_lock``, which knows nothing about this
+    checker, so every door wraps its mutating pool calls here: the
+    section proves the leaf rank against whatever registry locks the
+    thread already holds, and a future caller that took a registry
+    lock inside it would fail by name in the suites.
+    """
+
+    _lock_order_acquire("disk-pool")
+    try:
+        yield
+    finally:
+        _lock_order_release("disk-pool")
 
 
 # The lock files this thread holds a flock on, counted per path. A thread that holds the
@@ -58444,6 +58568,482 @@ def _assert_create_disk_space(
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class _CreatePoolCharge:
+    """One create's disk-pool reservation, journalled with the slot."""
+
+    pool: pooladmission.Pool
+    sidecar: reservations.Sidecar
+
+
+def _create_pool_bytes(
+    config: Config,
+    args: argparse.Namespace,
+    pool: pooladmission.Pool,
+    image_settings: slotimage.ImageSettings,
+) -> int:
+    """The bytes this create sells: the bound the slot actually gets.
+
+    A per-slot image charges its ceiling plus its state ceiling,
+    per-create ``--image-ceiling-gib`` included, because those two
+    sparse files are what can grow. A slot born in the project
+    worktrees image charges ``slot_quota_bytes`` where one is
+    configured, Eden and Git alike, since that's the qgroup limit
+    provisioning sets. The pool ceiling then judges the whole
+    request in the core, so a bound larger than the largest single
+    reservation refuses by name rather than being quietly capped to
+    a number the filesystem doesn't enforce.
+
+    Everything else has no per-slot bound to charge: a plain
+    worktree, a plain Eden slot, and a worktrees-image subvolume
+    with no quota. Those charge the pool's default lane or validate
+    bytes, and plainly, the ledger can't bound the writer there. It
+    decides who may start and it keeps the sum honest at admission,
+    while a lane that writes past its row still fills whatever the
+    live free floor didn't catch. Caches and other bytes outside the
+    slot storage aren't in any of these numbers either; they need
+    rows of their own.
+    """
+
+    if _requested_representation(config, args) == "image":
+        return image_settings.ceiling_bytes + image_settings.state_ceiling_bytes
+    settings = config.worktrees_image
+    if (
+        settings is not None
+        and config.worktrees_image_state == worktreesimage.MOUNTED
+        and settings.slot_quota_bytes is not None
+    ):
+        return settings.slot_quota_bytes
+    return (
+        pool.default_validate_bytes
+        if args.slot_type == "validate"
+        else pool.default_lane_bytes
+    )
+
+
+def _stranded_create_row(
+    config: Config,
+    args: argparse.Namespace,
+    pool: pooladmission.Pool,
+    slot_path: Path,
+    name: str,
+) -> reservations.Sidecar | None:
+    """This slot's stranded pre-journal row, where one is provably its.
+
+    A creator killed between the charge and the journal, or an Eden
+    rollback whose release failed, leaves a row with no journal
+    behind it. Only an exact match counts here: this pool, this
+    name, this registry and slot, this allocation path, no
+    grandfathering or build-output row in disguise, and no create
+    journal standing. Anything else meets the core's ordinary
+    taken-name refusal.
+    """
+
+    if os.path.lexists(_create_journal_path(config, args.slot)):
+        return None
+    for sidecar in pooladmission.load_pool_sidecars(pool):
+        owner = sidecar.owner or {}
+        if (
+            sidecar.name == name
+            and sidecar.pool_id == pool.id
+            and sidecar.state in ("reserved", "pending-delete")
+            and sidecar.grandfathered is None
+            and not sidecar.reclaimable_build_output
+            and owner.get("slot") == args.slot
+            and owner.get("registry") == str(config.root)
+            and sidecar.allocation_path == str(slot_path)
+        ):
+            return sidecar
+    return None
+
+
+def _charge_create_pool(
+    config: Config,
+    args: argparse.Namespace,
+    slot_path: Path,
+    operation_id: str,
+    image_settings: slotimage.ImageSettings,
+) -> _CreatePoolCharge | None:
+    """Reserve this create's pool bytes, or None where no pool covers it.
+
+    The caller runs this just before the create journal becomes
+    durable (#3485), and the placement is the safety. The lock-free
+    prepare repeats on every retry round, so a charge there would
+    leak bytes nobody holds, while a charge at the free-space floor
+    would strand bytes behind every later refusal in the locked
+    commit. Here the checks before the journal have passed, its own
+    operation id keys the sidecar, and a crash from the sidecar write
+    onward leaves the bytes counted for recovery or reconcile.
+
+    A retry after that crash resumes instead of wedging on its own
+    deterministic name until the lease runs out. Where the stranded
+    row still reads as exactly this request, the core's same-operation
+    retry returns it under the pool lock, and the caller journals the
+    original operation id. Where the request moved, or the row was
+    already pending-delete and its allocation is provably absent,
+    this releases that row with proof and sells the current request
+    fresh. The mutation locks keep another creator of this slot out
+    of the whole sequence, and the pool lock serialises each ledger
+    move, so the worst a client of another registry can do in the
+    window between them is take the budget and earn this create a
+    named refusal. Nothing here sells twice.
+
+    An absent pool file costs one stat, and a project no pool names
+    creates exactly as it did before. A backed slot pool refuses by
+    name instead: no lane can be created inside a reservation image
+    yet, and calling that pool backed for a slot that lives elsewhere
+    would blur the one distinction the ledger exists to keep.
+    """
+
+    try:
+        pool_file = pooladmission.load_pool_file()
+        if pool_file is None:
+            return None
+        pool = pooladmission.find_slot_pool(pool_file, config.root)
+        if pool is None:
+            return None
+        if pool.backed:
+            raise Refusal(
+                f"reservation-lane-lifecycle-missing: pool {pool.id} (backed) "
+                f"covers project {config.root}, but no lane can be created "
+                "inside a backed image yet, so this create sold nothing and "
+                "wrote no journal\n"
+                f"  pool_file: {pool.source_path} sha256={pool.source_sha256}\n"
+                "  remedy: point the project's slots at a ledger-only pool "
+                "until the backed lane lifecycle lands, or remove the "
+                "project from this pool's project_roots by an owner decision"
+            )
+        validate = args.slot_type == "validate"
+        kind = "run" if validate else "lane"
+        # The name is deterministic per registry, type and slot, so a
+        # second registry holding the same slot name doesn't collide
+        # in a shared pool, and a recreate over a live row refuses by
+        # name instead of selling the bytes twice.
+        digest = hashlib.sha256(
+            f"{config.root}\0{args.slot_type}\0{args.slot}".encode()
+        ).hexdigest()[:16]
+        name = f"{args.slot[:47]}-{digest}"
+        purpose = " ".join(f"{args.task} {args.purpose}".split())[:512].rstrip()
+        nbytes = _create_pool_bytes(config, args, pool, image_settings)
+        owner = pooladmission.owner_record(
+            kind,
+            args.slot,
+            str(config.root),
+            agent=args.agent,
+            slot=args.slot,
+        )
+        override = bool(getattr(args, "override_disk_floor", False))
+        stranded = _stranded_create_row(config, args, pool, slot_path, name)
+        if stranded is not None and not (
+            stranded.state == "reserved"
+            and stranded.kind == kind
+            and stranded.bytes == nbytes
+            and stranded.owner == owner
+            and stranded.purpose == purpose
+            and stranded.disk_floor_override == override
+        ):
+            # Different bytes, a different owner or purpose, or a
+            # pending-delete row: only a provably absent allocation
+            # lets this create replace it. A standing allocation here
+            # is the consumer's precreated empty validate root where
+            # the checks allowed one, and the core's taken-name
+            # refusal names that wedge rather than guessing past it.
+            if os.path.lexists(slot_path):
+                stranded = None
+            else:
+                with _disk_pool_section():
+                    pooladmission.release(
+                        pool,
+                        stranded.reservation_id,
+                        proof="allocation-gone",
+                    )
+                stranded = None
+        with _disk_pool_section():
+            sidecar = pooladmission.reserve(
+                pool,
+                name=name,
+                nbytes=nbytes,
+                kind=kind,
+                owner=owner,
+                purpose=purpose,
+                operation_id=(
+                    stranded.operation_id if stranded is not None else operation_id
+                ),
+                allocation_path=slot_path,
+                override_disk_floor=override,
+            )
+    except reservations.ReservationError as exc:
+        # The named refusal crosses the boundary intact: its code,
+        # arithmetic, holders and remedy are what a coordinator acts
+        # on, and ReservationError isn't a Refusal main would catch.
+        raise Refusal(str(exc)) from exc
+    return _CreatePoolCharge(pool, sidecar)
+
+
+def _create_journal_extension(
+    charge: _CreatePoolCharge | None, *, attach_existing: bool = False
+) -> dict[str, object] | None:
+    """The create journal's ``x`` slot for this create (#1124, #3485).
+
+    The reservation rides under ``x.pool_reservation`` with the
+    release that understands it, and the operation id at the
+    journal's top level ties the same row from the sidecar's side.
+    Every create-journal rewrite passes the charge back in here, the
+    hook runner rewrites the one dict it was given, and recovery
+    rewrites a copy of the raw journal, so the linkage survives them
+    all. A create with neither reason carries no ``x`` at all.
+    """
+
+    floors: list[str] = []
+    extension: dict[str, object] = {}
+    if attach_existing:
+        floors.append(_CREATE_ATTACH_MIN_VERSION)
+    if charge is not None:
+        floors.append(_CREATE_POOL_MIN_VERSION)
+        extension["pool_reservation"] = {
+            "pool_id": charge.pool.id,
+            "reservation_id": charge.sidecar.reservation_id,
+            "operation_id": charge.sidecar.operation_id,
+            "name": charge.sidecar.name,
+            "kind": charge.sidecar.kind,
+            "bytes": charge.sidecar.bytes,
+        }
+    if not floors:
+        return None
+    extension["min_wrkslots_version"] = max(
+        floors, key=lambda value: _version_tuple(value, "journal minimum version")
+    )
+    return extension
+
+
+def _commit_create_pool(charge: _CreatePoolCharge | None) -> None:
+    """Move a create's reservation to live, before its journal goes.
+
+    The active row is durable by now and the slot path exists, so the
+    ledger-only proof holds. A refusal here keeps the journal and
+    leaves the row reserved and counting, which recovery can judge;
+    clearing the journal first would throw that linkage away.
+    """
+
+    if charge is None:
+        return
+    try:
+        with _disk_pool_section():
+            pooladmission.commit(charge.pool, charge.sidecar.reservation_id)
+    except reservations.ReservationError as exc:
+        raise Refusal(str(exc)) from exc
+
+
+def _release_pool_row(pool: pooladmission.Pool, reservation_id: str) -> None:
+    """Pending-delete one ledger row, then release its gone allocation."""
+
+    with _disk_pool_section():
+        pooladmission.mark_pending_delete(pool, reservation_id)
+        pooladmission.release(pool, reservation_id, proof="allocation-gone")
+
+
+def _pool_row_kept(what: str, exc: BaseException) -> None:
+    print(
+        f"wrkslots: WARNING: {what}; its bytes stay counted until "
+        f"'wrkslots disk-pools reconcile' or a proven release frees "
+        f"them: {exc}",
+        file=sys.stderr,
+    )
+
+
+def _release_rolled_back_create_pool(
+    charge: _CreatePoolCharge | None, slot: str
+) -> None:
+    """Return an Eden rollback's bytes, where the rollback proved it.
+
+    Eden's inline rollback already verified the daemon stopped, the
+    mount gone and the storage removed, so allocation-gone is a
+    proof rather than a hope. A ledger failure doesn't mask the
+    provisioning failure that brought us here, and it doesn't wedge
+    the journal either: the row stays counted and named instead.
+    Git creates don't come here at all, since their failure leaves a
+    journal recovery resumes or aborts, with the bytes counted
+    throughout.
+    """
+
+    if charge is None:
+        return
+    try:
+        _release_pool_row(charge.pool, charge.sidecar.reservation_id)
+    except (reservations.ReservationError, OSError) as exc:
+        _pool_row_kept(
+            f"slot {slot} rolled back, but pool {charge.pool.id} "
+            f"reservation {charge.sidecar.name} could not be released",
+            exc,
+        )
+
+
+def _release_removed_slot_pool(config: Config, record: ActiveRecord) -> None:
+    """Return a removed slot's pool bytes; cleanup itself stays ungated.
+
+    ``_finish_state_update`` calls this once the physical slot is
+    proven gone and the archive row is written, which is the one
+    place every ordinary, grouped, validation and resumed finish
+    passes through. It searches every pool in today's file rather
+    than re-deriving the covering pool, since an owner may have moved
+    the project since the slot was sold, and it releases only an
+    exact match of registry, slot and recorded allocation path. A
+    lane or run row that merely names the slot isn't this slot's
+    storage, and a cache row needs its own door. Exact rows go
+    pending-delete first, so a crash between the two writes leaves
+    them counted for reconcile.
+
+    Nothing here may fail the removal. A malformed pool file, an
+    unreadable ledger, a project no pool covers any more with no row
+    found, or a refused release becomes a named warning with the
+    bytes still counted, because a tool that can't clean below its
+    own floor has made the floor permanent. Routes that retire a row
+    without a finish journal -- an absent row, a deleted bind,
+    absent-row recovery -- aren't covered; reconcile frees their
+    live rows once it proves the allocation absent.
+    """
+
+    try:
+        pool_file = pooladmission.load_pool_file()
+        if pool_file is None:
+            return
+        covering = pooladmission.find_slot_pool(pool_file, config.root)
+    except (reservations.ReservationError, OSError) as exc:
+        _pool_row_kept(
+            f"slot {record.slot} was removed, but its disk pool could "
+            "not be read",
+            exc,
+        )
+        return
+    allocation = str(_record_slot_directory(config, record))
+    exact = 0
+    for pool in pool_file.pools:
+        try:
+            sidecars = pooladmission.load_pool_sidecars(pool)
+        except (reservations.ReservationError, OSError) as exc:
+            _pool_row_kept(
+                f"slot {record.slot} was removed, but pool {pool.id} "
+                "could not be read while looking for its row",
+                exc,
+            )
+            continue
+        for sidecar in sidecars:
+            owner = sidecar.owner or {}
+            if (
+                sidecar.kind not in ("lane", "run")
+                or owner.get("slot") != record.slot
+                or owner.get("registry") != str(config.root)
+            ):
+                continue
+            if sidecar.allocation_path != allocation:
+                print(
+                    f"wrkslots: WARNING: slot {record.slot} was removed, "
+                    f"but pool {pool.id} reservation {sidecar.name} names "
+                    f"allocation {sidecar.allocation_path}, not "
+                    f"{allocation}; that row wasn't this slot's storage "
+                    "and its bytes stay counted",
+                    file=sys.stderr,
+                )
+                continue
+            exact += 1
+            if os.path.lexists(allocation):
+                continue
+            try:
+                _release_pool_row(pool, sidecar.reservation_id)
+            except (reservations.ReservationError, OSError) as exc:
+                _pool_row_kept(
+                    f"slot {record.slot} was removed, but pool {pool.id} "
+                    f"reservation {sidecar.name} could not be released",
+                    exc,
+                )
+    if covering is None and not exact:
+        print(
+            f"wrkslots: WARNING: slot {record.slot} was removed while "
+            f"the disk-pool file {pool_file.path} stands, but no pool in "
+            f"it covers {config.root} and no pool carries this slot's "
+            "row; a row in a pool the file no longer names would stay "
+            "counted until that pool returns to the file",
+            file=sys.stderr,
+        )
+
+
+def _pool_journal_operation_ids(
+    pool: pooladmission.Pool,
+) -> frozenset[str]:
+    """Operations this pool's project journals still know (#3485).
+
+    Reconcile must never free a journaled create's row and then let
+    recovery resume that create uncharged, so the verb doesn't trust
+    a caller to remember every operation. It loads each project the
+    pool names, without mounting anything, reads every outstanding
+    create journal in its control directory -- Git and Eden, agent
+    and validate, scoped files, legacy active journals and journals
+    only the append-only log still names -- and validates each one's
+    shape, ``x.pool_reservation`` included. A project or journal
+    that can't be read pauses reconcile by name: assuming no
+    journals there is exactly the guess that frees live bytes.
+    """
+
+    known: set[str] = set()
+    for root in pool.project_roots:
+        try:
+            config = _load_config(
+                str(root), None, mount_images=False, establish_binds=False
+            )
+            paths = _outstanding_journals(config)
+            journals: list[tuple[Path, Mapping[str, object]]] = []
+            for path in paths:
+                if path.exists() or path.is_symlink():
+                    raw = _as_mapping(
+                        _read_json(path, "create journal"), "create journal"
+                    )
+                else:
+                    pending = _pending_journal_for_path(config, path)
+                    if pending is None:
+                        raise StateError(
+                            f"append-only log names no pending operation "
+                            f"for missing journal {path}"
+                        )
+                    raw = pending
+                if raw.get("kind") not in ("create", _CREATE_EDEN_KIND):
+                    if path.name.startswith("CREATE."):
+                        raise StateError(f"{path} isn't a create journal")
+                    continue
+                journals.append((path, raw))
+            for path, raw in journals:
+                _validate_journal_shape(config, path, raw)
+                # The shape check parsed it; reading it back here is
+                # what ties the scan to the named reservation rather
+                # than to a bare operation string.
+                reservation = _pool_reservation_from_journal(
+                    raw, "create journal"
+                )
+                operation = raw.get("operation_id")
+                if operation is None:
+                    continue
+                text = _as_str(operation, "create journal.operation_id")
+                if re.fullmatch(r"[0-9a-f]{32}", text) is None:
+                    raise StateError(
+                        f"{path} carries an invalid operation_id"
+                    )
+                if reservation is not None and reservation.operation_id != text:
+                    raise StateError(
+                        f"{path} names a reservation for another operation"
+                    )
+                known.add(text)
+        except (Refusal, OSError, ValueError) as exc:
+            raise Refusal(
+                f"disk-pool-journal-scan-unavailable: pool {pool.id} "
+                f"project root {root} cannot be read for create journals "
+                f"({exc}); reconcile pauses with every byte still counted "
+                "rather than assuming no journal knows a stranded row. "
+                "remedy: repair that project or its journals, or remove "
+                "the root from the pool file by an owner decision, then "
+                "rerun 'wrkslots disk-pools reconcile'"
+            ) from exc
+    return frozenset(known)
+
+
 def _assert_agent_and_slot_free(
     config: Config,
     slot: str,
@@ -58783,6 +59383,7 @@ def _create_journal_payload(
     heartbeat_at: str,
     hook_progress: int,
     operation_id: str,
+    pool_charge: _CreatePoolCharge | None = None,
 ) -> dict[str, object]:
     value: dict[str, object] = {
         "schema": SCHEMA,
@@ -58817,8 +59418,12 @@ def _create_journal_payload(
     reason = getattr(args, "harness_checkout_reason", None)
     if reason:
         value["harness_checkout_reason"] = reason
-    if any(item.attach_existing for item in plan):
-        value["x"] = {"min_wrkslots_version": _CREATE_ATTACH_MIN_VERSION}
+    extension = _create_journal_extension(
+        pool_charge,
+        attach_existing=any(item.attach_existing for item in plan),
+    )
+    if extension is not None:
+        value["x"] = extension
     return value
 
 
@@ -64130,6 +64735,7 @@ def _eden_create_journal_payload(
     detail: str | None = None,
     in_slot_targets: Sequence[str] = (),
     derived_targets: Sequence[str] = (),
+    pool_charge: _CreatePoolCharge | None = None,
 ) -> dict[str, object]:
     config_dir = str(slot_path / ".eden-state")
     value: dict[str, object] = {
@@ -64174,6 +64780,9 @@ def _eden_create_journal_payload(
     reason = getattr(args, "harness_checkout_reason", None)
     if reason:
         value["harness_checkout_reason"] = reason
+    extension = _create_journal_extension(pool_charge)
+    if extension is not None:
+        value["x"] = extension
     return value
 
 
@@ -65430,6 +66039,15 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 if local is None
                 else local.writer(config)
             )
+            # Pool bytes just before the journal (#3485): the checks
+            # before it have passed, and the journal names the row.
+            pool_charge = _charge_create_pool(
+                config, args, slot_path, operation_id, image_settings
+            )
+            if pool_charge is not None:
+                # A resumed pre-journal row keeps the operation it was
+                # sold under, so the journal and sidecar still agree.
+                operation_id = pool_charge.sidecar.operation_id
             journal_payload = _eden_create_journal_payload(
                 config,
                 args,
@@ -65442,6 +66060,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 requested_rev,
                 created_at=created_at,
                 operation_id=operation_id,
+                pool_charge=pool_charge,
             )
             # The journal is durable before the daemon starts (#1558):
             # it names the slot path, config dir and mount, so a failure
@@ -65458,6 +66077,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 )
             except _EdenProvisionFailure as failure:
                 if failure.cleaned:
+                    _release_rolled_back_create_pool(pool_charge, args.slot)
                     _clear_journal(
                         config,
                         journal_payload,
@@ -65482,6 +66102,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     detail=str(failure),
                     in_slot_targets=failure.in_slot_targets,
                     derived_targets=failure.derived_targets,
+                    pool_charge=pool_charge,
                 )
                 _write_journal(
                     config,
@@ -65513,6 +66134,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                         mount=_eden_mount_path(config, args.slot, args.slot_type),
                     )
                 if not problems:
+                    _release_rolled_back_create_pool(pool_charge, args.slot)
                     _clear_journal(
                         config,
                         journal_payload,
@@ -65539,6 +66161,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                         detail=str(discovery_refusal),
                         in_slot_targets=made_in_slot,
                         derived_targets=made_derived,
+                        pool_charge=pool_charge,
                     ),
                     event_writer=event_writer,
                     journal_path=journal_path,
@@ -65592,6 +66215,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 event_writer=event_writer,
                 previous=None if local is None else local.active,
             )
+            _commit_create_pool(pool_charge)
             _clear_journal(
                 config,
                 journal_payload,
@@ -65682,6 +66306,17 @@ def _cmd_create(args: argparse.Namespace) -> int:
         event_writer = (
             _event_writer(config, config.machine) if local is None else local.writer(config)
         )
+        # Pool bytes just before the journal (#3485): the plan and the
+        # checks before it passed, so a refusal sells nothing and writes
+        # no journal, while a failure after it leaves the bytes counted
+        # beside the journal recovery resumes or aborts.
+        pool_charge = _charge_create_pool(
+            config, args, slot_path, operation_id, image_settings
+        )
+        if pool_charge is not None:
+            # A resumed pre-journal row keeps the operation it was sold
+            # under, so the journal and sidecar still agree.
+            operation_id = pool_charge.sidecar.operation_id
         _write_journal(
             config,
             _create_journal_payload(
@@ -65696,6 +66331,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 heartbeat_at=heartbeat_at,
                 hook_progress=0,
                 operation_id=operation_id,
+                pool_charge=pool_charge,
             ),
             event_writer=event_writer,
             journal_path=journal_path,
@@ -65782,6 +66418,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     heartbeat_at=heartbeat_at,
                     hook_progress=0,
                     operation_id=operation_id,
+                    pool_charge=pool_charge,
                 ),
                 event_writer=event_writer,
                 journal_path=journal_path,
@@ -65818,6 +66455,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 heartbeat_at=heartbeat_at,
                 hook_progress=0,
                 operation_id=operation_id,
+                pool_charge=pool_charge,
             )
             _hook_journals.append(hook_journal)
             if getattr(args, "offline_reason", None):
@@ -65867,6 +66505,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     heartbeat_at=heartbeat_at,
                     hook_progress=hook_progress,
                     operation_id=operation_id,
+                    pool_charge=pool_charge,
                 ),
                 event_writer=event_writer,
                 journal_path=journal_path,
@@ -65919,6 +66558,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 event_writer=event_writer,
                 previous=None if local is None else local.active,
             )
+        _commit_create_pool(pool_charge)
         _interrupt_for_test("after-active-write")
         _clear_journal(
             config,
@@ -96277,6 +96917,10 @@ def _finish_state_update(
     # #2392 P1-1 / seat B1: the teardown's own hold goes once its journal is
     # gone and its archive row is written, under the locks held here.
     _release_unit_proof_hold(config, record.machine, record.slot, record.generation)
+    # #3485: the slot is archived and its storage is proven gone, so
+    # its pool bytes go back here, where every finish route lands.
+    # The release warns rather than refusing, since cleanup is ungated.
+    _release_removed_slot_pool(config, record)
 
 
 def _eden_deferred_plan(
@@ -134917,7 +135561,8 @@ Configuration: config convert (literate YAML or JSON .wrkslots.yml).
 Storage and boxing: image (slot disk images), run and shell-command (box a command
 or agent to a slot, for plain and image slots alike), box (a coordinator box: all slots
 and the registry writable, no slot), sandbox (show or complete the
-configuration's sandbox section), and limits (the machine-wide guard).
+configuration's sandbox section), limits (the machine-wide guard), and disk-pools (this
+host's disk budgets and their ledgers, with no project involved).
 Each slot binds an agent identity, coordinator process generation, and one or more linked Git
 worktrees to durable machine-sharded state. Removal fails closed unless the time-to-live,
 registered running command, process evidence, Git state, salvage evidence, and recovery journal
@@ -135680,7 +136325,13 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "the slot and sets no core.hooksPath yet, from that submodule's root, for at most "
             "60 seconds each; the outcome is "
             "printed as 'hooks:' lines (setup_hooks in --format json), and a failing installer "
-            "is reported without failing or undoing the creation."
+            "is reported without failing or undoing the creation. "
+            "\n\nWhere a disk pool covers this project, create charges the bound the slot "
+            "actually gets: an image slot's ceiling plus its state ceiling, or the worktrees "
+            "image's slot quota. A plain slot has no per-slot bound, so it charges the pool's "
+            "default bytes and the ledger can't bound the writer there; it decides who may "
+            "start, while a lane writing past its row still fills what the live free floor "
+            "didn't catch."
         ),
         formatter_class=_HelpFormatter,
     )
@@ -135763,7 +136414,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
     create.add_argument(
         "--override-disk-floor",
         action="store_true",
-        help="allow create below the provisioning floor, but never below the emergency floor",
+        help="allow create below the provisioning floor, but never below the emergency floor; where a ledger-only disk pool covers this project, it also bypasses that pool's live free-space floor and records the override in the reservation, but it never reaches past the pool's summed budget",
     )
     create.add_argument(
         "--offline-reason",
@@ -135831,7 +136482,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
         metavar="GIB",
         help=(
             "apparent size of THIS slot's image in GiB, recorded in its IMAGE.json; the "
-            "image is sparse, so this is an upper bound, not a reservation. Image-backed "
+            "image is sparse, so the file itself backs nothing; where a disk pool covers "
+            "the project, create charges this ceiling plus the state ceiling to that "
+            "pool, and a sum past the pool ceiling refuses. Image-backed "
             "slots only; refused for a worktree slot. The configured default is not changed "
             "(default: configuration.image.ceiling_bytes, else "
             f"{slotimage.DEFAULT_CEILING_BYTES // GIB})"
@@ -139050,6 +139703,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--wait-lock must be a finite non-negative number")
     if args.command == "socket-census" and args.project_root is not None:
         parser.error("socket-census reads only PATHs and this host; it takes no --project-root")
+    if args.command == "disk-pools" and args.project_root is not None:
+        parser.error("disk-pools reads this host's pool file, not a project; it takes no --project-root")
     if args.command == "init":
         if args.heartbeat_ttl_seconds <= 0:
             parser.error("--heartbeat-ttl-seconds must be positive")

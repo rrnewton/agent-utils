@@ -10,15 +10,19 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import datetime
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from wrkslots import privexec, reservations, sandbox, slotimage, worktreesimage
+from wrkslots import pooladmission, privexec, reservations, sandbox, slotimage, worktreesimage
 
 if TYPE_CHECKING:
     from wrkslots import cli
@@ -421,6 +425,164 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
     res_status.add_argument("--format", choices=("human", "json"), default="human", help="human prints the summary and problems; json prints the whole report (default: human)")
     res_status.set_defaults(handler=_cmd_reservation_image_status)
     res_image.set_defaults(handler=_cmd_reservation_image_help, reservation_image_parser=res_image)
+
+    pools = subparsers.add_parser(
+        "disk-pools",
+        help="inspect and move this host's disk-pool reservations (no project)",
+        description=(
+            "Work with the host's disk pools (#3485): one budget and one ledger per "
+            "pool, read from the pool file at ~/.local/etc/host-limits/disk-pools.toml "
+            "unless $DISK_POOLS_CONFIG or --pool-config names another. An absent file "
+            "means admission isn't enabled. These commands take no project, because "
+            "the ledger lives with the pool rather than with whichever registry asked "
+            "first, and reserve, commit, release and grandfather are the one verb "
+            "another registry clients through instead of reading a ledger itself. "
+            "A backed pool's sales need qgroup and allocation evidence this verb "
+            "can't gather, so they refuse by name rather than pretending; cleanup "
+            "admits nothing and stays ungated at zero free. Create charges the bound "
+            "a slot actually gets where one exists, and the pool default where a "
+            "plain slot has none, so the ledger can't bound a plain writer."
+        ),
+        epilog="examples:\n  wrkslots disk-pools status\n  wrkslots disk-pools reconcile --apply",
+        formatter_class=formatter,
+    )
+    pool_actions = pools.add_subparsers(dest="disk_pools_command", metavar="ACTION")
+    pool_status = pool_actions.add_parser(
+        "status",
+        help="show each pool's class, arithmetic, holders and gaps (read-only)",
+        description=(
+            "Report every pool in the file, or the one --pool names, without a lock "
+            "and without mounting anything: the class (ledger-only pools say so, and "
+            "they're never called backed), budget, every encumbrance, largest "
+            "admissible, holders with leases, pending return, grandfathered rows and "
+            "drain dates, reclaimable holder-clean build output, expired leases as "
+            "asks, and the pool file's digest. Missing evidence and an expired drain "
+            "date degrade by name instead of reading as an empty pool. No pool file "
+            "is a plain answer rather than a refusal, since admission simply isn't "
+            "enabled on this host."
+        ),
+        epilog="examples:\n  wrkslots disk-pools status\n  wrkslots disk-pools status --pool slots --format json",
+        formatter_class=formatter,
+    )
+    _pool_arguments(pool_status)
+    pool_status.set_defaults(handler=_cmd_disk_pools_status)
+    pool_reconcile = pool_actions.add_parser(
+        "reconcile",
+        help="judge stranded reservations from evidence (dry run by default)",
+        description=(
+            "Judge every reservation row and say what recovery would do with it, "
+            "changing nothing unless --apply is given. Applying frees an expired "
+            "reservation no journal knows where no allocation stands, holder-clean "
+            "build output at any time and without an ask, a pending-delete row whose "
+            "bytes came back, and a live ledger-only row whose allocation is "
+            "provably absent. It never deletes unattributed bytes, expiry alone is "
+            "an ask whose bytes keep counting, and running it twice changes nothing "
+            "the second time. Before judging anything, reconcile scans every "
+            "project root the pool names for outstanding create journals, Git and "
+            "Eden and both slot types alike, and treats their operation ids as "
+            "known, so it can't free a journaled create's row and let recovery "
+            "resume that create uncharged. A project or journal it can't read "
+            "pauses reconcile by name rather than counting as no journals. "
+            "--known-operation-id adds operations from somewhere the pool file "
+            "doesn't name."
+        ),
+        epilog="examples:\n  wrkslots disk-pools reconcile\n  wrkslots disk-pools reconcile --pool slots --apply --format json",
+        formatter_class=formatter,
+    )
+    _pool_arguments(pool_reconcile)
+    pool_reconcile.add_argument("--apply", action="store_true", help="free the rows the evidence proves stranded (default: dry run, writes nothing)")
+    pool_reconcile.add_argument("--known-operation-id", action="append", default=[], metavar="ID", help="extra 32-hex operation id to treat as known, beyond the create journals reconcile scans from every project root the pool names (repeatable)")
+    pool_reconcile.set_defaults(handler=_cmd_disk_pools_reconcile)
+    pool_reserve = pool_actions.add_parser(
+        "reserve",
+        help="admit and durably reserve pool bytes before an allocation exists",
+        description=(
+            "Sell bytes from one pool and write the sidecar durably before any "
+            "allocation may exist, so a crash from here on leaves them counted and "
+            "never re-sold. Retrying the same --operation-id with the same request "
+            "returns the existing row, which makes a crashed creator's retry safe to "
+            "run blind; omitting it mints one and prints it. A refusal names the pool "
+            "and its class, the full arithmetic, the largest admissible request, the "
+            "holders and the pool file it priced the request from. "
+            "--override-disk-floor bypasses a ledger-only pool's live free-space "
+            "floor only and records itself in the row; it never reaches past the "
+            "summed budget, and a backed pool takes no override at all."
+        ),
+        epilog="examples:\n  wrkslots disk-pools reserve --pool cache --name lane-a --bytes 4000000000 --kind cache \\\n    --owner-identity lane-a --registry /srv/project --purpose 'task-123 cache' \\\n    --allocation-path /srv/cache/lane-a",
+        formatter_class=formatter,
+    )
+    _pool_arguments(pool_reserve, pool_required=True)
+    _pool_sale_arguments(pool_reserve)
+    pool_reserve.add_argument("--bytes", type=int, required=True, dest="nbytes", metavar="N", help="bytes to reserve; the pool file's numbers have no code defaults, so the caller states the need")
+    pool_reserve.add_argument("--allocation-path", metavar="PATH", help="absolute path the allocation will stand at; commit then requires it to exist, and a release can verify it gone")
+    pool_reserve.add_argument("--ceiling-bytes", type=int, metavar="N", help="this row's raise ceiling, between the request and the pool ceiling (default: the pool ceiling)")
+    pool_reserve.add_argument("--lease-seconds", type=int, metavar="N", help="lease length in seconds (default: the pool's lease_seconds)")
+    pool_reserve.add_argument("--incarnation-id", metavar="ID", help="32-hex incarnation id for the holder (default: minted)")
+    pool_reserve.add_argument("--override-disk-floor", action="store_true", help="bypass a ledger-only pool's live free-space floor, recorded in the row; never past the summed budget")
+    pool_reserve.add_argument("--reclaimable-build-output", action="store_true", help="record holder-clean build output: it shows as reclaimable, reserves no protection, and reconcile frees it at any time without an ask")
+    pool_reserve.set_defaults(handler=_cmd_disk_pools_reserve)
+    pool_commit = pool_actions.add_parser(
+        "commit",
+        help="move a reservation to live on proof that its allocation stands",
+        description=(
+            "Move one reservation to live where its recorded allocation path exists. "
+            "Committing a row that's already live re-judges the same proof and "
+            "returns it, so a recovery that can't tell how far a create got can "
+            "simply commit again. A backed row needs qgroup evidence this verb can't "
+            "gather and refuses by name, leaving the row reserved and counting."
+        ),
+        epilog="examples:\n  wrkslots disk-pools commit --pool cache --reservation lane-a",
+        formatter_class=formatter,
+    )
+    _pool_arguments(pool_commit, pool_required=True)
+    pool_commit.add_argument("--reservation", required=True, metavar="ID_OR_NAME", help="reservation id, or the name it was reserved under")
+    pool_commit.set_defaults(handler=_cmd_disk_pools_commit)
+    pool_release = pool_actions.add_parser(
+        "release",
+        help="return a reservation's bytes where the proof shows they came back",
+        description=(
+            "Remove one sidecar only where its bytes provably came back. "
+            "allocation-gone verifies the recorded path is absent, run-finished is a "
+            "gate row's own word that its run ended (a validate slot has a path, so it "
+            "proves the path gone instead), and qgroup-returned needs image evidence "
+            "this verb can't gather, so a backed row refuses by name and keeps "
+            "counting. --mark-pending-delete records the teardown first, which is "
+            "what leaves the bytes counted as pending return if this process dies "
+            "before the proof. Unproven releases refuse, and nothing here deletes an "
+            "allocation: removal stays with the tool that owns the bytes."
+        ),
+        epilog="examples:\n  wrkslots disk-pools release --pool cache --reservation lane-a --proof allocation-gone",
+        formatter_class=formatter,
+    )
+    _pool_arguments(pool_release, pool_required=True)
+    pool_release.add_argument("--reservation", required=True, metavar="ID_OR_NAME", help="reservation id, or the name it was reserved under")
+    pool_release.add_argument("--proof", required=True, choices=pooladmission.RELEASE_PROOFS, help="what proves the bytes came back")
+    pool_release.add_argument("--mark-pending-delete", action="store_true", help="record teardown as pending-delete before proving the return; pending bytes stay counted")
+    pool_release.set_defaults(handler=_cmd_disk_pools_release)
+    pool_grandfather = pool_actions.add_parser(
+        "grandfather",
+        help="record a legacy allocation at measured bytes plus headroom",
+        description=(
+            "Write one inventory row for an allocation that predates admission, at "
+            "its measured bytes plus the headroom allowance the owner set, with the "
+            "measurement and the pool's drain date recorded. The row lands even "
+            "where the pool is already over budget, after which new admission "
+            "refuses by name; grandfathered rows only shrink, and cleanup, rescue "
+            "and removal never need headroom they don't have. Ledger-only pools "
+            "alone take these rows, since legacy lanes drain beside a backed image "
+            "rather than inside it on a promise."
+        ),
+        epilog="examples:\n  wrkslots disk-pools grandfather --pool slots --name lane-a --measured-bytes 9000000 \\\n    --headroom-bytes 1000000 --owner-identity lane-a --registry /srv/project \\\n    --slot lane-a --purpose 'task-123 legacy' --allocation-path /srv/slots/lane-a",
+        formatter_class=formatter,
+    )
+    _pool_arguments(pool_grandfather, pool_required=True)
+    _pool_sale_arguments(pool_grandfather, kind_default="lane")
+    pool_grandfather.add_argument("--measured-bytes", type=int, required=True, metavar="N", help="measured allocated bytes of the legacy allocation")
+    pool_grandfather.add_argument("--headroom-bytes", type=int, required=True, metavar="N", help="the owner's headroom allowance above the measurement")
+    pool_grandfather.add_argument("--measured-at", metavar="TIMESTAMP", help="when the allocation was measured, as an ISO timestamp with a zone (default: now)")
+    pool_grandfather.add_argument("--allocation-path", required=True, metavar="PATH", help="absolute path the legacy allocation stands at")
+    pool_grandfather.set_defaults(handler=_cmd_disk_pools_grandfather)
+    pools.set_defaults(handler=_cmd_disk_pools_help, disk_pools_parser=pools)
 
     migrate = subparsers.add_parser(
         "migrate",
@@ -853,7 +1015,7 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         help="program to run boxed instead of the interactive shell, after a literal -- (default: SHELL -i)",
     )
     shell_command.set_defaults(handler=_cmd_shell_command)
-    for name in ("image", "worktrees-image", "reservation-image", "migrate", "run", "box", "sandbox", "limits", "shell-command"):
+    for name in ("image", "worktrees-image", "reservation-image", "disk-pools", "migrate", "run", "box", "sandbox", "limits", "shell-command"):
         _fill_help(subparsers.choices[name])
 
 
@@ -1089,6 +1251,386 @@ def _cmd_reservation_image_status(args: argparse.Namespace) -> int:
     for problem in problems:
         print(f"problem: {problem}")
     return 0
+
+
+def _pool_arguments(
+    parser: argparse.ArgumentParser, *, pool_required: bool = False
+) -> None:
+    parser.add_argument(
+        "--pool",
+        required=pool_required,
+        metavar="ID",
+        help="pool id from the pool file; one pool owns each ledger, so a client names the pool rather than a control directory" + ("" if pool_required else " (default: every pool in the file)"),
+    )
+    parser.add_argument("--pool-config", metavar="PATH", help="pool file to read instead of $DISK_POOLS_CONFIG or ~/.local/etc/host-limits/disk-pools.toml")
+    parser.add_argument("--format", choices=("human", "json"), default="human", help="human prints the summary a coordinator acts on; json prints the whole report, which is what another registry clients through (default: human)")
+
+
+def _pool_sale_arguments(
+    parser: argparse.ArgumentParser, *, kind_default: str | None = None
+) -> None:
+    parser.add_argument("--name", required=True, metavar="NAME", help="reservation name, at most 64 characters; a taken name refuses rather than selling the bytes twice")
+    parser.add_argument(
+        "--kind",
+        choices=reservations.KINDS_V2,
+        required=kind_default is None,
+        default=kind_default,
+        help="what the bytes are for" + (f" (default: {kind_default})" if kind_default else ""),
+    )
+    parser.add_argument("--owner-kind", choices=reservations.OWNER_KINDS, help="who holds the bytes (default: --kind)")
+    parser.add_argument("--owner-identity", required=True, metavar="TEXT", help="the holder as a coordinator would name it, on one line")
+    parser.add_argument("--registry", required=True, metavar="TEXT", help="which registry is asking, so a second registry's refusal names the first one plainly")
+    parser.add_argument("--agent", metavar="AGENT", help="agent holding the bytes, where one applies")
+    parser.add_argument("--slot", metavar="SLOT", help="slot holding the bytes, where one applies")
+    parser.add_argument("--run-id", metavar="ID", help="run id holding the bytes, where one applies")
+    parser.add_argument("--purpose", required=True, metavar="TEXT", help="one line naming the work, which refusals quote back to whoever they refuse")
+    parser.add_argument("--operation-id", metavar="ID", help="32-hex operation id; retrying the same operation with the same request returns the existing row (default: minted and printed)")
+
+
+_PoolResult = TypeVar("_PoolResult")
+
+
+def _pool_call(work: Callable[[], _PoolResult], *, locked: bool = True) -> _PoolResult:
+    """One pool call, with its lock rank recorded and refusals intact.
+
+    ``ReservationError`` isn't a ``Refusal`` the main handler would
+    catch, so the named text crosses here exactly as the core wrote
+    it, arithmetic, holders and remedy included.
+    """
+
+    from wrkslots import cli
+
+    try:
+        if not locked:
+            return work()
+        with cli._disk_pool_section():
+            return work()
+    except reservations.ReservationError as exc:
+        raise _refuse(str(exc)) from exc
+
+
+def _host_pool_file(
+    args: argparse.Namespace, *, required: bool = True
+) -> pooladmission.PoolFile | None:
+    explicit = getattr(args, "pool_config", None)
+    pool_file = _pool_call(
+        lambda: pooladmission.load_pool_file(explicit), locked=False
+    )
+    if pool_file is None and required:
+        raise _refuse(
+            "disk-pool-admission-not-enabled: no pool file at "
+            f"{pooladmission.pool_file_path(explicit)}, so this host sells "
+            "no disk-pool bytes; remedy: write the owner's pool file there, "
+            "or point --pool-config or $DISK_POOLS_CONFIG at one"
+        )
+    return pool_file
+
+
+def _selected_pools(
+    pool_file: pooladmission.PoolFile, args: argparse.Namespace
+) -> tuple[pooladmission.Pool, ...]:
+    wanted = getattr(args, "pool", None)
+    if wanted is None:
+        return pool_file.pools
+    pool = pool_file.pool(str(wanted))
+    if pool is None:
+        named = ", ".join(item.id for item in pool_file.pools) or "none"
+        raise _refuse(
+            f"disk-pool-unknown: {pool_file.path} (sha256={pool_file.sha256}) "
+            f"carries no pool {wanted!r}; it names {named}"
+        )
+    return (pool,)
+
+
+def _one_selected_pool(
+    args: argparse.Namespace,
+) -> tuple[pooladmission.PoolFile, pooladmission.Pool]:
+    pool_file = _host_pool_file(args)
+    assert pool_file is not None
+    (pool,) = _selected_pools(pool_file, args)
+    return pool_file, pool
+
+
+def _pool_owner(args: argparse.Namespace) -> dict[str, object]:
+    return _pool_call(
+        lambda: pooladmission.owner_record(
+            getattr(args, "owner_kind", None) or args.kind,
+            args.owner_identity,
+            args.registry,
+            agent=getattr(args, "agent", None),
+            slot=getattr(args, "slot", None),
+            run_id=getattr(args, "run_id", None),
+        ),
+        locked=False,
+    )
+
+
+def _reservation_id(pool: pooladmission.Pool, wanted: str) -> str:
+    """A reservation named by id or by name, refusing doubt by name."""
+
+    sidecars = _pool_call(
+        lambda: pooladmission.load_pool_sidecars(pool), locked=False
+    )
+    for sidecar in sidecars:
+        if sidecar.reservation_id == wanted:
+            return sidecar.reservation_id
+    named = [item for item in sidecars if item.name == wanted]
+    if len(named) == 1:
+        return named[0].reservation_id
+    if len(named) > 1:
+        raise _refuse(
+            f"reservation-operation-conflict: pool {pool.id} carries "
+            f"{len(named)} rows named {wanted!r}, so the name doesn't pick "
+            "one; remedy: pass the reservation id 'wrkslots disk-pools "
+            "status' shows"
+        )
+    raise _refuse(
+        f"reservation-sidecar-missing: pool {pool.id} carries no "
+        f"reservation {wanted!r}; 'wrkslots disk-pools status' shows "
+        "the holders"
+    )
+
+
+def _print_reservation(
+    args: argparse.Namespace,
+    pool: pooladmission.Pool,
+    sidecar: reservations.Sidecar,
+    verb: str,
+) -> int:
+    if getattr(args, "format", "human") == "json":
+        print(json.dumps({
+            "pool_id": pool.id,
+            "pool_class": pool.kind,
+            "reservation": reservations.sidecar_to_obj(sidecar),
+        }, indent=2, sort_keys=True))
+        return 0
+    kind = "backed" if pool.backed else "ledger-only, not backed"
+    print(
+        f"{verb} pool={pool.id} ({kind}) name={sidecar.name} "
+        f"state={sidecar.state} bytes={sidecar.bytes} "
+        f"reservation_id={sidecar.reservation_id} "
+        f"operation_id={sidecar.operation_id}"
+    )
+    return 0
+
+
+def _cmd_disk_pools_help(args: argparse.Namespace) -> int:
+    parser = args.disk_pools_parser
+    assert isinstance(parser, argparse.ArgumentParser)
+    parser.print_help()
+    return 0
+
+
+def _cmd_disk_pools_status(args: argparse.Namespace) -> int:
+    pool_file = _host_pool_file(args, required=False)
+    if pool_file is None:
+        path = pooladmission.pool_file_path(getattr(args, "pool_config", None))
+        if getattr(args, "format", "human") == "json":
+            print(json.dumps({
+                "enabled": False, "pool_file": str(path), "pools": [],
+            }, indent=2, sort_keys=True))
+        else:
+            print(
+                f"disk pool admission isn't enabled: no pool file at {path}"
+            )
+        return 0
+    reports = [
+        _pool_call(lambda: pooladmission.pool_status(pool), locked=False)
+        for pool in _selected_pools(pool_file, args)
+    ]
+    if getattr(args, "format", "human") == "json":
+        print(json.dumps({
+            "enabled": True,
+            "pool_file": str(pool_file.path),
+            "pool_file_sha256": pool_file.sha256,
+            "pools": reports,
+        }, indent=2, sort_keys=True))
+        return 0
+    print(f"pool file: {pool_file.path} sha256={pool_file.sha256}")
+    if not reports:
+        print("the pool file names no pools")
+    for report in reports:
+        kind = "backed" if report["backed"] else "ledger-only, not backed"
+        print(f"pool {report['id']} ({kind}) budget={report['budget_bytes']} committed={report['committed_bytes']} largest_admissible={report['largest_admissible_bytes']}")
+        print(f"  control={report['control_dir']} ceiling={report['ceiling_bytes']} default_lane={report['default_lane_bytes']} default_validate={report['default_validate_bytes']} lease_seconds={report['lease_seconds']}")
+        encumbrances = report["encumbrances"]
+        assert isinstance(encumbrances, dict)
+        print("  encumbrances: " + " ".join(f"{key}={value}" for key, value in encumbrances.items()))
+        if report["drain_date"] is not None:
+            print(f"  drain_date={report['drain_date']} free_path={report['free_path']} free={report['free_bytes']} free_floor={report['free_floor_bytes']}")
+        print(f"  pending_return={report['pending_return_bytes']} reclaimable_build_output={report['reclaimable_bytes']}")
+        holders = report["holder_lines"]
+        assert isinstance(holders, list)
+        for holder in holders:
+            print(f"  holder: {holder}")
+        if not holders:
+            print("  holders: none")
+        for label in ("expired_asks", "problems"):
+            rows = report[label]
+            assert isinstance(rows, list)
+            for row in rows:
+                print(f"  {'ask' if label == 'expired_asks' else 'problem'}: {row}")
+    return 0
+
+
+def _cmd_disk_pools_reconcile(args: argparse.Namespace) -> int:
+    apply = bool(getattr(args, "apply", False))
+    pool_file = _host_pool_file(args, required=False)
+    if pool_file is None:
+        path = pooladmission.pool_file_path(getattr(args, "pool_config", None))
+        if getattr(args, "format", "human") == "json":
+            print(json.dumps({
+                "enabled": False, "apply": apply,
+                "pool_file": str(path), "pools": [],
+            }, indent=2, sort_keys=True))
+        else:
+            print(
+                f"disk pool admission isn't enabled: no pool file at {path}"
+            )
+        return 0
+    from wrkslots import cli
+
+    extra: set[str] = set()
+    for operation in getattr(args, "known_operation_id", None) or ():
+        if re.fullmatch(r"[0-9a-f]{32}", str(operation)) is None:
+            raise _refuse(
+                f"disk-pool-operation-id-malformed: --known-operation-id "
+                f"{operation!r} is not a 32-hex operation id; reconcile "
+                "sold nothing and freed nothing"
+            )
+        extra.add(str(operation))
+    # Scan every selected pool before applying any of them, so an
+    # unreadable project beside a healthy pool can't leave the healthy
+    # pool reconciled and the other one silently assumed journal-free.
+    selected = _selected_pools(pool_file, args)
+    known_by_pool = {
+        pool.id: cli._pool_journal_operation_ids(pool) | frozenset(extra)
+        for pool in selected
+    }
+    judged = [
+        {
+            "pool_id": pool.id,
+            "pool_class": pool.kind,
+            "known_operation_ids": sorted(known_by_pool[pool.id]),
+            "rows": _pool_call(
+                lambda: pooladmission.reconcile(
+                    pool, apply=apply,
+                    known_operation_ids=known_by_pool[pool.id],
+                ),
+                locked=apply,
+            ),
+        }
+        for pool in selected
+    ]
+    if getattr(args, "format", "human") == "json":
+        print(json.dumps({
+            "enabled": True, "apply": apply,
+            "pool_file": str(pool_file.path),
+            "pool_file_sha256": pool_file.sha256,
+            "pools": judged,
+        }, indent=2, sort_keys=True))
+        return 0
+    print(
+        f"{'reconciled' if apply else 'dry run, nothing changed'}: "
+        f"{pool_file.path} sha256={pool_file.sha256}"
+    )
+    for entry in judged:
+        kind = (
+            "backed" if entry["pool_class"] == "backed"
+            else "ledger-only, not backed"
+        )
+        print(f"pool {entry['pool_id']} ({kind})")
+        rows = entry["rows"]
+        assert isinstance(rows, list)
+        if not rows:
+            print("  no reservations")
+        for row in rows:
+            assert isinstance(row, dict)
+            print(
+                f"  {row['action']} {row['name']} state={row['state']} "
+                f"bytes={row['bytes']} applied={row['applied']}: {row['reason']}"
+            )
+    if not apply:
+        print("rerun with --apply to free the rows the evidence proves stranded")
+    return 0
+
+
+def _cmd_disk_pools_reserve(args: argparse.Namespace) -> int:
+    _pool_file, pool = _one_selected_pool(args)
+    owner = _pool_owner(args)
+    operation_id = getattr(args, "operation_id", None) or uuid.uuid4().hex
+    sidecar = _pool_call(lambda: pooladmission.reserve(
+        pool,
+        name=args.name,
+        nbytes=args.nbytes,
+        kind=args.kind,
+        owner=owner,
+        purpose=args.purpose,
+        operation_id=operation_id,
+        incarnation_id=getattr(args, "incarnation_id", None),
+        allocation_path=getattr(args, "allocation_path", None),
+        ceiling_bytes=getattr(args, "ceiling_bytes", None),
+        lease_seconds=getattr(args, "lease_seconds", None),
+        override_disk_floor=bool(getattr(args, "override_disk_floor", False)),
+        reclaimable_build_output=bool(
+            getattr(args, "reclaimable_build_output", False)
+        ),
+    ))
+    return _print_reservation(args, pool, sidecar, "reserved")
+
+
+def _cmd_disk_pools_commit(args: argparse.Namespace) -> int:
+    _pool_file, pool = _one_selected_pool(args)
+    reservation_id = _reservation_id(pool, args.reservation)
+    sidecar = _pool_call(lambda: pooladmission.commit(pool, reservation_id))
+    return _print_reservation(args, pool, sidecar, "live")
+
+
+def _cmd_disk_pools_release(args: argparse.Namespace) -> int:
+    _pool_file, pool = _one_selected_pool(args)
+    reservation_id = _reservation_id(pool, args.reservation)
+
+    def work() -> reservations.Sidecar:
+        if getattr(args, "mark_pending_delete", False):
+            pooladmission.mark_pending_delete(pool, reservation_id)
+        return pooladmission.release(
+            pool, reservation_id, proof=args.proof
+        )
+
+    return _print_reservation(args, pool, _pool_call(work), "released")
+
+
+def _cmd_disk_pools_grandfather(args: argparse.Namespace) -> int:
+    _pool_file, pool = _one_selected_pool(args)
+    owner = _pool_owner(args)
+    measured_at: float | None = None
+    raw_measured = getattr(args, "measured_at", None)
+    if raw_measured is not None:
+        try:
+            parsed = datetime.datetime.fromisoformat(str(raw_measured))
+        except ValueError:
+            raise _refuse(
+                f"--measured-at {raw_measured!r} isn't an ISO timestamp"
+            ) from None
+        if parsed.tzinfo is None:
+            raise _refuse(
+                f"--measured-at {raw_measured!r} carries no zone, so it "
+                "doesn't name one instant"
+            )
+        measured_at = parsed.timestamp()
+    sidecar = _pool_call(lambda: pooladmission.record_grandfathered(
+        pool,
+        name=args.name,
+        measured_bytes=args.measured_bytes,
+        headroom_bytes=args.headroom_bytes,
+        owner=owner,
+        purpose=args.purpose,
+        operation_id=getattr(args, "operation_id", None) or uuid.uuid4().hex,
+        allocation_path=args.allocation_path,
+        measured_at=measured_at,
+        kind=args.kind,
+    ))
+    return _print_reservation(args, pool, sidecar, "grandfathered")
 
 
 def _cmd_wt_image_create(args: argparse.Namespace) -> int:

@@ -221,6 +221,15 @@ lowest threshold. Follow the refusal's `audit` and `clean-caches` commands first
 floor stop builds, preserve or publish work, and reclaim space immediately. The override never
 bypasses the emergency floor.
 
+Where a host pool file (`~/.local/etc/host-limits/disk-pools.toml`, #3485
+backed-production-admission) covers the project, create also admits against that pool's summed
+reservations, and its refusal names the arithmetic and the holders: retire a reservation, wait
+for pending return, or ask for a budget decision, since `--override-disk-floor` bypasses only a
+ledger-only pool's live free floor. An absent file means admission isn't enabled. `wrkslots
+disk-pools status` reads the ledger without a project, and `disk-pools reconcile` is a dry run
+until you pass `--apply`. Holder-clean build output is always reclaimable and carries no
+reservation protection, so don't ask its owner before reclaiming it.
+
 ## Replace a checkpoint handoff with the final one (interim coordinator recipe)
 
 `write-handoff` publishes an immutable, generation-bound sidecar; there is no checkpoint/final

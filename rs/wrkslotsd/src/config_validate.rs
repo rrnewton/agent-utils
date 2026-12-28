@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.30.3";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.31.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// The release whose readers understand `planned.attach_existing` in a
@@ -1490,15 +1490,82 @@ fn reservation_sidecars_detail(control: &Path) -> Option<String> {
     }
 }
 
-/// The S1 Rust writer gate (#2814): a mutating, run, shell, image,
-/// or removal verb refuses a project whose reservation image
-/// applies on this host, or which carries reservation bind records
-/// with or without the key. Readers keep working. The refusal is
-/// project-wide, not slot-scoped, until Rust writes reservations:
-/// a writer that cannot see the second image must not heal binds,
-/// reap strays, or remove rows around it.
+/// Where Python's `pool_file_path` looks for the host disk-pool
+/// file (#3485): `$DISK_POOLS_CONFIG` where it's set and nonempty,
+/// with a leading `~/` expanded as Python expands it, and otherwise
+/// the fixed path under the user's home. Split from the environment
+/// so the cases are testable without mutating it.
+fn disk_pool_path(
+    configured: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(value) = configured.filter(|value| !value.is_empty()) {
+        if let Some(rest) = value.to_str().and_then(|text| text.strip_prefix("~/")) {
+            return home.map(|home| home.join(rest));
+        }
+        return Some(PathBuf::from(value));
+    }
+    home.map(|home| {
+        home.join(".local")
+            .join("etc")
+            .join("host-limits")
+            .join("disk-pools.toml")
+    })
+}
+
+/// Why a standing disk-pool file refuses a Rust writer (#3485), or
+/// None where the path is provably absent. Rust doesn't parse the
+/// file, and pool rows live wherever each pool's `control_dir` says
+/// rather than under the project's control, so this can't tell
+/// whether a pool covers the project at hand. That's why the gate
+/// is deliberately blunt: any standing file, malformed or not,
+/// refuses every project on the host, and a home that can't be
+/// resolved isn't read as absence either. Python alone admits
+/// against the ledger, so a writer that can't see the sum must not
+/// create, remove, or recycle around it. Readers keep working, and
+/// they still say nothing about pools.
+fn disk_pool_file_detail_at(path: Option<&Path>) -> Option<String> {
+    let Some(path) = path else {
+        return Some(
+            "the home directory cannot be resolved, so the disk-pool file's absence \
+             cannot be proven"
+                .to_owned(),
+        );
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(format!("{} cannot be read ({error})", path.display())),
+        Ok(_) => Some(format!(
+            "the disk-pool file {} stands on this host, which this edition does not parse",
+            path.display()
+        )),
+    }
+}
+
+fn disk_pool_file_detail() -> Option<String> {
+    let path = disk_pool_path(std::env::var_os("DISK_POOLS_CONFIG"), user_home());
+    disk_pool_file_detail_at(path.as_deref())
+}
+
+/// The S1 Rust writer gate (#2814), widened for disk pools (#3485):
+/// a mutating, run, shell, image, or removal verb refuses where a
+/// disk-pool file stands on this host at all, and it likewise
+/// refuses a project whose reservation image applies here or which
+/// carries reservation bind records with or without the key. The
+/// pool refusal is host-wide and doesn't parse the file, for the
+/// reason `disk_pool_file_detail_at` gives. Readers keep working.
+/// The refusal is project-wide, not slot-scoped, until Rust writes
+/// reservations: a writer that cannot see the second image or the
+/// pool ledger must not heal binds, reap strays, or remove rows
+/// around either.
 fn reservation_writer_refusal(configured: bool, control: &Path) -> Option<String> {
     let verb = RESERVATION_WRITER_VERB.with(|cell| cell.get())?;
+    if let Some(detail) = disk_pool_file_detail() {
+        return Some(format!(
+            "disk-pool-rust-refused: {verb} stays with the Python edition while {detail}; \
+             state: nothing was written. remedy: run the Python wrkslots on this host"
+        ));
+    }
     let detail = if configured {
         "reservation_image is configured on this host".to_owned()
     } else {
@@ -3840,6 +3907,43 @@ mod tests {
             let detail = reservation_records_detail(&dir).expect(text);
             assert!(detail.contains("malformed"), "{text}: {detail}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_standing_disk_pool_file_refuses_writers_unparsed() {
+        // #3485: pool rows live wherever control_dir says, so the
+        // project-control checks above can't see them. Presence
+        // alone gates the writer, malformed included, and only a
+        // provably absent path is absence.
+        let home = PathBuf::from("/srv/home");
+        assert_eq!(
+            disk_pool_path(None, Some(home.clone())),
+            Some(home.join(".local/etc/host-limits/disk-pools.toml"))
+        );
+        assert_eq!(
+            disk_pool_path(Some(std::ffi::OsString::new()), Some(home.clone())),
+            Some(home.join(".local/etc/host-limits/disk-pools.toml"))
+        );
+        assert_eq!(
+            disk_pool_path(Some(std::ffi::OsString::from("~/pools.toml")), Some(home)),
+            Some(PathBuf::from("/srv/home/pools.toml"))
+        );
+        assert_eq!(
+            disk_pool_path(Some(std::ffi::OsString::from("/srv/pools.toml")), None),
+            Some(PathBuf::from("/srv/pools.toml"))
+        );
+        assert_eq!(disk_pool_path(None, None), None);
+        assert!(disk_pool_file_detail_at(None).is_some());
+
+        let dir = std::env::temp_dir().join(format!("wrkslots-disk-pools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("disk-pools.toml");
+        assert_eq!(disk_pool_file_detail_at(Some(&path)), None);
+        std::fs::write(&path, "this is not a pool file").unwrap();
+        let detail = disk_pool_file_detail_at(Some(&path)).expect("standing file");
+        assert!(detail.contains("does not parse"), "{detail}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
