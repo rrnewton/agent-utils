@@ -3420,6 +3420,25 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     blocked_id: None,
                 })
             }
+            // The same bound also covers the pane lookups around the target lock. Cut there, the
+            // drain learned nothing about the pane or the lock, so the send looks again (#700).
+            Some(limit)
+                if lock_runtime.cancelled()
+                    && error
+                        .to_string()
+                        .contains("Herdr control operation was cancelled") =>
+            {
+                AgentError::Pending(UndeliveredMessage {
+                    message: format!(
+                        "{PROBE_CUT_SHORT} of {}s; nothing was typed: {error}",
+                        limit.as_secs_f64()
+                    ),
+                    message_id: String::new(),
+                    artifact: root.to_path_buf(),
+                    still_queued: true,
+                    blocked_id: None,
+                })
+            }
             _ => error,
         }
     };
@@ -7705,6 +7724,8 @@ const CANCELLED_WAITING_QUEUE_LOCK: &str =
     "cancelled while waiting for a lock of queue; nothing was typed";
 /// The words a drain uses when another holder kept the queue or pane lock past its bound.
 const LOCK_BOUND_HELD: &str = "stayed held for the drain's";
+/// The words a drain uses when a slow Herdr, not another holder, used up its lock bound.
+const PROBE_CUT_SHORT: &str = "looking up the pane took longer than the drain's lock bound";
 
 /// What a wait for a pane's host-wide target lock calls itself in its error
 /// ("cancelled while waiting to lock interactive-agent target: ..."), so a drain names that lock
@@ -7716,7 +7737,17 @@ const TARGET_LOCK_WAIT: &str = "interactive-agent target";
 /// type the prompt (#703 send-lock-free-wait). A blocked pane, a refused paste or an open
 /// dialog is not retried: it needs someone's attention.
 pub(crate) fn pending_retryable(detail: &str) -> bool {
-    detail.contains(NOT_READY) || detail.contains(LOCK_BOUND_HELD)
+    detail.contains(NOT_READY)
+        || detail.contains(LOCK_BOUND_HELD)
+        || detail.contains(PROBE_CUT_SHORT)
+}
+
+/// Whether `next`, the outcome of a later probe, only says that it was cut short, while `known`
+/// already names a lock another sender held: then `known` stays the reason (#700).
+pub(crate) fn known_reason_stands(known: &str, next: &str) -> bool {
+    known.contains(LOCK_BOUND_HELD)
+        && next.contains(PROBE_CUT_SHORT)
+        && !next.contains(LOCK_BOUND_HELD)
 }
 
 /// Why a prompt is pending, as a structured decision for callers that would
@@ -7727,8 +7758,9 @@ pub(crate) fn pending_retryable(detail: &str) -> bool {
 pub(crate) enum PendingReason {
     /// The pane was not ready yet: a busy pane, the one reason to interrupt.
     NotReady,
-    /// Another holder kept a lock past its bound, or a drain yielded to a
-    /// priority waiter: interrupting the turn cannot help and must not fire.
+    /// Another holder kept a lock past its bound, a drain yielded to a
+    /// priority waiter, or the bound ran out in a slow Herdr call, which says
+    /// nothing about the pane: interrupting the turn cannot help and must not fire.
     LockWait,
     /// Anything else (a blocked pane, a refused paste, an open dialog): a
     /// person's attention, not an interrupt.
@@ -7756,6 +7788,7 @@ pub(crate) fn classify_pending(detail: &str) -> PendingReason {
     if detail.contains(LOCK_BOUND_HELD)
         || detail.contains(LOCKED_BY_ANOTHER_OPERATION)
         || detail.contains(YIELDING_TO_A_PRIORITY_WAITER)
+        || detail.contains(PROBE_CUT_SHORT)
     {
         return PendingReason::LockWait;
     }
@@ -10132,6 +10165,7 @@ pub(crate) fn classify_blocked(detail: &str) -> BlockedReason {
     }
     if lower.contains(NOT_READY)
         || lower.contains("stayed held for the drain")
+        || detail.contains(PROBE_CUT_SHORT)
         || lower.contains("deadline passed")
         || lower.contains("cancelled before")
         || lower.contains("waits for the agent")

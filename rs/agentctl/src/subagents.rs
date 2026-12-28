@@ -12058,6 +12058,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 )
             };
             match attempt {
+                Err(AgentError::Pending(next))
+                    if agent::known_reason_stands(&pending.message, &next.message) => {}
                 Err(AgentError::Pending(next)) => pending = next,
                 other => return other,
             }

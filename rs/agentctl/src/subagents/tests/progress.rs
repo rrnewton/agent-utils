@@ -1339,6 +1339,62 @@ fn a_wrapped_cancelled_target_lock_past_the_total_presses_no_escape() {
 }
 
 #[test]
+fn a_herdr_slower_than_the_lock_bound_is_asked_again() {
+    // #700: the lock bound also ends the pane lookups around the target lock. A look cut short
+    // there used to end the send at once, with most of its deadline left.
+    let fixture = Fixture::new();
+    fixture.use_pane("slow-lookup-700");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "idle", "• done\n\n» Ask Codex to do anything\n");
+    let bound = Duration::from_millis(200);
+    let slow = Arc::new(AtomicU64::new(3));
+    let left = slow.clone();
+    *fixture.client.on_panes.lock().unwrap() = Some(Box::new(move || {
+        let slow_ones = left.load(Ordering::Relaxed);
+        if slow_ones > 0 {
+            left.store(slow_ones - 1, Ordering::Relaxed);
+            std::thread::sleep(bound * 2);
+        }
+    }));
+    let sent = manager.send(
+        "worker",
+        "after a slow lookup",
+        DrainOptions {
+            ready_timeout: Duration::from_secs(60),
+            deadline: Some(Duration::from_secs(60)),
+            lock_timeout: Some(bound),
+            ..DrainOptions::default()
+        },
+    );
+    *fixture.client.on_panes.lock().unwrap() = None;
+    assert_eq!(slow.load(Ordering::Relaxed), 0, "every slow lookup was met");
+    let sent = sent.expect("a later look found the pane");
+    assert_eq!(sent.outcome, agent::QueueOutcome::Delivered);
+}
+
+#[test]
+fn a_look_cut_short_never_replaces_a_known_held_lock() {
+    // #700: the last look of a send often ends inside a Herdr call, and its words then hid the
+    // held lock the looks before it had found.
+    let held = "the pane's host-wide target lock stayed held for the drain's 0.05s lock bound";
+    let cut = "looking up the pane took longer than the drain's lock bound of 0.05s";
+    let busy = "worker did not become idle/done within 5s";
+    assert!(agent::known_reason_stands(held, cut));
+    for (known, next) in [
+        (held, held),
+        (held, busy),
+        (busy, cut),
+        (cut, cut),
+        (cut, held),
+    ] {
+        assert!(!agent::known_reason_stands(known, next), "{known} / {next}");
+    }
+    // A cut look proves no busy pane: look again, press nothing.
+    assert!(agent::pending_retryable(cut));
+    assert_eq!(agent::classify_pending(cut), agent::PendingReason::LockWait);
+}
+
+#[test]
 fn an_urgent_send_on_a_held_target_lock_past_the_registry_deadline_refuses_as_a_lock_wait() {
     // #2683 d8 MUST 1: another sender holds the pane's target lock while
     // the registry's 1 s send deadline bounds the urgent probe loop; each

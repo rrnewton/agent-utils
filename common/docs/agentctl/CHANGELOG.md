@@ -17,6 +17,14 @@ again.
 
 ## [Unreleased]
 
+## [0.54.5] - 2026-12-28
+
+### Fixed
+
+- A send with a lock timeout no longer gives up when looking up the pane in Herdr takes longer
+  than that timeout (#700). It looks again until its own deadline, and it keeps naming a lock it
+  found held instead of the last, unfinished look.
+
 ## [0.54.4] - 2026-12-27
 
 ### Fixed
