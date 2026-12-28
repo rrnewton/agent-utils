@@ -954,6 +954,172 @@ async fn a_slack_count_since_an_instant_reads_that_window_and_nothing_older() {
     );
 }
 
+/// `#3468`: hidden system traffic doesn't spend a native range count's cap.
+///
+/// Weekly roots stand at both ends of a ten-row span, with a transcript root and a placeholder
+/// inside it, and the caps sit where a gate and a subtraction part ways. The deployment has a
+/// store but no message cache, and the store starts empty, so the first count can class the
+/// roots only from the fixed titles standing in the rows it read itself. Main carries each
+/// answered thread's root alone, transcripts keep counting, and placeholders keep spending the
+/// cap because they're rows this reader may see. Both seen ids stay raw, so either end may be
+/// the hidden root the walk actually reached.
+#[tokio::test]
+async fn a_slack_range_count_reads_past_hidden_roots_instead_of_subtracting_them() {
+    let mut state = FakeState::default();
+    let mut list: Vec<Value> = (0..5)
+        .map(|i| profiled(&ts(i, 0), "UADA00001", "Ada", &format!("old {i}")))
+        .collect();
+    let weekly = |state: &mut FakeState, seconds: i64, week: &str| {
+        let title = vibe_talk::system_threads::glossary_definition_title(week);
+        let mut root = profiled(&ts(seconds, 0), "UVIBETALK", "vibe-talk", &title);
+        thread(
+            state,
+            SLACK_CH,
+            &mut root,
+            &[
+                (
+                    ts(seconds, 100_000),
+                    "Definition request: what does moonbase mean here?".to_owned(),
+                ),
+                (
+                    ts(seconds, 200_000),
+                    "Definition answer: moonbase is the nightly cache sweep.".to_owned(),
+                ),
+            ],
+        );
+        root
+    };
+    list.push(weekly(&mut state, 10_000, "2026-09-13"));
+    list.push(profiled(
+        &ts(10_001, 0),
+        "UADA00001",
+        "Ada",
+        "ordinary first",
+    ));
+    let mut trace = profiled(
+        &ts(10_002, 0),
+        "UAGENT001",
+        "coding agent",
+        "liaison main session trace, 2026-09-20 ET",
+    );
+    thread(
+        &mut state,
+        SLACK_CH,
+        &mut trace,
+        &[(ts(10_002, 100_000), "thinking about the sweep".to_owned())],
+    );
+    list.push(trace);
+    list.push(profiled(
+        &ts(10_003, 0),
+        "UAGENT001",
+        "coding agent",
+        "Working…",
+    ));
+    list.extend(
+        (10_004..10_009).map(|i| profiled(&ts(i, 0), "UADA00001", "Ada", &format!("ordinary {i}"))),
+    );
+    list.push(weekly(&mut state, 10_009, "2026-09-20"));
+    state.history.insert(SLACK_CH.to_owned(), list);
+    let fake = Fake::start(state, 20).await;
+    let deployment = slack_deployment(&fake);
+    assert!(
+        !deployment.message_cache.cache_open(),
+        "this proof needs rows the provider read, not a copy"
+    );
+    assert!(
+        deployment
+            .store
+            .system_threads(&slack_channel())
+            .await
+            .expect("system rows")
+            .is_empty(),
+        "the store already classed a thread, so a title wouldn't be what's tested"
+    );
+    let router = vibe_talk::http::router(deployment);
+    let base = format!(
+        "/api/v1/channels/{SLACK_CH}/count?since={}",
+        iso(slack_ms(10_000))
+    );
+    let history = |fake: &Fake| fake.calls("conversations.history");
+
+    // Eight rows are visible. At a cap of exactly eight the first step reads eight raw rows,
+    // one of them the newest weekly root, so a gate asks for one more and reaches every visible
+    // row. Subtracting the root afterwards would stop after that first call with six counted.
+    let calls = history(&fake);
+    let (status, body) = get(&router, &format!("{base}&cap=8")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["counted"], 7,
+        "six ordinary rows and the trace root: {body}"
+    );
+    assert_eq!(
+        body["noise"], 1,
+        "the placeholder still spends the cap: {body}"
+    );
+    assert_eq!(
+        body["at_least"], true,
+        "the visible ceiling stopped it with the oldest root unread: {body}"
+    );
+    assert_eq!(body["oldest_seen"], slack_id(&ts(10_001, 0)), "{body}");
+    assert_eq!(
+        body["newest_seen"],
+        slack_id(&ts(10_009, 0)),
+        "newest_seen is raw and may be hidden: {body}"
+    );
+    assert_eq!(history(&fake) - calls, 2, "the gate read one step further");
+
+    // One more visible row of ceiling lets the second step reach the oldest weekly root, and
+    // Slack then proves the window exhausted. A subtraction would never make that call, so it
+    // would leave at_least standing for a span the count could have finished.
+    let calls = history(&fake);
+    let (status, body) = get(&router, &format!("{base}&cap=9")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counted"], 7, "{body}");
+    assert_eq!(body["noise"], 1, "{body}");
+    assert_eq!(
+        body["at_least"], false,
+        "Slack said has_more: false: {body}"
+    );
+    assert_eq!(
+        body["oldest_seen"],
+        slack_id(&ts(10_000, 0)),
+        "oldest_seen is raw at this end too: {body}"
+    );
+    assert_eq!(body["newest_seen"], slack_id(&ts(10_009, 0)), "{body}");
+    assert_eq!(history(&fake) - calls, 2, "nine raw rows, then the root");
+
+    // Shown, the same ceiling of nine is spent by the nine newest raw rows, so the count stops
+    // in one call and says it's a floor. Only the flag changed between these two answers.
+    let calls = history(&fake);
+    let (status, body) = get(&router, &format!("{base}&cap=9&include_system=true")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["counted"], 8,
+        "the newest weekly root counts now: {body}"
+    );
+    assert_eq!(body["noise"], 1, "{body}");
+    assert_eq!(body["at_least"], true, "{body}");
+    assert_eq!(body["oldest_seen"], slack_id(&ts(10_001, 0)), "{body}");
+    assert_eq!(body["newest_seen"], slack_id(&ts(10_009, 0)), "{body}");
+    assert_eq!(history(&fake) - calls, 1, "shown rows spend the cap");
+
+    // And with room for all ten, the flagged count is exact: both roots, the trace root, and
+    // the ordinary work, with no reply from any thread in a Main range.
+    let calls = history(&fake);
+    let (status, body) = get(&router, &format!("{base}&cap=10&include_system=true")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counted"], 9, "{body}");
+    assert_eq!(body["noise"], 1, "{body}");
+    assert_eq!(body["at_least"], false, "{body}");
+    assert_eq!(body["oldest_seen"], slack_id(&ts(10_000, 0)), "{body}");
+    assert_eq!(history(&fake) - calls, 1);
+    assert_eq!(
+        fake.calls("conversations.replies"),
+        0,
+        "a Main range count never opens a thread"
+    );
+}
+
 /// remote-ops-audit W10: `/page` through a span with an end on Slack reads the span, never what
 /// came after it. Before, each step read from `since` to now — up to ten pages and then narrowing
 /// probes — and trimmed the rest away.

@@ -268,6 +268,7 @@ const THREADS: [&str; 2] = ["spaces/A/threads/runner", "spaces/A/threads/cache"]
 
 fn message(id: &str, content: &str) -> Message {
     Message {
+        system: None,
         edited_timestamp: None,
         thread: None,
         id: MessageId(id.to_owned()),

@@ -58,6 +58,7 @@ use crate::model::{ChannelId, Message, MessageId};
 use crate::own_read::{Accounts, Choice};
 use crate::store::{
     merge_system_thread, now_ms, StateStore, StoreError, SystemThreadRecord, SystemThreadRow,
+    TranscriptThreadRow,
 };
 use crate::system_threads::{
     definition_week_of_root, definition_week_of_summary, held_name_of_summary, HeldNameObservation,
@@ -136,6 +137,29 @@ impl Excluded {
     }
 }
 
+/// Everything one channel's copy can teach a classification, in the shape
+/// [`Classification::observe_copy_evidence`] takes it (`#3468`).
+///
+/// Tuples and summaries rather than the cache's own types, as the joins and
+/// the carried transcript classes already were: this module stays free of
+/// cache types, and the running server and the cache-only CLI can each
+/// hand over what their own read of the file found without either one
+/// inventing a second feeding order.
+pub(crate) struct CopyEvidence<'a> {
+    /// Whole roots whose text might be either fixed title, the weekly
+    /// roots first.
+    pub(crate) candidates: &'a [Message],
+    /// The plausible held names as summaries a classifier can judge, each
+    /// beside the root id its record names — a rootless summary can't
+    /// carry that id, and the join shouldn't be lost with the root's text.
+    pub(crate) held_names: &'a [(ThreadSummary, Option<MessageId>)],
+    /// The transcript classes whole rows carry, as `(thread_id, class)`.
+    pub(crate) transcripts: &'a [(String, ThreadClass)],
+    /// The `(thread_id, root_id)` joins the thread records and the classed
+    /// rows name.
+    pub(crate) joins: &'a [(String, MessageId)],
+}
+
 /// One channel's classifications: what the store stood behind when it was
 /// loaded, plus whatever the messages and summaries observed since taught
 /// it.
@@ -164,10 +188,8 @@ pub struct Classification {
     /// has forgotten which week it was for. It never persists on its own,
     /// because there's no thread to record, and the moment anything names
     /// both halves — a reply, a summary, a cache record — the ordinary row
-    /// takes over. A shown one can't carry the wire stamp either, since that
-    /// stamp lives inside the thread record the provider hasn't given it;
-    /// hidden, noise and read state still treat it as infrastructure, which
-    /// is the half that matters. One may stand beside an unsurfaced
+    /// takes over. A shown one carries its wire stamp on the message itself
+    /// (`#3468`), since it has no thread record to carry one. One may stand beside an unsurfaced
     /// validated row that no weaker sighting may fill in, since that row
     /// can't answer for a bare copy of its root; it never stands beside a
     /// surfaced one.
@@ -247,6 +269,29 @@ impl Classification {
             Err(StoreError::Unavailable(_)) => return Ok(Self::empty(channel)),
             Err(error) => return Err(error),
         };
+        Ok(Self::from_rows(channel, transcripts, system))
+    }
+
+    /// One channel's classification from rows the caller already holds
+    /// (`#3468`): [`Self::load`]'s placing, for a reader that took the
+    /// rows from the store file read-only rather than through a
+    /// [`StateStore`].
+    ///
+    /// The cache-only CLI is that reader. Opening the store the way the
+    /// server does would create and migrate a file a local reader has no
+    /// business touching, so the CLI reads the additive tables as they
+    /// stand and hands the rows here. Placing them in one place is what
+    /// keeps the system veto over a transcript class — and every other
+    /// rule `place` states — the same offline as it is on the server. The
+    /// caller owes this channel's rows alone; a row for another channel
+    /// would class its thread here, since nothing in the view rechecks
+    /// where a row came from.
+    #[must_use]
+    pub(crate) fn from_rows(
+        channel: &ChannelId,
+        transcripts: Vec<TranscriptThreadRow>,
+        system: Vec<SystemThreadRow>,
+    ) -> Self {
         let mut classification = Self::empty(channel);
         classification.transcripts = transcripts
             .into_iter()
@@ -255,7 +300,19 @@ impl Classification {
         for row in system {
             classification.place(row);
         }
-        Ok(classification)
+        classification
+    }
+
+    /// Every thread this view already knows, of any class: what a resolver
+    /// asks the copy for joins about (`#3468`), since a thread only a store
+    /// row names may have its root named by a record alone.
+    #[must_use]
+    pub(crate) fn known_thread_ids(&self) -> Vec<String> {
+        self.system_thread_ids()
+            .into_iter()
+            .chain(self.surfaced_thread_ids())
+            .chain(self.transcript_thread_ids())
+            .collect()
     }
 
     /// The classification one message needs, by point lookup (`#3453`).
@@ -874,6 +931,64 @@ impl Classification {
         Ok(())
     }
 
+    /// Teach this view everything one channel's copy proved, in the one
+    /// order that order can go in (`#3468`, the server resolver's sequence
+    /// from `#3470`).
+    ///
+    /// Joins first, so a threadless candidate promotes as it's observed;
+    /// summaries before candidates, as a page teaches, with the held
+    /// names' own joins right after their summaries; the carried
+    /// transcript classes after both, and joins again at the end for a
+    /// rootless summary whose root only the record names. That middle step
+    /// is the load-bearing one. System evidence has to land first, because
+    /// the classification refuses a transcript class for a thread holding
+    /// a system row, surfaced included, and teaching the classes earlier
+    /// would write the transcript row the veto exists to prevent.
+    /// Surfacing runs after this whole base, in the caller, so a thread
+    /// that holds both classes still comes back ordinary once the owner
+    /// joins it.
+    ///
+    /// The sequence lives here rather than in each resolver because the
+    /// cache-only CLI resolves the same view offline, and two copies of a
+    /// load-bearing order are two chances for one of them to drift into
+    /// showing infrastructure the other hides. `record: false` never
+    /// touches the store, as everywhere else here, which is what lets a
+    /// reader holding no store at all pass a disabled one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::observe_thread_root`]: recording degrades to memory.
+    pub(crate) async fn observe_copy_evidence(
+        &mut self,
+        store: &dyn StateStore,
+        evidence: &CopyEvidence<'_>,
+        record: bool,
+    ) -> Result<(), StoreError> {
+        self.observe_thread_roots(store, evidence.joins, record)
+            .await?;
+        let summaries: Vec<ThreadSummary> = evidence
+            .held_names
+            .iter()
+            .map(|(summary, _)| summary.clone())
+            .collect();
+        self.observe_summaries(store, &summaries, record).await?;
+        let named: Vec<(String, MessageId)> = evidence
+            .held_names
+            .iter()
+            .filter_map(|(summary, root)| root.clone().map(|root| (summary.id.clone(), root)))
+            .collect();
+        self.observe_thread_roots(store, &named, record).await?;
+        if !evidence.candidates.is_empty() {
+            self.observe_messages(store, evidence.candidates, record)
+                .await?;
+        }
+        self.observe_transcripts(store, evidence.transcripts, record)
+            .await?;
+        self.observe_thread_roots(store, evidence.joins, record)
+            .await?;
+        Ok(())
+    }
+
     /// Teach this view the system stamp on a copy the live hub holds, in
     /// memory alone (`#3470`).
     ///
@@ -910,7 +1025,7 @@ impl Classification {
         let Some(thread) = &message.thread else {
             return Ok(());
         };
-        let Some(system) = thread.system.clone() else {
+        let Some(system) = message.system.clone().or_else(|| thread.system.clone()) else {
             return Ok(());
         };
         let root = if thread.is_root {
@@ -1682,6 +1797,10 @@ impl Classification {
     /// own root still claimed three unread.
     pub fn stamp_message(&self, message: &mut Message) {
         let system = self.system_stamp(message);
+        // `#3468`: the message carries it beside the thread's copy, so an
+        // unanswered root with no thread record is still marked wherever
+        // it's shown.
+        message.system = system.clone();
         if let Some(thread) = &mut message.thread {
             thread.class = self.transcripts.get(&thread.id).cloned();
             thread.system = system.clone();
@@ -1728,6 +1847,7 @@ impl Classification {
         }
         if let Some(root) = &mut summary.root {
             self.stamp_message(root);
+            root.system = system.clone();
             if let Some(thread) = &mut root.thread {
                 thread.class = class;
                 thread.system = system.clone();
@@ -1944,6 +2064,58 @@ impl Classification {
         for thread_id in wanted {
             if self.surface_thread(store, &thread_id, record).await? {
                 surfaced.push(thread_id);
+            }
+        }
+        Ok(surfaced)
+    }
+
+    /// Surface every system thread whose held replies show the owner
+    /// joining, and answer the threads surfaced (`#3468`, the server
+    /// resolver's loop from `#3470`).
+    ///
+    /// `held` is one indexed facts read in tuples — `(thread_id, [(reply
+    /// id, author id)])` — so this module doesn't learn the cache's fact
+    /// type, and only threads that stand as system are worth asking the
+    /// copy about. The strict inbound test decides, as everywhere, and
+    /// the recorded root doesn't count even where the copy holds it as a
+    /// reply. `self_posted` is the caller's own knowledge that a reply
+    /// went out from this process: the running server has it, because a
+    /// page post knows who asked for it, while a reader of the file alone
+    /// has no such notes and passes a predicate that never fires. The
+    /// accounts still exclude the posting account wherever the caller can
+    /// name it, so what's lost offline is the surfacing the post itself
+    /// earned, until the server records it. The predicate is `Sync`
+    /// because this holds it across the surfacing writes, and a server
+    /// handler's future has to be `Send`.
+    ///
+    /// A held reply since deleted upstream can surface a thread before a
+    /// relist catches up, though a cached reply standing in a read
+    /// already carries that risk.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::surface_thread`].
+    pub(crate) async fn surface_held_replies(
+        &mut self,
+        store: &dyn StateStore,
+        held: &[(String, Vec<(MessageId, String)>)],
+        choice: &Choice,
+        accounts: &Accounts,
+        self_posted: &(dyn Fn(&MessageId) -> bool + Sync),
+        record: bool,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut surfaced = Vec::new();
+        for (thread_id, replies) in held {
+            let root = self
+                .system_row(thread_id)
+                .and_then(|row| row.root_message_id.clone());
+            let joined = replies.iter().any(|(id, author_id)| {
+                root.as_ref() != Some(id)
+                    && !self_posted(id)
+                    && choice.is_owner_inbound(accounts, author_id)
+            });
+            if joined && self.surface_thread(store, thread_id, record).await? {
+                surfaced.push(thread_id.clone());
             }
         }
         Ok(surfaced)

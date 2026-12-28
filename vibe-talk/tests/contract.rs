@@ -79,6 +79,7 @@ fn channel() -> ChannelInfo {
 
 fn message(id: &str) -> Message {
     Message {
+        system: None,
         thread: None,
         id: MessageId(id.into()),
         channel_id: ChannelId("100".into()),
@@ -231,6 +232,9 @@ fn system_message() -> Message {
     held.edited_timestamp = None;
     held.reply_to = None;
     held.noise = false;
+    // `#3468`: the stamp stands on the message beside the thread's copy, so
+    // a shown row reads as system on its own.
+    held.system = Some(system_stamp());
     if let Some(thread) = &mut held.thread {
         thread.system = Some(system_stamp());
         thread.is_root = true;
@@ -239,6 +243,17 @@ fn system_message() -> Message {
         // absent key would leave the page holding the one it already had.
         thread.binding = Some(None);
     }
+    held
+}
+
+/// `#3468`: an unanswered weekly root with no thread record at all. This is
+/// the shape `Message.system` exists for, so the samples carry it beside
+/// the threaded root rather than leaving the validators proven only where
+/// a thread could have carried the stamp instead.
+fn system_threadless_root() -> Message {
+    let mut held = message("305");
+    held.content = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    held.system = Some(system_stamp());
     held
 }
 
@@ -1347,8 +1362,10 @@ fn samples() -> Value {
                 manual_labels: vec!["#perf".into(), "merge queue".into()],
                 ..message("303")
             }),
-            // `#3453`: a system root, beside the ordinary rows above.
+            // `#3453`: a system root, beside the ordinary rows above, and
+            // `#3468`'s threadless one, whose only stamp is its own.
             to(&system_message()),
+            to(&system_threadless_root()),
         ],
         "ThreadSummary": [
             to(&thread_summary(Some(plain.clone()))),

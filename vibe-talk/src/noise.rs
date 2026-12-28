@@ -619,10 +619,11 @@ impl NoiseFilter {
                 .thread
                 .as_ref()
                 .is_some_and(|thread| thread.class.is_some()),
-            system: message
-                .thread
-                .as_ref()
-                .is_some_and(|thread| thread.system.is_some()),
+            system: message.system.is_some()
+                || message
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| thread.system.is_some()),
             partial: false,
             content: &message.content,
         })
@@ -818,6 +819,7 @@ mod tests {
 
     fn message(id: &str, content: &str) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId(id.to_owned()),

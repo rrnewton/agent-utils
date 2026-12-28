@@ -11,6 +11,12 @@
 //! an empty answer. Search covers only what the server's message cache holds; until the
 //! retention decision lands, that is a recent window, and the footer says so whenever a
 //! channel's reach is not its whole history.
+//!
+//! This server's own system messages stay out unless `--include-system`
+//! asks for them (`#3468`): the routes already honoured the flag, and this
+//! command was the door that couldn't ask. Shown infrastructure is marked
+//! in the printed line, since a hit nobody can tell from ordinary work
+//! isn't marked in any sense that matters.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -28,7 +34,7 @@ vibe-talk search — search the chat history the server holds, with links
 
 USAGE:
     vibe-talk search \"<query>\" [--channel <id|label|alias>] [--since <date>]
-                     [--limit N] [--json]
+                     [--limit N] [--include-system] [--json]
                      [--config PATH] [--config-overlay PATH]...
                      [--server URL] [--base-url URL] [--token-file PATH]
 
@@ -56,6 +62,12 @@ OPTIONS:
                            MM/DD/YYYY, an RFC 3339 instant, or \"YYYY-MM-DD HH:MM\" in ET.
                            Folded into the query as its after: term
     --limit N              hits at most (default: 50; the server allows 1 to 200)
+    --include-system       also search vibe-talk's own system messages, such as the
+                           weekly glossary definition thread. Hidden by default, and
+                           hidden hits don't spend the limit; shown, each line is
+                           marked [system: <kind>] and --json carries the class on
+                           the message as \"system\". Agent transcript matches aren't
+                           printed either way
     --json                 print the server's answer as structured JSON instead of lines
     --config PATH          the server's configuration file, found exactly as the server
                            finds it (default: $VIBE_TALK_CONFIG, else ./vibe-talk.toml;
@@ -101,6 +113,9 @@ pub struct Options {
     pub limit: Option<usize>,
     /// `--json`.
     pub json: bool,
+    /// `--include-system` (`#3468`): search this server's own system
+    /// messages too. Absent hides them, as it does on every surface.
+    pub include_system: bool,
 }
 
 /// Parse the arguments after `search`. `Ok(None)` means `--help` was printed.
@@ -143,6 +158,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> anyhow::Result<Option<Op
                 options.limit = Some(limit);
             }
             "--json" => options.json = true,
+            // `#3468`: standalone, as the hand-written commands spell it.
+            // The word after it is the query, never a value this consumes.
+            "--include-system" => options.include_system = true,
             other if other.starts_with("--") => {
                 anyhow::bail!("unrecognized argument {other:?}\n\n{USAGE}")
             }
@@ -271,7 +289,10 @@ pub fn deep_link(link_base: &str, channel: &ChannelInfo, message: &Message) -> S
 }
 
 /// One hit as one line: ET time, author, snippet, permalink, deep link. Shared with the
-/// generated tool subcommands (`crate::tool_cli`), which print answers the same way.
+/// generated tool subcommands (`crate::tool_cli`), which print answers the same way, so
+/// the system mark here is what marks their plain output too (`#3468`). The mark reads
+/// [`Message::system`] rather than the thread's copy, because an unanswered weekly root
+/// often has no thread record to carry one.
 pub(crate) fn line_for(link_base: &str, channels: &[ChannelInfo], message: &Message) -> String {
     let channel = channels
         .iter()
@@ -303,8 +324,9 @@ pub(crate) fn line_for(link_base: &str, channels: &[ChannelInfo], message: &Mess
         .as_deref()
         .map_or_else(|| format!("#{}", message.id.as_str()), str::to_owned);
     format!(
-        "{when} · {} · {snippet} · {permalink} · {}",
+        "{when} · {}{} · {snippet} · {permalink} · {}",
         message.author,
+        crate::system_threads::system_mark(message.system.as_ref()),
         deep_link(link_base, &channel, message)
     )
 }
@@ -329,6 +351,12 @@ struct ScopeAnswer {
 }
 
 /// The server's search answer, as this client reads it.
+///
+/// There's no `transcript_hits` here, so the bucket doesn't survive
+/// deserialization and doesn't print under `--json` either. That's settled
+/// for `#3468` rather than an oversight to fix in passing: a transcript is
+/// work the owner asked an agent to do, held in its own view, and
+/// `--include-system` isn't a back door into it.
 #[derive(Debug, Deserialize)]
 struct SearchAnswer {
     hits: Vec<Message>,
@@ -476,6 +504,24 @@ async fn read_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&body).with_context(|| format!("{what} answered unexpectedly"))
 }
 
+/// The query parameters both search calls send, built once so one channel
+/// and every channel can't drift apart (`#3468`). `include_system=true` is
+/// sent only when it was asked for, in the routes' one spelling — a bool,
+/// never `=1` — and omitted otherwise, because absent already means hidden
+/// and an older server shouldn't be handed a parameter it would ignore on
+/// the ordinary path.
+fn search_params<'a>(
+    query: &'a str,
+    limit: &'a str,
+    include_system: bool,
+) -> Vec<(&'static str, &'a str)> {
+    let mut params = vec![("q", query), ("limit", limit), ("tz", "America/New_York")];
+    if include_system {
+        params.push(("include_system", "true"));
+    }
+    params
+}
+
 /// Run `vibe-talk search` and return what to print.
 ///
 /// # Errors
@@ -544,6 +590,7 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
         anyhow::bail!("the server lists no channels for this read token");
     }
     let limit = options.limit.unwrap_or(50).to_string();
+    let params = search_params(&query, &limit, options.include_system);
     let answer: SearchAnswer = match &options.channel {
         Some(want) => {
             let channel = channels
@@ -562,11 +609,7 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
             read_json(
                 client
                     .get(format!("{base}/api/v1/channels/{}/search", channel.id))
-                    .query(&[
-                        ("q", query.as_str()),
-                        ("limit", limit.as_str()),
-                        ("tz", "America/New_York"),
-                    ])
+                    .query(&params)
                     .bearer_auth(&token)
                     .send()
                     .await
@@ -579,11 +622,7 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
             read_json(
                 client
                     .get(format!("{base}/api/v1/search"))
-                    .query(&[
-                        ("q", query.as_str()),
-                        ("limit", limit.as_str()),
-                        ("tz", "America/New_York"),
-                    ])
+                    .query(&params)
                     .bearer_auth(&token)
                     .send()
                     .await
@@ -594,6 +633,9 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
         }
     };
     if options.json {
+        // `hits` are whole messages, so a shown system hit carries its class
+        // as `system` without this command rebuilding it (`#3468`); the
+        // transcript bucket isn't here, as `SearchAnswer` says.
         return serde_json::to_string_pretty(&serde_json::json!({
             "hits": answer.hits,
             "scopes": answer.scopes.iter().map(|scope| serde_json::json!({
@@ -755,6 +797,7 @@ mod tests {
 
     fn message(id: &str, channel: &str, content: &str) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId(id.to_owned()),
@@ -936,5 +979,86 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("thread in doubt"), "{out}");
+    }
+
+    #[test]
+    fn include_system_is_standalone_and_travels_only_when_asked() {
+        // `#3468`: the hand-written spelling stands alone, so the word after
+        // it is the query. Both calls share `search_params`, which is what
+        // keeps one channel and every channel asking the same question.
+        let options = parse(["--include-system".to_owned(), "gate".to_owned()])
+            .expect("parses")
+            .expect("no --help");
+        assert!(options.include_system);
+        assert_eq!(options.query, "gate");
+        assert!(
+            !parse(["gate".to_owned()])
+                .expect("parses")
+                .expect("no --help")
+                .include_system
+        );
+        assert_eq!(
+            search_params("gate", "50", true),
+            [
+                ("q", "gate"),
+                ("limit", "50"),
+                ("tz", "America/New_York"),
+                ("include_system", "true"),
+            ]
+        );
+        assert!(
+            !search_params("gate", "50", false)
+                .iter()
+                .any(|(key, _)| *key == "include_system"),
+            "absent already means hidden, so the ordinary path sends nothing new"
+        );
+        assert!(USAGE.contains("--include-system"), "{USAGE}");
+    }
+
+    #[test]
+    fn a_shown_system_hit_is_marked_in_the_line_and_classed_in_json() {
+        // `#3468`: the root here has no thread record, which is exactly the
+        // case `Message::system` exists for. `line_for` is shared, so this
+        // marks the generated tool subcommands' plain output as well.
+        let mut hit = message(
+            "M1",
+            "C1",
+            &crate::system_threads::glossary_definition_title("2026-12-21"),
+        );
+        let plain = line_for(
+            "https://vibe.example",
+            &[channel("C1", Some("slack"))],
+            &hit,
+        );
+        assert!(!plain.contains("[system:"), "{plain}");
+        hit.system = Some(crate::system_threads::SystemThread {
+            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+        });
+        let line = line_for(
+            "https://vibe.example",
+            &[channel("C1", Some("slack"))],
+            &hit,
+        );
+        assert!(
+            line.contains("Ada [system: glossary_definitions] ·"),
+            "{line}"
+        );
+        // `--json` prints whole hits, so the class rides the message rather
+        // than a field this command rebuilds and could forget.
+        let json = serde_json::to_value(&hit).expect("a hit serializes");
+        assert_eq!(json["system"]["kind"], "glossary_definitions");
+        assert_eq!(json["system"]["source"], "own_record");
+        // A server's answer carrying the transcript bucket still reads, and
+        // the bucket doesn't come with it.
+        let answer: SearchAnswer = serde_json::from_value(serde_json::json!({
+            "hits": [json],
+            "transcript_hits": [hit],
+            "scopes": [],
+            "resume_below_ms": null,
+        }))
+        .expect("an answer with a transcript bucket parses");
+        assert_eq!(answer.hits.len(), 1);
+        assert!(answer.hits[0].system.is_some());
     }
 }

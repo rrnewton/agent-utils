@@ -1464,6 +1464,7 @@ mod tests {
 
     fn message(id: &str, author: &str, author_id: &str, content: &str) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId(id.to_owned()),

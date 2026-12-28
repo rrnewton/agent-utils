@@ -1927,6 +1927,7 @@ async fn the_message_cache_switch_logs_numbers_and_never_an_id_or_a_word_it_held
     let cache = state.message_cache.cache().expect("open");
     let id = MessageId::at_time_ms(written);
     let held = Message {
+        system: None,
         edited_timestamp: None,
         mentions: Vec::new(),
         upstream_url: None,

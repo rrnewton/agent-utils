@@ -1311,7 +1311,10 @@ It prints ONLY the owner's own messages (the configured owner user ids), thread
 replies included, oldest first, with ET times, the channel, and the thread each
 message belongs to. `--since <time>` names the window start instead, `--channel`
 accepts a channel id, label, alias, or name with or without a leading `#`, and
-`--json` prints structured JSON for agents.
+`--json` prints structured JSON for agents. It is never filtered for system traffic
+and takes no `--include-system` flag (`#3468`), because an owner reply in a definition
+thread is intent no server has surfaced yet; `search --mine` keeps the same exemption
+in every form.
 
 The command reads ONLY the local message cache file: it starts no server and makes
 no provider API calls, so it never competes with the live instance for the
@@ -5577,29 +5580,64 @@ conversation instead of reconstructing it:
 
 ```sh
 vibe-talk search "deploy freeze"
-vibe-talk search "runner offline" --channel "lead team" --since 2026-10-30 --limit 20
-vibe-talk search "from:ada has:link" --json
+vibe-talk search runner offline --channel "lead team" --since 2026-10-30 --limit 20
+vibe-talk threads --hours 72
+vibe-talk search-server "from:ada has:link" --json
 ```
 
-Run it where the server runs, with the server's `--config` and environment, exactly like
-`pair-link`: it reads the READ token from the same configuration (or `--token-file`; never
-printed), reaches the server on its bind address, and prints one line per hit, newest first —
-ET time, author, snippet, the message's permalink in its own service, and its vibe-talk deep
-link, built on the configured `[server] public_url` (or `--base-url`). The query is the server
-search language (terms, phrases, `from:`/`in:`/`before:`/`after:`/`has:`), the same as the
-page's search; `--since` folds in as its `after:` term. Search is a read: the READ token
-searches exactly what it already reads through the channel endpoints, and the search changes
-no server state. After the hits, one line per channel says how far back it was searched, or
-why it was not searched: only the server's cached window is searched (a recent window until
-full-history retention lands), so no hits means no match in that window, not no match ever.
-See `vibe-talk search --help` for every option.
+`search` itself is cache-only, as `threads` and `thread <ref>` are: it opens the local
+message cache and, where one is configured, the state store read-only, and it names no
+server, token or provider. A hit is a whole message holding every term, `--any` asks
+for any term, and a quoted phrase has to appear contiguously; matching folds case and
+accents, and the author name and the message text are the haystack. Hits print newest
+first, whole or one line each with `--brief`, with the thread each one stands in where
+the cache knows it. `threads` lists the threads active in a window with their counts,
+and `thread` reads or searches one thread by long id, slug or short id. See each
+command's `--help` for its time flags and the rest.
 
-Every MCP tool also has a generated subcommand with the same arguments (`vibe-talk
-list-channels`, `vibe-talk read-page --channel-id … --limit 5`, `vibe-talk post-reply …`),
-built from the same tool manifest as MCP `tools/list`, so the shell and MCP surfaces cannot
-drift. Mutating tools take the WRITE token, and a posting tool asks for confirmation unless
-`--yes` is given; every subcommand takes `--json`, and an answer holding messages prints
-their permalinks and vibe-talk deep links. `vibe-talk <tool> --help` shows its arguments.
+The app's own infrastructure threads hide in all three unless you pass
+`--include-system` (`#3468`), which shows them where they stand, marked
+`[system: <kind>]` and counted like anything else asked for; hidden, they spend no
+place under `--limit`. Agent transcripts stay in every answer either way, since only
+the system class is filtered here and naming a trace is the most direct way anyone has
+to read one. Naming a system thread without the flag answers a notice rather than the
+thread, as the raw thread detail does, and the notice gives away neither its count, its
+window, its slug nor its channel. `search --mine` and `thread --mine` aren't filtered
+at all, plain, `--json`, `--brief` or with terms, for the reason `prompts` isn't. These
+commands class threads from the cache and the state store alone, so a thread the running
+server surfaced from its own post, or from a reply the cache no longer holds, can still
+read as system here until the server records it.
+
+`search-server` is the older door, kept beside them. Run it where the server runs, with
+the server's `--config` and environment, exactly like `pair-link`: it reads the READ
+token from the same configuration (or `--token-file`; never printed), reaches the server
+on its bind address, and prints one line per hit, newest first — ET time, author,
+snippet, the message's permalink in its own service, and its vibe-talk deep link, built
+on the configured `[server] public_url` (or `--base-url`). Its query is the server search
+language (terms, phrases, `from:`/`in:`/`before:`/`after:`/`has:`), the same as the page's
+search; `--since` folds in as its `after:` term. It takes `--include-system` too, and
+shown hits carry the same mark, while transcript matches aren't printed either way.
+Search is a read: the READ token searches exactly what it already reads through the
+channel endpoints, and the search changes no server state. After the hits, one line per
+channel says how far back it was searched, or why it was not searched: only the server's
+cached window is searched, so no hits means no match in that window, not no match ever.
+See `vibe-talk search-server --help` for every option.
+
+The listed MCP tools except `search` also have generated subcommands with the same
+arguments (`vibe-talk list-channels`, `vibe-talk read-page --channel-id … --limit 5`,
+`vibe-talk post-reply …`), built from the same tool manifest as MCP `tools/list`, so their
+names and arguments can't drift. Behaviour can, and `#3468` took the census rather than
+going on claiming otherwise: MCP dispatches in-process while a generated subcommand
+builds an HTTP request, so a manifest argument does anything in the shell only once a
+route's query or body struct declares it by hand. `include_system` is declared on the
+routes behind the window reads, where the shell spells it `--include-system`, alone or
+with `true` or `false`; `unread_only` and `channel_ids` still fall on the floor, and three
+generated subcommands don't work at all today — `fetch-document`, `fetch-document-section`
+and `mark-read`, named with their reasons in `src/tool_cli.rs` and in #3468's notes, since
+fixing any of them in passing would have exposed more than the MCP tool does. Mutating
+tools take the WRITE token, and a posting tool asks for confirmation unless `--yes` is
+given; every subcommand takes `--json`, and an answer holding messages prints their
+permalinks and vibe-talk deep links. `vibe-talk <tool> --help` shows its arguments.
 
 ## Catching up: `vibe-talk recap`
 
@@ -5620,11 +5658,20 @@ ET (America/New_York). The header names the window, the channel's read-mark time
 UNREAD counts. Each message carries its permalink (or a short id), ET time, sender, DONE or
 UNREAD tag, and text. A thread that started before the window opens with its start line and the
 count of earlier replies hidden, then its root and first two replies tagged CONTEXT, then only
-the replies inside the window. `--max-chars` (default 24000, 0 for none) shrinks DONE messages
-to one line first and never cuts UNREAD text. `--json` prints the same data structured. The
-footer reminds the reading agent not to repeat DONE content unless its status changed later in
+the replies inside the window. `--max-chars` (default 24000, 0 for none) shrinks DONE and
+SYSTEM messages to one line first and never cuts UNREAD text. `--json` prints the same data
+structured. The footer reminds the reading agent not to repeat DONE content unless its status changed later in
 the window. See `vibe-talk recap --help` for every option, and the `vibe-talk-recap` skill for
 how an agent reports from it.
+
+This server's own system messages aren't in the window at all unless `--include-system`
+asks for them (`#3468`). Recap joins the flagged reads rather than the always-excluded
+ones, because it isn't Discuss: it's a window an agent asked for, and it was the one
+agent-facing window still printing a whole day of infrastructure unasked. Shown, a system
+message stands where it stands tagged SYSTEM — CONTEXT · SYSTEM where it's an opening —
+and the header counts it apart from DONE and UNREAD, since system traffic has no read state
+and unread excludes it in either state. Hidden infrastructure doesn't spend the window's
+message cap. Agent transcripts stay where they were, whole, in both states.
 
 What DONE means here: the per-message mark behind Done/Undo on the page
 (`POST /api/v1/channels/{id}/dismiss` and `/restore`), this server's own record. It is per
@@ -5665,7 +5712,7 @@ beyond where the startup channel probe stands (including whether it was skipped)
 | GET | `/healthz` | none | liveness: always 200; `status` is `starting` and `startup_probe` says why while the startup channel probe is pending — see "The startup channel probe" |
 | GET | `/readyz` | none | readiness: 200 once the startup channel probe has passed or was skipped, 503 while it is pending or after it failed; the body of `/healthz` |
 | GET | `/api/v1/channels` | read | configured channels |
-| GET | `/api/v1/activity?hours=&per_channel_limit=&channel_id=` | read | every listed channel's (or one channel's) last few hours in one read, the newest message named: the route behind `recent_activity` — see "The tools" |
+| GET | `/api/v1/activity?hours=&per_channel_limit=&channel_id=&include_system=` | read | every listed channel's (or one channel's) last few hours in one read, the newest message named: the route behind `recent_activity` — see "The tools" |
 | POST | `/api/v1/channels` | **write** | direct mode: `{id,label,writable}`; managed mode: `{source,label}` — validate and add a tracked channel; with several services, `provider` names the service, whose own mode decides — see "Several chat providers in one server". Nothing is added unless the check reads the channel: one it cannot read answers `502 channel_unreadable` with the check's remedy, and a check the service rate-limited answers `503 channel_check_rate_limited` with `Retry-After` when the service named a wait (`#2797 vibe-talk-channel-add-state`) |
 | GET | `/api/v1/channel-directory?q=&limit=&cursor=&provider=` | **write** | managed mode: one page of the channels the bridge can see, each marked `tracked` when already a channel here, answered from kept pages only: `pending: true` means repoll the identical request while the listing lands behind it (`#3201`); `provider` lists only that service's |
 | DELETE | `/api/v1/channels/{id}` | **write** | take a channel off the list: one added in the app is forgotten (managed mode also unregisters it upstream); one from the configuration file is hidden — see "Taking a channel off the list" |
@@ -5686,17 +5733,17 @@ beyond where the startup channel probe stands (including whether it was skipped)
 | POST | `/api/v1/voice-heard` | **write** | `{key, text}` — the owner's words in one turn of a call, as the voice page heard them so far, held in memory for three minutes for checking the voice agent's ask to send; 204; never stored or logged — see "Only an explicit ask sends" |
 | POST | `/api/v1/voice-end` | **write** | how a call that opened ended, on either protocol — `hang_up`, `error_frame`, `server_closed`, `connection_lost`, `suspended`, `reconnect_limit` or `reconnect_failed`, or a socket the page replaced, `reconnected` — with the voice service's own capped reason, as one line, `voice_call_ended` — see "How a call ended" |
 | GET | `/api/v1/signed-url` | **write** | compatibility endpoint that mints an ElevenLabs signed URL |
-| GET | `/api/v1/channels/{id}/messages?limit=` | read | full scrollback, oldest first; an optional `as_of` when the provider served a copy it could not bring up to date (`#208 persistent-cache`) |
+| GET | `/api/v1/channels/{id}/messages?limit=&include_system=` | read | full scrollback, oldest first; an optional `as_of` when the provider served a copy it could not bring up to date (`#208 persistent-cache`) |
 | GET | `/api/v1/channels/{id}/messages/{message_id}?thread_id=` | read | one message in full; `thread_id` names the thread a reply is in, and without it a reply is still found in the thread this server knows it to be in — from the reads it holds, a pin or the bookmark — at the cost of one read of that thread (`#319 slack-reply-by-id`) |
-| GET | `/api/v1/channels/{id}/digest?limit=&width=` | read | one speakable line per message; a reply in a thread carries `thread_id`, as the entries of `/api/v1/activity` do |
+| GET | `/api/v1/channels/{id}/digest?limit=&width=&include_system=` | read | one speakable line per message; a reply in a thread carries `thread_id`, as the entries of `/api/v1/activity` do |
 | GET | `/api/v1/channels/{id}/messages/{message_id}/summary` | read | one message summarised, from cache when it can be; `409 summaries_off` while the owner's Summarize collapsed messages is off |
-| GET | `/api/v1/channels/{id}/page?limit=&before=&since=&until=&hours=&render=&reason=` | read | **one step of a walk**, saying that it is one; `render=html` adds each message's `content_html`, which the page asks for and the voice agent's `read_page` does not; optional `reason=` says what the read is for, for the access log and the upstream profile only (`remote-ops-audit`), as on the next two routes |
-| GET | `/api/v1/channels/{id}/timeline?view=&thread_id=&limit=&before=&after=&reason=` | read | main channel, thread list, flattened history, or one thread; opaque backward cursor, or `after=` for what changed since a newest read: `400 cursor_mismatch` for a cursor from another channel, view or thread, `410 cursor_expired` for one the backend can no longer continue — read the newest page again (`#203 incremental-refresh`) |
-| GET | `/api/v1/channels/{id}/timeline?view=main\|flat&around=&below=&above=` | read | one message and its neighbours (`below` older, `above` newer, 10 each by default, at most the page cap) from this server's own copy only, never the chat service: one stretch the copy proves has no hole, with `around: {target, held, below, above, more_below, more_above}` and a served `next_before` the walk back continues from; in Slack's All, Main's stretch with the newest replies of each thread rooted in it that the copy proves whole, naming the others in `replies_left_out`; `held: false` and no messages when the copy does not hold the target; `400` beside `before` or `after`, in the thread views, or for `below`/`above` without `around` (`#2426 vibe-talk-sparse-loading-program`) |
-| GET | `/api/v1/channels/{id}/threads/{thread_id}/layout?limit=` | read | one thread's shape before its bodies, from this server's own copy alone (no read of the chat service begins for it, inline or behind): `total` and `total_exact`, the reply count the copy's record of the thread says; `entries`, the newest `limit` replies it holds (default 50, the page's thread page), in thread order, the root left out, each `{id, created_ms, author_id, length_utf16, lines, flags: {attachments, long}, estimated: true}`, where `length_utf16` is the stored body's JavaScript `String.length` and `long` says it is over the page's fold (280); `more_before` when older replies are held. A copy that holds none of the thread, or may not answer for it (serving off, an unchecked account, a thread in doubt), answers no entries. The page asks it as it draws boxes for a thread's replies on their way, before reading the thread, and prices each box from its reply's entry (`#2385 vibe-talk-thread-open-layout-first`) |
-| GET | `/api/v1/channels/{id}/count?since=&hours=&cap=` | read | a bounded, honest count |
-| GET | `/api/v1/channels/{id}/recap?since_ms=&until_ms=&hours=` | read | a window of the whole history, thread replies included, grouped by thread with each message's Done tag and the channel's read mark — the route behind `vibe-talk recap`; see [Catching up](#catching-up-vibe-talk-recap) |
-| POST | `/api/v1/channels/{id}/resolve` | read | **semantic random access** |
+| GET | `/api/v1/channels/{id}/page?limit=&before=&since=&until=&hours=&render=&reason=&include_system=` | read | **one step of a walk**, saying that it is one; `render=html` adds each message's `content_html`, which the page asks for and the voice agent's `read_page` does not; optional `reason=` says what the read is for, for the access log and the upstream profile only (`remote-ops-audit`), as on the next two routes |
+| GET | `/api/v1/channels/{id}/timeline?view=&thread_id=&limit=&before=&after=&reason=&include_system=` | read | main channel, thread list, flattened history, or one thread; opaque backward cursor, or `after=` for what changed since a newest read: `400 cursor_mismatch` for a cursor from another channel, view or thread, `410 cursor_expired` for one the backend can no longer continue — read the newest page again (`#203 incremental-refresh`) |
+| GET | `/api/v1/channels/{id}/timeline?view=main\|flat&around=&below=&above=&include_system=` | read | one message and its neighbours (`below` older, `above` newer, 10 each by default, at most the page cap) from this server's own copy only, never the chat service: one stretch the copy proves has no hole, with `around: {target, held, below, above, more_below, more_above}` and a served `next_before` the walk back continues from; in Slack's All, Main's stretch with the newest replies of each thread rooted in it that the copy proves whole, naming the others in `replies_left_out`; `held: false` and no messages when the copy does not hold the target; `400` beside `before` or `after`, in the thread views, or for `below`/`above` without `around` (`#2426 vibe-talk-sparse-loading-program`) |
+| GET | `/api/v1/channels/{id}/threads/{thread_id}/layout?limit=&include_system=` | read | one thread's shape before its bodies, from this server's own copy alone (no read of the chat service begins for it, inline or behind): `total` and `total_exact`, the reply count the copy's record of the thread says; `entries`, the newest `limit` replies it holds (default 50, the page's thread page), in thread order, the root left out, each `{id, created_ms, author_id, length_utf16, lines, flags: {attachments, long}, estimated: true}`, where `length_utf16` is the stored body's JavaScript `String.length` and `long` says it is over the page's fold (280); `more_before` when older replies are held. A copy that holds none of the thread, or may not answer for it (serving off, an unchecked account, a thread in doubt), answers no entries. The page asks it as it draws boxes for a thread's replies on their way, before reading the thread, and prices each box from its reply's entry (`#2385 vibe-talk-thread-open-layout-first`) |
+| GET | `/api/v1/channels/{id}/count?since=&hours=&cap=&include_system=` | read | a bounded, honest count |
+| GET | `/api/v1/channels/{id}/recap?since_ms=&until_ms=&hours=&include_system=` | read | a window of the whole history, thread replies included, grouped by thread with each message's Done tag and the channel's read mark — the route behind `vibe-talk recap`; see [Catching up](#catching-up-vibe-talk-recap) |
+| POST | `/api/v1/channels/{id}/resolve` | read | **semantic random access**; the body takes a boolean `include_system` field, since this route takes a body rather than a query |
 | POST | `/api/v1/channels/{id}/reply` | **write** | `{text, thread_id?, reply_to?, post_to_main?, idempotency_key?}` — post to the channel or selected thread; quoting a message is optional. `post_to_main` posts a new top-level message answering `reply_to` by edge only, never in its thread, and is refused together with `thread_id` (`#1052 post-to-main`). A post longer than the channel's provider takes in one message is cut into parts; one to the channel itself continues in the first part's thread where the provider threads a long message (Google Chat, Slack) and as consecutive messages on Discord (`#263 post-split-per-provider`). A split post that fails part-way answers `207` with `{posted, unsent, retryable, resumable, thread_id?}`, where `thread_id` names the thread `unsent` belongs in — send it there, and without `reply_to` when that is not the request's own thread; `idempotency_key` (1–64 of `A-Z a-z 0-9 - _`) names the post across attempts, and where client-config reports `idempotent_posts_supported` the same key and text are posted at most once (`#195 send-resilience`). Whatever the provider, this server also remembers each keyed post by its key for 24 hours, in memory and, once it landed, in the store, so across a restart too (`#448 send-dedupe`, `#471 replication-c5-post-keys`): a repeat with the same key, channel and text is answered with that post's own `200`, or its `207` when it landed in part, and posts nothing, even if its `thread_id` or `reply_to` changed since; a repeat that arrives while the first is still posting waits for it; the unsent rest of a `207`, sent under its key to the thread the `207` named, is the one other post a key may name; any other reuse of a key answers `409 key_reused` and posts nothing. A post that certainly posted nothing, or whose first part's answer was lost with nothing confirmed after it and which a read of its destination does not find (`#465 replication-c6-op-key-marker`), is not remembered, so sending it again is a fresh attempt (and in the second case may post that part twice, unless the provider honours the key itself); the same words under a new key are a new post. `unsent` is the request's own text when nothing posted; `resumable` says whether sending `unsent` again repeats the failed part under the same words and key, which a split code block can prevent. Posts to one destination — the channel, or one thread — are made one at a time, in the order they arrive, a long post's parts together; a post whose caller disconnects still holds its destination until the provider answers or its request timeout gives up (`#277 send-order`) |
 | POST | `/api/v1/channels/{id}/reply/outcome?wait=` | **write** | the reply's own body, `idempotency_key` required — what became of that post, posting nothing (`#448 send-dedupe`): `200` or `207` as the reply answered, `202 {state: "posting", posted, parts}` while it is still being posted after waiting up to `wait` seconds (at most 25, default 0), or `404 post_unknown` when this server has no record of it, which proves nothing either way. The page asks it after a send whose answer was lost and, every two seconds, while a send is slow, to say which part is going |
 | POST | `/api/v1/channels/{id}/ask` | **write** | slow path — answers 501 in v0 |
@@ -5704,8 +5751,8 @@ beyond where the startup channel probe stands (including whether it was skipped)
 | POST | `/api/v1/post-proposals` | **write** | `{channel_id, text, reply_to?, user_request?}` — what `post_reply` does; with `[conversation] explicit_send_only` on (the default) `user_request` must name an explicit ask the owner made lately, or the answer is `403 send_not_requested` and nothing is proposed or posted (see "Only an explicit ask sends"); the owner's tag put in front of `text` first (`#303 voice-post-prefix`): propose a post, superseding any pending one, and answer `{sent: false, serial, result}`, where `result` is `post_reply`'s sentence, and no handle; or, with "Ask me before the voice agent sends" off, post it at once and answer `{sent: true, serial, result}` (207 with the unsent remainder, and the thread it belongs in, as the reply route answers, when only part went; the same words again within a minute post nothing, answering the first send's `{sent: true}` when it posted and `409 post_repeated` when it may have) — see "Posting asks first, unless you turn that off" |
 | POST | `/api/v1/post-proposals/commit` | **write** | `{handle, channel_id, text, reply_to, confirmed_by}` — confirm and post it, once; posted whole, its `reply_to` is then marked Done, and read at the provider where it can be (`#300 reply-marks-read`). The answer names the send memory's `send_seq` for it, and a 207 carries `serial`, `send_seq` when anything may have gone, and `uncertain` when the part that failed may have been posted anyway |
 | POST | `/api/v1/post-proposals/cancel` | **write** | `{handle}` — withdraw it; `204` |
-| GET | `/api/v1/channels/{id}/stream` | read | **Server-Sent Events**: messages as they arrive — see "Live push" |
-| GET | `/api/v1/live/stream` | read | **Server-Sent Events**: every listed channel's messages as they arrive, from now on, for a page in a call — see "The stream of every channel" |
+| GET | `/api/v1/channels/{id}/stream?include_system=` | read | **Server-Sent Events**: messages as they arrive — see "Live push" |
+| GET | `/api/v1/live/stream?include_system=` | read | **Server-Sent Events**: every listed channel's messages as they arrive, from now on, for a page in a call — see "The stream of every channel" |
 | GET | `/api/v1/conversations` | **write** | stored conversation transcripts, most recent first |
 | DELETE | `/api/v1/conversations` | **write** | erase every stored transcript |
 | GET | `/api/v1/conversations/{id}?records=` | **write** | one stored transcript, oldest turn first; `records=1` adds the record rows (`sent`, `marker`) and each row's `detail` (`#270 voice-transcript-markers`), which a read without it never sees |
@@ -5737,7 +5784,7 @@ beyond where the startup channel probe stands (including whether it was skipped)
 | PUT | `/api/v1/voice-post-prefix` | **write** | `{prefix}` and nothing else — save the owner's tag as typed, made one line with no space in front; `""` turns tagging off and is kept apart from never having saved one. Answers what was stored; 413 `too_large` over 100 characters; 503 `storage_not_configured` with no store. No MCP tool reaches it |
 | DELETE | `/api/v1/voice-post-prefix` | **write** | forget the owner's tag, so the default is used again (Settings' **Reset to default**); answers the tag now in force. No MCP tool reaches it |
 | POST | `/api/v1/channels/{id}/not-noise` | **write** | `{messages:[…]}` — these are real messages; stop reading them automatically, leaving the rules alone |
-| GET | `/api/v1/channels/{id}/pins` | read | this app's pinned messages in the channel, oldest message first, each with the snapshot kept of it, and the list's `revision`; see "Pinned messages" |
+| GET | `/api/v1/channels/{id}/pins?include_system=` | read | this app's pinned messages in the channel, oldest message first, each with the snapshot kept of it, and the list's `revision`; see "Pinned messages" |
 | PUT | `/api/v1/channels/{id}/pins/{message_id}` | **write** | `{author, author_id, author_is_bot?, content, timestamp, thread_id?, thread_root?}` — pin it, keeping that much of the row; idempotent. At 100 pins in the channel the oldest is unpinned and named in `unpinned` |
 | DELETE | `/api/v1/channels/{id}/pins/{message_id}` | **write** | unpin it; idempotent, `changed: false` when it was not pinned |
 | GET | `/api/v1/channels/{id}/bookmark` | read | the channel's reading bookmark, `{revision, anchor}`, `anchor` null when none is set; every channel read carries it too. See "The reading bookmark" |
@@ -5808,7 +5855,14 @@ text channel, so `GET .../count` walks backwards a hundred at a time until the c
 `discord.max_count_scan` stops it, and sets `at_least` when the ceiling was what stopped it.
 "At least 500" is the honest answer; a confident total would be either slow or wrong. This is the
 defect the count tool exists for: asked how many messages a channel held, an agent answered
-**100** — the size of the page it had been handed.
+**100** — the size of the page it had been handed. Hidden system traffic isn't counted and
+doesn't spend the cap, on any of the three counting paths (`#3468`); placeholders still spend
+it, because they're messages this reader may see that the owner's rules happen to call read.
+Requests stay bounded anyway — a native range count has its step bound and the page walk now
+has one of its own — so a channel that's infrastructure all the way down still ends, with
+`at_least` saying the bound stopped it rather than the channel running out.
+`include_system=true` counts infrastructure where it stands, and shown rows spend the cap like
+any others. The boundary ids stay raw either way, since they say where the walk got to.
 
 **Every message also carries two times, and only one of them is meant to be spoken.**
 `spoken_time` is the instant already converted into `server.timezone`, with no seconds and no zone
@@ -5867,8 +5921,11 @@ let the voice agent ping anyone in the server.
 unreachable, and an empty `allowed_mentions` — which is what this used to send — would have made
 `<@…>` render as a mention that silently notified nobody.
 
-`resolve` takes `{"query": "...", "limit": 50, "max_alternatives": 3}` and answers with `best`
-(the full message, or `null`), `alternatives`, and `ambiguous`. **A query that matches nothing
+`resolve` takes `{"query": "...", "limit": 50, "max_alternatives": 3, "include_system": false}`
+and answers with `best` (the full message, or `null`), `alternatives`, and `ambiguous`. The
+flag is a boolean field in the body rather than a query parameter, because this route takes a
+body; absent means hidden, so a definition envelope is neither the match nor an alternative
+and `searched` doesn't count it. **A query that matches nothing
 returns `best: null`** rather than the newest message wearing a confident label; a voice interface
 that guesses is worse than one that says it did not find anything.
 
@@ -10491,6 +10548,36 @@ endpoint should have.
 | `mark_read` | **write** | automatic, held to the user's words | Marks messages read on this server, exactly as Done on the voice page, and nothing in the chat service; only with `user_request` quoting the user's own ask ("mark that read"), which the server checks against what the voice page heard, as for `post_reply`. Answers exactly which it marked and which were already read (`#649 voice-agent-tools`). |
 | `post_reply` | **write** | **requires approval**, unless the owner turned it off | *Proposes* a post as the bot, and nothing is sent until the owner confirms it outside the model's tools — or, with "Ask me before the voice agent sends" off, posts it at once and says `SENT`. |
 
+**Infrastructure is included only when it's asked for** (`#3468`). The six reads that list
+or count a channel — `recent_activity`, `digest_channel`, `read_page`, `count_messages`,
+`find_message` and `search` — offer a boolean `include_system`, default false, and the routes
+behind them take the same flag: `include_system=true` or `false` in the query on activity,
+digest, count, page, recap and search, a boolean field in `resolve`'s body, and `=1` isn't a
+spelling anywhere. Shown system traffic stands where it stands, marked on the message itself
+as `system` beside any copy its thread carries — an unanswered weekly root often has no thread
+record, and a shown root nobody can tell from ordinary work isn't marked in any sense that
+matters — and a model-facing line says `| system` in place of a read state, since system
+traffic hasn't got one. `unread_only` leaves it out whatever the flag says, and unread never
+includes it. Counts follow the flag's rows, and hidden traffic doesn't spend a count's cap, a
+search's limit or a cache command's limit. The fixed recent scans are the honest exception to
+that shape: activity, digest, find and a page read the same raw stretch either way, so an
+answer can come back short, while completeness and cursors stay raw and keep pointing where
+the walk really got to.
+
+Discuss follow-up tools don't offer the argument and strip it if it arrives, or a model could
+undo an exclusion that isn't its to undo; the tool descriptions don't name it either, since
+Discuss inherits those whole. Explicit asks stay explicit underneath that: a message named by
+id and a document named by key come back in both places, the message marked system where it
+stands in infrastructure, and manual read-aloud needs no flag. Transcripts stay where each
+surface already had them rather than moving with this flag. The tools, the cache commands and
+recap keep whatever their window carries of a trace, REST `/page` drops trace roots always —
+so MCP `read_page` carries them and the generated `read-page` doesn't, a split the tests pin in
+both directions — and search's transcript bucket still isn't shown by any agent surface.
+Client-config's `system_messages_supported` is true now that every door honours the flag or
+excludes what isn't the caller's to undo, and it's true whether or not a store is configured,
+since the title-only classifier honours it either way and re-derives surfacing from the held
+replies.
+
 They are deliberately thin, with one exception. With a real model in the loop the model should
 compose, not consume pre-chewed operations, so there is no "summarize and reply" tool. The
 exception is `recent_activity` (`#190 voice-agent-tools`), and the reason is what composition
@@ -11782,9 +11869,11 @@ seen as yours, so one from an account you later call "me" is decided at its next
 `#649 voice-agent-tools` item 7. Every message line the read tools give a model (`recent_activity`,
 `read_page`, `read_message`, `find_message`, `digest_channel`) says after the author whether the user
 has marked it read on THIS SERVER, `| read` or `| unread`: Done on the voice page, or their own
-message, the same record the page shows. Nothing about the chat service's own read state is
-claimed. `recent_activity` and `read_page` take `unread_only=true`, which counts and shows only the
-unread ones; the tool descriptions make it the choice for "update me with any unread messages from
+message, the same record the page shows. A shown system message says `| system` in that place
+instead (`#3468`), because infrastructure has no read state to report. Nothing about the chat
+service's own read state is claimed. `recent_activity` and `read_page` take `unread_only=true`,
+which counts and shows only the unread ones and leaves system traffic out whatever
+`include_system` says; the tool descriptions make it the choice for "update me with any unread messages from
 the last few hours". `mark_read` marks messages Done on the user's own quoted ask (see the tool
 table), and the page's next read shows them Done.
 

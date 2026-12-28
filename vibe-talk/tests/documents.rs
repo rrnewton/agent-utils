@@ -69,6 +69,7 @@ impl Fetcher for FakeGithub {
 
 fn message(id: &str, at_ms: i64, text: &str) -> Message {
     Message {
+        system: None,
         thread: None,
         id: MessageId(id.to_owned()),
         channel_id: ChannelId(READ_CHANNEL.to_owned()),

@@ -139,6 +139,7 @@ mod tests {
     fn row(id: &str, created_ms: i64, content: &str, root: bool) -> CachedMessage {
         CachedMessage {
             message: Message {
+                system: None,
                 thread: Some(
                     serde_json::from_value::<MessageThread>(serde_json::json!({
                         "id": "100.000",

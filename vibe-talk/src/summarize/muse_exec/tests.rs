@@ -95,6 +95,7 @@ impl Fake {
 
 fn message(content: &str) -> crate::model::Message {
     crate::model::Message {
+        system: None,
         edited_timestamp: None,
         thread: None,
         id: crate::model::MessageId("1".to_owned()),

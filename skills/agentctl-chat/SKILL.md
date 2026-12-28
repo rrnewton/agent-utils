@@ -299,7 +299,9 @@ configured in the running server, and `PATH` is that server's configuration
 (omit `--config` only when `$VIBE_TALK_CONFIG` or `./vibe-talk.toml` names
 it; the READ token and addresses come from it, never print the token). Each hit line carries
 the message's permalink in its own service and its vibe-talk deep link; quote those links
-in the reply.
+in the reply. The server's own infrastructure threads hide in both searches
+unless you pass `--include-system`, which shows them marked; agent transcript
+matches aren't printed by `search-server` either way.
 
 ## Link threads and issues, never bare numbers
 

@@ -19,6 +19,7 @@ const THREAD: &str = "opaque/thread-A";
 
 fn message(id: &str, content: &str, thread: bool) -> Message {
     Message {
+        system: None,
         edited_timestamp: None,
         id: MessageId(id.to_owned()),
         channel_id: ChannelId(WRITE_CHANNEL.to_owned()),

@@ -24,8 +24,12 @@
 //!
 //! - **REST reads** take `include_system=true` or `include_system=false` as
 //!   a query parameter — the feed, threads, layout and pins in
-//!   `#3470`, and search plus the routes behind the agent tools, counting
-//!   ones included, in `#3468`. Counts on a flagged read follow its rows,
+//!   `#3470`, and search, recap and the routes behind the agent tools,
+//!   counting ones included, in `#3468`. Recap joins the flagged reads
+//!   rather than the always-excluded ones, because it isn't Discuss: it's a
+//!   window an agent asked for, and it was the one agent-facing window
+//!   still printing a whole day of infrastructure unasked. Counts on a
+//!   flagged read follow its rows,
 //!   while unread never includes system traffic in either state.
 //!   A bool in the query, never `=1`, because the generated tool CLI spells
 //!   a manifest boolean `true` when it builds the request. A flagged route
@@ -42,12 +46,13 @@
 //!   isn't its to undo.
 //! - **The CLI** spells it `--include-system` throughout. The generated tool
 //!   subcommands get that from the manifest boolean, where it may stand
-//!   alone or take `true` or `false`; the hand-written cache-only commands
-//!   and the server `search-server` take the same standalone flag wherever
+//!   alone or take `true` or `false`; the hand-written cache-only commands,
+//!   `search-server` and `recap` take the same standalone flag wherever
 //!   `#3468` filters them. An explicit ask — a message by id, a document
-//!   by key, manual read-aloud — stays explicit and needs no flag. `prompts` takes no such flag and is never
-//!   filtered, because an owner reply in a definition thread is intent no
-//!   server has surfaced yet.
+//!   by key, manual read-aloud — stays explicit and needs no flag.
+//!   `prompts` takes no such flag, and `prompts` and `search --mine` in
+//!   every form are never filtered, because an owner reply in a definition
+//!   thread is intent no server has surfaced yet.
 //! - **The page** keeps the toggle in the synced setting
 //!   `vibe-talk.voice.show-system-messages`, in Messages, off unless it says
 //!   `"1"` (`#3469`). That key exists in both synced lists already, while
@@ -55,13 +60,16 @@
 //!   `include_system=true` when the toggle is on and omits the flag when it
 //!   isn't; it never sends the setting's own name as a parameter.
 //!
-//! `#3468` flips `system_messages_supported` on, and no earlier slice may.
-//! `#3470` makes the raw surfaces honest and `#3467` keeps Discuss, Daily
-//! and documents clear, but a server claiming it understands system
-//! messages while search still returns them unasked is the halfway state
-//! `#3453` calls worse than either state alone. Once `#3468` has search and
-//! the tools honouring the flag, every server surface does, and `#3469`'s
-//! page can offer the toggle against a claim that means something. The
+//! `#3468` flipped `system_messages_supported` on, and no earlier slice
+//! could. `#3470` made the raw surfaces honest and `#3467` kept Discuss,
+//! Daily and documents clear, but a server claiming it understands system
+//! messages while search still returned them unasked was the halfway state
+//! `#3453` calls worse than either state alone, so the capability stayed
+//! false through both of them and through `#3468`'s own search half. That
+//! slice's remainder closed the agent tools, the CLI and recap beside
+//! search, which is what let the flip cover every door rather than the ones
+//! that happened to land first; `#3469`'s page can therefore offer the
+//! toggle against a claim that means something. The
 //! capability is true whether or not a store is configured: `#3470`'s
 //! classifier treats an unavailable store as title-only and re-derives
 //! surfacing from the replies on every read, rather than refusing the flag.
@@ -83,6 +91,14 @@ pub struct SystemThread {
     /// How this server decided: `"own_record"`, `"title"`, or a later
     /// `"envelope"`.
     pub source: String,
+}
+
+/// How a plain-text CLI line marks shown infrastructure (`#3468`): one
+/// spelling, so the cache commands, `search-server` and the generated tool
+/// subcommands can't drift. Empty for ordinary work.
+#[must_use]
+pub(crate) fn system_mark(system: Option<&SystemThread>) -> String {
+    system.map_or_else(String::new, |system| format!(" [system: {}]", system.kind))
 }
 
 /// The weekly thread glossary definition requests and answers stand in.

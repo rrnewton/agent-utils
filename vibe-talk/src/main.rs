@@ -39,15 +39,19 @@ USAGE:
               [--startup-probe-wait SECONDS]
     vibe-talk doctor [--config PATH] [--config-overlay PATH]...
     vibe-talk pair-link [--config PATH] [--config-overlay PATH]... [--base-url URL] [--ttl SECONDS]
-    vibe-talk recap [--config PATH] [--hours N | --since WHEN] [--channel NAME] [--json]
+    vibe-talk recap [--config PATH] [--hours N | --since WHEN] [--channel NAME]
+                     [--include-system] [--json]
     vibe-talk prompts [--hours N | --since WHEN] [--channel NAME] [--json]
-    vibe-talk search [TERM...] [--any] [--mine] [--brief] [--channel NAME]
+    vibe-talk search [TERM...] [--any] [--mine] [--include-system] [--brief]
+                     [--channel NAME]
                      [--hours N | --since WHEN | --until WHEN | --range FROM..TO]
                      [--limit N] [--json] [--cache PATH]
-    vibe-talk threads [--channel NAME] [--hours N | --since WHEN | --until WHEN
+    vibe-talk threads [--include-system] [--channel NAME]
+                     [--hours N | --since WHEN | --until WHEN
                      | --range FROM..TO] [--limit N] [--json] [--cache PATH]
     vibe-talk thread <long-id|slug|:thread:N> [TERM...] [--any] [--mine]
-                     [--brief] [--channel NAME] [--json] [--cache PATH]
+                     [--include-system] [--brief] [--channel NAME] [--json]
+                     [--cache PATH]
     vibe-talk <tool> [--json] [--yes]     one subcommand per MCP tool, generated from the
                                           tool manifest (recent-activity, list-channels,
                                           read-page, post-reply, ...); `vibe-talk <tool>
@@ -69,26 +73,38 @@ COMMANDS:
                           `vibe-talk pair-link --help`
     recap                 print a window of chat history from the running server, oldest first,
                           grouped by thread, each message tagged DONE or UNREAD (what the owner
-                          has marked read), for an agent catching the owner up. Uses the READ
+                          has marked read), for an agent catching the owner up. This
+                          server's own system messages are left out unless you pass
+                          --include-system, which shows them tagged SYSTEM. Uses the READ
                           token. See `vibe-talk recap --help`
     prompts               print ONLY the owner's messages over a window, oldest first,
                           from the local message cache (no server, no provider calls).
+                          Never filtered, and it takes no --include-system flag, so an
+                          owner reply in a system thread always prints.
                           See `vibe-talk prompts --help`
     search [TERM...]      search the local message cache only (no server, no token):
                           whole-message hits holding every term (AND; --any for OR,
                           quoted phrases contiguous), newest first, with channel,
                           thread long id + slug + :thread: short id and ET time;
                           --mine is `prompts` with no terms, --brief one line a hit.
+                          Infrastructure threads hide unless you pass
+                          --include-system, transcripts stay either way, and --mine
+                          is never filtered in any form.
                           See `vibe-talk search --help`
     threads               list threads active in a window from the local cache only
-                          (long id, slug, short id, count, last activity in ET).
+                          (long id, slug, short id, count, last activity in ET),
+                          infrastructure only with --include-system.
                           See `vibe-talk threads --help`
     thread <ref>          list or search one thread's messages from the local cache
-                          only, by long id, slug, or :thread: short id.
+                          only, by long id, slug, or :thread: short id. A system
+                          thread answers a notice until you pass --include-system;
+                          a transcript opens either way.
                           See `vibe-talk thread --help`
     search-server \"<q>\"   search through the running server (READ token), as before;
-                          kept beside the cache-only `search`. See
-                          `vibe-talk search-server --help`
+                          kept beside the cache-only `search`. This server's own
+                          system messages hide unless you pass --include-system,
+                          and agent transcript matches aren't printed either way.
+                          See `vibe-talk search-server --help`
     file                  download one file shared in an allowlisted channel through
                           the running server's cached endpoint (READ token), saving
                           it under --output-path and printing the path. See
@@ -422,9 +438,9 @@ async fn main() -> anyhow::Result<()> {
         Some("pair-link") => return pair_link(argv).await,
         Some("recap") => return recap(argv).await,
         Some("prompts") => return prompts(argv),
-        Some("search") => return search_cache(argv),
-        Some("threads") => return threads(argv),
-        Some("thread") => return thread(argv),
+        Some("search") => return search_cache(argv).await,
+        Some("threads") => return threads(argv).await,
+        Some("thread") => return thread(argv).await,
         Some("search-server") => return search(argv).await,
         Some("file") => {
             print!(
@@ -1743,29 +1759,32 @@ fn prompts(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
 }
 
 /// `vibe-talk search`: cache-only. `#2106 vibe-talk-unified-cache-read-cli`.
-fn search_cache(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+///
+/// Async since `#3468`, because the classification's observe calls are and
+/// this is already a tokio runtime, where blocking on them would panic.
+async fn search_cache(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let Some(options) = vibe_talk::read_cli::parse_search(args)? else {
         return Ok(());
     };
-    println!("{}", vibe_talk::read_cli::search(options)?);
+    println!("{}", vibe_talk::read_cli::search(options).await?);
     Ok(())
 }
 
 /// `vibe-talk threads`: cache-only. `#2106`.
-fn threads(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+async fn threads(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let Some(options) = vibe_talk::read_cli::parse_threads(args)? else {
         return Ok(());
     };
-    println!("{}", vibe_talk::read_cli::threads(options)?);
+    println!("{}", vibe_talk::read_cli::threads(options).await?);
     Ok(())
 }
 
 /// `vibe-talk thread`: cache-only. `#2106`.
-fn thread(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+async fn thread(args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let Some(options) = vibe_talk::read_cli::parse_thread(args)? else {
         return Ok(());
     };
-    println!("{}", vibe_talk::read_cli::thread(options)?);
+    println!("{}", vibe_talk::read_cli::thread(options).await?);
     Ok(())
 }
 
@@ -1943,6 +1962,65 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usage_names_include_system_wherever_a_hand_written_command_takes_it() {
+        // `#3468` review. The synopsis isn't exhaustive in any row — it
+        // leaves the config, server and cache plumbing to each command's
+        // own `--help` — but the flag that decides which messages a read
+        // holds was named for the cache commands and missed for `recap`,
+        // while `search-server`, which has no synopsis row at all, didn't
+        // mention it in its description either. `prompts` is the one
+        // command that must keep saying it takes no such flag.
+        // One row of the usage: the line that opens it, plus the lines
+        // indented far enough to only continue it.
+        let row = |opening: &str, continuation: usize| {
+            let mut lines = USAGE.lines();
+            let first = lines
+                .by_ref()
+                .find(|line| line.starts_with(opening))
+                .unwrap_or_else(|| panic!("no usage row opening {opening:?}"));
+            let mut row = first.to_owned();
+            for line in lines {
+                if !line.starts_with(&" ".repeat(continuation)) {
+                    break;
+                }
+                row.push_str(line);
+                row.push(' ');
+            }
+            row
+        };
+        let synopsis = |name: &str| row(&format!("    vibe-talk {name}"), 21);
+        for name in ["recap", "search ", "threads", "thread "] {
+            assert!(
+                synopsis(name).contains("[--include-system]"),
+                "{name}: {}",
+                synopsis(name)
+            );
+        }
+        assert!(
+            !synopsis("prompts").contains("--include-system"),
+            "{}",
+            synopsis("prompts")
+        );
+
+        let description = |name: &str| row(&format!("    {name}"), 26);
+        assert!(
+            description("recap ").contains("--include-system, which shows them tagged SYSTEM"),
+            "{}",
+            description("recap ")
+        );
+        assert!(
+            description("search-server").contains("--include-system"),
+            "{}",
+            description("search-server")
+        );
+        assert!(
+            description("prompts ").contains("takes no --include-system flag"),
+            "{}",
+            description("prompts ")
+        );
+    }
 
     #[test]
     fn the_version_line_names_the_crate_version() {

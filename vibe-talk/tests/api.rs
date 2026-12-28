@@ -880,6 +880,224 @@ async fn the_count_route_distinguishes_a_total_from_a_lower_bound() {
     assert!(payload["counted"].as_u64().expect("a number") >= 40);
 }
 
+/// `#3468`: the backward page walk is the counting path a Discord count with no instant takes,
+/// since this provider doesn't read by time itself, and hidden rows don't spend its cap either.
+///
+/// The walk steps a hundred rows at a time and judges the cap only after a whole batch, so the
+/// fixture needs infrastructure filling most of the first batch: eighty weekly rows over sixty
+/// visible ones, a transcript and a placeholder among them. At a cap of fifty a gate keeps walking
+/// and finishes the channel, where subtracting the weekly thread after the first batch would
+/// answer nineteen as a floor.
+#[tokio::test]
+async fn the_count_walk_continues_past_a_batch_of_hidden_infrastructure() {
+    let harness = harness();
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let base = 1_787_000_000_000_i64;
+    let at = |i: i64| base + i * 1_000;
+    let ordinary: Vec<_> = (0..57)
+        .map(|i| {
+            harness
+                .discord
+                .seed_at(&channel, "ada", &format!("ordinary {i}"), at(i))
+        })
+        .collect();
+    let trace_root = harness.discord.seed_thread_at(
+        &channel,
+        "coding agent",
+        "liaison main session trace, 2026-09-20 ET",
+        "liaison-trace",
+        true,
+        None,
+        Some(at(57)),
+    );
+    harness.discord.seed_thread_at(
+        &channel,
+        "coding agent",
+        "thinking about the nightly cache sweep",
+        "liaison-trace",
+        false,
+        Some(&trace_root),
+        Some(at(58)),
+    );
+    harness
+        .discord
+        .seed_at(&channel, "coding agent", "Working…", at(59));
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let weekly_root = harness.discord.seed_thread_at(
+        &channel,
+        "vibe-talk-bot",
+        &title,
+        "weekly-definitions",
+        true,
+        None,
+        Some(at(60)),
+    );
+    let mut newest_weekly = weekly_root.clone();
+    for i in 61..140 {
+        newest_weekly = harness.discord.seed_thread_at(
+            &channel,
+            "coding agent",
+            &format!("Definition answer {i}: moonbase is the nightly cache sweep."),
+            "weekly-definitions",
+            false,
+            Some(&weekly_root),
+            Some(at(i)),
+        );
+    }
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/count");
+
+    let fetches = harness.discord.fetch_count();
+    let (status, payload) = call(
+        &harness,
+        "GET",
+        &format!("{path}?cap=50"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        payload["counted"], 59,
+        "57 ordinary rows and the transcript whole; the first batch held only nineteen of \
+         them, so the walk had to go on: {payload}"
+    );
+    assert_eq!(
+        payload["noise"], 1,
+        "the placeholder spends the cap: {payload}"
+    );
+    assert_eq!(
+        payload["at_least"], false,
+        "the second batch ran the channel out, so this is a total: {payload}"
+    );
+    assert_eq!(payload["oldest_seen"], ordinary[0].as_str(), "{payload}");
+    assert_eq!(
+        payload["newest_seen"],
+        newest_weekly.as_str(),
+        "newest_seen is raw, and the walk did start on a hidden reply: {payload}"
+    );
+    assert_eq!(harness.discord.fetch_count() - fetches, 2, "two batches");
+
+    // Shown, the same cap is overshot by the first batch alone, exactly as the walk has always
+    // overshot it. The difference between the answers isn't a subtraction someone could do to
+    // this one: this walk never reached the forty oldest rows at all.
+    let fetches = harness.discord.fetch_count();
+    let (status, payload) = call(
+        &harness,
+        "GET",
+        &format!("{path}?cap=50&include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        payload["counted"], 99,
+        "a hundred raw rows less the placeholder: {payload}"
+    );
+    assert_eq!(payload["noise"], 1, "{payload}");
+    assert_eq!(payload["at_least"], true, "{payload}");
+    assert_eq!(
+        payload["oldest_seen"],
+        ordinary[40].as_str(),
+        "the front of the only batch it read: {payload}"
+    );
+    assert_eq!(payload["newest_seen"], newest_weekly.as_str(), "{payload}");
+    assert_eq!(harness.discord.fetch_count() - fetches, 1, "one batch");
+}
+
+/// `#3468`: the walk's request bound is what stops a channel of pure infrastructure, and
+/// `at_least` says the bound stopped it rather than the channel running out.
+///
+/// The root is read once while the channel is still short, so the store knows the thread the way
+/// a server that had been running would; without that, seventeen batches of replies whose root
+/// nobody reached wouldn't class as anything, which is a different fact and not this one. A cap
+/// of two needs one batch of its own, so the bound allows seventeen, and the ordinary message
+/// below the thread is never reached.
+#[tokio::test]
+async fn the_count_walk_stops_at_its_request_bound_on_pure_infrastructure() {
+    let harness = harness();
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let base = 1_787_000_000_000_i64;
+    harness
+        .discord
+        .seed_at(&channel, "ada", "ordinary below the infrastructure", base);
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let root = harness.discord.seed_thread_at(
+        &channel,
+        "vibe-talk-bot",
+        &title,
+        "weekly-definitions",
+        true,
+        None,
+        Some(base + 1_000),
+    );
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/count");
+    let (status, payload) = call(&harness, "GET", &path, Some(READ_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(
+        payload["counted"], 1,
+        "the title classed the root: {payload}"
+    );
+
+    let replies: Vec<_> = (0..1_750_i64)
+        .map(|i| {
+            harness.discord.seed_thread_at(
+                &channel,
+                "coding agent",
+                &format!("Definition answer {i}"),
+                "weekly-definitions",
+                false,
+                Some(&root),
+                Some(base + (i + 2) * 1_000),
+            )
+        })
+        .collect();
+
+    let fetches = harness.discord.fetch_count();
+    let (status, payload) = call(
+        &harness,
+        "GET",
+        &format!("{path}?cap=2"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["counted"], 0, "{payload}");
+    assert_eq!(payload["noise"], 0, "{payload}");
+    assert_eq!(
+        payload["at_least"], true,
+        "zero is a floor here, since the walk never got below the thread: {payload}"
+    );
+    assert_eq!(
+        payload["oldest_seen"],
+        replies[50].as_str(),
+        "seventeen batches of a hundred back from the newest reply: {payload}"
+    );
+    assert_eq!(payload["newest_seen"], replies[1_749].as_str(), "{payload}");
+    assert_eq!(
+        harness.discord.fetch_count() - fetches,
+        17,
+        "the batch the cap needs, plus the range count's sixteen steps"
+    );
+
+    // Asked to show it, the walk needs one batch and stops on the cap instead.
+    let fetches = harness.discord.fetch_count();
+    let (status, payload) = call(
+        &harness,
+        "GET",
+        &format!("{path}?cap=2&include_system=true"),
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["counted"], 100, "{payload}");
+    assert_eq!(payload["at_least"], true, "{payload}");
+    assert_eq!(payload["oldest_seen"], replies[1_650].as_str(), "{payload}");
+    assert_eq!(harness.discord.fetch_count() - fetches, 1);
+}
+
 /// Minimal percent-encoding for the two characters an ISO-8601 instant puts in a query string.
 fn urlencoding(value: &str) -> String {
     value.replace('+', "%2B").replace(':', "%3A")
@@ -956,6 +1174,156 @@ async fn the_digest_is_shorter_than_the_messages_it_summarizes() {
     );
     assert_eq!(long["truncated"], true);
     assert!(long["full_length"].as_u64().expect("number") > 30);
+}
+
+/// `#3468`: the digest ROUTE honours the flag, through the real router.
+///
+/// `digest_channel` isn't listed in the manifest, so the generated CLI
+/// has no `digest-channel` subcommand and there's no such command to
+/// test; the MCP tool still answers by name and `tests/mcp.rs` covers it.
+/// This route had only a test that its query struct parses
+/// `include_system`, which would have kept passing if the handler had
+/// dropped the field on its way to `ops::digest`. A window of exactly
+/// the weekly thread pins the other half as well: hidden rows spend the
+/// fixed scan, so the digest holds no line and still isn't complete.
+#[tokio::test]
+async fn the_digest_route_hides_system_traffic_until_the_flag_asks_for_it() {
+    let harness = harness();
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let base = 1_787_000_000_000_i64;
+    let at = |i: i64| base + i * 1_000;
+    let ordinary = harness
+        .discord
+        .seed_at(&channel, "ada", "the moonbase deploy finished", at(0));
+    let trace_root = harness.discord.seed_thread_at(
+        &channel,
+        "coding agent",
+        "liaison main session trace, 2026-09-20 ET",
+        "liaison-trace",
+        true,
+        None,
+        Some(at(1)),
+    );
+    let trace_entry = harness.discord.seed_thread_at(
+        &channel,
+        "coding agent",
+        "thinking about the nightly cache sweep",
+        "liaison-trace",
+        false,
+        Some(&trace_root),
+        Some(at(2)),
+    );
+    harness
+        .discord
+        .seed_at(&channel, "coding agent", "Working…", at(3));
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let weekly_root = harness.discord.seed_thread_at(
+        &channel,
+        "vibe-talk-bot",
+        &title,
+        "weekly-definitions",
+        true,
+        None,
+        Some(at(4)),
+    );
+    let envelope = harness.discord.seed_thread_at(
+        &channel,
+        "vibe-talk-bot",
+        "Definition request ENVELOPE-MARKER: what does moonbase mean here?",
+        "weekly-definitions",
+        false,
+        Some(&weekly_root),
+        Some(at(5)),
+    );
+    let answer = harness.discord.seed_thread_at(
+        &channel,
+        "coding agent",
+        "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+        "weekly-definitions",
+        false,
+        Some(&weekly_root),
+        Some(at(6)),
+    );
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/digest");
+    let digest = |query: &str| {
+        let uri = format!("{path}?{query}");
+        let harness = &harness;
+        async move {
+            let (status, payload) = call(harness, "GET", &uri, Some(READ_TOKEN), None).await;
+            assert_eq!(status, StatusCode::OK, "{payload}");
+            payload
+        }
+    };
+    let ids = |payload: &Value| {
+        payload["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("id").to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // Absent and false are the same hidden answer: the conversation and
+    // the transcript keep their lines, and the placeholder is counted
+    // where the weekly thread is counted nowhere.
+    for query in ["limit=20", "limit=20&include_system=false"] {
+        let payload = digest(query).await;
+        assert_eq!(
+            ids(&payload),
+            [ordinary.as_str(), trace_root.as_str(), trace_entry.as_str()],
+            "{query}: {payload}"
+        );
+        assert_eq!(payload["noise"], 1, "{query}: {payload}");
+        assert_eq!(payload["complete"], true, "{query}: {payload}");
+        assert!(
+            !payload.to_string().contains("ENVELOPE-MARKER"),
+            "{query}: {payload}"
+        );
+    }
+
+    let payload = digest("limit=20&include_system=true").await;
+    assert_eq!(
+        ids(&payload),
+        [
+            ordinary.as_str(),
+            trace_root.as_str(),
+            trace_entry.as_str(),
+            weekly_root.as_str(),
+            envelope.as_str(),
+            answer.as_str(),
+        ],
+        "{payload}"
+    );
+    assert_eq!(payload["noise"], 1, "{payload}");
+    assert_eq!(payload["complete"], true, "{payload}");
+    let entries = payload["entries"].as_array().expect("entries");
+    for entry in &entries[..3] {
+        assert!(
+            entry.get("system").is_none(),
+            "ordinary work marked: {entry}"
+        );
+    }
+    for entry in &entries[3..] {
+        assert_eq!(
+            entry["system"]["kind"], "glossary_definitions",
+            "shown infrastructure carries its stamp: {entry}"
+        );
+    }
+
+    // Exactly the weekly thread. The scan doesn't widen to fill the
+    // limit, and `complete` was taken from the raw window, so an answer
+    // with no line in it doesn't claim to be the whole channel.
+    let payload = digest("limit=3").await;
+    assert!(ids(&payload).is_empty(), "{payload}");
+    assert_eq!(payload["noise"], 0, "{payload}");
+    assert_eq!(payload["complete"], false, "{payload}");
+    let payload = digest("limit=3&include_system=true").await;
+    assert_eq!(
+        ids(&payload),
+        [weekly_root.as_str(), envelope.as_str(), answer.as_str()],
+        "{payload}"
+    );
+    assert_eq!(payload["complete"], false, "{payload}");
 }
 
 #[tokio::test]

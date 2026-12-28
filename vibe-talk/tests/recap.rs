@@ -41,6 +41,7 @@ fn message(
 ) -> Message {
     let (ms, id) = at(hours, seq);
     Message {
+        system: None,
         edited_timestamp: None,
         id,
         channel_id: ChannelId(WRITE_CHANNEL.to_owned()),
@@ -570,4 +571,507 @@ async fn recap_without_a_store_annotates_nothing() {
     assert_eq!(body["counts"]["done"], json!(0), "{body}");
     assert_eq!(body["counts"]["unread"], json!(6), "{body}");
     assert!(body.get("read_mark").is_none(), "{body}");
+}
+
+// --- `#3468`: recap honours a flag of its own ---------------------------------
+
+const WEEKLY: &str = "weekly-definitions";
+const TRACE: &str = "liaison-trace";
+
+/// A hundred rows whose weekly root the flat walk can't reach, in the order the backend serves
+/// them: the root, three pre-window weekly replies, eighty-seven pre-window ordinary rows, then
+/// the window. One flat page holds ninety-nine and the oldest of those already predates the
+/// window, so the walk stops there and the thread's opening is the first read to meet the root.
+/// That's the shape the second gate exists for, and no smaller fixture makes it: with the root
+/// in the flat page the first gate would do all the work and the test would prove nothing about
+/// the opening.
+///
+/// Indices in the window: 91 a Done standalone, 92..95 a whole transcript, 95..98 the weekly
+/// exchange (its last row a `Working…`), 98 an ordinary placeholder, 99 an unread standalone.
+fn system_fixtures() -> Vec<Message> {
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let mut messages = vec![
+        message(6, 1, "vibe-talk", &title, Some((WEEKLY, true)), false),
+        message(
+            7,
+            2,
+            "vibe-talk",
+            "Definition request ENVELOPE-MARKER: what does moonbase mean here?",
+            Some((WEEKLY, false)),
+            false,
+        ),
+        message(
+            8,
+            3,
+            "coding agent",
+            "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+            Some((WEEKLY, false)),
+            false,
+        ),
+        message(
+            9,
+            4,
+            "coding agent",
+            "a third weekly reply before the window",
+            Some((WEEKLY, false)),
+            false,
+        ),
+    ];
+    messages.extend((0..87_u64).map(|i| {
+        message(
+            9,
+            100 + i,
+            "ada",
+            &format!("ordinary before the window {i}"),
+            None,
+            false,
+        )
+    }));
+    messages.extend([
+        message(
+            10,
+            1,
+            "ada",
+            "standalone the owner marked Done",
+            None,
+            false,
+        ),
+        message(
+            11,
+            2,
+            "coding agent",
+            "liaison main session trace, 2026-09-20 ET",
+            Some((TRACE, true)),
+            false,
+        ),
+        message(
+            12,
+            3,
+            "coding agent",
+            "thinking about the build",
+            Some((TRACE, false)),
+            false,
+        ),
+        message(
+            13,
+            4,
+            "coding agent",
+            "the build is green in the trace",
+            Some((TRACE, false)),
+            false,
+        ),
+        message(
+            14,
+            5,
+            "vibe-talk",
+            "Definition request in the window: what does sweep mean?",
+            Some((WEEKLY, false)),
+            false,
+        ),
+        message(
+            15,
+            6,
+            "coding agent",
+            "Definition answer in the window: the sweep clears the cache.",
+            Some((WEEKLY, false)),
+            false,
+        ),
+        message(
+            16,
+            7,
+            "coding agent",
+            "Working…",
+            Some((WEEKLY, false)),
+            true,
+        ),
+        message(17, 8, "coding agent", "Working…", None, true),
+        message(18, 9, "ada", "ordinary unread work", None, false),
+    ]);
+    assert_eq!(messages.len(), 100);
+    messages
+}
+
+/// A fresh upstream recap over [`system_fixtures`], with no message cache and nothing classed
+/// yet. The store holds two marks: the owner's Done, and a legacy one on the in-window
+/// definition answer written before anything knew its thread was infrastructure.
+async fn system_harness() -> (axum::Router, Vec<Message>) {
+    let (mut state, _discord, store) = testing::state_with_store();
+    assert!(
+        !state.message_cache.cache_open(),
+        "the upstream walk is what's under test here"
+    );
+    let backend = Arc::new(RecapBackend::default());
+    let messages = system_fixtures();
+    *backend.messages.lock().expect("messages") = messages.clone();
+    state.replace_chat(backend);
+    store
+        .dismiss(
+            &ChannelId(WRITE_CHANNEL.to_owned()),
+            &[messages[91].id.clone(), messages[96].id.clone()],
+        )
+        .await
+        .expect("dismiss");
+    (vibe_talk::http::router(state), messages)
+}
+
+fn group<'a>(body: &'a Value, thread: &str) -> Option<&'a Value> {
+    body["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .find(|group| group["thread_id"] == json!(thread))
+}
+
+fn rendered(body: &Value) -> String {
+    let response: vibe_talk::recap::RecapResponse =
+        serde_json::from_value(body.clone()).expect("the route's own response decodes");
+    vibe_talk::recap::render(std::slice::from_ref(&response), 0)
+}
+
+#[tokio::test]
+async fn an_opening_that_proves_the_weekly_root_gates_its_in_window_replies() {
+    // `#3468`, hidden and shown from fresh servers, so each answer has to
+    // class the thread from the opening rather than remember the other's
+    // read. Recap isn't Discuss, which is why there's a flag at all: a
+    // window standing on its own may be asked to show the exchange, marked
+    // and carrying no read state, while by default the exchange isn't in
+    // the window, its opening included.
+    let (app, messages) = system_harness().await;
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["counts"],
+        json!({ "done": 1, "unread": 4, "noise": 1, "system": 0 }),
+        "the trace whole and the unread standalone; the weekly Working… is infrastructure, \
+         so it doesn't even reach the noise count: {body}"
+    );
+    assert!(body.get("truncated").is_none(), "{body}");
+    assert_eq!(
+        body["groups"].as_array().expect("groups").len(),
+        3,
+        "{body}"
+    );
+    assert!(
+        group(&body, WEEKLY).is_none(),
+        "the opening proved the root and its replies still stood ordinary: {body}"
+    );
+    for held in messages.iter().take(4).chain(&messages[95..98]) {
+        assert!(
+            !body.to_string().contains(held.id.as_str()),
+            "a weekly row stands somewhere in the answer, context included: {body}"
+        );
+    }
+    let trace = group(&body, TRACE).expect("the transcript group");
+    assert_eq!(
+        trace["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|held| held["id"].as_str().expect("id"))
+            .collect::<Vec<_>>(),
+        messages[92..95]
+            .iter()
+            .map(|held| held.id.as_str())
+            .collect::<Vec<_>>(),
+        "a transcript isn't infrastructure and keeps its whole day: {trace}"
+    );
+    assert!(trace["messages"][0]["system"].is_null(), "{trace}");
+    let text = rendered(&body);
+    assert!(
+        text.contains("DONE 1 · UNREAD 4 · 1 noise hidden"),
+        "a default recap carries no system count of nothing: {text}"
+    );
+    assert!(!text.contains("SYSTEM"), "{text}");
+    assert!(!text.contains("ENVELOPE-MARKER"), "{text}");
+
+    let (app, messages) = system_harness().await;
+    let (status, body) = call(
+        &app,
+        "GET",
+        &format!("{}&include_system=true", window_path()),
+        Some(READ_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Three sides that don't overlap. Unread is the hidden answer's four,
+    // because showing infrastructure mustn't invent a backlog, and Done
+    // is still the one row the owner marked, legacy mark notwithstanding.
+    assert_eq!(
+        body["counts"],
+        json!({ "done": 1, "unread": 4, "noise": 1, "system": 3 }),
+        "{body}"
+    );
+    assert_eq!(
+        body["groups"].as_array().expect("groups").len(),
+        4,
+        "{body}"
+    );
+    let weekly = group(&body, WEEKLY).expect("the weekly group");
+    assert_eq!(weekly["hidden_before"], json!(1), "{weekly}");
+    let context = weekly["context"].as_array().expect("context");
+    assert_eq!(
+        context
+            .iter()
+            .map(|held| held["id"].as_str().expect("id"))
+            .collect::<Vec<_>>(),
+        messages[..3]
+            .iter()
+            .map(|held| held.id.as_str())
+            .collect::<Vec<_>>(),
+        "the root and its first two replies: {weekly}"
+    );
+    let in_window = weekly["messages"].as_array().expect("messages");
+    assert_eq!(
+        in_window
+            .iter()
+            .map(|held| held["id"].as_str().expect("id"))
+            .collect::<Vec<_>>(),
+        messages[95..98]
+            .iter()
+            .map(|held| held.id.as_str())
+            .collect::<Vec<_>>(),
+        "the exchange whole, its Working… included: {weekly}"
+    );
+    for held in context.iter().chain(in_window) {
+        assert_eq!(
+            held["system"]["kind"],
+            json!("glossary_definitions"),
+            "an opening row is stamped from the same view as the window: {held}"
+        );
+        assert_eq!(
+            held["done"],
+            json!(false),
+            "system traffic takes no read state, whatever a legacy mark says: {held}"
+        );
+    }
+    let trace = group(&body, TRACE).expect("the transcript group");
+    assert_eq!(trace["messages"].as_array().expect("messages").len(), 3);
+
+    let text = rendered(&body);
+    assert!(
+        text.contains("DONE 1 · UNREAD 4 · SYSTEM 3 · 1 noise hidden"),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("CONTEXT · SYSTEM").count(),
+        3,
+        "an opening keeps both facts, since where a row stands and what it is differ: {text}"
+    );
+    assert_eq!(
+        text.matches("SYSTEM · #").count(),
+        6,
+        "three context rows and three in-window rows, each labelled once: {text}"
+    );
+    assert_eq!(
+        text.matches("· UNREAD ·").count(),
+        4,
+        "the trace and the unread standalone, and nothing else: {text}"
+    );
+    assert_eq!(text.matches("· DONE ·").count(), 1, "{text}");
+    assert!(text.contains("ENVELOPE-MARKER"), "{text}");
+    assert!(text.contains("1 earlier replies hidden"), "{text}");
+}
+
+#[tokio::test]
+async fn hidden_infrastructure_cant_truncate_a_recap_it_isnt_shown_in() {
+    // `#3468`. The window's ceiling is judged against the rows this reader
+    // may see, so a hundred and fifty weekly replies over nineteen hundred
+    // ordinary rows don't cut a default recap short. The same window asked
+    // to show them really does pass two thousand, and says so: only the
+    // flag changed, which is what keeps the hidden answer from passing
+    // because the ceiling simply never bites in this fixture.
+    let (mut state, _discord, _store) = testing::state_with_store();
+    let backend = Arc::new(RecapBackend::default());
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let mut messages = vec![message(
+        6,
+        1,
+        "vibe-talk",
+        &title,
+        Some((WEEKLY, true)),
+        false,
+    )];
+    messages.extend(
+        (0..1_900_u64).map(|i| message(11, i, "ada", &format!("ordinary work {i}"), None, false)),
+    );
+    messages.extend((0..150_u64).map(|i| {
+        message(
+            12,
+            i,
+            "coding agent",
+            &format!("Definition answer {i}"),
+            Some((WEEKLY, false)),
+            false,
+        )
+    }));
+    *backend.messages.lock().expect("messages") = messages;
+    state.replace_chat(backend);
+    let app = vibe_talk::http::router(state);
+
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["counts"],
+        json!({ "done": 0, "unread": 1900, "noise": 0, "system": 0 })
+    );
+    assert!(
+        body.get("truncated").is_none(),
+        "2,050 raw rows truncated a window showing 1,900 of them"
+    );
+    assert!(group(&body, WEEKLY).is_none());
+
+    let (status, body) = call(
+        &app,
+        "GET",
+        &format!("{}&include_system=true", window_path()),
+        Some(READ_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["counts"],
+        json!({ "done": 0, "unread": 1900, "noise": 0, "system": 150 }),
+        "unread doesn't move when the exchange is shown"
+    );
+    assert_eq!(body["truncated"], json!(true), "the ceiling really bites");
+    let weekly = group(&body, WEEKLY).expect("the weekly group");
+    assert_eq!(weekly["messages"].as_array().expect("messages").len(), 150);
+    assert_eq!(
+        weekly["context"].as_array().expect("context").len(),
+        1,
+        "the pre-window root alone: {weekly}"
+    );
+}
+
+#[tokio::test]
+async fn a_thread_past_the_opening_bound_says_so_even_when_an_opening_hides_another() {
+    // `#3468`. Twenty-six candidates stand in the window and the openings
+    // bound is twenty-five, so the last ordinary thread's opening is never
+    // fetched. The first opening is the one that proves the weekly root —
+    // a hundred rows put that root just below the flat walk's only page, as
+    // in `system_fixtures` — and hiding its thread moves the thread past
+    // the bound back to twenty-fifth of the visible ones. There's no second
+    // round of openings for the slot that frees up, since the bound is on
+    // requests, but the answer still owes the reader the truncation: by
+    // position alone this group claimed nothing at all about an opening
+    // nobody read.
+    let (mut state, _discord, _store) = testing::state_with_store();
+    assert!(
+        !state.message_cache.cache_open(),
+        "the upstream walk is what's under test here"
+    );
+    let backend = Arc::new(RecapBackend::default());
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let ordinary: Vec<String> = (1..=25).map(|i| format!("thread-{i:02}")).collect();
+    let mut messages = vec![message(
+        6,
+        1,
+        "vibe-talk",
+        &title,
+        Some((WEEKLY, true)),
+        false,
+    )];
+    messages.extend((1..=25_u64).zip(&ordinary).map(|(i, thread)| {
+        message(
+            7,
+            i,
+            "ada",
+            &format!("ordinary root {i}"),
+            Some((thread.as_str(), true)),
+            false,
+        )
+    }));
+    messages.extend((0..48_u64).map(|i| {
+        message(
+            9,
+            100 + i,
+            "ada",
+            &format!("ordinary before the window {i}"),
+            None,
+            false,
+        )
+    }));
+    messages.push(message(
+        10,
+        1,
+        "vibe-talk",
+        "Definition request in the window: what does sweep mean?",
+        Some((WEEKLY, false)),
+        false,
+    ));
+    messages.extend((1..=25_u64).zip(&ordinary).map(|(i, thread)| {
+        message(
+            11,
+            i,
+            "ada",
+            &format!("ordinary work in thread {i}"),
+            Some((thread.as_str(), false)),
+            false,
+        )
+    }));
+    assert_eq!(messages.len(), 100);
+    *backend.messages.lock().expect("messages") = messages;
+    state.replace_chat(backend);
+    let app = vibe_talk::http::router(state);
+
+    let (status, body) = call(&app, "GET", &window_path(), Some(READ_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["counts"],
+        json!({ "done": 0, "unread": 25, "noise": 0, "system": 0 }),
+        "{body}"
+    );
+    assert!(group(&body, WEEKLY).is_none(), "{body}");
+    assert_eq!(body["groups"].as_array().expect("groups").len(), 25);
+    // The twenty-four whose openings were read keep what their walks
+    // proved, or a fix that called every opening truncated would pass.
+    for thread in &ordinary[..24] {
+        let held = group(&body, thread).unwrap_or_else(|| panic!("{thread}: {body}"));
+        assert_eq!(
+            held["context"].as_array().expect("context").len(),
+            1,
+            "{thread} lost the opening that was read: {held}"
+        );
+        assert!(held.get("context_truncated").is_none(), "{held}");
+        assert_eq!(held["hidden_before"], json!(0), "{held}");
+    }
+    let last = group(&body, &ordinary[24]).expect("the thread past the bound");
+    assert!(last.get("context").is_none(), "{last}");
+    assert!(last.get("hidden_before").is_none(), "{last}");
+    assert_eq!(
+        last["context_truncated"],
+        json!(true),
+        "the opening nobody fetched wasn't said, once hiding the weekly thread moved \
+         this thread back inside the bound: {last}"
+    );
+    let text = rendered(&body);
+    assert_eq!(
+        text.matches("Thread opening could not be read whole.")
+            .count(),
+        1,
+        "{text}"
+    );
+
+    // Shown, the weekly thread keeps its opening and the thread past the
+    // bound is truncated for the plainer reason, which is what keeps the
+    // hidden answer from passing because nothing here was ever read.
+    let (status, body) = call(
+        &app,
+        "GET",
+        &format!("{}&include_system=true", window_path()),
+        Some(READ_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["counts"],
+        json!({ "done": 0, "unread": 25, "noise": 0, "system": 1 }),
+        "{body}"
+    );
+    assert_eq!(body["groups"].as_array().expect("groups").len(), 26);
+    let weekly = group(&body, WEEKLY).expect("the weekly group");
+    assert_eq!(weekly["context"].as_array().expect("context").len(), 1);
+    assert!(weekly.get("context_truncated").is_none(), "{weekly}");
+    let last = group(&body, &ordinary[24]).expect("the thread past the bound");
+    assert_eq!(last["context_truncated"], json!(true), "{last}");
 }

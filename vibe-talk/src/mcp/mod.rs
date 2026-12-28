@@ -154,6 +154,26 @@ pub fn tool_manifest_with_services(
         })
     };
 
+    // `#3468`. One argument, built here beside the others so its wording
+    // can't drift between the six reads that offer it, with a sentence of
+    // each tool's own for what the flag doesn't do there. The tool
+    // DESCRIPTIONS deliberately don't mention it: Discuss follow-ups inherit
+    // those descriptions whole while their schemas drop this property and
+    // their executor strips the key, so a description promising the flag
+    // would offer a model an exclusion that isn't its to undo.
+    let include_system_arg = |extra: &str| {
+        serde_json::json!({
+            "type": "boolean",
+            "description": format!(
+                "true to include this server's own system messages (its infrastructure \
+                 threads, such as weekly glossary definitions) where they stand. Default \
+                 false: they are left out. System messages have no read state, so never call \
+                 one read or unread and never count one as unread.{extra}"
+            ),
+        })
+    };
+    let shown_system = " Shown ones are marked system in place of read or unread.";
+
     vec![
         // FIRST, and with no required argument. `#190 voice-agent-tools`: a speech model that
         // speaks a filler line while a tool runs is given up on by its runtime after a round or
@@ -243,7 +263,12 @@ pub fn tool_manifest_with_services(
                             crate::ops::DEFAULT_ACTIVITY_LINES,
                             crate::ops::DEFAULT_CHANNEL_ACTIVITY_LINES
                         ),
-                    }
+                    },
+                    "include_system": include_system_arg(&format!(
+                        "{shown_system} unread_only still leaves them out, whatever this says. \
+                         Each channel is read over the same fixed recent stretch either way, \
+                         so leaving them out can show fewer lines than you asked for."
+                    ))
                 }
             }),
             mutates: false,
@@ -293,7 +318,11 @@ pub fn tool_manifest_with_services(
                 "type": "object",
                 "properties": {
                     "channel_id": channel_arg,
-                    "limit": { "type": "integer", "minimum": 1 }
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "include_system": include_system_arg(&format!(
+                        "{shown_system} The digest reads the same fixed recent window either \
+                         way, so it can hold fewer lines than its limit."
+                    ))
                 },
                 "required": ["channel_id"]
             }),
@@ -339,7 +368,13 @@ pub fn tool_manifest_with_services(
                         "type": "boolean",
                         "description": "true to show only the messages on the page the user has \
                                         not marked read on this server. Default false."
-                    }
+                    },
+                    "include_system": include_system_arg(&format!(
+                        "{shown_system} unread_only still leaves them out, whatever this says. \
+                         A page covers the same stretch either way and its cursors don't \
+                         move, so a page can come back short; keep paging from the cursor \
+                         it gives you."
+                    ))
                 },
                 "required": ["channel_id"]
             }),
@@ -366,7 +401,11 @@ pub fn tool_manifest_with_services(
                     "channel_id": channel_arg,
                     "since": { "type": "string" },
                     "hours": hours_arg("Count only the messages from this many hours ago to now"),
-                    "cap": { "type": "integer", "minimum": 1 }
+                    "cap": { "type": "integer", "minimum": 1 },
+                    "include_system": include_system_arg(
+                        " Hidden ones aren't counted and don't spend the cap, though a walk \
+                         still stops at its request bound and then says at least."
+                    )
                 },
                 "required": ["channel_id"]
             }),
@@ -389,7 +428,10 @@ pub fn tool_manifest_with_services(
                 "properties": {
                     "channel_id": channel_arg,
                     "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1 }
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "include_system": include_system_arg(&format!(
+                        "{shown_system} It searches the same fixed recent window either way."
+                    ))
                 },
                 "required": ["channel_id", "query"]
             }),
@@ -424,7 +466,11 @@ pub fn tool_manifest_with_services(
                 "properties": {
                     "channel_id": channel_arg,
                     "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                    "include_system": include_system_arg(
+                        " Shown hits are marked system. It doesn't bring back agent \
+                         transcript hits, which this tool never shows."
+                    )
                 },
                 "required": ["query"]
             }),
@@ -1092,6 +1138,58 @@ mod tests {
             .expect("recent_activity");
         assert!(catch_up.description.contains("unread_only=true"));
         assert!(catch_up.arguments["properties"]["unread_only"].is_object());
+    }
+
+    #[test]
+    fn only_the_listing_reads_offer_include_system_and_no_description_names_it() {
+        // `#3468`: an explicit ask stays explicit and a write has nothing to
+        // include, so the flag stands on the six reads that list or count a
+        // channel. The descriptions stay silent about it, because Discuss
+        // inherits them while dropping the property.
+        let manifest = tool_manifest(&channels());
+        let offered: Vec<&str> = manifest
+            .iter()
+            .filter(|tool| tool.arguments["properties"].get("include_system").is_some())
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                "recent_activity",
+                "digest_channel",
+                "read_page",
+                "count_messages",
+                "find_message",
+                "search"
+            ]
+        );
+        for tool in &manifest {
+            assert!(
+                !tool.description.contains("include_system"),
+                "{}: {}",
+                tool.name,
+                tool.description
+            );
+            if let Some(arg) = tool.arguments["properties"].get("include_system") {
+                assert_eq!(arg["type"], "boolean", "{}", tool.name);
+                let said = arg["description"].as_str().expect("described");
+                assert!(said.contains("Default false"), "{}: {said}", tool.name);
+                assert!(said.contains("no read state"), "{}: {said}", tool.name);
+            }
+        }
+        let said = |name: &str| {
+            manifest
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect("offered")
+                .arguments["properties"]["include_system"]["description"]
+                .as_str()
+                .expect("described")
+                .to_owned()
+        };
+        assert!(said("recent_activity").contains("unread_only still leaves them out"));
+        assert!(said("read_page").contains("unread_only still leaves them out"));
+        assert!(said("search").contains("doesn't bring back agent transcript hits"));
     }
 
     #[test]

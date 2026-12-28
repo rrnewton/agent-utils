@@ -1257,6 +1257,15 @@ impl LiveHub {
     /// these ids out of its evidence, which is where the newer edit stood.
     /// The funnel decides again under the feed lock, since more can arrive
     /// while the drain classes another channel.
+    ///
+    /// A newest copy that names no thread keeps the held one's record, as
+    /// [`merge_held`] and the funnel's own reconciliation already have it
+    /// (`#3468`). That record is why the entry waited at all, since a
+    /// transcript class needs a thread, and taking the newest copy whole
+    /// left the drain classing a bare reply: a system row keyed on its
+    /// thread couldn't answer for it, the drain didn't even ask the hub
+    /// what that thread held, and a threaded copy arriving while the
+    /// channel classed then met a stamp that had never seen its thread.
     pub(crate) fn refresh_held_publishes(&self, items: &mut [HeldPublish]) {
         let held = lock(&self.held_publishes);
         for item in items {
@@ -1266,7 +1275,11 @@ impl LiveHub {
                 .and_then(|tracking| tracking.fate.as_ref())
                 .filter(|(seq, _)| *seq > item.seq)
             {
-                item.live.message = (**newest).clone();
+                let mut message = (**newest).clone();
+                if message.thread.is_none() {
+                    message.thread.clone_from(&item.live.message.thread);
+                }
+                item.live.message = message;
             }
         }
     }
@@ -2842,6 +2855,7 @@ impl LiveHub {
         // it, and egress still decides who sees it. Only this server stamps
         // system, since ingest scrubs a carried stamp before it classes.
         if live.kind != LiveKind::Delete
+            && live.message.system.is_none()
             && live
                 .message
                 .thread
@@ -2925,22 +2939,41 @@ impl LiveHub {
                     // from the held one. Nothing is offered to the cache:
                     // the read or push that published the newer copy offered
                     // it already, under its own fill.
-                    let stamp = live
-                        .message
-                        .thread
-                        .as_ref()
-                        .map(|thread| (thread.system.clone(), thread.class.clone()));
+                    //
+                    // The stamp stands whole, a held copy with no thread
+                    // included (`#3468`). The refresh keeps the record
+                    // now, so that shape shouldn't reach here, but the
+                    // funnel shouldn't depend on it: the message's own
+                    // system stamp is the drain's decision, so a thread
+                    // only the newer copy brought takes that stamp, and no
+                    // transcript class rides along beside it. The newest
+                    // copy only got through the guard above carrying a
+                    // class because a system stamp stood beside it, and
+                    // the drain either vetoes the class with a system
+                    // decision of its own or clears the stamp — where a
+                    // cleared stamp doesn't say whether a surfaced row
+                    // vetoed the class or the thread was ordinary all
+                    // along, so there's no reading of it that keeps the
+                    // class safely. Leaving the copy's thread stamps
+                    // instead left the message and its thread disagreeing,
+                    // and `observe_hub_stamp` reads the thread's where
+                    // the message's is `None`, so the decision the drain
+                    // had just replaced taught itself straight back.
+                    let (system, class) = live.message.thread.as_ref().map_or_else(
+                        || (live.message.system.clone(), None),
+                        |thread| (thread.system.clone(), thread.class.clone()),
+                    );
                     let mut message = *newest;
                     if message.reactions.is_none() {
                         message.reactions.clone_from(&live.message.reactions);
                     }
-                    match (&mut message.thread, stamp) {
-                        (Some(thread), Some((system, class))) => {
+                    message.system.clone_from(&live.message.system);
+                    match &mut message.thread {
+                        Some(thread) => {
                             thread.system = system;
                             thread.class = class;
                         }
-                        (None, _) => message.thread.clone_from(&live.message.thread),
-                        _ => {}
+                        None => message.thread.clone_from(&live.message.thread),
                     }
                     live.message = message;
                     read = None;
@@ -3238,6 +3271,7 @@ fn without_classification_stamp(message: &Message) -> Message {
     let mut message = message.clone();
     message.noise = false;
     message.bridge_warning = false;
+    message.system = None;
     if let Some(thread) = &mut message.thread {
         thread.class = None;
         thread.system = None;
@@ -4804,6 +4838,7 @@ pub(crate) async fn class_messages_for_hub(
     let mut arrived = Vec::with_capacity(messages.len());
     for message in messages.iter_mut() {
         arrived.push(message.thread.as_ref().map(|thread| thread.class.clone()));
+        message.system = None;
         if let Some(thread) = &mut message.thread {
             thread.system = None;
         }
@@ -7077,6 +7112,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_threadless_update_doesnt_take_the_thread_off_a_held_create() {
+        // `#3468`: the refresh took the newest copy whole, so an update
+        // that named no thread left the drain classing a bare reply. The
+        // weekly row only the store holds is keyed on that thread, so
+        // nothing could answer for the answer and its create went out
+        // ordinary and threadless — or, where a threaded copy arrived
+        // while the channel classed, carrying that copy's older stamps.
+        let (state, _fake, store) = crate::testing::state_with_store();
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        record_weekly(&store, &channel).await;
+        assert_eq!(
+            state.live.publish_reply_read(
+                &channel,
+                trace_classed(in_thread("102", "agent", "answer v1", "weekly", false)),
+                None,
+                true,
+            ),
+            Published::Held
+        );
+        let mut edited = in_thread("102", "agent", "answer v2", "weekly", false);
+        edited.thread = None;
+        assert_eq!(
+            state
+                .live
+                .publish_update_read(&channel, edited, None, false),
+            Published::New
+        );
+
+        assert!(crate::ops::drain_held_publishes(&state).await);
+        let tail = state.live.subscribe(&channel, None).replay;
+        assert_eq!(
+            tail.iter()
+                .map(|live| (live.kind, live.message.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (LiveKind::Update, "answer v2"),
+                (LiveKind::Create, "answer v2"),
+            ]
+        );
+        let created = &tail[1].message;
+        let thread = created.thread.as_ref().expect("the thread it waited in");
+        assert_eq!(thread.id, "weekly");
+        assert!(
+            created.system.is_some() && created.system == thread.system && thread.class.is_none(),
+            "the drain's stamp didn't stand whole: {created:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drained_create_with_no_thread_stamps_the_thread_its_update_brought() {
+        // `#3468`: the funnel's half, in the shape the refresh no longer
+        // produces. A drained copy carrying no thread still carries the
+        // drain's decision on the message itself, so the thread a newer
+        // update brought takes that stamp whole, cleared included, and
+        // keeps neither the system stamp nor the transcript class it
+        // arrived with. `observe_hub_stamp` is why it matters where the
+        // drain cleared it: that reads the thread's stamp where the
+        // message's is `None`, which is how the replaced decision used
+        // to teach itself back.
+        let stamp = |source: &str| crate::system_threads::SystemThread {
+            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: source.to_owned(),
+        };
+        for drained in [Some(stamp(crate::system_threads::SOURCE_OWN_RECORD)), None] {
+            let hub = LiveHub::new();
+            let channel = ChannelId("1111".to_owned());
+            assert_eq!(
+                hub.publish_reply_read(
+                    &channel,
+                    trace_classed(in_thread("102", "agent", "answer v1", "weekly", false)),
+                    None,
+                    true,
+                ),
+                Published::Held
+            );
+            let mut items = hub.take_held_publishes();
+            // Stale on both stamps, and still carrying the trace class:
+            // the guard let it through only because a system stamp stood
+            // beside that class.
+            let stale = stamp(crate::system_threads::SOURCE_TITLE);
+            let mut edited = trace_classed(in_thread("102", "agent", "answer v2", "weekly", false));
+            edited.system = Some(stale.clone());
+            edited.thread.as_mut().expect("a thread").system = Some(stale);
+            assert_eq!(
+                hub.publish_update_read(&channel, edited, None, false),
+                Published::New
+            );
+            let mut item = items.pop().expect("the entry");
+            item.live.message.thread = None;
+            item.live.message.system.clone_from(&drained);
+            assert_eq!(hub.publish_held(item), Published::New);
+
+            let tail = hub.subscribe(&channel, None).replay;
+            assert_eq!(tail[1].kind, LiveKind::Create);
+            let created = &tail[1].message;
+            assert_eq!(created.content, "answer v2");
+            assert_eq!(created.system, drained);
+            let thread = created.thread.as_ref().expect("the update's thread");
+            assert_eq!(
+                (thread.system.clone(), thread.class.clone()),
+                (drained.clone(), None),
+                "the update's stamps stood over the drain's: {thread:?}"
+            );
+            let store = crate::store::fake::FakeStore::new();
+            let mut view = crate::classification::Classification::empty(&channel);
+            view.observe_hub_stamp(&store, created)
+                .await
+                .expect("a stamp in memory");
+            assert_eq!(
+                view.is_system_message(created),
+                drained.is_some(),
+                "the hub copy taught a stamp the drain didn't decide"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_relist_sees_a_held_create_and_publishes_its_edit_or_deletion() {
         // `#3470`: a held create was never given to readers, so the relist
         // diff produced neither the upstream edit nor the upstream
@@ -8901,6 +9053,7 @@ mod tests {
 
     fn message(channel: &ChannelId, id: u64, content: &str) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId(id.to_string()),

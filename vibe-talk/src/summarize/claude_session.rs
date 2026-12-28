@@ -121,6 +121,7 @@ mod tests {
     async fn missing_program_names_the_setting() {
         let summarizer = new(config("/nonexistent/claude".to_owned()));
         let message = crate::model::Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: crate::model::MessageId("1".to_owned()),

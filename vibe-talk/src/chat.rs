@@ -2883,6 +2883,7 @@ mod lookup_tests {
 
     fn reply(id: &str) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             id: MessageId(id.to_owned()),
             channel_id: ChannelId("42".to_owned()),
@@ -3227,6 +3228,7 @@ mod threads_tests {
 
     fn message(id: &str, timestamp: &str) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId(id.to_owned()),

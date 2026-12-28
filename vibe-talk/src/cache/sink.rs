@@ -1471,51 +1471,6 @@ pub struct ClassificationEvidence {
     pub joins: Vec<(String, MessageId)>,
 }
 
-/// A held-name record as the summary a classifier judges, beside the root id
-/// the record names. The title is the held name and nothing else: titling
-/// from the root here is exactly the shape that couldn't class a forum
-/// thread, and the guard in `definition_week_of_summary` needs the name and
-/// the root together to tell a held name from a derivation.
-fn held_name_summary(record: ThreadRecord, root: Option<CachedMessage>) -> Option<HeldNameSummary> {
-    let title = record.held_name.clone()?;
-    let (root, root_ms) = match root {
-        Some(root) => {
-            let mut message = root.message;
-            message.observed_ms = Some(root.observed_ms);
-            (Some(message), root.created_ms)
-        }
-        None => (None, record.last_activity_ms),
-    };
-    Some(HeldNameSummary {
-        root_id: record.root_id.clone(),
-        summary: crate::threads::ThreadSummary {
-            class: None,
-            system: None,
-            id: record.thread_id,
-            title,
-            reply_count: record.reply_count,
-            reply_count_exact: record.reply_count.is_some() && record.reply_count_exact,
-            updated_at: crate::clock::iso_from_ms(record.last_activity_ms.max(root_ms)),
-            root,
-            display_name: None,
-            summary: None,
-            hue: None,
-            unread_count: None,
-            unread_exact: false,
-            last_reply_at: None,
-            last_reply_author: None,
-            last_reply_author_id: None,
-            last_reply_excerpt: None,
-            participants: Vec::new(),
-            participants_more: 0,
-            pinned: None,
-            root_done: None,
-            replies_done: None,
-            binding: None,
-        },
-    })
-}
-
 /// What the cache holds of a newest timeline page, handed back because upstream could not answer
 /// it in time ([`Sink::stale_timeline`]). `#611 timeline-read-failures`.
 #[derive(Clone, Debug)]
@@ -4204,7 +4159,7 @@ impl Sink {
                 held_names: raw
                     .held_names
                     .into_iter()
-                    .filter_map(|(record, root)| held_name_summary(record, root))
+                    .filter_map(|(record, root)| super::held_name_summary(record, root))
                     .collect(),
                 transcripts: raw.transcripts,
                 joins: raw.joins,
@@ -4223,7 +4178,7 @@ impl Sink {
                     .held_name_records(&chan, None)
                     .served()?
                     .into_iter()
-                    .filter_map(|(record, root)| held_name_summary(record, root))
+                    .filter_map(|(record, root)| super::held_name_summary(record, root))
                     .collect(),
             )
         })
@@ -4250,7 +4205,7 @@ impl Sink {
                 .held_name_records(&chan, Some(&thread))
                 .served()?
                 .into_iter()
-                .find_map(|(record, root)| held_name_summary(record, root))
+                .find_map(|(record, root)| super::held_name_summary(record, root))
         })
         .await
     }
@@ -6699,6 +6654,7 @@ mod tests {
     fn big_message(channel: &ChannelId, n: i64, body: &str) -> Message {
         let at = T + n * 1_000;
         Message {
+            system: None,
             edited_timestamp: None,
             mentions: Vec::new(),
             upstream_url: None,

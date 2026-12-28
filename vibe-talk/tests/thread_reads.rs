@@ -78,6 +78,7 @@ impl Thread {
             )
         };
         Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId(id),

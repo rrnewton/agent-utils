@@ -122,6 +122,19 @@ pub struct Message {
     /// Thread membership supplied by the backend; independent of a reply-to message reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<crate::threads::MessageThread>,
+    /// This message's system class, when it stands in this server's own
+    /// infrastructure (`#3453 vibe-talk-system-messages`;
+    /// [`crate::system_threads`]). `#3468` put the stamp on the message
+    /// beside the thread's copy, because an unanswered weekly root often
+    /// has no thread record to carry one, and a shown root nobody can tell
+    /// from ordinary work isn't marked in any sense that matters. Only
+    /// this server decides it: a bridge's or an adapter's copy is scrubbed
+    /// on the way in, and the message cache never holds one, so a stamp
+    /// here is always current. Absent is ordinary work, a system thread
+    /// the owner surfaced by replying in it included. A message carrying
+    /// one has no read state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<crate::system_threads::SystemThread>,
     /// Snowflake of this message.
     pub id: MessageId,
     /// Channel the message was read from, in the provider-neutral application namespace.
@@ -666,6 +679,7 @@ mod tests {
 
     fn msg(id: &str) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId(id.to_owned()),

@@ -1,4 +1,13 @@
 //! `vibe-talk prompts`: owner-only messages from the local cache, cache-only. `#1529`.
+//!
+//! The fixture is a real cache at the current schema (`#3468`), as
+//! `tests/read_cli.rs` builds one. `prompts` classes nothing and would have
+//! gone on answering the hand-built imitation that stood here, which is
+//! exactly why the imitation was worth retiring: a green run against a file
+//! no writer makes says less than it looks like it says. The reply in a
+//! hidden system thread lives beside the other cache commands in
+//! `tests/read_cli.rs`, where the same fixture can show that an ordinary
+//! search won't return it.
 
 use vibe_talk::prompts::{channel_matches, read_at, render, HEADER};
 
@@ -55,13 +64,8 @@ fn fixture_cache() -> (vibe_talk::testing::TempDir, std::path::PathBuf) {
     let dir = vibe_talk::testing::TempDir::new("prompts");
     let path = dir.path().join("cache.sqlite3");
     let connection = rusqlite::Connection::open(&path).expect("create cache");
-    connection
-        .execute_batch(
-            "CREATE TABLE channel (chan INTEGER PRIMARY KEY, provider_key TEXT NOT NULL, channel_id TEXT NOT NULL, dropped_ms INTEGER);
-             CREATE TABLE message (row_id INTEGER PRIMARY KEY, chan INTEGER NOT NULL, message_id TEXT NOT NULL, numeric_id INTEGER, created_ms INTEGER NOT NULL, observed_ms INTEGER NOT NULL, home_scope TEXT NOT NULL, thread_id TEXT, is_root INTEGER NOT NULL DEFAULT 0, author_id TEXT NOT NULL, author TEXT NOT NULL, content TEXT NOT NULL, content_partial INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE thread (chan INTEGER NOT NULL, thread_id TEXT NOT NULL, reply_count INTEGER, last_activity_ms INTEGER NOT NULL, PRIMARY KEY (chan, thread_id));",
-        )
-        .expect("schema");
+    vibe_talk::cache::schema::migrate(&connection, vibe_talk::cache::schema::STEPS)
+        .expect("the real cache schema");
     let channel = vibe_talk::testing::WRITE_CHANNEL;
     connection
         .execute(
@@ -77,41 +81,94 @@ fn fixture_cache() -> (vibe_talk::testing::TempDir, std::path::PathBuf) {
         &'static str,
         &'static str,
         Option<&'static str>,
-        i64,
+        bool,
     );
     let rows: [Row; 5] = [
-        ("m-root", 6, "UOWNER", "old root", Some("thread-A"), 1),
-        ("m-r1", 11, "UOWNER", "first reply", Some("thread-A"), 0),
-        ("m-r2", 12, "UOWNER", "second reply", Some("thread-A"), 0),
-        ("m-agent", 11, "UAGENT", "agent note", Some("thread-A"), 0),
-        ("m-old", 9, "UOWNER", "before window", None, 0),
+        ("m-root", 6, "UOWNER", "old root", Some("thread-A"), true),
+        ("m-r1", 11, "UOWNER", "first reply", Some("thread-A"), false),
+        (
+            "m-r2",
+            12,
+            "UOWNER",
+            "second reply",
+            Some("thread-A"),
+            false,
+        ),
+        (
+            "m-agent",
+            11,
+            "UAGENT",
+            "agent note",
+            Some("thread-A"),
+            false,
+        ),
+        ("m-old", 9, "UOWNER", "before window", None, false),
     ];
     for (index, (id, hours, author, content, thread, is_root)) in rows.iter().enumerate() {
+        // `extra` in the writer's shape, `timestamp` included, and the
+        // folded haystack the trigram index holds: a row missing either is
+        // one the resolver in `read_cli` couldn't class, however happily
+        // `prompts` itself reads it.
+        let extra = match thread {
+            Some(thread) => serde_json::json!({
+                "timestamp": "2026-09-20T00:00:00Z",
+                "thread": {
+                    "id": thread,
+                    "root_message_id": "m-root",
+                    "is_root": is_root,
+                    "reply_count": 3,
+                    "reply_count_exact": true,
+                },
+            }),
+            None => serde_json::json!({"timestamp": "2026-09-20T00:00:00Z"}),
+        }
+        .to_string();
+        let search_text = vibe_talk::cache::search_text::build(
+            "Owner",
+            &vibe_talk::cache::Rendered {
+                text: (*content).to_owned(),
+                hrefs: Vec::new(),
+            },
+        );
         connection
             .execute(
-                "INSERT INTO message (row_id, chan, message_id, numeric_id, created_ms, observed_ms, home_scope, thread_id, is_root, author_id, author, content) VALUES (?1, 1, ?2, ?3, ?4, ?4, 'thread', ?5, ?6, ?7, 'Owner', ?8)",
+                "INSERT INTO message (row_id, chan, message_id, numeric_id, created_ms, \
+                 observed_ms, home_scope, thread_id, is_root, author_id, author, \
+                 author_is_bot, content, content_hash, content_partial, search_text, extra) \
+                 VALUES (?1, 1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, 'Owner', 0, ?9, \
+                 '0000000000000000', 0, ?10, ?11)",
                 rusqlite::params![
                     index as i64 + 1,
                     id,
                     index as i64 + 1,
                     base_ms() + hours * HOUR,
+                    if thread.is_some() && !is_root {
+                        "thread"
+                    } else {
+                        "main"
+                    },
                     thread,
-                    is_root,
+                    i64::from(*is_root),
                     author,
-                    content
+                    content,
+                    search_text,
+                    extra,
                 ],
             )
             .expect("message");
     }
+    // The thread record the writer derives from a reply, root and a reply
+    // count that is true of the rows above, since `prompts` checks its
+    // window's completeness against that count.
     connection
         .execute(
-            "INSERT INTO thread (chan, thread_id, reply_count, last_activity_ms) VALUES (1, 'thread-A', 2, ?1)",
+            "INSERT INTO thread (chan, thread_id, root_id, reply_count, reply_count_exact, \
+             last_activity_ms, verified_ms) VALUES (1, 'thread-A', 'm-root', 3, 1, ?1, ?1)",
             [base_ms() + 12 * HOUR],
         )
         .expect("thread");
     (dir, path)
 }
-
 #[test]
 fn prompts_returns_only_owner_messages_oldest_first_with_thread_replies() {
     let config = config();

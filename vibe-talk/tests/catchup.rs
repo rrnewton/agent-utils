@@ -36,6 +36,7 @@ fn message(seq: i64, thread: Option<(&str, bool)>, noise: bool) -> Message {
     let ms = base_ms() + seq * 1_000;
     let numeric = MessageId::at_time_ms(ms).numeric().expect("snowflake");
     Message {
+        system: None,
         edited_timestamp: None,
         id: MessageId(numeric.to_string()),
         channel_id: ChannelId(WRITE_CHANNEL.to_owned()),
@@ -3665,4 +3666,253 @@ async fn a_thread_ceiling_names_the_bound_after_an_all_fill_cleared_the_rest() {
     );
     assert!(filled.truncated());
     assert!(!filled.fetch_pending && !filled.fetch_blocked);
+}
+
+// --- `#3468`: an invented `include_system` doesn't reopen Discuss ------------
+
+/// One fetched document, whatever key the reader asks it for.
+struct DiscussDocSource;
+
+#[async_trait::async_trait]
+impl vibe_talk::documents::Fetcher for DiscussDocSource {
+    async fn fetch(
+        &self,
+        _entry: &vibe_talk::documents::Entry,
+    ) -> Result<vibe_talk::documents::FetchedRaw, vibe_talk::documents::FetchError> {
+        Ok(vibe_talk::documents::FetchedRaw {
+            content: "# Moonbase Report\n\nthe sweep measured the cache twice\n".to_owned(),
+            version: Some("v1".to_owned()),
+            moved_to: None,
+        })
+    }
+
+    async fn current_version(
+        &self,
+        _entry: &vibe_talk::documents::Entry,
+    ) -> Result<Option<String>, vibe_talk::documents::FetchError> {
+        Ok(Some("v1".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn discuss_strips_an_invented_include_system_from_every_follow_up_tool() {
+    // `#3468`. The schemas don't offer the flag — `discuss.rs` pins that —
+    // but a model can invent a field nobody offered, and `search` shares
+    // its runner with the MCP tool that now honours one. Every name gets
+    // the invented argument here, not just search, because stripping by
+    // name at the door is what keeps a later runner that starts reading
+    // the flag from reopening it. The two explicit asks stay explicit
+    // underneath: a message named by id comes back marked system, and a
+    // document named by key comes back even though only the definition
+    // answer linked it.
+    let ordinary = said(0, SYSTEM_ADA, "the moonbase deploy finished");
+    let trace_root = said(
+        10,
+        SYSTEM_AGENT,
+        "liaison main session trace, 2026-09-20 ET",
+    );
+    let trace_root_id = trace_root.id.clone();
+    let trace_root = in_thread(trace_root, TRACE_THREAD, true, &trace_root_id);
+    let trace_entry = in_thread(
+        said(12, SYSTEM_AGENT, "thinking about the build"),
+        TRACE_THREAD,
+        false,
+        &trace_root_id,
+    );
+    let mut weekly = weekly_thread(30, 32, 34);
+    let doc_url = "https://github.com/octo/widgets/blob/main/docs/moonbase.md";
+    let doc_key = "github:octo/widgets@main:docs/moonbase.md";
+    weekly[2].content = format!("{} {doc_url}", weekly[2].content);
+    let after = said(40, SYSTEM_ADA, "ordinary work after the weekly thread");
+    let mut messages = vec![
+        ordinary.clone(),
+        trace_root.clone(),
+        trace_entry.clone(),
+        message(20, None, true),
+    ];
+    messages.extend(weekly.clone());
+    messages.push(after.clone());
+    let backend = backend_with(messages.clone());
+    let (state, store, _summarizer, _dir) = cached_state(&system_config(), backend.clone()).await;
+    // A legacy mark, written before anything classed the thread. It must
+    // not give the envelope a read state when the explicit ask returns it.
+    store
+        .dismiss(
+            &ChannelId(WRITE_CHANNEL.to_owned()),
+            std::slice::from_ref(&weekly[1].id),
+        )
+        .await
+        .expect("legacy dismissal");
+    fill_system(&state, &[TRACE_THREAD, WEEKLY]).await;
+    assert_held(&state, &messages).await;
+    assert_no_system_rows(&store).await;
+    let mut state = state;
+    let index = Arc::new(vibe_talk::documents::Index::new(Vec::new()));
+    index.apply_message(
+        WRITE_CHANNEL,
+        weekly[2].id.as_str(),
+        weekly[2].created_ms(),
+        "coding agent",
+        Some(WEEKLY),
+        &weekly[2].content,
+    );
+    let service = Arc::new(vibe_talk::documents::Service::new(
+        index,
+        Arc::new(DiscussDocSource),
+        100,
+        1 << 20,
+    ));
+    service.fetch_one(doc_key).await.expect("reader fetched it");
+    state.documents = service;
+
+    let reads = backend.reads();
+    let mut answers: Vec<(&str, String)> = Vec::new();
+    for (name, arguments) in [
+        (
+            "find_message",
+            json!({ "channel_id": WRITE_CHANNEL, "query": "moonbase nightly cache sweep", "include_system": true }),
+        ),
+        (
+            "read_page",
+            json!({ "channel_id": WRITE_CHANNEL, "include_system": true }),
+        ),
+        (
+            "read_message",
+            json!({ "channel_id": WRITE_CHANNEL, "message_id": weekly[1].id.as_str(), "include_system": true }),
+        ),
+        (
+            "digest_channel",
+            json!({ "channel_id": WRITE_CHANNEL, "include_system": true }),
+        ),
+        (
+            "fetch_document",
+            json!({ "document_key": doc_key, "include_system": true }),
+        ),
+        (
+            "search",
+            json!({ "channel_id": WRITE_CHANNEL, "query": "moonbase", "limit": 1, "include_system": true }),
+        ),
+    ] {
+        let text = vibe_talk::mcp::protocol::execute_discuss_tool(&state, name, &arguments)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        answers.push((name, text));
+    }
+    assert_eq!(backend.reads(), reads, "a Discuss tool read upstream");
+    let mut exercised: Vec<&str> = answers.iter().map(|(name, _)| *name).collect();
+    let mut offered = vibe_talk::summarize::discuss::DISCUSS_TOOL_NAMES.to_vec();
+    offered.sort_unstable();
+    exercised.sort_unstable();
+    assert_eq!(exercised, offered, "every follow-up tool was exercised");
+    let answer = |name: &str| -> &str {
+        &answers
+            .iter()
+            .find(|(held, _)| *held == name)
+            .expect("an answer")
+            .1
+    };
+
+    // The listing tools all answer with the same four visible rows: the
+    // conversation and the trace whole, the placeholder dropped as noise.
+    // A count beside the absent ids is what says the exchange didn't
+    // simply fall off the end of a limit.
+    for name in ["read_page", "digest_channel"] {
+        let text = answer(name);
+        assert!(text.contains("4 message(s)"), "{name}: {text}");
+        for held in [&ordinary, &trace_root, &trace_entry, &after] {
+            assert!(text.contains(held.id.as_str()), "{name} lost a row: {text}");
+        }
+        for held in &weekly {
+            assert!(
+                !text.contains(held.id.as_str()),
+                "{name} leaked {}: {text}",
+                held.id
+            );
+        }
+        assert!(!text.contains("ENVELOPE-MARKER"), "{name}: {text}");
+        assert!(!text.contains("Working…"), "{name}: {text}");
+    }
+
+    // The envelope and the answer are the exact answer to this query, so
+    // find has to settle for the ordinary deploy and offer nothing else.
+    let found = answer("find_message");
+    assert!(found.contains(ordinary.id.as_str()), "{found}");
+    assert!(found.contains("the moonbase deploy finished"), "{found}");
+    for held in &weekly {
+        assert!(
+            !found.contains(held.id.as_str()),
+            "find leaked a row: {found}"
+        );
+    }
+
+    // Search at a limit of one, newest first: the two newer weekly hits
+    // don't spend the slot the ordinary deploy needs.
+    let searched = answer("search");
+    assert!(
+        searched.contains("Search for \"moonbase\": 1 hit(s)"),
+        "{searched}"
+    );
+    assert!(searched.contains(ordinary.id.as_str()), "{searched}");
+    assert!(!searched.contains("| system"), "{searched}");
+    for held in &weekly {
+        assert!(
+            !searched.contains(held.id.as_str()),
+            "search honoured the invented flag: {searched}"
+        );
+    }
+
+    // Explicit is explicit. The envelope comes back in full, marked
+    // system where a read state would otherwise stand, and the legacy
+    // mark doesn't label it read.
+    let explicit = answer("read_message");
+    assert!(explicit.contains(weekly[1].id.as_str()), "{explicit}");
+    assert!(
+        explicit.contains("| system] Definition request ENVELOPE-MARKER"),
+        "{explicit}"
+    );
+    assert!(!explicit.contains("| unread]"), "{explicit}");
+    assert!(!explicit.contains("| read]"), "{explicit}");
+
+    let document = answer("fetch_document");
+    assert!(document.contains("Moonbase Report"), "{document}");
+    assert!(
+        document.contains("the sweep measured the cache twice"),
+        "{document}"
+    );
+    assert!(
+        !document.contains("ENVELOPE-MARKER") && !document.contains(weekly[2].id.as_str()),
+        "the fetch revealed where infrastructure linked it: {document}"
+    );
+
+    // The control, and it's the whole point of the strip: the very same
+    // search arguments through MCP do honour the flag, so the newest hit
+    // is the definition answer, marked. Without this the Discuss answer
+    // above could just mean search never learned the flag at all.
+    let outcome = vibe_talk::mcp::protocol::dispatch(
+        &state,
+        Scope::Write,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "search",
+                "arguments": { "channel_id": WRITE_CHANNEL, "query": "moonbase", "limit": 1, "include_system": true },
+            },
+        }),
+    )
+    .await;
+    let vibe_talk::mcp::protocol::Outcome::Reply(response) = outcome else {
+        panic!("search: no reply");
+    };
+    let flagged = response.result.as_ref().expect("a result")["content"][0]["text"]
+        .as_str()
+        .expect("text")
+        .to_owned();
+    assert!(flagged.contains("1 hit(s)"), "{flagged}");
+    assert!(
+        flagged.contains(weekly[2].id.as_str()) && flagged.contains("| system |"),
+        "MCP didn't honour the flag either, so the strip proves nothing: {flagged}"
+    );
+    assert!(!flagged.contains(ordinary.id.as_str()), "{flagged}");
 }

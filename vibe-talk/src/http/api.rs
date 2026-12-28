@@ -757,6 +757,7 @@ pub async fn ingest_event(
             message_id,
         } => {
             let tombstone = Message {
+                system: None,
                 edited_timestamp: None,
                 thread: None,
                 id: message_id,
@@ -1561,12 +1562,15 @@ pub async fn client_config(
         },
         message_cache,
         client_settings_supported: true,
-        // `#3453`/`#3470`: the raw surfaces stamp a system class and honour
-        // the flag now, and `#3468`'s search half does too, but the agent
-        // tools and the CLI don't yet. That slice owns turning this on,
-        // because claiming support while a tool returns infrastructure
-        // unasked is worse than either state alone.
-        system_messages_supported: false,
+        // `#3453`/`#3468`: true now, and no earlier slice could say it.
+        // `#3470` made the raw surfaces honour the flag, `#3467` kept the
+        // derived ones clear, and `#3468` closed search, the agent tools,
+        // the CLI and recap, so the claim finally covers every door rather
+        // than the ones that happened to land first. There's no store
+        // check beside it on purpose: an unavailable store classifies from
+        // the title alone and re-derives surfacing from the held replies,
+        // so this is true with a store configured and true without one.
+        system_messages_supported: true,
     }))
 }
 
@@ -2896,15 +2900,17 @@ pub struct SystemQuery {
     pub include_system: Option<bool>,
 }
 
-/// Query parameters for the read endpoints.
+/// Query parameters for the reads that name one message: message-by-id and
+/// a message summary. Neither honours `include_system` (`#3468`), because
+/// naming a message is an explicit ask, so neither has a field to read it
+/// from. The digest used to share this struct and doesn't any more: it
+/// lists a window, so it took [`DigestQuery`] and the flag with it.
 #[derive(Debug, Default, Deserialize)]
 pub struct LimitQuery {
     /// Thread containing the message, when the operation addresses a thread message.
     pub thread_id: Option<String>,
     /// How many recent messages to consider.
     pub limit: Option<u16>,
-    /// Width of a digest line, in characters.
-    pub width: Option<u16>,
     /// The OTHER messages drawn as part of the same row, comma-separated, oldest first.
     ///
     /// A post over Discord's length limit arrives as a message plus a short remainder and the page
@@ -2914,10 +2920,11 @@ pub struct LimitQuery {
 }
 
 /// Query parameters for the messages read. Its own struct rather than
-/// [`LimitQuery`] (`#3453`), which message-by-id, the digest and message
-/// summaries share, so no route that mustn't honour the flag has a field to
-/// read it from. Unknown query parameters still pass everywhere, as they
-/// always have here; the split doesn't change that.
+/// [`LimitQuery`] (`#3453`), which message-by-id and message summaries
+/// share, so no route that mustn't honour the flag has a field to read it
+/// from; `#3468` split [`DigestQuery`] out the same way, for a window that
+/// must. Unknown query parameters still pass everywhere, as they always
+/// have here; the splits don't change that.
 #[derive(Debug, Default, Deserialize)]
 pub struct MessagesQuery {
     /// How many recent messages to consider.
@@ -4026,6 +4033,13 @@ pub struct RecapQuery {
     pub until_ms: Option<i64>,
     /// The window of this many hours to now. Stands alone, as on `/page`.
     pub hours: Option<u64>,
+    /// `true` to show this server's own system messages where they stand, marked
+    /// (`#3468`; `#3453 vibe-talk-system-messages`). Absent or `false` hides them.
+    /// Recap joins the flagged reads here rather than the always-excluded ones,
+    /// because it isn't Discuss: it's a window an agent asked for, and it was
+    /// the one agent-facing window still printing a whole day of infrastructure
+    /// unasked. Unread excludes system traffic in either state.
+    pub include_system: Option<bool>,
 }
 
 /// `GET /api/v1/channels/{channel_id}/recap` — a window of the channel's whole history, thread
@@ -4047,7 +4061,15 @@ pub async fn recap(
             ));
         }
     };
-    let response = ops::recap(&state, caller, &channel_id, since_ms, until_ms).await?;
+    let response = ops::recap(
+        &state,
+        caller,
+        &channel_id,
+        since_ms,
+        until_ms,
+        system_wanted(query.include_system),
+    )
+    .await?;
     Ok(no_store(Json(response)))
 }
 
@@ -6071,6 +6093,12 @@ pub struct CountQuery {
     pub hours: Option<u64>,
     /// Stop after this many. Clamped by `discord.max_count_scan`.
     pub cap: Option<u32>,
+    /// `true` to count this server's own system messages too (`#3468`;
+    /// `#3453 vibe-talk-system-messages`). Absent or `false` leaves them
+    /// out of every counting path, the cache-first count, the native range
+    /// count and the backward walk alike, so which door a caller came
+    /// through can't change the number's meaning.
+    pub include_system: Option<bool>,
 }
 
 /// A bounded count, with the honesty flag attached.
@@ -6107,6 +6135,7 @@ pub async fn count(
         query.since.as_deref(),
         query.hours,
         query.cap,
+        system_wanted(query.include_system),
     )
     .await?;
     Ok(Json(CountResponse {
@@ -6141,8 +6170,8 @@ pub struct MessageResponse {
 /// flag to honour here, but the answer is classed and stamped like any other read's: a caller
 /// folding it into a view shouldn't see infrastructure as an ordinary message. An owner reply
 /// this lookup meets surfaces its thread, and a reply whose root the copy holds classes from that
-/// root. The op underneath stays internal, since the speak route and the agent tools read it too
-/// and a later slice owns their gate.
+/// root. The op underneath stays internal and unfiltered, since the speak route and the tools
+/// read explicit ids through it as well; filtering there would turn an explicit ask into a 404.
 pub async fn message_by_id(
     State(state): State<AppState>,
     ReadScope(caller): ReadScope,
@@ -6206,14 +6235,38 @@ pub struct DigestResponse {
     pub untrusted_content_notice: &'static str,
 }
 
+/// Query parameters for a channel digest, split out of [`LimitQuery`] in
+/// `#3468`. A digest lists a window, so it has to honour the flag, while
+/// message-by-id and a message summary name one message and mustn't;
+/// `width` came with it, since nothing else ever read it. Unknown query
+/// parameters still pass, as they do everywhere here.
+#[derive(Debug, Default, Deserialize)]
+pub struct DigestQuery {
+    /// How many recent messages to consider.
+    pub limit: Option<u16>,
+    /// Width of a digest line, in characters.
+    pub width: Option<u16>,
+    /// `true` to show this server's own system messages where they stand, marked
+    /// (`#3468`; `#3453 vibe-talk-system-messages`). Absent or `false` hides them.
+    pub include_system: Option<bool>,
+}
+
 /// `GET /api/v1/channels/{channel_id}/digest`
 pub async fn digest(
     State(state): State<AppState>,
     ReadScope(caller): ReadScope,
     Path(channel_id): Path<String>,
-    Query(query): Query<LimitQuery>,
+    Query(query): Query<DigestQuery>,
 ) -> Result<Json<DigestResponse>, ApiError> {
-    let digest = ops::digest(&state, caller, &channel_id, query.limit, query.width).await?;
+    let digest = ops::digest(
+        &state,
+        caller,
+        &channel_id,
+        query.limit,
+        query.width,
+        system_wanted(query.include_system),
+    )
+    .await?;
     Ok(Json(DigestResponse {
         channel: digest.channel,
         entries: digest.entries,
@@ -6235,6 +6288,15 @@ pub struct ActivityQuery {
     pub per_channel_limit: Option<u16>,
     /// Read only this listed channel. `#437 voice-full-text-catchup`.
     pub channel_id: Option<String>,
+    /// `true` to show and count this server's own system messages where they
+    /// stand, marked (`#3468`; `#3453 vibe-talk-system-messages`). Absent or
+    /// `false` hides them, so an infrastructure root can't take a channel's
+    /// lines, raise its count, or answer as the newest thing that happened.
+    /// This route declares the field by hand because the generated
+    /// `recent-activity` builds its request from the manifest: an argument
+    /// nobody declares here falls on the floor, as `unread_only` and
+    /// `channel_ids` already do.
+    pub include_system: Option<bool>,
 }
 
 /// The newest message any listed channel holds, as far as the reads saw.
@@ -6303,6 +6365,7 @@ pub async fn activity(
             now_ms: ops::now_ms(),
             unread_only: false,
             channels: &[],
+            include_system: system_wanted(query.include_system),
         },
     )
     .await?;
@@ -6358,6 +6421,16 @@ pub struct ResolveRequest {
     pub limit: Option<u16>,
     /// How many runners-up to return.
     pub max_alternatives: Option<u16>,
+    /// `true` to let this server's own system messages stand as candidates,
+    /// marked (`#3468`; `#3453 vibe-talk-system-messages`). Absent or `false`
+    /// keeps them out of the window altogether, so a definition envelope is
+    /// neither the match nor an alternative, and `searched` doesn't count it.
+    /// A boolean field in the body rather than a query parameter, because
+    /// this route takes a body and the generated `find-message` puts every
+    /// argument the path doesn't consume in that body; [`system_wanted`] is
+    /// still the one spelling, absent meaning hidden. Discuss and Daily
+    /// bodies deliberately have no such field.
+    pub include_system: Option<bool>,
 }
 
 /// The answer to a resolve request.
@@ -6390,6 +6463,7 @@ pub async fn resolve(
         &request.query,
         request.limit,
         request.max_alternatives,
+        system_wanted(request.include_system),
     )
     .await?;
     Ok(Json(ResolveResponse {
@@ -12564,7 +12638,10 @@ mod add_check_wait_tests {
 
 #[cfg(test)]
 mod transcript_exclusion_tests {
-    use super::{exclude_classed, merged_cited_addresses, system_wanted};
+    use super::{
+        exclude_classed, merged_cited_addresses, system_wanted, ActivityQuery, CountQuery,
+        DigestQuery, LimitQuery, Query, RecapQuery, ResolveRequest,
+    };
     use crate::classification::Classification;
     use crate::glossary_resolver::search_reached;
     use crate::model::ChannelId;
@@ -12775,6 +12852,70 @@ mod transcript_exclusion_tests {
             "{:?}",
             page.notice
         );
+    }
+
+    #[test]
+    fn the_tool_and_recap_routes_declare_the_flag_in_the_one_spelling() {
+        // `#3468`: the generated tool CLI builds these requests from the
+        // manifest, so an argument a struct doesn't declare falls on the
+        // floor without a word. Each window route declares it, absent
+        // means hidden, and `=1` is refused rather than read as true. The
+        // digest's `width` rides its own struct now, while the reads that
+        // name one message keep `LimitQuery` and ignore the flag as they
+        // ignore any parameter they don't declare.
+        let query = |text: &str| text.parse::<axum::http::Uri>().expect("a URI");
+        let digest = Query::<DigestQuery>::try_from_uri(&query(
+            "/digest?limit=5&width=80&include_system=true",
+        ))
+        .expect("the digest query parses")
+        .0;
+        assert_eq!((digest.limit, digest.width), (Some(5), Some(80)));
+        assert!(system_wanted(digest.include_system));
+        assert!(system_wanted(
+            Query::<ActivityQuery>::try_from_uri(&query("/activity?include_system=true"))
+                .expect("the activity query parses")
+                .0
+                .include_system
+        ));
+        assert!(system_wanted(
+            Query::<CountQuery>::try_from_uri(&query("/count?cap=3&include_system=true"))
+                .expect("the count query parses")
+                .0
+                .include_system
+        ));
+        assert!(system_wanted(
+            Query::<RecapQuery>::try_from_uri(&query("/recap?hours=24&include_system=true"))
+                .expect("the recap query parses")
+                .0
+                .include_system
+        ));
+        for hidden in ["/digest", "/digest?include_system=false"] {
+            assert!(!system_wanted(
+                Query::<DigestQuery>::try_from_uri(&query(hidden))
+                    .expect("a hidden digest query parses")
+                    .0
+                    .include_system
+            ));
+        }
+        assert!(
+            Query::<DigestQuery>::try_from_uri(&query("/digest?include_system=1")).is_err(),
+            "=1 isn't a spelling of the flag"
+        );
+        assert!(
+            Query::<LimitQuery>::try_from_uri(&query("/messages/M1?limit=5&include_system=true"))
+                .is_ok(),
+            "an explicit ask ignores a flag it doesn't declare"
+        );
+        // `find_message` takes a body, so the flag is a boolean field there
+        // and absent still means hidden: an older caller's body has to keep
+        // working unchanged.
+        let shown: ResolveRequest =
+            serde_json::from_str(r#"{"query":"gate","include_system":true}"#)
+                .expect("the resolve body parses");
+        assert!(system_wanted(shown.include_system));
+        let older: ResolveRequest = serde_json::from_str(r#"{"query":"gate"}"#)
+            .expect("a body without the flag still parses");
+        assert!(!system_wanted(older.include_system));
     }
 
     #[test]

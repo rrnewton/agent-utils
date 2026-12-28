@@ -23,6 +23,7 @@ fn snowflake(minutes: u64) -> String {
 
 fn message(id: &str, thread: &str, root: bool, minutes: u64) -> Message {
     Message {
+        system: None,
         edited_timestamp: None,
         id: MessageId(id.to_owned()),
         channel_id: ChannelId(WRITE_CHANNEL.to_owned()),

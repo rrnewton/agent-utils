@@ -59,6 +59,14 @@ pub struct DigestEntry {
     /// Whether this is a bridge warning, which counts as read (`#3401`). Absent means false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bridge_warning: bool,
+    /// This server's own infrastructure, when the message stands in it
+    /// (`#3468`): the message's own stamp, so an unanswered weekly root
+    /// with no thread record is still marked. A digest line carries no
+    /// thread of its own, and without this a shown envelope read as
+    /// ordinary work in exactly the answer a model counts. System
+    /// traffic has no read state, whatever else the line says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<crate::system_threads::SystemThread>,
 }
 
 /// Condense a message body to at most `max_chars` characters of speakable text.
@@ -105,6 +113,7 @@ pub fn digest_entry(message: &Message, max_chars: usize) -> DigestEntry {
         full_length: message.content.chars().count(),
         thread_id: message.reply_thread().map(str::to_owned),
         bridge_warning: message.bridge_warning,
+        system: message.system.clone(),
     }
 }
 
@@ -198,6 +207,7 @@ mod tests {
 
     fn message(content: &str) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId("1000000000000000001".to_owned()),

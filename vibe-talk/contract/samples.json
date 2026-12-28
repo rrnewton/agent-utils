@@ -1435,6 +1435,10 @@
       "reply_to": null,
       "spoken_content": "hello, spoken",
       "spoken_time": "noon",
+      "system": {
+        "kind": "glossary_definitions",
+        "source": "own_record"
+      },
       "thread": {
         "binding": null,
         "id": "t1",
@@ -1449,6 +1453,21 @@
       },
       "timestamp": "2026-09-25T12:00:00+00:00",
       "upstream_url": "https://chat.google.com/room/AAAa1/BBBb2/CCCc3"
+    },
+    {
+      "author": "someone",
+      "author_id": "7",
+      "author_is_bot": false,
+      "channel_id": "100",
+      "content": "vibe-talk glossary definitions, week of 2026-12-21",
+      "id": "305",
+      "reply_to": null,
+      "spoken_time": "",
+      "system": {
+        "kind": "glossary_definitions",
+        "source": "own_record"
+      },
+      "timestamp": "2026-09-25T12:00:00+00:00"
     }
   ],
   "MessageCacheRequest": [
@@ -2447,6 +2466,10 @@
         "reply_to": null,
         "spoken_content": "hello, spoken",
         "spoken_time": "noon",
+        "system": {
+          "kind": "glossary_definitions",
+          "source": "own_record"
+        },
         "thread": {
           "binding": null,
           "id": "t1",

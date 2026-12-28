@@ -29,6 +29,7 @@ fn base_ms() -> i64 {
 fn message_at(ms: i64, author_id: &str, content: &str) -> Message {
     let numeric = MessageId::at_time_ms(ms).numeric().expect("snowflake");
     Message {
+        system: None,
         edited_timestamp: None,
         id: MessageId(numeric.to_string()),
         channel_id: ChannelId(WRITE_CHANNEL.to_owned()),

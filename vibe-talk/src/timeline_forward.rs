@@ -589,6 +589,7 @@ mod tests {
 
     fn message(id: &str, at: &str) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             id: MessageId(id.to_owned()),
             channel_id: channel(),

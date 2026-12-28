@@ -402,13 +402,17 @@ pub struct ClientConfigResponse {
     /// server ignores, and the toggle would silently do nothing — which
     /// reads as "there's no infrastructure" rather than as a version gap.
     /// Server-wide rather than per provider, because understanding the flag
-    /// is this server's property. This build only defines the fields and
-    /// the store behind them, so it leaves the capability false. `#3468`
-    /// turns it on, and no earlier slice may: the routes arrive in three
-    /// slices, and a server claiming it understands system messages while
-    /// search still returns them unasked is worse than either state alone.
-    /// It's true then whether or not a store is configured, since the
-    /// title-only classifier honours the flag either way. The flag itself
+    /// is this server's property. `#3468` turned it on, and no earlier
+    /// slice could: the doors arrived across several slices, and a server
+    /// claiming it understands system messages while search or a tool still
+    /// returned them unasked would have been worse than either state alone.
+    /// By here the raw surfaces, Discuss, Daily and documents, search, the
+    /// agent tools, the CLI and recap all honour the flag or exclude what
+    /// isn't the caller's to undo, so the claim means something whole. It's
+    /// true whether or not a store is configured, since the title-only
+    /// classifier honours the flag either way and re-derives surfacing from
+    /// the held replies; what's absent is an older server, never a
+    /// deployment that lacks a store. The flag itself
     /// is `include_system` on every surface, spelled per surface in
     /// [`crate::system_threads`]. Absent means false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -678,7 +682,11 @@ pub struct SearchResponse {
     /// for on a whole millisecond. Rendered as a timeline page's messages are, each carrying
     /// the observation that put it in the server's copy. This server's own system messages
     /// aren't here unless the caller asked with `include_system=true` (`#3468`), in which case
-    /// they stand where they stand, marked, and take slots like anything else asked for; hidden,
+    /// they stand where they stand, marked on the message itself as
+    /// [`Message::system`] beside any copy its thread carries — an unanswered
+    /// weekly root often has no thread record, and a shown root nobody can
+    /// tell from ordinary work isn't marked in any sense that matters — and
+    /// take slots like anything else asked for; hidden,
     /// they leave in the SQL before the budget and the limit. Transcript hits are NOT here
     /// either way: they ride in `transcript_hits`, apart from the raw feed (`#1608
     /// agent-transcripts-timeline`), and a thread with a system row isn't a transcript however
@@ -1661,8 +1669,9 @@ pub struct ChannelLayoutEntries {
     /// bound), 5 bot, 6 noise (this server's noise rules, as every read decides it), 7 blank (the
     /// text is blank by the page's own rule), 8 reacted (a reaction with a count above zero), 9
     /// system (the message stands in one of this server's own infrastructure threads, `#3453`).
-    /// Bit 9 is reserved here and set by nobody in this build, because a bit added later would
-    /// make an older page refuse the whole layout answer; when it is set, the row carries neither
+    /// Bit 9 was reserved before anyone set it, because a bit added later would
+    /// have made an older page refuse the whole layout answer; `#3470` sets it on a shown
+    /// system row, and that row carries neither
     /// done nor noise, since system traffic has no read state. Bits 10 to 15 are reserved and
     /// always 0, so no word exceeds 1023.
     #[schemars(inner(range(max = 1023)))]

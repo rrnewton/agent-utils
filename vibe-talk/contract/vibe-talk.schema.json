@@ -989,7 +989,7 @@
           "type": "array"
         },
         "flags": {
-          "description": "What each message is, one 16-bit word of flags. Bit 0 long (past the page's fold\nthreshold), 1 attachments (a file line), 2 root (heads a thread with replies), 3 done\n(archived by the reader), 4 partial (only a pushed snippet is held: the length is a lower\nbound), 5 bot, 6 noise (this server's noise rules, as every read decides it), 7 blank (the\ntext is blank by the page's own rule), 8 reacted (a reaction with a count above zero), 9\nsystem (the message stands in one of this server's own infrastructure threads, `#3453`).\nBit 9 is reserved here and set by nobody in this build, because a bit added later would\nmake an older page refuse the whole layout answer; when it is set, the row carries neither\ndone nor noise, since system traffic has no read state. Bits 10 to 15 are reserved and\nalways 0, so no word exceeds 1023.",
+          "description": "What each message is, one 16-bit word of flags. Bit 0 long (past the page's fold\nthreshold), 1 attachments (a file line), 2 root (heads a thread with replies), 3 done\n(archived by the reader), 4 partial (only a pushed snippet is held: the length is a lower\nbound), 5 bot, 6 noise (this server's noise rules, as every read decides it), 7 blank (the\ntext is blank by the page's own rule), 8 reacted (a reaction with a count above zero), 9\nsystem (the message stands in one of this server's own infrastructure threads, `#3453`).\nBit 9 was reserved before anyone set it, because a bit added later would\nhave made an older page refuse the whole layout answer; `#3470` sets it on a shown\nsystem row, and that row carries neither\ndone nor noise, since system traffic has no read state. Bits 10 to 15 are reserved and\nalways 0, so no word exceeds 1023.",
           "items": {
             "format": "uint16",
             "maximum": 1023,
@@ -1405,7 +1405,7 @@
           ]
         },
         "system_messages_supported": {
-          "description": "Whether this server understands system messages: the classification it\nstamps, and the flag that asks for them. `#3453\nvibe-talk-system-messages`.\n\nWithout it a newer page against an older server would send a flag the\nserver ignores, and the toggle would silently do nothing — which\nreads as \"there's no infrastructure\" rather than as a version gap.\nServer-wide rather than per provider, because understanding the flag\nis this server's property. This build only defines the fields and\nthe store behind them, so it leaves the capability false. `#3468`\nturns it on, and no earlier slice may: the routes arrive in three\nslices, and a server claiming it understands system messages while\nsearch still returns them unasked is worse than either state alone.\nIt's true then whether or not a store is configured, since the\ntitle-only classifier honours the flag either way. The flag itself\nis `include_system` on every surface, spelled per surface in\n[`crate::system_threads`]. Absent means false.",
+          "description": "Whether this server understands system messages: the classification it\nstamps, and the flag that asks for them. `#3453\nvibe-talk-system-messages`.\n\nWithout it a newer page against an older server would send a flag the\nserver ignores, and the toggle would silently do nothing — which\nreads as \"there's no infrastructure\" rather than as a version gap.\nServer-wide rather than per provider, because understanding the flag\nis this server's property. `#3468` turned it on, and no earlier\nslice could: the doors arrived across several slices, and a server\nclaiming it understands system messages while search or a tool still\nreturned them unasked would have been worse than either state alone.\nBy here the raw surfaces, Discuss, Daily and documents, search, the\nagent tools, the CLI and recap all honour the flag or exclude what\nisn't the caller's to undo, so the claim means something whole. It's\ntrue whether or not a store is configured, since the title-only\nclassifier honours the flag either way and re-derives surfacing from\nthe held replies; what's absent is an older server, never a\ndeployment that lacks a store. The flag itself\nis `include_system` on every surface, spelled per surface in\n[`crate::system_threads`]. Absent means false.",
           "type": "boolean"
         },
         "test_read_only": {
@@ -2687,6 +2687,17 @@
           "description": "The same instant in the operator's configured zone, already formatted for speech: `09:51`.\nREAD THIS ONE ALOUD.\n\nTwo fields rather than one because they answer different questions, and because a single\nfield would force whoever renders it to choose — which is exactly the choice that produced\nthe bug. Handed an ISO string in UTC, the assistant said \"thirteen fifty-one Eastern Time\":\nit kept the digits and relabelled them. A value that is already correct when read verbatim\nrequires no conversion and admits no such mistake.\n\nNo seconds and no zone label: see [`crate::clock::spoken`], which explains what carrying\nthem cost a listener and what dropping them trades away.\n\nEMPTY means \"not yet stamped\". The Discord layer constructs it empty because it holds no\nconfiguration and therefore does not know the operator's zone; [`crate::ops`] is the only\nfiller. Use [`Message::spoken`] to read it, which falls back to the exact instant rather\nthan to a blank.",
           "type": "string"
         },
+        "system": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SystemThread"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "This message's system class, when it stands in this server's own\ninfrastructure (`#3453 vibe-talk-system-messages`;\n[`crate::system_threads`]). `#3468` put the stamp on the message\nbeside the thread's copy, because an unanswered weekly root often\nhas no thread record to carry one, and a shown root nobody can tell\nfrom ordinary work isn't marked in any sense that matters. Only\nthis server decides it: a bridge's or an adapter's copy is scrubbed\non the way in, and the message cache never holds one, so a stamp\nhere is always current. Absent is ordinary work, a system thread\nthe owner surfaced by replying in it included. A message carrying\none has no read state."
+        },
         "thread": {
           "anyOf": [
             {
@@ -3110,7 +3121,7 @@
               "type": "null"
             }
           ],
-          "description": "This thread's system class, when it's this server's own infrastructure\n(`#3453 vibe-talk-system-messages`; [`crate::system_threads`]). Only\nthis server decides it, from its own record or the root's fixed title:\na bridge's or an adapter's copy is scrubbed on the way in, and the\nmessage cache never holds one, so a stamp here is always current.\nAbsent is an ordinary thread, a system thread the owner surfaced by\nreplying in it included. No route stamps one yet; this build only\ndefines the field and scrubs anyone else's copy."
+          "description": "This thread's system class, when it's this server's own infrastructure\n(`#3453 vibe-talk-system-messages`; [`crate::system_threads`]). Only\nthis server decides it, from its own record or the root's fixed title:\na bridge's or an adapter's copy is scrubbed on the way in, and the\nmessage cache never holds one, so a stamp here is always current.\nAbsent is an ordinary thread, a system thread the owner surfaced by\nreplying in it included. The message carries the same stamp beside\nthis copy (`#3468`), since an unanswered root may have no thread\nrecord at all."
         },
         "unread_count": {
           "description": "On a thread's ROOT, the serve-time facts of [`ThreadSummary`] for the same thread\n(`#1986 vibe-talk-one-page-complete-rows`, slice 2): counted by this server when the\nroot is served, so a row on the messages page itself is complete from the first answer,\nbefore any thread-list read. Absent on replies, when this server cannot count, and from\nan older server. Each field means what [`ThreadSummary`]'s field of the same name means.",
@@ -4131,7 +4142,7 @@
       "description": "`GET /api/v1/channels/{id}/search` and `GET /api/v1/search`: what the server's own copy of\neach channel holds that matches a query, and how far back that search reached. `#605\nserver-side-search`; see [`crate::server_search`].",
       "properties": {
         "hits": {
-          "description": "Matching messages, newest first, across every channel searched: those created from\n`resume_below_ms` (or the oldest held) up to the search's start, up to the limit asked\nfor on a whole millisecond. Rendered as a timeline page's messages are, each carrying\nthe observation that put it in the server's copy. This server's own system messages\naren't here unless the caller asked with `include_system=true` (`#3468`), in which case\nthey stand where they stand, marked, and take slots like anything else asked for; hidden,\nthey leave in the SQL before the budget and the limit. Transcript hits are NOT here\neither way: they ride in `transcript_hits`, apart from the raw feed (`#1608\nagent-transcripts-timeline`), and a thread with a system row isn't a transcript however\na copy of one of its replies classes it.",
+          "description": "Matching messages, newest first, across every channel searched: those created from\n`resume_below_ms` (or the oldest held) up to the search's start, up to the limit asked\nfor on a whole millisecond. Rendered as a timeline page's messages are, each carrying\nthe observation that put it in the server's copy. This server's own system messages\naren't here unless the caller asked with `include_system=true` (`#3468`), in which case\nthey stand where they stand, marked on the message itself as\n[`Message::system`] beside any copy its thread carries — an unanswered\nweekly root often has no thread record, and a shown root nobody can\ntell from ordinary work isn't marked in any sense that matters — and\ntake slots like anything else asked for; hidden,\nthey leave in the SQL before the budget and the limit. Transcript hits are NOT here\neither way: they ride in `transcript_hits`, apart from the raw feed (`#1608\nagent-transcripts-timeline`), and a thread with a system row isn't a transcript however\na copy of one of its replies classes it.",
           "items": {
             "$ref": "#/$defs/Message"
           },

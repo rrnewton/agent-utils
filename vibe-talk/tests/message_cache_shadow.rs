@@ -321,6 +321,7 @@ async fn a_gap_a_suspect_channel_and_a_blocked_one_each_miss() {
 
     // An offer too big for the queue is dropped, and its channel's head is no longer trusted.
     let huge = Message {
+        system: None,
         edited_timestamp: None,
         mentions: Vec::new(),
         upstream_url: None,

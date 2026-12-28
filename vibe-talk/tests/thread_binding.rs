@@ -629,6 +629,7 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
     // Ids minted from their instants: rows::created_ms reads the id's snowflake time
     // first, so a bare "1000" would date every row to 2015 and the scan would miss them.
     let root = |at_ms: i64, text: &str, thread_id: &str| Message {
+        system: None,
         edited_timestamp: None,
         mentions: Vec::new(),
         upstream_url: None,

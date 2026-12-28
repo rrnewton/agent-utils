@@ -1145,29 +1145,58 @@ fn carried_transcripts(
 /// this evidence follows the copy, so evicting the last whole classed row
 /// loses the class while the thread record stands and still counts, and
 /// only a recording read before the eviction makes the decision durable.
+///
+/// The snapshot is this read's own unless the caller already holds one,
+/// in which case it joins theirs and leaves it open (`#3468`). The
+/// server hands in a pooled reader in autocommit and gets exactly the
+/// transaction it always got, ended here whatever the queries do. A
+/// cache-only command holds something wider: its channel list, every
+/// channel's evidence, the held replies and the final listing have to
+/// answer from one moment, since a weekly root the live writer commits
+/// between the evidence and the listing is a thread the classification
+/// has never seen and nothing will stamp. SQLite won't begin a
+/// transaction inside one, so joining is the only way that run can
+/// reuse this evidence at all, and finishing a transaction this read
+/// didn't open would end the caller's snapshot a channel early.
 pub(crate) fn classification_evidence(
     connection: &Connection,
     chan: &ChanKey,
     threads: &[String],
 ) -> rusqlite::Result<super::RawClassificationEvidence> {
+    if !connection.is_autocommit() {
+        return classification_evidence_in(connection, chan, threads);
+    }
     let snapshot = connection.unchecked_transaction()?;
+    let evidence = classification_evidence_in(&snapshot, chan, threads)?;
+    snapshot.finish()?;
+    Ok(evidence)
+}
+
+/// [`classification_evidence`]'s queries, on a connection whose
+/// transaction the caller has already settled: its own, or the one the
+/// wrapper opened for it.
+fn classification_evidence_in(
+    snapshot: &Connection,
+    chan: &ChanKey,
+    threads: &[String],
+) -> rusqlite::Result<super::RawClassificationEvidence> {
     // The weekly roots first, and a root both questions chose only once.
     // Order is the veto here as much as it is inside one message: a caller
     // observes these in the order they stand, so a system row has to land
     // before a transcript title for a thread that somehow holds both roots
     // can write the class the veto exists to prevent.
-    let mut candidates = definition_title_candidates(&snapshot, chan)?;
+    let mut candidates = definition_title_candidates(snapshot, chan)?;
     let mut seen: std::collections::HashSet<MessageId> = candidates
         .iter()
         .map(|(row, _)| row.message.id.clone())
         .collect();
-    for candidate in title_candidates(&snapshot, chan, crate::transcripts::TITLE_SEARCH_PHRASE)? {
+    for candidate in title_candidates(snapshot, chan, crate::transcripts::TITLE_SEARCH_PHRASE)? {
         if seen.insert(candidate.0.message.id.clone()) {
             candidates.push(candidate);
         }
     }
-    let held_names = held_name_records(&snapshot, chan, None)?;
-    let transcripts = carried_transcripts(&snapshot, chan)?;
+    let held_names = held_name_records(snapshot, chan, None)?;
+    let transcripts = carried_transcripts(snapshot, chan)?;
     let roots: Vec<MessageId> = candidates
         .iter()
         .map(|(row, _)| row.message.id.clone())
@@ -1195,7 +1224,7 @@ pub(crate) fn classification_evidence(
     );
     wanted.sort();
     wanted.dedup();
-    let mut joins = thread_joins(&snapshot, chan, &wanted, &roots)?;
+    let mut joins = thread_joins(snapshot, chan, &wanted, &roots)?;
     // The pairs the classed rows name directly, beside the records'. An
     // unanswered trace root has no record to join through, and a trace
     // whose record a scope erase took hasn't either, so without these the
@@ -1208,7 +1237,6 @@ pub(crate) fn classification_evidence(
     }));
     joins.sort();
     joins.dedup();
-    snapshot.finish()?;
     Ok(super::RawClassificationEvidence {
         candidates,
         held_names,

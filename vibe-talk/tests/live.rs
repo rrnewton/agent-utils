@@ -1253,6 +1253,7 @@ async fn a_stream_attaching_after_a_change_carries_the_standing_first() {
         state,
     };
     let message = vibe_talk::model::Message {
+        system: None,
         edited_timestamp: None,
         thread: None,
         id: vibe_talk::model::MessageId("1".to_owned()),

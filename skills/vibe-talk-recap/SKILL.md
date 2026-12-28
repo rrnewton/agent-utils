@@ -30,8 +30,12 @@ vibe-talk recap --since <permalink> --json
   independently. The header's read-mark time is context only; the tags are the authority.
 - A thread started before the window shows its root and first replies tagged CONTEXT, then
   only in-window replies. CONTEXT is orientation, not news.
-- `--max-chars` shrinks DONE messages first; UNREAD text is never cut. `--json` gives the same
-  data structured (`done` per message) when a report needs to filter precisely.
+- `--max-chars` shrinks DONE and SYSTEM messages first; UNREAD text is never cut. `--json` gives
+  the same data structured (`done` per message) when a report needs to filter precisely.
+- The server's own infrastructure threads, such as the weekly glossary definitions, aren't in
+  the window unless you pass `--include-system`. Leave the flag off for an ordinary catch-up.
+  When it's on, those messages are tagged SYSTEM and counted apart from DONE and UNREAD, since
+  they have no read state; never report one as unread news. Agent transcripts stay either way.
 - Full reference: `vibe-talk recap --help` and the README's "Catching up" section.
 
 If no server is configured or reachable, say so; do not reconstruct a recap from memory or

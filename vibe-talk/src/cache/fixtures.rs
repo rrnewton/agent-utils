@@ -21,6 +21,7 @@ pub(crate) const QUIESCE_BACKSTOP: Duration = Duration::from_secs(600);
 /// A plain message with a creation time in milliseconds.
 pub(crate) fn message(id: &str, author: &str, content: &str, created_ms: i64) -> Message {
     Message {
+        system: None,
         edited_timestamp: None,
         thread: None,
         id: MessageId(id.to_owned()),

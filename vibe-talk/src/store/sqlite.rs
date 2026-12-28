@@ -778,6 +778,90 @@ fn read_system_thread(
         .map_err(backend)
 }
 
+/// Every system row of one channel, or of the whole file where no channel
+/// is named (`#3468`, for the read-only reader below). The two questions
+/// get their own statements rather than one statement with a nullable
+/// parameter in it, so the channel read the server makes on every resolve
+/// keeps the plan its primary key gives it.
+fn read_system_threads(
+    connection: &Connection,
+    channel: Option<&str>,
+) -> Result<Vec<super::SystemThreadRow>, StoreError> {
+    let sql = match channel {
+        Some(_) => format!(
+            "SELECT {SYSTEM_THREAD_COLUMNS} FROM system_thread \
+             WHERE channel_id = ?1 ORDER BY thread_id ASC"
+        ),
+        None => format!(
+            "SELECT {SYSTEM_THREAD_COLUMNS} FROM system_thread \
+             ORDER BY channel_id ASC, thread_id ASC"
+        ),
+    };
+    let mut statement = connection.prepare(&sql).map_err(backend)?;
+    let rows = match channel {
+        Some(channel) => statement.query_map([channel], system_thread_row),
+        None => statement.query_map([], system_thread_row),
+    }
+    .map_err(backend)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+}
+
+/// Every classed transcript of one channel, or of the whole file where no
+/// channel is named (`#3468`), as [`read_system_threads`] answers its
+/// table. A source this build doesn't know is skipped either way, which is
+/// the transcript row's own rule and not the system row's.
+fn read_transcript_threads(
+    connection: &Connection,
+    channel: Option<&str>,
+) -> Result<Vec<super::TranscriptThreadRow>, StoreError> {
+    let sql = match channel {
+        Some(_) => {
+            "SELECT channel_id, thread_id, agent, team, day, source, decided_ms \
+             FROM thread_class WHERE channel_id = ?1 ORDER BY thread_id ASC"
+        }
+        None => {
+            "SELECT channel_id, thread_id, agent, team, day, source, decided_ms \
+             FROM thread_class ORDER BY channel_id ASC, thread_id ASC"
+        }
+    };
+    let mut statement = connection.prepare(sql).map_err(backend)?;
+    let read = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, i64>(6)?,
+        ))
+    };
+    let rows = match channel {
+        Some(channel) => statement.query_map([channel], read),
+        None => statement.query_map([], read),
+    }
+    .map_err(backend)?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (channel_id, thread_id, agent, team, day, source, decided_ms) = row.map_err(backend)?;
+        let Some(source) = crate::transcripts::ClassSource::parse(&source) else {
+            continue;
+        };
+        found.push(super::TranscriptThreadRow {
+            channel: ChannelId(channel_id),
+            thread_id,
+            class: crate::transcripts::ThreadClass {
+                agent,
+                team,
+                day,
+                source,
+            },
+            decided_ms,
+        });
+    }
+    Ok(found)
+}
+
 /// How long a synced composer draft is kept, in milliseconds: seven days.
 /// `#1840 vibe-talk-draft-sync-across-devices`.
 const DRAFT_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -891,6 +975,99 @@ fn read_client_settings(
         out.push(row.map_err(backend)?);
     }
     Ok(out)
+}
+
+/// What one classification needs from a store file, read whole and
+/// read-only (`#3468`): every transcript and system row, and the synced
+/// settings the who-is-who choice stands in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OfflineRows {
+    /// `thread_class`, every channel's.
+    pub(crate) transcripts: Vec<super::TranscriptThreadRow>,
+    /// `system_thread`, every channel's, surfaced rows included.
+    pub(crate) system: Vec<super::SystemThreadRow>,
+    /// `client_settings`, by key. The surfacing test reads the owner's
+    /// identity choice from here, so a reader that skipped it would
+    /// surface a thread the server wouldn't, and the other way round.
+    pub(crate) settings: Vec<crate::client_settings::SyncedSetting>,
+}
+
+/// [`OfflineRows`] from the store file at `path`, without opening a store
+/// (`#3468`).
+///
+/// [`SqliteStore::open`] is the wrong door for the cache-only CLI. It
+/// creates the parent directory and the file, restricts their modes and
+/// migrates whatever it finds, and a local reader that asked to search a
+/// cache shouldn't leave a migrated database behind — least of all one a
+/// rolled-back server then has to open. So this opens the file read-only
+/// and takes the three tables as they stand, in one snapshot, with a busy
+/// timeout for the live writer it may be sitting beside.
+///
+/// A table that isn't there answers empty. `thread_class` and
+/// `system_thread` are additive and outside the migration ladder, and a
+/// file written before either of them, or before the settings step,
+/// simply hasn't recorded anything yet, which is a settled answer rather
+/// than a failure. Everything else fails. A file that exists and can't be
+/// read — corrupt, locked past the timeout, somebody else's database with
+/// a table of one of these names and none of its columns — mustn't stand
+/// in for an empty store, because guessing empty shows infrastructure as
+/// ordinary work exactly when something's already wrong. `None` is only
+/// a path with nothing at it, which the caller treats as the deployment
+/// having no store.
+///
+/// # Errors
+///
+/// [`StoreError::Backend`], when a file is there and won't answer.
+pub(crate) fn read_offline_rows(path: &Path) -> Result<Option<OfflineRows>, StoreError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| {
+        StoreError::Backend(format!(
+            "cannot open the state store {} read-only: {error}",
+            path.display()
+        ))
+    })?;
+    // The server's own connection sets no timeout, since it holds the one
+    // connection; this reader sits beside that writer, so it waits the
+    // way the cache's readers do.
+    connection
+        .busy_timeout(std::time::Duration::from_millis(2000))
+        .map_err(backend)?;
+    let snapshot = connection.unchecked_transaction().map_err(backend)?;
+    let held = |table: &str| -> Result<bool, StoreError> {
+        snapshot
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .map_err(backend)
+    };
+    let rows = OfflineRows {
+        transcripts: if held("thread_class")? {
+            read_transcript_threads(&snapshot, None)?
+        } else {
+            Vec::new()
+        },
+        system: if held("system_thread")? {
+            read_system_threads(&snapshot, None)?
+        } else {
+            Vec::new()
+        },
+        settings: if held("client_settings")? {
+            read_client_settings(&snapshot)?
+        } else {
+            Vec::new()
+        },
+    };
+    snapshot.finish().map_err(backend)?;
+    Ok(Some(rows))
 }
 
 /// The label-group tables (`#1825`), created if absent. NOT a migration: see
@@ -3760,47 +3937,9 @@ impl StateStore for SqliteStore {
         &self,
         channel: &ChannelId,
     ) -> Result<Vec<super::TranscriptThreadRow>, StoreError> {
-        let channel = channel.clone();
-        self.with_connection(move |connection| {
-            let mut statement = connection
-                .prepare(
-                    "SELECT thread_id, agent, team, day, source, decided_ms \
-                     FROM thread_class WHERE channel_id = ?1 ORDER BY thread_id ASC",
-                )
-                .map_err(backend)?;
-            let rows = statement
-                .query_map([channel.as_str()], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                    ))
-                })
-                .map_err(backend)?;
-            let mut found = Vec::new();
-            for row in rows {
-                let (thread_id, agent, team, day, source, decided_ms) = row.map_err(backend)?;
-                let Some(source) = crate::transcripts::ClassSource::parse(&source) else {
-                    continue;
-                };
-                found.push(super::TranscriptThreadRow {
-                    channel: channel.clone(),
-                    thread_id,
-                    class: crate::transcripts::ThreadClass {
-                        agent,
-                        team,
-                        day,
-                        source,
-                    },
-                    decided_ms,
-                });
-            }
-            Ok(found)
-        })
-        .await
+        let channel = channel.as_str().to_owned();
+        self.with_connection(move |connection| read_transcript_threads(connection, Some(&channel)))
+            .await
     }
 
     async fn record_system_thread(
@@ -3885,19 +4024,8 @@ impl StateStore for SqliteStore {
         channel: &ChannelId,
     ) -> Result<Vec<super::SystemThreadRow>, StoreError> {
         let channel = channel.as_str().to_owned();
-        self.with_connection(move |connection| {
-            let mut statement = connection
-                .prepare(&format!(
-                    "SELECT {SYSTEM_THREAD_COLUMNS} FROM system_thread \
-                     WHERE channel_id = ?1 ORDER BY thread_id ASC"
-                ))
-                .map_err(backend)?;
-            let rows = statement
-                .query_map([channel], system_thread_row)
-                .map_err(backend)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(backend)
-        })
-        .await
+        self.with_connection(move |connection| read_system_threads(connection, Some(&channel)))
+            .await
     }
 
     async fn definition_thread(

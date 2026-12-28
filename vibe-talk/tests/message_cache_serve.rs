@@ -615,6 +615,7 @@ async fn a_coverage_gap_answers_dated_at_the_proven_instant() {
         let cache = d.state.message_cache.cache().expect("installed");
         let chan = ChanKey::new(LEGACY, READ_CHANNEL);
         let row = Message {
+            system: None,
             edited_timestamp: None,
             mentions: Vec::new(),
             upstream_url: None,
@@ -1863,9 +1864,13 @@ async fn a_channel_hidden_from_the_picker_still_searches_and_reads_in_the_cli() 
         ])
         .expect("parse")
         .expect("options");
-        vibe_talk::read_cli::search_at(options, T0 + HOUR).expect("the CLI searches")
+        async move {
+            vibe_talk::read_cli::search_at(options, T0 + HOUR)
+                .await
+                .expect("the CLI searches")
+        }
     };
-    let found = cli(&config, &cache);
+    let found = cli(&config, &cache).await;
     assert!(
         found.contains("message 5"),
         "the CLI lost a hidden channel: {found}"
@@ -1884,7 +1889,7 @@ async fn a_channel_hidden_from_the_picker_still_searches_and_reads_in_the_cli() 
         .expect("scopes")
         .iter()
         .any(|scope| { scope["channel"]["id"] == READ_CHANNEL }));
-    let found = cli(&config, &cache);
+    let found = cli(&config, &cache).await;
     assert!(
         !found.contains("message 5"),
         "the CLI kept a removed channel: {found}"
@@ -2840,6 +2845,7 @@ async fn a_narrowed_layout_declines_without_a_record_and_prices_with_one() {
     let row = |ts: &str, text: &str| {
         vibe_talk::cache::Incoming::new(
             vibe_talk::model::Message {
+                system: None,
                 edited_timestamp: None,
                 mentions: Vec::new(),
                 upstream_url: None,
@@ -2973,6 +2979,7 @@ fn offer_thread_reply(
     let chan = ChanKey::new(LEGACY, READ_CHANNEL);
     let id = MessageId::at_time_ms(at_ms);
     let row = vibe_talk::model::Message {
+        system: None,
         edited_timestamp: None,
         mentions: Vec::new(),
         upstream_url: None,
@@ -4828,8 +4835,14 @@ async fn an_answer_from_the_cache_is_dated_by_the_last_upstream_read_that_answer
 }
 
 /// A voice catch-up of the Slack channel, as `recent_activity` asks for one over the last `hours`
-/// counted back from the fixtures' clock.
-async fn slack_catch_up(state: &AppState, hours: u64) -> vibe_talk::ops::Activity {
+/// counted back from the fixtures' clock. The two booleans are the request's own, in its order:
+/// `unread_only`, then `include_system` (`#3468`).
+async fn slack_catch_up(
+    state: &AppState,
+    hours: u64,
+    unread_only: bool,
+    include_system: bool,
+) -> vibe_talk::ops::Activity {
     vibe_talk::ops::activity(
         state,
         vibe_talk::auth::Scope::Write,
@@ -4838,8 +4851,9 @@ async fn slack_catch_up(state: &AppState, hours: u64) -> vibe_talk::ops::Activit
             per_channel_limit: None,
             channel: None,
             now_ms: slack_ms(3_600),
-            unread_only: false,
+            unread_only,
             channels: &[],
+            include_system,
         },
     )
     .await
@@ -4861,7 +4875,7 @@ async fn a_catch_up_with_nothing_held_answers_from_the_cache_at_once_under_a_rat
     assert!(!state.live.recent().holds(&channel), "nothing in memory");
 
     let began = std::time::Instant::now();
-    let activity = slack_catch_up(&state, 12).await;
+    let activity = slack_catch_up(&state, 12, false, false).await;
     let took = began.elapsed();
     eprintln!(
         "voice-agent-tools measurement: recent_activity from the cache, nothing held, Slack \
@@ -4901,7 +4915,7 @@ async fn a_catch_up_with_nothing_held_answers_from_the_cache_at_once_under_a_rat
     .expect("the read behind the answer failed on the rate limit");
     assert!(state.live.recent().backing_off(&channel));
     let history = fake.calls("conversations.history");
-    let activity = slack_catch_up(&state, 12).await;
+    let activity = slack_catch_up(&state, 12, false, false).await;
     assert!(
         matches!(
             activity.channels[0].currency,
@@ -11426,8 +11440,9 @@ async fn a_title_only_thread_detail_below_its_root_still_classes_from_the_copy()
 async fn no_store_still_hides_shows_and_surfaces_the_weekly_thread() {
     // `#3470`. An unavailable store isn't an error here: the classifier is
     // title-only, it can't remember surfacing, and it re-derives it from
-    // the held replies on every read. The capability stays false either
-    // way, since #3468 owns flipping it.
+    // the held replies on every read. `#3468` could therefore turn the
+    // capability on here too, and the claim stands beside the title-only
+    // thread the flag actually shows below rather than on its own.
     let (mut state, fake, clock, _dir) = slack_system_sequence_deployment("system-no-store").await;
     state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
     let weekly = slack_fake::ts(600, 0);
@@ -11448,9 +11463,9 @@ async fn no_store_still_hides_shows_and_surfaces_the_weekly_thread() {
     fill_system_stage(&state, &clock, std::slice::from_ref(&weekly)).await;
 
     let config = ok(&state, "/api/v1/client-config", READ_TOKEN).await;
-    assert!(
-        config.get("system_messages_supported").is_none(),
-        "absent is false, and this slice mustn't flip it: {config}"
+    assert_eq!(
+        config["system_messages_supported"], true,
+        "a deployment with no store didn't claim the flag it honours: {config}"
     );
     // Layout first, before any read could have recorded anything — there
     // is nowhere to record it, which is the point.
@@ -11470,6 +11485,11 @@ async fn no_store_still_hides_shows_and_surfaces_the_weekly_thread() {
     )
     .await;
     let root = system_row(&shown, 600);
+    // The other half of the capability above: with nowhere to record a
+    // class, the flag still brings this thread back from its title alone.
+    assert_eq!(root["content"], title, "{root}");
+    assert_eq!(root["system"]["kind"], "glossary_definitions", "{root}");
+    assert_eq!(root["system"]["source"], "title", "{root}");
     assert_eq!(root["thread"]["system"]["source"], "title", "{root}");
     assert!(root["thread"].get("unread_count").is_none(), "{root}");
     let detail = ok(
@@ -13903,9 +13923,25 @@ async fn held_search_deployment(
     stored: bool,
     owner_joined: bool,
 ) -> (AppState, slack_fake::Fake, Arc<ManualClock>, TempDir) {
+    held_search_deployment_shifted(tag, stored, owner_joined, 0).await
+}
+
+/// [`held_search_deployment`] with every message `shift` seconds later
+/// (`#3468`). The generated CLI's windows run back from the real clock —
+/// `recent-activity` and `recap` offer no way to ask about 2023 — so its
+/// test shifts the same channel to the present rather than growing a
+/// second fixture that would drift from this one. The cache's clock moves
+/// with the messages, or the copy would hold rows from its own future.
+async fn held_search_deployment_shifted(
+    tag: &str,
+    stored: bool,
+    owner_joined: bool,
+    shift: i64,
+) -> (AppState, slack_fake::Fake, Arc<ManualClock>, TempDir) {
+    let ts = |at: i64| slack_fake::ts(shift + at, 0);
     let mut fixture = slack_fake::FakeState::default();
     let mut trace_root = slack_fake::profiled(
-        &slack_fake::ts(600, 0),
+        &ts(600),
         "ULIAISON1",
         "liaison-bot",
         "liaison's day, renamed",
@@ -13914,65 +13950,50 @@ async fn held_search_deployment(
     fixture.history.insert(
         SLACK_CH.to_owned(),
         vec![
-            slack_fake::profiled(&slack_fake::ts(0, 0), "UADA00001", "Ada", "ordinary root"),
-            slack_fake::profiled(
-                &slack_fake::ts(60, 0),
-                "UADA00001",
-                "Ada",
-                "quokka ordinary one",
-            ),
-            slack_fake::profiled(
-                &slack_fake::ts(180, 0),
-                "UADA00001",
-                "Ada",
-                "quokka ordinary two",
-            ),
+            slack_fake::profiled(&ts(0), "UADA00001", "Ada", "ordinary root"),
+            slack_fake::profiled(&ts(60), "UADA00001", "Ada", "quokka ordinary one"),
+            slack_fake::profiled(&ts(180), "UADA00001", "Ada", "quokka ordinary two"),
             trace_root,
             slack_fake::profiled(
-                &slack_fake::ts(900, 0),
+                &ts(900),
                 slack_fake::SELF_USER,
                 "vibe-talk",
                 &vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
             ),
             slack_fake::profiled(
-                &slack_fake::ts(1200, 0),
+                &ts(1200),
                 slack_fake::SELF_USER,
                 "vibe-talk",
                 &vibe_talk::system_threads::glossary_definition_title("2026-12-28"),
             ),
             slack_fake::profiled(
-                &slack_fake::ts(1260, 0),
+                &ts(1260),
                 "ULIAISON1",
                 "liaison-bot",
                 "coordx main session trace, 2026-12-25 ET",
             ),
-            slack_fake::profiled(
-                &slack_fake::ts(1320, 0),
-                "UADA00001",
-                "Ada",
-                "ordinary after",
-            ),
+            slack_fake::profiled(&ts(1320), "UADA00001", "Ada", "ordinary after"),
         ],
     );
     slack_fake::add_reply_message(
         &mut fixture,
         SLACK_CH,
-        &slack_fake::ts(0, 0),
-        slack_fake::profiled(&slack_fake::ts(120, 0), SYSTEM_APP, "agent", "_Working…_"),
+        &ts(0),
+        slack_fake::profiled(&ts(120), SYSTEM_APP, "agent", "_Working…_"),
     );
     for n in [660, 720, 780] {
         let mut entry = slack_fake::profiled(
-            &slack_fake::ts(n, 0),
+            &ts(n),
             "ULIAISON1",
             "liaison-bot",
             &format!("quokka trace entry {n}"),
         );
         entry["metadata"] = trace_meta("entry", "2026-11-18");
-        slack_fake::add_reply_message(&mut fixture, SLACK_CH, &slack_fake::ts(600, 0), entry);
+        slack_fake::add_reply_message(&mut fixture, SLACK_CH, &ts(600), entry);
     }
     for n in [960, 1020, 1080] {
         let mut answer = slack_fake::profiled(
-            &slack_fake::ts(n, 0),
+            &ts(n),
             SYSTEM_APP,
             "agent",
             &format!("quokka definition answer {n}"),
@@ -13983,21 +14004,21 @@ async fn held_search_deployment(
             // system messages would put the answer in the trace bucket.
             answer["metadata"] = trace_meta("entry", "2026-12-21");
         }
-        slack_fake::add_reply_message(&mut fixture, SLACK_CH, &slack_fake::ts(900, 0), answer);
+        slack_fake::add_reply_message(&mut fixture, SLACK_CH, &ts(900), answer);
     }
     slack_fake::add_reply_message(
         &mut fixture,
         SLACK_CH,
-        &slack_fake::ts(900, 0),
-        slack_fake::profiled(&slack_fake::ts(1140, 0), SYSTEM_APP, "agent", "_Working…_"),
+        &ts(900),
+        slack_fake::profiled(&ts(1140), SYSTEM_APP, "agent", "_Working…_"),
     );
     if owner_joined {
         slack_fake::add_reply_message(
             &mut fixture,
             SLACK_CH,
-            &slack_fake::ts(900, 0),
+            &ts(900),
             slack_fake::profiled(
-                &slack_fake::ts(1170, 0),
+                &ts(1170),
                 SYSTEM_OWNER,
                 "Ada Lovelace",
                 "quokka owner reply",
@@ -14005,19 +14026,11 @@ async fn held_search_deployment(
         );
     }
     let (mut state, fake, clock, dir) = slack_sequence_deployment_with(tag, fixture).await;
+    clock.set(slack_ms(shift + 3_600));
     if !stored {
         state.store = Arc::new(vibe_talk::store::disabled::DisabledStore);
     }
-    fill_system_stage(
-        &state,
-        &clock,
-        &[
-            slack_fake::ts(0, 0),
-            slack_fake::ts(600, 0),
-            slack_fake::ts(900, 0),
-        ],
-    )
-    .await;
+    fill_system_stage(&state, &clock, &[ts(0), ts(600), ts(900)]).await;
     // Guards: the copy really holds the classed rows, and nothing recorded
     // a class for either thread while filling it.
     let channel = ChannelId(SLACK_CH.to_owned());
@@ -14025,19 +14038,15 @@ async fn held_search_deployment(
         assert!(
             state
                 .message_cache
-                .held_message(&channel, &system_id(at))
+                .held_message(&channel, &system_id(shift + at))
                 .await
                 .is_some(),
             "the copy doesn't hold the row at {at}"
         );
     }
     if stored {
-        assert!(stored_system(&state, &slack_fake::ts(900, 0))
-            .await
-            .is_none());
-        assert!(stored_transcript(&state, &slack_fake::ts(600, 0))
-            .await
-            .is_none());
+        assert!(stored_system(&state, &ts(900)).await.is_none());
+        assert!(stored_transcript(&state, &ts(600)).await.is_none());
     }
     rate_limit(&fake, "conversations.history");
     rate_limit(&fake, "conversations.replies");
@@ -14230,8 +14239,7 @@ async fn search_hides_system_without_spending_slots_and_shows_it_marked_when_ask
             "stored {stored}: {working}"
         );
 
-        // A copy read records no class, whichever token asked, and the
-        // capability isn't this half's to flip.
+        // A copy read records no class, whichever token asked.
         if stored {
             assert!(stored_system(&state, &slack_fake::ts(900, 0))
                 .await
@@ -14240,11 +14248,34 @@ async fn search_hides_system_without_spending_slots_and_shows_it_marked_when_ask
                 .await
                 .is_none());
         }
+        // `#3468` turned the capability on once search, the tools and the
+        // CLI all honoured the flag, and it's true with a store and true
+        // without one. The shown weekly roots stand beside the claim in
+        // each deployment, because true on its own would also pass against
+        // a server that had stopped filtering anything: these threads are
+        // title-only in both halves, since no read above recorded a class.
         let config = ok(&state, "/api/v1/client-config", READ_TOKEN).await;
-        assert!(
-            config.get("system_messages_supported").is_none(),
-            "stored {stored}: search alone flipped the capability: {config}"
+        assert_eq!(
+            config["system_messages_supported"], true,
+            "stored {stored}: {config}"
         );
+        let titles = ok(
+            &state,
+            &search("glossary", "limit=10&include_system=true"),
+            READ_TOKEN,
+        )
+        .await;
+        assert_eq!(
+            hit_texts(&titles),
+            [
+                vibe_talk::system_threads::glossary_definition_title("2026-12-28"),
+                vibe_talk::system_threads::glossary_definition_title("2026-12-21"),
+            ],
+            "stored {stored}: the capability is true but the flag shows nothing: {titles}"
+        );
+        for hit in titles["hits"].as_array().expect("hits") {
+            assert_eq!(hit["system"]["source"], "title", "stored {stored}: {hit}");
+        }
     }
 }
 
@@ -14480,5 +14511,1342 @@ async fn a_forum_name_classes_search_before_any_other_surface_reads_the_channel(
         search_texts(&shown, "transcript_hits"),
         ["quokka forum trace entry"],
         "{shown}"
+    );
+}
+
+// --- `#3468`: every agent tool and CLI command honours the flag ------------
+
+/// The message ids a tool answer lists, in the order it lists them. A
+/// digest or page line opens with its id, while a ranked or searched one
+/// names its kind first; both carry `| exact`, which no header does.
+fn tool_line_ids(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| line.contains(" | exact "))
+        .map(|line| {
+            let fields: Vec<&str> = line.trim_start_matches('[').split(" | ").collect();
+            match fields[0] {
+                "BEST" | "ALTERNATIVE" | "HIT" => fields[1].to_owned(),
+                id => id.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// The one line of a tool answer that carries `id`.
+fn tool_line<'a>(text: &'a str, id: &str) -> &'a str {
+    text.lines()
+        .find(|line| line.contains(" | exact ") && line.contains(id))
+        .unwrap_or_else(|| panic!("no line for {id}: {text}"))
+}
+
+/// The ids of one JSON array of messages or entries, in order.
+fn json_ids(rows: &Value) -> Vec<String> {
+    rows.as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["id"].as_str().expect("an id").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn every_mcp_read_hides_system_traffic_until_the_flag_asks_for_it() {
+    // `#3468`, through real MCP dispatch over the search fixture: an
+    // ordinary thread with a placeholder, a trace with entries, an answered
+    // weekly thread whose last reply is placeholder-shaped, an unanswered
+    // weekly root at 1200, a threadless trace root at 1260, and ordinary
+    // work after them, with Slack rate-limited from the fill on. The numbers
+    // stand beside the rows in each state, because an answer that hid the
+    // weekly text while counting it would pass a grep and still tell a
+    // model the channel was busier than it is.
+    //
+    // The recent windows don't backfill. A digest and a find read the same
+    // fixed stretch flagged or not, so they come back short rather than
+    // reaching below it for ordinary work; what the flag changes there is
+    // which rows of that stretch get a line or a candidacy.
+    let (state, _fake, _clock, _dir) =
+        held_search_deployment("system-mcp-tools", true, false).await;
+    // Boxed sections, because one debug future holding every dispatch
+    // overflowed the test thread's stack before it asserted anything.
+    Box::pin(mcp_digest_and_page(&state)).await;
+    Box::pin(mcp_find_search_read_and_count(&state)).await;
+    Box::pin(mcp_activity_cache_copy(&state)).await;
+}
+
+/// The digest and page halves of the MCP check above.
+async fn mcp_digest_and_page(state: &AppState) {
+    let ids = |ats: &[i64]| ats.iter().map(|at| system_id(*at).0).collect::<Vec<_>>();
+    let weekly = vibe_talk::system_threads::glossary_definition_title("2026-12-21");
+    let unanswered = vibe_talk::system_threads::glossary_definition_title("2026-12-28");
+
+    // Digest, whole window first. Cached windows never claim to be the
+    // whole channel, so `complete` stays false in both states and the
+    // cursor stands at the raw oldest row the fetch reached.
+    let hidden = agent_tool(
+        state,
+        "digest_channel",
+        serde_json::json!({ "channel_id": SLACK_CH }),
+    )
+    .await;
+    assert_eq!(
+        tool_line_ids(&hidden),
+        ids(&[0, 60, 180, 600, 660, 720, 780, 1260, 1320]),
+        "{hidden}"
+    );
+    assert!(hidden.contains("the 9 most recent messages"), "{hidden}");
+    assert!(!hidden.contains("the whole channel"), "{hidden}");
+    assert!(
+        hidden.contains(&format!("before={}.", system_id(0).0)),
+        "{hidden}"
+    );
+    assert!(
+        hidden.contains("One placeholder message"),
+        "the ordinary placeholder stopped counting as noise: {hidden}"
+    );
+    assert!(!hidden.contains("definition answer"), "{hidden}");
+    // A trace keeps its lines on this door, entries and threadless root alike.
+    assert!(
+        tool_line(&hidden, &system_id(1260).0).contains(" | unread]"),
+        "{hidden}"
+    );
+
+    let shown = agent_tool(
+        state,
+        "digest_channel",
+        serde_json::json!({ "channel_id": SLACK_CH, "include_system": true }),
+    )
+    .await;
+    assert_eq!(
+        tool_line_ids(&shown),
+        ids(&[0, 60, 180, 600, 660, 720, 780, 900, 960, 1020, 1080, 1140, 1200, 1260, 1320]),
+        "{shown}"
+    );
+    assert!(shown.contains("the 15 most recent messages"), "{shown}");
+    assert!(!shown.contains("the whole channel"), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "before={} and include_system=true.",
+            system_id(0).0
+        )),
+        "the step back dropped the flag it was asked with: {shown}"
+    );
+    assert!(
+        shown.contains("One placeholder message"),
+        "the weekly Working… became noise beside its own thread: {shown}"
+    );
+    for at in [900, 960, 1020, 1080, 1140, 1200] {
+        let line = tool_line(&shown, &system_id(at).0);
+        assert!(line.contains(" | system]"), "{at}: {line}");
+        assert!(
+            !line.contains("unread") && !line.contains(" | read]"),
+            "{at}: system traffic took a read state: {line}"
+        );
+    }
+    // The unanswered root is the case `Message::system` exists for: nobody
+    // replied to it, and it still arrives marked rather than as news.
+    assert!(
+        tool_line(&shown, &system_id(1200).0).ends_with(&unanswered),
+        "{shown}"
+    );
+
+    // A short digest reads four Main roots and their replies either way.
+    // Hidden, it holds two lines and reaches for nothing below them, while
+    // its cursor still names the weekly root at the raw front of the fetch.
+    let hidden = agent_tool(
+        state,
+        "digest_channel",
+        serde_json::json!({ "channel_id": SLACK_CH, "limit": 4 }),
+    )
+    .await;
+    assert_eq!(tool_line_ids(&hidden), ids(&[1260, 1320]), "{hidden}");
+    assert!(hidden.contains("the 2 most recent messages"), "{hidden}");
+    assert!(
+        hidden.contains(&format!("before={}.", system_id(900).0)),
+        "the cursor moved off the raw front of the fetch: {hidden}"
+    );
+    let shown = agent_tool(
+        state,
+        "digest_channel",
+        serde_json::json!({ "channel_id": SLACK_CH, "limit": 4, "include_system": true }),
+    )
+    .await;
+    assert_eq!(
+        tool_line_ids(&shown),
+        ids(&[900, 960, 1020, 1080, 1140, 1200, 1260, 1320]),
+        "{shown}"
+    );
+    assert!(shown.contains("the 8 most recent messages"), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "before={} and include_system=true.",
+            system_id(900).0
+        )),
+        "{shown}"
+    );
+
+    // Page: the same four Main roots, short with the raw cursor when the
+    // weekly roots are hidden. MCP asks about system traffic alone, so the
+    // trace root stands here in both states; the CLI test pins the route
+    // dropping it, beside this answer.
+    let hidden = agent_tool(
+        state,
+        "read_page",
+        serde_json::json!({ "channel_id": SLACK_CH, "limit": 4 }),
+    )
+    .await;
+    assert_eq!(tool_line_ids(&hidden), ids(&[1260, 1320]), "{hidden}");
+    assert!(hidden.contains("2 messages returned"), "{hidden}");
+    assert!(
+        hidden.contains(&format!("before={} to step back", system_id(900).0)),
+        "a short page lost the cursor that gets past it: {hidden}"
+    );
+    let shown = agent_tool(
+        state,
+        "read_page",
+        serde_json::json!({ "channel_id": SLACK_CH, "limit": 4, "include_system": true }),
+    )
+    .await;
+    assert_eq!(
+        tool_line_ids(&shown),
+        ids(&[900, 1200, 1260, 1320]),
+        "{shown}"
+    );
+    assert!(shown.contains("4 messages returned"), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "before={} and include_system=true to step back",
+            system_id(900).0
+        )),
+        "{shown}"
+    );
+    for at in [900, 1200] {
+        assert!(
+            tool_line(&shown, &system_id(at).0).contains(" | system]"),
+            "{at}: {shown}"
+        );
+    }
+    assert!(
+        tool_line(&shown, &system_id(900).0).ends_with(&weekly),
+        "{shown}"
+    );
+    assert!(
+        tool_line(&shown, &system_id(1260).0).contains(" | unread]"),
+        "{shown}"
+    );
+    // Unread never includes infrastructure, whatever the flag says.
+    let unread = agent_tool(
+        state,
+        "read_page",
+        serde_json::json!({
+            "channel_id": SLACK_CH, "limit": 4,
+            "include_system": true, "unread_only": true
+        }),
+    )
+    .await;
+    assert_eq!(tool_line_ids(&unread), ids(&[1260, 1320]), "{unread}");
+    assert!(unread.contains("2 messages returned"), "{unread}");
+    assert!(
+        unread.contains(&format!("before={}", system_id(900).0)),
+        "{unread}"
+    );
+}
+
+/// Find, search, an explicit read, the cache count and the channel list.
+async fn mcp_find_search_read_and_count(state: &AppState) {
+    let ids = |ats: &[i64]| ats.iter().map(|at| system_id(*at).0).collect::<Vec<_>>();
+
+    // Find: hidden envelopes are neither the match nor an alternative, and
+    // `searched` doesn't count them — nine candidates of sixteen rows, the
+    // placeholder already out. Shown, all three answers rank, marked.
+    let hidden = agent_tool(
+        state,
+        "find_message",
+        serde_json::json!({ "channel_id": SLACK_CH, "query": "definition" }),
+    )
+    .await;
+    assert!(
+        hidden.contains("No message among the 9 searched"),
+        "{hidden}"
+    );
+    assert!(tool_line_ids(&hidden).is_empty(), "{hidden}");
+    let shown = agent_tool(
+        state,
+        "find_message",
+        serde_json::json!({
+            "channel_id": SLACK_CH, "query": "definition", "include_system": true
+        }),
+    )
+    .await;
+    assert!(shown.contains("searched 15 messages"), "{shown}");
+    assert_eq!(tool_line_ids(&shown), ids(&[1080, 1020, 960]), "{shown}");
+    for at in [1080, 1020, 960] {
+        assert!(
+            tool_line(&shown, &system_id(at).0).contains(" | system]"),
+            "{at}: {shown}"
+        );
+    }
+    // The fixed window again: four roots and their replies leave two
+    // candidates hidden, and the trace below the window isn't pulled in.
+    let hidden = agent_tool(
+        state,
+        "find_message",
+        serde_json::json!({ "channel_id": SLACK_CH, "query": "definition", "limit": 4 }),
+    )
+    .await;
+    assert!(hidden.contains("the 2 searched"), "{hidden}");
+    // Transcripts stay searchable on the terms they already were.
+    let trace = agent_tool(
+        state,
+        "find_message",
+        serde_json::json!({ "channel_id": SLACK_CH, "query": "session trace" }),
+    )
+    .await;
+    assert!(trace.contains("searched 9 messages"), "{trace}");
+    assert_eq!(
+        tool_line_ids(&trace),
+        ids(&[1260, 780, 720, 660]),
+        "{trace}"
+    );
+
+    // Search: the core already dropped hidden hits in SQL, and the tool now
+    // passes the flag and marks what it shows. Transcript hits stay a bucket
+    // this tool never opens, flagged or not.
+    let hidden = agent_tool(
+        state,
+        "search",
+        serde_json::json!({ "channel_id": SLACK_CH, "query": "quokka", "limit": 2 }),
+    )
+    .await;
+    assert!(hidden.contains("2 hit(s)"), "{hidden}");
+    assert_eq!(tool_line_ids(&hidden), ids(&[180, 60]), "{hidden}");
+    let shown = agent_tool(
+        state,
+        "search",
+        serde_json::json!({
+            "channel_id": SLACK_CH, "query": "quokka", "limit": 10, "include_system": true
+        }),
+    )
+    .await;
+    assert!(shown.contains("5 hit(s)"), "{shown}");
+    assert_eq!(
+        tool_line_ids(&shown),
+        ids(&[1080, 1020, 960, 180, 60]),
+        "a trace entry reached the tool through the bucket: {shown}"
+    );
+    for at in [1080, 1020, 960] {
+        assert!(
+            tool_line(&shown, &system_id(at).0).contains(" | system | "),
+            "{at}: {shown}"
+        );
+    }
+    for at in [180, 60] {
+        assert!(
+            !tool_line(&shown, &system_id(at).0).contains(" | system"),
+            "{at}: {shown}"
+        );
+    }
+    let titles = agent_tool(
+        state,
+        "search",
+        serde_json::json!({ "channel_id": SLACK_CH, "query": "glossary", "limit": 10 }),
+    )
+    .await;
+    assert!(titles.contains("0 hit(s)"), "{titles}");
+    let titles = agent_tool(
+        state,
+        "search",
+        serde_json::json!({
+            "channel_id": SLACK_CH, "query": "glossary", "limit": 10, "include_system": true
+        }),
+    )
+    .await;
+    assert_eq!(tool_line_ids(&titles), ids(&[1200, 900]), "{titles}");
+    assert!(
+        tool_line(&titles, &system_id(1200).0).contains(" | system | "),
+        "{titles}"
+    );
+
+    // An explicit ask stays explicit, with no flag on the tool to ask again:
+    // the unanswered root and a reply whose root only the copy holds both
+    // come back marked system rather than unread, and a trace keeps the
+    // read state infrastructure never takes.
+    for at in [1200, 1080] {
+        let read = agent_tool(
+            state,
+            "read_message",
+            serde_json::json!({ "channel_id": SLACK_CH, "message_id": system_id(at).0 }),
+        )
+        .await;
+        assert_eq!(tool_line_ids(&read), ids(&[at]), "{read}");
+        let line = tool_line(&read, &system_id(at).0);
+        assert!(line.contains(" | system]"), "{at}: {line}");
+        assert!(!line.contains("unread"), "{at}: {line}");
+    }
+    let read = agent_tool(
+        state,
+        "read_message",
+        serde_json::json!({ "channel_id": SLACK_CH, "message_id": system_id(1260).0 }),
+    )
+    .await;
+    assert!(
+        tool_line(&read, &system_id(1260).0).contains(" | unread]"),
+        "{read}"
+    );
+
+    // Count, on the cache path a tool caller's `since` takes. The span holds
+    // four Main roots and the cap is four, so the two weekly roots spend half
+    // the ceiling when they're shown; hidden, the count is the trace and the
+    // ordinary root, and the copy's coverage still makes both answers lower
+    // bounds rather than totals. A cap the weekly roots alone push the raw
+    // span past is the check below this one, since that's where the copy
+    // has to be asked for more than the cap plus one.
+    let since = vibe_talk::clock::iso_from_ms(slack_ms(700));
+    let hidden = agent_tool(
+        state,
+        "count_messages",
+        serde_json::json!({ "channel_id": SLACK_CH, "since": since, "cap": 4 }),
+    )
+    .await;
+    assert!(
+        hidden.contains(&format!("holds AT LEAST 2 messages since {since}")),
+        "{hidden}"
+    );
+    assert!(
+        hidden.contains("Counted from this server's copy"),
+        "{hidden}"
+    );
+    let shown = agent_tool(
+        state,
+        "count_messages",
+        serde_json::json!({
+            "channel_id": SLACK_CH, "since": since, "cap": 4, "include_system": true
+        }),
+    )
+    .await;
+    assert!(
+        shown.contains(&format!("holds AT LEAST 4 messages since {since}")),
+        "{shown}"
+    );
+    assert!(shown.contains("Counted from this server's copy"), "{shown}");
+
+    // Nothing to filter, and no flag offered for it.
+    let channels = agent_tool(state, "list_channels", serde_json::json!({})).await;
+    assert!(channels.contains(SLACK_CH), "{channels}");
+}
+
+/// Activity from the cache copy, dismissal last so nothing above sees it.
+async fn mcp_activity_cache_copy(state: &AppState) {
+    let ids = |ats: &[i64]| ats.iter().map(|at| system_id(*at).0).collect::<Vec<_>>();
+    let unanswered = vibe_talk::system_threads::glossary_definition_title("2026-12-28");
+
+    // Activity's cache copy, through `ops` at the fixtures' clock, since a
+    // tool call would count its hours back from the real one and find 2023
+    // empty. The copy carries the channel whole, so counted, noise, the
+    // newest message and the lines all have to agree about the flag.
+    let hidden = slack_catch_up(state, 12, false, false).await;
+    let part = &hidden.channels[0];
+    assert!(
+        matches!(part.currency, vibe_talk::ops::Currency::Cached { .. }),
+        "the catch-up didn't answer from the cache: {:?}",
+        part.currency
+    );
+    let read = part.read.as_ref().expect("answered");
+    assert_eq!((read.counted, read.noise, read.owners), (9, 1, 0));
+    assert!(!read.complete, "a cache copy claimed the whole channel");
+    assert_eq!(
+        read.messages
+            .iter()
+            .map(|m| m.id.0.clone())
+            .collect::<Vec<_>>(),
+        ids(&[0, 60, 180, 600, 660, 720, 780, 1260, 1320])
+    );
+    assert!(read.messages.iter().all(|m| m.system.is_none()));
+    assert_eq!(
+        read.newest
+            .as_ref()
+            .map(|n| (n.at_ms, n.entry.summary.as_str())),
+        Some((slack_ms(1320), "ordinary after"))
+    );
+
+    let shown = slack_catch_up(state, 12, false, true).await;
+    let read = shown.channels[0].read.as_ref().expect("answered");
+    assert_eq!((read.counted, read.noise, read.owners), (15, 1, 0));
+    assert!(!read.complete);
+    // Ten lines of fifteen counted: the per-channel limit cuts the oldest,
+    // and the weekly exchange stands whole inside what remains.
+    assert_eq!(
+        read.messages
+            .iter()
+            .map(|m| m.id.0.clone())
+            .collect::<Vec<_>>(),
+        ids(&[720, 780, 900, 960, 1020, 1080, 1140, 1200, 1260, 1320])
+    );
+    for message in &read.messages {
+        let system = [900, 960, 1020, 1080, 1140, 1200]
+            .iter()
+            .any(|at| system_id(*at) == message.id);
+        assert_eq!(
+            message.system.as_ref().map(|s| s.kind.as_str()),
+            system.then_some("glossary_definitions"),
+            "{}: {:?}",
+            message.content,
+            message.system
+        );
+        assert!(
+            !system || !read.read.contains(&message.id),
+            "{} took a read state",
+            message.content
+        );
+    }
+    // The entry beside the message carries the same stamp, unanswered root
+    // included: a digest line has no thread of its own to read one from.
+    let entry = read
+        .entries
+        .iter()
+        .find(|e| e.id == system_id(1200).0)
+        .expect("the unanswered root has a line");
+    assert_eq!(entry.summary, unanswered);
+    assert_eq!(
+        entry.system.as_ref().map(|s| s.source.as_str()),
+        Some("title")
+    );
+    assert_eq!(
+        read.newest.as_ref().map(|n| n.entry.summary.as_str()),
+        Some("ordinary after")
+    );
+
+    // With the newest ordinary message Done, unread is a real filter rather
+    // than a copy of the whole window — and it excludes infrastructure even
+    // when the caller asked to see it, because a weekly envelope's marks are
+    // dropped on the way out and that used to leave it standing as unread.
+    let (status, body) = post(
+        state,
+        &path(SLACK_CH, "/dismiss"),
+        &serde_json::json!({ "messages": [system_id(1320).0] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 1, "{body}");
+    for show in [false, true] {
+        let unread = slack_catch_up(state, 12, true, show).await;
+        let read = unread.channels[0].read.as_ref().expect("answered");
+        assert_eq!((read.counted, read.noise), (8, 1), "show {show}");
+        assert_eq!(
+            read.messages
+                .iter()
+                .map(|m| m.id.0.clone())
+                .collect::<Vec<_>>(),
+            ids(&[0, 60, 180, 600, 660, 720, 780, 1260]),
+            "show {show}"
+        );
+        assert!(read.read.is_empty(), "show {show}");
+    }
+    let shown = slack_catch_up(state, 12, false, true).await;
+    let read = shown.channels[0].read.as_ref().expect("answered");
+    assert_eq!(read.counted, 15);
+    assert_eq!(
+        read.read.iter().collect::<Vec<_>>(),
+        [&system_id(1320)],
+        "only the ordinary dismissal is a read state here"
+    );
+}
+
+#[tokio::test]
+async fn a_cache_count_weekly_roots_push_over_the_cap_doesnt_go_to_a_refusing_slack() {
+    // `#3468`, on the search fixture: since 700 the span holds four Main
+    // roots, the answered and unanswered weekly ones at 900 and 1200 beside
+    // the trace and the ordinary root, and the cap is two. The first ask of
+    // three raw rows therefore ends inside the span and so does the second,
+    // which is what makes this sharper than one weekly root over the cap —
+    // the copy has to grow by the hidden rows it has shown twice before the
+    // trace root at 600 proves it reaches past the span. Slack is refusing
+    // history and replies from the fill on, so a count that fell through
+    // would meet the rate limit instead of answering, and the calls are
+    // counted besides: the test credential starts no refresh behind its
+    // answer, so nothing but the count itself could reach Slack here.
+    let (state, fake, _clock, _dir) =
+        held_search_deployment("system-count-cache-cap", true, false).await;
+    async fn tally(
+        state: &AppState,
+        since: &str,
+        include_system: bool,
+    ) -> vibe_talk::ops::MessageCount {
+        vibe_talk::read_reason::ReadReason::Tool
+            .scope(vibe_talk::ops::count_within(
+                state,
+                vibe_talk::auth::Scope::TestRead,
+                SLACK_CH,
+                Some(since),
+                None,
+                Some(2),
+                include_system,
+            ))
+            .await
+            .expect("the count answers")
+    }
+    let since = vibe_talk::clock::iso_from_ms(slack_ms(700));
+    let history = fake.calls("conversations.history");
+    let replies = fake.calls("conversations.replies");
+
+    let hidden = tally(&state, &since, false).await;
+    assert_eq!(
+        (hidden.counted, hidden.noise, hidden.cap),
+        (2, 0, 2),
+        "{hidden:?}"
+    );
+    assert!(
+        hidden.at_least && hidden.as_of.is_some(),
+        "the copy's coverage still makes this a lower bound, said as of its listing: \
+         {hidden:?}"
+    );
+    assert_eq!(
+        hidden.oldest_seen,
+        Some(system_id(900)),
+        "the ends stay raw, so the oldest is the weekly root the count didn't count"
+    );
+    assert_eq!(hidden.newest_seen, Some(system_id(1320)));
+    assert_eq!(
+        (
+            fake.calls("conversations.history"),
+            fake.calls("conversations.replies")
+        ),
+        (history, replies),
+        "hidden roots sent a span the copy held whole to a refusing Slack"
+    );
+
+    // Shown, the same roots spend the cap where they stand: the first ask is
+    // already over it in rows this reader may see, nothing enlarges, and
+    // the provider's walk is what answers. Slack answers again for this
+    // half, since the point is where the count goes rather than how long a
+    // rate limit takes to say no.
+    fake.with(|fixture| fixture.rate_limit_many.clear());
+    let shown = tally(&state, &since, true).await;
+    assert_eq!(
+        (shown.counted, shown.noise, shown.cap),
+        (2, 0, 2),
+        "{shown:?}"
+    );
+    assert!(
+        shown.at_least && shown.as_of.is_none(),
+        "the cap stopped an upstream walk, so there's no copy to date it by: {shown:?}"
+    );
+    assert_eq!(
+        shown.oldest_seen,
+        Some(system_id(1260)),
+        "the walk stopped two roots down, weekly roots still below it"
+    );
+    assert_eq!(shown.newest_seen, Some(system_id(1320)));
+    assert!(
+        fake.calls("conversations.history") > history,
+        "the shown count didn't go upstream at all"
+    );
+}
+
+/// One generated subcommand, run as the binary runs it: the manifest entry
+/// by its subcommand name, the caller's arguments, and a loopback server
+/// with a token file. The error is its exact text, since three of these
+/// commands don't work at all and a vaguer assertion would pass against a
+/// different failure.
+async fn generated_cli(
+    server: &str,
+    token: &std::path::Path,
+    name: &str,
+    args: &[&str],
+) -> Result<String, String> {
+    let tool = vibe_talk::tool_cli::generated_tools()
+        .into_iter()
+        .find(|tool| vibe_talk::tool_cli::subcommand_name(tool) == name)
+        .unwrap_or_else(|| panic!("{name} isn't a generated subcommand"));
+    let mut argv: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    argv.extend([
+        "--server".to_owned(),
+        server.to_owned(),
+        "--token-file".to_owned(),
+        token.display().to_string(),
+    ]);
+    vibe_talk::tool_cli::run(&tool, argv)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tokio::test]
+async fn the_generated_cli_and_handwritten_readers_honour_include_system() {
+    // `#3468`. The generated subcommands build HTTP requests from the
+    // manifest rather than calling the MCP executor, so a manifest argument
+    // only does anything once each route declares it — which is why this
+    // runs every one of them through the real router on a loopback socket,
+    // with the counts beside the rows. The channel is the search fixture
+    // shifted to the present, because `recent-activity` and `recap` count
+    // their windows back from the real clock, and Slack answers again here:
+    // the REST find and count read the provider, unlike their cache-first
+    // tool twins.
+    let shift = vibe_talk::ops::now_ms() / 1000 - slack_fake::BASE_SECS - 1800;
+    let (state, fake, _clock, dir) =
+        held_search_deployment_shifted("system-generated-cli", true, false, shift).await;
+    fake.with(|fixture| fixture.rate_limit_many.clear());
+    let id = |at: i64| system_id(shift + at).0;
+    let ids = |ats: &[i64]| ats.iter().map(|at| id(*at)).collect::<Vec<_>>();
+    // A document the weekly answer linked, in the index before anything
+    // asks for it: without one, the broken document commands below would
+    // answer the same 404 a working command gives an unknown key.
+    let document_key = "github:octo/widgets@main:docs/report.md";
+    state.documents.index.apply_message(
+        SLACK_CH,
+        &id(1080),
+        Some(slack_ms(shift + 1080)),
+        "agent",
+        Some(&slack_fake::ts(shift + 900, 0)),
+        "[report](https://github.com/octo/widgets/blob/main/docs/report.md)",
+    );
+    assert!(
+        state.documents.index.get(document_key).is_some(),
+        "the control document isn't in the index"
+    );
+
+    let app = vibe_talk::http::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let server = format!("http://127.0.0.1:{port}");
+    let read_token = dir.path().join("read-token");
+    std::fs::write(&read_token, format!("{READ_TOKEN}\n")).expect("token");
+    let write_token = dir.path().join("write-token");
+    std::fs::write(&write_token, format!("{WRITE_TOKEN}\n")).expect("token");
+    let json = |text: String| serde_json::from_str::<Value>(&text).expect("the CLI printed JSON");
+
+    // Recent activity, as digest lines. Whether the cache or the read
+    // behind it answers, the counted, the noise and the lines agree; the
+    // copy's age isn't asserted, since that race isn't this slice's.
+    let hidden = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "recent-activity",
+            &["--hours", "24", "--json"],
+        )
+        .await
+        .expect("recent-activity runs"),
+    );
+    let part = &hidden["channels"][0];
+    assert_eq!(part["counted"], 9, "{hidden}");
+    assert_eq!(part["noise"], 1, "{hidden}");
+    assert_eq!(
+        json_ids(&part["entries"]),
+        ids(&[0, 60, 180, 600, 660, 720, 780, 1260, 1320]),
+        "{hidden}"
+    );
+    assert!(part["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .all(|entry| entry.get("system").is_none()));
+    assert_eq!(hidden["newest"]["entry"]["id"], id(1320), "{hidden}");
+    let shown = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "recent-activity",
+            &["--hours", "24", "--include-system", "--json"],
+        )
+        .await
+        .expect("recent-activity runs flagged"),
+    );
+    let part = &shown["channels"][0];
+    assert_eq!(part["counted"], 15, "{shown}");
+    assert_eq!(part["noise"], 1, "{shown}");
+    assert_eq!(
+        json_ids(&part["entries"]),
+        ids(&[720, 780, 900, 960, 1020, 1080, 1140, 1200, 1260, 1320]),
+        "{shown}"
+    );
+    for entry in part["entries"].as_array().expect("entries") {
+        let system = ids(&[900, 960, 1020, 1080, 1140, 1200])
+            .contains(&entry["id"].as_str().expect("an id").to_owned());
+        assert_eq!(
+            entry.get("system").is_some(),
+            system,
+            "a digest entry lost or gained its stamp: {entry}"
+        );
+        if system {
+            assert_eq!(entry["system"]["kind"], "glossary_definitions", "{entry}");
+        }
+    }
+    assert_eq!(shown["newest"]["entry"]["id"], id(1320), "{shown}");
+    // Plain output finds no whole messages in a digest answer and prints it
+    // whole, so the entries' own stamps are what a reader sees there.
+    let plain = generated_cli(
+        &server,
+        &read_token,
+        "recent-activity",
+        &["--hours", "24", "--include-system"],
+    )
+    .await
+    .expect("recent-activity runs plain");
+    assert!(plain.contains("\"system\""), "{plain}");
+    assert!(plain.contains("glossary_definitions"), "{plain}");
+
+    let channels = json(
+        generated_cli(&server, &read_token, "list-channels", &["--json"])
+            .await
+            .expect("list-channels runs"),
+    );
+    assert_eq!(channels["channels"].as_array().expect("channels").len(), 1);
+    assert_eq!(channels["channels"][0]["id"], SLACK_CH, "{channels}");
+
+    // The transcript split, pinned in both directions in one place. MCP's
+    // read_page asks about system traffic alone and keeps the trace root;
+    // the route behind read-page drops transcripts always, so the flag
+    // brings the weekly roots back there and nothing else. A transcript is
+    // work the owner asked an agent to do, held in its own view rather than
+    // hidden, and dropping it from the tools would be a change nobody asked
+    // for — but the divergence has to be a decision, not an accident of
+    // which door a caller used.
+    let hidden = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "read-page",
+            &["--channel-id", SLACK_CH, "--limit", "4", "--json"],
+        )
+        .await
+        .expect("read-page runs"),
+    );
+    assert_eq!(json_ids(&hidden["messages"]), ids(&[1320]), "{hidden}");
+    assert_eq!(hidden["returned"], 1, "{hidden}");
+    assert_eq!(hidden["has_more"], true, "{hidden}");
+    assert_eq!(
+        hidden["next_before"],
+        id(900),
+        "the cursor left the raw front of the page: {hidden}"
+    );
+    assert!(hidden["dismissed"].as_array().is_some_and(Vec::is_empty));
+    let shown = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "read-page",
+            &[
+                "--channel-id",
+                SLACK_CH,
+                "--limit",
+                "4",
+                "--include-system",
+                "--json",
+            ],
+        )
+        .await
+        .expect("read-page runs flagged"),
+    );
+    assert_eq!(
+        json_ids(&shown["messages"]),
+        ids(&[900, 1200, 1320]),
+        "the flag brought a transcript back over REST: {shown}"
+    );
+    assert_eq!(shown["returned"], 3, "{shown}");
+    assert_eq!(shown["has_more"], true, "{shown}");
+    assert_eq!(shown["next_before"], id(900), "{shown}");
+    // The unanswered root, shown and marked on the message itself.
+    let root = &shown["messages"][1];
+    assert_eq!(root["id"], id(1200), "{root}");
+    assert_eq!(root["thread"]["reply_count"], 0, "{root}");
+    assert_eq!(root["system"]["kind"], "glossary_definitions", "{root}");
+    assert_eq!(root["system"]["source"], "title", "{root}");
+    assert!(shown["dismissed"].as_array().is_some_and(Vec::is_empty));
+    // The same page over MCP, where the trace root stands in both states.
+    for (show, expected) in [
+        (false, ids(&[1260, 1320])),
+        (true, ids(&[900, 1200, 1260, 1320])),
+    ] {
+        let page = agent_tool(
+            &state,
+            "read_page",
+            serde_json::json!({ "channel_id": SLACK_CH, "limit": 4, "include_system": show }),
+        )
+        .await;
+        assert_eq!(
+            tool_line_ids(&page),
+            expected,
+            "show {show}: MCP lost the trace the route drops: {page}"
+        );
+        assert!(page.contains(&format!("before={}", id(900))), "{page}");
+    }
+    // Plain output marks shown infrastructure in the line itself.
+    let plain = generated_cli(
+        &server,
+        &read_token,
+        "read-page",
+        &["--channel-id", SLACK_CH, "--limit", "4", "--include-system"],
+    )
+    .await
+    .expect("read-page runs plain");
+    let marked: Vec<&str> = plain
+        .lines()
+        .filter(|line| line.contains("[system: glossary_definitions]"))
+        .collect();
+    assert_eq!(marked.len(), 2, "{plain}");
+    assert!(plain.contains("ordinary after"), "{plain}");
+    assert!(!plain.contains("session trace"), "{plain}");
+
+    // Count on the two paths REST reaches. With no instant the walk reads
+    // one batch whole and exhausts the channel, so a cap of three still
+    // answers the channel's six or eight roots exactly, raw ends included.
+    for (flag, counted) in [(&[][..], 6), (&["--include-system"][..], 8)] {
+        let mut args = vec!["--channel-id", SLACK_CH, "--cap", "3"];
+        args.extend_from_slice(flag);
+        args.push("--json");
+        let tally = json(
+            generated_cli(&server, &read_token, "count-messages", &args)
+                .await
+                .expect("count-messages runs"),
+        );
+        assert_eq!(tally["counted"], counted, "{flag:?}: {tally}");
+        assert_eq!(tally["at_least"], false, "{flag:?}: {tally}");
+        assert_eq!(tally["cap"], 3, "{tally}");
+        assert_eq!(tally["noise"], 0, "{tally}");
+        assert_eq!(tally["oldest_seen"], id(0), "{tally}");
+        assert_eq!(tally["newest_seen"], id(1320), "{tally}");
+    }
+    // Since an instant, Slack reads by time itself, and this is where the
+    // cap proves itself. The span holds five roots, two of them weekly, at
+    // a cap of three: shown, the walk stops on the unanswered root with a
+    // lower bound, while hidden roots don't spend the cap, so the same walk
+    // reaches the trace root below them and the provider proves it done.
+    let since = vibe_talk::clock::iso_from_ms(slack_ms(shift + 300));
+    let hidden = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "count-messages",
+            &[
+                "--channel-id",
+                SLACK_CH,
+                "--since",
+                &since,
+                "--cap",
+                "3",
+                "--json",
+            ],
+        )
+        .await
+        .expect("a range count runs"),
+    );
+    assert_eq!(hidden["counted"], 3, "{hidden}");
+    assert_eq!(
+        hidden["at_least"], false,
+        "hidden roots spent the cap and left a lower bound standing: {hidden}"
+    );
+    assert_eq!(hidden["oldest_seen"], id(600), "{hidden}");
+    assert_eq!(hidden["newest_seen"], id(1320), "{hidden}");
+    let shown = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "count-messages",
+            &[
+                "--channel-id",
+                SLACK_CH,
+                "--since",
+                &since,
+                "--cap",
+                "3",
+                "--include-system",
+                "--json",
+            ],
+        )
+        .await
+        .expect("a range count runs flagged"),
+    );
+    assert_eq!(shown["counted"], 3, "{shown}");
+    assert_eq!(shown["at_least"], true, "{shown}");
+    assert_eq!(
+        shown["oldest_seen"],
+        id(1200),
+        "the cap didn't stop the shown walk on the weekly root: {shown}"
+    );
+
+    // Find, over the provider's recent window this time: the body field
+    // carries the flag, and searched follows the candidates.
+    let hidden = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "find-message",
+            &["--channel-id", SLACK_CH, "--query", "definition", "--json"],
+        )
+        .await
+        .expect("find-message runs"),
+    );
+    assert!(hidden["best"].is_null(), "{hidden}");
+    assert!(hidden["alternatives"].as_array().is_some_and(Vec::is_empty));
+    assert_eq!(hidden["searched"], 9, "{hidden}");
+    let shown = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "find-message",
+            &[
+                "--channel-id",
+                SLACK_CH,
+                "--query",
+                "definition",
+                "--include-system",
+                "--json",
+            ],
+        )
+        .await
+        .expect("find-message runs flagged"),
+    );
+    assert_eq!(shown["searched"], 15, "{shown}");
+    assert_eq!(shown["best"]["message"]["id"], id(1080), "{shown}");
+    assert_eq!(
+        shown["best"]["message"]["system"]["kind"], "glossary_definitions",
+        "{shown}"
+    );
+    let alternatives: Vec<String> = shown["alternatives"]
+        .as_array()
+        .expect("alternatives")
+        .iter()
+        .map(|candidate| {
+            assert!(candidate["message"].get("system").is_some(), "{candidate}");
+            candidate["message"]["id"]
+                .as_str()
+                .expect("an id")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(alternatives, ids(&[1020, 960]), "{shown}");
+    let plain = generated_cli(
+        &server,
+        &read_token,
+        "find-message",
+        &[
+            "--channel-id",
+            SLACK_CH,
+            "--query",
+            "definition",
+            "--include-system",
+        ],
+    )
+    .await
+    .expect("find-message runs plain");
+    assert_eq!(
+        plain.matches("[system: glossary_definitions]").count(),
+        3,
+        "{plain}"
+    );
+    // A trace is still the best match for its own description.
+    let trace = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "find-message",
+            &[
+                "--channel-id",
+                SLACK_CH,
+                "--query",
+                "session trace",
+                "--json",
+            ],
+        )
+        .await
+        .expect("find-message finds a trace"),
+    );
+    assert_eq!(trace["best"]["message"]["id"], id(1260), "{trace}");
+    assert_eq!(trace["searched"], 9, "{trace}");
+
+    // Read by id takes no flag, because naming a message is the ask: the
+    // unanswered root comes back stamped, and plain output marks it.
+    let read = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "read-message",
+            &[
+                "--channel-id",
+                SLACK_CH,
+                "--message-id",
+                &id(1200),
+                "--json",
+            ],
+        )
+        .await
+        .expect("read-message runs"),
+    );
+    assert_eq!(read["message"]["id"], id(1200), "{read}");
+    assert_eq!(read["message"]["system"]["source"], "title", "{read}");
+    let plain = generated_cli(
+        &server,
+        &read_token,
+        "read-message",
+        &["--channel-id", SLACK_CH, "--message-id", &id(1200)],
+    )
+    .await
+    .expect("read-message runs plain");
+    assert!(plain.contains("[system: glossary_definitions]"), "{plain}");
+    let trace = json(
+        generated_cli(
+            &server,
+            &read_token,
+            "read-message",
+            &[
+                "--channel-id",
+                SLACK_CH,
+                "--message-id",
+                &id(1260),
+                "--json",
+            ],
+        )
+        .await
+        .expect("read-message reads a trace"),
+    );
+    assert_eq!(trace["message"]["id"], id(1260), "{trace}");
+    assert!(trace["message"].get("system").is_none(), "{trace}");
+
+    // The three generated commands that don't work at all, asserted as
+    // their exact errors rather than fixed in passing (`#3468` took the
+    // census, and `tool_cli` names them). The document commands leave
+    // `{key}` literal in the path because the argument is `document_key`,
+    // so they miss a document the index plainly holds; fixing the path
+    // alone would expose every mention the route prints, system mentions
+    // included, and the section command has no home for its heading either.
+    // A test that only grepped these answers for weekly text would pass
+    // against all three for the wrong reason.
+    for (name, args) in [
+        ("fetch-document", vec!["--document-key", document_key]),
+        (
+            "fetch-document-section",
+            vec!["--document-key", document_key, "--heading", "Intro"],
+        ),
+    ] {
+        let error = generated_cli(&server, &read_token, name, &args)
+            .await
+            .expect_err("a broken command answered");
+        assert_eq!(
+            error,
+            format!(
+                "{name} failed (404 Not Found): \
+                 {{\"error\":\"unknown_document\",\"detail\":\"no such document\"}}"
+            )
+        );
+    }
+    // Mark-read sends `message_ids` as one string to a route that declares
+    // `messages`, `through` and `limit`, so it marks nothing — which the
+    // recap below confirms with DONE 0, beside the refusal itself.
+    let error = generated_cli(
+        &server,
+        &write_token,
+        "mark-read",
+        &[
+            "--channel-id",
+            SLACK_CH,
+            "--message-ids",
+            &id(1320),
+            "--user-request",
+            "mark that read",
+        ],
+    )
+    .await
+    .expect_err("mark-read marked something");
+    assert_eq!(
+        error,
+        "mark-read failed (400 Bad Request): {\"error\":\"bad_request\",\"detail\":\"send \
+         `messages` or `through`; an empty request would report success for having done \
+         nothing\"}"
+    );
+
+    // Search-server, the hand-written door to the same routes: hidden hits
+    // don't spend the limit, shown ones are marked in the line and classed
+    // in JSON, and the transcript bucket doesn't survive either way.
+    let search_server = |query: &'static str, show: bool, as_json: bool| {
+        let server = server.clone();
+        let token = read_token.clone();
+        async move {
+            let mut args: Vec<String> = vec![
+                query.to_owned(),
+                "--channel".to_owned(),
+                SLACK_CH.to_owned(),
+                "--limit".to_owned(),
+                "10".to_owned(),
+                "--server".to_owned(),
+                server.clone(),
+                "--base-url".to_owned(),
+                server,
+                "--token-file".to_owned(),
+                token.display().to_string(),
+            ];
+            if show {
+                args.push("--include-system".to_owned());
+            }
+            if as_json {
+                args.push("--json".to_owned());
+            }
+            let options = vibe_talk::search_cli::parse(args)
+                .expect("search-server parses")
+                .expect("no --help");
+            vibe_talk::search_cli::run(options)
+                .await
+                .expect("search-server runs")
+        }
+    };
+    let hidden = json(search_server("quokka", false, true).await);
+    assert_eq!(json_ids(&hidden["hits"]), ids(&[180, 60]), "{hidden}");
+    assert!(hidden.get("transcript_hits").is_none(), "{hidden}");
+    let shown = json(search_server("quokka", true, true).await);
+    assert_eq!(
+        json_ids(&shown["hits"]),
+        ids(&[1080, 1020, 960, 180, 60]),
+        "a trace entry reached search-server: {shown}"
+    );
+    assert!(shown.get("transcript_hits").is_none(), "{shown}");
+    for hit in shown["hits"].as_array().expect("hits") {
+        let system =
+            ids(&[1080, 1020, 960]).contains(&hit["id"].as_str().expect("an id").to_owned());
+        assert_eq!(hit.get("system").is_some(), system, "{hit}");
+    }
+    let plain = search_server("quokka", true, false).await;
+    assert_eq!(
+        plain.matches("[system: glossary_definitions]").count(),
+        3,
+        "{plain}"
+    );
+    assert!(!plain.contains("trace entry"), "{plain}");
+    let hidden = search_server("glossary", false, false).await;
+    assert!(hidden.contains("No hits"), "{hidden}");
+    let shown = json(search_server("glossary", true, true).await);
+    assert_eq!(json_ids(&shown["hits"]), ids(&[1200, 900]), "{shown}");
+    assert_eq!(shown["hits"][0]["system"]["source"], "title", "{shown}");
+
+    // Recap, the one agent-facing window that still printed a whole day of
+    // infrastructure unasked. Unread doesn't move when the flag shows the
+    // exchange, system stands beside Done rather than inside it, and the
+    // traces keep their groups in both states.
+    let config = dir.path().join("app.toml");
+    std::fs::write(&config, testing::config_toml()).expect("config");
+    let recap = |show: bool, as_json: bool| {
+        let server = server.clone();
+        let config = config.clone();
+        async move {
+            let mut args: Vec<String> = vec![
+                "--config".to_owned(),
+                config.display().to_string(),
+                "--server".to_owned(),
+                server,
+                "--hours".to_owned(),
+                "24".to_owned(),
+                "--channel".to_owned(),
+                SLACK_CH.to_owned(),
+                "--max-chars".to_owned(),
+                "0".to_owned(),
+            ];
+            if show {
+                args.push("--include-system".to_owned());
+            }
+            if as_json {
+                args.push("--json".to_owned());
+            }
+            let options = vibe_talk::recap::parse(args)
+                .expect("recap parses")
+                .expect("no --help");
+            vibe_talk::recap::run(options).await.expect("recap runs")
+        }
+    };
+    let recap_ids = |body: &Value| {
+        body["channels"][0]["groups"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .flat_map(|group| json_ids(&group["messages"]))
+            .collect::<Vec<_>>()
+    };
+    let hidden = json(recap(false, true).await);
+    let counts = &hidden["channels"][0]["counts"];
+    assert_eq!(
+        counts["done"], 0,
+        "the broken mark-read marked something: {hidden}"
+    );
+    assert_eq!(counts["unread"], 9, "{hidden}");
+    assert_eq!(counts["system"], 0, "{hidden}");
+    assert_eq!(counts["noise"], 1, "{hidden}");
+    assert_eq!(
+        recap_ids(&hidden),
+        ids(&[0, 60, 180, 600, 660, 720, 780, 1260, 1320]),
+        "{hidden}"
+    );
+    let shown = json(recap(true, true).await);
+    let counts = &shown["channels"][0]["counts"];
+    assert_eq!(counts["done"], 0, "{shown}");
+    assert_eq!(
+        counts["unread"], 9,
+        "shown infrastructure joined the backlog: {shown}"
+    );
+    assert_eq!(counts["system"], 6, "{shown}");
+    assert_eq!(counts["noise"], 1, "{shown}");
+    assert_eq!(
+        recap_ids(&shown),
+        ids(&[0, 60, 180, 600, 660, 720, 780, 900, 960, 1020, 1080, 1140, 1200, 1260, 1320]),
+        "{shown}"
+    );
+    for group in shown["channels"][0]["groups"].as_array().expect("groups") {
+        for message in group["messages"].as_array().expect("messages") {
+            if message.get("system").is_some() {
+                assert_eq!(message["done"], false, "{message}");
+            }
+        }
+    }
+    let plain = recap(true, false).await;
+    assert!(
+        plain.contains("DONE 0 · UNREAD 9 · SYSTEM 6 · 1 noise hidden"),
+        "{plain}"
+    );
+    assert_eq!(plain.matches("· SYSTEM ·").count(), 6, "{plain}");
+    let plain = recap(false, false).await;
+    assert!(
+        plain.contains("DONE 0 · UNREAD 9 · 1 noise hidden"),
+        "{plain}"
+    );
+    assert!(!plain.contains("SYSTEM"), "{plain}");
+
+    // Post-reply works, and it isn't a read: with a heard ask licensing it,
+    // the command proposes into the writable channel and posts nothing to
+    // Slack. It goes last, so its proposal can't change what the reads saw.
+    let (status, body) = post(
+        &state,
+        "/api/v1/voice-heard",
+        &serde_json::json!({ "key": "c:3:you", "text": "Tell the team the gate is green." }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let proposal = json(
+        generated_cli(
+            &server,
+            &write_token,
+            "post-reply",
+            &[
+                "--channel-id",
+                SLACK_CH,
+                "--text",
+                "The gate is green.",
+                "--user-request",
+                "tell the team the gate is green",
+                "--yes",
+                "--json",
+            ],
+        )
+        .await
+        .expect("post-reply runs"),
+    );
+    assert_eq!(proposal["sent"], false, "{proposal}");
+    assert!(
+        proposal["result"]
+            .as_str()
+            .is_some_and(|result| result.starts_with("NOT SENT YET.")),
+        "{proposal}"
+    );
+    assert!(
+        fake.requests("chat.postMessage").is_empty(),
+        "a proposal reached Slack"
     );
 }

@@ -575,6 +575,142 @@ pub struct CacheClassificationEvidence {
     pub joins: Vec<(String, MessageId)>,
 }
 
+/// The oldest cache schema the classification evidence reads whole
+/// (`#3468`): schema 8, which added `thread.held_name` beside the two
+/// joins a NULL `thread_id` needs.
+///
+/// That column is the binding one. Everything else the evidence asks for
+/// is older — `channel.dropped_ms` is schema 2, the trigram index the
+/// title candidates match against is schema 5's shape, and the carried
+/// transcript classes read `extra`, which the file has always kept. Schema
+/// 9 indexed those classes and gave the held name its own clock, and the
+/// queries here name neither, so a schema 8 file answers the same classes
+/// more slowly rather than answering wrongly. A reader that can't migrate
+/// the file — the cache-only CLI opens it read-only — checks this before
+/// it classes anything and says so, instead of degrading into a
+/// classification that's quietly missing every forum name.
+pub(crate) const CLASSIFICATION_SCHEMA: i64 = 8;
+
+/// A held-name record as the summary a classifier judges, beside the root
+/// id the record names (`#3468`). The title is the held name and nothing
+/// else: titling from the root here is exactly the shape that couldn't
+/// class a forum thread, and the guard in `definition_week_of_summary`
+/// needs the name and the root together to tell a held name from a
+/// derivation.
+///
+/// The sink and the offline evidence read both come through here, since
+/// this isn't two policies: a second copy could class a forum thread
+/// differently depending on which door read it.
+fn held_name_summary(
+    record: ThreadRecord,
+    root: Option<CachedMessage>,
+) -> Option<sink::HeldNameSummary> {
+    let title = record.held_name.clone()?;
+    let (root, root_ms) = match root {
+        Some(root) => {
+            let mut message = root.message;
+            message.observed_ms = Some(root.observed_ms);
+            (Some(message), root.created_ms)
+        }
+        None => (None, record.last_activity_ms),
+    };
+    Some(sink::HeldNameSummary {
+        root_id: record.root_id.clone(),
+        summary: crate::threads::ThreadSummary {
+            class: None,
+            system: None,
+            id: record.thread_id,
+            title,
+            reply_count: record.reply_count,
+            reply_count_exact: record.reply_count.is_some() && record.reply_count_exact,
+            updated_at: crate::clock::iso_from_ms(record.last_activity_ms.max(root_ms)),
+            root,
+            display_name: None,
+            summary: None,
+            hue: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        },
+    })
+}
+
+/// Everything `chan`'s classification can learn from a copy read straight
+/// off one connection (`#3468`): [`reader::classification_evidence`] in
+/// the sink's own shape, for a reader holding no [`MessageCache`].
+///
+/// The cache-only CLI is that reader, and reusing the server's evidence
+/// is the point. Reading the store's rows alone would show a title-only
+/// weekly thread nobody has recorded, miss a forum name whole, and
+/// disagree with the server about a root whose thread column is still
+/// NULL, which are exactly the disagreements a person comparing the two
+/// searches would find first.
+///
+/// What it can't reuse is the blocked scopes. Those are this process's
+/// doubt about a scope it's refilling, held in memory beside the file, so
+/// a reader of the file alone takes every home as it stands — as the
+/// cache commands already took the messages themselves. The caller owes
+/// the schema check ([`CLASSIFICATION_SCHEMA`]) and a connection it may
+/// only read from. A caller holding a transaction of its own keeps it:
+/// the evidence joins that snapshot rather than opening one, which is
+/// what lets a cache command class and list from the same moment.
+///
+/// # Errors
+///
+/// SQLite's own error, which the caller fails the command on rather than
+/// classing from evidence it only partly got.
+pub(crate) fn offline_classification_evidence(
+    connection: &rusqlite::Connection,
+    chan: &ChanKey,
+    threads: &[String],
+) -> rusqlite::Result<sink::ClassificationEvidence> {
+    let raw = reader::classification_evidence(connection, chan, threads)?;
+    Ok(sink::ClassificationEvidence {
+        candidates: raw
+            .candidates
+            .into_iter()
+            .map(|(row, _)| row.message)
+            .collect(),
+        held_names: raw
+            .held_names
+            .into_iter()
+            .filter_map(|(record, root)| held_name_summary(record, root.map(|(root, _)| root)))
+            .collect(),
+        transcripts: raw
+            .transcripts
+            .into_iter()
+            .map(|(carried, _)| carried)
+            .collect(),
+        joins: raw.joins,
+    })
+}
+
+/// The replies one connection's file holds for each of `thread_ids`, in
+/// one indexed read (`#3468`): [`reader::thread_facts`] for the reader
+/// [`offline_classification_evidence`] serves, which re-derives surfacing
+/// from the owner's held replies the way the server does. No scope is
+/// blocked here, for that function's reason.
+///
+/// # Errors
+///
+/// SQLite's own error.
+pub(crate) fn offline_thread_facts(
+    connection: &rusqlite::Connection,
+    chan: &ChanKey,
+    thread_ids: &[String],
+) -> rusqlite::Result<Vec<ThreadFact>> {
+    reader::thread_facts(connection, chan, thread_ids)
+}
+
 /// What an around read of Slack's All may carry of one thread rooted in its stretch
 /// ([`MessageCache::around_replies`]). `#2426 vibe-talk-sparse-loading-program`.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -40,6 +40,7 @@ fn id(channel: &str) -> ChannelId {
 /// A message in `channel` really written at `at_ms`, its id and timestamp agreeing.
 fn message(channel: &str, at_ms: i64, text: &str) -> Message {
     Message {
+        system: None,
         edited_timestamp: None,
         mentions: Vec::new(),
         upstream_url: None,
@@ -1693,6 +1694,7 @@ async fn every_read_site_fills_under_a_write_grant() {
         "message 3",
         None,
         None,
+        false,
     )
     .await
     .expect("resolved");
@@ -2179,6 +2181,7 @@ async fn a_recent_read_from_a_stale_bridge_copy_does_not_revert_a_later_push() {
                 "message",
                 None,
                 None,
+                false,
             )
             .await
             .expect("resolved");
@@ -4625,6 +4628,7 @@ async fn a_deletion_pushed_while_the_channel_was_hidden_is_never_vouched_for_onc
         "message",
         None,
         None,
+        false,
     )
     .await
     .expect("resolved");

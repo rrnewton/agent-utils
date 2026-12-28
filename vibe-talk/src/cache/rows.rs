@@ -126,6 +126,7 @@ impl Incoming {
         // outlive surfacing if nothing re-reads that root, and nothing loses
         // information by dropping it, since the store row and the root text
         // both survive.
+        message.system = None;
         if let Some(thread) = &mut message.thread {
             thread.system = None;
         }
@@ -251,6 +252,7 @@ pub(crate) fn reconstruct(
         thread.system = None;
     }
     Message {
+        system: None,
         thread: extra.thread,
         id: MessageId(message_id.to_owned()),
         channel_id: ChannelId(channel_id.to_owned()),

@@ -42,6 +42,7 @@ fn chan() -> ChannelId {
 
 fn message(at_ms: i64, text: &str) -> Message {
     Message {
+        system: None,
         edited_timestamp: None,
         mentions: Vec::new(),
         upstream_url: None,

@@ -2668,6 +2668,7 @@ mod tests {
     fn held_rows_name_a_thread_without_a_page_serve_proof() {
         // `#1884`: stale or push-held rows still name; too little held does not.
         let message = |id: &str, minute: u32| Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId(id.to_owned()),
@@ -2821,6 +2822,7 @@ mod tests {
     #[test]
     fn a_thread_prompt_fences_every_message_and_keeps_the_root_and_the_newest() {
         let message = |id: &str, content: &str| Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId(id.to_owned()),

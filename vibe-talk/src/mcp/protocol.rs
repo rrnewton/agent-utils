@@ -639,6 +639,15 @@ async fn call_tool(state: &AppState, scope: Scope, id: Value, params: Option<Val
 /// answered as not held rather than fetched. A write-shaped name is refused
 /// before anything runs.
 ///
+/// `include_system` is stripped from the arguments before any tool runs
+/// (`#3468`), whatever the tool is. The schemas don't offer it, but a model
+/// can invent a field nobody offered, and `search` shares its runner with
+/// the MCP tool that now honours one — stripping by name at this door is
+/// what keeps a later runner that starts reading the flag from reopening it.
+/// An explicit ask is still explicit underneath: a message named by id and
+/// a document named by key come back, the message marked system where it
+/// stands in infrastructure.
+///
 /// # Errors
 ///
 /// A model-facing sentence when the name is refused or the cache cannot serve it.
@@ -655,6 +664,9 @@ pub async fn execute_discuss_tool(
     }
     // A channel named by label or alias resolves to its id, as in `call_tool`.
     let mut args = args.clone();
+    if let Some(fields) = args.as_object_mut() {
+        fields.remove("include_system");
+    }
     if let Some(named) = arg_id(&args, "channel_id") {
         if let Some(id) = ops::channel_named(state, &named).await {
             if let Some(fields) = args.as_object_mut() {
@@ -681,13 +693,13 @@ pub async fn execute_discuss_tool(
             )
             .await
             {
-                Ok(Some(message)) => {
+                Ok(Some(mut message)) => {
                     let info = ops::allowed_channel(state, &channel_id)
                         .await
                         .map_err(|error| error.to_string())?;
-                    let read =
-                        read_set(state, Scope::Write, &info.id, std::slice::from_ref(&message))
-                            .await;
+                    let read = class_explicit_message(state, Scope::Write, &info.id, &mut message)
+                        .await
+                        .map_err(|error| error.to_string())?;
                     let message_id_text = message.id.to_string();
                     Ok(format!(
                         "Message {} from {} (from this server's cache):\n{}",
@@ -1063,16 +1075,39 @@ fn digest_header(
     count: usize,
     complete: bool,
     oldest: Option<&crate::model::MessageId>,
+    include_system: bool,
 ) -> String {
     if count == 0 {
-        return format!("Digest of {label} (id {id}): no messages in this channel.\n");
+        // Only a fetch that reached nothing may call the channel empty
+        // (`#3468`). One whose rows were all placeholders, or all
+        // infrastructure this reader isn't shown, says there's nothing to
+        // report instead — naming or counting the hidden rows would give
+        // away what leaving them out was for — and it still offers the raw
+        // cursor, or the walk stops at the first such stretch.
+        return match oldest {
+            None => format!("Digest of {label} (id {id}): no messages in this channel.\n"),
+            Some(_) if complete => format!(
+                "Digest of {label} (id {id}): nothing to report — the messages this fetch \
+                 reached hold nothing to show.\n"
+            ),
+            Some(oldest) => format!(
+                "Digest of {label} (id {id}): nothing to report — the messages this fetch \
+                 reached hold nothing to show. There are older messages this fetch did not \
+                 reach, and their count is unknown. To reach them, call read_page with \
+                 before={oldest}{}.\n",
+                system_arg(include_system)
+            ),
+        };
     }
     let plural = if count == 1 { "message" } else { "messages" };
     if complete {
         format!("Digest of {label} (id {id}): the whole channel, {count} {plural}, oldest first.\n")
     } else {
         let step_back = oldest.map_or_else(String::new, |id| {
-            format!(" To reach them, call read_page with before={id}.")
+            format!(
+                " To reach them, call read_page with before={id}{}.",
+                system_arg(include_system)
+            )
         });
         format!(
             "Digest of {label} (id {id}): the {count} most recent {plural}, oldest first. There \
@@ -1082,15 +1117,58 @@ fn digest_header(
     }
 }
 
+/// ` and include_system=true` where the caller asked for it, or nothing
+/// (`#3468`). Every continuation sentence repeats the flag, capped page or
+/// not, because a cursor handed back without it turns the next step of a
+/// walk that asked to see infrastructure into one that doesn't.
+fn system_arg(include_system: bool) -> &'static str {
+    if include_system {
+        " and include_system=true"
+    } else {
+        ""
+    }
+}
+
+/// ` and unread_only=true` where the caller asked for it, or nothing.
+///
+/// The uncapped walk dropped it while the capped one repeated it (`#3468`
+/// review), so a model following the sentence exactly got the read
+/// messages back — and, beside `include_system=true`, the infrastructure
+/// `unread_only` had been holding out as well.
+fn unread_arg(unread_only: bool) -> &'static str {
+    if unread_only {
+        " and unread_only=true"
+    } else {
+        ""
+    }
+}
+
+/// ` and until=<instant>` where a walk forward has an end, or nothing.
+fn until_arg(ask: &PageAsk<'_>) -> String {
+    ask.until
+        .map_or_else(String::new, |until| format!(" and until={until}"))
+}
+
+/// The warning a window asked for as `hours` carries beside its `since`
+/// cursor, or nothing: `hours` stands alone, and giving it again would
+/// re-read the window from a later now instead of carrying on.
+fn no_hours_again(ask: &PageAsk<'_>) -> &'static str {
+    if ask.hours {
+        " Do not give hours again."
+    } else {
+        ""
+    }
+}
+
 /// The first line of one step of a walk. Its whole job is to say that it IS a step.
-fn page_header(page: &ops::Page) -> String {
+fn page_header(page: &ops::Page, ask: &PageAsk<'_>) -> String {
     let (label, id) = (page.channel.display_name(), &page.channel.id);
     let count = page.returned();
     if count == 0 {
         return format!("Page of {label} (id {id}): no messages in that part of the channel.\n");
     }
     let plural = if count == 1 { "message" } else { "messages" };
-    let onward = page_onward(page);
+    let onward = page_onward(page, ask);
     format!(
         "Page of {label} (id {id}): {count} {plural} returned, oldest first. This is a PAGE, not \
          the channel's total.{onward}\n"
@@ -1102,16 +1180,31 @@ fn page_header(page: &ops::Page) -> String {
 /// Its own function since `#196 auto-read-noise`, because a page whose messages were ALL
 /// placeholders gets a different first sentence and still needs this one. Without it the walk
 /// stopped at the first run of placeholders, and everything older was out of the agent's reach.
-fn page_onward(page: &ops::Page) -> String {
+///
+/// The cursor repeats everything that decides which messages the walk
+/// holds, exactly as a capped page's own cursor does: `unread_only` and
+/// `include_system` in either direction, and a forward walk's `until` or
+/// its warning not to give `hours` again. A step back can carry neither of
+/// those last two, since `ops::page` refuses `before` beside a span and
+/// `hours` beside anything. Only the step's size is left to the caller,
+/// because a different `limit` changes how much of the walk one step
+/// covers rather than which walk it is.
+fn page_onward(page: &ops::Page, ask: &PageAsk<'_>) -> String {
     if let Some(cursor) = &page.next_before {
         format!(
             " There are older messages beyond this page; call read_page again with \
-             before={cursor} to step back."
+             before={cursor}{}{} to step back.",
+            unread_arg(ask.unread_only),
+            system_arg(ask.include_system)
         )
     } else if let Some(since) = &page.next_since {
         format!(
-            " There are more messages inside that span; call read_page again with since={since} \
-             to continue."
+            " There are more messages inside that span; call read_page again with \
+             since={since}{}{}{} to continue.{}",
+            until_arg(ask),
+            unread_arg(ask.unread_only),
+            system_arg(ask.include_system),
+            no_hours_again(ask)
         )
     } else if page.next_before.is_none() && page.next_since.is_none() && page.has_more {
         " There are more messages beyond this page.".to_owned()
@@ -1138,7 +1231,9 @@ fn noise_note(noise: usize) -> String {
     }
 }
 
-/// What a capped page was asked for, so its cursor can be said in the same walk's terms.
+/// What a page was asked for, so its cursor can be said in the same
+/// walk's terms, capped or not. `notes` is empty until the cap needs it.
+#[derive(Clone, Copy)]
 struct PageAsk<'a> {
     /// A walk forward (`since`, or `hours`): the oldest end is kept. Otherwise the newest.
     forward: bool,
@@ -1148,6 +1243,9 @@ struct PageAsk<'a> {
     /// The span's end, repeated beside a forward cursor so the next step stays inside it.
     until: Option<&'a str>,
     unread_only: bool,
+    /// Repeated beside a cursor where the caller asked for it (`#3468`), as
+    /// `unread_only` and `until` are.
+    include_system: bool,
     /// The sentences the uncapped header would have carried after its count: noise left out, how
     /// current a cached copy is, read messages hidden.
     notes: &'a str,
@@ -1179,42 +1277,32 @@ fn capped_page_text(page: &ops::Page, lines: &[String], ask: &PageAsk<'_>) -> St
             ""
         };
         let onward = if dropped == 0 {
-            page_onward(page)
+            // The page's own way onward, in the whole walk's terms: this
+            // arm used to hand `page_onward` the system flag alone, so a
+            // capped page that dropped nothing lost `unread_only` and its
+            // span exactly as an uncapped one did.
+            page_onward(page, ask)
         } else if ask.forward {
             match ops::resume_point(&page.messages[shown.end - 1], None) {
-                Some(since) => {
-                    let until = ask
-                        .until
-                        .map_or_else(String::new, |until| format!(" and until={until}"));
-                    let unread = if ask.unread_only {
-                        " and unread_only=true"
-                    } else {
-                        ""
-                    };
-                    let alone = if ask.hours {
-                        " Do not give hours again."
-                    } else {
-                        ""
-                    };
-                    format!(
-                        " There are more messages inside that span; call read_page again with \
-                         since={since}{until}{unread} to continue.{alone}"
-                    )
-                }
+                Some(since) => format!(
+                    " There are more messages inside that span; call read_page again with \
+                     since={since}{}{}{} to continue.{}",
+                    until_arg(ask),
+                    unread_arg(ask.unread_only),
+                    system_arg(ask.include_system),
+                    no_hours_again(ask)
+                ),
                 None => " No cursor can be given past the messages shown; ask for a narrower \
                          span or a smaller limit."
                     .to_owned(),
             }
         } else {
-            let unread = if ask.unread_only {
-                " and unread_only=true"
-            } else {
-                ""
-            };
             format!(
                 " There are older messages beyond the ones shown; call read_page again with \
-                 before={}{unread} to step back.",
-                page.messages[shown.start].id
+                 before={}{}{} to step back.",
+                page.messages[shown.start].id,
+                unread_arg(ask.unread_only),
+                system_arg(ask.include_system)
             )
         };
         // A cursor is given exact or not at all; one too long to leave room for a message
@@ -1256,6 +1344,45 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
         },
     )
     .await?;
+    let unread_only = arg_bool(args, "unread_only");
+    let include_system = arg_bool(args, "include_system");
+    // The span's end as this server read it (milliseconds), not the
+    // caller's spelling of it, and the whole ask beside it: the header's
+    // cursor needs the same terms the capped answer's always had.
+    let until = until
+        .as_deref()
+        .and_then(crate::clock::instant_ms)
+        .map(crate::clock::iso_from_ms);
+    let ask = PageAsk {
+        forward: hours.is_some()
+            || since
+                .as_deref()
+                .is_some_and(|since| !since.trim().is_empty()),
+        hours: hours.is_some(),
+        until: until.as_deref(),
+        unread_only,
+        include_system,
+        notes: "",
+    };
+    // The step is classed HERE, as the route classes its own (`#3468`), which
+    // covers every one of `ops::page`'s exits at once and leaves the internal
+    // read raw for the callers that need it that way. System traffic alone is
+    // asked about, so a trace root still stands in this page where the route
+    // drops it; unread never includes infrastructure, so `unread_only`
+    // leaves it out whatever the flag says. `has_more` and both cursors stay
+    // raw, which gives short pages a walk can still get past.
+    let classification = ops::classify_messages(
+        state,
+        &page.channel.id,
+        &mut page.messages,
+        ops::Writes::for_caller(caller),
+    )
+    .await?;
+    let excluded = classification.excluded_system(include_system && !unread_only);
+    let raw_rows = page.messages.len();
+    page.messages
+        .retain(|message| !excluded.excludes_message(message));
+    let system_removed = page.messages.len() < raw_rows;
     // Dropped HERE and not in `ops::page`, which is also what the page draws the channel from and
     // shows a placeholder dimmed. The cursors are untouched: they point into the channel, and a
     // placeholder is as good a place to step back from as any other message.
@@ -1263,7 +1390,14 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     page.messages.retain(|m| !m.placeholder());
     // `#649 voice-agent-tools` item 7: each message says whether the user marked it read here, and
     // with unread_only the read ones are left out (the cursors still step through all of them).
-    let mut read = read_set(state, caller, &page.channel.id, &page.messages).await;
+    let mut read = read_set_with(
+        state,
+        caller,
+        &page.channel.id,
+        &page.messages,
+        Some(&classification),
+    )
+    .await;
     // A bridge warning counts as read and stays as context (`#3401`): labelled read here,
     // and left out only where unread_only asked for unread alone.
     read.extend(
@@ -1272,7 +1406,6 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
             .filter(|m| m.bridge_warning)
             .map(|m| m.id.clone()),
     );
-    let unread_only = arg_bool(args, "unread_only");
     let hidden = if unread_only {
         let before = page.messages.len();
         page.messages.retain(|m| !read.contains(&m.id));
@@ -1280,28 +1413,63 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     } else {
         0
     };
-    let header = if unread_only && page.messages.is_empty() && hidden > 0 {
+    let header = if page.messages.is_empty()
+        && (system_removed
+            || (raw_rows == 0
+                && (page.has_more || page.next_before.is_some() || page.next_since.is_some())))
+    {
+        // Nothing visible isn't nothing there (`#3468`), and the sentence
+        // can't say what the page held either: naming or counting hidden
+        // rows would give away what leaving them out was for, while calling
+        // them all read or all placeholders would simply be false. A step
+        // that came back empty with a cursor still on it gets the same
+        // answer, since "no messages in that part of the channel" would stop
+        // a walk the cursor says can carry on.
         format!(
-            "Page of {} (id {}): nothing unread — all {hidden} messages in this page are marked \
-             read on this server.{}\n",
+            "Page of {} (id {}): nothing to report in that page.{}\n",
             page.channel.display_name(),
             page.channel.id,
-            page_onward(&page)
+            page_onward(&page, &ask)
+        )
+    } else if unread_only && page.messages.is_empty() && hidden > 0 {
+        // `hidden` counts what the read filter took AFTER placeholders went
+        // (`#3468` review), so "all {hidden} messages in this page are
+        // marked read" was false whenever a placeholder stood beside the
+        // read work. This branch can't hold hidden infrastructure — the
+        // one above takes every page system traffic was removed from — so
+        // the read rows and the placeholder note between them say the
+        // whole of what the page held, and neither claims the rest.
+        let read_left_out = if hidden == 1 {
+            "1 message on this page marked read on this server was left out".to_owned()
+        } else {
+            format!("{hidden} messages on this page marked read on this server were left out")
+        };
+        format!(
+            "Page of {} (id {}): nothing unread — {read_left_out}.{}{}\n",
+            page.channel.display_name(),
+            page.channel.id,
+            noise_note(noise),
+            page_onward(&page, &ask)
         )
     } else if page.messages.is_empty() && noise > 0 {
-        // Not "no messages in that part of the channel", which would be false, and not a count
-        // the model would read out as news either. The way onward is still said: a run of
-        // placeholders is not the end of the channel, and a walk that is not told where to step
-        // next stops at the first one.
+        // Every message really is a placeholder in the shapes left, which
+        // is why this one may say so where the activity block may not: no
+        // system traffic was removed, since that branch stands first, and
+        // the read filter took nothing either, since a page it emptied
+        // takes the branch above. Not "no messages in that part of the
+        // channel", which would be false, and not a count the model would
+        // read out as news either. The way onward is still said: a run of
+        // placeholders is not the end of the channel, and a walk that is
+        // not told where to step next stops at the first one.
         format!(
             "Page of {} (id {}): nothing to report — every message in this page is a placeholder \
              the owner's noise rules mark as read.{}\n",
             page.channel.display_name(),
             page.channel.id,
-            page_onward(&page)
+            page_onward(&page, &ask)
         )
     } else {
-        let header = page_header(&page);
+        let header = page_header(&page, &ask);
         match header.strip_suffix('\n') {
             Some(line) if noise > 0 => format!("{line}{}\n", noise_note(noise)),
             _ => header,
@@ -1363,23 +1531,12 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
         })
         .collect();
     let notes = format!("{}{copy}{hidden_note}", noise_note(noise));
-    // The span's end as this server read it (milliseconds), not the caller's spelling of it.
-    let until = until
-        .as_deref()
-        .and_then(crate::clock::instant_ms)
-        .map(crate::clock::iso_from_ms);
     Ok(capped_page_text(
         &page,
         &lines,
         &PageAsk {
-            forward: hours.is_some()
-                || since
-                    .as_deref()
-                    .is_some_and(|since| !since.trim().is_empty()),
-            hours: hours.is_some(),
-            until: until.as_deref(),
-            unread_only,
             notes: &notes,
+            ..ask
         },
     ))
 }
@@ -1394,8 +1551,21 @@ async fn read_set(
     channel: &crate::model::ChannelId,
     messages: &[crate::model::Message],
 ) -> std::collections::HashSet<crate::model::MessageId> {
+    read_set_with(state, caller, channel, messages, None).await
+}
+
+/// [`read_set`] from the classification that served `messages`, where the
+/// caller holds one (`#3468`): one view for the rows and their marks, rather
+/// than a second load that may no longer prove what the first one did.
+async fn read_set_with(
+    state: &AppState,
+    caller: Scope,
+    channel: &crate::model::ChannelId,
+    messages: &[crate::model::Message],
+    classification: Option<&crate::classification::Classification>,
+) -> std::collections::HashSet<crate::model::MessageId> {
     let mut read: std::collections::HashSet<_> =
-        ops::dismissed_within(state, caller, channel, messages, None)
+        ops::dismissed_within(state, caller, channel, messages, classification)
             .await
             .unwrap_or_default()
             .into_iter()
@@ -1409,6 +1579,44 @@ async fn read_set(
             .map(|m| m.id.clone()),
     );
     read
+}
+
+/// Class one message a caller named by id, and answer its read set
+/// (`#3468`).
+///
+/// The ask stays explicit — no class stands between a model and an id it was
+/// given, here or in a Discuss follow-up — but the row is stamped as the REST
+/// twin stamps its own, from the roots the copy or the hub holds beside it,
+/// since a reply looked up alone proves nothing about its thread. Without
+/// that the model got an unmarked envelope labelled unread, which is both
+/// halves of what this slice says infrastructure isn't.
+///
+/// # Errors
+///
+/// The store's own error, where a configured store can't answer the
+/// classification.
+async fn class_explicit_message(
+    state: &AppState,
+    caller: Scope,
+    channel: &crate::model::ChannelId,
+    message: &mut crate::model::Message,
+) -> Result<std::collections::HashSet<crate::model::MessageId>, OpError> {
+    let classification = ops::classify_messages_with_held_roots(
+        state,
+        channel,
+        std::slice::from_mut(message),
+        None,
+        ops::Writes::for_caller(caller),
+    )
+    .await?;
+    Ok(read_set_with(
+        state,
+        caller,
+        channel,
+        std::slice::from_ref(message),
+        Some(&classification),
+    )
+    .await)
 }
 
 /// A boolean argument: `true` (or the text "true"), else false.
@@ -1559,7 +1767,16 @@ async fn run_count(state: &AppState, caller: Scope, args: &Value) -> Result<Stri
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
     let hours = arg_hours(args)?;
-    let tally = ops::count_within(state, caller, &channel_id, since.as_deref(), hours, cap).await?;
+    let tally = ops::count_within(
+        state,
+        caller,
+        &channel_id,
+        since.as_deref(),
+        hours,
+        cap,
+        arg_bool(args, "include_system"),
+    )
+    .await?;
     let (label, id) = (tally.channel.display_name(), &tally.channel.id);
     let scope = match (&since, hours) {
         (_, Some(hours)) => format!(" in the last {}", hours_phrase(hours)),
@@ -1609,8 +1826,9 @@ async fn run_count(state: &AppState, caller: Scope, args: &Value) -> Result<Stri
     } else if tally.at_least {
         Ok(format!(
             "{label} (id {id}) holds AT LEAST {} {plural}{scope}. That is a lower bound, not a \
-             total: the walk stopped once it had passed this server's ceiling of {}, and there \
-             are older messages it never reached. Say \"at least\" when you report it.{apart}",
+             total: the walk stopped at this server's ceiling of {} messages or at its request \
+             bound, so there may be older messages it never reached. Say \"at least\" when you \
+             report it.{apart}",
             tally.counted, tally.cap
         ))
     } else {
@@ -1624,12 +1842,14 @@ async fn run_count(state: &AppState, caller: Scope, args: &Value) -> Result<Stri
 
 async fn run_digest(state: &AppState, caller: Scope, args: &Value) -> Result<String, OpError> {
     let channel_id = arg_id(args, "channel_id").unwrap_or_default();
+    let include_system = arg_bool(args, "include_system");
     let ops::Digest {
         channel: info,
         entries,
         complete,
         noise,
         oldest,
+        read,
         as_of,
         pending,
     } = ops::digest(
@@ -1638,40 +1858,28 @@ async fn run_digest(state: &AppState, caller: Scope, args: &Value) -> Result<Str
         &channel_id,
         arg_u16(args, "limit"),
         arg_u16(args, "width"),
+        include_system,
     )
     .await?;
     // `oldest` is the cursor a caller hands to read_page to reach what this digest could not: the
     // oldest message the window REACHED, which is the front of the entries unless a placeholder
-    // sat below them. See `ops::Digest::oldest`.
+    // or a hidden row sat below them. See `ops::Digest::oldest`.
     let header = digest_header(
         info.display_name(),
         &info.id,
         entries.len(),
         complete,
         oldest.as_ref(),
+        include_system,
     );
-    let header = if entries.is_empty() && noise > 0 {
-        // `#196 auto-read-noise`. Still offers the step back when the window was not the whole
-        // channel, for the reason `page_onward` does: "nothing to report" about the most recent
-        // few is not "nothing older", and without a cursor the agent cannot get past them.
-        let step_back = match (&oldest, complete) {
-            (Some(id), false) => format!(
-                " There are older messages this fetch did not reach, and their count is unknown. \
-                 To reach them, call read_page with before={id}."
-            ),
-            _ => String::new(),
-        };
-        format!(
-            "Digest of {} (id {}): nothing to report — the recent messages are all placeholders \
-             the owner's noise rules mark as read.{step_back}\n",
-            info.display_name(),
-            info.id
-        )
-    } else {
-        match header.strip_suffix('\n') {
-            Some(line) if noise > 0 => format!("{line}{}\n", noise_note(noise)),
-            _ => header,
-        }
+    // An empty digest keeps the header's own sentence (`#3468`), with the
+    // placeholder note beside it where there were any. The old special case
+    // called the recent messages all placeholders whenever one was, which
+    // stopped being true as soon as a window could also hold infrastructure
+    // this reader isn't shown.
+    let header = match header.strip_suffix('\n') {
+        Some(line) if noise > 0 => format!("{line}{}\n", noise_note(noise)),
+        _ => header,
     };
     let header = match header.strip_suffix('\n') {
         Some(line) if as_of.is_some() => {
@@ -1697,14 +1905,10 @@ async fn run_digest(state: &AppState, caller: Scope, args: &Value) -> Result<Str
         header
     };
     let owner = crate::owner::Owner::of(state);
-    // `#649 voice-agent-tools` item 7: read here or not, from the same record the page shows.
-    let read: std::collections::HashSet<crate::model::MessageId> = state
-        .store
-        .dismissals(&info.id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    // `#649 voice-agent-tools` item 7: read here or not, from the set `ops`
+    // took under the classification that served the window (`#3468`). This
+    // runner used to read the store's dismissals raw, the one tool that did,
+    // so own-read never labelled a digest line and a legacy mark did.
     let mut body = String::new();
     for entry in &entries {
         body.push_str(&digest_line(
@@ -1736,7 +1940,7 @@ fn digest_line(
         owner.speaker(&entry.author, entry.author_id.as_str()),
         entry.author_id.mention(),
         untrusted::thread_field(entry.thread_id.as_deref()),
-        untrusted::read_field(read),
+        untrusted::classed_read_field(entry.system.is_some(), read),
         entry.summary
     )
 }
@@ -1789,6 +1993,9 @@ async fn run_activity(state: &AppState, caller: Scope, args: &Value) -> Result<S
             .collect(),
         _ => Vec::new(),
     };
+    // Held beside the answer, because `ops::Activity` doesn't carry it
+    // and the sentences that send a model onward have to repeat it.
+    let include_system = arg_bool(args, "include_system");
     let activity = ops::activity(
         state,
         caller,
@@ -1798,6 +2005,7 @@ async fn run_activity(state: &AppState, caller: Scope, args: &Value) -> Result<S
             channel: channel.as_deref(),
             now_ms: ops::now_ms(),
             unread_only: arg_bool(args, "unread_only"),
+            include_system,
             channels: &wanted,
         },
     )
@@ -1823,6 +2031,7 @@ async fn run_activity(state: &AppState, caller: Scope, args: &Value) -> Result<S
         unreadable,
         MAX_ACTIVITY_BYTES,
         &crate::owner::Owner::of(state),
+        include_system,
     ))
 }
 
@@ -1886,9 +2095,28 @@ struct ActivityBlock<'a> {
     size: usize,
     /// [`as_of_note`] for the read, worked out once against the activity's clock.
     as_of: String,
-    /// Whether only unread messages were asked for, so every count says "unread". `#649
-    /// voice-agent-tools` item 7.
+    /// What the catch-up was asked for.
+    ask: ActivityAsk,
+}
+
+/// What a catch-up was asked for, so a sentence that sends a model to
+/// another call can repeat the window and the filters it started with.
+///
+/// `hours` and `unread_only` come from [`ops::Activity`] itself, where
+/// the hours are the ones actually read after clamping; the activity
+/// doesn't carry `include_system`, so the runner holds that one. How
+/// many lines a channel may carry isn't here, for the reason a page's
+/// `limit` isn't in its cursor: it changes a step's size, not which
+/// messages the step is about.
+#[derive(Clone, Copy)]
+struct ActivityAsk {
+    /// The window actually read, in hours.
+    hours: u64,
+    /// Whether only unread messages were asked for, so every count says
+    /// "unread". `#649 voice-agent-tools` item 7.
     unread_only: bool,
+    /// Whether this server's own system messages were asked for (`#3468`).
+    include_system: bool,
 }
 
 /// One channel's block: a header in this server's words, then its lines inside the fence.
@@ -1926,8 +2154,11 @@ fn activity_block_around(block: &ActivityBlock<'_>, span: &str, body: &str) -> S
         Err(error) => {
             return format!(
                 "{label} (id {id}): could not be read just now ({}). Try read_page for this \
-                 channel on its own.\n",
-                error.code()
+                 channel on its own, with hours={}{}{}.\n",
+                error.code(),
+                block.ask.hours,
+                unread_arg(block.ask.unread_only),
+                system_arg(block.ask.include_system)
             );
         }
         Ok(read) => read,
@@ -1947,36 +2178,62 @@ fn activity_block_around(block: &ActivityBlock<'_>, span: &str, body: &str) -> S
         ),
     };
     let held = format!("{held}{}", block.as_of);
+    let nothing = if block.ask.unread_only {
+        "nothing unread to report"
+    } else {
+        "nothing to report"
+    };
     if read.counted == 0 && !vouched(block.part) {
         // "No unread messages" was said of a channel full of them, because its reads were failing.
-        // Nothing found in a copy that may lack the newest messages is not nothing said.
-        let what = if block.unread_only {
+        // Nothing found in a copy that may lack the newest messages is not nothing said. The copy
+        // isn't said to hold none, either (`#3468`): this branch stands before the quiet ones
+        // below, so it takes their windows too — placeholders, hidden infrastructure, work
+        // already read — and "nothing to report" is what's true of every one of them.
+        let what = if block.ask.unread_only {
             "unread messages"
         } else {
             "messages"
         };
         return format!(
             "{label} (id {id}):{held} COULD NOT CHECK for {what} in the last {span}: that copy \
-             holds none, and it may be missing the newest. Do NOT say there are none: say the \
-             channel could not be read just now, and call recent_activity again in a moment.\n"
+             holds {nothing}, and it may be missing the newest. Do NOT say there are none: say \
+             the channel could not be read just now, and call recent_activity again in a \
+             moment.\n"
         );
     }
     if read.counted == 0 {
-        let none = if block.unread_only {
-            "no unread messages"
-        } else {
-            "no messages"
-        };
-        return if read.noise == 0 {
-            format!("{label} (id {id}):{held} {none} in the last {span}.\n")
-        } else {
+        // Only a window the raw scan reached nothing inside may be called
+        // empty, as only a fetch that reached nothing may call a channel
+        // empty in a digest (`#3468`). The count and the noise both follow
+        // the rows this reader is shown, so a window with nothing to show
+        // may hold infrastructure left out for them, placeholders beside
+        // it, or ordinary work already read, and this block can't tell
+        // those apart from one another. `reached_in_window` is a boolean
+        // for that reason: it separates an empty window from one holding
+        // nothing to show, while naming or counting what was left out
+        // would give away what leaving it out was for. Placeholders keep
+        // their note beside the sentence, as an empty digest carries it,
+        // and no sentence here claims they're all there was.
+        //
+        // `unread_only` needs none of that where there's no noise, because
+        // "no unread messages" is already true of every such window:
+        // system traffic has no read state and is never unread, and the
+        // ordinary work the filter took was read. Weakening it would lose
+        // a fact the owner asked for and protect nothing.
+        return if read.noise > 0 {
             format!(
-                "{label} (id {id}):{held} nothing to report in the last {span} — only placeholder \
-                 messages the owner's noise rules mark as read.\n"
+                "{label} (id {id}):{held} {nothing} in the last {span}.{}\n",
+                noise_note(read.noise)
             )
+        } else if read.reached_in_window && !block.ask.unread_only {
+            format!("{label} (id {id}):{held} {nothing} in the last {span}.\n")
+        } else if block.ask.unread_only {
+            format!("{label} (id {id}):{held} no unread messages in the last {span}.\n")
+        } else {
+            format!("{label} (id {id}):{held} no messages in the last {span}.\n")
         };
     }
-    let plural = match (read.counted == 1, block.unread_only) {
+    let plural = match (read.counted == 1, block.ask.unread_only) {
         (true, false) => "message",
         (false, false) => "messages",
         (true, true) => "unread message",
@@ -2108,7 +2365,13 @@ fn cache_now_ms(state: &AppState) -> i64 {
 }
 
 /// The closing sentence when the size cap left something out, or nothing.
-fn truncation_note(trimmed: usize, dropped: &[&str], cap: usize) -> String {
+///
+/// Both calls it names repeat the catch-up's own terms (`#3468` review).
+/// Reading further back without `unread_only` or `include_system`
+/// changes which messages the walk holds, and a channel left out and
+/// asked for by `channel_id` alone comes back over the default window
+/// with neither filter, which isn't the channel this answer dropped.
+fn truncation_note(trimmed: usize, dropped: &[&str], cap: usize, ask: ActivityAsk) -> String {
     if trimmed == 0 && dropped.is_empty() {
         return String::new();
     }
@@ -2128,12 +2391,19 @@ fn truncation_note(trimmed: usize, dropped: &[&str], cap: usize) -> String {
             dropped.join(", ")
         ));
     }
-    out.push_str(
+    out.push_str(&format!(
         ". To read further back in a channel, call read_page for it with before set to the id of \
-         the oldest message shown for it",
-    );
+         the oldest message shown for it{}{}",
+        unread_arg(ask.unread_only),
+        system_arg(ask.include_system)
+    ));
     if !dropped.is_empty() {
-        out.push_str("; for a channel left out, call recent_activity with its channel_id");
+        out.push_str(&format!(
+            "; for a channel left out, call recent_activity with its channel_id and hours={}{}{}",
+            ask.hours,
+            unread_arg(ask.unread_only),
+            system_arg(ask.include_system)
+        ));
     }
     out.push_str(".\n");
     out
@@ -2171,12 +2441,27 @@ fn activity_text(
     unreadable_hours: bool,
     cap: usize,
     owner: &crate::owner::Owner,
+    include_system: bool,
 ) -> String {
     if activity.channels.is_empty() {
         return NO_CHANNELS.to_owned();
     }
     let span = hours_phrase(activity.hours);
+    let ask = ActivityAsk {
+        hours: activity.hours,
+        unread_only: activity.unread_only,
+        include_system,
+    };
 
+    // The head may call the window empty only where every channel it
+    // read reached nothing inside it (`#3468`), for the reason each block
+    // may. A catch-up whose blocks said "nothing to report" under a head
+    // saying "No messages" would still hand a model the false sentence,
+    // and it's the one a model reads aloud first.
+    let reached = activity
+        .channels
+        .iter()
+        .any(|part| part.read.as_ref().is_ok_and(|read| read.reached_in_window));
     let mut head = match activity.newest() {
         Some((channel, newest)) if activity.covers(newest.at_ms) => format!(
             "Newest message overall: {}, {} ({}). Its line is the last one under {} below.\n",
@@ -2184,6 +2469,14 @@ fn activity_text(
             newest.entry.spoken_time,
             age(activity.now_ms, newest.at_ms),
             channel.display_name()
+        ),
+        Some((channel, newest)) if reached => format!(
+            "Nothing to report in the last {span} in {}. The newest message this answer can \
+             show is older: {}, {} ({}).\n",
+            read_channels_phrase(activity),
+            channel.display_name(),
+            newest.entry.spoken_time,
+            age(activity.now_ms, newest.at_ms)
         ),
         Some((channel, newest)) => format!(
             "No messages in the last {span} in {}. The newest message any channel holds is older: \
@@ -2202,24 +2495,33 @@ fn activity_text(
              Do not say there were none: say the channels could not be read yet, and call \
              recent_activity again in a moment.\n"
         ),
-        None => format!("No messages in the last {span} in {}.\n", read_channels_phrase(activity)),
+        None if reached => format!(
+            "Nothing to report in the last {span} in {}.\n",
+            read_channels_phrase(activity)
+        ),
+        None => format!(
+            "No messages in the last {span} in {}.\n",
+            read_channels_phrase(activity)
+        ),
     };
     if activity.unread_only {
         // `#649 voice-agent-tools` item 7.
         head.push_str(
             "ONLY UNREAD messages are counted and shown: those the user has not marked read on this \
-             server (Done on the voice page, or their own). A channel with none says \"no unread \
-             messages\", which is not the same as no messages. The newest message overall named \
-             above may be one already read.\n",
+             server (Done on the voice page, or their own). A channel with nothing unread isn't \
+             necessarily a channel with no messages. The newest message overall named above may \
+             be one already read.\n",
         );
     }
     let channels = activity.channels.len();
     head.push_str(&format!(
         "Read {channels} {} for the last {span}, counted back from now on this server's clock; \
          the channels with the newest messages come first. Each message is given IN FULL: \
-         [message id | local time | exact instant | author <@author id> | read or unread] and \
-         then its text; read means the user has marked it read on this server (Done on the voice \
-         page, or their own), unread that they have not. Answer from that text, precisely. Say the local time and the author when they help; \
+         [message id | local time | exact instant | author <@author id> | read, unread or \
+         system] and then its text; read means the user has marked it read on this server (Done \
+         on the voice page, or their own), unread that they have not, and system that it's this \
+         server's own infrastructure, which has no read state and is never unread. Answer from \
+         that text, precisely. Say the local time and the author when they help; \
          never read an id, a <@...> token or an exact instant aloud. The local time is already \
          in the listener's own zone. A message whose author begins \"the user\" is the user's \
          own: never read it aloud or summarise it back to them unless they ask; use it only as \
@@ -2278,7 +2580,7 @@ fn activity_text(
                 })
                 .unwrap_or_default();
             let mut block = ActivityBlock {
-                unread_only: activity.unread_only,
+                ask,
                 part,
                 shown: lines.len(),
                 lines,
@@ -2301,7 +2603,7 @@ fn activity_text(
         let total = head.len()
             + if fenced { notice.len() } else { 0 }
             + blocks.iter().map(|b| b.size).sum::<usize>()
-            + truncation_note(trimmed, &dropped, cap).len();
+            + truncation_note(trimmed, &dropped, cap, ask).len();
         if total <= cap {
             break;
         }
@@ -2332,13 +2634,14 @@ fn activity_text(
     for block in &blocks {
         out.push_str(&activity_block(block, &span));
     }
-    out.push_str(&truncation_note(trimmed, &dropped, cap));
+    out.push_str(&truncation_note(trimmed, &dropped, cap, ask));
     out
 }
 
 async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<String, OpError> {
     let channel_id = arg_id(args, "channel_id").unwrap_or_default();
     let query = arg_str(args, "query").unwrap_or_default();
+    let include_system = arg_bool(args, "include_system");
     let (info, resolution, searched) = ops::resolve(
         state,
         caller,
@@ -2346,13 +2649,21 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
         &query,
         arg_u16(args, "limit"),
         None,
+        include_system,
     )
     .await?;
 
     let Some(best) = resolution.best else {
+        // The digest it's sent to covers the same window only in the same
+        // state of the flag, so the flag travels with the suggestion.
+        let digest = if include_system {
+            "ask for a digest with include_system=true"
+        } else {
+            "ask for a digest"
+        };
         return Ok(format!(
-            "No message in the last {searched} of {} matched \"{}\". Nothing is being guessed at; \
-             ask for a digest or describe it differently.{}{}",
+            "No message among the {searched} searched in {} matched \"{}\". Nothing is being guessed at; \
+             {digest} or describe it differently.{}{}",
             info.display_name(),
             query,
             failed_read_note(state, &info.id),
@@ -2360,7 +2671,7 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
         ));
     };
     let header = format!(
-        "Best match in {} (searched the last {searched} messages){}:{}\n",
+        "Best match in {} (searched {searched} messages){}:{}\n",
         info.display_name(),
         if resolution.ambiguous {
             ", AMBIGUOUS — the runner-up scored nearly as well, so confirm which was meant"
@@ -2382,7 +2693,10 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
         untrusted::one_line(&owner.speaker(&best.message.author, best.message.author_id.as_str())),
         best.message.author_id.mention(),
         untrusted::thread_field(best.message.reply_thread()),
-        untrusted::read_field(Some(read.contains(&best.message.id))),
+        untrusted::classed_read_field(
+            best.message.system.is_some(),
+            Some(read.contains(&best.message.id))
+        ),
         untrusted::continued(&best.message.content)
     );
     for alternative in &resolution.alternatives {
@@ -2397,7 +2711,10 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
             )),
             alternative.message.author_id.mention(),
             untrusted::thread_field(alternative.message.reply_thread()),
-            untrusted::read_field(Some(read.contains(&alternative.message.id))),
+            untrusted::classed_read_field(
+                alternative.message.system.is_some(),
+                Some(read.contains(&alternative.message.id))
+            ),
             untrusted::continued(&alternative.message.content)
         ));
     }
@@ -2413,8 +2730,17 @@ const MAX_SEARCH_SCOPE_BYTES: usize = 4 * 1024;
 /// newest hits whole, in their newest-first order, while any fit. This tool takes no cursor (the
 /// search underneath can resume below an instant, but no argument here carries one), so the
 /// header offers none — it says how many hits were dropped and to narrow the search, rather than
-/// implying a next call continues where this one stopped.
-fn capped_search_text(query: &str, lines: &[String], scopes: &[String]) -> String {
+/// implying a next call continues where this one stopped. A search that
+/// asked for infrastructure is told to keep asking for it, since a
+/// narrowed search without the flag drops the very hits it was reaching
+/// for; a Discuss follow-up never gets here with the flag set, because
+/// its executor strips the key.
+fn capped_search_text(
+    query: &str,
+    lines: &[String],
+    scopes: &[String],
+    include_system: bool,
+) -> String {
     let mut scope_block = String::new();
     let mut omitted = 0;
     for line in scopes {
@@ -2442,11 +2768,17 @@ fn capped_search_text(query: &str, lines: &[String], scopes: &[String]) -> Strin
         } else {
             ""
         };
-        let onward = if dropped > 0 {
+        let onward = if dropped == 0 {
+            String::new()
+        } else if include_system {
+            " This tool has no cursor for the hits left out, and calling it again repeats this \
+             answer; narrow the query, channel or dates to reach older hits, keeping \
+             include_system=true."
+                .to_owned()
+        } else {
             " This tool has no cursor for the hits left out, and calling it again repeats this \
              answer; narrow the query, channel or dates to reach older hits."
-        } else {
-            ""
+                .to_owned()
         };
         format!(
             "Search for \"{}\": {total} hit(s), newest first; showing {} of {total}, {dropped} \
@@ -2521,6 +2853,7 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
         None => ops::channels(state).await,
     };
     let limit = arg_u16(args, "limit").map(usize::from);
+    let include_system = arg_bool(args, "include_system");
     let answer = crate::server_search::search(
         state,
         caller,
@@ -2530,9 +2863,11 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
             tz: None,
             below_ms: None,
             limit,
-            // The tool offers no `include_system` argument yet, so its
-            // search takes the default the routes take (`#3468`).
-            include_system: false,
+            // `#3468`: the search underneath drops hidden infrastructure
+            // from its raw hits and stamps what it shows. Transcript hits
+            // stay a bucket this tool never opens, flag or not, and a Discuss
+            // follow-up reaches here with the key already stripped.
+            include_system,
         },
     )
     .await?;
@@ -2540,13 +2875,14 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
     let mut lines = Vec::new();
     for hit in &answer.hits {
         lines.push(format!(
-            "[HIT | {} | {} | exact {} | {} {}{} | {}] {}\n",
+            "[HIT | {} | {} | exact {} | {} {}{}{} | {}] {}\n",
             hit.id.as_str(),
             hit.spoken(),
             owner.exact(&hit.timestamp),
             untrusted::one_line(&owner.speaker(&hit.author, hit.author_id.as_str())),
             hit.author_id.mention(),
             untrusted::thread_field(hit.reply_thread()),
+            untrusted::classed_read_field(hit.system.is_some(), None),
             hit.upstream_url.as_deref().unwrap_or("no permalink"),
             untrusted::continued(&hit.content)
         ));
@@ -2594,7 +2930,7 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
         .iter()
         .map(|line| untrusted::neutralize(line))
         .collect();
-    Ok(capped_search_text(&query, &lines, &scopes))
+    Ok(capped_search_text(&query, &lines, &scopes, include_system))
 }
 
 async fn run_read(state: &AppState, caller: Scope, args: &Value) -> Result<String, OpError> {
@@ -2605,7 +2941,10 @@ async fn run_read(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     // of: see `ops::message_by_id`.
     let thread_id = arg_id(args, "thread_id");
     // `#649 voice-agent-tools`: the message cache's whole copy of it, when it holds one, at once.
-    if let Some(message) = ops::held_message(
+    // Either answer is classed before it's rendered (`#3468`), and neither is
+    // gated: an id a model was given stays an explicit ask, with no flag on
+    // this tool to ask for it again.
+    if let Some(mut message) = ops::held_message(
         state,
         caller,
         &channel_id,
@@ -2616,7 +2955,7 @@ async fn run_read(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     {
         let info = ops::allowed_channel(state, &channel_id).await?;
         crate::cache_first::note(crate::cache_first::Source::CacheFirst);
-        let read = read_set(state, caller, &info.id, std::slice::from_ref(&message)).await;
+        let read = class_explicit_message(state, caller, &info.id, &mut message).await?;
         return Ok(message_text(
             &info,
             &message,
@@ -2624,7 +2963,7 @@ async fn run_read(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
             &read,
         ));
     }
-    let (info, message) = ops::message_by_id_scoped(
+    let (info, mut message) = ops::message_by_id_scoped(
         state,
         caller,
         &channel_id,
@@ -2633,7 +2972,7 @@ async fn run_read(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
         thread_id.as_deref(),
     )
     .await?;
-    let read = read_set(state, caller, &info.id, std::slice::from_ref(&message)).await;
+    let read = class_explicit_message(state, caller, &info.id, &mut message).await?;
     Ok(message_text(
         &info,
         &message,
@@ -3310,13 +3649,36 @@ mod tests {
             "a miss must be reported as a miss: {text}"
         );
         assert!(!text.contains("mac runner"), "{text}");
+        assert!(text.contains("ask for a digest or"), "{text}");
+
+        // Asked for infrastructure, the digest it's sent to has to be
+        // asked for it too, or the window it covers isn't the one this
+        // search just looked through.
+        let outcome = dispatch(
+            &state,
+            Scope::Read,
+            &call(
+                "find_message",
+                json!({
+                    "channel_id": READ_CHANNEL,
+                    "query": "zzzzqqq nonexistent topic",
+                    "include_system": true,
+                }),
+            ),
+        )
+        .await;
+        let text = result_text(&outcome);
+        assert!(
+            text.contains("ask for a digest with include_system=true or"),
+            "{text}"
+        );
     }
 
     #[test]
     fn the_digest_header_says_a_number_only_when_that_number_is_the_channels() {
         let id = ChannelId("111".to_owned());
         let oldest = crate::model::MessageId("1000000000000000001".to_owned());
-        let full = digest_header("lead team", &id, 20, false, Some(&oldest));
+        let full = digest_header("lead team", &id, 20, false, Some(&oldest), false);
         assert!(full.contains("the 20 most recent messages"), "{full}");
         assert!(full.contains("do not state a total"), "{full}");
         assert!(
@@ -3325,7 +3687,7 @@ mod tests {
              limit: {full}"
         );
 
-        let whole = digest_header("lead team", &id, 3, true, Some(&oldest));
+        let whole = digest_header("lead team", &id, 3, true, Some(&oldest), false);
         assert!(whole.contains("the whole channel, 3 messages,"), "{whole}");
         assert!(!whole.contains("older messages"), "{whole}");
         assert!(
@@ -3333,11 +3695,27 @@ mod tests {
             "there is nothing to step back to, so nothing to offer: {whole}"
         );
 
-        let one = digest_header("lead team", &id, 1, true, Some(&oldest));
+        let one = digest_header("lead team", &id, 1, true, Some(&oldest), false);
         assert!(one.contains("the whole channel, 1 message,"), "{one}");
 
-        let none = digest_header("lead team", &id, 0, true, None);
+        let none = digest_header("lead team", &id, 0, true, None, false);
         assert!(none.contains("no messages in this channel"), "{none}");
+
+        // `#3468`: a fetch that reached rows and shows none of them can't
+        // call the channel empty, and it still offers the raw cursor — with
+        // the flag repeated where the caller asked for it.
+        let hidden = digest_header("lead team", &id, 0, false, Some(&oldest), true);
+        assert!(hidden.contains("nothing to report"), "{hidden}");
+        assert!(!hidden.contains("no messages"), "{hidden}");
+        assert!(
+            hidden.contains("before=1000000000000000001 and include_system=true"),
+            "{hidden}"
+        );
+        let shown = digest_header("lead team", &id, 2, false, Some(&oldest), true);
+        assert!(
+            shown.contains("before=1000000000000000001 and include_system=true"),
+            "{shown}"
+        );
 
         for header in [full, whole, one, none] {
             assert!(
@@ -3608,13 +3986,20 @@ mod tests {
                 per_channel_limit: None,
                 now_ms: NOW,
                 unread_only: false,
+                include_system: false,
                 channels: &[],
                 channel: None,
             },
         )
         .await
         .expect("reads");
-        activity_text(&activity, false, cap, &crate::owner::Owner::of(state))
+        activity_text(
+            &activity,
+            false,
+            cap,
+            &crate::owner::Owner::of(state),
+            false,
+        )
     }
 
     #[tokio::test]
@@ -3671,6 +4056,133 @@ mod tests {
         );
         let hour = rendered(&state, Some(1), MAX_ACTIVITY_BYTES).await;
         assert!(hour.contains("in the last hour"), "{hour}");
+    }
+
+    #[tokio::test]
+    async fn the_catch_up_does_not_call_hidden_infrastructure_an_empty_window() {
+        // `#3468` review, through the real read rather than a hand-built
+        // block: the weekly thread is classed from its fixed title in this
+        // very window, the scan reaches it, and the gate then leaves the
+        // channel with no line and no noise. That's the shape that used to
+        // read "no messages" in the block and again in the head, which is
+        // the sentence a model reads aloud first. The channel beside it
+        // really is empty in the window, and it keeps saying so.
+        let weekly = |fake: &crate::discord::fake::FakeDiscord| {
+            let channel = ChannelId(WRITE_CHANNEL.to_owned());
+            let title = crate::system_threads::glossary_definition_title("2026-09-20");
+            let root = fake.seed_thread_at(
+                &channel,
+                "vibe-talk-bot",
+                &title,
+                "weekly-definitions",
+                true,
+                None,
+                Some(NOW - 2 * HOUR),
+            );
+            fake.seed_thread_at(
+                &channel,
+                "coding agent",
+                "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+                "weekly-definitions",
+                false,
+                Some(&root),
+                Some(NOW - HOUR),
+            );
+        };
+
+        let (state, fake) = testing::state();
+        weekly(&fake);
+        let text = rendered(&state, None, MAX_ACTIVITY_BYTES).await;
+        assert!(
+            text.starts_with("Nothing to report in the last 24 hours in any channel.\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("lead team (id 2222222222): nothing to report in the last 24 hours."),
+            "{text}"
+        );
+        assert!(
+            text.contains("build noise (id 1111111111): no messages in the last 24 hours."),
+            "an empty channel is still called empty: {text}"
+        );
+        assert!(!text.contains("ANSWER-MARKER"), "{text}");
+
+        // Ordinary work older than the window gives the head a newest
+        // message to name, and it still can't call the window empty or
+        // claim that older message is the newest any channel holds.
+        let (state, fake) = testing::state();
+        seed_ago(&fake, READ_CHANNEL, "two days back", 50 * HOUR);
+        weekly(&fake);
+        let text = rendered(&state, None, MAX_ACTIVITY_BYTES).await;
+        assert!(
+            text.starts_with(
+                "Nothing to report in the last 24 hours in any channel. The newest message \
+                 this answer can show is older: build noise, "
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("No messages in the last"), "{text}");
+        assert!(
+            text.contains("build noise (id 1111111111): no messages in the last 24 hours."),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unread_page_of_read_work_and_placeholders_claims_neither_as_the_whole() {
+        // `#3468` review. The read filter runs after placeholders go, so
+        // its count was never the page's, and "all N messages in this page
+        // are marked read" forgot every placeholder standing beside them.
+        // The channel beside it is the shape the next branch keeps: no
+        // system traffic was removed and the read filter took nothing, so
+        // every message there really is a placeholder.
+        let (state, fake) = testing::state();
+        let lead = ChannelId(WRITE_CHANNEL.to_owned());
+        let done = fake.seed(&lead, "ada", "the deploy finished");
+        fake.seed(&lead, "agent", "Working…");
+        ops::dismiss(&state, WRITE_CHANNEL, std::slice::from_ref(&done))
+            .await
+            .expect("the owner marked it done");
+        let build = ChannelId(READ_CHANNEL.to_owned());
+        fake.seed(&build, "agent", "Working…");
+
+        let page = |channel: &str| {
+            let state = &state;
+            let channel = channel.to_owned();
+            async move {
+                result_text(
+                    &dispatch(
+                        state,
+                        Scope::Read,
+                        &call(
+                            "read_page",
+                            json!({ "channel_id": channel, "unread_only": true }),
+                        ),
+                    )
+                    .await,
+                )
+            }
+        };
+        let text = page(WRITE_CHANNEL).await;
+        assert!(
+            text.contains(
+                "nothing unread — 1 message on this page marked read on this server was left \
+                 out. One placeholder message the owner's noise rules mark as read was left \
+                 out; do not mention it."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("all 1 messages"), "{text}");
+        assert!(!text.contains("the deploy finished"), "{text}");
+
+        let text = page(READ_CHANNEL).await;
+        assert!(
+            text.contains(
+                "nothing to report — every message in this page is a placeholder the owner's \
+                 noise rules mark as read."
+            ),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -3990,6 +4502,7 @@ mod tests {
     fn the_owners_messages_are_marked_in_every_message_line() {
         let owner = crate::owner::Owner::new(Some("Ada".to_owned()), ["U1".to_owned()]);
         let mine = crate::model::Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: crate::model::MessageId("1000000000000000001".to_owned()),
@@ -4042,6 +4555,7 @@ mod tests {
                         per_channel_limit: None,
                         now_ms: NOW,
                         unread_only: false,
+                        include_system: false,
                         channels: &[],
                         channel: None,
                     },
@@ -4055,6 +4569,7 @@ mod tests {
             false,
             MAX_ACTIVITY_BYTES,
             &crate::owner::Owner::nobody(),
+            false,
         );
         assert!(
             text.contains("You asked for 1000 hours") && text.contains("last 168 hours were read"),
@@ -4065,6 +4580,7 @@ mod tests {
             true,
             MAX_ACTIVITY_BYTES,
             &crate::owner::Owner::nobody(),
+            false,
         );
         assert!(
             text.contains("The hours value was not a whole number, so the default"),
@@ -4196,6 +4712,7 @@ mod tool_cap_tests {
             .numeric()
             .expect("snowflake");
         Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: MessageId((base + (n << 22) + n).to_string()),
@@ -4264,6 +4781,7 @@ mod tool_cap_tests {
             hours: false,
             until: None,
             unread_only: false,
+            include_system: false,
             notes: "",
         }
     }
@@ -4272,6 +4790,265 @@ mod tool_cap_tests {
         (0..count)
             .filter(|n| text.contains(&format!("MSG-{n} ")))
             .collect()
+    }
+
+    #[test]
+    fn a_page_cursor_repeats_the_whole_walk_capped_or_not() {
+        // `#3468` review. The capped cursor already repeated its span and
+        // filters, while the ordinary header repeated `include_system`
+        // alone — so following that sentence exactly brought the read
+        // messages back, let the walk out of its span, and returned the
+        // infrastructure `unread_only` had been holding out. A capped page
+        // that dropped nothing took the same sentence and lost the same
+        // terms, which the small page below pins beside the header.
+        let until = "2026-08-19T00:00:00.000Z";
+        let since = "2026-08-18T12:00:00.001Z~1000000000000000001";
+        let mut forward = page(vec![sized(0, 10), sized(1, 10)]);
+        forward.next_before = None;
+        forward.next_since = Some(since.to_owned());
+        let walk = PageAsk {
+            until: Some(until),
+            unread_only: true,
+            include_system: true,
+            ..ask(true)
+        };
+        let said = format!(
+            "since={since} and until={until} and unread_only=true and include_system=true \
+             to continue."
+        );
+        let header = page_header(&forward, &walk);
+        assert!(header.contains(&said), "{header}");
+        let capped = capped_page_text(&forward, &lines(&forward), &walk);
+        assert!(capped.contains("showing 2 of 2"), "{}", &capped[..400]);
+        assert!(capped.contains(&said), "{}", &capped[..500]);
+
+        // A window asked for as `hours` carries its filters and the
+        // warning instead of an end, since `hours` stands alone.
+        let header = page_header(
+            &forward,
+            &PageAsk {
+                hours: true,
+                unread_only: true,
+                include_system: true,
+                ..ask(true)
+            },
+        );
+        assert!(
+            header.contains(&format!(
+                "since={since} and unread_only=true and include_system=true to continue. \
+                 Do not give hours again."
+            )),
+            "{header}"
+        );
+        assert!(!header.contains("until="), "{header}");
+
+        // A step back has no span to repeat — `ops::page` refuses one
+        // beside `before` — and it still carries both filters.
+        let back = page(vec![sized(0, 10), sized(1, 10)]);
+        let header = page_header(
+            &back,
+            &PageAsk {
+                unread_only: true,
+                include_system: true,
+                ..ask(false)
+            },
+        );
+        assert!(
+            header.contains(&format!(
+                "before={} and unread_only=true and include_system=true to step back.",
+                back.messages[0].id
+            )),
+            "{header}"
+        );
+        assert!(!header.contains("until="), "{header}");
+        assert!(!header.contains("hours"), "{header}");
+
+        // Nothing asked for, nothing repeated.
+        let header = page_header(&forward, &ask(true));
+        assert!(
+            header.contains(&format!("since={since} to continue.")),
+            "{header}"
+        );
+        assert!(!header.contains("unread_only"), "{header}");
+        assert!(!header.contains("include_system"), "{header}");
+    }
+
+    /// One channel's part of a catch-up, for the sentences its block says.
+    fn activity_part(read: Result<ops::WindowActivity, OpError>) -> ops::ChannelActivity {
+        ops::ChannelActivity {
+            channel: channel(),
+            read,
+            currency: ops::Currency::Current,
+            as_of: None,
+            copied_at: None,
+            fed: false,
+            short: false,
+        }
+    }
+
+    #[test]
+    fn a_quiet_channel_is_empty_only_where_the_scan_reached_nothing() {
+        // `#3468` review. `counted` and `noise` both follow the rows this
+        // reader is shown, so placeholders beside hidden infrastructure,
+        // infrastructure alone, and work already read all arrive here with
+        // nothing counted. The boolean ops takes from the raw rows
+        // separates an empty window from those, and it's all this block
+        // gets: naming or counting what was left out would give away what
+        // leaving it out was for. The real read that produces the
+        // hidden-alone shape is pinned in the catch-up tests above; this
+        // one walks the sentences around it.
+        let quiet = |noise, reached_in_window, short| {
+            let mut part = activity_part(Ok(ops::WindowActivity {
+                entries: Vec::new(),
+                messages: Vec::new(),
+                owners: 0,
+                counted: 0,
+                complete: true,
+                noise,
+                reached_in_window,
+                newest: None,
+                read: std::collections::HashSet::new(),
+            }));
+            part.short = short;
+            part
+        };
+        fn block(part: &ops::ChannelActivity, unread_only: bool) -> ActivityBlock<'_> {
+            ActivityBlock {
+                part,
+                lines: Vec::new(),
+                shown: 0,
+                size: 0,
+                as_of: String::new(),
+                ask: ActivityAsk {
+                    hours: 12,
+                    unread_only,
+                    include_system: false,
+                },
+            }
+        }
+
+        let part = quiet(2, true, false);
+        let text = activity_block(&block(&part, false), "12 hours");
+        assert!(
+            text.contains("nothing to report in the last 12 hours."),
+            "{text}"
+        );
+        assert!(
+            text.contains("2 placeholder messages the owner's noise rules"),
+            "{text}"
+        );
+        assert!(!text.contains("only placeholder"), "{text}");
+        let text = activity_block(&block(&part, true), "12 hours");
+        assert!(
+            text.contains("nothing unread to report in the last 12 hours."),
+            "{text}"
+        );
+        assert!(!text.contains("only placeholder"), "{text}");
+
+        // Reached, with no placeholder to explain it: nothing to show,
+        // and the sentence doesn't say what there was instead.
+        let part = quiet(0, true, false);
+        let text = activity_block(&block(&part, false), "12 hours");
+        assert!(
+            text.contains("nothing to report in the last 12 hours."),
+            "{text}"
+        );
+        assert!(!text.contains("no messages"), "{text}");
+        assert!(!text.contains("system"), "{text}");
+        // Unread keeps its fact, because it's true of this window too:
+        // system traffic is never unread, and read work was read.
+        let text = activity_block(&block(&part, true), "12 hours");
+        assert!(
+            text.contains("no unread messages in the last 12 hours."),
+            "{text}"
+        );
+
+        // Nothing reached is the one window that may be called empty.
+        let part = quiet(0, false, false);
+        let text = activity_block(&block(&part, false), "12 hours");
+        assert!(text.contains("no messages in the last 12 hours."), "{text}");
+
+        // A copy nobody can vouch for takes the COULD NOT CHECK branch
+        // first, whatever quiet shape it holds, so that sentence can't
+        // claim the copy holds none either.
+        let part = quiet(2, true, true);
+        let text = activity_block(&block(&part, false), "12 hours");
+        assert!(
+            text.contains(
+                "COULD NOT CHECK for messages in the last 12 hours: that copy holds \
+             nothing to report"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("holds none"), "{text}");
+        let text = activity_block(&block(&part, true), "12 hours");
+        assert!(text.contains("holds nothing unread to report"), "{text}");
+    }
+
+    #[test]
+    fn the_activity_cap_and_its_fallback_repeat_the_catch_ups_terms() {
+        // `#3468` review, plus the two sentences beside the one it named.
+        // The cap note sent a model back with a bare `before` and a bare
+        // `channel_id`, so the first call changed which messages the walk
+        // held and the second came back over the default window; a channel
+        // that couldn't be read sent it to a bare `read_page` the same way.
+        let ask = ActivityAsk {
+            hours: 12,
+            unread_only: true,
+            include_system: true,
+        };
+        let note = truncation_note(3, &["build noise"], MAX_ACTIVITY_BYTES, ask);
+        assert!(
+            note.contains(
+                "the oldest message shown for it and unread_only=true and \
+                 include_system=true;"
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "call recent_activity with its channel_id and hours=12 and unread_only=true \
+                 and include_system=true."
+            ),
+            "{note}"
+        );
+
+        // The window travels even where no filter was asked for, because a
+        // channel asked for alone would otherwise take the default one.
+        let note = truncation_note(
+            0,
+            &["build noise"],
+            MAX_ACTIVITY_BYTES,
+            ActivityAsk {
+                hours: 3,
+                unread_only: false,
+                include_system: false,
+            },
+        );
+        assert!(
+            note.contains("call recent_activity with its channel_id and hours=3."),
+            "{note}"
+        );
+        assert!(!note.contains("unread_only"), "{note}");
+        assert!(!note.contains("include_system"), "{note}");
+
+        let part = activity_part(Err(OpError::TestReadCacheOnly));
+        let block = ActivityBlock {
+            part: &part,
+            lines: Vec::new(),
+            shown: 0,
+            size: 0,
+            as_of: String::new(),
+            ask,
+        };
+        let text = activity_block(&block, "12 hours");
+        assert!(
+            text.contains(
+                "Try read_page for this channel on its own, with hours=12 and \
+                 unread_only=true and include_system=true."
+            ),
+            "{text}"
+        );
     }
 
     #[test]
@@ -4307,6 +5084,21 @@ mod tool_cap_tests {
             "the cursor is the oldest SHOWN, not the page's own: {}",
             &text[..500]
         );
+        // `#3468`: and it repeats the flag, or the next step of a walk that
+        // asked to see infrastructure is one that doesn't.
+        let text = capped_page_text(
+            &page,
+            &lines(&page),
+            &PageAsk {
+                include_system: true,
+                ..ask(false)
+            },
+        );
+        assert!(
+            text.contains(" and include_system=true to step back"),
+            "{}",
+            &text[..500]
+        );
     }
 
     #[test]
@@ -4322,6 +5114,7 @@ mod tool_cap_tests {
                 hours: false,
                 until: Some(until),
                 unread_only: true,
+                include_system: true,
                 notes: " A note the uncapped header carried.",
             },
         );
@@ -4332,7 +5125,7 @@ mod tool_cap_tests {
         let resume = ops::resume_point(&page.messages[shown.len() - 1], None).expect("resume");
         assert!(
             text.contains(&format!(
-                "since={resume} and until={until} and unread_only=true to continue"
+                "since={resume} and until={until} and unread_only=true and include_system=true to continue"
             )),
             "{}",
             &text[..600]
@@ -4349,6 +5142,7 @@ mod tool_cap_tests {
                 hours: true,
                 until: None,
                 unread_only: false,
+                include_system: false,
                 notes: "",
             },
         );
@@ -4401,7 +5195,7 @@ mod tool_cap_tests {
                 format!("Searched channel {n} back to the oldest held (cached window only).\n")
             })
             .collect();
-        let text = capped_search_text(&"é".repeat(2_000), &lines, &scopes);
+        let text = capped_search_text(&"é".repeat(2_000), &lines, &scopes, true);
         assert!(text.len() <= MAX_TOOL_TEXT_BYTES, "{}", text.len());
         let shown = present(&text, 20);
         assert_eq!(shown, (0..shown.len() as u64).collect::<Vec<_>>());
@@ -4426,6 +5220,16 @@ mod tool_cap_tests {
         assert!(
             !head.contains("since=") && !head.contains("before="),
             "{head}"
+        );
+        assert!(
+            head.contains("to reach older hits, keeping include_system=true."),
+            "a narrowed search that drops the flag loses the hits it was reaching for: {head}"
+        );
+        let plain = capped_search_text("gate", &lines, &scopes, false);
+        assert!(
+            plain.contains("to reach older hits.") && !plain.contains("include_system"),
+            "{}",
+            &plain[..600]
         );
     }
 

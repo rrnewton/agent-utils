@@ -32,10 +32,11 @@ USAGE:
     vibe-talk recap [--config PATH] [--config-overlay PATH]...
                     [--hours N | --since <permalink|message id|time>]
                     [--channel <id|label|alias>] [--max-chars N] [--json]
-                    [--server URL]
+                    [--include-system] [--server URL]
 
 Prints chat history from a running vibe-talk server, oldest first, grouped by thread, each
-message tagged DONE (the owner has marked it read) or UNREAD. Times are shown in ET
+message tagged DONE (the owner has marked it read) or UNREAD. This server's own system
+messages are left out unless --include-system asks for them. Times are shown in ET
 (America/New_York). The READ token is read from the server's own configuration (the file, then
 VIBE_TALK_READ_TOKEN, which wins) and is never printed. The server is reached on the
 configuration's [server] bind address; 0.0.0.0 and [::] are reached on loopback.
@@ -55,8 +56,12 @@ OPTIONS:
     --channel WHICH        only this channel: its id, label, or alias. Default: every channel
                            the read token sees, in the server's list order
     --max-chars N          markdown budget in characters (default: 24000; 0 means no limit).
-                           Over budget, DONE messages shrink to one line, then to their header
-                           line; UNREAD text is never cut
+                           Over budget, DONE and SYSTEM messages shrink to one line, then to
+                           their header line; UNREAD text is never cut
+    --include-system       show this server's own system messages (its infrastructure threads,
+                           such as weekly glossary definitions) where they stand, tagged SYSTEM
+                           and counted apart from DONE and UNREAD. They have no read state;
+                           without this flag they aren't in the window at all
     --json                 print the same data as structured JSON instead of markdown
     --server URL           reach the server at this http(s) address instead of the
                            configuration's bind address (for a test server)
@@ -97,15 +102,26 @@ pub struct RecapReadMark {
     pub marked_at_ms: i64,
 }
 
-/// Message counts over the window, noise excluded from both sides.
+/// Message counts over the window, noise excluded from every side.
+///
+/// Not a contract root, so `system` can simply join the others: the page
+/// never decodes a recap, and this client and the server share these types
+/// in one binary. `default` is for a client reading an older server, which
+/// counted infrastructure unread and says nothing here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecapCounts {
     /// In-window messages the owner has marked Done.
     pub done: usize,
-    /// In-window messages not marked Done.
+    /// In-window messages not marked Done. System traffic is never in it
+    /// (`#3468`), shown or not.
     pub unread: usize,
     /// In-window messages the owner's noise rules call read; not listed.
     pub noise: usize,
+    /// In-window system messages this window shows (`#3468`): none unless
+    /// the caller asked for them, and they carry no read state, so they stand
+    /// beside Done and unread rather than inside either.
+    #[serde(default)]
+    pub system: usize,
 }
 
 /// One message with its read state.
@@ -114,7 +130,9 @@ pub struct RecapMessage {
     /// The message itself, as served.
     #[serde(flatten)]
     pub message: Message,
-    /// Whether the owner has marked this message Done.
+    /// Whether the owner has marked this message Done. Always false for a
+    /// system message (`#3468`), whose own stamp on the flattened message is
+    /// what a reader labels it by: false there doesn't mean unread.
     pub done: bool,
 }
 
@@ -188,9 +206,11 @@ pub struct RecapResponse {
     pub untrusted_content_notice: String,
 }
 
-/// Tag `message` with its read state.
+/// Tag `message` with its read state. Infrastructure takes none (`#3468`),
+/// whatever a legacy mark or a warning shape says about it.
 fn tagged(message: Message, dismissed: &HashSet<MessageId>) -> RecapMessage {
-    let done = dismissed.contains(&message.id) || message.bridge_warning;
+    let done =
+        message.system.is_none() && (dismissed.contains(&message.id) || message.bridge_warning);
     RecapMessage { message, done }
 }
 
@@ -348,7 +368,7 @@ fn short_id(id: &MessageId) -> String {
     format!("#{tail}")
 }
 
-/// How much of a DONE message the markdown shows.
+/// How much of a DONE or SYSTEM message the markdown shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DoneMode {
     /// The full text.
@@ -365,12 +385,16 @@ fn message_line(message: &RecapMessage, mode: DoneMode, context: bool) -> String
         .upstream_url
         .as_deref()
         .map_or_else(|| short_id(&held.id), |url| format!("[↗]({url})"));
-    let state = if context {
-        "CONTEXT"
-    } else if message.done {
-        "DONE"
-    } else {
-        "UNREAD"
+    // `SYSTEM` replaces the read state rather than joining it (`#3468`),
+    // and an opening keeps both facts, since where a row stands and what it
+    // is are different questions.
+    let system = held.system.is_some();
+    let state = match (context, system, message.done) {
+        (true, true, _) => "CONTEXT · SYSTEM",
+        (true, false, _) => "CONTEXT",
+        (false, true, _) => "SYSTEM",
+        (false, false, true) => "DONE",
+        (false, false, false) => "UNREAD",
     };
     let head = format!(
         "- {} · {} · {} · {}",
@@ -380,10 +404,13 @@ fn message_line(message: &RecapMessage, mode: DoneMode, context: bool) -> String
         link
     );
     let body = held.content.trim();
-    if body.is_empty() || (message.done && !context && mode == DoneMode::HeaderOnly) {
+    // Infrastructure shrinks with Done over budget (`#3468`): only unread
+    // text is never cut, and a system envelope isn't unread.
+    let shrinkable = message.done || system;
+    if body.is_empty() || (shrinkable && !context && mode == DoneMode::HeaderOnly) {
         return head;
     }
-    if (message.done && mode == DoneMode::OneLine) || context {
+    if (shrinkable && mode == DoneMode::OneLine) || context {
         let first = body.lines().next().unwrap_or("");
         let cut: String = first.chars().take(160).collect();
         let ellipsis = if first.chars().count() > 160 || body.lines().count() > 1 {
@@ -415,8 +442,16 @@ fn render_channel(response: &RecapResponse, mode: DoneMode) -> String {
             )
         },
     );
+    // Named only where the window shows some (`#3468`): a default recap
+    // shouldn't carry a system count of nothing, and a shown one shouldn't
+    // leave its reader to work out why the other two don't add up.
+    let system = if response.counts.system == 0 {
+        String::new()
+    } else {
+        format!(" · SYSTEM {}", response.counts.system)
+    };
     out.push_str(&format!(
-        "Window: {} to {} · {} · DONE {} · UNREAD {} · {} noise hidden\n",
+        "Window: {} to {} · {} · DONE {} · UNREAD {}{system} · {} noise hidden\n",
         et_label(response.window.since_ms),
         et_label(response.window.until_ms),
         mark,
@@ -476,7 +511,7 @@ fn render_channel(response: &RecapResponse, mode: DoneMode) -> String {
 
 /// Render every channel's recap as one markdown document within `max_chars`.
 ///
-/// Over budget, DONE messages shrink to one line first, then to their header line; UNREAD text
+/// Over budget, DONE and SYSTEM messages shrink to one line first, then to their header line; UNREAD text
 /// is never cut, so the result may still exceed the budget — and then says so. `max_chars` of 0
 /// means no limit.
 #[must_use]
@@ -536,6 +571,8 @@ pub struct Options {
     pub max_chars: usize,
     /// `--json`.
     pub json: bool,
+    /// `--include-system` (`#3468`).
+    pub include_system: bool,
 }
 
 impl Default for Options {
@@ -549,6 +586,7 @@ impl Default for Options {
             channel: None,
             max_chars: 24_000,
             json: false,
+            include_system: false,
         }
     }
 }
@@ -592,6 +630,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> anyhow::Result<Option<Op
                 })?;
             }
             "--json" => options.json = true,
+            "--include-system" => options.include_system = true,
             other => anyhow::bail!("unrecognized argument {other:?}\n\n{USAGE}"),
         }
     }
@@ -810,12 +849,22 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
                 .join(", ")
         );
     }
+    // String pairs, because the flag joins the instants only where it was
+    // given (`#3468`): absent means hidden everywhere, and an older server
+    // shouldn't be handed a parameter it never declared just to be told no.
+    let mut query: Vec<(&str, String)> = vec![
+        ("since_ms", since_ms.to_string()),
+        ("until_ms", until_ms.to_string()),
+    ];
+    if options.include_system {
+        query.push(("include_system", "true".to_owned()));
+    }
     let mut responses: Vec<RecapResponse> = Vec::new();
     for channel in selected {
         let response: RecapResponse = read_json(
             client
                 .get(format!("{base}/api/v1/channels/{}/recap", channel.id))
-                .query(&[("since_ms", since_ms), ("until_ms", until_ms)])
+                .query(&query)
                 .bearer_auth(&token)
                 .send()
                 .await
@@ -910,6 +959,7 @@ mod tests {
 
     fn held(ms: i64, seq: u64, content: &str, thread: Option<(&str, bool)>) -> Message {
         Message {
+            system: None,
             edited_timestamp: None,
             id: at(ms, seq),
             channel_id: ChannelId("2222222222".to_owned()),
@@ -1032,6 +1082,7 @@ mod tests {
                 done: 1,
                 unread: 1,
                 noise: 0,
+                system: 0,
             },
             truncated: false,
             pending: false,
@@ -1057,6 +1108,48 @@ mod tests {
         assert!(shrunk.contains("DONE"), "{shrunk}");
         assert!(shrunk.contains("UNREAD"), "{shrunk}");
         assert!(shrunk.contains("do not repeat DONE"), "{shrunk}");
+    }
+
+    #[test]
+    fn a_system_row_takes_no_read_state_and_shrinks_with_the_done() {
+        // `#3468`: the tag, the header count and the budget all have to agree
+        // that infrastructure isn't unread, or a recap that shows it reports
+        // a backlog nobody has.
+        let mut response = response_with("done", "unread text that must survive");
+        let mut envelope = held(
+            BASE + 30_000,
+            3,
+            "system first line\nsystem second line that must vanish over budget",
+            Some(("weekly", true)),
+        );
+        envelope.system = Some(crate::system_threads::SystemThread {
+            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: crate::system_threads::SOURCE_TITLE.to_owned(),
+        });
+        // A legacy mark on it, which the tag must ignore.
+        let dismissed = HashSet::from([envelope.id.clone()]);
+        let tagged = tagged(envelope.clone(), &dismissed);
+        assert!(!tagged.done);
+        response.groups = group_window(
+            vec![envelope],
+            &dismissed,
+            &BTreeMap::from([(
+                "weekly".to_owned(),
+                ThreadContext {
+                    root: None,
+                    opening: Vec::new(),
+                    hidden_before: Some(0),
+                    truncated: false,
+                },
+            )]),
+        );
+        response.counts.system = 1;
+        let whole = render(std::slice::from_ref(&response), 0);
+        assert!(whole.contains("SYSTEM 1"), "{whole}");
+        assert!(whole.contains("· SYSTEM ·"), "{whole}");
+        assert!(whole.contains("system second line"), "{whole}");
+        let shrunk = render(std::slice::from_ref(&response), 320);
+        assert!(!shrunk.contains("system second line"), "{shrunk}");
     }
 
     #[test]
@@ -1108,5 +1201,10 @@ mod tests {
             .expect("options");
         assert_eq!(options.hours, Some(12));
         assert!(options.json);
+        assert!(!options.include_system, "hidden unless asked");
+        let options = parse(["--include-system"].map(String::from))
+            .expect("parse")
+            .expect("options");
+        assert!(options.include_system);
     }
 }

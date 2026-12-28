@@ -82,6 +82,7 @@ fn message(
         content.push_str(RARE);
     }
     Message {
+        system: None,
         edited_timestamp: None,
         thread: thread.map(|t| MessageThread {
             class: None,

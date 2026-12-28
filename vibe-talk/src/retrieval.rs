@@ -189,6 +189,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, (author, content))| Message {
+                system: None,
                 edited_timestamp: None,
                 thread: None,
                 id: MessageId(format!("{}", 1_000_000_000_000_000_000_u64 + i as u64)),

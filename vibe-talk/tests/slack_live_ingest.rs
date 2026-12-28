@@ -870,6 +870,7 @@ fn a_push_that_loses_the_race_to_a_read_is_known_under_the_feed_lock() {
     let ch = channel();
     let ts = now_ts(0, 1);
     let message = vibe_talk::model::Message {
+        system: None,
         id: id_of(&ts),
         channel_id: ch.clone(),
         author: "Grace".to_owned(),

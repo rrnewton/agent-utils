@@ -52,7 +52,9 @@ reference before relying on a flag not listed here.
 ```
 
 - Prints only messages from the owner (thread replies included), oldest
-  first, times in ET (America/New_York), from the local cache.
+  first, times in ET (America/New_York), from the local cache. It's never
+  filtered for system traffic and takes no `--include-system` flag, because
+  an owner reply in a definition thread is intent no server has surfaced yet.
 - `--hours N` is the last `N` hours, 1 to 168 (default 24). `--since WHEN`
   takes an RFC 3339 instant, or `YYYY-MM-DD` or `"YYYY-MM-DD HH:MM"` in ET,
   inclusive. `--channel` limits to one channel; the default is every
@@ -61,7 +63,7 @@ reference before relying on a flag not listed here.
 ### `search` — find whole messages
 
 ```sh
-"$VT" search [TERM...] ["quoted phrase"...] [--any] [--mine] [--brief]
+"$VT" search [TERM...] ["quoted phrase"...] [--any] [--mine] [--include-system] [--brief]
              [--channel <id|name|#name|label|alias>]
              [--hours N | --since WHEN | --until WHEN | --range FROM..TO]
              [--limit N] [--json]
@@ -79,11 +81,15 @@ reference before relying on a flag not listed here.
   `--until WHEN` (a date alone covers its whole day), or `--range FROM..TO`.
   `--channel <id|name|#name|label|alias>` limits to one channel, and
   `--limit N` caps hits (default 200; 1 to 1000).
+- The app's own infrastructure threads hide unless you pass
+  `--include-system`, which shows them marked `[system: ...]`; hidden, they
+  spend no place under the limit. Agent transcripts stay either way, and
+  `--mine` is never filtered, plain, `--json`, `--brief` or with terms.
 
 ### `threads` — threads active in a window
 
 ```sh
-"$VT" threads [--channel <id|name|#name|label|alias>]
+"$VT" threads [--include-system] [--channel <id|name|#name|label|alias>]
               [--hours N | --since WHEN | --until WHEN | --range FROM..TO]
               [--limit N] [--json]
 ```
@@ -92,12 +98,14 @@ reference before relying on a flag not listed here.
   first: channel, long id, slug, and short id when known, the message count
   in the window, and last activity in ET.
 - Time flags are the same as `search` (default window 24 hours), and
-  `--limit N` caps the list (default 200).
+  `--limit N` caps the list (default 200). Infrastructure threads aren't
+  listed, counted or given a place under the limit unless you pass
+  `--include-system`; agent transcripts list either way.
 
 ### `thread` — read or search one thread
 
 ```sh
-"$VT" thread <long-id|slug|:thread:N|N> [TERM...] [--any] [--mine] [--brief]
+"$VT" thread <long-id|slug|:thread:N|N> [TERM...] [--any] [--mine] [--include-system] [--brief]
              [--channel <id|name|#name|label|alias>]
              [--hours N | --since WHEN | --until WHEN | --range FROM..TO] [--json]
 ```
@@ -106,9 +114,17 @@ reference before relying on a flag not listed here.
   short id; a bare number reads as a short id. Prints the thread messages
   oldest first, whole (one line each with `--brief`).
 - With terms, only the messages holding them print (AND, or `--any` for OR;
-  quoted phrases as in `search`). `--mine` keeps only messages from the
-  owner. Time flags are the same as `search`; without them the whole cached
-  thread is read.
+  quoted phrases as in `search`). `--mine` keeps only messages from the owner.
+- Time flags are the same as `search`; without them the whole cached thread
+  is read. Naming a system thread without `--include-system` answers a
+  notice rather than the thread, and the notice names neither its count, its
+  window, its slug nor its channel. A transcript opens in both states, and
+  `--mine` shows the owner's own messages in either, unfiltered.
+
+These commands class threads from the cache and the state store alone, so a
+thread the running server surfaced from its own post, or from a reply the
+cache no longer holds, can still read as system here until the server
+records it.
 
 ## Not allowed
 

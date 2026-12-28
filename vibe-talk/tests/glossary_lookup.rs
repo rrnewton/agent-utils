@@ -27,6 +27,7 @@ fn message(seq: i64, content: &str) -> Message {
     let ms = base_ms() + seq * 1_000;
     let numeric = MessageId::at_time_ms(ms).numeric().expect("snowflake");
     Message {
+        system: None,
         edited_timestamp: None,
         id: MessageId(numeric.to_string()),
         channel_id: ChannelId(WRITE_CHANNEL.to_owned()),

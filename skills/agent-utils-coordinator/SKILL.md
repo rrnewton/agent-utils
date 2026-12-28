@@ -501,12 +501,12 @@ it with `--body-file` or `--from-file`; then read back what was stored.
 
 When the owner asks where something was discussed, or to link the prior messages about a
 topic ("find where we discussed X", "link the prior messages about Y"), have the answer
-come from `vibe-talk search` (run where the server runs, with its `--config`; READ token,
-never printed), not from memory: each hit line carries the message's permalink in its own
+come from `vibe-talk search-server` (run where the server runs, with its `--config`; READ
+token, never printed; plain `search` is the cache-only reader), not from memory: each hit line carries the message's permalink in its own
 service and its vibe-talk deep link, and the coverage lines after the hits say how far
 back each channel was searched. Search covers only the server's cached window until
 full-history retention lands, so the report to the owner says when results are limited to
-that window. The same rule is in the agentctl-chat skill for chat requests.
+that window. Infrastructure threads hide unless you pass `--include-system`. The same rule is in the agentctl-chat skill for chat requests.
 
 ## Reporting to the owner
 

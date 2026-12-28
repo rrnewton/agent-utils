@@ -547,6 +547,7 @@ impl FakeDiscord {
             .or_insert_with(|| UserId(next_author.to_string()))
             .clone();
         state.messages.push(Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: id.clone(),

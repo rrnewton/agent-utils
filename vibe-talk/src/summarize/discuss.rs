@@ -62,15 +62,32 @@ impl ToolSpec {
 }
 
 /// The tool specs for `channels`: the read-only manifest subset, in manifest order.
+///
+/// `include_system` leaves every inherited schema (`#3468`), whether or not
+/// that tool offers it today. A summary's exclusion of infrastructure isn't
+/// the model's to undo, and dropping the property by name here — rather than
+/// listing the tools that happen to carry it — means a later read that gains
+/// the argument doesn't quietly hand it to Discuss as well. The executor
+/// strips the key from the arguments too, since a model can invent a field
+/// no schema offered it; either half alone would leave the other door open.
 #[must_use]
 pub fn discuss_tool_specs(channels: &[ChannelInfo]) -> Vec<ToolSpec> {
     crate::mcp::tool_manifest(channels, crate::send_approval::Approval::Ask)
         .into_iter()
         .filter(|tool| is_discuss_tool(tool.name) && !tool.mutates && tool.mcp_exposed)
-        .map(|tool| ToolSpec {
-            name: tool.name.to_owned(),
-            description: tool.description,
-            parameters: tool.arguments,
+        .map(|tool| {
+            let mut parameters = tool.arguments;
+            if let Some(properties) = parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                properties.remove("include_system");
+            }
+            ToolSpec {
+                name: tool.name.to_owned(),
+                description: tool.description,
+                parameters,
+            }
         })
         .collect()
 }
@@ -364,6 +381,21 @@ mod tests {
             let json = spec.chat_json();
             assert_eq!(json["type"], "function");
             assert_eq!(json["function"]["name"], spec.name);
+            // `#3468`: the manifest offers it on most of these, and none of
+            // them may offer it here — nor name it, or a model would invent it.
+            assert!(
+                spec.parameters["properties"]
+                    .get("include_system")
+                    .is_none(),
+                "{}: {}",
+                spec.name,
+                spec.parameters
+            );
+            assert!(
+                !spec.description.contains("include_system"),
+                "{}",
+                spec.name
+            );
         }
     }
 }

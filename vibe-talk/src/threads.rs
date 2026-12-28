@@ -122,8 +122,9 @@ pub struct MessageThread {
     /// a bridge's or an adapter's copy is scrubbed on the way in, and the
     /// message cache never holds one, so a stamp here is always current.
     /// Absent is an ordinary thread, a system thread the owner surfaced by
-    /// replying in it included. No route stamps one yet; this build only
-    /// defines the field and scrubs anyone else's copy.
+    /// replying in it included. The message carries the same stamp beside
+    /// this copy (`#3468`), since an unanswered root may have no thread
+    /// record at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<crate::system_threads::SystemThread>,
     /// Opaque thread identifier, scoped to the configured channel.
@@ -982,6 +983,7 @@ mod summary_schedule_tests {
         assert_eq!(title_line(""), "");
         assert_eq!(title_line("\n  \n"), "");
         let root = |content: &str| crate::model::Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: crate::model::MessageId("1".to_owned()),
@@ -1119,6 +1121,7 @@ mod summary_schedule_tests {
         // them, 139 characters, are five lines, where one line per 36 characters would say four.
         assert_eq!(card_lines(&["abcdefghijklm"; 10].join(" ")), 5);
         let root = |content: &str| crate::model::Message {
+            system: None,
             edited_timestamp: None,
             thread: None,
             id: crate::model::MessageId("1".to_owned()),

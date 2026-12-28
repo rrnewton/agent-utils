@@ -888,6 +888,7 @@ pub fn parse_message(value: &serde_json::Value) -> Result<Message, ChatError> {
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| ChatError::Shape("author has no id".to_owned()))?;
     Ok(Message {
+        system: None,
         thread: value
             .get("thread")
             .filter(|thread| !thread.is_null())

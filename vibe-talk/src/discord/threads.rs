@@ -2108,6 +2108,9 @@ fn parse_bridge_summary(mut value: Value, channel: &ChannelId) -> Result<ThreadS
         validate_bridge_message(root, channel, Some(&summary.id))?;
     }
     summary.root = root;
+    if let Some(root) = summary.root.as_mut() {
+        root.system = None;
+    }
     if let Some(thread) = summary.root.as_mut().and_then(|root| root.thread.as_mut()) {
         thread.binding = None;
         thread.system = None;

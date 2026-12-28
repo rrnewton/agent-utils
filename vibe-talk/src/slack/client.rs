@@ -1411,6 +1411,7 @@ impl Raw {
             binding: None,
         });
         Some(Message {
+            system: None,
             thread,
             id,
             channel_id: channel.clone(),

@@ -359,6 +359,17 @@ async fn the_owners_stored_transcript_is_not_reachable_by_a_model() {
     let tools = body["result"]["tools"].as_array().expect("a tool array");
     assert!(!tools.is_empty(), "{body}");
     let listing = body["result"]["tools"].to_string().to_lowercase();
+    // `#3468`: search's flag says what it doesn't bring back, and an agent
+    // trace in an allowlisted channel isn't the owner's speech. That one
+    // sentence comes out by its exact words rather than the word dropping
+    // off the list below, so any other mention still fails here.
+    let agent_traces = "agent transcript hits, which this tool never shows";
+    assert_eq!(
+        listing.matches(agent_traces).count(),
+        1,
+        "the carve-out no longer names the sentence it was for: {listing}"
+    );
+    let listing = listing.replace(agent_traces, "");
     for forbidden in [
         "conversation",
         "transcript",
@@ -1671,6 +1682,529 @@ async fn recent_activity_reads_the_channels_named_together_in_one_call() {
         none.contains("lead team (id"),
         "the choices are given: {none}"
     );
+}
+
+// --- `#3468`: infrastructure reaches a tool only when it's asked for ----------------------
+
+/// The ids of one channel whose newest three rows are infrastructure.
+struct SystemChannel {
+    read: vibe_talk::model::MessageId,
+    trace: Vec<vibe_talk::model::MessageId>,
+    deploy: vibe_talk::model::MessageId,
+    weekly: Vec<vibe_talk::model::MessageId>,
+}
+
+/// Seed, relative to this server's clock: a Done ordinary row six hours ago, a transcript, the
+/// newest ordinary work three hours ago, a placeholder, and then the weekly thread whole, its
+/// answer the newest thing in the channel a little over an hour ago. Nothing has classed the
+/// thread yet, so whichever tool reads it first has to do it from the fixed title in its own
+/// window. The envelope also carries a mark from before anyone knew, which dismissal accepts
+/// for an id it can't place and no read may honour afterwards.
+async fn system_channel() -> (vibe_talk::state::AppState, SystemChannel) {
+    let (state, discord) = vibe_talk::testing::state();
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let now = vibe_talk::ops::now_ms();
+    let ago = |ms: i64| now - ms;
+    let read = discord.seed_at(&channel, "ada", "build is green", ago(6 * HOUR_MS));
+    let trace_root = discord.seed_thread_at(
+        &channel,
+        "coding agent",
+        "liaison main session trace, 2026-09-20 ET",
+        "liaison-trace",
+        true,
+        None,
+        Some(ago(5 * HOUR_MS)),
+    );
+    let trace_entry = discord.seed_thread_at(
+        &channel,
+        "coding agent",
+        "thinking about the build",
+        "liaison-trace",
+        false,
+        Some(&trace_root),
+        Some(ago(9 * HOUR_MS / 2)),
+    );
+    let deploy = discord.seed_at(
+        &channel,
+        "ada",
+        "the moonbase deploy finished",
+        ago(3 * HOUR_MS),
+    );
+    discord.seed_at(&channel, "coding agent", "Working…", ago(5 * HOUR_MS / 2));
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let root = discord.seed_thread_at(
+        &channel,
+        "vibe-talk-bot",
+        &title,
+        "weekly-definitions",
+        true,
+        None,
+        Some(ago(2 * HOUR_MS)),
+    );
+    let envelope = discord.seed_thread_at(
+        &channel,
+        "vibe-talk-bot",
+        "Definition request ENVELOPE-MARKER: what does moonbase mean here?",
+        "weekly-definitions",
+        false,
+        Some(&root),
+        Some(ago(3 * HOUR_MS / 2)),
+    );
+    let answer = discord.seed_thread_at(
+        &channel,
+        "coding agent",
+        "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+        "weekly-definitions",
+        false,
+        Some(&root),
+        Some(ago(65 * 60_000)),
+    );
+    api(
+        &state,
+        "POST",
+        &format!("/api/v1/channels/{WRITE_CHANNEL}/dismiss"),
+        Some(json!({ "messages": [read.as_str(), envelope.as_str()] })),
+    )
+    .await;
+    (
+        state,
+        SystemChannel {
+            read,
+            trace: vec![trace_root, trace_entry],
+            deploy,
+            weekly: vec![root, envelope, answer],
+        },
+    )
+}
+
+#[tokio::test]
+async fn recent_activity_counts_and_names_only_what_the_flag_allows() {
+    // `#3468`. Activity was the widest leak, because it's the catch-up a
+    // model reaches for first and infrastructure took every place in it:
+    // the lines, the count, and the opening sentence naming the newest
+    // message. Here the definition answer really is the newest row, so
+    // the ages in that sentence are what tell the two answers apart
+    // rather than a word that happens to be missing.
+    let (state, ids) = system_channel().await;
+    let activity = |arguments: Value| {
+        let state = state.clone();
+        async move { agent_says(&state, "recent_activity", arguments).await }
+    };
+    let hidden = activity(json!({ "channel_id": WRITE_CHANNEL, "hours": 12 })).await;
+    assert!(
+        hidden.starts_with("Newest message overall: lead team, ")
+            && hidden.contains("(about 3 hours ago). Its line is the last one"),
+        "the ordinary deploy is the newest thing this reader may see: {hidden}"
+    );
+    assert!(
+        hidden.contains("4 messages in the last 12 hours, all of them below"),
+        "the conversation and the transcript whole: {hidden}"
+    );
+    assert!(
+        hidden.contains("One placeholder message the owner's noise rules mark as read"),
+        "{hidden}"
+    );
+    assert_eq!(hidden.matches("| system]").count(), 0, "{hidden}");
+    assert_eq!(hidden.matches("| unread]").count(), 3, "{hidden}");
+    assert_eq!(hidden.matches("| read]").count(), 1, "{hidden}");
+    for id in std::iter::once(&ids.read)
+        .chain(&ids.trace)
+        .chain(std::iter::once(&ids.deploy))
+    {
+        assert!(hidden.contains(id.as_str()), "a visible row went: {hidden}");
+    }
+    for id in &ids.weekly {
+        assert!(
+            !hidden.contains(id.as_str()),
+            "a weekly row leaked: {hidden}"
+        );
+    }
+
+    let shown = activity(json!({
+        "channel_id": WRITE_CHANNEL, "hours": 12, "include_system": true
+    }))
+    .await;
+    assert!(
+        shown.starts_with("Newest message overall: lead team, ")
+            && shown.contains("(about an hour ago). Its line is the last one"),
+        "asked for, the definition answer is the newest thing there is: {shown}"
+    );
+    assert!(shown.contains("7 messages in the last 12 hours"), "{shown}");
+    assert_eq!(
+        shown.matches("| system]").count(),
+        3,
+        "each weekly row marked where a read state would stand: {shown}"
+    );
+    assert_eq!(
+        shown.matches("| unread]").count(),
+        3,
+        "showing infrastructure invents no unread work: {shown}"
+    );
+    assert_eq!(
+        shown.matches("| read]").count(),
+        1,
+        "the legacy mark on the envelope doesn't label it read: {shown}"
+    );
+    assert!(
+        shown.contains("| system] Definition request ENVELOPE-MARKER"),
+        "{shown}"
+    );
+    for id in &ids.weekly {
+        assert!(shown.contains(id.as_str()), "{shown}");
+    }
+
+    // Unread never includes infrastructure, in either state of the flag.
+    // Its marks had already left the read set, which is exactly how a
+    // weekly answer used to survive this filter and read as the newest
+    // unread thing in the channel.
+    for include_system in [false, true] {
+        let unread = activity(json!({
+            "channel_id": WRITE_CHANNEL,
+            "hours": 12,
+            "unread_only": true,
+            "include_system": include_system,
+        }))
+        .await;
+        assert!(
+            unread.contains("3 unread messages in the last 12 hours"),
+            "include_system={include_system}: {unread}"
+        );
+        assert!(
+            unread.contains("(about 3 hours ago)"),
+            "include_system={include_system}: {unread}"
+        );
+        assert_eq!(unread.matches("| system]").count(), 0, "{unread}");
+        assert_eq!(unread.matches("| unread]").count(), 3, "{unread}");
+        assert_eq!(unread.matches("| read]").count(), 0, "{unread}");
+        for id in &ids.weekly {
+            assert!(
+                !unread.contains(id.as_str()),
+                "include_system={include_system}: {unread}"
+            );
+        }
+        assert!(!unread.contains(ids.read.as_str()), "{unread}");
+    }
+}
+
+#[tokio::test]
+async fn digest_find_and_page_keep_raw_cursors_beside_gated_rows() {
+    // `#3468`, over this provider's own reads. The digest and find windows
+    // are fixed recent scans, so hidden rows spend part of one and the
+    // answer holds fewer lines than its limit; a page is short for the
+    // same reason. What mustn't shrink with them is the way onward, since
+    // a cursor moved to the oldest visible row would hand the hidden
+    // stretch back a page at a time and never get past it.
+    let (state, ids) = system_channel().await;
+
+    // A digest of exactly the weekly thread. Nothing visible isn't an
+    // empty channel, it doesn't say what it held, and it still offers the
+    // raw root to step back from.
+    let digest = agent_says(
+        &state,
+        "digest_channel",
+        json!({ "channel_id": WRITE_CHANNEL, "limit": 3 }),
+    )
+    .await;
+    assert!(digest.contains("nothing to report"), "{digest}");
+    assert!(!digest.contains("no messages in this channel"), "{digest}");
+    assert!(
+        digest.contains(&format!("call read_page with before={}.", ids.weekly[0])),
+        "{digest}"
+    );
+    assert!(!digest.contains("ENVELOPE-MARKER"), "{digest}");
+
+    let digest = agent_says(
+        &state,
+        "digest_channel",
+        json!({ "channel_id": WRITE_CHANNEL, "limit": 3, "include_system": true }),
+    )
+    .await;
+    assert!(digest.contains("the 3 most recent messages"), "{digest}");
+    assert!(
+        digest.contains(&format!(
+            "call read_page with before={} and include_system=true.",
+            ids.weekly[0]
+        )),
+        "the continuation repeats the flag: {digest}"
+    );
+    assert_eq!(digest.matches("| system]").count(), 3, "{digest}");
+    assert_eq!(
+        digest.matches("| read]").count(),
+        0,
+        "this runner read the store's dismissals raw, and the legacy mark labelled the \
+         envelope read: {digest}"
+    );
+    assert_eq!(digest.matches("| unread]").count(), 0, "{digest}");
+
+    // Roomy, the count follows the lines while completeness was taken from
+    // the raw window, and the transcript keeps its lines either way.
+    for (include_system, lines, system) in [(false, 4, 0), (true, 7, 3)] {
+        let digest = agent_says(
+            &state,
+            "digest_channel",
+            json!({
+                "channel_id": WRITE_CHANNEL,
+                "limit": 20,
+                "include_system": include_system,
+            }),
+        )
+        .await;
+        assert!(
+            digest.contains(&format!("the whole channel, {lines} messages")),
+            "include_system={include_system}: {digest}"
+        );
+        assert_eq!(digest.matches("| system]").count(), system, "{digest}");
+        for id in &ids.trace {
+            assert!(digest.contains(id.as_str()), "{digest}");
+        }
+    }
+
+    // Find: the definition answer is the exact match, so hidden it can be
+    // neither the best match nor an alternative, and it doesn't reach the
+    // searched count. Shown, it wins and carries the mark.
+    let query = "moonbase nightly cache sweep";
+    let found = agent_says(
+        &state,
+        "find_message",
+        json!({ "channel_id": WRITE_CHANNEL, "query": query }),
+    )
+    .await;
+    assert!(found.contains("(searched 4 messages)"), "{found}");
+    assert!(
+        found.contains(&format!("[BEST | {}", ids.deploy)),
+        "{found}"
+    );
+    for id in &ids.weekly {
+        assert!(!found.contains(id.as_str()), "{found}");
+    }
+    let found = agent_says(
+        &state,
+        "find_message",
+        json!({ "channel_id": WRITE_CHANNEL, "query": query, "include_system": true }),
+    )
+    .await;
+    assert!(found.contains("(searched 7 messages)"), "{found}");
+    assert!(
+        found.contains(&format!("[BEST | {}", ids.weekly[2]))
+            && found.contains("| system] Definition answer ANSWER-MARKER"),
+        "{found}"
+    );
+
+    // An all-hidden page, then the step its cursor offers. Following it
+    // is the assertion that matters: a cursor a walk can't get past would
+    // look exactly like this one in the header.
+    let page = agent_says(
+        &state,
+        "read_page",
+        json!({ "channel_id": WRITE_CHANNEL, "limit": 3 }),
+    )
+    .await;
+    assert!(page.contains("nothing to report in that page."), "{page}");
+    assert!(
+        page.contains(&format!(
+            "call read_page again with before={} to step back.",
+            ids.weekly[0]
+        )),
+        "{page}"
+    );
+    assert!(
+        !page.contains("3 messages") && !page.contains("ENVELOPE-MARKER"),
+        "the page counted or named what it left out: {page}"
+    );
+    let older = agent_says(
+        &state,
+        "read_page",
+        json!({ "channel_id": WRITE_CHANNEL, "limit": 2, "before": ids.weekly[0].as_str() }),
+    )
+    .await;
+    assert!(
+        older.contains("1 message returned"),
+        "the deploy, with the placeholder beside it left out: {older}"
+    );
+    assert!(older.contains(ids.deploy.as_str()), "{older}");
+    assert!(older.contains("One placeholder message"), "{older}");
+
+    // Shown, the same newest page is the exchange marked, and its way
+    // onward repeats the flag. Unread still leaves it out.
+    let page = agent_says(
+        &state,
+        "read_page",
+        json!({ "channel_id": WRITE_CHANNEL, "limit": 3, "include_system": true }),
+    )
+    .await;
+    assert!(page.contains("3 messages returned"), "{page}");
+    assert_eq!(page.matches("| system]").count(), 3, "{page}");
+    assert!(
+        page.contains(&format!(
+            "before={} and include_system=true to step back.",
+            ids.weekly[0]
+        )),
+        "{page}"
+    );
+    let unread = agent_says(
+        &state,
+        "read_page",
+        json!({
+            "channel_id": WRITE_CHANNEL,
+            "limit": 20,
+            "unread_only": true,
+            "include_system": true,
+        }),
+    )
+    .await;
+    assert!(unread.contains("3 messages returned"), "{unread}");
+    assert_eq!(unread.matches("| system]").count(), 0, "{unread}");
+    for id in &ids.trace {
+        assert!(
+            unread.contains(id.as_str()),
+            "MCP's page keeps a trace root where the route drops it: {unread}"
+        );
+    }
+
+    // An id the model was given stays an explicit ask, with no flag on
+    // this tool to ask for it again.
+    let explicit = agent_says(
+        &state,
+        "read_message",
+        json!({ "channel_id": WRITE_CHANNEL, "message_id": ids.weekly[1].as_str() }),
+    )
+    .await;
+    assert!(
+        explicit.contains("| system] Definition request ENVELOPE-MARKER"),
+        "{explicit}"
+    );
+    assert!(
+        !explicit.contains("| unread]") && !explicit.contains("| read]"),
+        "{explicit}"
+    );
+}
+
+#[tokio::test]
+async fn a_byte_capped_page_repeats_the_flag_and_its_cursor_reaches_the_exchange() {
+    // `#3468`. The runner's byte cap builds its resume cursor from the
+    // messages it kept rather than from the page's own cursor, which is
+    // the one continuation a filter could quietly break in either
+    // direction: without the flag the next step turns into a walk that
+    // doesn't show infrastructure, and a cursor at the wrong boundary
+    // steps over what this answer dropped. The weekly thread stands in
+    // the dropped stretch on purpose, so following the cursor settles
+    // both at once.
+    let (state, discord) = vibe_talk::testing::state();
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let base = 1_787_000_000_000_i64;
+    let title = vibe_talk::system_threads::glossary_definition_title("2026-09-20");
+    let root = discord.seed_thread_at(
+        &channel,
+        "vibe-talk-bot",
+        &title,
+        "weekly-definitions",
+        true,
+        None,
+        Some(base),
+    );
+    let mut chronological = vec![root.clone()];
+    for (i, text) in [
+        (
+            1_i64,
+            "Definition request ENVELOPE-MARKER: what does moonbase mean here?",
+        ),
+        (
+            2,
+            "Definition answer ANSWER-MARKER: moonbase is the nightly cache sweep.",
+        ),
+    ] {
+        chronological.push(discord.seed_thread_at(
+            &channel,
+            "coding agent",
+            text,
+            "weekly-definitions",
+            false,
+            Some(&root),
+            Some(base + i * 1_000),
+        ));
+    }
+    for i in 0..10_i64 {
+        chronological.push(discord.seed_at(
+            &channel,
+            "ada",
+            &format!("long ordinary {i} {}", "detail ".repeat(600)),
+            base + (i + 3) * 1_000,
+        ));
+    }
+
+    let page = agent_says(
+        &state,
+        "read_page",
+        json!({ "channel_id": WRITE_CHANNEL, "limit": 13, "include_system": true }),
+    )
+    .await;
+    assert!(
+        page.len() <= vibe_talk::mcp::protocol::MAX_TOOL_TEXT_BYTES,
+        "the cap didn't bite, so this tests an ordinary page: {}",
+        page.len()
+    );
+    assert!(page.contains("of 13 messages this page returned"), "{page}");
+    assert!(page.contains("older left out"), "{page}");
+    assert!(
+        !page.contains("ENVELOPE-MARKER"),
+        "the exchange wasn't in the dropped stretch: {}",
+        &page[..500]
+    );
+    let cursor = page
+        .split("before=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("a continuation cursor")
+        .to_owned();
+    assert!(
+        page.contains(&format!(
+            "before={cursor} and include_system=true to step back."
+        )),
+        "{}",
+        &page[..600]
+    );
+    let boundary = chronological
+        .iter()
+        .position(|id| id.as_str() == cursor)
+        .expect("the cursor names a seeded message");
+    assert!(
+        boundary > 3,
+        "the cursor isn't past the exchange, so the follow-up proves nothing"
+    );
+    assert!(
+        page.contains(&format!("[{cursor} |")),
+        "the cursor is the oldest message shown, not the page's own"
+    );
+
+    let older = agent_says(
+        &state,
+        "read_page",
+        json!({
+            "channel_id": WRITE_CHANNEL,
+            "limit": 13,
+            "before": cursor,
+            "include_system": true,
+        }),
+    )
+    .await;
+    for id in &chronological[..boundary] {
+        assert!(
+            older.contains(id.as_str()),
+            "the continuation lost {id}: {}",
+            &older[..600]
+        );
+    }
+    assert!(
+        !older.contains(&cursor),
+        "the continuation repeated its boundary"
+    );
+    assert_eq!(
+        older.matches("| system]").count(),
+        3,
+        "the exchange the cap dropped, marked: {}",
+        &older[..600]
+    );
+    assert!(older.contains("nothing beyond this page"), "{older}");
 }
 
 // --- documents (`#1040 documents-voice-agent`) ------------------------------------------------

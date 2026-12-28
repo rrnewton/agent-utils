@@ -5,10 +5,26 @@
 //! `GET /api/v1/agent-tools`) names every tool, its HTTP route, its argument schema, and
 //! whether it mutates. This module turns each offered tool (exposed and listed, as
 //! `tools/list` offers them) into a subcommand with the same arguments, so an agent with a
-//! shell gets exactly the surface an agent with MCP gets, and the two cannot drift: the
-//! subcommands are built from the manifest at run time, and a test asserts the sets match.
+//! shell gets the names and arguments an agent with MCP gets: the subcommands are built
+//! from the manifest at run time, and a test asserts the sets match.
 //! `search` is the one exception: it keeps its hand-written subcommand
 //! ([`crate::search_cli`]), whose coverage lines a generic call cannot render.
+//!
+//! **Names can't drift, and behaviour can** (`#3468` took the census).
+//! MCP dispatches in-process, while this module builds an HTTP request
+//! from the manifest's method and path, so a manifest argument only does
+//! anything here once a route's query or body struct declares it by hand —
+//! `include_system` needed exactly that on the activity, count, digest and
+//! resolve routes, and `unread_only` and `channel_ids` still fall on the
+//! floor. Three generated subcommands don't work at all today, and `#3468`
+//! names them rather than fixing them in passing: `fetch-document` and
+//! `fetch-document-section` leave `{key}` literal in the path because the
+//! argument is called `document_key` (the section's `heading` has no home
+//! on the route either, and that route prints every mention, system
+//! mentions included), and `mark-read` sends `message_ids` as one string to
+//! a route that declares `messages`, `through` and `limit`. A test that
+//! only asserts a weekly text is absent would pass against all three for
+//! the wrong reason, which is why they're written down here.
 //!
 //! The read/write split is the manifest's: a tool that mutates is called with the WRITE
 //! token, and one whose manifest entry asks for approval first (`post_reply` while the
@@ -68,8 +84,15 @@ pub fn usage(tool: &ToolDescriptor) -> String {
         tool.description.replace('\n', " ")
     );
     if let Some(properties) = properties {
-        for key in properties.keys() {
-            out.push_str(&format!(" [--{} VALUE]", key.replace('_', "-")));
+        for (key, schema) in properties {
+            // A boolean may stand alone (`#3468`'s `--include-system` is the
+            // one a caller will type that way), and help that demands a
+            // VALUE for it teaches a spelling nobody needs.
+            if schema.get("type").and_then(Value::as_str) == Some("boolean") {
+                out.push_str(&format!(" [--{} [true|false]]", key.replace('_', "-")));
+            } else {
+                out.push_str(&format!(" [--{} VALUE]", key.replace('_', "-")));
+            }
         }
     }
     out.push_str(" [--json] [--yes] [--config PATH] [--server URL] [--token-file PATH]\n");
@@ -254,6 +277,14 @@ pub fn request_parts(
 
 /// Render an answer without `--json`: one line per message it holds (permalink and
 /// vibe-talk deep link, as `search` prints), else the answer pretty-printed.
+///
+/// Shown system traffic is marked on both paths (`#3468`), by different
+/// means. A whole message goes through [`crate::search_cli::line_for`],
+/// which prints the `[system: <kind>]` mark from `Message::system`. A
+/// digest entry holds a `summary` rather than a `content`, so
+/// `recent-activity` finds no messages here and falls back to the answer
+/// pretty-printed — where the entry's own `system` field is already in the
+/// JSON the server sent, and nothing in this module rebuilds it away.
 fn render(base: &str, link_base: &str, channels: &[ChannelInfo], body: &Value) -> String {
     let mut messages: Vec<Value> = Vec::new();
     fn collect(value: &Value, messages: &mut Vec<Value>) {
@@ -390,6 +421,10 @@ pub async fn run(tool: &ToolDescriptor, args: Vec<String>) -> anyhow::Result<Str
         .build()
         .context("building the HTTP client")?;
     let url = format!("{base}{path}");
+    // `#3468`: a manifest boolean needs no special case on either door.
+    // A POST carries it as a boolean field in the body, which is where the
+    // resolve route declares `include_system`, and a GET spells it `true`
+    // or `false` below, which is the routes' one query spelling.
     let request = match tool.method {
         "POST" => client.post(url).json(&Value::Object(rest)),
         _ => {
@@ -535,5 +570,162 @@ mod tests {
         ] {
             assert!(!tool(name).mutates, "{name} must take the read token");
         }
+    }
+
+    #[test]
+    fn include_system_arrives_from_the_manifest_on_the_window_reads() {
+        // `#3468`: there's no hand-written flag here, so the manifest is the
+        // whole of it. The generated window reads offer it; `digest_channel`
+        // isn't listed and `search` is hand-written, which is why neither is
+        // in this set. An explicit ask and a write mustn't offer it, since a
+        // message by id stays readable and `mark_read` refuses system ids
+        // whatever anybody asks.
+        let flagged: BTreeSet<&str> = generated_tools()
+            .iter()
+            .filter(|tool| {
+                tool.arguments
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|properties| properties.contains_key("include_system"))
+            })
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(
+            flagged,
+            BTreeSet::from([
+                "count_messages",
+                "find_message",
+                "read_page",
+                "recent_activity",
+            ])
+        );
+
+        // Standalone for true on every one of them, with the required
+        // arguments each tool really has.
+        for (name, required) in [
+            ("recent_activity", Vec::new()),
+            ("read_page", vec!["--channel-id", "C1"]),
+            ("count_messages", vec!["--channel-id", "C1"]),
+            (
+                "find_message",
+                vec!["--channel-id", "C1", "--query", "the gate"],
+            ),
+        ] {
+            let tool = tool(name);
+            let mut args: Vec<String> = required.iter().map(|arg| (*arg).to_owned()).collect();
+            args.push("--include-system".to_owned());
+            let options = parse(&tool, args)
+                .unwrap_or_else(|error| panic!("{name} --include-system parses: {error}"))
+                .expect("no --help");
+            assert_eq!(
+                options.arguments["include_system"],
+                Value::Bool(true),
+                "{name}"
+            );
+            // The flag isn't a path parameter, so it stays in the rest: the
+            // query for a GET, the body for `find_message`'s POST.
+            let (_path, rest) = request_parts(&tool, &options.arguments);
+            assert_eq!(rest["include_system"], Value::Bool(true), "{name}");
+            assert!(!rest.contains_key("channel_id") || name == "recent_activity");
+            assert!(
+                usage(&tool).contains("--include-system [true|false]"),
+                "{name}: {}",
+                usage(&tool)
+            );
+        }
+
+        // Spelled out, it takes `true` or `false` and nothing else. `=1`
+        // isn't a spelling the routes accept, so it isn't one here either.
+        let page = tool("read_page");
+        for (spelled, wanted) in [("true", true), ("false", false)] {
+            let options = parse(
+                &page,
+                [
+                    "--channel-id".to_owned(),
+                    "C1".to_owned(),
+                    "--include-system".to_owned(),
+                    spelled.to_owned(),
+                ],
+            )
+            .expect("parses")
+            .expect("no --help");
+            assert_eq!(options.arguments["include_system"], Value::Bool(wanted));
+            // What `run` puts in the query string for a GET.
+            assert_eq!(options.arguments["include_system"].to_string(), spelled);
+        }
+        assert!(parse(
+            &page,
+            [
+                "--channel-id".to_owned(),
+                "C1".to_owned(),
+                "--include-system".to_owned(),
+                "1".to_owned(),
+            ],
+        )
+        .is_err());
+
+        // The POST door in full: the channel fills the path and the flag
+        // stands as a boolean beside the query, which is the body the
+        // resolve route declares.
+        let find = tool("find_message");
+        let options = parse(
+            &find,
+            [
+                "--channel-id".to_owned(),
+                "C1".to_owned(),
+                "--query".to_owned(),
+                "the gate".to_owned(),
+                "--include-system".to_owned(),
+            ],
+        )
+        .expect("parses")
+        .expect("no --help");
+        let (path, rest) = request_parts(&find, &options.arguments);
+        assert_eq!(path, "/api/v1/channels/C1/resolve");
+        assert_eq!(
+            Value::Object(rest),
+            serde_json::json!({ "query": "the gate", "include_system": true })
+        );
+    }
+
+    #[test]
+    fn shown_system_traffic_is_marked_as_a_message_and_as_a_digest_entry() {
+        // `#3468`: `read-page` and `find-message` answer with whole
+        // messages, while `recent-activity` answers with digest entries and
+        // takes this module's pretty-printed fallback. A mark on only one of
+        // those would leave the catch-up a model reaches for first looking
+        // exactly like ordinary work.
+        let mut root = crate::cache::fixtures::message(
+            "M1",
+            "vibe-talk",
+            &crate::system_threads::glossary_definition_title("2026-12-21"),
+            1_700_000_000_000,
+        );
+        root.system = Some(crate::system_threads::SystemThread {
+            kind: crate::system_threads::GLOSSARY_DEFINITIONS.to_owned(),
+            source: crate::system_threads::SOURCE_OWN_RECORD.to_owned(),
+        });
+        let entry = crate::summary::digest_entry(&root, 160);
+        let page = serde_json::json!({ "messages": [root], "returned": 1 });
+        let out = render("", "https://vibe.example", &[], &page);
+        assert!(
+            out.contains("[system: glossary_definitions]"),
+            "a whole message: {out}"
+        );
+
+        // The activity answer's shape, as the route sends it: entries hold a
+        // summary, and the newest message is an entry too. The entry is a
+        // real one, so this proves the field the server serializes is the
+        // field the fallback prints.
+        let activity = serde_json::json!({
+            "hours": 24,
+            "newest": { "entry": entry, "in_window": true },
+            "channels": [{ "entries": [entry], "counted": 1 }],
+        });
+        let out = render("", "https://vibe.example", &[], &activity);
+        assert!(
+            out.contains("\"system\"") && out.contains("glossary_definitions"),
+            "a digest entry in the plain fallback: {out}"
+        );
     }
 }

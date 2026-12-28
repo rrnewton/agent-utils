@@ -167,6 +167,7 @@ fn vertex(mock: &Mock, files: &Files) -> LlmConfig {
 
 fn message(content: &str) -> Message {
     Message {
+        system: None,
         edited_timestamp: None,
         thread: None,
         id: MessageId("1".to_owned()),

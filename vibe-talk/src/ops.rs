@@ -500,6 +500,7 @@ pub(crate) async fn prepare_arrival_with_thread_name(
     // message this server built carries none anyway. `thread.class` stays:
     // transcripts rely on a carried class, and changing that is its own
     // decision.
+    message.system = None;
     if let Some(thread) = &mut message.thread {
         thread.system = None;
     }
@@ -668,64 +669,39 @@ async fn classification_base(
 ) -> Result<crate::classification::Classification, OpError> {
     let mut classification =
         crate::classification::Classification::load(&*state.store, channel).await?;
-    let known: Vec<String> = classification
-        .system_thread_ids()
-        .into_iter()
-        .chain(classification.surfaced_thread_ids())
-        .chain(classification.transcript_thread_ids())
-        .collect();
+    let known = classification.known_thread_ids();
     let evidence = state
         .message_cache
         .classification_evidence(channel, &known)
         .await;
-    // Joins first, so a threadless candidate promotes as it's observed;
-    // summaries before candidates, as a page teaches; the carried
-    // transcript classes after both, and joins again at the end for a
-    // rootless summary whose root only the record names. That middle step
-    // is the load-bearing one. System evidence has to land first, because
-    // the classification refuses a transcript class for a thread holding a
-    // system row, surfaced included, and teaching the classes earlier would
-    // write the transcript row the veto exists to prevent. Surfacing runs
-    // after this whole base, so a thread that holds both classes still comes
-    // back ordinary once the owner joins it.
-    classification
-        .observe_thread_roots(&*state.store, &evidence.joins, writes.store())
-        .await?;
-    let summaries: Vec<crate::threads::ThreadSummary> = evidence
+    // The shared sequence teaches the evidence, in the one order the
+    // classification states (`#3468`): that order is load-bearing, since
+    // system evidence has to land before the carried transcript classes
+    // for the veto to refuse them, so this resolver and the cache-only CLI
+    // don't each keep a copy that could drift. Surfacing still runs after
+    // this whole base, in the caller, so a thread that holds both classes
+    // comes back ordinary once the owner joins it.
+    let held_names: Vec<(crate::threads::ThreadSummary, Option<MessageId>)> = evidence
         .held_names
         .iter()
-        .map(|held| held.summary.clone())
+        .map(|held| (held.summary.clone(), held.root_id.clone()))
         .collect();
-    classification
-        .observe_summaries(&*state.store, &summaries, writes.store())
-        .await?;
-    let named: Vec<(String, MessageId)> = evidence
-        .held_names
-        .iter()
-        .filter_map(|held| {
-            held.root_id
-                .clone()
-                .map(|root| (held.summary.id.clone(), root))
-        })
-        .collect();
-    classification
-        .observe_thread_roots(&*state.store, &named, writes.store())
-        .await?;
-    if !evidence.candidates.is_empty() {
-        classification
-            .observe_messages(&*state.store, &evidence.candidates, writes.store())
-            .await?;
-    }
     let transcripts: Vec<(String, crate::transcripts::ThreadClass)> = evidence
         .transcripts
         .iter()
         .map(|carried| (carried.thread_id.clone(), carried.class.clone()))
         .collect();
     classification
-        .observe_transcripts(&*state.store, &transcripts, writes.store())
-        .await?;
-    classification
-        .observe_thread_roots(&*state.store, &evidence.joins, writes.store())
+        .observe_copy_evidence(
+            &*state.store,
+            &crate::classification::CopyEvidence {
+                candidates: &evidence.candidates,
+                held_names: &held_names,
+                transcripts: &transcripts,
+                joins: &evidence.joins,
+            },
+            writes.store(),
+        )
         .await?;
     Ok(classification)
 }
@@ -763,8 +739,10 @@ async fn surface_all_held(
 /// unread work exactly when something's already wrong.
 ///
 /// The internal reads don't come through here. [`timeline`], [`messages`] and
-/// [`page`] stay unfiltered on purpose, since catchup and recap call them and
-/// a later slice owns that gate, with a flag of its own or none at all; the raw
+/// [`page`] stay unfiltered on purpose, since their callers own different
+/// gates — catchup's isn't the caller's to undo, while recap and the agent
+/// tools honour a flag (`#3468`) — and each needs the raw rows and cursors
+/// before it decides; the raw
 /// timeline route reads through [`timeline_classed`], which resolves this
 /// same view before the copy counts anything and teaches it the page after.
 /// A behind read's live events ask [`classification_for_request_page`]
@@ -921,8 +899,8 @@ async fn observe_page_whole(
 /// [`classification_for_page`] for a bare list of messages: the same load, observation,
 /// surfacing and stamp, for the routes that serve no summaries.
 ///
-/// Noise is marked again from the taught view, because `/messages` and
-/// `/page` are this function's only callers and both read a window whose
+/// Noise is marked again from the taught view, because its callers —
+/// `/messages`, `/page`, and the agent tools since `#3468` — read a window whose
 /// noise was judged from the store before anyone classed it (`#3470`). A
 /// placeholder in a thread this very answer surfaced therefore went out
 /// without its flag, and only the second read got it right. The stamp
@@ -953,26 +931,43 @@ pub(crate) async fn classification_for_messages(
     writes: Writes,
 ) -> Result<crate::classification::Classification, OpError> {
     let mut classification = classification_base(state, channel, writes).await?;
+    teach_messages(state, channel, &mut classification, messages, writes).await?;
+    Ok(classification)
+}
+
+/// Teach a classification what `messages` prove, then surface what they and
+/// the held replies show the owner joining: the second half of
+/// [`classification_for_messages`], for a caller carrying one view through
+/// several reads (`#3468`).
+///
+/// A count and a recap read batch by batch and decide after each one
+/// whether their ceiling is spent, so each batch has to teach the same
+/// classification the next decision reads. Reloading per batch wouldn't
+/// just cost more: without a store a fresh view forgets a title only an
+/// earlier batch proved, and the walk would judge its first pages by a
+/// view its last page never held. Surfacing here covers this batch and the
+/// copy's held replies; a walk whose owner reply arrived in an earlier
+/// batch than the root that classed its thread asks
+/// [`surface_owner_replies`] over everything it has seen as well, because
+/// no held reply can re-derive that where the copy doesn't hold it.
+async fn teach_messages(
+    state: &AppState,
+    channel: &ChannelId,
+    classification: &mut crate::classification::Classification,
+    messages: &[Message],
+    writes: Writes,
+) -> Result<(), OpError> {
     // The roots only the hub holds, as a page teaches them (`#3470`): a
     // window or a page step whose reply names a root published a moment
     // ago shouldn't serve that reply as ordinary, and asking the hub in
     // one batch costs no cache read.
-    observe_held_roots(
-        state,
-        channel,
-        &mut classification,
-        messages,
-        None,
-        writes,
-        true,
-    )
-    .await?;
+    observe_held_roots(state, channel, classification, messages, None, writes, true).await?;
     classification
         .observe_messages(&*state.store, messages, writes.store())
         .await?;
-    surface_owner_replies(state, channel, &mut classification, messages, writes).await?;
-    surface_all_held(state, channel, &mut classification, writes).await?;
-    Ok(classification)
+    surface_owner_replies(state, channel, classification, messages, writes).await?;
+    surface_all_held(state, channel, classification, writes).await?;
+    Ok(())
 }
 
 /// [`classify_messages`] for a surface whose window may not reach the root
@@ -1470,24 +1465,31 @@ pub(crate) async fn surface_held_owner_replies(
     let Some(accounts) = crate::own_read::accounts_for_surfacing(state, channel) else {
         return Ok(Vec::new());
     };
-    let mut surfaced = Vec::new();
-    for fact in facts {
-        let root = classification
-            .system_row(&fact.thread_id)
-            .and_then(|row| row.root_message_id.clone());
-        let joined = fact.replies.iter().any(|reply| {
-            root.as_ref() != Some(&reply.id)
-                && !state.live.is_self_posted(&reply.id)
-                && choice.is_owner_inbound(&accounts, reply.author_id.as_str())
-        });
-        if joined
-            && classification
-                .surface_thread(&*state.store, &fact.thread_id, writes.store())
-                .await?
-        {
-            surfaced.push(fact.thread_id);
-        }
-    }
+    // The shared loop judges the held replies (`#3468`); this process's
+    // own-post notes are the one input only the running server has, so
+    // they travel in as the predicate.
+    let held: Vec<(String, Vec<(MessageId, String)>)> = facts
+        .into_iter()
+        .map(|fact| {
+            (
+                fact.thread_id,
+                fact.replies
+                    .into_iter()
+                    .map(|reply| (reply.id, reply.author_id.as_str().to_owned()))
+                    .collect(),
+            )
+        })
+        .collect();
+    let surfaced = classification
+        .surface_held_replies(
+            &*state.store,
+            &held,
+            &choice,
+            &accounts,
+            &|id| state.live.is_self_posted(id),
+            writes.store(),
+        )
+        .await?;
     note_inbound_surfacing(state, channel, classification, &surfaced, writes);
     Ok(surfaced)
 }
@@ -1933,6 +1935,37 @@ fn noise_with(
             classification.system_root_message_ids(),
             classed,
         )
+}
+
+/// Whether `message` is a placeholder under `classification`, asked without
+/// stamping it (`#3468`, as the catchup walk asks).
+///
+/// A walk can't stamp what it has seen so far, because stamping a system
+/// message clears the reading facts on its thread and a later batch — an
+/// owner's reply, say — can surface that thread, at which point the cleared
+/// facts would be gone. It can't trust the copy's own stamps either, since
+/// a stale one would keep the noise judge from seeing an ordinary thread.
+/// The filter therefore takes the classification's answers as parts, which
+/// is the same judgment a final stamp-and-mark makes: the stamp would put
+/// exactly this system answer and this transcript class on the copy.
+fn placeholder_under(
+    message: &Message,
+    classification: &crate::classification::Classification,
+    noise: &crate::noise::NoiseFilter,
+) -> bool {
+    noise.kind_parts(&crate::noise::Parts {
+        id: &message.id,
+        author_id: &message.author_id,
+        author_is_bot: message.author_is_bot,
+        thread_id: message.thread.as_ref().map(|thread| thread.id.as_str()),
+        transcript: message
+            .thread
+            .as_ref()
+            .is_some_and(|thread| classification.is_transcript(&thread.id)),
+        system: classification.is_system_message(message),
+        partial: false,
+        content: &message.content,
+    }) == Some(crate::noise::NoiseKind::Placeholder)
 }
 
 /// Whether a bare id stands in unsurfaced system traffic, for a writer
@@ -2671,7 +2704,9 @@ async fn read_window(
     // (`#2846 serve-off-upstream-first`); the test credential starts none.
     let digest_cache_first = matches!(wants, Wants::Window(Consumer::Digest));
     if tool_read() || digest_cache_first {
-        if let Some(copy) = cached_window(state, &channel.id, limit)
+        // An empty set: this window serves neither the copy's counts nor
+        // its doubt, and whoever classes the rows does it afterwards.
+        if let Some(copy) = cached_window(state, &channel.id, limit, &Excluded::default())
             .await
             .filter(|copy| !copy.messages.is_empty())
         {
@@ -3300,8 +3335,10 @@ fn shadow_for(
 
 /// Browse a channel or its threads through the provider's own pagination contract.
 ///
-/// Unfiltered by class (`#3453`): catchup and recap call this, and a later slice
-/// owns what they may see. The raw route reads through [`timeline_classed`].
+/// Unfiltered by class (`#3453`): catchup and recap call this, and each owns
+/// what it may see — catchup always leaves infrastructure out, recap honours
+/// its flag (`#3468`) and teaches every page this returns. The raw route
+/// reads through [`timeline_classed`].
 ///
 /// `request.after` is the PAGE-VISIBLE forward cursor, vibe-talk's envelope around either the
 /// backend's own cursor or a generic position; see [`crate::timeline_forward`]. It is unwrapped
@@ -3323,9 +3360,10 @@ pub async fn timeline(
     request: &crate::threads::TimelineRequest,
 ) -> Result<(ChannelInfo, crate::threads::TimelinePage), OpError> {
     let checked = check_timeline(state, channel_id, request).await?;
-    // An empty set, explicitly: catchup, recap and the tools read the
-    // whole file, counts and sentences included, until their own slice
-    // gives them a gate.
+    // An empty set, explicitly: the internal callers want the whole file's
+    // rows and cursors and gate them afterwards (`#3468`), and none of them
+    // serves this page's own counts or sentences, which are what the set
+    // would have decided.
     timeline_counted(state, caller, request, checked, &Excluded::default()).await
 }
 
@@ -6825,22 +6863,38 @@ fn version_page(page: &mut crate::threads::TimelinePage, began_ms: i64, newest: 
 pub struct Digest {
     /// Channel that was read.
     pub channel: ChannelInfo,
-    /// One line per message, oldest first — noise excluded.
+    /// One line per message, oldest first — noise excluded, and system
+    /// traffic too unless the caller asked for it (`#3468`).
     pub entries: Vec<DigestEntry>,
     /// [`Window::is_whole_channel`]: true when the WINDOW was the entire channel, false when it
     /// was a window onto something larger. A caller that renders a count without consulting it is
-    /// reporting the fetch size as a channel total.
+    /// reporting the fetch size as a channel total. Taken from the raw window, before anything
+    /// was left out (`#3468`), as `/messages` takes it: a full window holding one weekly root
+    /// isn't the whole channel just because the root has no line.
     pub complete: bool,
     /// How many messages in the window the owner's noise rules call read, and so have no line.
     /// `#196 auto-read-noise`. Reported rather than silently dropped, so a caller can say "and
-    /// three placeholders" instead of making the channel sound quieter than it is.
+    /// three placeholders" instead of making the channel sound quieter than it is. Hidden system
+    /// traffic is counted nowhere here, since naming it would give away what leaving it out was
+    /// for.
     pub noise: usize,
     /// The oldest message the window reached, placeholder or not: where a step back begins.
     ///
     /// Not the first entry. When every message in the window is a placeholder there IS no entry,
     /// and a digest with no cursor leaves a caller no way past them to the older messages behind;
-    /// when only the oldest is one, stepping back from the first entry hands it over again.
+    /// when only the oldest is one, stepping back from the first entry hands it over again. Raw
+    /// for the same reason where infrastructure is concerned (`#3468`): it's the place a walk
+    /// carries on from, and a cursor moved to the oldest line shown would hand the hidden stretch
+    /// back a page at a time without ever getting past it.
     pub oldest: Option<MessageId>,
+    /// Which of `entries` the user has marked read on this server: Done, or
+    /// their own (`#3468`).
+    ///
+    /// Read here, from the classification that served the window, because
+    /// the runner used to read the store's dismissals raw — the one tool that
+    /// did — so a mark written before a thread was classed labelled a weekly
+    /// envelope read. A bridge warning isn't in it; its entry says so itself.
+    pub read: std::collections::HashSet<MessageId>,
     /// [`Window::as_of`]: when set, the provider's copy was complete only up to that instant.
     pub as_of: Option<String>,
     /// [`Window::pending`]: this digest is the held copy while its refresh is still owed.
@@ -6854,17 +6908,27 @@ pub struct Digest {
 /// asked to stop hearing. [`Digest::noise`] says how many were left out. A bridge warning keeps
 /// its line (`#3401`): it's useful information the agent may be asked about.
 ///
+/// System traffic gets a line only where `include_system` asks for one
+/// (`#3468`), marked on its entry and carrying no read state. The window is
+/// a fixed recent scan either way, as `/messages` reads one: hidden rows
+/// spend part of it, so a digest can hold fewer lines than its limit, while
+/// [`Digest::complete`] and [`Digest::oldest`] stay raw and the count
+/// follows the lines. Transcripts keep whatever the window carries of them,
+/// because this gate is about infrastructure alone.
+///
 /// # Errors
 ///
-/// As [`messages`].
+/// As [`messages`], plus the store's own error where a configured store
+/// can't answer the classification or the read state.
 pub async fn digest(
     state: &AppState,
     caller: crate::auth::Scope,
     channel_id: &str,
     limit: Option<u16>,
     width: Option<u16>,
+    include_system: bool,
 ) -> Result<Digest, OpError> {
-    let window = messages_for(
+    let mut window = messages_for(
         state,
         caller,
         channel_id,
@@ -6880,14 +6944,36 @@ pub async fn digest(
         width
     };
     let oldest = window.messages.first().map(|m| m.id.clone());
-    let (noise, kept): (Vec<Message>, Vec<Message>) =
-        window.messages.into_iter().partition(|m| m.placeholder());
+    let classification = classify_messages(
+        state,
+        &window.channel.id,
+        &mut window.messages,
+        Writes::for_caller(caller),
+    )
+    .await?;
+    let excluded = classification.excluded_system(include_system);
+    let (noise, kept): (Vec<Message>, Vec<Message>) = window
+        .messages
+        .into_iter()
+        .filter(|message| !excluded.excludes_message(message))
+        .partition(|m| m.placeholder());
+    let read = dismissed_within(
+        state,
+        caller,
+        &window.channel.id,
+        &kept,
+        Some(&classification),
+    )
+    .await?
+    .into_iter()
+    .collect();
     Ok(Digest {
         channel: window.channel,
         entries: summary::digest(&kept, width),
         complete,
         noise: noise.len(),
         oldest,
+        read,
         as_of: window.as_of,
         pending: window.pending,
     })
@@ -6933,6 +7019,12 @@ pub struct ActivityRequest<'a> {
     /// shown. `#649 voice-agent-tools` item 7: the owner's common request is "update me with any
     /// unread messages from the last k hours", without what they already know.
     pub unread_only: bool,
+    /// Show this server's own system messages where they stand, marked and
+    /// carrying no read state (`#3468`). Absent hides them from the lines,
+    /// the counts and the newest message alike, and `unread_only` leaves
+    /// them out whatever this says: unread never includes infrastructure in
+    /// either state.
+    pub include_system: bool,
 }
 
 /// Every listed channel's recent activity, read in one call. `#190 voice-agent-tools`.
@@ -7025,6 +7117,21 @@ pub struct WindowActivity {
     /// Placeholders inside the window that the owner's noise rules call read. `#196
     /// auto-read-noise`.
     pub noise: usize,
+    /// Whether the raw scan reached any message inside the window, before
+    /// the class, noise and read filters decided what this reader is
+    /// shown (`#3468`).
+    ///
+    /// A boolean and nothing more, on the line the digest's raw cursor and
+    /// a page's removed-system check already drew: a renderer may
+    /// tell an empty window from one holding nothing to show, because
+    /// calling the second empty is false, while naming or counting what
+    /// was left out would give away exactly what leaving it out was for.
+    /// It stays off the REST answer for the same reason a digest's cursor
+    /// does. The rows reach `window_activity` raw from every source — the
+    /// held window, a waited-for read, and the cache's copy, whose
+    /// exclusion set decides only what that copy counts and doubts — so
+    /// this doesn't depend on which one answered.
+    pub reached_in_window: bool,
     /// The newest message this read saw that is not a placeholder, inside the window or not, so
     /// "what was the last thing said, and where?" has an answer even after a quiet day.
     pub newest: Option<Newest>,
@@ -7227,12 +7334,32 @@ pub async fn activity(
         ChannelId,
         (crate::cache::sink::StaleTimeline, bool),
     > = std::collections::HashMap::new();
+    // The classification of each channel the cache may answer for, resolved
+    // before the copy is asked anything (`#3468`), as the raw timeline
+    // resolves its own. The set never touches a message row — the scan, its
+    // completeness and its cursors stay raw — but it decides what a Flat
+    // synthesis counts and which withheld texts its doubt may name, so
+    // asking with an empty set would call a copy short of replies on the
+    // strength of a weekly thread this reader isn't shown. A store that
+    // can't answer is kept as that channel's own failure rather than
+    // failing the catch-up whole or, worse, answering it unfiltered.
+    let mut classifications: std::collections::HashMap<
+        ChannelId,
+        Result<crate::classification::Classification, OpError>,
+    > = std::collections::HashMap::new();
+    let show_system = request.include_system && !request.unread_only;
     for channel in &channels {
         if !recent.holds_deep(&channel.id, scan) {
-            if let Some(copy) = cached_window(state, &channel.id, scan).await {
-                let proven = cache_covers_rows(state, &channel.id, &copy.messages).await;
-                cached.insert(channel.id.clone(), (copy, proven));
+            let classification =
+                resolved_classification(state, &channel.id, Writes::for_caller(caller)).await;
+            if let Ok(classification) = &classification {
+                let excluded = classification.excluded_system(show_system);
+                if let Some(copy) = cached_window(state, &channel.id, scan, &excluded).await {
+                    let proven = cache_covers_rows(state, &channel.id, &copy.messages).await;
+                    cached.insert(channel.id.clone(), (copy, proven));
+                }
             }
+            classifications.insert(channel.id.clone(), classification);
         }
     }
     let answerable = |id: &ChannelId| recent.holds_deep(id, scan) || cached.contains_key(id);
@@ -7245,8 +7372,11 @@ pub async fn activity(
         let Some(mut done) = waits.remove(&channel.id) else {
             continue;
         };
-        if answerable(&channel.id) {
+        if answerable(&channel.id) || classifications.get(&channel.id).is_some_and(Result::is_err) {
             // Its read runs on behind the answer and fills what the next catch-up reads.
+            // A channel whose classification already failed isn't waited for either,
+            // since nothing a provider read brings can answer it (`#3468`); it doesn't
+            // make the budget above any shorter for the rest, though.
             continue;
         }
         // A deadline passing is not a failure here: what was not read in time is said to be, in
@@ -7258,6 +7388,7 @@ pub async fn activity(
     for channel in channels {
         let reuse = crate::recent::reuse_for(state, &channel.id);
         let copy = cached.remove(&channel.id);
+        let classification = classifications.remove(&channel.id);
         reads.push(
             channel_activity(
                 state,
@@ -7265,9 +7396,10 @@ pub async fn activity(
                 channel,
                 began,
                 reuse,
-                (lines, since_ms, request.unread_only),
+                (lines, since_ms, request.unread_only, request.include_system),
                 &owner,
                 copy,
+                classification,
             )
             .await,
         );
@@ -7307,10 +7439,16 @@ fn channel_answers_to(channel: &ChannelInfo, wanted: &str) -> bool {
 /// listed the channel's newest end at least once and its serving gates pass. `#649
 /// voice-agent-tools`: the copy a catch-up answers from at once when this server holds no window
 /// of the channel in memory, as after a restart. Never a read of the chat service.
+///
+/// `excluded` is the reader's set where the caller serves the copy's own
+/// counts or doubt beside its rows, as a catch-up does (`#3468`); a caller
+/// that classes the rows itself and serves neither passes an empty one.
+/// The rows are raw either way.
 pub(crate) async fn cached_window(
     state: &AppState,
     channel: &ChannelId,
     scan: u16,
+    excluded: &Excluded,
 ) -> Option<crate::cache::sink::StaleTimeline> {
     let mut views = vec![crate::threads::TimelineView::Flat];
     // Main leaves out the replies a provider keeps apart, so it does not stand in for them there.
@@ -7318,7 +7456,7 @@ pub(crate) async fn cached_window(
         views.push(crate::threads::TimelineView::Main);
     }
     for view in views {
-        if let Some(copy) = cached_view(state, channel, view, usize::from(scan)).await {
+        if let Some(copy) = cached_view(state, channel, view, usize::from(scan), excluded).await {
             return Some(copy);
         }
     }
@@ -7333,16 +7471,19 @@ async fn cached_view(
     channel: &ChannelId,
     view: crate::threads::TimelineView,
     limit: usize,
+    excluded: &Excluded,
 ) -> Option<crate::cache::sink::StaleTimeline> {
     let ask = Ask::Timeline {
         view,
         thread: None,
         limit,
     };
-    // The tools' copy, whole: their gate is a later slice's.
+    // The rows stay whole (`#3468`): `excluded` decides only what the copy
+    // counts and doubts, and the caller gates the rows once its raw scan
+    // and cursors are taken.
     state
         .message_cache
-        .stale_timeline(channel, &ask, &Excluded::default())
+        .stale_timeline(channel, &ask, excluded)
         .await
         .filter(|copy| copy.checked_ms.is_some())
 }
@@ -7428,7 +7569,10 @@ fn spoken_ms(state: &AppState, ms: i64) -> String {
 
 /// One channel's part of [`activity`], from what this server holds once the waiting is over:
 /// `cached`, the message cache's copy, when [`activity`] found the window held in memory too
-/// shallow for the catch-up (or none); else that window.
+/// shallow for the catch-up (or none); else that window. `classification` is the view
+/// [`activity`] resolved before it asked the cache, where it resolved one (`#3468`); a
+/// channel answered from memory or from a waited-for read builds its own here, once
+/// there's a window to class.
 #[allow(clippy::too_many_arguments)]
 async fn channel_activity(
     state: &AppState,
@@ -7436,12 +7580,33 @@ async fn channel_activity(
     channel: ChannelInfo,
     began: tokio::time::Instant,
     reuse: std::time::Duration,
-    (lines, since_ms, unread_only): (u16, i64, bool),
+    (lines, since_ms, unread_only, include_system): (u16, i64, bool, bool),
     owner: &crate::owner::Owner,
     cached: Option<(crate::cache::sink::StaleTimeline, bool)>,
+    classification: Option<Result<crate::classification::Classification, OpError>>,
 ) -> ChannelActivity {
     let known = state.live.recent().snapshot(&channel.id);
     let fed = crate::recent::live_fed(state, &channel.id);
+    // A store that couldn't answer the classification is this channel's
+    // failure, in its own words (`#3468`). Answering it from whatever copy
+    // stands would show infrastructure as ordinary unread work exactly
+    // when something's already wrong, and failing the catch-up whole would
+    // lose every other channel to it.
+    let classification = match classification {
+        Some(Err(error)) => {
+            return ChannelActivity {
+                channel,
+                read: Err(error),
+                currency: Currency::Current,
+                as_of: None,
+                copied_at: None,
+                fed,
+                short: false,
+            };
+        }
+        Some(Ok(classification)) => Some(classification),
+        None => None,
+    };
     let now_ms = now_ms();
     // Said even while another read is running: "the last read failed" is the more useful of the
     // two things that are true.
@@ -7507,13 +7672,44 @@ async fn channel_activity(
     };
     let mut messages = messages;
     stamp(state, &mut messages);
-    crate::noise::filter_for(state, &channel.id)
+    // The window teaches the view before anything is counted (`#3468`), so a
+    // thread this very copy first proves, and one the owner joined in it,
+    // answer the same way here as on the page. The stamp comes before the
+    // noise judge, which reads the taught view: a placeholder in a thread
+    // this read surfaced counts as one, and a "Working…" inside
+    // infrastructure takes no noise kind at all.
+    let writes = Writes::for_caller(caller);
+    let classed = async {
+        let mut classification = match classification {
+            Some(classification) => classification,
+            None => classification_base(state, &channel.id, writes).await?,
+        };
+        teach_messages(state, &channel.id, &mut classification, &messages, writes).await?;
+        Ok::<_, OpError>(classification)
+    }
+    .await;
+    let classification = match classed {
+        Ok(classification) => classification,
+        Err(error) => {
+            return ChannelActivity {
+                channel,
+                read: Err(error),
+                currency: Currency::Current,
+                as_of: None,
+                copied_at: None,
+                fed,
+                short: false,
+            };
+        }
+    };
+    classification.stamp_messages(&mut messages);
+    noise_for(state, &channel.id, &classification)
         .await
         .mark(&mut messages);
     // `#649 voice-agent-tools` item 7: which are read here, as the page shows them. A store that
     // cannot say leaves every message unread, as the page would.
     let read_ids: std::collections::HashSet<MessageId> =
-        dismissed_within(state, caller, &channel.id, &messages, None)
+        dismissed_within(state, caller, &channel.id, &messages, Some(&classification))
             .await
             .unwrap_or_default()
             .into_iter()
@@ -7526,6 +7722,7 @@ async fn channel_activity(
         owner,
         &read_ids,
         unread_only,
+        include_system,
     );
     read.complete &= exact;
     ChannelActivity {
@@ -7541,6 +7738,7 @@ async fn channel_activity(
 
 /// What one channel's window holds inside an activity span. `whole` says the messages are the
 /// entire channel.
+#[allow(clippy::too_many_arguments)]
 fn window_activity(
     messages: Vec<Message>,
     whole: bool,
@@ -7549,15 +7747,39 @@ fn window_activity(
     owner: &crate::owner::Owner,
     read_ids: &std::collections::HashSet<MessageId>,
     unread_only: bool,
+    include_system: bool,
 ) -> WindowActivity {
     // The count is exact only when the read reached past the start of the window: either the
     // channel ran out, or its oldest fetched message is already older than the window. Otherwise
     // there may be more inside the window than this one fetch reached.
+    //
+    // Taken from the raw window, before the gate below (`#3468`): the scan is
+    // a fixed recent stretch either way, so hidden rows spend part of it and
+    // a channel can show fewer lines than it was asked for, while a scan
+    // that reached past the span still counts it whole. Whether the scan
+    // reached anything inside the span comes from the raw rows too, and
+    // it's the one other thing here that does. Everything after these lines
+    // follows the visible rows — the newest message, the noise, the owner's
+    // own, the count and the lines — because infrastructure left in any one
+    // of them would be reported as news through that one.
     let complete = whole
         || messages
             .first()
             .and_then(message_ms)
             .is_some_and(|ms| ms < since_ms);
+    // A message whose time cannot be read stands inside the window, as it
+    // does in the partition below.
+    let in_window = |m: &Message| message_ms(m).is_none_or(|ms| ms >= since_ms);
+    let reached_in_window = messages.iter().any(in_window);
+    // Unread never includes infrastructure (`#3468`), so `unread_only`
+    // leaves it out even where the caller asked to see it. Its marks are
+    // already gone from `read_ids`, which is exactly how it used to survive
+    // that filter and read as the newest unread thing in the channel.
+    let show_system = include_system && !unread_only;
+    let messages: Vec<Message> = messages
+        .into_iter()
+        .filter(|message| show_system || message.system.is_none())
+        .collect();
     let newest = messages
         .iter()
         .rev()
@@ -7568,11 +7790,9 @@ fn window_activity(
                 entry: summary::digest_entry(m, DEFAULT_SUMMARY_CHARS),
             })
         });
-    // A message whose time cannot be read is kept, as a time-range page keeps it: dropping it
-    // would make the channel sound quieter than it is.
     let (noise, mut kept): (Vec<Message>, Vec<Message>) = messages
         .into_iter()
-        .filter(|m| message_ms(m).is_none_or(|ms| ms >= since_ms))
+        .filter(|m| in_window(m))
         .partition(|m| m.placeholder());
     if unread_only {
         kept.retain(|m| !read_ids.contains(&m.id) && !m.bridge_warning);
@@ -7588,6 +7808,7 @@ fn window_activity(
         counted: kept.len(),
         complete,
         noise: noise.len(),
+        reached_in_window,
         newest,
         read: kept[skip..]
             .iter()
@@ -7815,9 +8036,13 @@ fn instant(value: Option<&str>) -> Result<Option<i64>, OpError> {
 
 /// One step of a walk: a page that knows it is a page. Read scope.
 ///
-/// Unfiltered by class (`#3453`), as [`timeline`] is; the `/page` route filters
-/// what it serves, and the MCP read that calls this directly waits for its own
-/// slice.
+/// Unfiltered by class (`#3453`), as [`timeline`] is. Both callers that serve
+/// a step class it themselves, which is what keeps the cursors raw: the
+/// `/page` route drops transcripts always and infrastructure while it's
+/// hidden, while MCP's `read_page` asks about system traffic alone
+/// (`#3468`), so a trace root still stands there. That split is chosen, not
+/// an accident of which door a caller used — a transcript is work the owner
+/// asked an agent to do, and this slice is about infrastructure.
 ///
 /// `caller` is the scope of whoever asked, as for [`messages`].
 ///
@@ -8147,11 +8372,14 @@ async fn cached_page(
     since: Option<i64>,
     limit: u16,
 ) -> Option<Page> {
+    // An empty set, as the window above takes one: the page's cursors are
+    // raw and its caller classes the step (`#3468`).
     let copy = cached_view(
         state,
         &channel.id,
         crate::threads::TimelineView::Main,
         usize::from(MAX_PAGE) + 1,
+        &Excluded::default(),
     )
     .await?;
     let mut messages = copy.messages;
@@ -8703,9 +8931,12 @@ pub struct MessageCount {
     ///
     /// A count since an instant on a provider that reads by time reads only that window
     /// ([`count_range`]), so this and [`MessageCount::newest_seen`] are then the oldest and newest
-    /// messages inside it.
+    /// messages inside it. Raw on every path (`#3468`), as a page's cursors are: either end may be
+    /// a placeholder or a hidden system row, because it's where the walk got to rather than a
+    /// message the count claimed, and moving it to a visible row would leave a stretch no walk
+    /// could get past.
     pub oldest_seen: Option<MessageId>,
-    /// Newest message the walk started from.
+    /// Newest message the walk started from, raw as [`MessageCount::oldest_seen`] is.
     pub newest_seen: Option<MessageId>,
     /// Messages the walk passed that the owner's noise rules call read, and so did NOT count.
     /// `#196 auto-read-noise`.
@@ -8721,21 +8952,67 @@ pub struct MessageCount {
 /// A message the owner's noise rules call read is not counted — "how many messages since this
 /// morning" asked of a channel where a third are `Working…` placeholders should not answer with
 /// the placeholders — and [`MessageCount::noise`] says how many were passed over. The cap bounds
-/// what the walk READS, placeholders included, because it is a ceiling on requests: a channel of
+/// what the walk can SEE, placeholders included, because it is a ceiling on requests: a channel of
 /// nothing but placeholders must not be walked to its first message.
+///
+/// Hidden system traffic is the exception (`#3468`), on all three counting
+/// paths. It isn't counted and it doesn't spend the cap, since a retain
+/// after the walk would leave `at_least` standing for a channel the walk
+/// actually exhausted and would send a span one weekly root over the cap
+/// upstream for nothing. Placeholders go on spending it, because they're
+/// messages this reader may see that the owner's rules happen to call read.
+/// Requests stay bounded anyway: a native range count has its step bound,
+/// the page walk now has one of its own, and the cache path gets that same
+/// allowance of enlargements past hidden rows, so only a stretch of
+/// infrastructure deep enough to spend them all still goes upstream.
+/// `include_system` counts infrastructure where it stands, and shown rows
+/// spend the cap like any others. Transcripts count as they always did.
 ///
 /// # Errors
 ///
-/// [`OpError::UnknownChannel`], [`OpError::InvalidRange`] for an unparseable `since`, or
-/// [`OpError::Chat`].
+/// [`OpError::UnknownChannel`], [`OpError::InvalidRange`] for an unparseable `since`,
+/// [`OpError::Chat`], or the store's own error where a configured store can't
+/// answer the classification.
 pub async fn count(
     state: &AppState,
     caller: crate::auth::Scope,
     channel_id: &str,
     since: Option<&str>,
     cap: Option<u32>,
+    include_system: bool,
 ) -> Result<MessageCount, OpError> {
-    count_within(state, caller, channel_id, since, None, cap).await
+    count_within(state, caller, channel_id, since, None, cap, include_system).await
+}
+
+/// How many of `messages` a count counts, and how many of them are
+/// placeholders it passed over, under `classification` (`#3468`).
+///
+/// Taken over everything a walk has seen so far each time, rather than added
+/// up per batch, because a later batch can change what an earlier one was:
+/// the root below a reply classes that reply, and an owner's reply surfaces
+/// a thread the walk had already left out. The noise filter takes the taught
+/// view as well, so a shown envelope is a message rather than a placeholder
+/// and a placeholder in a thread this walk surfaced counts as one.
+fn count_rows<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+    classification: &crate::classification::Classification,
+    noise_base: &crate::noise::NoiseFilter,
+    include_system: bool,
+) -> (usize, usize) {
+    let noise = noise_with(noise_base.clone(), classification);
+    let mut counted = 0;
+    let mut placeholders = 0;
+    for message in messages {
+        if !include_system && classification.is_system_message(message) {
+            continue;
+        }
+        if placeholder_under(message, classification, &noise) {
+            placeholders += 1;
+        } else {
+            counted += 1;
+        }
+    }
+    (counted, placeholders)
 }
 
 /// [`count`], optionally over the last `hours` on this server's clock instead of since an instant.
@@ -8756,6 +9033,7 @@ pub async fn count_within(
     since: Option<&str>,
     hours: Option<u64>,
     cap: Option<u32>,
+    include_system: bool,
 ) -> Result<MessageCount, OpError> {
     let channel = allowed(state, channel_id).await?;
     let since = match hours {
@@ -8764,65 +9042,142 @@ pub async fn count_within(
         Some(hours) => Some(hours_before(hours, now_ms())?),
     };
     let cap = state.effective_count_cap(cap);
+    let ceiling = usize::try_from(cap).unwrap_or(usize::MAX);
 
     let filter = crate::noise::filter_for(state, &channel.id).await;
+    // One classification for the whole count, whichever path answers it
+    // (`#3468`): a range count that declines hands the walk a view its own
+    // steps already taught, and without a store a fresh one would forget a
+    // title only those steps proved.
+    let writes = Writes::for_caller(caller);
+    let mut classification = classification_base(state, &channel.id, writes).await?;
     // `#649 voice-agent-tools`: a voice agent's count since an instant, from the message cache when
     // its coverage proves every message from that instant to the newest it holds, and the count
     // fits under the cap. Exact only up to the cache's newest listing, so it is said with an as-of
     // (`MessageCount::as_of`).
     if let (true, Some(from)) = (tool_read(), since) {
-        if let Some(copy) = cached_view(
-            state,
-            &channel.id,
-            crate::threads::TimelineView::Main,
-            usize::try_from(cap).unwrap_or(usize::MAX).saturating_add(1),
-        )
-        .await
-        {
+        // The cap, plus the row below the span that proves the copy reaches
+        // past it, is only the first ask (`#3468`). Hidden rows in that
+        // stretch spend none of the cap, so a span holding exactly the cap
+        // beside one weekly root needs one more raw row than the span
+        // itself, and asking the copy once sent that count to a provider
+        // that may be refusing reads while the copy held the whole answer.
+        // Each copy teaches the one classification, and the next ask grows
+        // by the hidden rows the span has shown so far, which is the same
+        // thing the other two paths do when their next step asks only for
+        // the visible ceiling that remains.
+        //
+        // The bound is theirs too: the first ask, then [`MAX_COUNT_STEPS`]
+        // enlargements, the allowance a range count gets for steps that
+        // bring it nothing it can count and a page walk gets past the
+        // batches its cap needs. No enlargement adds more than the cap plus
+        // one to the ask, so the rows asked for are bounded besides the
+        // asks themselves, and a channel that's infrastructure all the way down
+        // falls through to the provider's own bounded walk rather than
+        // being read to its first message here.
+        let mut want = ceiling.saturating_add(1);
+        for _ in 0..=MAX_COUNT_STEPS {
+            // An empty set: Main's rows are raw either way, and this count
+            // serves neither the copy's thread counts nor its doubt.
+            let Some(copy) = cached_view(
+                state,
+                &channel.id,
+                crate::threads::TimelineView::Main,
+                want,
+                &Excluded::default(),
+            )
+            .await
+            else {
+                break;
+            };
+            // Raw, and it has to be: whether the copy reaches past the span
+            // is a fact about the stretch it holds, not about what this
+            // reader may see in it (`#3468`). The ask is what grows past
+            // hidden rows; the proof itself never moves to a visible row.
             let reaches = copy
                 .messages
                 .first()
                 .and_then(message_ms)
                 .is_some_and(|ms| ms < from);
+            // The whole copy teaches the view on every ask, the row below
+            // the span included where there is one: it's often the root that
+            // classes a reply inside the span, and a copy that doesn't
+            // reach yet still holds the titles that say which of its rows
+            // were hidden ones to grow past. Surfacing rides along, so a
+            // thread an owner's reply brings back stops being hidden here
+            // rather than in some later read.
+            teach_messages(
+                state,
+                &channel.id,
+                &mut classification,
+                &copy.messages,
+                writes,
+            )
+            .await?;
             let newest = copy.messages.last().and_then(message_ms);
             let in_span: Vec<&Message> = copy
                 .messages
                 .iter()
                 .filter(|m| message_ms(m).is_none_or(|ms| ms >= from))
                 .collect();
-            let fits = in_span.len() <= usize::try_from(cap).unwrap_or(usize::MAX);
-            if reaches && fits {
-                // Exact only when the coverage shows no stretch of the span missing; otherwise a
-                // lower bound, said as one.
-                let proven = match newest {
-                    Some(newest) => {
-                        cache_covers(state, &channel.id, from, newest.saturating_add(1)).await
-                    }
-                    None => false,
-                };
-                let noise = in_span.iter().filter(|m| filter.is_placeholder(m)).count();
-                drop(refresh_behind(state, caller, &channel.id));
-                crate::cache_first::note(crate::cache_first::Source::CacheFirst);
-                return Ok(MessageCount {
-                    counted: in_span.len() - noise,
-                    at_least: !proven,
-                    cap,
-                    oldest_seen: in_span.first().map(|m| m.id.clone()),
-                    newest_seen: in_span.last().map(|m| m.id.clone()),
-                    noise,
-                    as_of: copy.checked_ms.map(crate::clock::iso_from_ms),
-                    channel,
-                });
+            let (counted, noise) = count_rows(
+                in_span.iter().copied(),
+                &classification,
+                &filter,
+                include_system,
+            );
+            if reaches {
+                if counted + noise <= ceiling {
+                    // Exact only when the coverage shows no stretch of the span missing; otherwise a
+                    // lower bound, said as one.
+                    let proven = match newest {
+                        Some(newest) => {
+                            cache_covers(state, &channel.id, from, newest.saturating_add(1)).await
+                        }
+                        None => false,
+                    };
+                    drop(refresh_behind(state, caller, &channel.id));
+                    crate::cache_first::note(crate::cache_first::Source::CacheFirst);
+                    return Ok(MessageCount {
+                        counted,
+                        at_least: !proven,
+                        cap,
+                        oldest_seen: in_span.first().map(|m| m.id.clone()),
+                        newest_seen: in_span.last().map(|m| m.id.clone()),
+                        noise,
+                        as_of: copy.checked_ms.map(crate::clock::iso_from_ms),
+                        channel,
+                    });
+                }
+                break;
             }
+            // Nothing older is worth asking for once the span is already
+            // over the cap in rows this reader may see, placeholders
+            // included — the provider's walk is what says `at_least` there,
+            // and shown infrastructure reaches this on the first ask,
+            // since it spends the cap where it stands. A copy at the
+            // channel's start, or short of the ask, isn't asked again
+            // either; it has no older stretch this path may use.
+            if counted + noise > ceiling || copy.reaches_start || copy.messages.len() < want {
+                break;
+            }
+            let hidden = in_span.len().saturating_sub(counted + noise);
+            let next = ceiling.saturating_add(1).saturating_add(hidden);
+            if next <= want {
+                break;
+            }
+            want = next;
         }
     }
     // `#208 persistent-cache`. Begun before anything goes upstream: a count by range reads, and
-    // the walk such a count falls back to, are one ask.
+    // the walk such a count falls back to, are one ask. An empty set, because the shadow compares
+    // the copy against what upstream actually returned, and the gate is this count's to apply to
+    // both sides or neither.
     let shadow = state.message_cache.shadow(
         &channel.id,
         Ask::Count {
             since_ms: since,
-            cap: usize::try_from(cap).unwrap_or(usize::MAX),
+            cap: ceiling,
         },
         &Excluded::default(),
         || crate::recent::live_fed(state, &channel.id),
@@ -8831,8 +9186,18 @@ pub async fn count_within(
     let keep_walk = fill.is_some() || shadow.is_some();
     if let Some(from) = since {
         if state.chat.read_caps(&channel.id).range == crate::chat::Support::Native {
-            if let Some(ranged) =
-                count_range(state, &channel, from, cap, &filter, keep_walk).await?
+            if let Some(ranged) = count_range(
+                state,
+                &channel,
+                from,
+                cap,
+                &filter,
+                keep_walk,
+                &mut classification,
+                writes,
+                include_system,
+            )
+            .await?
             {
                 if let Some(shadow) = shadow {
                     shadow.compare(Upstream::of(&ranged.read, ranged.count.at_least));
@@ -8846,15 +9211,29 @@ pub async fn count_within(
     }
 
     let stride = crate::discord::http::DISCORD_MAX_LIMIT;
+    // The walk needs a bound on requests now that hidden rows don't spend
+    // the cap (`#3468`): a channel that's infrastructure all the way down
+    // would otherwise be walked to its first message, which is the thing
+    // the cap exists to prevent. The judgment here is the batches the cap
+    // itself needs, plus the same allowance a native range count gets for
+    // steps that bring it nothing it can count. That's generous beside any
+    // real channel — a weekly thread is a root and a few envelopes, not
+    // sixteen pages of them — and it still ends, with `at_least` saying the
+    // bound is what stopped it rather than the channel running out.
+    let max_batches = ceiling.div_ceil(usize::from(stride)) + MAX_COUNT_STEPS;
     let mut counted: usize = 0;
     let mut at_least = false;
     let mut oldest_seen: Option<MessageId> = None;
     let mut newest_seen: Option<MessageId> = None;
     let mut before: Option<MessageId> = None;
     let mut noise: usize = 0;
+    // Everything the walk read, in range or not. The shadow and the fill want
+    // the walk whole, and the recount wants it too: a root below the span
+    // classes a reply inside it, and an owner's reply there surfaces the
+    // thread, so neither can be thrown away with the batch that brought it.
     let mut walked: Vec<Message> = Vec::new();
 
-    loop {
+    for batch_number in 0..max_batches {
         let batch = state
             .chat
             .fetch_page(&channel.id, stride, before.as_ref(), None)
@@ -8862,36 +9241,41 @@ pub async fn count_within(
         if batch.is_empty() {
             break;
         }
-        if keep_walk {
-            walked.extend_from_slice(&batch);
-        }
         if newest_seen.is_none() {
             newest_seen = batch.last().map(|m| m.id.clone());
         }
         // Oldest first, so the front of the batch is the far end of the walk.
         let oldest = batch.first().expect("non-empty").clone();
         let exhausted = batch.len() < usize::from(stride);
-
-        let in_range: Vec<&Message> = match since {
-            None => batch.iter().collect(),
+        let in_batch = match since {
+            None => batch.len(),
             Some(from) => batch
                 .iter()
                 .filter(|m| message_ms(m).is_none_or(|ms| ms >= from))
-                .collect(),
+                .count(),
         };
-        let kept = in_range.len();
-        let placeholders = in_range.iter().filter(|m| filter.is_placeholder(m)).count();
-        counted += kept - placeholders;
-        noise += placeholders;
+        walked.extend_from_slice(&batch);
+        teach_messages(state, &channel.id, &mut classification, &batch, writes).await?;
+        // Surfacing over the whole walk as well, since a walk going backwards
+        // meets an owner's reply before the root that classes its thread.
+        surface_owner_replies(state, &channel.id, &mut classification, &walked, writes).await?;
+        (counted, noise) = count_rows(
+            walked
+                .iter()
+                .filter(|m| since.is_none_or(|from| message_ms(m).is_none_or(|ms| ms >= from))),
+            &classification,
+            &filter,
+            include_system,
+        );
         oldest_seen = Some(oldest.id.clone());
 
         // Stop as soon as the walk has passed the `since` boundary: everything older is outside
         // the question, and continuing would spend requests to count nothing.
-        let passed_since = since.is_some() && kept < batch.len();
+        let passed_since = since.is_some() && in_batch < batch.len();
         if passed_since || exhausted {
             break;
         }
-        if counted + noise >= usize::try_from(cap).unwrap_or(usize::MAX) {
+        if counted + noise >= ceiling || batch_number + 1 >= max_batches {
             at_least = true;
             break;
         }
@@ -8916,7 +9300,10 @@ pub async fn count_within(
     })
 }
 
-/// Most range reads one [`count_range`] makes before it answers with a lower bound.
+/// Most range reads one [`count_range`] makes before it answers with a lower
+/// bound, and the allowance the other two counting paths take from it
+/// (`#3468`): batches past the ones a page walk's cap needs, and
+/// enlargements of a cache ask past hidden rows.
 const MAX_COUNT_STEPS: usize = 16;
 
 /// [`count_within`] since an instant, on a provider that reads by time itself
@@ -8926,8 +9313,16 @@ const MAX_COUNT_STEPS: usize = 16;
 /// the provider PROVES the window has nothing more ([`crate::chat::RangeRead::exhausted`]) or the
 /// cap stops it. Nothing older than `since_ms` is ever read, so a count since this morning costs
 /// what this morning holds rather than a walk back past it. `newest_seen` and `oldest_seen` are
-/// the newest and oldest messages read inside the window. The count is exact only on that proof:
+/// the newest and oldest messages read inside the window, raw. The count is exact only on that proof:
 /// a provider that stops without one leaves `at_least` set, as the cap does.
+///
+/// Each step teaches the caller's one classification and the count is taken
+/// again over everything read so far (`#3468`), so the next step asks for
+/// the visible ceiling that remains. Hidden rows can still spend
+/// [`MAX_COUNT_STEPS`] — that bound is on requests, and it's the one thing
+/// keeping a window of pure infrastructure from costing without limit — so
+/// a count they crowded out stays a lower bound rather than claiming a
+/// total it never reached.
 ///
 /// `None` when a step answered from a copy the provider could not bring up to date
 /// ([`crate::chat::RangeRead::as_of`]): such a count could miss what was said since, so the caller
@@ -8936,6 +9331,7 @@ const MAX_COUNT_STEPS: usize = 16;
 /// proves nothing, and the caller counts the way it always did.
 ///
 /// With `keep`, every message the reads returned is kept with the count ([`Ranged::read`]).
+#[allow(clippy::too_many_arguments)]
 async fn count_range(
     state: &AppState,
     channel: &ChannelInfo,
@@ -8943,6 +9339,9 @@ async fn count_range(
     cap: u32,
     filter: &crate::noise::NoiseFilter,
     keep: bool,
+    classification: &mut crate::classification::Classification,
+    writes: Writes,
+    include_system: bool,
 ) -> Result<Option<Ranged>, OpError> {
     let ceiling = usize::try_from(cap).unwrap_or(usize::MAX);
     let range = crate::chat::TimeRange {
@@ -8954,7 +9353,7 @@ async fn count_range(
     let mut cursor: Option<String> = None;
     let mut at_least = true;
     let mut exhausted = false;
-    let mut kept: Vec<Message> = Vec::new();
+    let mut seen: Vec<Message> = Vec::new();
     for _ in 0..MAX_COUNT_STEPS {
         let want = u16::try_from(ceiling.saturating_sub(counted + noise))
             .unwrap_or(u16::MAX)
@@ -8971,24 +9370,21 @@ async fn count_range(
             )
             .await?;
         if read.as_of.is_some() || read.emulated {
+            // Not taught: the walk that takes over reads this stretch again
+            // for itself, and a copy the provider couldn't bring up to date
+            // shouldn't class anything on its way out.
             return Ok(None);
         }
-        if keep {
-            kept.extend_from_slice(&read.messages);
-        }
+        seen.extend_from_slice(&read.messages);
         if newest_seen.is_none() {
             newest_seen = read.messages.last().map(|m| m.id.clone());
         }
         if let Some(oldest) = read.messages.first() {
             oldest_seen = Some(oldest.id.clone());
         }
-        let placeholders = read
-            .messages
-            .iter()
-            .filter(|m| filter.is_placeholder(m))
-            .count();
-        counted += read.messages.len() - placeholders;
-        noise += placeholders;
+        teach_messages(state, &channel.id, classification, &read.messages, writes).await?;
+        surface_owner_replies(state, &channel.id, classification, &seen, writes).await?;
+        (counted, noise) = count_rows(seen.iter(), classification, filter, include_system);
         if read.exhausted {
             at_least = false;
             exhausted = true;
@@ -9013,7 +9409,7 @@ async fn count_range(
             noise,
             as_of: None,
         },
-        read: kept,
+        read: if keep { seen } else { Vec::new() },
         exhausted,
     }))
 }
@@ -9035,9 +9431,19 @@ struct Ranged {
 /// Returns the resolution and how many messages were searched, so a caller can honestly say "I
 /// only looked at the last twenty". `caller` is the scope of whoever asked, as for [`messages`].
 ///
+/// The window is a fixed recent scan (`#3468`), so hidden system traffic
+/// spends part of it; the gate stands after the read and before the
+/// placeholder drop and the ranking all the same, which is what keeps a
+/// definition envelope from being the best match, an alternative, or part
+/// of the searched count. `include_system` makes it an ordinary candidate
+/// again, marked on the message it returns. Transcripts stay searchable on
+/// the terms they already were.
+///
 /// # Errors
 ///
-/// [`OpError::EmptyQuery`] for a blank query, plus the errors of [`messages`].
+/// [`OpError::EmptyQuery`] for a blank query, plus the errors of [`messages`]
+/// and the store's own where a configured store can't answer the
+/// classification.
 pub async fn resolve(
     state: &AppState,
     caller: crate::auth::Scope,
@@ -9045,6 +9451,7 @@ pub async fn resolve(
     query: &str,
     limit: Option<u16>,
     max_alternatives: Option<u16>,
+    include_system: bool,
 ) -> Result<(ChannelInfo, Resolution, usize), OpError> {
     let info = allowed(state, channel_id).await?;
     if query.trim().is_empty() {
@@ -9054,7 +9461,7 @@ pub async fn resolve(
     // `#649 voice-agent-tools`: a voice agent's search is made over the message cache's copy at once,
     // with the recent read behind it.
     let cached = if tool_read() {
-        cached_window(state, &info.id, limit)
+        cached_window(state, &info.id, limit, &Excluded::default())
             .await
             .filter(|copy| !copy.messages.is_empty())
     } else {
@@ -9085,11 +9492,17 @@ pub async fn resolve(
         (None, None) => state.chat.fetch_recent(&info.id, limit).await?,
     };
     stamp(state, &mut messages);
+    // Classed here rather than judged for noise from the store alone
+    // (`#3468`): `classify_messages` marks noise from the taught view, so a
+    // title-only envelope isn't dropped as a placeholder by accident and a
+    // placeholder in a thread this read surfaced doesn't stay a candidate.
+    let classification =
+        classify_messages(state, &info.id, &mut messages, Writes::for_caller(caller)).await?;
+    let excluded = classification.excluded_system(include_system);
+    messages.retain(|message| !excluded.excludes_message(message));
     // `#196 auto-read-noise`. A placeholder is never the message somebody is describing, and one
     // that happened to share a word with the description would be a confident wrong answer. A
     // bridge warning plainly can be the message described (`#3401`), so it stays searchable.
-    let noise = crate::noise::filter_for(state, &info.id).await;
-    noise.mark(&mut messages);
     messages.retain(|message| !message.placeholder());
     let max_alternatives = usize::from(max_alternatives.unwrap_or(3)).min(10);
     let resolution = retrieval::resolve(state.ranker.as_ref(), &messages, query, max_alternatives);
@@ -13089,9 +13502,26 @@ pub const MAX_RECAP_CONTEXT_THREADS: usize = 25;
 /// and left out, as in [`digest`]. Each remaining message is tagged from the channel's
 /// dismissal set, and a thread whose root predates the window gets its opening fetched: the
 /// root plus its first [`crate::recap::CONTEXT_REPLIES`] replies before the window, with the
-/// count of the replies still hidden. A store that is not configured annotates nothing —
-/// every message UNREAD, no read mark — rather than refusing, because the window itself is
-/// the answer.
+/// count of the replies still hidden. A store that is not configured annotates no read state —
+/// every ordinary message UNREAD, no read mark — rather than refusing, because the window
+/// itself is the answer; a title still classes its thread there, as it does everywhere.
+///
+/// System traffic joins the slice with a flag of its own (`#3468`), since a
+/// recap isn't Discuss: somebody reading a whole day of chat may ask to see
+/// the weekly exchange in it, marked and carrying no read state, and by
+/// default they aren't shown it at all. One classification travels through
+/// whichever walk answers, taught every page before its summaries are
+/// discarded — a forum thread's name stands in one and nowhere else — and
+/// [`MAX_RECAP_MESSAGES`] is judged against the de-duplicated in-window rows
+/// this reader may see, placeholders included, so hidden infrastructure
+/// can't truncate a window it isn't in. The page bounds stay raw, because
+/// they bound requests. Openings are fetched only for threads still visible
+/// at that point, and then they teach the view and the window is gated
+/// again: an opening is often the first read to reach a pre-window weekly
+/// root, and without the second gate its in-window replies would stand
+/// ordinary beside the root that just proved them infrastructure. The fill
+/// behind a pending answer isn't gated at all, since what the copy should
+/// hold doesn't depend on who asked.
 ///
 /// # Errors
 ///
@@ -13104,6 +13534,7 @@ pub async fn recap(
     channel_id: &str,
     since_ms: i64,
     until_ms: i64,
+    include_system: bool,
 ) -> Result<crate::recap::RecapResponse, OpError> {
     use crate::threads::{TimelineRequest, TimelineView};
     let channel = allowed(state, channel_id).await?;
@@ -13119,8 +13550,16 @@ pub async fn recap(
     // window is still owed a fill) and no provider read begins on this request. With
     // no cache open there is no copy to answer from, and the walk below is the read.
     if state.message_cache.cache_open() {
-        return recap_from_cache(state, caller, channel, since_ms, until_ms).await;
+        return recap_from_cache(state, caller, channel, since_ms, until_ms, include_system).await;
     }
+    let writes = Writes::for_caller(caller);
+    let mut classification = classification_base(state, &channel.id, writes).await?;
+    let noise_base = crate::noise::filter_for(state, &channel.id).await;
+    // Every row the walk read, in window or not (`#3468`). A walk going
+    // backwards meets an owner's reply before the root that classes its
+    // thread, and there's no copy here whose held replies could re-derive
+    // the surfacing, so the rows themselves have to stay in hand.
+    let mut seen: Vec<Message> = Vec::new();
     // The flat timeline walked backwards. A backend with no thread timelines refuses it; such
     // a channel has no thread replies to interleave, so its own messages are the whole window
     // and the `/page` range walk answers instead.
@@ -13138,6 +13577,20 @@ pub async fn recap(
                 limit: MAX_PAGE,
             };
             let (_, page) = timeline(state, caller, channel_id, &request).await?;
+            // Before the summaries are discarded with the page (`#3468`): a
+            // forum thread's held name stands in one and nowhere else, so a
+            // walk that kept only messages could never class it.
+            teach_request_page(
+                state,
+                &channel.id,
+                &mut classification,
+                &request,
+                &page,
+                writes,
+            )
+            .await?;
+            seen.extend_from_slice(&page.messages);
+            surface_owner_replies(state, &channel.id, &mut classification, &seen, writes).await?;
             if page.messages.is_empty() {
                 finished = true;
                 break;
@@ -13149,7 +13602,7 @@ pub async fn recap(
                 .min()
                 .is_some_and(|oldest| oldest < since_ms);
             held.extend(page.messages.into_iter().filter(in_window));
-            if held.len() >= MAX_RECAP_MESSAGES {
+            if recap_cap_count(&held, &classification, include_system) >= MAX_RECAP_MESSAGES {
                 truncated = true;
                 break;
             }
@@ -13197,8 +13650,21 @@ pub async fn recap(
                     },
                 )
                 .await?;
+                // A `/page` step carries no summaries, so its messages are
+                // what teach the view (`#3468`).
+                teach_messages(
+                    state,
+                    &channel.id,
+                    &mut classification,
+                    &step.messages,
+                    writes,
+                )
+                .await?;
+                seen.extend_from_slice(&step.messages);
+                surface_owner_replies(state, &channel.id, &mut classification, &seen, writes)
+                    .await?;
                 held.extend(step.messages);
-                if held.len() >= MAX_RECAP_MESSAGES {
+                if recap_cap_count(&held, &classification, include_system) >= MAX_RECAP_MESSAGES {
                     truncated = true;
                     break;
                 }
@@ -13227,7 +13693,10 @@ pub async fn recap(
     // one flat page reads), so a thread rooted before the window can silently lose its
     // in-window replies. Sweep the threads view for threads active in the window and read
     // each one's timeline, merging whatever the flat walk missed. A backend that refuses
-    // thread reads has no replies to lose and keeps the flat answer alone.
+    // thread reads has no replies to lose and keeps the flat answer alone. A thread the
+    // summaries class as system is read all the same (`#3468`), unlike the held copy's
+    // sweep: there's no copy here whose held replies could say whether the owner joined
+    // it, so skipping it would hide a thread they had.
     {
         use crate::threads::{TimelineRequest as SweepRequest, TimelineView as SweepView};
         let mut active: Vec<String> = Vec::new();
@@ -13250,6 +13719,17 @@ pub async fn recap(
                 }
                 Err(error) => return Err(error),
             };
+            teach_request_page(
+                state,
+                &channel.id,
+                &mut classification,
+                &request,
+                &page,
+                writes,
+            )
+            .await?;
+            seen.extend_from_slice(&page.messages);
+            surface_owner_replies(state, &channel.id, &mut classification, &seen, writes).await?;
             let mut oldest_activity: Option<i64> = None;
             for summary in &page.threads {
                 if let Some(ms) = crate::clock::instant_ms(&summary.updated_at) {
@@ -13286,6 +13766,18 @@ pub async fn recap(
                     }
                     Err(error) => return Err(error),
                 };
+                teach_request_page(
+                    state,
+                    &channel.id,
+                    &mut classification,
+                    &request,
+                    &page,
+                    writes,
+                )
+                .await?;
+                seen.extend_from_slice(&page.messages);
+                surface_owner_replies(state, &channel.id, &mut classification, &seen, writes)
+                    .await?;
                 let reached_start = page
                     .messages
                     .iter()
@@ -13293,7 +13785,7 @@ pub async fn recap(
                     .min()
                     .is_some_and(|oldest| oldest < since_ms);
                 held.extend(page.messages.into_iter().filter(in_window));
-                if held.len() >= MAX_RECAP_MESSAGES {
+                if recap_cap_count(&held, &classification, include_system) >= MAX_RECAP_MESSAGES {
                     truncated = true;
                     break;
                 }
@@ -13307,21 +13799,15 @@ pub async fn recap(
             }
         }
     }
-    let (visible, dismissed, read_mark, noise) =
-        recap_visible(state, caller, &channel, held).await?;
+    // The first gate decides only whose opening is worth fetching
+    // (`#3468`); the window is gated again once the openings have taught
+    // the view, so nothing here is the answer yet.
+    let (candidates, _) = recap_gate(state, &held, &classification, &noise_base, include_system);
     // The openings of threads whose root predates the window.
-    let mut threads: Vec<String> = Vec::new();
-    for message in &visible {
-        if let Some(thread) = &message.thread {
-            if !threads.contains(&thread.id) {
-                threads.push(thread.id.clone());
-            }
-        }
-    }
-    let mut contexts: std::collections::BTreeMap<String, crate::recap::ThreadContext> =
-        std::collections::BTreeMap::new();
+    let threads = recap_threads(&candidates);
+    let mut openings: Vec<(String, Vec<Message>, bool)> = Vec::new();
     for thread_id in threads.iter().take(MAX_RECAP_CONTEXT_THREADS) {
-        let has_root = visible.iter().any(|message| {
+        let has_root = candidates.iter().any(|message| {
             message
                 .thread
                 .as_ref()
@@ -13353,6 +13839,16 @@ pub async fn recap(
                 }
                 Err(error) => return Err(error),
             };
+            teach_request_page(
+                state,
+                &channel.id,
+                &mut classification,
+                &request,
+                &page,
+                writes,
+            )
+            .await?;
+            seen.extend_from_slice(&page.messages);
             let has_more = page.has_more;
             all.extend(page.messages);
             if !has_more {
@@ -13371,49 +13867,169 @@ pub async fn recap(
         if !walk_finished {
             walk_truncated = true;
         }
-        contexts.insert(
-            thread_id.clone(),
-            thread_context_from(all, since_ms, walk_truncated),
-        );
+        openings.push((thread_id.clone(), all, walk_truncated));
     }
-    Ok(assemble_recap(
-        channel, since_ms, until_ms, visible, dismissed, read_mark, noise, truncated, false, None,
-        contexts, threads,
-    ))
+    // Over the whole walk once more, openings included (`#3468`): an owner's
+    // reply in the window surfaces a thread whose weekly root only its
+    // opening reached, and the reverse holds too.
+    surface_owner_replies(state, &channel.id, &mut classification, &seen, writes).await?;
+    let contexts = recap_contexts(state, openings, &classification, &noise_base, since_ms);
+    recap_finish(
+        state,
+        caller,
+        channel,
+        since_ms,
+        until_ms,
+        &held,
+        contexts,
+        &classification,
+        &noise_base,
+        include_system,
+        truncated,
+        false,
+        None,
+    )
+    .await
 }
 
-/// A recap window's held messages made visible: sorted, de-duplicated, noise left
-/// out and counted, each tagged source (dismissals plus own-read) and the read mark
-/// read. Shared by the upstream walk and the held-copy answer (`#2280` S3).
-async fn recap_visible(
+/// How many de-duplicated rows of `held` [`MAX_RECAP_MESSAGES`] is judged
+/// against (`#3468`): the ones this reader may see, placeholders included.
+///
+/// De-duplicated because the flat walk and a thread sweep bring the same
+/// reply twice, and counting it twice truncated a window at half its size
+/// wherever the two overlapped. Placeholders stay in, as they stay in a
+/// count's cap, because they're rows the walk read that the owner's rules
+/// happen to call read; hidden infrastructure doesn't, or a weekly exchange
+/// would cut short a window it isn't shown in.
+fn recap_cap_count(
+    held: &[Message],
+    classification: &crate::classification::Classification,
+    include_system: bool,
+) -> usize {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    held.iter()
+        .filter(|message| seen.insert(message.id.as_str()))
+        .filter(|message| include_system || !classification.is_system_message(message))
+        .count()
+}
+
+/// A recap window gated under `classification` (`#3468`): sorted,
+/// de-duplicated, stamped and noise-marked, hidden infrastructure left out
+/// and placeholders counted beside what's left.
+///
+/// The held copy's rows arrive unstamped and unmarked, as the cache holds
+/// them, and nothing here used to prepare them — a cached recap printed
+/// placeholders its own noise count never saw, with no spoken time or
+/// prepared body on any row. Classing the window is what puts the stamp in
+/// the one place both walks share, so the copy and the provider now answer
+/// the same window the same way. The classification stamps first and noise
+/// reads the taught view, for the reason [`classify_messages`] gives.
+fn recap_gate(
     state: &AppState,
-    caller: crate::auth::Scope,
-    channel: &ChannelInfo,
-    mut held: Vec<Message>,
-) -> Result<
-    (
-        Vec<Message>,
-        std::collections::HashSet<MessageId>,
-        Option<crate::recap::RecapReadMark>,
-        usize,
-    ),
-    OpError,
-> {
+    held: &[Message],
+    classification: &crate::classification::Classification,
+    noise_base: &crate::noise::NoiseFilter,
+    include_system: bool,
+) -> (Vec<Message>, usize) {
+    let mut held = held.to_vec();
     held.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     held.dedup_by(|next, kept| next.id == kept.id);
-    let noise = held.iter().filter(|message| message.placeholder()).count();
-    let visible: Vec<Message> = held
+    stamp(state, &mut held);
+    classification.stamp_messages(&mut held);
+    noise_with(noise_base.clone(), classification).mark(&mut held);
+    let held: Vec<Message> = held
         .into_iter()
-        .filter(|message| !message.placeholder())
+        .filter(|message| include_system || message.system.is_none())
         .collect();
-    let own = crate::own_read::settle(state, caller, &channel.id, &visible, None).await;
-    let mut dismissed: std::collections::HashSet<MessageId> =
-        match state.store.dismissals(&channel.id).await {
-            Ok(ids) => ids.into_iter().collect(),
-            Err(crate::store::StoreError::Unavailable(_)) => std::collections::HashSet::new(),
-            Err(error) => return Err(error.into()),
-        };
-    dismissed.extend(own);
+    let noise = held.iter().filter(|message| message.placeholder()).count();
+    (
+        held.into_iter()
+            .filter(|message| !message.placeholder())
+            .collect(),
+        noise,
+    )
+}
+
+/// The threads `visible` stands in, in the order it first meets them.
+fn recap_threads(visible: &[Message]) -> Vec<String> {
+    let mut threads: Vec<String> = Vec::new();
+    for message in visible {
+        if let Some(thread) = &message.thread {
+            if !threads.contains(&thread.id) {
+                threads.push(thread.id.clone());
+            }
+        }
+    }
+    threads
+}
+
+/// Thread openings as contexts, stamped and marked from the taught view
+/// (`#3468`) before [`thread_context_from`] drops their placeholders: a held
+/// opening arrived unmarked, so its placeholders used to stand as the
+/// thread's first replies.
+fn recap_contexts(
+    state: &AppState,
+    openings: Vec<(String, Vec<Message>, bool)>,
+    classification: &crate::classification::Classification,
+    noise_base: &crate::noise::NoiseFilter,
+    since_ms: i64,
+) -> std::collections::BTreeMap<String, crate::recap::ThreadContext> {
+    openings
+        .into_iter()
+        .map(|(thread_id, mut all, truncated)| {
+            stamp(state, &mut all);
+            classification.stamp_messages(&mut all);
+            noise_with(noise_base.clone(), classification).mark(&mut all);
+            (thread_id, thread_context_from(all, since_ms, truncated))
+        })
+        .collect()
+}
+
+/// The end of either recap walk (`#3468`): the window gated again now that
+/// the openings have taught the view, its read state read from that same
+/// view, and the answer assembled.
+///
+/// Read state comes from [`dismissed_within`] rather than the store's
+/// dismissals raw, which is what this used to read: a mark written before a
+/// thread was classed labelled a weekly envelope Done, and one written
+/// before the owner joined came back with the thread. The openings ride
+/// beside the window in that question, because their rows carry a Done tag
+/// of their own and a set taken over the window alone would call every one
+/// of them unread.
+///
+/// # Errors
+///
+/// The store's own error, where a configured store can't answer.
+#[allow(clippy::too_many_arguments)]
+async fn recap_finish(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel: ChannelInfo,
+    since_ms: i64,
+    until_ms: i64,
+    held: &[Message],
+    contexts: std::collections::BTreeMap<String, crate::recap::ThreadContext>,
+    classification: &crate::classification::Classification,
+    noise_base: &crate::noise::NoiseFilter,
+    include_system: bool,
+    truncated: bool,
+    pending: bool,
+    checked_ms: Option<i64>,
+) -> Result<crate::recap::RecapResponse, OpError> {
+    let (visible, noise) = recap_gate(state, held, classification, noise_base, include_system);
+    let threads = recap_threads(&visible);
+    let mut asked: Vec<Message> = visible.clone();
+    for context in contexts.values() {
+        asked.extend(context.root.iter().cloned());
+        asked.extend(context.opening.iter().cloned());
+    }
+    asked.sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
+    asked.dedup_by(|next, kept| next.id == kept.id);
+    let dismissed: std::collections::HashSet<MessageId> =
+        dismissed_within(state, caller, &channel.id, &asked, Some(classification))
+            .await?
+            .into_iter()
+            .collect();
     let read_mark = match state.store.read_mark(&channel.id).await {
         Ok(mark) => mark.map(|mark| crate::recap::RecapReadMark {
             last_read: mark.last_read,
@@ -13422,7 +14038,10 @@ async fn recap_visible(
         Err(crate::store::StoreError::Unavailable(_)) => None,
         Err(error) => return Err(error.into()),
     };
-    Ok((visible, dismissed, read_mark, noise))
+    Ok(assemble_recap(
+        channel, since_ms, until_ms, visible, dismissed, read_mark, noise, truncated, pending,
+        checked_ms, contexts, threads,
+    ))
 }
 
 /// One thread's opening from a walk of it (held or upstream): its root and first
@@ -13499,7 +14118,11 @@ async fn held_scope_window(
         };
     }
     *pages_left -= 1;
-    // Recap's scope, whole, on catchup's terms above.
+    // Recap's scope, whole (`#3468`): the rows are raw and the caller gates
+    // them, and a Main or thread scope serves neither the copy's thread
+    // counts nor the doubt a Flat synthesis would name. The thread LIST is
+    // the exception, and its caller passes the reader's set there, because
+    // a list has no cursor and its limit has to follow what it may list.
     let Some(stale) = state
         .message_cache
         .stale_timeline(channel, &ask, &Excluded::default())
@@ -13606,6 +14229,41 @@ fn checked_min(held: Option<i64>, scope: Option<i64>) -> Option<i64> {
     }
 }
 
+/// The checked instant and completeness a held recap may claim once every
+/// opening has taught the view, from Main's and the thread list's own
+/// evidence beside each thread scope the walk read (`#3468`).
+///
+/// A thread's evidence is kept rather than applied as its scopes are read,
+/// because an opening is often the first read to prove a pre-window weekly
+/// root. Applying it on the spot let that opening, and the replies scope
+/// read before it, make the answer pending or date it by an old check for
+/// a thread the second gate then left out — the fill behind the answer
+/// would run, and the reader would be told the copy was still filling, on
+/// account of infrastructure nobody showed them. Threads the walk already
+/// knew were hidden never got that say, and now one it learned about late
+/// doesn't either.
+///
+/// What stands is judged by the taught classification rather than by the
+/// groups. A thread whose in-window rows are placeholders alone makes no
+/// group, and its incomplete scope still means the counts may grow, so
+/// taking the groups as the list would call that answer settled when it
+/// isn't. Shown infrastructure stands where it stands, evidence included.
+fn apply_recap_thread_scopes(
+    mut checked_ms: Option<i64>,
+    mut complete: bool,
+    scopes: Vec<(String, Option<i64>, bool)>,
+    classification: &crate::classification::Classification,
+    include_system: bool,
+) -> (Option<i64>, bool) {
+    for (thread_id, scope_checked_ms, scope_complete) in scopes {
+        if include_system || !classification.is_system(&thread_id) {
+            checked_ms = checked_min(checked_ms, scope_checked_ms);
+            complete &= scope_complete;
+        }
+    }
+    (checked_ms, complete)
+}
+
 /// The claim one recap fill of one window runs under: a second request for the same
 /// window while it runs starts no second walk. Named here so a test can wait for it.
 fn recap_fill_key(channel: &ChannelId, since_ms: i64, until_ms: i64) -> RefreshKey {
@@ -13627,6 +14285,7 @@ async fn recap_from_cache(
     channel: ChannelInfo,
     since_ms: i64,
     until_ms: i64,
+    include_system: bool,
 ) -> Result<crate::recap::RecapResponse, OpError> {
     use crate::threads::TimelineView;
     let in_window = |message: &Message| {
@@ -13634,6 +14293,14 @@ async fn recap_from_cache(
             .created_ms()
             .is_some_and(|ms| ms >= since_ms && ms < until_ms)
     };
+    // Resolved whole before the copy is asked anything (`#3468`), surfacing
+    // from the held replies included. That's what lets this walk skip a
+    // hidden thread where the upstream one may not: the copy has already
+    // said whether the owner joined it, so reading its scope would spend
+    // the shared page bound on rows the answer leaves out.
+    let writes = Writes::for_caller(caller);
+    let mut classification = resolved_classification(state, &channel.id, writes).await?;
+    let noise_base = crate::noise::filter_for(state, &channel.id).await;
     let mut pages_left = MAX_RECAP_PAGES;
     let main = held_scope_window(
         state,
@@ -13647,13 +14314,16 @@ async fn recap_from_cache(
     let mut checked_ms = main.checked_ms;
     let mut complete = main.complete;
     let mut held = main.messages;
+    teach_messages(state, &channel.id, &mut classification, &held, writes).await?;
 
     // Threads active in the window: named by a held message's thread (its root's last
     // activity may be in-window though the root is older), or by the held thread list.
-    let mut thread_ids: Vec<String> = Vec::new();
+    // Collected whole first, because the list's summaries may class a thread
+    // Main named and the fill behind this answer wants every one of them.
+    let mut candidate_ids: Vec<String> = Vec::new();
     let mut note_thread = |id: &str| {
-        if !thread_ids.iter().any(|held| held == id) {
-            thread_ids.push(id.to_owned());
+        if !candidate_ids.iter().any(|held| held == id) {
+            candidate_ids.push(id.to_owned());
         }
     };
     for message in &held {
@@ -13669,6 +14339,7 @@ async fn recap_from_cache(
             }
         }
     }
+    let mut summaries: Vec<crate::threads::ThreadSummary> = Vec::new();
     if pages_left > 0 {
         pages_left -= 1;
         let ask = Ask::Timeline {
@@ -13676,13 +14347,32 @@ async fn recap_from_cache(
             thread: None,
             limit: MAX_RECAP_MESSAGES,
         };
+        // The reader's set, here and nowhere else in this walk (`#3468`): a
+        // thread list has no cursor, so its limit and its has-more follow
+        // what it may list, and a list full of weekly threads shouldn't push
+        // ordinary ones out of the window.
+        let excluded = classification.excluded_system(include_system);
         if let Some(list) = state
             .message_cache
-            .stale_timeline(&channel.id, &ask, &Excluded::default())
+            .stale_timeline(&channel.id, &ask, &excluded)
             .await
         {
             checked_ms = checked_min(checked_ms, list.checked_ms);
-            for summary in &list.threads {
+            summaries = list.threads;
+            // Taught before any thread is chosen, since a forum name in a
+            // summary may be the only evidence a thread Main named stands in.
+            teach_page(
+                state,
+                &channel.id,
+                &mut classification,
+                &crate::threads::TimelinePage {
+                    threads: summaries.clone(),
+                    ..crate::threads::TimelinePage::default()
+                },
+                writes,
+            )
+            .await?;
+            for summary in &summaries {
                 if crate::clock::instant_ms(&summary.updated_at)
                     .is_some_and(|ms| ms >= since_ms && ms < until_ms)
                 {
@@ -13691,6 +14381,18 @@ async fn recap_from_cache(
             }
         }
     }
+    // Hidden threads leave before the shared page bound is spent on them
+    // (`#3468`), and before their completeness can make this answer pending.
+    // The whole list stays in hand for the fill, which isn't gated. What
+    // each remaining thread's scopes proved is kept by thread rather than
+    // applied here, since an opening below may yet prove one of them
+    // infrastructure ([`apply_recap_thread_scopes`]).
+    let mut thread_scopes: Vec<(String, Option<i64>, bool)> = Vec::new();
+    let fill_threads = candidate_ids.clone();
+    let thread_ids: Vec<String> = candidate_ids
+        .into_iter()
+        .filter(|thread_id| include_system || !classification.is_system(thread_id))
+        .collect();
     for thread_id in &thread_ids {
         let replies = held_scope_window(
             state,
@@ -13701,35 +14403,66 @@ async fn recap_from_cache(
             &mut pages_left,
         )
         .await;
-        checked_ms = checked_min(checked_ms, replies.checked_ms);
-        complete &= replies.complete;
+        thread_scopes.push((thread_id.clone(), replies.checked_ms, replies.complete));
         held.extend(replies.messages);
     }
+    // Everything the scopes brought, with the list's summaries beside it
+    // (`#3468`): a thread's replies may name a root only its summary carries,
+    // and the roots in hand have to win over a remembered hub copy.
+    teach_page(
+        state,
+        &channel.id,
+        &mut classification,
+        &crate::threads::TimelinePage {
+            messages: held.clone(),
+            threads: summaries,
+            ..crate::threads::TimelinePage::default()
+        },
+        writes,
+    )
+    .await?;
 
-    let bound_cut = held.iter().filter(|message| in_window(message)).count() >= MAX_RECAP_MESSAGES;
-    let mut window_held: Vec<Message> = held.into_iter().filter(in_window).collect();
+    let mut window_held: Vec<Message> = held
+        .iter()
+        .filter(|message| in_window(message))
+        .cloned()
+        .collect();
     window_held
         .sort_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
     window_held.dedup_by(|next, kept| next.id == kept.id);
-    if window_held.len() > MAX_RECAP_MESSAGES {
-        window_held = window_held.split_off(window_held.len() - MAX_RECAP_MESSAGES);
-    }
-    let (visible, dismissed, read_mark, noise) =
-        recap_visible(state, caller, &channel, window_held).await?;
-
-    // Thread openings, from each thread's held scope walked to its start.
-    let mut threads: Vec<String> = Vec::new();
-    for message in &visible {
-        if let Some(thread) = &message.thread {
-            if !threads.contains(&thread.id) {
-                threads.push(thread.id.clone());
+    let bound_cut =
+        recap_cap_count(&window_held, &classification, include_system) >= MAX_RECAP_MESSAGES;
+    if recap_cap_count(&window_held, &classification, include_system) > MAX_RECAP_MESSAGES {
+        // The newest rows this reader may see, with whatever hidden rows
+        // stand among them kept for the second gate: an opening may surface
+        // a thread in that stretch, and dropping its rows here would lose it
+        // before anyone could.
+        let mut remaining = MAX_RECAP_MESSAGES;
+        let mut cutoff = 0;
+        for (index, message) in window_held.iter().enumerate().rev() {
+            if include_system || !classification.is_system_message(message) {
+                remaining -= 1;
+                if remaining == 0 {
+                    cutoff = index;
+                    break;
+                }
             }
         }
+        window_held = window_held.split_off(cutoff);
     }
-    let mut contexts: std::collections::BTreeMap<String, crate::recap::ThreadContext> =
-        std::collections::BTreeMap::new();
+    let (candidates, _) = recap_gate(
+        state,
+        &window_held,
+        &classification,
+        &noise_base,
+        include_system,
+    );
+
+    // Thread openings, from each thread's held scope walked to its start.
+    let threads = recap_threads(&candidates);
+    let mut openings: Vec<(String, Vec<Message>, bool)> = Vec::new();
     for thread_id in threads.iter().take(MAX_RECAP_CONTEXT_THREADS) {
-        let has_root = visible.iter().any(|message| {
+        let has_root = candidates.iter().any(|message| {
             message
                 .thread
                 .as_ref()
@@ -13747,31 +14480,62 @@ async fn recap_from_cache(
             &mut pages_left,
         )
         .await;
-        checked_ms = checked_min(checked_ms, opening.checked_ms);
-        complete &= opening.complete;
-        let context = thread_context_from(opening.messages, since_ms, !opening.complete);
-        contexts.insert(thread_id.clone(), context);
+        thread_scopes.push((thread_id.clone(), opening.checked_ms, opening.complete));
+        // As a thread detail teaches (`#3468`): the scope may reach neither
+        // the root nor the owner's reply, so the held record and the hub's
+        // copies count beside the rows themselves.
+        teach_thread_page(
+            state,
+            &channel.id,
+            &mut classification,
+            &crate::threads::TimelinePage {
+                messages: opening.messages.clone(),
+                ..crate::threads::TimelinePage::default()
+            },
+            thread_id,
+            writes,
+        )
+        .await?;
+        held.extend_from_slice(&opening.messages);
+        openings.push((thread_id.clone(), opening.messages, !opening.complete));
     }
+    surface_owner_replies(state, &channel.id, &mut classification, &held, writes).await?;
+    let contexts = recap_contexts(state, openings, &classification, &noise_base, since_ms);
+    // Only now, with surfacing settled as well as the openings taught, so
+    // a thread an owner's reply brought back keeps its say over pending
+    // and one an opening hid loses it (`#3468`).
+    (checked_ms, complete) = apply_recap_thread_scopes(
+        checked_ms,
+        complete,
+        thread_scopes,
+        &classification,
+        include_system,
+    );
 
     let fresh = checked_ms.is_some_and(|checked| checked >= until_ms);
     let pending = !complete || !fresh;
     if pending {
-        spawn_recap_fill(state, caller, &channel, since_ms, until_ms, threads.clone());
+        // Every thread this walk met, hidden ones included, and the fill
+        // reads the provider's own list besides: what the copy should hold
+        // doesn't depend on who asked for the window (`#3468`).
+        spawn_recap_fill(state, caller, &channel, since_ms, until_ms, fill_threads);
     }
-    Ok(assemble_recap(
+    recap_finish(
+        state,
+        caller,
         channel,
         since_ms,
         until_ms,
-        visible,
-        dismissed,
-        read_mark,
-        noise,
+        &window_held,
+        contexts,
+        &classification,
+        &noise_base,
+        include_system,
         bound_cut || pending,
         pending,
         checked_ms,
-        contexts,
-        threads,
-    ))
+    )
+    .await
 }
 
 /// Begin one Discuss preview page behind its held answer (`#3202
@@ -14155,9 +14919,10 @@ async fn recap_fill_walk(
     true
 }
 
-/// Assemble one recap answer from its visible window and thread contexts: threads
-/// past the opening bound still say their opening was not read, then counts and
-/// groups. Shared by the upstream walk and the held-copy answer (`#2280` S3).
+/// Assemble one recap answer from its visible window and thread contexts: a
+/// visible thread with neither its root nor an opening still says its
+/// opening was not read, then counts and groups. Shared by the upstream
+/// walk and the held-copy answer (`#2280` S3).
 #[allow(clippy::too_many_arguments)]
 fn assemble_recap(
     channel: ChannelInfo,
@@ -14173,7 +14938,20 @@ fn assemble_recap(
     mut contexts: std::collections::BTreeMap<String, crate::recap::ThreadContext>,
     threads: Vec<String>,
 ) -> crate::recap::RecapResponse {
-    for thread_id in threads.iter().skip(MAX_RECAP_CONTEXT_THREADS) {
+    // Every visible thread, never the ones past a position in this list
+    // (`#3468`). The openings were fetched for the first
+    // [`MAX_RECAP_CONTEXT_THREADS`] candidates of the first gate, and the
+    // second gate can move the list under them: an opening that proves a
+    // weekly root hides its thread, so the candidate that stood just past
+    // the bound comes back as the last visible thread inside it, with no
+    // opening and — while this skipped by position — nothing saying so. A
+    // thread an owner's reply surfaced without an opening of its own lands
+    // in the same place. There's no second round of openings for the slot
+    // that frees up, since the bound is on requests and the case is a rare
+    // one; what the answer owes the reader is the truncation, and a
+    // missing context is exactly the evidence for it. One that was read
+    // keeps whatever its own walk proved, truncated or not.
+    for thread_id in &threads {
         let has_root = visible.iter().any(|message| {
             message
                 .thread
@@ -14191,14 +14969,25 @@ fn assemble_recap(
                 });
         }
     }
+    // Three sides, because infrastructure has no read state to be on
+    // either of the other two (`#3468`): counting it unread is the claim
+    // the flag exists to keep off a window, and counting it Done would say
+    // the owner had read something nobody showed them.
+    let system = visible
+        .iter()
+        .filter(|message| message.system.is_some())
+        .count();
     let done = visible
         .iter()
-        .filter(|message| dismissed.contains(&message.id) || message.bridge_warning)
+        .filter(|message| {
+            message.system.is_none() && (dismissed.contains(&message.id) || message.bridge_warning)
+        })
         .count();
     let counts = crate::recap::RecapCounts {
         done,
-        unread: visible.len() - done,
+        unread: visible.len() - done - system,
         noise,
+        system,
     };
     let groups = crate::recap::group_window(visible, &dismissed, &contexts);
     crate::recap::RecapResponse {
@@ -14651,6 +15440,7 @@ fn pin_system_stamp(
 /// empty; nothing here reads them.
 fn pin_snapshot_message(channel: &ChannelId, snapshot: &crate::store::PinSnapshot) -> Message {
     Message {
+        system: None,
         thread: snapshot
             .thread_id
             .as_ref()
@@ -17420,6 +18210,62 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_thread_an_opening_hides_doesnt_make_the_held_recap_pending() {
+        // `#3468`: the held walk reads a thread's replies before its
+        // opening proves the weekly root, so both scopes have to lose their
+        // say together. The weekly evidence here is the worst of each kind
+        // — an incomplete replies scope checked long ago and an opening
+        // never checked at all — beside an ordinary thread that proved its
+        // window, or a helper that dropped every scope would pass too.
+        let mut classification =
+            crate::classification::Classification::empty(&ChannelId("C1".to_owned()));
+        let mut root = crate::cache::fixtures::reply(
+            "weekly-root",
+            "weekly",
+            &crate::system_threads::glossary_definition_title("2026-12-21"),
+            1_798_000_000_000,
+        );
+        if let Some(thread) = &mut root.thread {
+            thread.is_root = true;
+            thread.root_message_id = Some(MessageId("weekly-root".to_owned()));
+        }
+        classification
+            .observe_messages(&crate::store::disabled::DisabledStore, &[root], false)
+            .await
+            .expect("the opening classes its thread");
+        assert!(classification.is_system("weekly"));
+
+        let scopes = vec![
+            ("weekly".to_owned(), Some(100), false),
+            ("weekly".to_owned(), None, false),
+            ("ordinary".to_owned(), Some(900), true),
+        ];
+        assert_eq!(
+            apply_recap_thread_scopes(Some(1_000), true, scopes.clone(), &classification, false,),
+            (Some(900), true),
+            "infrastructure the second gate left out dated the answer or made it pending"
+        );
+        // Shown, the same thread stands where it stands, evidence included.
+        assert_eq!(
+            apply_recap_thread_scopes(Some(1_000), true, scopes, &classification, true),
+            (None, false)
+        );
+        // And a visible thread's incomplete scope still counts, group or no
+        // group: one holding placeholders alone isn't in the groups, and
+        // its counts may still grow behind the answer.
+        assert_eq!(
+            apply_recap_thread_scopes(
+                Some(1_000),
+                true,
+                vec![("quiet".to_owned(), Some(800), false)],
+                &classification,
+                false,
+            ),
+            (Some(800), false)
+        );
+    }
+
     #[test]
     fn thread_facts_are_a_floor_when_not_every_reply_is_held() {
         // Held 2 of an exact 5: the count is real but not whole, so it is not exact.
@@ -18019,7 +18865,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_query_is_refused_before_anything_is_fetched() {
         let (state, _fake) = testing::state();
-        let error = resolve(&state, Scope::Read, READ_CHANNEL, "   ", None, None)
+        let error = resolve(&state, Scope::Read, READ_CHANNEL, "   ", None, None, false)
             .await
             .expect_err("a blank query has nothing to resolve");
         assert!(matches!(error, OpError::EmptyQuery), "{error:?}");
@@ -18382,7 +19228,7 @@ mod tests {
         for i in 0..150 {
             fake.seed(&channel, "agent", &format!("m{i}"));
         }
-        let tally = count(&state, Scope::Read, READ_CHANNEL, None, None)
+        let tally = count(&state, Scope::Read, READ_CHANNEL, None, None, false)
             .await
             .expect("counts");
         assert_eq!(tally.counted, 150);
@@ -18401,7 +19247,7 @@ mod tests {
         for i in 0..350 {
             fake.seed(&channel, "agent", &format!("m{i}"));
         }
-        let tally = count(&state, Scope::Read, READ_CHANNEL, None, Some(120))
+        let tally = count(&state, Scope::Read, READ_CHANNEL, None, Some(120), false)
             .await
             .expect("counts");
         assert!(
@@ -18422,7 +19268,7 @@ mod tests {
             fake.seed_at(&channel, "agent", &format!("m{i}"), base + i * 1_000);
         }
         let since = crate::clock::iso_from_ms(base + 6_000);
-        let tally = count(&state, Scope::Read, READ_CHANNEL, Some(&since), None)
+        let tally = count(&state, Scope::Read, READ_CHANNEL, Some(&since), None, false)
             .await
             .expect("counts");
         assert_eq!(
@@ -18847,6 +19693,7 @@ mod tests {
             per_channel_limit: None,
             now_ms: NOW,
             unread_only: false,
+            include_system: false,
             channels: &[],
             channel: None,
         }
@@ -18916,8 +19763,13 @@ mod tests {
         assert_eq!(read.counted, 0);
         assert!(read.entries.is_empty(), "{:?}", summaries(read));
         assert!(read.complete);
+        assert!(
+            !read.reached_in_window,
+            "a message older than the window isn't a message inside it"
+        );
         let empty = part(&day, WRITE_CHANNEL);
         assert_eq!((empty.counted, empty.noise), (0, 0));
+        assert!(!empty.reached_in_window);
         assert!(empty.newest.is_none());
         let (channel, newest) = day.newest().expect("the old message is still the newest");
         assert_eq!(channel.id.as_str(), READ_CHANNEL);
@@ -19088,9 +19940,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["two hours ago"]
         );
-        let tally = count_within(&state, Scope::Read, READ_CHANNEL, None, Some(24), None)
-            .await
-            .expect("counts");
+        let tally = count_within(
+            &state,
+            Scope::Read,
+            READ_CHANNEL,
+            None,
+            Some(24),
+            None,
+            false,
+        )
+        .await
+        .expect("counts");
         assert_eq!((tally.counted, tally.at_least), (1, false));
         let tally = count_within(
             &state,
@@ -19099,6 +19959,7 @@ mod tests {
             Some("  "),
             Some(48),
             None,
+            false,
         )
         .await
         .expect("a blank since is absent, not a second window");
@@ -19168,6 +20029,7 @@ mod tests {
             Some("2026-08-19T00:00:00Z"),
             Some(24),
             None,
+            false,
         )
         .await
         .expect_err("two windows at once");
@@ -19176,9 +20038,17 @@ mod tests {
             error.to_string().contains("give hours on its own"),
             "{error}"
         );
-        let error = count_within(&state, Scope::Read, READ_CHANNEL, None, Some(169), None)
-            .await
-            .expect_err("past a week");
+        let error = count_within(
+            &state,
+            Scope::Read,
+            READ_CHANNEL,
+            None,
+            Some(169),
+            None,
+            false,
+        )
+        .await
+        .expect_err("past a week");
         assert_eq!(
             error.to_string(),
             "hours must be a whole number from 1 to 168"

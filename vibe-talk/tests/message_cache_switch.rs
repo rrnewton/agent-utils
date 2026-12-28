@@ -107,6 +107,7 @@ const ON: &str = "max_days = 14";
 /// A message of the read-only channel really written at `at_ms`.
 fn message(at_ms: i64, text: &str) -> Message {
     Message {
+        system: None,
         edited_timestamp: None,
         mentions: Vec::new(),
         upstream_url: None,

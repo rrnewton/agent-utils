@@ -261,6 +261,7 @@ async fn catch_up(state: &AppState) -> Value {
                 now_ms: vibe_talk::ops::now_ms(),
                 unread_only: false,
                 channels: &[],
+                include_system: false,
             },
         )
     };
