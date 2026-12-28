@@ -348,12 +348,6 @@ steps:
       classification: light
       rss_baseline_bytes: 536870912
 
-  # Both issue-parse steps may be the one that builds the pinned mb, under their
-  # shared lock, so both carry that build's memory. Typed assignments (#3402) grew
-  # the crate past the old 512 MiB baseline: a cold run on 2026-12-23 was OOM-killed
-  # four times at the 640 MiB cap and reported NO_RESULT, which also stranded the
-  # live walks that depend on issue-parse. The baseline below matches
-  # minibeads.build-mb, where the measurement lives.
   - group: hygiene
     job: wiki-schema
     desc: wiki pages obey their schema and the generated index has not drifted
@@ -367,6 +361,12 @@ steps:
       classification: light
       rss_baseline_bytes: 268435456
 
+  # Both issue-parse steps may be the one that builds the pinned mb, under their
+  # shared lock, so both carry that build's memory. Typed assignments (#3402) grew
+  # the crate past the old 512 MiB baseline: a cold run on 2026-12-23 was OOM-killed
+  # four times at the 640 MiB cap and reported NO_RESULT, which also stranded the
+  # live walks that depend on issue-parse. The baseline below matches
+  # minibeads.build-mb, where the measurement lives.
   - group: hygiene
     job: issue-parse-self-test
     desc: prove the pinned-mb issue-parse guard can fail

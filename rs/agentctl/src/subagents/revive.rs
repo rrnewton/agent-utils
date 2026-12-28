@@ -27089,8 +27089,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // departure wrapper directly) keeps its own behaviour, and
         // the custody the core captured is named on the hint exactly
         // as it was on the error it replaces.
-        if matches!(outcome.result, Err(crate::agent::AgentError::UnknownAgent(_)))
-            && newest_archive(&self.registry.join("archive"), agent_name).is_some()
+        if matches!(
+            outcome.result,
+            Err(crate::agent::AgentError::UnknownAgent(_))
+        ) && newest_archive(&self.registry.join("archive"), agent_name).is_some()
         {
             outcome.result = Err(name_retirement_in_error(
                 name_custody_in_error(

@@ -1814,6 +1814,40 @@ fn archived_worker_with_carry() -> (Fixture, AgentRecord, PathBuf, PathBuf) {
 }
 
 #[test]
+fn a_bare_revive_of_a_stopped_lane_names_the_archived_flag() {
+    // #3402. Stop archived the record, so the bare revive can name
+    // the flag that restores it instead of answering "unknown agent"
+    // about a lane agentctl can see in its own archive. A name with
+    // no archive keeps the plain unknown-agent answer, and the hint
+    // restores nothing by itself.
+    let (fixture, record, archive, _carry) = archived_worker_with_carry();
+    let _ = record;
+    let error = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "has no live record, but stop archived one: run `agentctl revive worker --archived`"
+        ),
+        "{error}"
+    );
+    assert!(archive.is_dir(), "the hint restored the archive");
+    assert!(
+        !fixture.root.join("registry/agents/worker").exists(),
+        "the hint left a live record behind"
+    );
+    let error = fixture
+        .manager()
+        .revive("nobody", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown agent"), "{error}");
+    assert!(!error.contains("--archived"), "{error}");
+}
+
+#[test]
 fn a_real_archived_revive_judges_the_generation_before_the_rename() {
     // #3437 review. The dry run had the token binding and the real
     // pane path didn't: it renamed the archive back and saved it
