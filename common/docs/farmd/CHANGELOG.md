@@ -5,6 +5,10 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.67.2] - 2026-12-28
+
+- The operator can hold back updates for single computers: `update-holds.json` in the server's state directory is a JSON list of token ids, for example `["office-pc"]`. A computer on the list is offered no release and keeps its program; it needs no change on that computer and works with every older version. The server reads the file at each request. If the file can't be read as such a list, nobody is offered a release until it is repaired.
+
 ## [0.67.1] - 2026-12-28
 
 - The program that starts a container finds the job's submitter in `FARMD_JOB_SUBMITTER`, so a machine's owner can keep a cache of its own for each submitter. The container does not see it.
