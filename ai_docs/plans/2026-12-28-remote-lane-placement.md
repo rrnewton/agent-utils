@@ -119,7 +119,7 @@ pub enum Step {
 }
 
 pub struct Capabilities {
-    pub fence: Fence,                 // Cgroup | None
+        pub fence: Fence,                 // Cgroup | ProcessGroup | None; only Cgroup is accepted
     pub contract_boundary: Boundary,  // OtherUid | ReadOnlyBind | AccidentOnly
     pub reaper_survives_reboot: bool, // required
     pub node_credential: bool,        // a narrow per-incarnation outputs credential can be minted
@@ -141,7 +141,7 @@ pub trait Backend {
     fn create_slot(&mut self, n: &Node, d: &Declaration) -> Result<NodeSlot, Refusal>;
     fn bind(&mut self, n: &Node, s: &NodeSlot) -> Result<Bound, Refusal>;
     fn deliver(&mut self, r: &Reservation, plan: &DeliveryPlan) -> Vec<InputOutcome>;
-    fn request(&mut self, n: &Node, req: &InboxRequest) -> Result<(), Unreadable>; // stop, renew, refuse, live
+    fn request(&mut self, n: &Node, req: &InboxRequest) -> Result<(), Unreadable>; // stop, renew, refuse, begin, revise
     fn halt(&mut self, r: &Reservation) -> Result<(), Refusal>;       // after export, never before
     fn observe_platform(&mut self, r: &Reservation) -> Result<PlatformState, Unreadable>;
     fn observe_node(&mut self, r: &Reservation) -> Result<NodeObservation, Unreadable>;
@@ -156,7 +156,7 @@ outcome:
 ```text
 DeliveryPlan { inputs: [Input { kind: Brief | Goal | Slash | Orientation, key, text,
                                 journaled: bool, after: Option<input index that must have landed> }] }
-InputOutcome = Landed | Failed | Ambiguous
+InputOutcome = Landed | Failed | Ambiguous | NotSent
 ```
 
 A leading `/goal` has `journaled: false` (ingress consumes it and journals no input, so
@@ -242,8 +242,7 @@ differs from the plan, and refuses (`reservation-budget-exceeded`, naming both n
 the measured checkout exceeds the slot allocation's `requested_bytes`. The adopted
 checkout becomes the `slot` allocation with `adopted: true`, and `WriteContract` writes
 it into the manifest as an `adopted` entry with its identity (device, inode, git root
-commit), so the reaper may delete it even though creation did not make it. The row counts
-it from `ready` at its measured size. The declaration's git identity is applied to the
+commit), so the reaper may delete it even though creation did not make it. Section 9's counting rule is the only statement of how it is counted; it counts from `ready`. The declaration's git identity is applied to the
 checkout at `CreateSlot`. A repo with no envspec checkout needs a materialize step (a
 vendored tree or a mirror fetch); that is not designed here (section 10).
 
@@ -269,13 +268,16 @@ I8 is the design's strongest promise, so what runs on the node is stated, not im
 store: it reads the node's own files, the node clock and a narrow credential, and returns
 the next files, the actions it took, and a `next_fire`. The pinned agentctl build installs
 it as the hidden subcommand `agentctl placement-reaper --incarnation ID --root DIR`, and
-`StartReaper` arms a node-local scheduler entry that runs it at `next_fire`. The
-`next_fire` rule is `min(next phase boundary, now + poll_interval)`, with `poll_interval`
-from the policy (proposal: 60 s). That bounds how long an inbox request (a renewal, an
-early stop, a refuse or live marker) can wait, and the same rule drives partial-export
-retries, the refused sweep and the next try after an unverified delete. `StartReaper`
-verifies the armed schedule's period is at most `poll_interval` and its first fire is
-before the lease end. The scheduler must survive a reboot; a backend where it does not is
+`StartReaper` arms a node-local scheduler entry that runs it. The entry is **periodic**,
+with a period of at most `poll_interval` (policy, proposal 60 s), so one crashed tick does
+not stop the next, and each fire decides which phase boundary is due. Each tick also returns
+a `next_fire` (`min(next phase boundary, now + poll_interval)`), which the census shows and
+the fake advances to. A phase therefore starts at the first fire at or after its boundary, at
+most one `poll_interval` late; the spare skew window at the end of the timeline absorbs that,
+and policy validation refuses a `poll_interval` larger than `skew_step`. That bounds how long
+an inbox request (a renewal, an early stop, a refuse or begin request) can wait, and the same
+rule drives partial-export retries, the sweep and the next try after an unverified delete.
+`StartReaper` verifies the entry's period and that its first fire is before the lease end. The scheduler must survive a reboot; a backend where it does not is
 refused at preflight (`ReaperNotPersistent`). Slice 1 builds the state machine for real
 and ticks it against a fake node store rebuilt from files, advancing the node clock to
 each returned `next_fire`.
@@ -285,8 +287,9 @@ and verify, whether teardown starts at `effective` or because someone asked for 
 stop. The coordinator never writes `export` or `teardown`. `stop` writes a `stop`
 request into `inbox/` (via the backend's `request` verb) and waits a bounded time
 (`stop_wait`, proposal: two poll intervals plus the quiesce budget) for the node's typed
-outcome; if it does not arrive, `stop` reports `TeardownRequested` and the census row
-keeps tracking it. A coordinator and a timer therefore never both start teardown.
+outcome; if it does not arrive (an export still running at the deadline is the common case), `stop`
+reports `TeardownRequested` with the node's phase showing, and the census row keeps tracking
+it. A coordinator and a timer therefore never both start teardown.
 
 **The state, and one writer per section.** A node directory `placement/<incarnation>/`
 holds the contract: `declaration.json`, `lease.json`, `manifest.json` (the paths creation
@@ -295,28 +298,40 @@ intends plus the adopted checkout, written before the first directory exists), `
 
 | Section of the row | Writer |
 |---|---|
-| `platform`, `reservation`, `node` (reachability), `owner`, `purpose`, `plans`, `policy`, `placement.establish`, `delivered_at`, `bound`, `export_reconciliation` | coordinator |
-| `lease`, `placement.teardown_phase`, `export`, `teardown`, `allocations` (readings, identity, state), `machine`, `contract.reaper`, `observation` | node (reaper), each with a monotonic `node_revision` |
+| `platform`, `reservation`, `node` (reachability), `owner`, `purpose`, `plans`, `policy`, `placement.establish`, `delivered_at`, `bound`, `late_ready`, `export_reconciliation`, `contract.chain_anchor`, and the **initial** `lease` and intent-stage `allocations` at face, written at contract-write time before any node writes | coordinator |
+| once the reaper is armed: `lease` revisions, `placement.teardown_phase`, `begun_at`, `swept`, `export`, `teardown`, `allocations` (readings, identity, pool, state), `machine`, `contract.reaper`, `observation` | node (reaper), each with a monotonic `node_revision` |
 
-A renewal, an early stop, a `refuse` (the coordinator asking the node to abandon a
-half-built slot) and a `live` mark (the coordinator saying the brief landed) are request
-files the node applies and acknowledges. When the node applies a renewal it rechecks it
-against its own clock (`now < E`, `E' - now >= minimum useful time`, `O' <= G`), because
+A renewal, an early stop, a `refuse` (abandon a half-built slot), a `begin` request
+(delivery may begin; see the sweep) and a lease revision for a clock step are request files
+the node applies and acknowledges. When the node applies a renewal it rechecks it
+against its own clock (`now < E`, `E' - now >= minimum useful time`, `O' <= G`; the same
+strict rule section 7 states), because
 inbox latency and clock domains can make a request that was valid at send invalid at
 apply; a rejected request is moved to `inbox/rejected/` with its reason, and the
 coordinator reads that back.
 
-**The sweep.** A slot whose `live` mark has not arrived within `sweep_after` (policy,
-proposal 15 min) of the contract being written was never delivered a lane. The reaper
-deletes it by manifest and verifies, with no quiesce and no export, then disarms. This
-bounds the crash window between a half-made slot and the `refused` marker; it is not
-waiting for `effective`.
+**The sweep, and the begin marker.** Before the first input of the delivery plan, the
+coordinator writes a `begin` request and waits for the reaper to acknowledge it, and the node
+records `begun_at`. That marker ends the sweep's eligibility for good: a lane that then never
+confirms delivery just runs its normal lease to a quiesced, exported teardown. A slot with no
+`begun_at` within `sweep_after` (policy, proposal 15 min) of the contract being written was
+never given a lane. The reaper records `swept` in the node row first, then deletes by manifest
+and verifies, with no quiesce and no export. `swept` is terminal: node-side `CreateSlot`, `Bind`
+and `begin` check it under a node-local lock shared with the reaper and refuse
+(`NodeWriteFailed`, detail `swept`) instead of recreating bytes behind a timer that has
+finished with the incarnation. A slow but live coordinator that crosses `sweep_after`
+mid-establish therefore sees its next verb refuse and records the refusal; it cannot leave lane
+bytes without a clock. The sweep bounds the crash window between a half-made slot and any later
+mark; it is not waiting for `effective`. The reaper never deletes the contract or the node row
+(section 6).
 
 **The credential.** The reaper must call the outputs channel, so it needs an identity
 that channel accepts. This design asks the owner for a narrow, per-incarnation outputs
 credential: write-only export into that incarnation's destination, scoped to its salvage
-quota, expiring at the guaranteed time, delivered at `WriteContract` into a file readable
-only by the reaper. It asks for no general exec credential on the node, because that
+quota, expiring at `C` where one is reported and otherwise at `G` plus the doubt budget (the
+reaper keeps retrying an export after `H`, so the credential must outlive the horizon), and
+delivered at `WriteContract` into a file readable only by the reaper. The fake enforces the
+expiry. It asks for no general exec credential on the node, because that
 would be a credential the lane could go looking for. Without one a real backend refuses
 (`NoNodeCredential`) at preflight, and the lane is not placed.
 
@@ -336,8 +351,7 @@ refused under `OtherUid`, and flagged under `AccidentOnly`.
 
 **What the pin installs.** `pin_build` installs or verifies the pinned agentctl build
 (version and commit id named in the declaration), which carries the reaper. Those bytes
-exist before the clock; they are the `contract` allocation's neighbour, measured and
-bounded by policy.
+exist before the clock; they are charged to the `contract` allocation, measured, and bounded by policy.
 
 ## 6. The sequence and its refusals
 
@@ -348,7 +362,8 @@ and "start reaper" would leave slot bytes with no clock.
 **Preflight** is pure and runs before the intent row and before any backend call. It
 judges only what the backend's `Capabilities` and the policy already say: the egress plan
 (section 10), the expiry kind (`PlatformExpiryUnreported` when `Unreported`,
-`PlatformExpiryNotGuaranteed` when `NotLaterThan` without a policy haircut), `NoFence`,
+`PlatformExpiryNotGuaranteed` when `NotLaterThan` without a policy haircut), `NoFence` (for a
+`ProcessGroup` or `None` fence),
 `NoNodeCredential`, `NoContractHeadroom` and `ReaperNotPersistent`. A refusal here means
 nothing was reserved, so there is nothing to keep.
 
@@ -360,17 +375,30 @@ nothing was reserved, so there is nothing to keep.
 | Ready | a Node with id, boot id, clock offset, free bytes and checkout facts | `NotReady` (a session id is not a machine), pause-by-doubt | same |
 | PinBuild | the node reports the pinned build id | `BuildMismatch` (expected and actual) | same |
 | Probe | the plan's promise holds on the node: the adopted checkout is clean at its base, within the slot's requested bytes | `EgressPlanWrong`, `reservation-budget-exceeded` | same |
-| WriteContract | declaration, lease, manifest (including the adopted checkout), node row and credential exist, are preallocated and read back, incarnation matching | `NodeWriteFailed` | send `refuse`, delete the files |
-| StartReaper | the timer is armed, its period is at most `poll_interval`, and it reads the contract | `ReaperAbsent` | disarm, then delete the contract (below) |
-| CreateSlot | node admission against the node's pool; the manifest precedes the first directory | `reservation-budget-exceeded`, pause-by-doubt | send `refuse`, delete by manifest, verify |
+| WriteContract | declaration, lease, manifest (including the adopted checkout), node row and credential exist, are preallocated and read back, incarnation matching | `NodeWriteFailed` | none: the contract stays, counted, until the reservation is gone |
+| StartReaper | the timer is armed, its period is at most `poll_interval`, and it reads the contract | `ReaperAbsent` | none: nothing to disarm; the contract stays |
+| CreateSlot | node admission against the node's pool; the manifest precedes the first directory | `reservation-budget-exceeded`, pause-by-doubt | send `refuse`; the armed reaper deletes by manifest, verifies and records the proof |
 | Bind | the harness's working directory is the slot root; its cgroup is recorded | `NotBound`, `NoFence` | same |
-| DeliverBrief | only after all of the above: the delivery plan, each input keyed | `DeliveryFailed` (retry the failed input with its key; an ambiguous one is resolved, not resent blind) | the lane stays; the lease runs |
+| DeliverBrief | only after all of the above: a `begin` request the reaper acknowledged, then the delivery plan, each input keyed | `DeliveryFailed` (retry the failed input with its key; an ambiguous one is resolved, not resent blind) | the lane stays; the lease runs |
 
-**Unwind order.** When `CreateSlot` or `Bind` fails after the timer is armed: first send
-`refuse`, so a timer that fires sees it and exits without exporting a slot that never
-existed; then delete by manifest and verify; then disarm; contract files go last. Every
-step is idempotent. A crash inside this window is covered by the sweep (section 5): the
-half-made slot is removed within `sweep_after`, not at `effective`.
+**Unwind, one driver per phase.** Before the reaper is armed (a partial `WriteContract`, a
+failed `StartReaper`) nothing is deleted and nothing is disarmed: the contract files stay,
+counted as the `contract` allocation, until the reservation is gone, so no cleanup verb is
+needed. After the reaper is armed, `refuse` is a request the **reaper** executes: it records
+`refused`, deletes by manifest, verifies, records the proof in the node row, and keeps retrying
+an unverified delete at every fire; the coordinator does nothing else. The contract directory
+and the node row survive until the node is gone, and the manifest excludes them (it lists lane
+roots only), so "delete by manifest" never removes the proof. With nothing left to do, the
+reaper idles with a long `next_fire`. Every step is idempotent, and a crash between a half-made
+slot and `refuse` is covered by the sweep.
+
+**A partly delivered lane is live, not refused.** The delivery plan's outcomes are `Landed`,
+`Failed`, `Ambiguous` and `NotSent`. An input whose prerequisite did not land is `NotSent`,
+never `Failed`, and a retry never sends a `NotSent` input before its prerequisite lands (an
+orientation is not sent without its goal). `DeliveryFailed` is returned when the primary input
+(the brief or goal) did not land. It is not an unwind: the contract stands, the lease runs, and
+the row shows `delivered_at` empty and one line per input. A goal that landed beside a failed
+orientation is a live lane with a recorded outcome.
 
 **The backend may not honour our operation id.** The establish operation id makes our own
 retries idempotent, but nothing known about `create` says it accepts an idempotency key,
@@ -438,7 +466,7 @@ read at establish and recorded in the row by path and digest. Until that file ex
 fake reads a `PlacementPolicy` struct with the same fields, and the row records the digest
 of its canonical serialization.
 
-**Renewal.** `O` to `O'` is accepted only if `O' <= G`, the node has not begun teardown,
+**Renewal.** `O` to `O'` is accepted only if `O' <= G`, `now < E` (teardown has not begun),
 and `E' - now >= minimum useful time`, judged by the coordinator when it sends and again by
 the node when it applies (section 5). It reaches an armed timer as a request in `inbox/`;
 the node applies it, bumps `lease.revision` and re-arms; the acknowledgement is the
@@ -469,7 +497,7 @@ The reaper runs the teardown (section 5). In order:
        lane, owner,       // owner identity that survives the machine
        slot_root, commit, // the commit the lane produced, read after quiesce
        rescue: Required,  // present, or proven empty (below)
-       deadline,          // T0 + 25 min
+       deadline,          // per attempt: attempt start + export budget; the operation id is stable
    }) -> ExportAnswer
    enum ExportAnswer {
        Exported { objects: [{ name, sha256, destination, expiry }], left_behind: [..] },
@@ -484,7 +512,7 @@ The reaper runs the teardown (section 5). In order:
    deleting anything, and a remote lane gets no weaker contract. The reaper makes it, after
    quiesce, without rewriting any branch: a bundle of the commits not on the upstream, a
    commit object from `git stash create` for uncommitted tracked changes (it creates a commit
-   and touches no ref and no worktree), and an archive of untracked files. For a clean lane
+   and touches no ref and no worktree), and an archive of untracked files. The reaper streams them into the channel; any local staging is charged to the `outputs` allocation, which the declaration must size for it. For a clean lane
    with nothing unpushed there is no bundle to make, so "required" means present **or proven
    empty**: an empty rescue is a small record (HEAD, the upstream comparison and a clean
    porcelain status, captured after quiesce) that goes into the receipt. An export with
@@ -527,8 +555,7 @@ slot because a clock says the machine should still exist. An answer that errors,
 is ambiguous is `unknown`, never gone. The node's reachability is a separate answer
 (`observe_node`, section 9), so a platform that says "held" beside an unreachable node is
 `reservation: held, node: unreachable`, and a node failure never poisons the platform axis.
-Before `G` an unknown costs nothing, since the bytes are counted anyway. From `G` (or from the
-ceiling `C` where one was reported), the first unknown starts a doubt clock; after
+Before `G` an unknown costs nothing, since the bytes are counted anyway. The doubt clock starts at the first unknown answer at or after `G` (or `C`, where one was reported); for a reservation whose `G` is not known, as after an ambiguous create, it starts at the first unknown, which is the intent row's time; after
 `doubt_budget` (proposal: 6 h) the row becomes one ask: owner, machine, the last good
 observation, what is still counted and the commands to re-observe or to close the row by hand
 with a named reason. It is re-raised daily and never auto-closes.
@@ -579,7 +606,8 @@ unknown key may live is an opaque `extensions` object.
   // axes, so no single enum erases history
   placement:   { establish: intent | reserved | ready | armed | slotted | live | refused,   // coordinator
                  teardown_phase: none | quiescing | exporting | deleting | verifying | torn-down,  // node
-                 delivered_at, bound, late_ready },
+                 delivered_at, bound, late_ready,
+                 begun_at, swept },   // begun_at and swept are node-written
   reservation: { state: held | gone | unknown, last_inspect, doubt_since },   // the platform's answer
   node:        { reachable: yes | no | unknown, last_seen },                 // the node's answer
   export:      { state: none | exported | refused | partial | stranded, operation_id,
@@ -741,6 +769,7 @@ For each case: what counts the bytes, who may retry, what a human sees.
 | Reaper will not start | the row; no slot exists | new start | "refused at start_reaper; contract deleted" |
 | Build pin mismatch | the row (held) | new start | "refused at pin_build: expected X, node runs Y" |
 | Egress plan wrong on the node, or checkout larger than the slot | the row (held) | not the same plan | "refused at probe: <evidence>" |
+| Coordinator dies after the brief landed, before any later mark | the row; `begun_at` was written before the first input | nobody: the sweep no longer applies | a normal lease to a quiesced, exported teardown |
 | Brief delivery ambiguous, or a goal landed and its orientation failed | the row; lane live | the failed input with its own key | `delivered_at` and a per-input line |
 | Lease expires mid-turn | node timer, then the row | nobody: the design working | warn 30 min before; quiesce, export, delete; `status` shows lease and phase |
 | Renewal during an armed timer | node row `lease.revision` | only before teardown; the node rechecks at apply | acknowledged when the revision reads back, or the rejection reason |
@@ -791,12 +820,14 @@ succeed, so faults are not in the meta-test.
 |---|---|
 | Preflight (checks) | `preflight_refuses_unreported_expiry`, `preflight_refuses_ceiling_only_expiry`, `preflight_refuses_without_fence`, `preflight_refuses_process_group_fence`, `preflight_refuses_without_node_credential`, `preflight_refuses_without_contract_headroom`, `preflight_refuses_nonpersistent_scheduler`, `preflight_refuses_public_repo_without_egress` |
 | Reserve (faults and checks) | `identity_denied_tombstones_the_intent_row`, `over_cap_refuses_with_nothing_reserved`, `short_grant_after_create_keeps_the_row_and_the_cap_slot`, `grant_without_expiry_after_create_keeps_the_row`, `unknown_reservation_counts_against_the_cap`, `unknown_reservation_is_reconciled_each_pass`, `ceiling_absent_starts_doubt_at_the_guarantee` |
-| Establish (checks and faults) | `refuses_when_never_ready`, `refuses_build_mismatch`, `refuses_wrong_checkout_at_probe`, `refuses_checkout_larger_than_the_slot`, `refuses_when_reaper_absent_before_any_slot`, `refuses_unbound_working_directory`, `refuses_unbacked_pool_with_arithmetic`, `unproven_pool_is_ledger_only`, `observe_only_without_a_reason_fails_to_load` |
+| Establish (checks and faults) | `refuses_when_never_ready`, `refuses_build_mismatch`, `refuses_wrong_checkout_at_probe`, `refuses_checkout_larger_than_the_slot`, `refuses_when_reaper_absent_before_any_slot`, `refuses_unbound_working_directory`, `refuses_a_request_the_pool_cannot_fit_with_arithmetic`, `unproven_pool_is_ledger_only`, `observe_only_without_a_reason_fails_to_load` |
 | Ordering | `no_input_precedes_the_contract` (the delivery plan's inputs are absent on every failure and ordered on success), `session_is_created_with_no_prompt`, `no_lane_created_bytes_before_the_timer`, `contract_and_adopted_bytes_are_counted_from_ready`, `adopted_checkout_is_in_the_manifest` |
 | Delivery plan | `goal_landed_orientation_failed_is_represented`, `orientation_waits_for_the_input_it_follows`, `goal_is_confirmed_by_state_not_history`, `retry_uses_the_same_key` |
 | Crash inside steps | `crash_inside_each_verb_leaves_no_uncounted_bytes` (actual bytes never exceed counted, and counted falls after verified delete), `crash_during_reserve_leaves_intent_row_counted`, `crash_mid_slot_creation_deletes_by_manifest`, `crash_mid_export_retries_idempotently`, `crash_in_unwind_window_is_swept`, `never_live_slot_is_swept_without_quiesce_or_export` |
 | Node alone | `expiry_with_no_coordinator_alive` (node rebuilt from files, separate clock), `tick_returns_next_fire_and_the_inbox_is_polled`, `early_stop_runs_the_same_timeline`, `renewal_rearms_the_timer_and_is_acknowledged`, `renewal_is_rechecked_at_apply`, `renewal_after_teardown_is_refused`, `clock_step_beyond_the_allowance_moves_effective_by_revision`, `early_disappearance_reconciles_the_channel`, `reboot_keeps_identity_and_the_scheduler_fires_again` |
-| Single driver | `stop_writes_a_request_and_waits_a_bounded_time`, `coordinator_never_writes_node_sections`, `teardown_starts_once_when_timer_and_stop_race` |
+| Single driver | `stop_writes_a_request_and_waits_a_bounded_time`, `coordinator_never_writes_node_sections`, `teardown_starts_once_when_timer_and_stop_race`, `unwind_after_arming_is_the_reapers_work`, `contract_and_node_row_survive_until_gone` |
+| Sweep and begin | `begin_marker_ends_sweep_eligibility`, `sweep_is_terminal_against_late_establish_verbs`, `crash_between_a_landed_brief_and_any_mark_is_not_swept`, `slow_coordinator_crossing_sweep_after_sees_refusal_not_orphan_bytes` |
+| Cadence and credential | `scheduler_fires_up_to_a_poll_interval_late_inside_the_margin`, `poll_interval_larger_than_skew_step_is_refused`, `credential_outlives_the_horizon_and_the_fake_enforces_its_expiry`, `export_attempt_deadline_is_per_attempt_with_a_stable_id`, `not_sent_is_never_retried_before_its_prerequisite`, `goal_landed_orientation_failed_is_a_live_lane` |
 | Boundary | `lane_cannot_write_the_contract_under_other_uid`, `accident_boundary_flags_tamper_against_the_anchor`, `contract_files_are_preallocated_and_a_full_pool_cannot_block_receipts` |
 | Quiesce | `quiesce_freezes_the_lane_cgroup_and_accepts_frozen_holders`, `escaped_writer_blocks_export_and_is_named`, `halt_never_precedes_export`, `unreachable_node_stop_does_not_halt` |
 | Lease | `lease_arithmetic_properties` (`effective <= min(O,G) - M`; phases fit inside `H`), `timeline_matches_the_worked_example` (the only test that may hard-code policy numbers) |
@@ -821,7 +852,7 @@ second lane started the same way needs no new procedure.
 
 ## 14. Coupling to the sibling designs
 
-None of #3484 to #3487 is filed. Every interface below is a **proposal awaiting its owner**.
+#3484 is filed with this note; #3485 to #3487 are not. Every interface below is a **proposal awaiting its owner**.
 
 - **Admission (#3485 backed-production-admission).** Reserve, commit, release and expire follow its
   sidecar lifecycle: the reservation is written before the allocation may exist, a retry with the same
