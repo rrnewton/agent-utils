@@ -1491,18 +1491,15 @@ async fn convert_prose_intent(
         });
 }
 
-/// Whether a held definition already settles `term`: reviewed, or a
-/// learned row whose closure grounds. A linked row that still dangles
-/// doesn't, because that dangling row is often why the term was asked.
+/// Whether a held learned definition already settles `term`: a row
+/// whose closure grounds. A linked row that still dangles doesn't,
+/// because that dangling row is often why the term was asked. A
+/// reviewed term isn't settled here either (`#3456`): its thread is
+/// read once, so an answer that lost the race to the reviewed file
+/// stands as a proposal a person decides instead of vanishing, and a
+/// thread with no answer settles it then.
 fn settled_by_holdings(held: &crate::glossary_resolver::DefinitionSnapshot, term: &str) -> bool {
     let key = normalize(term);
-    if held
-        .reviewed
-        .iter()
-        .any(|entry| normalize(&entry.term) == key)
-    {
-        return true;
-    }
     if !held
         .learned
         .iter()
@@ -1603,14 +1600,15 @@ pub async fn pending_replies(
             budget -= charged;
             receipt.term_budget_used += charged;
             for term in pending.terms.iter().take(charged) {
-                if held
-                    .learned
+                let reviewed = held
+                    .reviewed
                     .iter()
-                    .any(|row| row.source_still_links && row.row.norm == normalize(term))
-                    || held
-                        .reviewed
+                    .any(|entry| normalize(&entry.term) == normalize(term));
+                if !reviewed
+                    && held
+                        .learned
                         .iter()
-                        .any(|entry| normalize(&entry.term) == normalize(term))
+                        .any(|row| row.source_still_links && row.row.norm == normalize(term))
                 {
                     receipt.settled.push(term.clone());
                     continue;
@@ -1630,6 +1628,11 @@ pub async fn pending_replies(
                 .await;
                 receipt.spend.add(spend);
                 match answer {
+                    Ok(Some(_)) if reviewed => {
+                        receipt.settled.push(term.clone());
+                        attempt_mut(glossary, term).verdict =
+                            Some(crate::definition_requests::AnswerVerdict::Defined);
+                    }
                     Ok(Some(_)) => {
                         receipt.learned.push(term.clone());
                         attempt_mut(glossary, term).verdict =
@@ -1638,6 +1641,7 @@ pub async fn pending_replies(
                             glossary.learned_terms.push(term.clone());
                         }
                     }
+                    Ok(None) if reviewed => receipt.settled.push(term.clone()),
                     Ok(None) => unresolved.push(term.clone()),
                     Err(why) => {
                         unresolved.push(term.clone());
@@ -1717,7 +1721,11 @@ pub async fn pending_replies(
             }
             budget -= 1;
             receipt.term_budget_used += 1;
-            if settled_by_holdings(&held, &term.term) {
+            let reviewed = held
+                .reviewed
+                .iter()
+                .any(|entry| normalize(&entry.term) == normalize(&term.term));
+            if !reviewed && settled_by_holdings(&held, &term.term) {
                 receipt.settled.push(term.term.clone());
                 continue;
             }
@@ -1746,11 +1754,12 @@ pub async fn pending_replies(
                             glossary.learned_terms.push(term.term.clone());
                         }
                     } else if answer.verdict == crate::definition_requests::AnswerVerdict::Defined {
-                        // A reviewed entry landed first, so nothing was
-                        // filed and the term is settled all the same.
+                        // A reviewed entry landed first, so the answer
+                        // stands as a proposal and the term is settled.
                         receipt.settled.push(term.term.clone());
                     }
                 }
+                Ok(None) if reviewed => receipt.settled.push(term.term.clone()),
                 Ok(None) => {
                     let posted_ms = request
                         .post_for(&term.correlation_id)
@@ -1854,6 +1863,100 @@ fn unresolved_of(
     }
 }
 
+/// Record the earliest and latest message of this window that used
+/// each term the channel knows or the summary reported unknown
+/// (`#3456`). Daily is the one place the server systematically sees a
+/// channel's messages beside its glossary, which is why use is
+/// observed here rather than wherever a page happens to link a term:
+/// a channel without Daily simply has no observed uses, and the page
+/// says nothing instead of inventing a first sighting.
+///
+/// Only the window's endpoints per term are kept. Every message would
+/// grow the use file with chat volume rather than with terms, while
+/// first and latest seen and the uses inside a meaning's interval are
+/// exactly what endpoints across runs preserve. A failed write warns
+/// and learning continues, as a glossary append does.
+fn record_observed_uses(
+    state: &AppState,
+    channel: &ChannelInfo,
+    messages: &[Message],
+    held: &crate::glossary_resolver::DefinitionSnapshot,
+    unknown_terms: &[String],
+) {
+    let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref())
+    else {
+        return;
+    };
+    let mut terms: Vec<(String, bool)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (term, case_sensitive) in held
+        .reviewed
+        .iter()
+        .map(|entry| (entry.term.clone(), entry.case_sensitive))
+        .chain(
+            held.learned
+                .iter()
+                .map(|one| (one.row.term.clone(), one.row.case_sensitive)),
+        )
+        .chain(unknown_terms.iter().map(|term| (term.clone(), false)))
+    {
+        if !term.trim().is_empty() && seen.insert(normalize(&term)) {
+            terms.push((term, case_sensitive));
+        }
+    }
+    let mut dated: Vec<(&Message, i64, String)> = messages
+        .iter()
+        .filter_map(|message| {
+            message
+                .created_ms()
+                .map(|at| (message, at, message.content.to_lowercase()))
+        })
+        .collect();
+    dated.sort_by_key(|(_, at, _)| *at);
+    let recorded = jiff::Timestamp::now().to_string();
+    let mut uses = Vec::new();
+    for (term, case_sensitive) in terms {
+        let lower = term.to_lowercase();
+        let hits: Vec<&(&Message, i64, String)> = dated
+            .iter()
+            .filter(|(message, _, content)| {
+                // The substring is only a cheap gate; the resolver's
+                // one matching rule decides whether the term stands
+                // as its own words.
+                (if case_sensitive {
+                    message.content.contains(&term)
+                } else {
+                    content.contains(&lower)
+                }) && occurrences(&message.content, &term, case_sensitive) > 0
+            })
+            .collect();
+        let mut endpoints = Vec::new();
+        if let Some(first) = hits.first() {
+            endpoints.push(*first);
+        }
+        if let Some(last) = hits.last() {
+            if endpoints
+                .first()
+                .is_none_or(|first| first.0.id != last.0.id)
+            {
+                endpoints.push(*last);
+            }
+        }
+        for (message, at, _) in endpoints {
+            uses.push(crate::glossary_history::TermUse::new(
+                &term,
+                channel.id.as_str(),
+                *at,
+                crate::glossary_resolver::message_glossary_source(state, message),
+                recorded.clone(),
+            ));
+        }
+    }
+    if let Err(error) = crate::glossary_history::record_uses(&dir, &uses) {
+        tracing::warn!(error = %error, "glossary use append failed");
+    }
+}
+
 /// Learn from the terms one summary reported unknown, then put what
 /// couldn't be defined to the coding agent where asking is enabled.
 ///
@@ -1878,6 +1981,13 @@ pub async fn learn_after_summary(
         .daily_glossary_terms
         .saturating_sub(request.term_budget_used);
     let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
+    record_observed_uses(
+        state,
+        channel,
+        request.messages,
+        &held,
+        request.unknown_terms,
+    );
     let mut receipt = LearningReceipt {
         unknowns_reported: request.unknowns_reported,
         unknown_terms_cut_by_parser: request.unknown_terms_cut_by_parser,

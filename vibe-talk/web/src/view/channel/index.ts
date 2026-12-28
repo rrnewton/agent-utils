@@ -286,7 +286,7 @@ export type { NoiseActs, NoiseActsDependencies } from "./noiseacts.ts";
 export { createGlossaryView, GLOSSARY_HIDDEN_KEY } from "./glossary.ts";
 export type { GlossaryDependencies, GlossaryTerm, GlossaryView } from "./glossary.ts";
 export {
-  createGlossaryPanel, filterGlossaryTerms, glossaryLetter, glossaryOriginLabel, glossarySourceTarget, normalizeGlossaryTerm,
+  createGlossaryPanel, filterGlossaryTerms, glossaryDateLabel, glossaryLetter, glossaryMeaningAt, glossaryMeaningNote, glossaryOriginLabel, glossarySourceTarget, normalizeGlossaryTerm,
   sortGlossaryTerms,
 } from "./glossarypanel.ts";
 export type { GlossaryPanel, GlossaryPanelDependencies, GlossarySourceTarget } from "./glossarypanel.ts";

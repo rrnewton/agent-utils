@@ -5,13 +5,16 @@
 // reply and the X, so the strip paints as one object. Learned entries are popover-only: they
 // are stored by the server, shown here and linked below, and never fed to the Discuss warm-up.
 // `#2233 vibe-talk-glossary-popup`. The popover's Glossary button, the same one for a WTF? answer and
-// for a tapped defined term, opens the full-screen glossary (glossarypanel.ts).
+// for a tapped defined term, opens the full-screen glossary (glossarypanel.ts). `#3456
+// dated-glossary-definitions`: a tapped term is glossed by the meaning that stood when its message
+// was written, and the popover says so where the date changes the answer.
 
 import type { MessageLinkRef } from "../../foundation/index.ts";
 import { createListening, documentLeftFromRect, documentTopFromRect, visibleBand } from "../dom/index.ts";
 import { setHiddenIfChanged } from "../dom/index.ts";
 import type { ElementById } from "../dom/index.ts";
-import { createGlossaryPanel, glossaryMatchAt, glossarySourceTarget } from "./glossarypanel.ts";
+import { createGlossaryPanel, glossaryMatchAt, glossaryMeaningAt, glossaryMeaningNote, glossarySourceTarget } from "./glossarypanel.ts";
+import { rowMessages } from "./rows.ts";
 import type { GlossaryTerm } from "./glossarypanel.ts";
 
 export type { GlossaryTerm } from "./glossarypanel.ts";
@@ -170,12 +173,13 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     source: GlossaryTerm["source"],
     savedNote: boolean,
     known = false,
+    note = "",
   ): void {
     popoverTerm = known ? term : null;
     setHiddenIfChanged(deps.byId("glossary-popover-hide"), !known || hiddenNorms().has(normalize(term)));
     setHiddenIfChanged(deps.byId("glossary-popover-delete"), !(known && byNorm.get(normalize(term))?.origin === "dynamic"));
     if (known) { setHiddenIfChanged(deps.byId("glossary-candidate-row"), true); setHiddenIfChanged(deps.byId("glossary-popover-ask"), true); }
-    deps.byId("glossary-popover-state").textContent = "";
+    deps.byId("glossary-popover-state").textContent = note;
     deps.byId("glossary-popover-term").textContent = term;
     deps.byId("glossary-popover-body").textContent = savedNote
       ? `${body} Saved to the glossary.`
@@ -208,6 +212,39 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     }
     setHiddenIfChanged(popover(), false);
     placePopover();
+  }
+
+
+  /**
+   * When the message a tapped term stands in was written (`#3456`). A grouped row draws one
+   * `.md` box per message in order and holds the messages on the element, so the box the tap
+   * stands in names the exact message rather than the row's first; a row drawn another way falls
+   * back to its first message, then to the time it shows. Null where nothing dates it, and the
+   * standing meaning is offered without a date.
+   */
+  function tappedMessageAt(button: Element): number | null {
+    let box: Element | null = null;
+    let row: Element | null = null;
+    for (let at: Node | null = button; at; at = at.parentNode) {
+      if (at.nodeType !== 1) continue;
+      const element = at as Element;
+      if (!box && element.classList?.contains("md")) box = element;
+      if (element.tagName.toUpperCase() === "LI") { row = element; break; }
+    }
+    if (!row) return null;
+    const messages = rowMessages(row);
+    let message = messages[0];
+    if (box?.parentNode) {
+      const boxes = Array.from((box.parentNode as Element).children ?? [])
+        .filter((one) => one.classList?.contains("md"));
+      const at = boxes.indexOf(box);
+      if (at >= 0 && messages[at]) message = messages[at];
+    }
+    const sent = Date.parse(String(message?.timestamp ?? ""));
+    if (Number.isFinite(sent)) return sent;
+    const shown = typeof row.querySelector === "function" ? row.querySelector("time.msg-time") : null;
+    const dated = Date.parse(String(shown?.getAttribute?.("datetime") ?? ""));
+    return Number.isFinite(dated) ? dated : null;
   }
 
   function closePopover(): void {
@@ -540,7 +577,16 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
         const rect = termButton.getBoundingClientRect();
         anchor = { top: rect.top, left: rect.left, bottom: rect.bottom };
         popoverOpener = held;
-        showPopover(entry.term, entry.definition, entry.source, false, true);
+        const at = tappedMessageAt(held);
+        const dated = glossaryMeaningAt(entry, at);
+        showPopover(
+          entry.term,
+          dated?.meaning.definition ?? entry.definition,
+          dated ? dated.meaning.source : entry.source,
+          false,
+          true,
+          glossaryMeaningNote(entry, at),
+        );
       }
       return;
     }

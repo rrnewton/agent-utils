@@ -1578,3 +1578,192 @@ async fn a_moved_source_doesnt_enter_the_discuss_warmup() {
         "the moved row taught the model anyway: {prompt}"
     );
 }
+
+/// `#3456 dated-glossary-definitions`, through the real router: the
+/// terms route carries both meanings of a redefined term with first
+/// seen, a reviewed term carries one undated meaning with the coding
+/// agent's different answer beside it as a proposal, and a lookup
+/// whose selection holds the reviewed name in the middle is answered
+/// by the reviewed gloss rather than the learned one under it.
+#[tokio::test]
+async fn dated_meanings_and_reviewed_proposals_reach_the_page() {
+    use vibe_talk::glossary_dynamic::{glossary_path, GlossarySource};
+    use vibe_talk::glossary_history::{
+        append_definition, append_event, instant_ms, record_uses, HistoryEvent, ProposalEvent,
+        TermUse,
+    };
+    let backend = backend_with(vec![message(1, "moonbase and the gate both ran")]);
+    let dir = testing::TempDir::new("glossary-dated");
+    let reviewed = dir.path().join("glossary.md");
+    std::fs::write(
+        &reviewed,
+        "# Synthetic glossary\n\n- **gate**: the validation gate a change passes\n",
+    )
+    .expect("reviewed glossary");
+    let text = format!(
+        "{}\n[storage]\npath = \"{}\"\n[summaries]\ncatchup_warmup_files = [\"{}\"]\n",
+        testing::config_toml(),
+        dir.path().join("store.db").display(),
+        reviewed.display()
+    );
+    let (mut state, _discord, _store, summarizer) = testing::state_with_summarizer(&text);
+    state.replace_chat(backend);
+    let clock = testing::ManualClock::at(base_ms() + 3_600_000);
+    let mut state = testing::with_message_cache(state, dir.path(), clock).await;
+    state.catchup_summarizer = Some(summarizer);
+    state.catchup_model = Some(Arc::from("fake-model"));
+    fill(&state).await;
+
+    let path = glossary_path(dir.path());
+    let mut first = learned_row("moonbase", "the nightly sweep", Some(WRITE_CHANNEL));
+    first.created = "2026-01-12T00:00:00Z".to_owned();
+    let first_event = append_definition(&path, &first, instant_ms("2026-01-10T12:00:00Z"), None)
+        .expect("first meaning");
+    let mut second = learned_row(
+        "moonbase",
+        "the crew that runs the sweep",
+        Some(WRITE_CHANNEL),
+    );
+    second.created = "2026-03-20T00:00:00Z".to_owned();
+    second.defined_on = Some("2026-03-15".to_owned());
+    append_definition(
+        &path,
+        &second,
+        instant_ms("2026-03-18T12:00:00Z"),
+        Some(first_event.id),
+    )
+    .expect("redefinition");
+    // A learned gloss under the reviewed term, plus the agent's
+    // different answer as a proposal a person decides.
+    let mut learned_gate = learned_row("gate", "the old runner queue", Some(WRITE_CHANNEL));
+    learned_gate.created = "2026-01-01T00:00:00Z".to_owned();
+    append_definition(
+        &path,
+        &learned_gate,
+        instant_ms("2026-01-01T12:00:00Z"),
+        None,
+    )
+    .expect("learned gate");
+    let mut answer = learned_row(
+        "gate",
+        "the queue in front of the runner",
+        Some(WRITE_CHANNEL),
+    );
+    answer.created = "2026-03-01T00:00:00Z".to_owned();
+    let history = vibe_talk::glossary_history::load_history(dir.path());
+    let proposal = ProposalEvent::coding_agent(
+        &answer,
+        instant_ms("2026-02-20T12:00:00Z"),
+        history.standing_id(Some(WRITE_CHANNEL), "gate"),
+        true,
+    );
+    append_event(&path, &HistoryEvent::Proposal(proposal)).expect("proposal");
+    let use_source = |id: &str| GlossarySource::Message {
+        channel: WRITE_CHANNEL.to_owned(),
+        message: id.to_owned(),
+        href: format!("?c={WRITE_CHANNEL}&v=all&m=discord:{WRITE_CHANNEL}:{id}"),
+        label: format!("message {id}"),
+    };
+    record_uses(
+        dir.path(),
+        &[
+            TermUse::new(
+                "moonbase",
+                WRITE_CHANNEL,
+                instant_ms("2026-01-05T12:00:00Z").unwrap(),
+                use_source("5"),
+                "2026-04-01T00:00:00Z".to_owned(),
+            ),
+            TermUse::new(
+                "moonbase",
+                WRITE_CHANNEL,
+                instant_ms("2026-03-25T12:00:00Z").unwrap(),
+                use_source("40"),
+                "2026-04-01T00:00:00Z".to_owned(),
+            ),
+        ],
+    )
+    .expect("uses");
+
+    let app = vibe_talk::http::router(state);
+    // The reviewed name in the middle of a selection: prefixes alone
+    // used to leave this to the learned gloss.
+    let (status, body) = post(
+        &app,
+        &lookup_path(),
+        Some(WRITE_TOKEN),
+        &json!({"selected": "the gate test", "context": "the gate test ran cleanly"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["term"], json!("gate"), "{body}");
+    assert_eq!(
+        body["definition"],
+        json!("the validation gate a change passes"),
+        "a learned gloss shadowed reviewed in a lookup: {body}"
+    );
+
+    let (status, body) = get(
+        &app,
+        &format!("/api/v1/glossary/terms?channel={WRITE_CHANNEL}"),
+        READ_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let terms = body["terms"].as_array().expect("terms");
+    let named = |term: &str| {
+        terms
+            .iter()
+            .find(|t| t["term"] == json!(term))
+            .unwrap_or_else(|| panic!("no {term} in {body}"))
+            .clone()
+    };
+    let moonbase = named("moonbase");
+    assert_eq!(
+        moonbase["definition"],
+        json!("the crew that runs the sweep")
+    );
+    assert_eq!(
+        moonbase["meanings"].as_array().map(Vec::len),
+        Some(2),
+        "{body}"
+    );
+    assert_eq!(
+        moonbase["meanings"][0]["definition"],
+        json!("the nightly sweep")
+    );
+    assert_eq!(moonbase["meanings"][0]["until_date"], json!("2026-03-15"));
+    assert_eq!(moonbase["meanings"][1]["from_date"], json!("2026-03-15"));
+    assert_eq!(moonbase["meanings"][1]["start_known"], json!(true));
+    assert_eq!(
+        moonbase["first_seen"]["at_ms"],
+        json!(instant_ms("2026-01-05T12:00:00Z").unwrap())
+    );
+    assert_eq!(
+        moonbase["latest_seen"]["at_ms"],
+        json!(instant_ms("2026-03-25T12:00:00Z").unwrap())
+    );
+    let gate = named("gate");
+    assert_eq!(gate["origin"], json!("reviewed"));
+    assert_eq!(
+        gate["meanings"].as_array().map(Vec::len),
+        Some(1),
+        "a prior learned meaning showed under reviewed: {body}"
+    );
+    assert_eq!(gate["meanings"][0]["from_ms"], Value::Null);
+    assert_eq!(
+        gate["proposals"].as_array().map(Vec::len),
+        Some(1),
+        "{body}"
+    );
+    assert_eq!(
+        gate["proposals"][0]["definition"],
+        json!("the queue in front of the runner")
+    );
+    assert_eq!(gate["proposals"][0]["requires_person"], json!(true));
+    assert_eq!(
+        terms.iter().filter(|t| t["term"] == json!("gate")).count(),
+        1,
+        "the learned gate linked beside the reviewed one: {body}"
+    );
+}

@@ -4357,7 +4357,7 @@ pub async fn glossary_candidate_term(
     Ok(Json(serde_json::json!({"term": term, "why": "narrowed"})))
 }
 
-/// `POST .../glossary/delete`: tombstone a dynamic entry (redo).
+/// `POST .../glossary/delete`: retract a learned term's meanings and proposals (redo).
 pub async fn glossary_delete(
     State(state): State<AppState>,
     _scope: WriteScope,
@@ -4368,12 +4368,19 @@ pub async fn glossary_delete(
     let term = request.term.unwrap_or(request.selected);
     if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
         let norm = crate::glossary_dynamic::normalize(&term);
-        let scopes: Vec<_> = crate::glossary_resolver::learned_entries(&state)
+        // Every scope holding meanings or proposals, so Delete
+        // doesn't leave a pending proposal to revive the term later.
+        let scopes: Vec<_> = crate::glossary_history::load_history(&dir)
+            .term_histories()
             .into_iter()
-            .filter(|row| {
-                row.norm == norm && row.channel.as_deref().is_none_or(|held| held == channel_id)
+            .filter(|held| {
+                held.norm == norm
+                    && held
+                        .channel
+                        .as_deref()
+                        .is_none_or(|scope| scope == channel_id)
             })
-            .map(|row| row.channel)
+            .map(|held| held.channel)
             .collect();
         for scope in if scopes.is_empty() {
             vec![Some(channel_id.clone())]
@@ -4452,6 +4459,67 @@ pub async fn glossary_extract(
     ))
 }
 
+/// One term's history as the page reads it. The top-level definition
+/// stays the standing meaning, so linking and the panel's search keep
+/// the shape they had while the dated meanings ride beside it.
+fn glossary_term_view(
+    term: &crate::glossary_history::TermHistory,
+    origin: &str,
+) -> crate::contract::GlossaryTermView {
+    let current = term.current();
+    let use_view = |held: &crate::glossary_history::TermUse| crate::contract::GlossaryUseView {
+        at_ms: held.at_ms,
+        source: glossary_source_view(&held.source),
+    };
+    crate::contract::GlossaryTermView {
+        term: term.term.clone(),
+        definition: current
+            .map(|one| one.event.definition.clone())
+            .unwrap_or_default(),
+        source: current
+            .and_then(|one| one.event.site.as_ref())
+            .map(glossary_source_view),
+        origin: origin.to_owned(),
+        case_sensitive: current.is_some_and(|one| one.event.case_sensitive),
+        meanings: term
+            .meanings
+            .iter()
+            .map(|one| crate::contract::GlossaryMeaningView {
+                definition: one.event.definition.clone(),
+                source: one.event.site.as_ref().map(glossary_source_view),
+                origin: match one.event.origin {
+                    crate::glossary_history::DefinitionOrigin::Reviewed => "reviewed",
+                    crate::glossary_history::DefinitionOrigin::Learned => "dynamic",
+                }
+                .to_owned(),
+                from_ms: one.from_ms,
+                from_date: one.from_date.clone(),
+                start_known: one.start_known,
+                until_ms: one.until_ms,
+                until_date: one.until_date.clone(),
+                dependencies: one.event.dependencies.clone(),
+                uses: one.uses.len(),
+            })
+            .collect(),
+        proposals: term
+            .proposals
+            .iter()
+            .map(|one| crate::contract::GlossaryProposalView {
+                definition: one.definition.clone(),
+                source: one.site.as_ref().map(glossary_source_view),
+                signals: one
+                    .signals
+                    .iter()
+                    .map(|signal| signal.as_str().to_owned())
+                    .collect(),
+                requires_person: one.requires_person,
+            })
+            .collect(),
+        first_seen: term.first_seen().map(use_view),
+        latest_seen: term.latest_seen().map(use_view),
+    }
+}
+
 /// `GET /api/v1/glossary/terms` — every term the page renders as a glossary
 /// link: reviewed entries first (they win), then dynamic ones.
 /// `#2156 vibe-talk-wtf-glossary-lookup`. READ scope: definitions already
@@ -4471,6 +4539,17 @@ pub async fn glossary_extract(
 /// although `#3461` stopped it feeding the warm-up; `#3462` owns this
 /// surface, and until it lands the metric can call a definition
 /// ungrounded while this route links it.
+///
+/// Each term carries its dated meanings, its pending proposals and the
+/// uses this channel observed (`#3456`). The page needs the whole
+/// history of a term it links, because the meaning inside an old
+/// message is decided by that message's date and a second request per
+/// tap would make the popover wait on the network for facts the term
+/// list already had. A reviewed term carries one undated meaning and
+/// the learned proposals beside it: reviewed wins at every date, so a
+/// prior learned meaning isn't offered under it. Uses travel as first
+/// and latest seen plus a count per interval, since the endpoints
+/// Daily records would otherwise grow this answer with chat volume.
 pub async fn glossary_terms(
     State(state): State<AppState>,
     _scope: ReadScope,
@@ -4481,36 +4560,41 @@ pub async fn glossary_terms(
         .as_deref()
         .map(str::trim)
         .filter(|held| !held.is_empty() && state.channel(held).is_some());
+    let history = channel.and_then(|_| {
+        crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref())
+            .map(|dir| crate::glossary_history::load_history(&dir))
+    });
+    let mut dynamic = match (&history, channel) {
+        (Some(history), Some(channel)) => history.for_channel(channel),
+        _ => Vec::new(),
+    };
     let mut terms: Vec<crate::contract::GlossaryTermView> = Vec::new();
     for entry in crate::glossary_resolver::reviewed_entries(&state, channel) {
-        terms.push(crate::contract::GlossaryTermView {
-            term: entry.term,
-            definition: entry.definition,
-            source: None,
-            origin: "reviewed".to_owned(),
-            case_sensitive: entry.case_sensitive,
-        });
-    }
-    let dynamic = channel.map_or_else(Vec::new, |channel| {
-        crate::glossary_dynamic::for_channel(
-            crate::glossary_resolver::learned_entries(&state),
-            Some(channel),
-        )
-    });
-    for row in dynamic {
-        if terms
+        let norm = crate::glossary_dynamic::normalize(&entry.term);
+        // The learned history of a reviewed term contributes its
+        // pending proposals and nothing else; uses come from the
+        // channel's own observations either way.
+        let learned = dynamic
             .iter()
-            .any(|held| crate::glossary_dynamic::normalize(&held.term) == row.norm)
-        {
+            .position(|term| term.norm == norm)
+            .map(|at| dynamic.remove(at));
+        let term = crate::glossary_history::TermHistory::reviewed(
+            &entry,
+            channel.map(str::to_owned),
+            match (&history, channel) {
+                (Some(history), Some(channel)) => history.uses_of(channel, &norm),
+                _ => Vec::new(),
+            },
+            learned.map_or_else(Vec::new, |term| term.proposals),
+        );
+        terms.push(glossary_term_view(&term, "reviewed"));
+    }
+    for term in &dynamic {
+        // A proposal without a meaning isn't a term the page links.
+        if term.current().is_none() {
             continue;
         }
-        terms.push(crate::contract::GlossaryTermView {
-            term: row.term.clone(),
-            definition: row.definition.clone(),
-            source: row.source.as_ref().map(glossary_source_view),
-            origin: "dynamic".to_owned(),
-            case_sensitive: row.case_sensitive,
-        });
+        terms.push(glossary_term_view(term, "dynamic"));
     }
     Ok(Json(crate::contract::GlossaryTermsResponse { terms }).into_response())
 }

@@ -59,7 +59,8 @@ USAGE:
     vibe-talk cache-stats PATH
     vibe-talk unknown-terms-report [--days N] [--json] PATH
     vibe-talk understanding-report [--days N] [--json] STATE_DIR
-    vibe-talk wtf-replay run|compare ...
+    vibe-talk wtf-replay run|compare|detect ...
+    vibe-talk glossary-history proposals|decide|show STATE_DIR ...
 
 COMMANDS:
     (none)                run the server
@@ -118,8 +119,15 @@ COMMANDS:
                           their messages and words, grounded, dangling by reason,
                           capped/ineligible and recurring; panel links are unmeasured. Local files only
     wtf-replay            re-run logged WTF lookups, misses first, against a LOCAL test
-                          server (loopback only, [summaries] wtf_probe = true) and compare
-                          two runs' hit rate and lookup time. See `vibe-talk wtf-replay --help`
+                          server (loopback only, [summaries] wtf_probe = true), compare
+                          two runs' hit rate and lookup time, and measure stale-gloss
+                          detection over one report, which is the detector's only caller.
+                          See `vibe-talk wtf-replay --help`
+    glossary-history      dated glossary meanings in a state directory: what a term
+                          meant when, first and latest seen, the redefinitions
+                          proposed and not yet decided, and the decision that
+                          accepts or rejects one with its citations kept. Local
+                          files only. See `vibe-talk glossary-history --help`
     cache-stats PATH      print, as JSON, what the message cache file at PATH holds and what its
                           storage costs: bytes on disk, per table and index, and per message; and
                           for each channel its messages, replies, text bytes, the span of days
@@ -478,6 +486,14 @@ async fn main() -> anyhow::Result<()> {
         Some("understanding-report") => return understanding_report(argv),
         Some("wtf-replay") => {
             let printed = vibe_talk::wtf_replay::run_cli(argv.collect()).await?;
+            print!("{printed}");
+            if !printed.ends_with('\n') {
+                println!();
+            }
+            return Ok(());
+        }
+        Some("glossary-history") => {
+            let printed = vibe_talk::glossary_history::run_history_cli(argv.collect())?;
             print!("{printed}");
             if !printed.ends_with('\n') {
                 println!();

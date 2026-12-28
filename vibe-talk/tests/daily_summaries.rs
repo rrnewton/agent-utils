@@ -604,6 +604,36 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
     assert_eq!(metric.views.cited_messages, 2);
     assert!(metric.rates.unknown_per_100_shown_messages.is_some());
 
+    // `#3456`: the window's uses are their own record, for the term
+    // Daily learned and for the one it couldn't define alike, since a
+    // term's dates aren't its definition's. The defining message stands
+    // before the window, so quiesce's first seen is the use inside it
+    // rather than the site the lookup found.
+    let history = vibe_talk::glossary_history::load_history(dir.path());
+    let quiesce = history.uses_of(WRITE_CHANNEL, "quiesce");
+    assert_eq!(quiesce.len(), 1, "{quiesce:?}");
+    assert_eq!(quiesce[0].at_ms, base + 3_600_000);
+    let moonbase = history.uses_of(WRITE_CHANNEL, "moonbase");
+    assert_eq!(moonbase.len(), 1, "{moonbase:?}");
+    assert_eq!(moonbase[0].at_ms, base + 7_200_000);
+    assert!(
+        history
+            .standing_id(Some(WRITE_CHANNEL), "moonbase")
+            .is_none(),
+        "a use isn't a meaning"
+    );
+    let learned = history
+        .for_channel(WRITE_CHANNEL)
+        .into_iter()
+        .find(|term| term.norm == "quiesce")
+        .expect("quiesce history");
+    assert_eq!(
+        learned.meanings[0].from_ms,
+        Some(base - 3_600_000),
+        "the meaning starts at its definition site, not at the lookup"
+    );
+    assert!(learned.meanings[0].start_known);
+
     // The same day can't spend again, however often the scheduler looks.
     let calls_before = summarizer.prompt_calls().len();
     assert_eq!(
@@ -2737,6 +2767,15 @@ async fn reviewed_entries_win_and_dependencies_join_the_closure() {
         "a machine gloss never shadows a reviewed entry: {entries:?}"
     );
     assert!(entries.iter().any(|entry| entry.term == "moonbase"));
+    // `#3456`: losing the race doesn't discard the agent's answer. It
+    // stands as a proposal a person decides, with its site, and no
+    // meaning anywhere carries it.
+    let proposals = vibe_talk::glossary_history::load_history(dir.path()).pending_proposals();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert_eq!(proposals[0].term, "harbor");
+    assert_eq!(proposals[0].definition.as_deref(), Some("a machine gloss"));
+    assert!(proposals[0].requires_person);
+    assert!(proposals[0].site.is_some() && !proposals[0].citations.is_empty());
     let held = held_state(&dir);
     assert!(held.pending_requests.is_empty(), "{held:?}");
     // The window used moonbase alone. Gate arrives anyway, because the

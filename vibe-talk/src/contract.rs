@@ -2412,19 +2412,81 @@ pub struct GlossarySourceView {
     pub label: String,
 }
 
+/// One observed use of a term, as the page shows it.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryUseView {
+    /// When the message was written, in Unix milliseconds.
+    pub at_ms: i64,
+    /// The message, linked in-app.
+    pub source: GlossarySourceView,
+}
+
+/// One dated meaning of a term (`#3456 dated-glossary-definitions`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryMeaningView {
+    /// One-line definition.
+    pub definition: String,
+    /// The definition site, when one can still be named.
+    pub source: Option<GlossarySourceView>,
+    /// `reviewed` or `dynamic`.
+    pub origin: String,
+    /// Where the interval starts, in Unix milliseconds. Absent for a
+    /// reviewed entry, which stands at every date.
+    pub from_ms: Option<i64>,
+    /// The date an answer named, `YYYY-MM-DD`, where the interval
+    /// starts there. Shown as written.
+    pub from_date: Option<String>,
+    /// Whether `from_ms` is a definition date rather than the instant
+    /// recording started.
+    pub start_known: bool,
+    /// Where the next meaning takes over, where one does.
+    pub until_ms: Option<i64>,
+    /// The next meaning's named date, where its interval starts there.
+    pub until_date: Option<String>,
+    /// Terms this meaning's own text depends on.
+    pub dependencies: Vec<String>,
+    /// Observed uses inside this interval. Endpoints per Daily run,
+    /// so this counts observations, never every message.
+    pub uses: usize,
+}
+
+/// A proposed redefinition nobody has decided.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct GlossaryProposalView {
+    /// The proposed meaning, where a signal carried one.
+    pub definition: Option<String>,
+    /// The site it rests on.
+    pub source: Option<GlossarySourceView>,
+    /// Why it was proposed, strongest first.
+    pub signals: Vec<String>,
+    /// Whether a person has to decide it.
+    pub requires_person: bool,
+}
+
 /// One known glossary term as served to the page.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct GlossaryTermView {
     /// The term as displayed.
     pub term: String,
-    /// One-line definition.
+    /// The standing one-line definition.
     pub definition: String,
-    /// The best source link, when the entry has one.
+    /// The standing meaning's source, when it has one.
     pub source: Option<GlossarySourceView>,
     /// `reviewed` (committed or per-channel file) or `dynamic` (WTF-learned).
     pub origin: String,
     /// Only the exact case links in message text.
     pub case_sensitive: bool,
+    /// Every dated meaning, oldest first, the standing one last. A
+    /// reviewed term carries exactly one, undated, because reviewed
+    /// wins at every date.
+    pub meanings: Vec<GlossaryMeaningView>,
+    /// Proposed redefinitions awaiting a decision. A proposal is
+    /// never a meaning, so it stands beside them rather than in them.
+    pub proposals: Vec<GlossaryProposalView>,
+    /// The first use this server observed in this channel.
+    pub first_seen: Option<GlossaryUseView>,
+    /// The latest use this server observed in this channel.
+    pub latest_seen: Option<GlossaryUseView>,
 }
 
 /// The answer of one WTF lookup.

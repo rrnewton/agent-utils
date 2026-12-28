@@ -605,9 +605,14 @@ pub struct LearnedDefinition {
 /// Exact-channel scope is the rule the metric, the warm-up and the
 /// lookup already shared, because a slug from one project mustn't
 /// gloss the same words in another. Legacy unchannelled rows stay
-/// out here and still appear in page linking, which reads
-/// [`learned_entries`] directly; that survivor isn't this slice's to
-/// settle.
+/// out here and still appear in page linking, which reads the history
+/// directly; that survivor isn't this slice's to settle. A learned
+/// meaning of a reviewed term stays out whole (`#3456`): reviewed
+/// wins in every view, and leaving the row in beside it let the
+/// selection probe answer with the learned gloss wherever the
+/// reviewed name stood in the middle of a selection rather than at
+/// its start. The history keeps the meaning and any proposal; this
+/// snapshot is what the server may gloss with.
 #[derive(Clone, Debug, Default)]
 pub struct DefinitionSnapshot {
     /// Reviewed entries, first spelling winning across files.
@@ -653,7 +658,15 @@ impl DefinitionSnapshot {
 /// land on top of it.
 pub async fn snapshot(state: &AppState, channel_id: &str) -> DefinitionSnapshot {
     let reviewed = reviewed_entries(state, Some(channel_id));
-    let rows = crate::glossary_dynamic::scoped_to_channel(learned_entries(state), channel_id);
+    let rows: Vec<_> =
+        crate::glossary_dynamic::scoped_to_channel(learned_entries(state), channel_id)
+            .into_iter()
+            .filter(|row| {
+                !reviewed
+                    .iter()
+                    .any(|entry| normalize(&entry.term) == row.norm)
+            })
+            .collect();
     let mut learned = Vec::with_capacity(rows.len());
     for row in rows {
         let source_still_links = match &row.source {
@@ -2498,6 +2511,20 @@ async fn glossary_retrieval(
 }
 
 /// A message as a reader would open it.
+/// One message as a glossary source, linked in-app. Definition sites
+/// and observed uses share this, so a use and a site naming the same
+/// message can't link it two ways.
+#[must_use]
+pub fn message_glossary_source(state: &AppState, message: &Message) -> GlossarySource {
+    let reference = message_evidence(state, message);
+    GlossarySource::Message {
+        channel: message.channel_id.as_str().to_owned(),
+        message: message.id.as_str().to_owned(),
+        href: reference.href,
+        label: reference.label,
+    }
+}
+
 fn message_evidence(state: &AppState, message: &Message) -> EvidenceRef {
     let provider = state
         .channel(message.channel_id.as_str())
@@ -2861,19 +2888,26 @@ async fn resolve_seed(
         );
     }
     let context = trace.context.clone();
-    // 1. Exact-hit short-circuit: no model call. Reviewed prefixes
-    // first, probes included, then the learned spans. A learned row
-    // whose source no longer links doesn't answer here; retrieval may
-    // replace it, and a miss is honester than a dangling link.
+    // 1. Exact-hit short-circuit: no model call. Reviewed spans
+    // first, probes included, then the learned spans. Reviewed used
+    // to match prefixes alone while learned matched any span, so a
+    // reviewed name in the middle of a selection could be answered by
+    // a learned gloss for the same words; reviewed wins in every
+    // view (`#3456`), and the snapshot no longer carries that row
+    // either. A learned row whose source no longer links doesn't
+    // answer here; retrieval may replace it, and a miss is honester
+    // than a dangling link.
     let words: Vec<&str> = selected.split_whitespace().collect();
     for take in (1..=words.len()).rev() {
-        let candidate = words[..take].join(" ");
-        if let Some(entry) = snapshot
-            .reviewed
-            .iter()
-            .find(|e| e.term.eq_ignore_ascii_case(&candidate))
-        {
-            return cached_result(reviewed_definition(entry), "reviewed_hit", true, trace);
+        for start in 0..=(words.len() - take) {
+            let candidate = words[start..start + take].join(" ");
+            if let Some(entry) = snapshot
+                .reviewed
+                .iter()
+                .find(|e| e.term.eq_ignore_ascii_case(&candidate))
+            {
+                return cached_result(reviewed_definition(entry), "reviewed_hit", true, trace);
+            }
         }
     }
     if policy.probe.is_none() {
@@ -3157,10 +3191,21 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
     trace.outcome = "found".to_owned();
     trace.term = Some(term.clone());
     trace.definition = Some(definition_text.clone());
+    let site_ms = chosen
+        .message
+        .as_ref()
+        .and_then(crate::model::Message::created_ms);
     trace.source = Some(crate::glossary_lookup_log::LoggedSource {
         kind: chosen.reference.kind.as_str().to_owned(),
         id: chosen.reference.id.clone(),
         channel: chosen.reference.channel.clone(),
+        href: match &source {
+            GlossarySource::Message { href, .. }
+            | GlossarySource::Document { href, .. }
+            | GlossarySource::Link { href, .. } => href.clone(),
+        },
+        label: crate::glossary_history::source_label(&source),
+        at_ms: site_ms,
     });
     // 4. Persist (best-effort) and answer. A probe never persists.
     let mut saved = false;
@@ -3181,8 +3226,8 @@ definition rests on>\"}. Answer {\"term\": null} unless one source explicitly de
         };
         if let Some(state_dir) = dyn_gloss::state_dir_of(state.config.storage.path.as_deref()) {
             let path = dyn_gloss::glossary_path(&state_dir);
-            match dyn_gloss::append_row(&path, &row, dyn_gloss::DEFAULT_MAX_BYTES) {
-                Ok(()) => {
+            match crate::glossary_history::append_definition(&path, &row, site_ms, None) {
+                Ok(_) => {
                     saved = true;
                     // Later seeds see what this batch filed, as Daily's
                     // per-term reread let them.
@@ -3626,13 +3671,55 @@ pub async fn extract_reply(
         return Ok(None);
     };
     // A held definition wins over filing a fresh one, reviewed first. A
-    // learned row whose source moved doesn't: this reply replaces it.
+    // learned row whose source moved doesn't: this reply replaces it,
+    // as a new dated meaning rather than over the old one.
     let held = snapshot(state, channel_id).await;
+    let reference = message_evidence(state, &reply);
+    let href = reference.href.clone();
+    let source = GlossarySource::Message {
+        channel: channel_id.to_owned(),
+        message: reply.id.as_str().to_owned(),
+        href: href.clone(),
+        label: "agent reply".to_owned(),
+    };
+    let row = crate::glossary_dynamic::DynamicEntry {
+        v: 1,
+        norm: normalize(term),
+        term: term.to_owned(),
+        definition: definition.clone(),
+        source: Some(source.clone()),
+        model: model.to_string(),
+        created: jiff::Timestamp::now().to_string(),
+        deleted: false,
+        case_sensitive: false,
+        channel: Some(channel_id.to_owned()),
+        dependencies: Vec::new(),
+        defined_on: None,
+    };
+    let dir = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref());
     if let Some(entry) = held
         .reviewed
         .iter()
         .find(|e| normalize(&e.term) == normalize(term))
     {
+        // Reviewed wins, and the agent's different meaning isn't
+        // thrown away with the race that produced it: it stays a
+        // proposal a person decides (`#3456`).
+        if let Some(dir) = &dir {
+            if !crate::glossary_history::same_definition(&entry.definition, &definition) {
+                let history = crate::glossary_history::load_history(dir);
+                let proposal = crate::glossary_history::ProposalEvent::coding_agent(
+                    &row,
+                    reply.created_ms(),
+                    history.standing_id(Some(channel_id), &normalize(term)),
+                    true,
+                );
+                let _ = crate::glossary_history::append_event(
+                    &crate::glossary_dynamic::glossary_path(dir),
+                    &crate::glossary_history::HistoryEvent::Proposal(proposal),
+                );
+            }
+        }
         let definition = reviewed_definition(entry);
         return Ok(Some(extracted(&held, definition, String::new())));
     }
@@ -3644,33 +3731,12 @@ pub async fn extract_reply(
         let definition = learned_definition(row);
         return Ok(Some(extracted(&held, definition, String::new())));
     }
-    let reference = message_evidence(state, &reply);
-    let href = reference.href.clone();
-    let source = GlossarySource::Message {
-        channel: channel_id.to_owned(),
-        message: reply.id.as_str().to_owned(),
-        href: href.clone(),
-        label: "agent reply".to_owned(),
-    };
-    if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
-        let row = crate::glossary_dynamic::DynamicEntry {
-            v: 1,
-            norm: normalize(term),
-            term: term.to_owned(),
-            definition: definition.clone(),
-            source: Some(source.clone()),
-            model: model.to_string(),
-            created: jiff::Timestamp::now().to_string(),
-            deleted: false,
-            case_sensitive: false,
-            channel: Some(channel_id.to_owned()),
-            dependencies: Vec::new(),
-            defined_on: None,
-        };
-        crate::glossary_dynamic::append_row(
-            &crate::glossary_dynamic::glossary_path(&dir),
+    if let Some(dir) = &dir {
+        crate::glossary_history::append_definition(
+            &crate::glossary_dynamic::glossary_path(dir),
             &row,
-            crate::glossary_dynamic::DEFAULT_MAX_BYTES,
+            reply.created_ms(),
+            None,
         )
         .map_err(|error| format!("learned glossary append failed: {error}"))?;
     }

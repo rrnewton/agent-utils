@@ -138,6 +138,19 @@ pub struct LoggedSource {
     /// The message's channel (empty for a document).
     #[serde(default)]
     pub channel: String,
+    /// The in-app address or document key, so a replayed definition
+    /// site can be cited without asking the server again (`#3456`).
+    #[serde(default)]
+    pub href: String,
+    /// The source's human label.
+    #[serde(default)]
+    pub label: String,
+    /// When the source was written, where that's known. A message
+    /// carries its instant; a fetched document carries no date this
+    /// server may claim, which is why detection can't call a different
+    /// document a later definition site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
 }
 
 /// One lookup, as logged.

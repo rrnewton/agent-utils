@@ -1629,6 +1629,14 @@ stay its owner's (#1524). The pane itself already ends above the
   font-size: 0.8rem;
 }
 
+/* `#3456 dated-glossary-definitions`: earlier meanings, first seen and a
+   pending proposal stand under the standing definition, quieter than it. */
+.glossary-entry-history {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
 .glossary-entry-link {
   padding: 0;
   border: none;

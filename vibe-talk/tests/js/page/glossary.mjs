@@ -578,3 +578,49 @@ test("`#3233`: glossary terms stay in their channel, and a same-channel refetch 
   assert.equal(page.el("glossary-popover-term").textContent, "moonbase");
   assert.match(page.el("glossary-popover-body").textContent, /other channel's job/);
 });
+
+test("`#3456 dated-glossary-definitions`: a term tapped inside an old message is glossed by the meaning that stood then, and the glossary shows both meanings, first seen and the pending proposal", async () => {
+  // The fixture's messages stand on Aug 19, 2026, between the two meanings.
+  const at = (iso) => Date.parse(iso);
+  const terms = [{
+    term: "deploy", definition: "A synthetic release train the crew runs.", origin: "dynamic",
+    source: { kind: "document", href: "paste:synthetic-runbook", label: "Synthetic runbook" },
+    meanings: [
+      { definition: "Shipping a synthetic build to the test fleet.", origin: "dynamic",
+        source: { kind: "message", href: `?c=${CHANNEL.id}&v=main&m=discord:${CHANNEL.id}:1000000000000000001`, label: "the defining message" },
+        from_ms: at("2026-01-10T12:00:00Z"), from_date: null, start_known: true,
+        until_ms: at("2026-09-01T00:00:00Z"), until_date: "2026-09-01", dependencies: [], uses: 2 },
+      { definition: "A synthetic release train the crew runs.", origin: "dynamic",
+        source: { kind: "document", href: "paste:synthetic-runbook", label: "Synthetic runbook" },
+        from_ms: at("2026-09-01T00:00:00Z"), from_date: "2026-09-01", start_known: true,
+        until_ms: null, until_date: null, dependencies: [], uses: 1 },
+    ],
+    proposals: [{ definition: "A synthetic train nobody has accepted yet.", source: null,
+      signals: ["explicit_later_site"], requires_person: false }],
+    first_seen: { at_ms: at("2026-01-05T12:00:00Z"),
+      source: { kind: "message", href: `?c=${CHANNEL.id}&v=main&m=discord:${CHANNEL.id}:1000000000000000001`, label: "first use" } },
+    latest_seen: { at_ms: at("2026-09-20T12:00:00Z"),
+      source: { kind: "message", href: `?c=${CHANNEL.id}&v=main&m=discord:${CHANNEL.id}:1000000000000000002`, label: "latest use" } },
+  }];
+  const page = await glossaryPage(DESK, { terms });
+  await tapDefinedTerm(page, "deploy");
+  assert.equal(page.el("glossary-popover-body").textContent, "Shipping a synthetic build to the test fleet.",
+    "the old message was glossed with today's meaning");
+  assert.match(page.el("glossary-popover-state").textContent,
+    /What it meant when this message was written\. Redefined Sep 1, 2026\./);
+  assert.equal(page.el("glossary-popover-link").textContent, "the defining message",
+    "the source is the standing meaning's, not the earlier one's");
+
+  await openGlossary(page);
+  const list = page.el("glossary-panel-list");
+  assert.equal(list.descendants().find((node) => node.className === "glossary-entry-definition").textContent,
+    "A synthetic release train the crew runs.", "the glossary's standing definition moved");
+  const history = list.descendants().filter((node) => node.className === "glossary-entry-history")
+    .map((node) => node.text());
+  assert.ok(history.some((line) => /Earlier, Jan 10, 2026 – Sep 1, 2026: Shipping a synthetic build/.test(line)),
+    `no earlier meaning with its dates: ${history.join(" | ")}`);
+  assert.ok(history.some((line) => /First seen Jan 5, 2026 · latest Sep 20, 2026/.test(line)),
+    `no first seen: ${history.join(" | ")}`);
+  assert.ok(history.some((line) => /Proposed redefinition, not accepted: A synthetic train nobody has accepted yet\./.test(line)),
+    `a proposal read as a meaning, or vanished: ${history.join(" | ")}`);
+});

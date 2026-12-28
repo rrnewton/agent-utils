@@ -21,20 +21,115 @@
 //
 // `#2234 vibe-talk-glossary-term-index` (not built here) adds label rows and a per-term mentions
 // index on these same rows: each row is one `GlossaryTerm`, keyed by its normalized term
-// (`data-term`).
+// (`data-term`). `#3456 dated-glossary-definitions` gives each row its dated meanings, its
+// pending proposals and first seen, which is the same conversation: the index will list the
+// mentions, while these rows already say which meaning stood for each of them.
 
 import { deepLinkRefFrom } from "../../foundation/index.ts";
 import type { MessageLinkRef } from "../../foundation/index.ts";
 import { createListening } from "../dom/index.ts";
 import type { ElementById } from "../dom/index.ts";
 
+/** A glossary source link, wherever one stands. */
+export interface GlossarySource { kind: string; href: string; label: string }
+
+/** One dated meaning of a term (`#3456`). */
+export interface GlossaryMeaning {
+  definition: string;
+  source: GlossarySource | null;
+  origin: string;
+  from_ms: number | null;
+  from_date: string | null;
+  start_known: boolean;
+  until_ms: number | null;
+  until_date: string | null;
+  dependencies?: string[];
+  uses?: number;
+}
+
+/** A proposed redefinition nobody has decided. */
+export interface GlossaryProposal {
+  definition: string | null;
+  source: GlossarySource | null;
+  signals: string[];
+  requires_person: boolean;
+}
+
 /** One known term as `GET /api/v1/glossary/terms` serves it. */
 export interface GlossaryTerm {
   term: string;
   definition: string;
-  source: { kind: string; href: string; label: string } | null;
+  source: GlossarySource | null;
   origin: string;
   case_sensitive?: boolean;
+  /** Dated meanings, oldest first; absent from an older server. */
+  meanings?: GlossaryMeaning[];
+  proposals?: GlossaryProposal[];
+  first_seen?: { at_ms: number; source: GlossarySource } | null;
+  latest_seen?: { at_ms: number; source: GlossarySource } | null;
+}
+
+const GLOSSARY_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * A glossary date in words. A date an answer named is shown as written, since converting its
+ * midnight into the reader's zone would move it to yesterday for half the world; an instant is
+ * the reader's own day for it.
+ */
+export function glossaryDateLabel(atMs: number | null | undefined, date?: string | null): string {
+  const named = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(date ?? ""));
+  if (named) return `${GLOSSARY_MONTHS[Number(named[2]) - 1]} ${Number(named[3])}, ${named[1]}`;
+  if (typeof atMs !== "number" || !Number.isFinite(atMs)) return "";
+  const at = new Date(atMs);
+  return `${GLOSSARY_MONTHS[at.getMonth()]} ${at.getDate()}, ${at.getFullYear()}`;
+}
+
+/**
+ * The meaning that stood at `atMs`, and whether the message predates the first definition this
+ * server holds. Reviewed entries carry one undated meaning, so they win at every date here as
+ * they do on the server; a term from an older server has only its standing definition, which is
+ * offered without a date rather than withheld.
+ */
+export function glossaryMeaningAt(
+  entry: GlossaryTerm,
+  atMs: number | null,
+): { meaning: GlossaryMeaning; beforeFirst: boolean } | null {
+  const meanings = Array.isArray(entry.meanings) ? entry.meanings.filter((one) => one && typeof one.definition === "string") : [];
+  if (!meanings.length) return null;
+  if (atMs === null || !Number.isFinite(atMs)) return { meaning: meanings[meanings.length - 1]!, beforeFirst: false };
+  let held: GlossaryMeaning | null = null;
+  for (const meaning of meanings) {
+    if (meaning.from_ms === null || meaning.from_ms <= atMs) held = meaning;
+  }
+  return held ? { meaning: held, beforeFirst: false } : { meaning: meanings[0]!, beforeFirst: true };
+}
+
+/**
+ * What the popover says about the date, or nothing where the date adds nothing. An old message
+ * is told it's reading an earlier meaning, a message older than every definition is told that
+ * too, and a meaning bounded only by when recording started never reads as a definition date.
+ */
+export function glossaryMeaningNote(entry: GlossaryTerm, atMs: number | null): string {
+  const held = glossaryMeaningAt(entry, atMs);
+  if (!held || held.meaning.origin === "reviewed") return "";
+  const { meaning, beforeFirst } = held;
+  const from = glossaryDateLabel(meaning.from_ms, meaning.from_date);
+  if (beforeFirst) {
+    return meaning.start_known
+      ? `First defined ${from}, after this message.`
+      : `Recorded ${from}; earlier history wasn't kept, so this may not be what it meant here.`;
+  }
+  if (meaning.until_ms !== null && meaning.until_ms !== undefined) {
+    return `What it meant when this message was written. Redefined ${glossaryDateLabel(meaning.until_ms, meaning.until_date)}.`;
+  }
+  const meanings = entry.meanings ?? [];
+  if (meanings.length > 1 && from) {
+    return meaning.start_known ? `Redefined ${from}.` : `This meaning was recorded ${from}; earlier history wasn't kept whole.`;
+  }
+  if (!meaning.start_known && from && atMs !== null) {
+    return `Recorded ${from}; earlier history wasn't kept.`;
+  }
+  return "";
 }
 
 /** Where `entry` links in `text`: exact case when marked, else case-insensitive. */
@@ -143,7 +238,7 @@ export function glossarySourceTarget(source: GlossaryTerm["source"] | undefined)
     return { kind: "document", key: href };
   }
   if (source.kind === "link") {
-    if (href.length > 512 || !/^https:\/\/[^\/?#@\s]+[^\s[\]<>`|]*$/.test(href) || /[^\x21-\x7e]/.test(href)) return null;
+    if (href.length > 512 || !/^https:\/\/[^\/?#@\s]+(?:[\/?#][^\s[\]<>`|]*)?$/.test(href) || /[^\x21-\x7e]/.test(href)) return null;
     return { kind: "link", href };
   }
   if (source.kind !== "message" || !href.startsWith("?")) return null;
@@ -232,11 +327,11 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     return made;
   }
 
-  function sourceLine(source: GlossaryTerm["source"]): HTMLElement | null {
+  function sourceLine(source: GlossaryTerm["source"], prefix = "Source: ", className = "glossary-entry-source"): HTMLElement | null {
     if (!source || typeof source !== "object") return null;
     const label = String(source.label ?? "").trim() || "source";
-    const line = element("p", "glossary-entry-source");
-    line.append(document.createTextNode("Source: "));
+    const line = element("p", className);
+    line.append(document.createTextNode(prefix));
     const target = glossarySourceTarget(source);
     if (target && target.kind === "message") {
       const link = element("a", "glossary-entry-link", label);
@@ -286,6 +381,39 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     row.append(element("p", "glossary-entry-definition", String(entry.definition ?? "")));
     const line = sourceLine(entry.source);
     if (line) row.append(line);
+    // `#3456`: the dated history under the standing meaning. Text only, as
+    // the definition is, because every word here is model output or a
+    // label a message carried.
+    const meanings = Array.isArray(entry.meanings) ? entry.meanings : [];
+    const currentMeaning = meanings[meanings.length - 1];
+    if (currentMeaning && currentMeaning.origin !== "reviewed" && !currentMeaning.start_known && currentMeaning.from_ms !== null && meanings.length === 1) {
+      row.append(element("p", "glossary-entry-history",
+        `Recorded ${glossaryDateLabel(currentMeaning.from_ms, currentMeaning.from_date)}; earlier history wasn't kept.`));
+    }
+    for (const meaning of meanings.slice(0, -1)) {
+      const span = `${glossaryDateLabel(meaning.from_ms, meaning.from_date)}${meaning.start_known ? "" : " (recording started)"} – ${glossaryDateLabel(meaning.until_ms, meaning.until_date)}`;
+      row.append(element("p", "glossary-entry-history", `Earlier, ${span}: ${meaning.definition}`));
+      const earlier = sourceLine(meaning.source);
+      if (earlier) row.append(earlier);
+    }
+    if (entry.first_seen) {
+      const latest = entry.latest_seen && entry.latest_seen.at_ms !== entry.first_seen.at_ms
+        ? ` · latest ${glossaryDateLabel(entry.latest_seen.at_ms)}`
+        : "";
+      // The first use links its message, checked as every source is.
+      const seen = sourceLine(entry.first_seen.source,
+        `First seen ${glossaryDateLabel(entry.first_seen.at_ms)}${latest} · `, "glossary-entry-history");
+      row.append(seen ?? element("p", "glossary-entry-history",
+        `First seen ${glossaryDateLabel(entry.first_seen.at_ms)}${latest}`));
+    }
+    for (const proposal of Array.isArray(entry.proposals) ? entry.proposals : []) {
+      row.append(element("p", "glossary-entry-history",
+        proposal.definition
+          ? `Proposed redefinition, not accepted${proposal.requires_person ? " (a person decides)" : ""}: ${proposal.definition}`
+          : "This gloss may be stale; nobody has proposed a sourced replacement yet."));
+      const proposed = sourceLine(proposal.source);
+      if (proposed) row.append(proposed);
+    }
     return row;
   }
 

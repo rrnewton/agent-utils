@@ -1090,15 +1090,20 @@ async fn site_source(
     state: &AppState,
     channel: &ChannelInfo,
     site: &Value,
-) -> Option<GlossarySource> {
+) -> Option<(GlossarySource, Option<i64>)> {
     let kind = site.get("kind")?.as_str()?;
     let label = site.get("label").and_then(Value::as_str);
     match kind {
         "link" => {
             let href = site.get("href")?.as_str()?.trim().to_owned();
-            crate::glossary_dynamic::valid_link(&href).then(|| GlossarySource::Link {
-                href,
-                label: clean_label(label, "definition site"),
+            crate::glossary_dynamic::valid_link(&href).then(|| {
+                (
+                    GlossarySource::Link {
+                        href,
+                        label: clean_label(label, "definition site"),
+                    },
+                    None,
+                )
             })
         }
         "document" => {
@@ -1109,12 +1114,15 @@ async fn site_source(
                 .map(|held| held.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|held| !held.is_empty());
             state.documents.index.get(&key)?;
-            Some(GlossarySource::Document {
-                href: key.clone(),
-                key,
-                heading,
-                label: clean_label(label, "document"),
-            })
+            Some((
+                GlossarySource::Document {
+                    href: key.clone(),
+                    key,
+                    heading,
+                    label: clean_label(label, "document"),
+                },
+                None,
+            ))
         }
         "message" => {
             let named = site
@@ -1135,19 +1143,22 @@ async fn site_source(
                 .held_message(&held_channel.id, &id)
                 .await?;
             let provider = state.link_provider_key(&held_channel);
-            Some(GlossarySource::Message {
-                channel: held_channel.id.as_str().to_owned(),
-                message: message.id.as_str().to_owned(),
-                href: crate::catchup::message_link(
-                    &provider,
-                    held_channel.id.as_str(),
-                    "all",
-                    None,
-                    &message.id,
-                    message.thread.as_ref().map(|t| t.id.as_str()),
-                ),
-                label: clean_label(label, "message"),
-            })
+            Some((
+                GlossarySource::Message {
+                    channel: held_channel.id.as_str().to_owned(),
+                    message: message.id.as_str().to_owned(),
+                    href: crate::catchup::message_link(
+                        &provider,
+                        held_channel.id.as_str(),
+                        "all",
+                        None,
+                        &message.id,
+                        message.thread.as_ref().map(|t| t.id.as_str()),
+                    ),
+                    label: clean_label(label, "message"),
+                },
+                message.created_ms(),
+            ))
         }
         _ => None,
     }
@@ -1383,6 +1394,7 @@ pub async fn extract_answer(
             },
             clean_dependencies(&dependencies, &term.normalized),
             None,
+            None,
             &model,
         )
         .await
@@ -1443,7 +1455,7 @@ async fn accept_fence(
     let Some(site) = &fence.definition_site else {
         return Ok(None);
     };
-    let Some(source) = site_source(state, channel, site).await else {
+    let Some((source, site_ms)) = site_source(state, channel, site).await else {
         // No source that links, no definition. The prose beside the
         // fence still gets its turn, since it may cite one.
         return Ok(None);
@@ -1457,6 +1469,7 @@ async fn accept_fence(
         source,
         clean_dependencies(&fence.dependencies, &term.normalized),
         date,
+        site_ms,
         "coding-agent",
     )
     .await
@@ -1472,41 +1485,67 @@ async fn file_definition(
     source: GlossarySource,
     dependencies: Vec<String>,
     defined_on: Option<String>,
+    site_ms: Option<i64>,
     model: &str,
 ) -> Result<AcceptedAnswer, String> {
-    // Reviewed wins, checked again where the row would land: a person
-    // may have reviewed the term while the answer was in flight, and a
-    // machine gloss must never shadow that.
     let held = crate::glossary_resolver::snapshot(state, channel.id.as_str()).await;
-    if held
+    let row = crate::glossary_dynamic::DynamicEntry {
+        v: 1,
+        norm: term.normalized.clone(),
+        term: term.term.clone(),
+        definition: definition.clone(),
+        source: Some(source),
+        model: model.to_owned(),
+        created: jiff::Timestamp::now().to_string(),
+        deleted: false,
+        case_sensitive: false,
+        channel: Some(channel.id.as_str().to_owned()),
+        dependencies,
+        defined_on,
+    };
+    let dir = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref());
+    // Reviewed wins, checked again where the definition would land: a
+    // person may have reviewed the term while the answer was in flight,
+    // and a machine gloss must never shadow that. The answer isn't
+    // discarded for losing the race, though (`#3456`): a different
+    // meaning stays a proposal with its site, for a person to decide.
+    if let Some(entry) = held
         .reviewed
         .iter()
-        .any(|entry| normalize(&entry.term) == term.normalized)
+        .find(|entry| normalize(&entry.term) == term.normalized)
     {
+        if let Some(dir) = &dir {
+            if !crate::glossary_history::same_definition(&entry.definition, &definition) {
+                let history = crate::glossary_history::load_history(dir);
+                let proposal = crate::glossary_history::ProposalEvent::coding_agent(
+                    &row,
+                    site_ms,
+                    history.standing_id(Some(channel.id.as_str()), &term.normalized),
+                    true,
+                );
+                crate::glossary_history::append_event(
+                    &crate::glossary_dynamic::glossary_path(dir),
+                    &crate::glossary_history::HistoryEvent::Proposal(proposal),
+                )
+                .map_err(|error| format!("learned glossary append failed: {error}"))?;
+            }
+        }
         return Ok(AcceptedAnswer {
             verdict: AnswerVerdict::Defined,
             definition: None,
         });
     }
-    if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
-        let row = crate::glossary_dynamic::DynamicEntry {
-            v: 1,
-            norm: term.normalized.clone(),
-            term: term.term.clone(),
-            definition: definition.clone(),
-            source: Some(source),
-            model: model.to_owned(),
-            created: jiff::Timestamp::now().to_string(),
-            deleted: false,
-            case_sensitive: false,
-            channel: Some(channel.id.as_str().to_owned()),
-            dependencies,
-            defined_on,
-        };
-        crate::glossary_dynamic::append_row(
-            &crate::glossary_dynamic::glossary_path(&dir),
+    if let Some(dir) = &dir {
+        // The coding agent that owns a learned term accepts its own
+        // redefinition by answering, and the event names the meaning
+        // it supersedes rather than overwriting it.
+        let history = crate::glossary_history::load_history(dir);
+        let standing = history.standing_id(Some(channel.id.as_str()), &term.normalized);
+        crate::glossary_history::append_definition(
+            &crate::glossary_dynamic::glossary_path(dir),
             &row,
-            crate::glossary_dynamic::DEFAULT_MAX_BYTES,
+            site_ms,
+            standing,
         )
         .map_err(|error| format!("learned glossary append failed: {error}"))?;
     }

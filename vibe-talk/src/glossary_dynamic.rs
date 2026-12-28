@@ -6,10 +6,17 @@
 //! their own subdirectory of the state directory, beside the unknown-terms
 //! log they complement. The committed, human-reviewed glossary
 //! (`vibe-talk/prompts/discuss-glossary.md`, parsed by [`crate::glossary`])
-//! always wins over a dynamic row for the same term: a wrong reviewed gloss
-//! is worse than an unknown term, and a machine gloss must never shadow one.
+//! always wins over a dynamic row for the same term, in every view and at
+//! every date: a wrong reviewed gloss is worse than an unknown term, and a
+//! machine gloss must never shadow one.
+//!
+//! The row here is an input and a derived view, never the store
+//! (`#3456 dated-glossary-definitions`). [`crate::glossary_history`]
+//! holds the append-only definition events, the proposals and decisions
+//! beside them, and the observed uses in their own file; the standing
+//! rows this module hands out are derived from those events, and the
+//! rows an older build wrote migrate into events on load.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -19,10 +26,13 @@ pub const GLOSSARY_SUBDIR: &str = "glossary";
 /// Live file name inside [`GLOSSARY_SUBDIR`].
 pub const GLOSSARY_FILE: &str = "dynamic-glossary.jsonl";
 /// The backup older rotation left beside the live file. Load still reads
-/// it, and the next compaction folds it in and removes it.
+/// it, before the live file, and nothing removes it: a backup that
+/// compaction folded in and deleted was history one rename from gone.
 pub const GLOSSARY_BACKUP: &str = "dynamic-glossary.jsonl.1";
-/// The size that triggers compaction. The standing view itself may
-/// exceed it: dropping definitions to fit a cap isn't a trade on offer.
+/// The size that used to trigger compaction. It triggers nothing now
+/// (`#3456`): the parameter stays on [`append_row`] so callers didn't
+/// all change for a cap that went away, and dropping definitions to
+/// fit one was never a trade on offer.
 pub const DEFAULT_MAX_BYTES: u64 = 1_048_576;
 /// The longest selected text a lookup accepts, in characters.
 pub const MAX_SELECTION_CHARS: usize = 200;
@@ -141,9 +151,8 @@ pub struct DynamicEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<String>,
     /// The date the definition was established or last verified,
-    /// `YYYY-MM-DD`, where the answer said one. `#3456` turns this and
-    /// the source into a definition event; until then it stands on the
-    /// row so that move loses nothing.
+    /// `YYYY-MM-DD`, where the answer said one. `#3456` makes it the
+    /// definition event's known start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined_on: Option<String>,
 }
@@ -175,44 +184,16 @@ pub fn state_dir_of(storage_path: Option<&Path>) -> Option<PathBuf> {
     storage_path.and_then(|p| p.parent()).map(Path::to_path_buf)
 }
 
-/// Parse every row in `text`, skipping lines that do not parse.
+/// Parse every legacy row in `text`, skipping lines that do not parse
+/// and the `v: 2` events an event-sourced store interleaves with them.
+/// A definition event carries enough row fields to parse as one, so the
+/// tag decides rather than the shape.
 #[must_use]
 pub fn parse_rows(text: &str) -> Vec<DynamicEntry> {
     text.lines()
-        .filter_map(|line| serde_json::from_str::<DynamicEntry>(line).ok())
-        .collect()
-}
-
-/// The latest row per channel and `norm`, tombstones included, in
-/// first-learned order. Compaction writes exactly this, because a
-/// tombstone dropped beside the definition it removed would let that
-/// definition back in from an older file.
-#[must_use]
-pub fn latest_rows(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
-    let mut order: Vec<(Option<String>, String)> = Vec::new();
-    let mut latest: std::collections::HashMap<(Option<String>, String), DynamicEntry> =
-        std::collections::HashMap::new();
-    for row in rows {
-        let key = (row.channel.clone(), row.norm.clone());
-        if !latest.contains_key(&key) {
-            order.push(key.clone());
-        }
-        latest.insert(key, row.clone());
-    }
-    order
-        .iter()
-        .filter_map(|key| latest.get(key))
-        .cloned()
-        .collect()
-}
-
-/// The live entries in `rows`: the latest row per channel and `norm` wins,
-/// tombstones remove, order is first-learned order.
-#[must_use]
-pub fn live_entries(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
-    latest_rows(rows)
-        .into_iter()
-        .filter(|row| !row.deleted && !row.definition.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|value| value.get("event").is_none())
+        .filter_map(|value| serde_json::from_value::<DynamicEntry>(value).ok())
         .collect()
 }
 
@@ -226,41 +207,12 @@ pub fn scoped_to_channel(entries: Vec<DynamicEntry>, channel: &str) -> Vec<Dynam
         .collect()
 }
 
-/// Entries for one channel, scoped rows ahead of legacy ones. Page linking
-/// only; do not use where a term must belong to the channel.
-#[must_use]
-pub fn for_channel(entries: Vec<DynamicEntry>, channel: Option<&str>) -> Vec<DynamicEntry> {
-    let mut held: Vec<_> = entries
-        .into_iter()
-        .filter(|row| {
-            channel.is_none_or(|held| row.channel.as_deref().is_none_or(|scope| scope == held))
-        })
-        .collect();
-    held.sort_by_key(|row| row.channel.is_none());
-    held
-}
-
-/// Every row a store holds, oldest file first: the backup older rotation
-/// left, then the live file, so the live row wins where both name a term.
-fn stored_rows(path: &Path) -> Vec<DynamicEntry> {
-    let mut rows = Vec::new();
-    for candidate in [path.with_file_name(GLOSSARY_BACKUP), path.to_path_buf()] {
-        rows.extend(parse_rows(
-            &std::fs::read_to_string(&candidate).unwrap_or_default(),
-        ));
-    }
-    rows
-}
-
-/// Load the live dynamic entries for `state_dir` (empty when no file exists).
-///
-/// The backup is read too (`#3465`). Rotation used to rename the only
-/// readable file to `.1` at the cap and load never looked there, so a
-/// store that had rotated has definitions and tombstones sitting in
-/// that backup; reading it recovers them before any new write compacts.
+/// Load the standing learned entries for `state_dir`, derived from
+/// the definition events ([`crate::glossary_history`]). Empty where no
+/// file exists.
 #[must_use]
 pub fn load_entries(state_dir: &Path) -> Vec<DynamicEntry> {
-    live_entries(&stored_rows(&glossary_path(state_dir)))
+    crate::glossary_history::load_events(state_dir).live_entries()
 }
 
 /// Find the live entry for `term` (normalized), if any.
@@ -276,35 +228,15 @@ pub fn row_line(row: &DynamicEntry) -> String {
     serde_json::to_string(row).unwrap_or_else(|_| "{}".to_owned())
 }
 
-/// Append one row, compacting the store when the cap would be exceeded.
-///
-/// Compaction writes the latest row per channel and term — tombstones
-/// included — from the backup and the live file together, plus the new
-/// row, and replaces the live file atomically (`#3465`). The old
-/// rotation renamed the only readable file away and load never read the
-/// backup, so crossing 1 MiB deleted every definition and tombstone at
-/// once; reading the backup alone wouldn't have fixed it either, since
-/// the second rotation would drop the first backup. The cap is
-/// therefore a compaction trigger rather than a hard size: a standing
-/// view bigger than the cap stays whole and compacts again on the next
-/// append, which is dearer than an append and cheaper than forgetting.
-///
-/// The replacement is synced before and after the rename, the pattern
-/// Daily's receipt already uses. Without that a power loss could
-/// persist the rename without the data, and compaction would turn the
-/// old code's worst loss — one append — into the whole standing view,
-/// tombstones included.
-///
-/// One process lock covers the read, the decision and the write, so two
-/// threads can't compact over each other's row. Another process sharing
-/// the state directory still isn't coordinated, as it never was, and
-/// compaction widens what that costs: two processes reading the same
-/// old store and both renaming lose one side's row outright, where
-/// `O_APPEND` used to keep both until rotation. A standing view past
-/// the cap also means every append reads and rewrites the whole store
-/// under a lock that's global across paths, on the async worker's
-/// thread. That's cheap at the size anyone has today and unbounded in
-/// principle; both are residuals this slice names rather than fixes.
+/// Append one filed row as a definition event, or a tombstone row as
+/// a retraction. `max_bytes` is the old compaction cap and does
+/// nothing: rotation and compaction both deleted definition history,
+/// which is the defect `#3456` exists to close, so no size rewrites
+/// the store now. A caller that knows when the definition site itself
+/// was written wants
+/// [`crate::glossary_history::append_definition`] instead, since a row
+/// alone can only date a meaning by the answer's date or by when it
+/// was recorded.
 ///
 /// Best-effort by contract, like the unknown-terms log: callers warn and
 /// continue on error; a lookup never fails because the glossary write did.
@@ -313,56 +245,26 @@ pub fn row_line(row: &DynamicEntry) -> String {
 ///
 /// [`std::io::Error`] when the directory or file cannot be written.
 pub fn append_row(path: &Path, row: &DynamicEntry, max_bytes: u64) -> std::io::Result<()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut line = row_line(row);
-    line.push('\n');
-    let live = std::fs::metadata(path).map_or(0, |meta| meta.len());
-    let backup = path.with_file_name(GLOSSARY_BACKUP);
-    let held = live + std::fs::metadata(&backup).map_or(0, |meta| meta.len());
-    if max_bytes > 0 && held > 0 && held + line.len() as u64 > max_bytes {
-        let mut rows = stored_rows(path);
-        rows.push(row.clone());
-        let mut text = String::new();
-        for held in latest_rows(&rows) {
-            text.push_str(&row_line(&held));
-            text.push('\n');
-        }
-        // Beside the live file, so the rename stays on one filesystem,
-        // and named for this process so a neighbour's temp isn't ours.
-        // Write, sync, rename, then sync the directory: an atomic
-        // rename alone doesn't make the replacement durable.
-        let temp = path.with_extension(format!("compacting-{}", std::process::id()));
-        let written = std::fs::File::create(&temp).and_then(|mut file| {
-            file.write_all(text.as_bytes())
-                .and_then(|()| file.sync_all())
-        });
-        written.inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-        })?;
-        std::fs::rename(&temp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-        })?;
-        // The live file holds every latest row now, so the backup can
-        // only mislead a reader that finds it later. A failure here is
-        // harmless: load reads the backup first and the live row wins.
-        let _ = std::fs::remove_file(&backup);
-        // One directory sync after both names settle, so the rename
-        // and the backup's removal reach disk together. A store whose
-        // parent can't be named was refused by the write above.
-        if let Some(parent) = path.parent() {
-            std::fs::File::open(parent).and_then(|dir| dir.sync_all())?;
-        }
+    let _ = max_bytes;
+    if row.deleted {
+        let mut event = crate::glossary_history::RetractionEvent {
+            id: String::new(),
+            term: row.term.clone(),
+            norm: row.norm.clone(),
+            channel: row.channel.clone(),
+            author: row.model.clone(),
+            recorded: row.created.clone(),
+            migrated: false,
+        };
+        event.id = crate::glossary_history::retraction_id(&event);
+        crate::glossary_history::append_event(
+            path,
+            &crate::glossary_history::HistoryEvent::Retraction(event),
+        )?;
         return Ok(());
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(line.as_bytes())
+    crate::glossary_history::append_definition(path, row, None, None)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -387,24 +289,35 @@ mod tests {
     }
 
     #[test]
-    fn latest_row_wins_and_tombstone_removes() {
-        let rows = vec![
-            entry("Family A", "first gloss."),
-            entry("family  a", "second gloss."),
-            DynamicEntry {
+    fn the_standing_view_is_derived_and_a_tombstone_retracts() {
+        let dir = crate::testing::TempDir::new("glossary-derived");
+        let path = glossary_path(dir.path());
+        append_row(&path, &entry("Family A", "first gloss."), 0).unwrap();
+        append_row(&path, &entry("FAMILY A", "second gloss."), 0).unwrap();
+        let live = load_entries(dir.path());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].definition, "second gloss.");
+        // Both meanings stand in the history; only the view is one row.
+        let history = crate::glossary_history::load_history(dir.path());
+        assert_eq!(history.term_histories()[0].meanings.len(), 2);
+        append_row(
+            &path,
+            &DynamicEntry {
                 deleted: true,
                 definition: String::new(),
                 ..entry("Family A", "")
             },
-        ];
-        assert!(live_entries(&rows).is_empty());
-        let rows = vec![
-            entry("Family A", "first gloss."),
-            entry("FAMILY A", "second gloss."),
-        ];
-        let live = live_entries(&rows);
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].definition, "second gloss.");
+            0,
+        )
+        .unwrap();
+        assert!(load_entries(dir.path()).is_empty());
+        assert_eq!(
+            crate::glossary_history::load_history(dir.path())
+                .events
+                .len(),
+            3,
+            "a retraction is an event too, not a deletion of events"
+        );
     }
 
     #[test]
@@ -415,15 +328,9 @@ mod tests {
     }
 
     #[test]
-    fn a_scoped_definition_wins_over_a_legacy_one() {
-        let mut scoped = entry("moonbase", "this channel's job");
-        scoped.channel = Some("c1".to_owned());
-        let mut other = entry("moonbase", "another channel's job");
-        other.channel = Some("c2".to_owned());
-        let held = for_channel(vec![entry("moonbase", "legacy"), scoped, other], Some("c1"));
-        assert_eq!(held[0].definition, "this channel's job");
-        assert_eq!(held.len(), 2);
-        // Metric/warm-up scope is exact: legacy doesn't ground every channel.
+    fn exact_channel_scope_keeps_legacy_rows_out() {
+        // Metric/warm-up scope is exact: legacy doesn't ground every
+        // channel. The page's history view owns the legacy fallback.
         let mut scoped = entry("moonbase", "this channel's job");
         scoped.channel = Some("c1".into());
         assert_eq!(
@@ -434,11 +341,11 @@ mod tests {
     }
 
     #[test]
-    fn compaction_keeps_definitions_and_tombstones_past_the_cap() {
-        // `#3465`: the old rotation renamed the only readable file at
-        // the cap, so every definition and tombstone disappeared
-        // together. A tiny cap compacts on nearly every append here,
-        // and the standing view outgrows it on purpose.
+    fn no_cap_deletes_definition_history() {
+        // `#3465`'s compaction kept the standing view at the cap by
+        // deleting every earlier meaning, and the rotation before it
+        // renamed the only readable file away. A tiny cap crosses on
+        // nearly every append here, and it must do nothing at all.
         let dir = crate::testing::TempDir::new("glossary-compact");
         let path = glossary_path(dir.path());
         let scoped = |term: &str, definition: &str, channel: &str| DynamicEntry {
@@ -494,7 +401,7 @@ mod tests {
             moonbase
                 .iter()
                 .any(|row| row.definition == "the nightly cache sweep"),
-            "the latest row wins through compaction: {live:?}"
+            "the latest meaning stands: {live:?}"
         );
         assert!(
             !live.iter().any(|row| row.norm == "quiesce"),
@@ -507,9 +414,27 @@ mod tests {
             12,
             "a standing view past the cap stays whole"
         );
-        // The file holds the standing view alone, not the whole history.
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(parse_rows(&text).len(), 15, "14 live plus one tombstone");
+        // The file holds every event, the superseded moonbase and the
+        // retracted quiesce included.
+        let history = crate::glossary_history::load_history(dir.path());
+        assert_eq!(
+            history.events.len(),
+            17,
+            "five first events plus twelve terms"
+        );
+        let moonbase = history
+            .for_channel("c1")
+            .into_iter()
+            .find(|term| term.norm == "moonbase")
+            .unwrap();
+        assert_eq!(
+            moonbase
+                .meanings
+                .iter()
+                .map(|one| one.event.definition.as_str())
+                .collect::<Vec<_>>(),
+            ["the nightly sweep", "the nightly cache sweep"]
+        );
         // A backup older rotation left is recovered on load, with the
         // live file winning where both name a term.
         let dir = crate::testing::TempDir::new("glossary-backup");
@@ -533,19 +458,25 @@ mod tests {
         let live = load_entries(dir.path());
         assert_eq!(live.len(), 2, "{live:?}");
         assert_eq!(find(&live, "moonbase").unwrap().definition, "the new sweep");
-        // And the next compaction folds the backup in and removes it.
+        // No later write folds the backup in or removes it, however
+        // small the old cap says the store may be.
         append_row(&path, &scoped("extra", "one more gloss", "c1"), 10).unwrap();
-        assert!(!path.with_file_name(GLOSSARY_BACKUP).exists());
+        assert!(path.with_file_name(GLOSSARY_BACKUP).exists());
         assert_eq!(load_entries(dir.path()).len(), 3);
-        // The syncs around the rename aren't something a fixture can
-        // watch, since nothing here pulls the power. What it can pin is
-        // that the synced replacement is the only file left standing.
-        let held: Vec<_> = std::fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(held, [GLOSSARY_FILE], "no temp file outlives compaction");
+        let moonbase = crate::glossary_history::load_history(dir.path())
+            .for_channel("c1")
+            .into_iter()
+            .find(|term| term.norm == "moonbase")
+            .unwrap();
+        assert_eq!(
+            moonbase
+                .meanings
+                .iter()
+                .map(|one| one.event.definition.as_str())
+                .collect::<Vec<_>>(),
+            ["the old sweep", "the new sweep"],
+            "the backup's meaning is history, not a row the live file replaced"
+        );
     }
 }
 
