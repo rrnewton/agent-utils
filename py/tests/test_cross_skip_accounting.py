@@ -2580,7 +2580,8 @@ def test_the_live_scope_node_runs_both_tools_outside_the_delegated_cgroup() -> N
     assert "AGENT_UTILS_CROSS_ALLOW_SKIP" not in node.env
     for measured in ("cross.dagrun.differential", "cross.dagrun.cpuset-differential"):
         assert by_tag[measured].delegated_children
-        assert set(by_tag[measured].labels) == set(node.labels), measured
+        # One label more: a hosted job prepares its runner for the hard pin first.
+        assert {*by_tag[measured].labels, "needs-user-cpuset"} == set(node.labels), measured
     validate = _validate()
     assert validate._is_timing_gate(node.cmd)
     preferred = node.hint.preferred_inner_jobs

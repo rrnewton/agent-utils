@@ -24,6 +24,8 @@ from pathlib import Path
 
 #: Declared by ci_plan.py, the same requirement the per-push workflow reads.
 USER_NAMESPACE_LABEL = "needs-user-namespace"
+#: A step that needs a hard CPU pin: its job runs ci_runner_cpuset.py first.
+USER_CPUSET_LABEL = "needs-user-cpuset"
 
 
 def partition(plan: dict[str, object]) -> list[dict[str, str]]:
@@ -108,9 +110,9 @@ def _shards(phases: dict[str, object], graph: dict[str, object]) -> list[dict[st
             found = found or amount > 0
         return found
 
-    def userns(final: set[str]) -> bool:
+    def labelled(final: set[str], label: str) -> bool:
         # The shard's own closure, as for the browser: the job runs those steps, so it is the one
-        # that must allow user namespaces first (#3460). Every node is read, so a malformed
+        # that must prepare its runner first (#3460). Every node is read, so a malformed
         # label list can't hide behind another step's yes.
         found = False
         for tag in sorted(final):
@@ -118,7 +120,7 @@ def _shards(phases: dict[str, object], graph: dict[str, object]) -> list[dict[st
             labels = node.get("labels") if isinstance(node, dict) else None
             if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
                 raise SystemExit(f"nightly_partition: {tag} has no honest labels")
-            found = found or USER_NAMESPACE_LABEL in labels
+            found = found or label in labels
         return found
 
     rows = []
@@ -127,7 +129,8 @@ def _shards(phases: dict[str, object], graph: dict[str, object]) -> list[dict[st
         closed = closure(own)
         rows.append({"name": name, "steps": ",".join(sorted(own)),
                      "browser": str(browser(closed)).lower(),
-                     "userns": str(userns(closed)).lower()})
+                     "userns": str(labelled(closed, USER_NAMESPACE_LABEL)).lower(),
+                     "cpuset": str(labelled(closed, USER_CPUSET_LABEL)).lower()})
     return rows
 
 

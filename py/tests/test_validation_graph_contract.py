@@ -2647,6 +2647,8 @@ def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixt
         # whether any step it runs carries the label, not the partitioner's word.
         wants = any(module.USER_NAMESPACE_LABEL in shard["graph"][tag]["labels"] for tag in final)
         assert row["userns"] == str(wants).lower(), row["name"]
+        pins = any(module.USER_CPUSET_LABEL in shard["graph"][tag]["labels"] for tag in final)
+        assert row["cpuset"] == str(pins).lower(), row["name"]
         finals.append(final)
     assert set().union(*finals) == whole
     # Chromium and its libraries are the expensive setup; most shards skip it.
@@ -2658,6 +2660,11 @@ def test_the_nightly_matrix_covers_the_whole_contract(capsys: pytest.CaptureFixt
     by_name = {s["name"]: s["userns"] for s in shards}
     for name in ("rust", "repository", "packages", "python", "python-lifecycle"):
         assert by_name[name] == "true", (name, by_name)
+    # The hard CPU pin's setup belongs to the one shard with the live-scope step, in both lanes.
+    assert [s["name"] for s in shards if s["cpuset"] == "true"] == ["cross"]
+    for job in (contract, _job(_workflow("cross-dagrun.yml"), "validate")):
+        assert [s.get("if") for s in _steps(job) if "ci_runner_cpuset.py" in str(s.get("run"))] == [
+            "matrix.shard.cpuset == 'true'"]
     conditions = {s.get("name"): s.get("if") for s in _steps(contract)}
     assert conditions["allow unprivileged user namespaces for the steps that need them"] == \
         "matrix.shard.userns == 'true'"

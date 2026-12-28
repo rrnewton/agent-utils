@@ -107,7 +107,8 @@ steps:
       python3 cross/differential.py --tool dagrun --only-kind delegated-live-scope &&
       python3 cross/differential.py --tool cpuset-alloc --only-kind delegated-live-scope
     jobs_flag: ""
-    labels: [validation-cross, component-dagrun]
+    # needs-user-cpuset: a hosted job gives its runner's user manager the cpuset controller first.
+    labels: [validation-cross, component-dagrun, needs-user-cpuset]
     timeout: 9600
     cpu_timeout: 1200
     hint:

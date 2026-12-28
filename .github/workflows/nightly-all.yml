@@ -140,6 +140,11 @@ jobs:
           npm install --no-audit --no-fund
           npx playwright install --with-deps chromium
 
+      # The hard CPU pins of cross.dagrun.live-scope (label needs-user-cpuset) need the cpuset
+      # controller in the runner's user manager; see scripts/ci_runner_cpuset.py.
+      - name: give the user manager the cpuset controller for the step that needs it
+        if: matrix.shard.cpuset == 'true'
+        run: python3 scripts/ci_runner_cpuset.py
       # Only a shard whose steps include one that needs the namespace shape of a runner that
       # allows unprivileged user namespaces gets this: the standalone wrkslots check and the
       # wrkslotsd library tests refuse without one, and the namespace shards fall back to the

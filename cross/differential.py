@@ -9496,8 +9496,10 @@ def _cpuset_selftest_case(rep: Report, py: Sequence[str], rs: Sequence[str]) -> 
 def _cpuset_wrapped_help_case(rep: Report, py: Sequence[str], rs: Sequence[str]) -> None:
     """Record ``run:wrapped-help-passthrough``: the wrapped command keeps its own ``--help``."""
 
-    # A wrapped command's own help flag belongs to that command, not the allocator.
-    help_args = ("run", "--cores", "1", "--", "printf", "%s\\n", "--help")
+    # A wrapped command's own help flag belongs to that command, not the allocator. Not `printf`:
+    # the Rust coreutils of newer Ubuntu images answer `--help` themselves wherever it stands.
+    help_args = ("run", "--cores", "1", "--", sys.executable, "-c",
+                 "import sys; print(sys.argv[1])", "--help")
     with tempfile.TemporaryDirectory(prefix="cpuset-cross-help-") as tmp:
         ledger = _scratch_core_ledger(tmp)
         po, ro = run(py, help_args, ledger), run(rs, help_args, ledger)
